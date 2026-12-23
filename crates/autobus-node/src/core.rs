@@ -11,17 +11,19 @@ use std::time::Duration;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, EpochKey, Incarnation, NodeId, Offset, Permissions, ShardId, Slot,
+    ClientKey, EpochKey, Incarnation, NodeId, NodeKey, Offset, Permissions, ShardId, Slot,
 };
 use autobus_core::ingress::{
-    Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError, ReadRequest,
+    AdminError, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
+    ReadRequest,
 };
 use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::retained;
 use autobus_core::registry::{
-    Applied, Command, HaltReason, RegistryClient, RegistryEvent, RegistryView, RequestId, ShardView,
+    Applied, Command, HaltReason, Outcome, RegistryClient, RegistryEvent, RegistryView, RequestId,
+    ShardView, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadOp, ReadPage, Select, Started, StoreError, StoreEvent,
@@ -163,6 +165,37 @@ const STORE_FAIL_GRACE: Duration = Duration::from_secs(5);
 /// Identifies one read to its caller.
 pub type ReadId = u64;
 
+/// Identifies one question to the registry to its caller.
+pub type AskId = u64;
+
+/// The most questions to the registry that wait at once. One more is
+/// turned away: an operator's command is never worth a node's memory.
+const MAX_ASKS: usize = 1_024;
+
+/// A question the registry has before it lets a boot through: who
+/// answers at a node's address under that node's key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Probe {
+    /// Names the question.
+    pub probe: u64,
+    /// The node whose boot is asked for.
+    pub node: NodeId,
+    /// Its registered URL.
+    pub url: String,
+    /// Its pinned key.
+    pub key: NodeKey,
+}
+
+/// What came of a question to the registry.
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// The applied state, with everything in it that was decided before
+    /// the question was put.
+    View(Result<Arc<RegistryView>, NotReady>),
+    /// What the registry made of a command.
+    Outcome(Result<Outcome, AdminError>),
+}
+
 /// Where the node stands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -255,6 +288,17 @@ pub struct Core<S, R, C> {
     catch_up_to: Slot,
     catching_up: Option<RequestId>,
     catch_up_at: Option<MonoTime>,
+    // Questions that wait for proof that the view is current: those the
+    // barrier in flight covers, and those put after it was asked for. A
+    // barrier proves nothing about what was decided after it began, so
+    // the later ones wait for the next.
+    fresh: Option<(RequestId, Vec<AskId>)>,
+    fresh_next: Vec<AskId>,
+    // Commands proposed for a caller, by their submission.
+    proposed: BTreeMap<RequestId, AskId>,
+    answers: Vec<(AskId, Answer)>,
+    // What the registry wants to know of other nodes' addresses.
+    probes: Vec<Probe>,
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
@@ -332,6 +376,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
+            fresh: None,
+            fresh_next: Vec::new(),
+            proposed: BTreeMap::new(),
+            answers: Vec::new(),
+            probes: Vec::new(),
             reads: BTreeMap::new(),
             acks: Vec::new(),
             finished: Vec::new(),
@@ -805,6 +854,107 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         std::mem::take(&mut self.acks)
     }
 
+    /// Asks for the applied registry state with everything in it that
+    /// was decided before this call. The answer comes with
+    /// [`take_answers`](Self::take_answers).
+    pub fn fresh_view(&mut self, ask: AskId) {
+        self.tick();
+        if self.is_over() || self.asks() >= MAX_ASKS {
+            self.answers.push((ask, Answer::View(Err(NotReady))));
+            return;
+        }
+        self.fresh_next.push(ask);
+        self.prove_fresh();
+    }
+
+    /// Proposes one command an admin issued as `caller` and reports what
+    /// the registry made of it. A command that names no author, or
+    /// another one, is not proposed.
+    pub fn admin(&mut self, ask: AskId, caller: ClientKey, command: Command) {
+        if command.admin_key() == Some(caller) {
+            self.propose(ask, command);
+        } else {
+            let refused = Answer::Outcome(Err(AdminError::NotAdmin));
+            self.answers.push((ask, refused));
+        }
+    }
+
+    /// Proposes one command of this node's own and reports what the
+    /// registry made of it.
+    pub fn propose(&mut self, ask: AskId, command: Command) {
+        self.tick();
+        if self.is_over() || self.asks() >= MAX_ASKS {
+            let refused = Answer::Outcome(Err(AdminError::NotReady));
+            self.answers.push((ask, refused));
+            return;
+        }
+        let request = self.registry.submit(vec![command]);
+        self.proposed.insert(request, ask);
+    }
+
+    /// Answers to questions to the registry since the last call. A node
+    /// that is over answers everything that still waits: a view is not to
+    /// be had, and a command that was proposed may have applied.
+    pub fn take_answers(&mut self) -> Vec<(AskId, Answer)> {
+        if self.is_over() {
+            let waiting = self
+                .fresh
+                .take()
+                .into_iter()
+                .flat_map(|(_, asks)| asks)
+                .chain(std::mem::take(&mut self.fresh_next));
+            for ask in waiting {
+                self.answers.push((ask, Answer::View(Err(NotReady))));
+            }
+            for (_, ask) in std::mem::take(&mut self.proposed) {
+                let unknown = Answer::Outcome(Err(AdminError::UnknownOutcome));
+                self.answers.push((ask, unknown));
+            }
+        }
+        std::mem::take(&mut self.answers)
+    }
+
+    /// What the registry wants asked of other nodes' addresses since the
+    /// last call. Each is answered with [`probed`](Self::probed), also
+    /// when nobody could be asked.
+    pub fn take_probes(&mut self) -> Vec<Probe> {
+        std::mem::take(&mut self.probes)
+    }
+
+    /// Answers a probe: who answered under the node's key, or `None`
+    /// when nobody did or another key answered.
+    pub fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
+        self.tick();
+        if !self.is_over() {
+            self.registry.probed(probe, answer);
+        }
+    }
+
+    fn asks(&self) -> usize {
+        let covered = self.fresh.as_ref().map_or(0, |(_, asks)| asks.len());
+        covered + self.fresh_next.len() + self.proposed.len()
+    }
+
+    // Asks for the next barrier, if questions wait and none is in flight.
+    fn prove_fresh(&mut self) {
+        if self.fresh.is_none() && !self.fresh_next.is_empty() {
+            let request = self.registry.read_barrier(self.now);
+            self.fresh = Some((request, std::mem::take(&mut self.fresh_next)));
+        }
+    }
+
+    // The barrier for fresh views ended: with proof, or without.
+    fn fresh_ended(&mut self, proved: bool) {
+        let Some((_, asks)) = self.fresh.take() else {
+            return;
+        };
+        for ask in asks {
+            let view = proved.then(|| Arc::clone(&self.view)).ok_or(NotReady);
+            self.answers.push((ask, Answer::View(view)));
+        }
+        self.prove_fresh();
+    }
+
     /// What a publisher to `queue` may learn before it publishes.
     pub fn publish_info(&self, queue: &QueueName) -> Result<PublishInfo, PublishError> {
         let now = self.now.max(self.clock.now());
@@ -1203,9 +1353,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     process.coordinator.set_leads(leads);
                 }
             }
-            // No link to another node exists here, so nobody can be asked.
-            // That proves nothing about the node, and says so.
-            RegistryEvent::ProbeNode { probe, .. } => self.registry.probed(probe, None),
+            // Whoever holds the links asks, and answers with `probed`.
+            RegistryEvent::ProbeNode {
+                probe,
+                node,
+                url,
+                key,
+            } => self.probes.push(Probe {
+                probe,
+                node,
+                url,
+                key,
+            }),
             // A proposal is conditional at the registry. Its outcome shows
             // in the next view, and the machines make it again if not.
             // The node has applied everything decided before it asked. A
@@ -1225,10 +1384,52 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.catching_up = None;
                 self.catch_up_at = Some(self.now + CATCH_UP_PACE);
             }
+            RegistryEvent::Barrier { request, .. } if self.covers(request) => {
+                self.fresh_ended(true);
+            }
+            // No proof: whoever asked is told so, and may ask again.
+            RegistryEvent::Unknown { request, .. } | RegistryEvent::Refused { request, .. }
+                if self.covers(request) =>
+            {
+                self.fresh_ended(false);
+            }
+            RegistryEvent::Completed {
+                request, outcomes, ..
+            } if self.proposed.contains_key(&request) => {
+                // One command went in, so one outcome comes back. Without
+                // one nothing is known of it.
+                let outcome = outcomes
+                    .into_iter()
+                    .next()
+                    .ok_or(AdminError::UnknownOutcome);
+                self.answer_proposed(request, outcome);
+            }
+            RegistryEvent::Refused { request, reason } if self.proposed.contains_key(&request) => {
+                let why = match reason {
+                    SubmitError::TooLarge { .. } => AdminError::TooLarge,
+                    _ => AdminError::NotReady,
+                };
+                self.answer_proposed(request, Err(why));
+            }
+            RegistryEvent::Unknown { request, .. } if self.proposed.contains_key(&request) => {
+                self.answer_proposed(request, Err(AdminError::UnknownOutcome));
+            }
             RegistryEvent::Completed { .. }
             | RegistryEvent::Barrier { .. }
             | RegistryEvent::Unknown { .. }
             | RegistryEvent::Refused { .. } => {}
+        }
+    }
+
+    fn covers(&self, request: RequestId) -> bool {
+        self.fresh
+            .as_ref()
+            .is_some_and(|(barrier, _)| *barrier == request)
+    }
+
+    fn answer_proposed(&mut self, request: RequestId, outcome: Result<Outcome, AdminError>) {
+        if let Some(ask) = self.proposed.remove(&request) {
+            self.answers.push((ask, Answer::Outcome(outcome)));
         }
     }
 

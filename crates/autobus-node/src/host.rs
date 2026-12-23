@@ -25,19 +25,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use autobus_core::id::{ClientKey, NodeId, Permissions, Slot};
 use autobus_core::ingress::{
-    Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
-    ReadRequest, ServerInfo,
+    AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
+    ReadError, ReadRequest, ServerInfo,
 };
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
-use autobus_core::registry::{RegistryClient, RegistryView};
+use autobus_core::registry::{Command, Outcome, RegistryClient, RegistryView};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use autobus_core::wire::RegistryMessage;
 
-use crate::core::{Clock, Core, Outbound, Status};
+use crate::core::{Answer, Clock, Core, Outbound, Probe, Status};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -61,6 +61,20 @@ enum Call {
         QueueName,
         oneshot::Sender<Result<PublishInfo, PublishError>>,
     ),
+    // The registry state, proved current.
+    Fresh(ViewReply),
+    // A command for the registry: an admin's, with the key the admin
+    // authenticated as, or this node's own.
+    Propose(Option<ClientKey>, Command, OutcomeReply),
+}
+
+type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
+type OutcomeReply = oneshot::Sender<Result<Outcome, AdminError>>;
+
+// Who waits for an answer of the registry.
+enum Asker {
+    View(ViewReply),
+    Outcome(OutcomeReply),
 }
 
 // What the edge reads without asking the loop.
@@ -111,6 +125,36 @@ impl Handle {
     pub fn stop(&self) {
         self.shared.stopping.store(true, Ordering::Release);
         self.wakeup.0.notify_one();
+    }
+}
+
+impl Handle {
+    /// Proposes one command of this node's own, such as the admission of
+    /// a node that joins through it, and waits for what the registry
+    /// made of it.
+    pub fn propose(
+        &self,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
+        self.ask(None, command)
+    }
+
+    fn ask(
+        &self,
+        caller: Option<ClientKey>,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
+        let calls = self.calls.clone();
+        async move {
+            let (reply, outcome) = oneshot::channel();
+            let call = Call::Propose(caller, command, reply);
+            // Nothing was handed over: the node is gone.
+            if calls.send(call).await.is_err() {
+                return Err(AdminError::NotReady);
+            }
+            // Handed over and never answered: it may have been proposed.
+            outcome.await.unwrap_or(Err(AdminError::UnknownOutcome))
+        }
     }
 }
 
@@ -217,6 +261,25 @@ impl Backend for Handle {
             outcome.await.unwrap_or(Err(ReadError::Unavailable))
         }
     }
+
+    fn registry(&self) -> impl Future<Output = Result<Arc<RegistryView>, NotReady>> + Send {
+        let calls = self.calls.clone();
+        async move {
+            let (reply, view) = oneshot::channel();
+            if calls.send(Call::Fresh(reply)).await.is_err() {
+                return Err(NotReady);
+            }
+            view.await.unwrap_or(Err(NotReady))
+        }
+    }
+
+    fn admin(
+        &self,
+        caller: ClientKey,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
+        self.ask(Some(caller), command)
+    }
 }
 
 /// The clocks of this machine: a monotonic one that starts with the
@@ -275,6 +338,15 @@ pub trait Links: Send {
 
     /// Hands a message between registry handles to this node's registry.
     fn registry(&self, origin: Origin, message: RegistryMessage);
+
+    /// Asks who answers at a node's address under that node's key, on a
+    /// connection of its own. Returns whether the question was taken. The
+    /// answer to one that was comes as [`LinkEvent::Probed`] on the
+    /// control queue, also when nobody answered.
+    fn probe(&self, probe: Probe) -> bool {
+        let _ = probe;
+        false
+    }
 }
 
 /// What the links report.
@@ -288,6 +360,9 @@ pub enum LinkEvent {
     /// A message arrived, at this reading of the node's clock. The time
     /// it then waits in its queue is charged to what it carries.
     Message(Origin, PeerMessage, MonoTime),
+    /// The answer to a probe the links took: who answered under the
+    /// node's key, or nobody.
+    Probed(u64, Option<PeerId>),
 }
 
 /// The events of the links, one queue per class, so that a flood on one
@@ -396,6 +471,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     pub async fn run(mut self) -> Core<S, R, SystemClock> {
         let mut publishes: HashMap<u64, PublishReply> = HashMap::new();
         let mut reads: HashMap<u64, ReadReply> = HashMap::new();
+        let mut asks: HashMap<u64, Asker> = HashMap::new();
         let mut next_id = 0_u64;
         let mut calls_open = true;
         let mut stop_passed_on = false;
@@ -419,6 +495,27 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             for (id, result) in self.core.take_reads() {
                 if let Some(reply) = reads.remove(&id) {
                     let _ = reply.send(result);
+                }
+            }
+            for (id, answer) in self.core.take_answers() {
+                match (asks.remove(&id), answer) {
+                    (Some(Asker::View(reply)), Answer::View(view)) => {
+                        let _ = reply.send(view);
+                    }
+                    (Some(Asker::Outcome(reply)), Answer::Outcome(outcome)) => {
+                        let _ = reply.send(outcome);
+                    }
+                    // Nobody asked, or asked something else: there is
+                    // nobody to tell.
+                    _ => {}
+                }
+            }
+            // A probe the links do not take is answered at once: nobody
+            // was reached, which says nothing against the boot.
+            for probe in self.core.take_probes() {
+                let name = probe.probe;
+                if !self.links.probe(probe) {
+                    self.core.probed(name, None);
                 }
             }
             self.publish_state();
@@ -478,6 +575,12 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(Call::PublishInfo(_, reply)) if stopping => {
                             let _ = reply.send(Err(PublishError::ShardUnavailable));
                         }
+                        Some(Call::Fresh(reply)) if stopping => {
+                            let _ = reply.send(Err(NotReady));
+                        }
+                        Some(Call::Propose(_, _, reply)) if stopping => {
+                            let _ = reply.send(Err(AdminError::NotReady));
+                        }
                         Some(Call::Publish(publish, arrived, reply)) => {
                             // A publish that waited longer than the budget
                             // it was told is refused before a position is
@@ -504,6 +607,19 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         }
                         Some(Call::PublishInfo(queue, reply)) => {
                             let _ = reply.send(self.core.publish_info(&queue));
+                        }
+                        Some(Call::Fresh(reply)) => {
+                            next_id += 1;
+                            asks.insert(next_id, Asker::View(reply));
+                            self.core.fresh_view(next_id);
+                        }
+                        Some(Call::Propose(caller, command, reply)) => {
+                            next_id += 1;
+                            asks.insert(next_id, Asker::Outcome(reply));
+                            match caller {
+                                Some(caller) => self.core.admin(next_id, caller, command),
+                                None => self.core.propose(next_id, command),
+                            }
                         }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not
@@ -557,6 +673,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             }
             Some(LinkEvent::Down(origin)) => self.core.peer_down(origin),
             Some(LinkEvent::Up(origin)) => self.core.peer_up(origin),
+            Some(LinkEvent::Probed(probe, answer)) => self.core.probed(probe, answer),
             // That queue is closed for good: the links are gone. The
             // node goes on without them.
             None => match class {

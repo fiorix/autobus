@@ -38,6 +38,10 @@ struct Log {
     applied: Vec<(Command, Outcome)>,
     // How often a node asked for a barrier.
     barriers: u64,
+    // Questions the registry puts to whichever node looks next, and the
+    // answers it got.
+    probes: VecDeque<RegistryEvent>,
+    probed: Vec<(u64, Option<PeerId>)>,
 }
 
 // One node's handle on the shared log.
@@ -73,9 +77,16 @@ impl RegistryClient for Voice {
         request
     }
 
+    fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
+        self.log.borrow_mut().probed.push((probe, answer));
+    }
+
     fn poll(&mut self) -> Option<RegistryEvent> {
         if let Some(event) = self.events.pop_front() {
             return Some(event);
+        }
+        if let Some(question) = self.log.borrow_mut().probes.pop_front() {
+            return Some(question);
         }
         if let Some((request, commands)) = self.pending.pop_front() {
             let booting = matches!(commands[..], [Command::Boot { .. }]);
@@ -192,6 +203,8 @@ impl Cluster {
                 registry,
                 applied: Vec::new(),
                 barriers: 0,
+                probes: VecDeque::new(),
+                probed: Vec::new(),
             })),
             clock: TestClock::default(),
             members: (0..3)
@@ -1692,8 +1705,10 @@ mod hosts {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use autobus_core::id::NodeId;
-    use autobus_core::ingress::{Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo};
+    use autobus_core::id::{ClientKey, NodeId};
+    use autobus_core::ingress::{
+        AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
+    };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
     use autobus_core::registry::RegistryView;
     use autobus_core::wire::RegistryMessage;
@@ -1860,6 +1875,14 @@ mod hosts {
     fn solo(
         advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
     ) -> (Host<Stepped, Voice>, Handle) {
+        let (host, handle, _) = solo_on_log(advertise);
+        (host, handle)
+    }
+
+    // The same, with the log its registry stands on.
+    fn solo_on_log(
+        advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
+    ) -> (Host<Stepped, Voice>, Handle, Rc<RefCell<Log>>) {
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
             generation: GENERATION,
@@ -1884,7 +1907,10 @@ mod hosts {
             registry,
             applied: Vec::new(),
             barriers: 0,
+            probes: VecDeque::new(),
+            probed: Vec::new(),
         }));
+        let shared = Rc::clone(&log);
         let voice = Voice {
             log,
             pending: VecDeque::new(),
@@ -1915,7 +1941,8 @@ mod hosts {
             max_payload: 1 << 20,
             connect_urls: Vec::new(),
         };
-        Host::new(core, Wakeup::default(), clock, info, advertise)
+        let (host, handle) = Host::new(core, Wakeup::default(), clock, info, advertise);
+        (host, handle, shared)
     }
 
     // Links that take nothing.
@@ -1931,6 +1958,138 @@ mod hosts {
         fn update(&self, _: Arc<RegistryView>, _: PeerId) {}
 
         fn registry(&self, _: Origin, _: RegistryMessage) {}
+    }
+
+    // Links that take a probe and answer it with whoever they were told.
+    struct Asking(mpsc::Sender<LinkEvent>, PeerId);
+
+    impl Links for Asking {
+        fn send(&self, _: NodeId, _: LinkClass, _: PeerMessage) -> Option<Origin> {
+            None
+        }
+
+        fn reply(&self, _: Origin, _: PeerMessage) {}
+
+        fn update(&self, _: Arc<RegistryView>, _: PeerId) {}
+
+        fn registry(&self, _: Origin, _: RegistryMessage) {}
+
+        fn probe(&self, probe: crate::Probe) -> bool {
+            self.0
+                .try_send(LinkEvent::Probed(probe.probe, Some(self.1)))
+                .is_ok()
+        }
+    }
+
+    async fn ready(handle: &Handle) {
+        while !handle.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn token(by: ClientKey) -> Command {
+        Command::TokenCreate {
+            by,
+            token: autobus_core::id::TokenId([7; 16]),
+            secret_sha256: [3; 32],
+            ttl_ms: 60_000,
+            uses: 1,
+            roles: Roles::STORAGE,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_edge_reads_a_fresh_view_and_proposes_through_the_loop() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            // An admin's command for its author, and for nobody else.
+            let other = ClientKey([8; 32]);
+            assert_eq!(
+                handle.admin(other, token(ADMIN)).await,
+                Err(AdminError::NotAdmin)
+            );
+            assert_eq!(
+                handle.admin(ADMIN, token(ADMIN)).await,
+                Ok(Ok(Applied::TokenCreate))
+            );
+            // The view the edge is given holds what it just saw succeed.
+            let view = handle.registry().await.expect("a view");
+            assert!(
+                view.tokens
+                    .contains_key(&autobus_core::id::TokenId([7; 16]))
+            );
+            // The node's own proposal needs no author.
+            assert_eq!(
+                handle.propose(token(ADMIN)).await,
+                Ok(Ok(Applied::TokenCreate))
+            );
+            // A node that was told to stop answers neither.
+            handle.stop();
+            assert!(handle.registry().await.is_err());
+            assert!(handle.admin(ADMIN, token(ADMIN)).await.is_err());
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_answered_by_the_links_or_at_once_without_them() {
+        let question = |probe| RegistryEvent::ProbeNode {
+            probe,
+            node: NodeId(2),
+            url: "https://node-2.test".to_owned(),
+            key: NodeKey([2; 32]),
+        };
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            // Without links nobody can be asked, and the registry is told
+            // so at once.
+            let (host, handle, log) = solo_on_log(|_| Vec::new());
+            log.borrow_mut().probes.push_back(question(5));
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            assert_eq!(log.borrow().probed, [(5, None)]);
+            handle.stop();
+
+            // With links the answer is theirs, whenever it comes.
+            let (host, handle, log) = solo_on_log(|_| Vec::new());
+            let (control, control_events) = mpsc::channel(8);
+            let (_data, data_events) = mpsc::channel(1);
+            let (_bulk, bulk_events) = mpsc::channel(1);
+            let answering = PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(9)),
+            };
+            let host = host.with_links(
+                Box::new(Asking(control, answering)),
+                LinkEvents {
+                    control: control_events,
+                    data: data_events,
+                    bulk: bulk_events,
+                },
+            );
+            log.borrow_mut().probes.push_back(question(6));
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            while log.borrow().probed.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(log.borrow().probed, [(6, Some(answering))]);
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the probes are answered");
     }
 
     #[tokio::test]
