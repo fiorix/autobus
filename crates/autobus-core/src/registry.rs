@@ -1388,7 +1388,10 @@ pub enum SubmitError {
         /// The largest payload accepted, in bytes.
         limit: u32,
     },
-    /// The node has no incarnation yet and the commands need one.
+    /// The node has no incarnation yet and the commands need one. Also
+    /// the answer to a boot that does not stand alone or names another
+    /// node than the one that submits it: a boot is one command, for the
+    /// sender itself.
     NotBooted,
     /// The handle has halted.
     Halted,

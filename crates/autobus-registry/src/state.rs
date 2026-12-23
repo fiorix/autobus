@@ -14,6 +14,9 @@ use autobus_core::id::{
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
 
+use crate::record::Record;
+use crate::voters::Change;
+
 /// The version of the snapshot schema and of the newest command schema this
 /// binary understands.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -106,7 +109,9 @@ pub(crate) struct Cluster {
     pub max_payload: u32,
     pub max_dedup_window_ms: u64,
     pub settings: Settings,
+    /// The ones that decide the slots as of now.
     pub voters: Vec<ReplicaId>,
+    pub change: Option<Change>,
 }
 
 codec_struct!(Cluster {
@@ -117,7 +122,8 @@ codec_struct!(Cluster {
     max_payload,
     max_dedup_window_ms,
     settings,
-    voters
+    voters,
+    change
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -142,6 +148,8 @@ pub(crate) struct Node {
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
+    /// Of the current boot.
+    pub record: Record,
 }
 
 codec_struct!(Node {
@@ -154,7 +162,8 @@ codec_struct!(Node {
     state,
     up,
     boot,
-    used_nonces
+    used_nonces,
+    record
 });
 
 impl Node {
@@ -497,6 +506,12 @@ impl State {
         })
     }
 
+    /// The node of `incarnation`, if that is its current boot.
+    pub fn booted(&self, incarnation: Incarnation) -> Option<&Node> {
+        self.is_current(incarnation)
+            .then(|| self.nodes.get(&incarnation.node))?
+    }
+
     pub fn is_current(&self, incarnation: Incarnation) -> bool {
         self.incarnation(incarnation.node) == Some(incarnation)
     }
@@ -516,20 +531,39 @@ impl State {
             "shard count",
         )?;
         ensure(self.cluster.version > 0, "cluster version")?;
+        let known: BTreeSet<_> = self.nodes.values().map(|node| node.replica).collect();
+        let are_nodes = |voters: &[ReplicaId]| {
+            let distinct: BTreeSet<_> = voters.iter().copied().collect();
+            !voters.is_empty() && distinct.len() == voters.len() && distinct.is_subset(&known)
+        };
+        ensure(are_nodes(&self.cluster.voters), "voters")?;
+        ensure(
+            self.cluster.change.as_ref().is_none_or(|change| {
+                are_nodes(&change.voters)
+                    && change.requested <= applied
+                    && change.effective.is_none_or(|from| from > applied)
+            }),
+            "change of the voters",
+        )?;
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
             "boot from a later slot",
         )?;
+        ensure(
+            self.nodes
+                .values()
+                .all(|n| n.record.is_valid(n.boot_slot(), applied)),
+            "a proposal that cannot have applied",
+        )?;
         let keys = self.nodes.values().map(|node| node.key);
-        let replicas = self.nodes.values().map(|node| node.replica);
         ensure(
             keys.collect::<BTreeSet<_>>().len() == self.nodes.len()
-                && replicas.clone().collect::<BTreeSet<_>>().len() == self.nodes.len(),
+                && known.len() == self.nodes.len(),
             "two nodes with one identity",
         )?;
         ensure(
             self.nodes.keys().all(|id| *id < self.next_node)
-                && replicas.max() < Some(self.next_replica),
+                && known.last() < Some(&self.next_replica),
             "a node beyond the allocated ones",
         )?;
         ensure(

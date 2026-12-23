@@ -3,13 +3,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use autobus_core::codec::Decode;
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, SubmitError};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 
 use super::cluster::{Cluster, LONG, cluster};
-use super::network::{Sent, engines};
+use super::network::{Sent, direct, engines, link_from};
 use super::*;
 use crate::Weather;
 use crate::engine::Engine;
@@ -192,8 +193,10 @@ fn a_voter_proposes_only_what_the_sender_may_say() {
     // stays with what it was given to.
     assert_eq!(relay(peer, ticks.id, ticks.to_bytes()), Some(Ok(Slot(2))));
     let changed = proposal(7, Some(sender), vec![tick(), tick()]);
-    assert_eq!(relay(peer, changed.id, changed.to_bytes()), refused);
     let unknown = Some(Err(RelayRefusal::Unknown));
+    assert_eq!(relay(peer, changed.id, changed.to_bytes()), unknown);
+    let boots = proposal(9, Some(sender), vec![tick(), first_boot(3)]);
+    assert_eq!(relay(peer, boots.id, boots.to_bytes()), refused);
     assert_eq!(relay(peer, other_name, vec![1, 2, 3]), unknown);
     assert_eq!(desk.voter.registry().applied(), Some(Slot(2)));
 }
@@ -335,17 +338,22 @@ fn the_first_outcome_counts_when_several_voters_propose_the_same() {
 }
 
 #[test]
-fn an_outcome_that_a_snapshot_hides_is_unknown() {
-    for node in [NodeId(3), OTHER] {
+fn what_a_snapshot_hides_is_in_the_state_unless_it_was_a_boot() {
+    for (node, boots) in [(NodeId(3), false), (OTHER, false), (OTHER, true)] {
         let mut network = cluster(3, 1, 4, 6);
         boot_voters(&mut network);
+        if node == OTHER && !boots {
+            network.boot(OTHER, 4);
+            network.level();
+        }
         network.compact_after(2, 0);
         cut_off(&mut network, node);
-        let command = if node == OTHER {
+        let command = if boots {
             network.boot_command(OTHER, 4)
         } else {
             network.tick(node)
         };
+        let next = network.state(NodeId(1)).next_slot();
         let (asked, request) = (network.now(), network.send(node, command));
         network.pass(SECOND / 10);
         for _ in 0..4 {
@@ -354,20 +362,389 @@ fn an_outcome_that_a_snapshot_hides_is_unknown() {
         }
         network.heal();
         let answer = network.answer(node, request);
-        assert!(
-            matches!(answer, Some(RegistryEvent::Unknown { .. })),
-            "{node}: {answer:?}"
-        );
+        let is_right = match &answer {
+            Some(RegistryEvent::Unknown { .. }) => boots,
+            Some(RegistryEvent::Completed { slot, outcomes, .. }) => {
+                // Only a voter may advance the time.
+                let ticks = outcomes == &[Err(Rejected::NotPermitted)] || node != OTHER;
+                !boots && *slot == next && ticks
+            }
+            _ => false,
+        };
+        assert!(is_right, "{node}: {answer:?}, not in {next}");
         assert!(network.now() < asked + 5 * SECOND, "{node}: only gave up");
         assert!(has_installed(&mut network, node), "{node}");
         // It was accepted all the same.
         network.catch_up(node);
         network.level();
         let view = network.view(node);
-        if node == OTHER {
-            assert!(view.nodes[&node].up);
+        assert!(view.nodes[&node].up);
+        assert_eq!(view.time_ms, if node == OTHER { 40 } else { 50 });
+    }
+}
+
+#[test]
+fn what_had_not_left_before_a_snapshot_came_goes_on() {
+    let mut network = cluster(3, 1, 4, 6);
+    network.boot_all();
+    network.compact_after(2, 0);
+    cut_off(&mut network, OTHER);
+    for other in [1, 2, 3].map(NodeId) {
+        network.cut(OTHER, other);
+    }
+    let incarnation = Incarnation {
+        generation: GENERATION,
+        node: OTHER,
+        boot_slot: network.view(OTHER).nodes[&OTHER].boot.expect("booted"),
+    };
+    let request = network.send(OTHER, Command::Down { incarnation });
+    network.pass(SECOND / 10);
+    for _ in 0..4 {
+        let command = network.tick(NodeId(1));
+        network.submit(NodeId(1), command).expect("applies");
+    }
+    let hidden = network.state(NodeId(1)).applied().expect("a slot");
+    network.heal();
+    let answer = network.answer(OTHER, request);
+    assert!(
+        matches!(&answer, Some(RegistryEvent::Completed { slot, outcomes, .. })
+            if *slot > hidden && outcomes[0].is_ok()),
+        "{answer:?}, not after {hidden}"
+    );
+    assert!(has_installed(&mut network, OTHER));
+}
+
+/// The incarnation of the second node of a desk, once it has booted there.
+fn boot_second(desk: &mut Desk) -> (Incarnation, PeerId) {
+    let mut peer = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+    let boot = proposal(0, None, vec![first_boot(2)]);
+    let answer = Desk::relay(&mut desk.voter, &desk.sent, peer, boot.id, boot.to_bytes());
+    let Some(Ok(boot_slot)) = answer else {
+        panic!("{answer:?}");
+    };
+    peer.boot = Some(boot_slot);
+    let incarnation = Incarnation {
+        generation: GENERATION,
+        node: NodeId(2),
+        boot_slot,
+    };
+    (incarnation, peer)
+}
+
+#[test]
+fn two_senders_can_use_the_same_name() {
+    let mut desk = Desk::new();
+    let (second, peer) = boot_second(&mut desk);
+    let third = PeerId {
+        node: NodeId(3),
+        boot: None,
+    };
+    let own = Command::Down {
+        incarnation: second,
+    };
+    let downs = proposal(5, Some(second), vec![own]);
+    let boots = proposal(5, None, vec![first_boot(3)]);
+    let mut relay = |peer, proposal: &Proposal| {
+        let payload = proposal.to_bytes();
+        Desk::relay(&mut desk.voter, &desk.sent, peer, proposal.id, payload)
+    };
+    assert_eq!(relay(peer, &downs), Some(Ok(Slot(2))));
+    assert_eq!(relay(third, &boots), Some(Ok(Slot(3))));
+    // Neither learns anything of what the other did.
+    let refused = Some(Err(RelayRefusal::WrongSender));
+    assert_eq!(relay(third, &downs), refused);
+    assert_eq!(relay(peer, &boots), refused);
+    assert_eq!(relay(peer, &downs), Some(Ok(Slot(2))));
+    assert_eq!(desk.voter.registry().applied(), Some(Slot(3)));
+}
+
+/// What a voter reports and answers after it got `message` on `origin`.
+fn told(
+    desk: &mut Desk,
+    now: MonoTime,
+    origin: Origin,
+    message: RegistryMessage,
+) -> (Vec<RegistryEvent>, Vec<RegistryMessage>) {
+    let mut events = Vec::new();
+    desk.voter.deliver(now, origin, message);
+    desk.voter.run(now, &mut events).expect("goes on");
+    (events, desk.sent.take(origin.peer.node))
+}
+
+/// The probe that `events` ask for.
+fn probe_in(events: &[RegistryEvent]) -> Option<u64> {
+    events.iter().find_map(|event| match event {
+        RegistryEvent::ProbeNode { probe, .. } => Some(*probe),
+        _ => None,
+    })
+}
+
+/// The boot of a process of the second node that replaces `replaced`.
+fn next_boot(seq: u64, nonce: u8, replaced: Slot) -> RegistryMessage {
+    let mut command = first_boot(2);
+    if let Command::Boot {
+        nonce: of,
+        expected_prev,
+        ..
+    } = &mut command
+    {
+        (*of, *expected_prev) = ([nonce; 16], Some(replaced));
+    }
+    let mut proposal = proposal(seq, None, vec![command]);
+    proposal.id.process = [nonce; 16];
+    RegistryMessage::Relay {
+        id: proposal.id,
+        proposal: proposal.to_bytes().into(),
+    }
+}
+
+fn results(messages: &[RegistryMessage]) -> Vec<Result<Slot, RelayRefusal>> {
+    let results = messages.iter().filter_map(|message| match message {
+        RegistryMessage::Relayed { result, .. } => Some(*result),
+        _ => None,
+    });
+    results.collect()
+}
+
+#[test]
+fn a_refused_boot_stays_refused_when_a_copy_comes_later() {
+    let mut desk = Desk::new();
+    let (second, _) = boot_second(&mut desk);
+    let (first, now) = (second.boot_slot, MonoTime::ZERO);
+    let applied = desk.voter.registry().applied();
+    let asks = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+    let runs = PeerId {
+        boot: Some(first),
+        ..asks
+    };
+    let from = |peer, message: &RegistryMessage| Origin {
+        peer,
+        ..link_from(NodeId(2), message)
+    };
+    let boot = next_boot(1, 7, first);
+    let (events, answers) = told(&mut desk, now, from(asks, &boot), boot.clone());
+    let probe = probe_in(&events).expect("somebody may still run");
+    assert_eq!(results(&answers), []);
+    desk.voter.probed(now, probe, Some(runs));
+    let running = Err(RelayRefusal::Running { boot: first });
+    assert_eq!(results(&desk.sent.take(NodeId(2))), [running]);
+
+    // The process that it was to replace is gone by the time of the copy,
+    // and nobody asks for that any more.
+    for second in [1, 100, 10_000] {
+        let now = now + second * SECOND;
+        let (events, answers) = told(&mut desk, now, from(asks, &boot), boot.clone());
+        assert_eq!(probe_in(&events), None);
+        assert_eq!(results(&answers), [running]);
+    }
+    assert_eq!(desk.voter.registry().applied(), applied);
+
+    // Whoever asks again gets in.
+    let again = next_boot(2, 7, first);
+    let now = desk.voter.now();
+    let (events, _) = told(&mut desk, now, from(asks, &again), again.clone());
+    let probe = probe_in(&events).expect("asks again");
+    desk.voter.probed(now, probe, None);
+    desk.voter.run(now, &mut Vec::new()).expect("goes on");
+    let slot = desk.voter.registry().applied().expect("a slot");
+    assert_eq!(results(&desk.sent.take(NodeId(2))), [Ok(slot)]);
+    assert_eq!(
+        results(&told(&mut desk, now, from(asks, &boot), boot).1),
+        [Ok(Slot(slot.0 + 1))]
+    );
+    let view = desk.voter.registry().view().expect("a cluster");
+    assert_eq!(
+        view.nodes[&NodeId(2)].boot,
+        Some(slot),
+        "a copy of an old one"
+    );
+}
+
+#[test]
+fn a_refusal_that_cannot_be_kept_is_not_told_as_one() {
+    let mut desk = Desk::new();
+    let (second, _) = boot_second(&mut desk);
+    let (first, now) = (second.boot_slot, MonoTime::ZERO);
+    let runs = PeerId {
+        node: NodeId(2),
+        boot: Some(first),
+    };
+    let running = RelayRefusal::Running { boot: first };
+    for process in 0..=256_u32 {
+        let RegistryMessage::Relay { mut id, proposal } = next_boot(1, 7, first) else {
+            panic!("a relay");
+        };
+        id.process[..4].copy_from_slice(&process.to_le_bytes());
+        let mut proposal = Proposal::from_slice(&proposal).expect("a proposal");
+        proposal.id = id;
+        let proposal = proposal.to_bytes().into();
+        let boot = RegistryMessage::Relay { id, proposal };
+        let origin = link_from(NodeId(2), &boot);
+        let (events, _) = told(&mut desk, now, origin, boot);
+        let probe = probe_in(&events).expect("somebody may still run");
+        desk.voter.probed(now, probe, Some(runs));
+        let answer = results(&desk.sent.take(NodeId(2)));
+        let expected = if process < 256 {
+            running
         } else {
-            assert_eq!(view.time_ms, 50);
+            RelayRefusal::Unknown
+        };
+        assert_eq!(answer, [Err(expected)], "{process}");
+    }
+}
+
+#[test]
+fn a_late_turn_neither_asks_again_nor_answers() {
+    for late in [false, true] {
+        let mut desk = Desk::new();
+        let mut events = Vec::new();
+        let boot = proposal(1, None, vec![first_boot(2)]);
+        desk.other
+            .request(MonoTime::ZERO, direct(1, &boot), &mut events);
+        desk.other.run(MonoTime::ZERO, &mut events).expect("asks");
+        let relays = |sent: &Sent| {
+            let messages = sent.take(NodeId(1));
+            let relays = messages.iter();
+            relays
+                .filter(|m| matches!(m, RegistryMessage::Relay { .. }))
+                .count()
+        };
+        assert_eq!(relays(&desk.sent), 1);
+        let now = MonoTime::ZERO + if late { 5 * SECOND } else { 4 * SECOND };
+        desk.other.run(now, &mut events).expect("goes on");
+        assert_eq!(relays(&desk.sent), usize::from(!late));
+        let given_up = events
+            .iter()
+            .any(|event| matches!(event, RegistryEvent::Unknown { .. }));
+        assert_eq!(given_up, late, "{events:?}");
+    }
+}
+
+#[test]
+fn only_the_sender_of_a_boot_gets_to_hear_of_it() {
+    let mut desk = Desk::new();
+    let (second, _) = boot_second(&mut desk);
+    let (first, now) = (second.boot_slot, MonoTime::ZERO);
+    let link = |node: u64, boot, message: &RegistryMessage| Origin {
+        peer: PeerId {
+            node: NodeId(node),
+            boot,
+        },
+        ..link_from(NodeId(node), message)
+    };
+    let boot = next_boot(1, 7, first);
+    let (events, _) = told(&mut desk, now, link(2, None, &boot), boot.clone());
+    let probe = probe_in(&events).expect("somebody may still run");
+    // Another node repeats it, and so does the process that is probed.
+    let refused = Err(RelayRefusal::WrongSender);
+    for origin in [link(3, None, &boot), link(2, Some(first), &boot)] {
+        let (events, answers) = told(&mut desk, now, origin, boot.clone());
+        assert_eq!(
+            (probe_in(&events), results(&answers)),
+            (None, vec![refused])
+        );
+    }
+    // The answer still counts for the node that was asked about.
+    let runs = PeerId {
+        node: NodeId(2),
+        boot: Some(first),
+    };
+    desk.voter.probed(now, probe, Some(runs));
+    let running = Err(RelayRefusal::Running { boot: first });
+    assert_eq!(results(&desk.sent.take(NodeId(2))), [running]);
+    assert_eq!(results(&desk.sent.take(NodeId(3))), []);
+}
+
+#[test]
+fn a_voter_that_has_not_read_of_the_old_boot_looks_for_nobody() {
+    let mut desk = Desk::new();
+    let now = MonoTime::ZERO;
+    let third = PeerId {
+        node: NodeId(3),
+        boot: None,
+    };
+    let late = |boot: &RegistryMessage| Origin {
+        peer: PeerId {
+            node: NodeId(2),
+            boot: None,
+        },
+        ..link_from(NodeId(2), boot)
+    };
+    // It knows of no boot of the second node, and then of an earlier one.
+    let boot = next_boot(1, 7, Slot(5));
+    let busy = Err(RelayRefusal::Busy);
+    let (events, answers) = told(&mut desk, now, late(&boot), boot.clone());
+    assert_eq!((probe_in(&events), results(&answers)), (None, vec![busy]));
+    let (second, _) = boot_second(&mut desk);
+    let (events, answers) = told(&mut desk, now, late(&boot), boot);
+    assert_eq!((probe_in(&events), results(&answers)), (None, vec![busy]));
+
+    // One that was replaced since is no reason to look for anybody. It is
+    // rejected where it applies.
+    let next = next_boot(2, 8, second.boot_slot);
+    let (events, _) = told(&mut desk, now, late(&next), next);
+    let probe = probe_in(&events).expect("somebody may still run");
+    let other = proposal(1, None, vec![first_boot(3)]);
+    Desk::relay(
+        &mut desk.voter,
+        &desk.sent,
+        third,
+        other.id,
+        other.to_bytes(),
+    );
+    // Two nodes can have booted in the same slot.
+    let same_slot = PeerId {
+        boot: Some(second.boot_slot),
+        ..third
+    };
+    desk.voter.probed(now, probe, Some(same_slot));
+    desk.voter.run(now, &mut Vec::new()).expect("goes on");
+    let current = desk.voter.registry().applied().expect("a slot");
+    assert_eq!(results(&desk.sent.take(NodeId(2))), [Ok(current)]);
+    let stale = next_boot(3, 9, second.boot_slot);
+    let (events, answers) = told(&mut desk, now, late(&stale), stale);
+    assert_eq!(probe_in(&events), None);
+    assert_eq!(results(&answers), [Ok(Slot(current.0 + 1))]);
+    let view = desk.voter.registry().view().expect("a cluster");
+    assert_eq!(view.nodes[&NodeId(2)].boot, Some(current));
+}
+
+#[test]
+fn a_message_counts_only_on_the_link_it_belongs_on() {
+    let mut desk = Desk::new();
+    let (now, node) = (MonoTime::ZERO, NodeId(3));
+    let boot = proposal(1, None, vec![first_boot(3)]);
+    let messages = [
+        RegistryMessage::Relay {
+            id: boot.id,
+            proposal: boot.to_bytes().into(),
+        },
+        RegistryMessage::SnapshotRead {
+            read: 1,
+            through: None,
+            at_least: Slot(0),
+            offset: 0,
+            max_bytes: 100,
+        },
+    ];
+    for message in messages {
+        let right = link_from(node, &message);
+        for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+            for dialed in [false, true] {
+                let origin = Origin {
+                    class,
+                    dialed,
+                    ..right
+                };
+                let (_, answers) = told(&mut desk, now, origin, message.clone());
+                assert_eq!(answers.is_empty(), origin != right, "{origin:?}");
+            }
         }
     }
 }

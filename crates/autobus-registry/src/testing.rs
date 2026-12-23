@@ -12,6 +12,7 @@ use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
 use autobus_core::registry::{Bootstrap, NodeState, Rejected};
 
 use crate::machine::{Registry, founding};
+use crate::record::Record;
 use crate::state::Node;
 
 pub(crate) mod disk;
@@ -77,6 +78,7 @@ impl Registry {
                         up: false,
                         boot: None,
                         used_nonces: BTreeSet::new(),
+                        record: Record::default(),
                     },
                 );
                 state.next_node = NodeId(u64::from(id) + 1);

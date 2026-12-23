@@ -23,7 +23,10 @@ use autobus_core::registry::{
     Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, ProposalId, RegistryClient,
     RegistryEvent, RegistryView, RequestId, Settings, SubmitError,
 };
-use autobus_core::store::{LocalStore, Started, Startup, StoreError, StoreEvent, StoreOp, Ticket};
+use autobus_core::store::{
+    IdHit, LocalStore, ReadItems, ReadPage, Select, Started, Startup, StoreError, StoreEvent,
+    StoreOp, StoreReply, Ticket,
+};
 use autobus_core::time::MonoTime;
 use autobus_registry::{Registry, SCHEMA_VERSION};
 use autobus_shard::sequencer::Limits;
@@ -72,6 +75,16 @@ struct Durable {
     log: Vec<(Command, Outcome)>,
     // While set, submissions wait instead of applying.
     hold: bool,
+    // While set, barriers wait instead of being proved.
+    hold_barriers: bool,
+    // While set, nobody says what becomes of a boot that is submitted.
+    lose_boots: bool,
+    // How many of the next barriers end without proof.
+    lose_barriers: u32,
+    // What the handle of the next process shows as the state when it is
+    // opened: one from before entries that only the others have seen.
+    // The handle catches up when a barrier is proved.
+    behind: Option<Arc<RegistryView>>,
     answer_next: Option<Answer>,
     // The registry halts instead of applying anything further.
     halt: bool,
@@ -128,13 +141,20 @@ impl Handle {
 
 impl RegistryClient for Handle {
     fn view(&self) -> Arc<RegistryView> {
-        self.durable.borrow().registry.view().expect("bootstrapped")
+        let durable = self.durable.borrow();
+        match &durable.behind {
+            Some(old) => Arc::clone(old),
+            None => durable.registry.view().expect("bootstrapped"),
+        }
     }
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
         self.requests += 1;
         let request = RequestId(self.requests);
-        let answer = self.durable.borrow_mut().answer_next.take();
+        let mut answer = self.durable.borrow_mut().answer_next.take();
+        if self.durable.borrow().lose_boots && matches!(commands[..], [Command::Boot { .. }]) {
+            answer = Some(Answer::Lose);
+        }
         match answer {
             Some(Answer::Refuse) => self.events.push_back(RegistryEvent::Refused {
                 request,
@@ -190,11 +210,27 @@ impl RegistryClient for Handle {
             while let Some((request, commands)) = self.pending.pop_front() {
                 self.apply(request, commands);
             }
+        }
+        if !self.durable.borrow().hold_barriers {
             // One barrier is proved at a time, as each is a round of its
-            // own with the other voters.
+            // own with the other voters. What the handle had not seen is
+            // applied before the proof.
             if self.events.is_empty()
                 && let Some((request, started)) = self.barriers.pop_front()
             {
+                if self.durable.borrow().lose_barriers > 0 {
+                    self.durable.borrow_mut().lose_barriers -= 1;
+                    return Some(RegistryEvent::Unknown { request });
+                }
+                if self.durable.borrow_mut().behind.take().is_some() {
+                    self.events.push_back(RegistryEvent::Applied {
+                        view: self.view(),
+                        changed: autobus_core::registry::Changed {
+                            all: true,
+                            ..Default::default()
+                        },
+                    });
+                }
                 let slot = self.view().applied;
                 self.events.push_back(RegistryEvent::Barrier {
                     request,
@@ -226,6 +262,11 @@ struct Stepped {
     shutdowns: u32,
     // How often a read was asked for.
     reads: u32,
+    // A read of message IDs is answered at once, as the store does from
+    // what it still holds in memory: one ID a page, for the next offset.
+    instant_ids: bool,
+    // How many such pages were handed out.
+    instant_pages: u32,
 }
 
 impl Stepped {
@@ -240,6 +281,8 @@ impl Stepped {
             shutdown: None,
             shutdowns: 0,
             reads: 0,
+            instant_ids: false,
+            instant_pages: 0,
         }
     }
 }
@@ -256,6 +299,22 @@ impl LocalStore for Stepped {
         }
         if matches!(op, StoreOp::Read(_)) {
             self.reads += 1;
+        }
+        if let StoreOp::Read(read) = &op
+            && self.instant_ids
+            && read.select == Select::Ids
+        {
+            self.instant_pages += 1;
+            let next = autobus_core::id::Offset::new(read.after.get() + 1).expect("an offset");
+            let page = ReadPage {
+                items: ReadItems::Ids(vec![IdHit {
+                    offset: next,
+                    queue: queue("orders"),
+                    msg_id: Bytes::from(format!("id-{}", next.get())),
+                }]),
+                scanned_through: next,
+            };
+            return Ok(Started::Ready(StoreReply::Page(page)));
         }
         let started = self.store.submit(op, now)?;
         if closing {
@@ -343,6 +402,8 @@ struct Machine {
     clock: TestClock,
     // How many message IDs a sequencer of the next start may hold.
     max_ids: usize,
+    // Whether the store of the next start answers ID reads at once.
+    instant_ids: bool,
 }
 
 impl Machine {
@@ -389,6 +450,7 @@ impl Machine {
             starts: 0,
             clock: TestClock::default(),
             max_ids: Limits::default().max_ids,
+            instant_ids: false,
         }
     }
 
@@ -399,10 +461,12 @@ impl Machine {
         machine
     }
 
-    fn start(&mut self) {
+    // Makes a process, as a host does before it first calls it.
+    fn make(&mut self) {
         assert!(self.core.is_none(), "one process at a time");
         self.starts += 1;
-        let store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
+        let mut store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
+        store.instant_ids = self.instant_ids;
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             pending: VecDeque::new(),
@@ -424,6 +488,11 @@ impl Machine {
             shutdown_seal_grace_ms: 5_000,
         };
         self.core = Some(Core::new(config, store, handle, self.clock.clone()));
+    }
+
+    // Starts a process and lets the host call it once.
+    fn start(&mut self) {
+        self.make();
         self.poll();
     }
 
@@ -737,6 +806,38 @@ fn message_ids_are_known_again_after_a_clean_restart() {
     assert_eq!(delivered(&batch), ["1:1", "2:1"]);
 }
 
+#[test]
+fn pages_of_ids_that_come_at_once_leave_the_node_its_turn() {
+    let mut machine = Machine::init();
+    for n in 1..=33 {
+        let id = format!("id-{n}");
+        machine
+            .publish(n, "orders", Some(&id))
+            .expect("acknowledged");
+    }
+    machine.stop();
+    // The store of the next start has every ID at hand and answers each
+    // read at once with the next one: 33 pages for 33 offsets.
+    machine.instant_ids = true;
+    machine.start();
+    // One call of the host takes 16 of them and comes back.
+    assert_eq!(machine.store().instant_pages, 16);
+    let info = machine.core().publish_info(&queue("orders")).expect("info");
+    assert!(info.ready && !info.id_ready);
+    // The scan goes on with every further call, and ends.
+    machine.poll();
+    assert_eq!(machine.store().instant_pages, 32);
+    machine.poll();
+    assert_eq!(machine.store().instant_pages, 33);
+    let info = machine.core().publish_info(&queue("orders")).expect("info");
+    assert!(info.id_ready);
+    // What it read is what a retry finds.
+    assert_eq!(
+        machine.publish(40, "orders", Some("id-5")),
+        Ok((1, 5, true))
+    );
+}
+
 fn token(by: ClientKey) -> Command {
     Command::TokenCreate {
         by,
@@ -816,6 +917,7 @@ fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
     // The registry does not answer for now, and a command is on its way
     // through it.
     machine.durable.borrow_mut().hold = true;
+    machine.durable.borrow_mut().hold_barriers = true;
     machine.core().propose(9, token(ADMIN));
     machine.core().fresh_view(1);
     machine.poll();
@@ -826,6 +928,7 @@ fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
     machine.poll();
     assert_eq!(machine.durable.borrow().barriers, asked + 1);
     machine.durable.borrow_mut().hold = false;
+    machine.durable.borrow_mut().hold_barriers = false;
     machine.poll();
     // Each question got its answer, the second from a barrier of its
     // own, and both views hold what was decided before they were asked.
@@ -844,9 +947,35 @@ fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
 }
 
 #[test]
+fn a_barrier_without_proof_fails_only_the_questions_it_covered() {
+    let mut machine = Machine::init();
+    // Two barriers in a row prove nothing. Each question is told so, and
+    // none is left waiting.
+    machine.durable.borrow_mut().lose_barriers = 2;
+    machine.core().fresh_view(1);
+    machine.poll();
+    assert_eq!(answers(&mut machine), [(1, "no view".to_owned())]);
+    machine.core().fresh_view(2);
+    machine.poll();
+    assert_eq!(answers(&mut machine), [(2, "no view".to_owned())]);
+    // A command is decided, and the next question gets a view that
+    // holds it.
+    machine.core().propose(3, token(ADMIN));
+    machine.poll();
+    let created = format!("{:?}", Ok::<Outcome, AdminError>(Ok(Applied::TokenCreate)));
+    assert_eq!(answers(&mut machine), [(3, created)]);
+    machine.core().fresh_view(4);
+    machine.poll();
+    let applied = machine.core().view().applied.0;
+    assert_eq!(answers(&mut machine), [(4, format!("view at {applied}"))]);
+    assert!(machine.core().view().tokens.contains_key(&TokenId([7; 16])));
+}
+
+#[test]
 fn a_node_that_halts_answers_what_was_still_asked() {
     let mut machine = Machine::init();
     machine.durable.borrow_mut().hold = true;
+    machine.durable.borrow_mut().hold_barriers = true;
     machine.core().fresh_view(1);
     machine.core().propose(2, token(ADMIN));
     machine.poll();
@@ -1059,6 +1188,74 @@ fn a_stop_during_boot_is_carried_out_once_the_boot_is_through() {
     assert_eq!(machine.core().status(), Status::Stopped);
     assert_eq!(machine.commands()[..2], ["Boot", "Down"]);
     assert!(machine.acks().is_empty());
+}
+
+#[test]
+fn nothing_is_asked_of_the_registry_until_the_host_calls() {
+    let mut machine = Machine::created();
+    machine.make();
+    // Whoever starts a node can still give up here, with a port it could
+    // not bind for instance, and leave no boot on record.
+    assert_eq!(machine.durable.borrow().barriers, 0);
+    assert!(machine.commands().is_empty());
+    // The first call asks for proof that the view is current, and the
+    // boot follows the proof.
+    machine.durable.borrow_mut().hold_barriers = true;
+    machine.poll();
+    assert_eq!(machine.durable.borrow().barriers, 1);
+    assert!(machine.commands().is_empty());
+    // A stop that comes now finds nothing requested and ends at once.
+    machine.core().stop();
+    assert_eq!(machine.core().status(), Status::Stopped);
+    machine.durable.borrow_mut().hold_barriers = false;
+    machine.poll();
+    assert!(machine.commands().is_empty());
+}
+
+#[test]
+fn a_boot_names_the_predecessor_that_the_barrier_proves() {
+    let mut machine = Machine::created();
+    let before = machine.durable.borrow().registry.view().expect("a view");
+    machine.start();
+    let first = machine.core().boot().expect("booted");
+    // The process dies. Its boot is on record, and the registry it opens
+    // next has not caught up with that: it shows the node as never
+    // booted.
+    machine.crash();
+    machine.durable.borrow_mut().behind = Some(before);
+    machine.start();
+    // A boot built from what the handle showed at first would name no
+    // predecessor and be turned away as stale. The barrier brings the
+    // view up to date first.
+    assert_eq!(machine.core().status(), Status::Running);
+    let second = machine.core().boot().expect("booted again");
+    assert!(second.boot_slot > first.boot_slot);
+}
+
+#[test]
+fn a_stop_does_not_wait_for_ever_for_a_boot_nobody_accounts_for() {
+    let mut machine = Machine::created();
+    machine.durable.borrow_mut().lose_boots = true;
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.core().stop();
+    // The boot is asked again and again, and may be on record: the stop
+    // waits for it, for as long as a handoff is given.
+    for _ in 0..4 {
+        machine.pass(1_000);
+        assert_eq!(machine.core().status(), Status::Booting);
+    }
+    assert!(machine.core().next_deadline().is_some());
+    machine.pass(1_000);
+    // Then it ends, and not as a clean stop.
+    assert_eq!(machine.core().status(), Status::BootUnresolved);
+    assert!(machine.core().status().is_over());
+    assert!(!machine.core().is_ready());
+    // Nothing further is asked of the registry.
+    let asked = machine.durable.borrow().barriers;
+    machine.pass(5_000);
+    assert_eq!(machine.durable.borrow().barriers, asked);
+    assert!(machine.commands().is_empty());
 }
 
 #[test]

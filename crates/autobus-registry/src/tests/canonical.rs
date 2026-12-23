@@ -5,8 +5,10 @@ use std::sync::Arc;
 use autobus_core::id::{ShardId, TokenId};
 use autobus_core::registry::{Applied, Changed, Command, ExpectedState, Phase, StopEvidence};
 
+use sha2::{Digest, Sha256};
+
 use super::*;
-use crate::SnapshotError;
+use crate::{Settled, SnapshotError};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -188,6 +190,13 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         weight: 3,
     };
     run(&mut rig, 2, command).expect("admitted");
+    rig.boot(5);
+    let command = Command::Promote {
+        by: ADMIN,
+        expect: rig.view().cluster.voters.clone(),
+        nodes: vec![NodeId(5)],
+    };
+    run(&mut rig, 3, command).expect("recorded");
     let base_seq = rig.view().tick_seq;
     run(
         &mut rig,
@@ -211,7 +220,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16]);
 }
 
 #[test]
@@ -262,8 +271,7 @@ fn the_order_of_evidence_lists_changes_nothing() {
             _ => {}
         });
         assert_eq!(shuffled, outcomes, "seed {seed}");
-        assert_eq!(other.registry.snapshot(), rig.registry.snapshot());
-        assert_eq!(other.registry.digest(), rig.registry.digest());
+        assert_eq!(effects(&other.registry), effects(&rig.registry));
     }
 }
 
@@ -313,13 +321,13 @@ fn a_forced_end_is_the_same_request_in_any_order() {
         force(&rig, &members[2..], &members[..2]),
     ] {
         let apply = |registry: &mut Registry, command: &Command| {
+            let slot = registry.next_slot();
             let proposal = Proposal {
                 version: 1,
-                id: ID,
+                id: ProposalId { seq: slot.0, ..ID },
                 from,
                 commands: vec![command.clone()],
             };
-            let slot = registry.next_slot();
             registry.apply(slot, &proposal).expect("next").outcomes
         };
         let mut first = rig.registry.clone();
@@ -335,7 +343,7 @@ fn a_forced_end_is_the_same_request_in_any_order() {
             }
             let mut other = rig.registry.clone();
             assert_eq!(apply(&mut other, &shuffled), applied);
-            assert_eq!(other.snapshot(), first.snapshot(), "seed {seed}");
+            assert_eq!(effects(&other), effects(&first), "seed {seed}");
             // And it is recognized as the retry that it is.
             assert_eq!(apply(&mut first.clone(), &shuffled), applied);
         }
@@ -357,17 +365,48 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     0000000000e803000000000000e8030000000000008813000000000000b80b0000000000003075000000\
     000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
     00000000001027000000000000f40100000000000008000000080000000000000400000000c027090000\
-    000000010000000100000000000000000000000000000000000000010000000100000000000000010000\
-    000101010101010101010101010101010101010101010101010101010101010101130000006874747073\
-    3a2f2f6e6f64652d312e7465737400030100000000010101000000000000000001000000000000000100\
-    00000000000005000000302e312e30010000000000000002000000000000000200000001000000adadad\
-    adadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000000000000000000010000\
-    000101000000010000001111111111111111111111111111111100000000010000001111111111111111\
-    111111111111111101000000000000000100000000000000010000001111111111111111111111111111\
-    11110100000000000000010000000000000000000000000000000000c0d4010000000000010000000000\
+    000000010000000100000000000000000000000000000000000000000100000001000000000000000100\
+    000001010101010101010101010101010101010101010101010101010101010101011300000068747470\
+    733a2f2f6e6f64652d312e74657374000301000000000101010000000000000000010000000000000001\
+    0000000000000005000000302e312e300100000000000000000000000200000000000000020000000100\
+    0000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad0700000000000000\
+    000001000000010100000001000000111111111111111111111111111111110000000001000000111111\
+    111111111111111111111111110100000000000000010000000000000001000000111111111111111111\
+    111111111111110100000000000000010000000000000000000000000000000000c0d401000000000001\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    00000000000000";
-const SNAPSHOT_DIGEST: &str = "b4aefc86bfcec78fe11766ea2013e0693dc769cbe02adf342e05f99cbec698ce";
+    000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "65a12b92480baefee40ab0e2462504d3f800acf10a836295f77843b8e38fee9c";
+
+#[test]
+fn a_fixed_record_has_fixed_bytes() {
+    // As above, the bytes were derived by hand.
+    let mut rig = Rig::new(1, 1, 1);
+    rig.tick(10).expect("ticks");
+    let proposal = Proposal {
+        version: 1,
+        id: ProposalId { seq: 2, ..ID },
+        from: Some(Incarnation {
+            generation: GENERATION,
+            node: NodeId(1),
+            boot_slot: Slot(1),
+        }),
+        commands: vec![Command::Tick {
+            base_seq: 0,
+            delta_ms: 10,
+        }],
+    };
+    let sha256: [u8; 32] = Sha256::digest(proposal.to_bytes()).into();
+    let name = "01000000".to_owned() + "0200000000000000";
+    // One outcome: accepted, a tick, the time and its count.
+    let outcome = "0200000000000000".to_owned()
+        + "01000000"
+        + "00"
+        + "01"
+        + "0a00000000000000"
+        + "0100000000000000";
+    let record = &rig.registry.state().expect("a cluster").nodes[&NodeId(1)].record;
+    assert_eq!(hex(&record.to_bytes()), name + &hex(&sha256) + &outcome);
+}
 
 #[test]
 fn a_fixed_trace_has_a_fixed_digest() {
@@ -380,9 +419,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "f0a43c6dbf61ac07096ab6186e721d9b8b951ddb6f49a2e9ef8eadaf857bb955",
-    "943d695648da9dca9411b14a794e9fe8d5c5a88bb4dced9686abcb2b0f07c0e2",
-    "f117c6273ce6abdb9e507603c4d699d0a863f06e9fb1c4f730d6861f976dbd75",
+    "5bbba4207ea9371855af6cd40c340ebe32f126d0be1ec8c17b9e82d44f620af0",
+    "65826cf33a25a34b74f84e908875ffffeca21edd2173aa63ede0085ace639379",
+    "dafc797892aeb00881823d864ff99e17ffae9d52e7a26b8247da96b6aa604f54",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -454,6 +493,23 @@ fn boot_of(state: &mut crate::state::State) -> &mut crate::state::Boot {
     node_of(state).boot.as_mut().expect("booted")
 }
 
+/// Lets the first node have proposed something that `slot` holds.
+fn record_in(state: &mut crate::state::State, slot: Slot) {
+    let proposal = Proposal {
+        version: 1,
+        id: ProposalId { seq: 20, ..ID },
+        from: None,
+        commands: Vec::new(),
+    };
+    let outcomes = Vec::new();
+    let settled = Settled { slot, outcomes };
+    node_of(state).record.settle(&proposal, settled);
+}
+
+fn change_of(state: &mut crate::state::State) -> &mut crate::voters::Change {
+    state.cluster.change.as_mut().expect("recorded")
+}
+
 fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
     state.tokens.values_mut().next().expect("token")
 }
@@ -461,7 +517,7 @@ fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 20] = [
+    let edits: [Edit; 30] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
@@ -483,6 +539,17 @@ fn impossible_states_are_refused() {
         |s| node_of(s).replica = ReplicaId(2),
         |s| token_of(s).uses_left = 3,
         |s| token_of(s).expires_ms = s.clock.time_ms,
+        |s| s.cluster.voters.clear(),
+        |s| s.cluster.voters.push(ReplicaId(1)),
+        |s| s.cluster.voters.push(ReplicaId(9)),
+        |s| change_of(s).voters.push(ReplicaId(9)),
+        |s| change_of(s).requested = Slot(1_000),
+        // It has begun by now, so nothing is left to wait for.
+        |s| change_of(s).effective = Some(Slot(1)),
+        |s| change_of(s).voters.clear(),
+        |s| record_in(s, Slot(1_000)),
+        |s| record_in(s, Slot(0)),
+        |s| node_of(s).boot = None,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

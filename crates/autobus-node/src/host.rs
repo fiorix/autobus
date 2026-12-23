@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use autobus_core::id::{ClientKey, NodeId, Permissions, Slot};
+use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions, Slot};
 use autobus_core::ingress::{
     AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
     ReadError, ReadRequest, ServerInfo,
@@ -35,9 +35,9 @@ use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{JoinRequest, RegistryMessage};
 
-use crate::core::{Answer, Clock, Core, Outbound, Probe, Status};
+use crate::core::{Answer, Clock, Core, Outbound, Probe};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -129,14 +129,36 @@ impl Handle {
 }
 
 impl Handle {
-    /// Proposes one command of this node's own, such as the admission of
-    /// a node that joins through it, and waits for what the registry
-    /// made of it.
-    pub fn propose(
+    /// The registry state the loop last made visible, if it has run.
+    pub fn view(&self) -> Option<Arc<RegistryView>> {
+        self.shared
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Proposes the admission of a node that joins through this one,
+    /// under the key its link proved, and waits for what the registry
+    /// made of it. The caller has checked the token's secret and reached
+    /// the node at the address it asks to be known by.
+    pub fn admit(
         &self,
-        command: Command,
+        key: NodeKey,
+        request: JoinRequest,
+        weight: u32,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
-        self.ask(None, command)
+        self.ask(
+            None,
+            Command::Admit {
+                token: request.token,
+                key,
+                url: request.url,
+                zone: request.zone,
+                roles: request.roles,
+                weight,
+            },
+        )
     }
 
     fn ask(
@@ -481,10 +503,6 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 self.core.stop();
             }
             self.core.poll();
-            // The links learn of a changed view or boot before anything
-            // more is sent on them: what the view no longer allows must
-            // not carry a message that was queued under the old one.
-            self.tell_links();
             self.carry();
             for (token, result) in self.core.take_acks() {
                 if let Some(reply) = publishes.remove(&token) {
@@ -519,7 +537,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
             }
             self.publish_state();
-            if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+            if self.core.status().is_over() {
                 return self.core;
             }
             let now = self.clock.now();
@@ -558,7 +576,12 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 () = self.wakeup.0.notified() => {}
                 event = next_event(&mut self.data) => self.on_link(LinkClass::Data, event),
                 event = next_event(&mut self.bulk) => self.on_link(LinkClass::Bulk, event),
-                () = tokio::time::sleep(if burst == 0 { sleep } else { Duration::ZERO }) => {}
+                () = tokio::time::sleep(sleep), if burst == 0 => {}
+                // After a burst the loop does not wait at all: more
+                // control events may be queued, and a timer would hold
+                // them back for a tick. It gives way once, so that every
+                // branch above is looked at first.
+                () = tokio::task::yield_now(), if burst > 0 => {}
                 call = self.calls.recv(), if calls_open => {
                     // A stop may have been asked for while this call was on
                     // its way out of the queue. It is honoured first: the
@@ -587,14 +610,15 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             // assigned. Once assigned it runs to its end.
                             let waited = self.clock.now().saturating_since(arrived);
                             let budget = self.core.admission_budget();
-                            if waited > budget {
+                            // What the queue did not use up is what the
+                            // publish has left, here or at the node it
+                            // is handed to, in whole milliseconds. With
+                            // none left it is refused, on either path.
+                            let left = budget.saturating_sub(waited);
+                            let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                            if left_ms == 0 {
                                 let _ = reply.send(Err(PublishError::CapacityExhausted));
                             } else {
-                                // What the queue did not use up is what
-                                // the publish has left, here or at the
-                                // node it is handed to.
-                                let left = budget.saturating_sub(waited);
-                                let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                                 next_id += 1;
                                 publishes.insert(next_id, reply);
                                 self.core.publish_within(next_id, publish, left_ms);
@@ -638,13 +662,18 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     // once which connection took each message, or that none did. A core
     // that is over says nothing more, also of what it queued before.
     fn carry(&mut self) {
+        // The links learn of a changed view or boot before anything more
+        // is sent on them, whichever way the loop got here: what the view
+        // no longer allows must not carry a message that was queued
+        // under the old one.
+        self.tell_links();
         loop {
             let batch = self.core.take_outbound();
             if batch.is_empty() {
                 return;
             }
             for outbound in batch {
-                if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+                if self.core.status().is_over() {
                     return;
                 }
                 match &outbound {

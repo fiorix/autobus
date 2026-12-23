@@ -274,20 +274,27 @@ fn requests_that_wait_for_a_sync_share_the_next_slot() {
 fn a_proposal_is_named_by_the_boot_that_submits_it() {
     let memory = Memory::default();
     let mut registry = started(&memory);
-    let named = |nonce: u8, request: RequestId| {
+    let named = |nonce: u8, seq: u64| {
         let id = ProposalId {
             process: [nonce; 16],
-            seq: request.0,
+            seq,
         };
         let (log, id) = (memory.content("log"), id.to_bytes());
         log.windows(id.len()).any(|bytes| bytes == id)
     };
     let boot = registry.submit(vec![boot(None, 7)]);
     answer(&mut registry, boot);
+    // Only what is submitted counts.
+    for _ in 0..3 {
+        let barrier = registry.read_barrier(MonoTime::ZERO);
+        answer(&mut registry, barrier);
+        let nothing = registry.submit(vec![tick(&registry); MAX_PAYLOAD as usize / 17 + 1]);
+        answer(&mut registry, nothing);
+    }
     let tick = registry.submit(vec![tick(&registry)]);
     answer(&mut registry, tick);
-    assert!(named(7, boot) && named(7, tick));
-    assert!(!named(7, RequestId(tick.0 + 1)));
+    assert!(named(7, 0) && named(7, 1));
+    assert!(!named(7, 2) && tick.0 > 2);
 }
 
 #[test]

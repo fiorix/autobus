@@ -84,6 +84,18 @@ const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
 /// a single message ID still comes back in bounded pieces.
 const ID_SCAN_SPAN: u64 = 65_536;
 
+/// The most pages the scans take between two calls of the host when the
+/// store has them at hand. Then everything else the node has to do gets
+/// its turn.
+const ID_SCAN_PAGES: u32 = 16;
+
+// A wait in whole milliseconds, rounded up. Time for admission is spent
+// by the millisecond: what two nodes each round down could pass a
+// publish whose time is gone.
+fn charged_ms(waited: Duration) -> u64 {
+    u64::try_from(waited.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
 // The message IDs of earlier epochs, being read from this node's own
 // store for a sequencer that started without them. With them it knows
 // every ID still inside its window and takes publishes with IDs at once.
@@ -154,6 +166,9 @@ struct Forwarding {
     // that connection can bring its outcome, and only its end can leave
     // the outcome unknown.
     link: Option<u64>,
+    // When it was handed over to be sent. What it then waits before it
+    // leaves comes off the time it has for admission.
+    made: MonoTime,
     // When the wait for its outcome ends.
     until: MonoTime,
 }
@@ -208,10 +223,23 @@ pub enum Status {
     Stopping,
     /// The store is closed. Nothing further happens.
     Stopped,
+    /// A stop was asked for while nobody could say what had become of
+    /// the node's boot, and the wait for an answer ran out. The node
+    /// never served. Its boot may be on record with no stop after it,
+    /// which the next start of the node replaces. Nothing further
+    /// happens.
+    BootUnresolved,
     /// The node stopped for good and says why. Nothing further happens:
     /// publishes that were in flight get no outcome from the core, and
     /// their callers must count them as unknown.
     Halted(HaltReason),
+}
+
+impl Status {
+    /// Whether nothing further happens.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Stopped | Self::BootUnresolved | Self::Halted(_))
+    }
 }
 
 // The machines of one boot.
@@ -258,6 +286,12 @@ pub struct Core<S, R, C> {
     clock: C,
     view: Arc<RegistryView>,
     status: Status,
+    // The barrier asked for before the boot is requested. The boot names
+    // the node's boot before it, and that has to come from a view that
+    // is proved current: a node that was cut off before it learned of
+    // its own last boot would otherwise name an older one and be turned
+    // away as stale.
+    boot_barrier: Option<RequestId>,
     // The boot as it was first requested. A retry repeats it exactly, so
     // the registry answers one that already applied with the same result.
     boot_command: Option<Command>,
@@ -265,6 +299,8 @@ pub struct Core<S, R, C> {
     boot_retry_at: Option<MonoTime>,
     // A boot request ended without an answer: it may have applied.
     boot_ambiguous: bool,
+    // A stop is waiting for the boot to resolve, until this time.
+    boot_stop_at: Option<MonoTime>,
     opening: Option<(Ticket, Incarnation)>,
     process: Option<Process>,
     work: VecDeque<Work>,
@@ -283,6 +319,9 @@ pub struct Core<S, R, C> {
     // The history each scan that came to nothing was planned from. The
     // same history is not read again: it would end the same way.
     id_scans_failed: BTreeMap<EpochKey, Vec<(EpochKey, Slot, u32)>>,
+    // How many pages the scans may still take at once before the host
+    // calls again.
+    id_pages_left: u32,
     // The highest registry slot a peer named that this node has not
     // applied, the barrier asked for it, and when to ask again.
     catch_up_to: Slot,
@@ -325,9 +364,13 @@ pub struct Core<S, R, C> {
 }
 
 impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
-    /// Starts a node on an opened store and registry handle by requesting
-    /// its boot. Nothing is served until the registry applies it.
-    pub fn new(config: Config, store: S, mut registry: R, clock: C) -> Self {
+    /// Makes a node on an opened store and registry handle. Nothing is
+    /// asked of the registry here: the first [`poll`](Self::poll) asks
+    /// for a barrier, and the boot is requested from the view that
+    /// barrier proves. Whoever starts a node can so bind its listener
+    /// first and give up without a boot on record. Nothing is served
+    /// until the registry applies the boot.
+    pub fn new(config: Config, store: S, registry: R, clock: C) -> Self {
         let now = clock.now();
         let view = registry.view();
         let startup = store.startup();
@@ -339,18 +382,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .filter(|survivor| !survivor.clean)
             .map(|survivor| (survivor.key, survivor.saved_commit.min(survivor.durable)))
             .collect();
-        let expected_prev = view.nodes.get(&config.node).and_then(|node| node.boot);
-        let boot_command = view.active_generation().map(|generation| Command::Boot {
-            generation,
-            node: config.node,
-            expected_prev,
-            nonce: config.nonce,
-            binary_version: config.binary_version.clone(),
-            max_cluster_version: config.max_cluster_version,
-        });
-        let boot_request = boot_command
-            .clone()
-            .map(|command| registry.submit(vec![command]));
         let ticks = TickTimer::new(now, &view);
         Self {
             config,
@@ -359,10 +390,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             clock,
             view,
             status: Status::Booting,
-            boot_command,
-            boot_request,
-            boot_retry_at: None,
+            boot_barrier: None,
+            boot_command: None,
+            boot_request: None,
+            // Due at once: the first call asks for the barrier.
+            boot_retry_at: Some(now),
             boot_ambiguous: false,
+            boot_stop_at: None,
             opening: None,
             process: None,
             work: VecDeque::new(),
@@ -373,6 +407,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             taken_seq: 0,
             id_scans: BTreeMap::new(),
             id_scans_failed: BTreeMap::new(),
+            id_pages_left: ID_SCAN_PAGES,
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
@@ -448,6 +483,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// what is due.
     pub fn poll(&mut self) {
         self.tick();
+        self.id_pages_left = ID_SCAN_PAGES;
         self.settle();
         self.timers();
         self.settle();
@@ -488,6 +524,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .chain([
                 tick,
                 self.boot_retry_at,
+                self.boot_stop_at,
                 grace,
                 self.failing,
                 self.catch_up_at,
@@ -562,6 +599,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             Forwarding {
                 token,
                 link: None,
+                made: now,
                 until: now + wait,
             },
         );
@@ -723,7 +761,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.taken_seq += 1;
                 let token = TAKEN | self.taken_seq;
                 self.taken.insert(token, (origin, forward.id));
-                let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+                let waited_ms = charged_ms(waited);
                 if forward.budget_ms <= waited_ms || self.taken.len() > MAX_FORWARDS {
                     // Its time for admission is used up, or too many wait
                     // here already. No position is assigned.
@@ -834,10 +872,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 message: PeerMessage::Request(request @ (Request::Store(_) | Request::Commit(_))),
                 ..
             } => {
-                if let Some(process) = &mut self.process {
-                    for sequencer in process.sequencers.values_mut() {
-                        sequencer.on_unsent(now, &request);
-                    }
+                let key = match &request {
+                    Request::Store(store) => store.member.key,
+                    Request::Commit(commit) => commit.member.key,
+                    _ => return,
+                };
+                if let Some(sequencer) = self
+                    .process
+                    .as_mut()
+                    .and_then(|process| process.sequencers.get_mut(&key))
+                {
+                    sequencer.on_unsent(now, &request);
                 }
             }
             _ => {}
@@ -845,8 +890,41 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     /// What is to be sent to other nodes since the last call, in order.
+    /// A publish on its way to another node is charged the time it
+    /// waited here since it was handed over, up to this call, and one
+    /// that has none left does not leave: nothing was assigned, and its
+    /// publisher is told. The caller hands the batch on without waiting.
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
-        std::mem::take(&mut self.outbound)
+        self.tick();
+        let now = self.now;
+        let mut batch = std::mem::take(&mut self.outbound);
+        let mut late = Vec::new();
+        batch.retain_mut(|outbound| {
+            let Outbound::To {
+                message: PeerMessage::Forward(forward),
+                ..
+            } = outbound
+            else {
+                return true;
+            };
+            let Some(made) = self.forwards.get(&forward.id).map(|known| known.made) else {
+                // Its wait already ended. Nobody waits for it.
+                return false;
+            };
+            let waited = charged_ms(now.saturating_since(made));
+            if waited >= forward.budget_ms {
+                late.push(forward.id);
+                return false;
+            }
+            forward.budget_ms -= waited;
+            true
+        });
+        for id in late {
+            if let Some(forward) = self.forwards.remove(&id) {
+                self.ack(forward.token, Err(PublishError::CapacityExhausted));
+            }
+        }
+        batch
     }
 
     /// Outcomes of publishes since the last call.
@@ -1067,9 +1145,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // refused outright.
                 if self.boot_request.is_none() && self.opening.is_none() && !self.boot_ambiguous {
                     self.status = Status::Stopped;
+                } else {
+                    // A boot that applies is taken back in order. If
+                    // nobody says what became of it, the stop does not
+                    // wait for ever.
+                    let grace = Duration::from_millis(self.config.shutdown_seal_grace_ms);
+                    self.boot_stop_at.get_or_insert(self.now + grace);
                 }
             }
-            Status::Stopping | Status::Stopped | Status::Halted(_) => {}
+            Status::Stopping | Status::Stopped | Status::BootUnresolved | Status::Halted(_) => {}
         }
     }
 
@@ -1103,7 +1187,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     // Whether nothing further happens.
     fn is_over(&self) -> bool {
-        matches!(self.status, Status::Stopped | Status::Halted(_))
+        self.status.is_over()
     }
 
     // Stops for good. What was queued is dropped, so nothing is committed
@@ -1277,11 +1361,27 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
                 self.show_view();
             }
+            // The view is proved current. The boot is requested from it,
+            // and repeated as it is from here on.
+            RegistryEvent::Barrier { request, .. } if Some(request) == self.boot_barrier => {
+                self.boot_barrier = None;
+                self.request_boot();
+            }
+            // No proof: the barrier is asked for again after a pause. A
+            // stop that comes while only a barrier is out ends the node
+            // at once, so none is waiting here.
+            RegistryEvent::Unknown { request, .. } | RegistryEvent::Refused { request, .. }
+                if Some(request) == self.boot_barrier =>
+            {
+                self.boot_barrier = None;
+                self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            }
             RegistryEvent::Completed {
                 request, outcomes, ..
             } if Some(request) == self.boot_request => {
                 self.boot_request = None;
                 self.boot_ambiguous = false;
+                self.boot_stop_at = None;
                 let current = self
                     .view
                     .nodes
@@ -1431,6 +1531,32 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some(ask) = self.proposed.remove(&request) {
             self.answers.push((ask, Answer::Outcome(outcome)));
         }
+    }
+
+    // Requests the boot of this process, as the successor of the boot the
+    // current view shows for the node.
+    fn request_boot(&mut self) {
+        let Some(generation) = self.view.active_generation() else {
+            // No generation is active: there is nothing to boot into.
+            // The view is looked at again after a pause.
+            self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            return;
+        };
+        let expected_prev = self
+            .view
+            .nodes
+            .get(&self.config.node)
+            .and_then(|node| node.boot);
+        let command = Command::Boot {
+            generation,
+            node: self.config.node,
+            expected_prev,
+            nonce: self.config.nonce,
+            binary_version: self.config.binary_version.clone(),
+            max_cluster_version: self.config.max_cluster_version,
+        };
+        self.boot_request = Some(self.registry.submit(vec![command.clone()]));
+        self.boot_command = Some(command);
     }
 
     // A peer named a registry slot this node has not applied. It asks the
@@ -1732,6 +1858,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             // before them.
             self.tick();
             let now = self.now;
+            if self.id_pages_left == 0 {
+                // It goes on at the host's next call, which is due at
+                // once.
+                if let Some(scan) = self.id_scans.get_mut(&key) {
+                    scan.retry_at = Some(now);
+                }
+                return;
+            }
             let wanted = self
                 .process
                 .as_ref()
@@ -1786,6 +1920,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             match self.store.submit(StoreOp::Read(op.clone()), now) {
                 Ok(Started::Ready(StoreReply::Page(page))) => {
+                    // Only a page that came at once counts: one that the
+                    // store reads from disk gives everything else its
+                    // turn by itself.
+                    self.id_pages_left -= 1;
                     if !self.take_ids(key, &op, window_ms, page) {
                         return;
                     }
@@ -2020,16 +2158,33 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.catch_up_at = None;
             self.ask_barrier();
         }
-        // A boot the registry refused or lost is asked again as it was.
+        // A stop has waited long enough for a boot nobody can account
+        // for. The node never ran, so there is nothing to close in order.
+        if self.status == Status::Booting
+            && self.opening.is_none()
+            && self.boot_stop_at.is_some_and(|at| now >= at)
+        {
+            self.boot_request = None;
+            self.boot_retry_at = None;
+            self.boot_stop_at = None;
+            self.status = Status::BootUnresolved;
+        }
+        // The first step of a boot, and every step that the registry
+        // refused or lost, asked again: the barrier while no boot was
+        // requested yet, and then the boot as it was.
         if self.status == Status::Booting
             && self.boot_request.is_none()
+            && self.boot_barrier.is_none()
+            && self.opening.is_none()
             && self.boot_retry_at.is_some_and(|at| now >= at)
         {
             self.boot_retry_at = None;
-            self.boot_request = self
-                .boot_command
-                .clone()
-                .map(|command| self.registry.submit(vec![command]));
+            match self.boot_command.clone() {
+                Some(command) => {
+                    self.boot_request = Some(self.registry.submit(vec![command]));
+                }
+                None => self.boot_barrier = Some(self.registry.read_barrier(now)),
+            }
         }
         // Registry time advances by what passed here since the last tick
         // applied. A tick that was lost is proposed again after a pause,

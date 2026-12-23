@@ -12,9 +12,11 @@ use autobus_core::registry::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::apply::{Changes, apply};
+use crate::apply::{Changes, settle};
+use crate::record::{Fate, Settled};
 use crate::state::{SCHEMA_VERSION, State};
 use crate::view::ViewCache;
+use crate::voters::Decided;
 
 /// A digest is taken after every slot that completes this many.
 const DIGEST_INTERVAL: u64 = 1_024;
@@ -42,7 +44,8 @@ pub struct Registry {
 /// What one proposal did.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
-    /// One outcome per command, in order.
+    /// One outcome per command, in order. None at all if the name of the
+    /// proposal can no longer be used, so that it did nothing.
     pub outcomes: Vec<Outcome>,
     /// The parts of the view that changed.
     pub changed: Changed,
@@ -51,8 +54,11 @@ pub struct Entry {
 /// What one slot did.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotEntries {
-    /// For each proposal of the slot, one outcome per command.
-    pub outcomes: Vec<Vec<Outcome>>,
+    /// What became of each proposal of the slot. A copy of an earlier one
+    /// has the slot and the outcomes of that and did nothing. `None` stands
+    /// for one that did nothing either, because its name can no longer be
+    /// used.
+    pub settled: Vec<Option<Settled>>,
     /// The parts of the view that changed.
     pub changed: Changed,
 }
@@ -113,6 +119,9 @@ impl ApplyError {
         }
     }
 }
+
+/// A slot with the voters and the proposals that it decided.
+pub(crate) type ReplayedSlot = (Slot, Option<Decided>, Vec<Proposal>);
 
 /// Why a snapshot was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,7 +192,12 @@ impl Registry {
     pub fn apply(&mut self, slot: Slot, proposal: &Proposal) -> Result<Entry, ApplyError> {
         let entries = self.apply_slot(slot, std::slice::from_ref(proposal))?;
         Ok(Entry {
-            outcomes: entries.outcomes.into_iter().flatten().collect(),
+            outcomes: entries
+                .settled
+                .into_iter()
+                .flatten()
+                .flat_map(|settled| settled.outcomes)
+                .collect(),
             changed: entries.changed,
         })
     }
@@ -194,7 +208,17 @@ impl Registry {
         slot: Slot,
         proposals: &[Proposal],
     ) -> Result<SlotEntries, ApplyError> {
-        let (outcomes, changes) = self.advance(slot, proposals)?;
+        self.apply_decided(slot, None, proposals)
+    }
+
+    /// Applies a slot that may also have decided new voters.
+    pub(crate) fn apply_decided(
+        &mut self,
+        slot: Slot,
+        voters: Option<&Decided>,
+        proposals: &[Proposal],
+    ) -> Result<SlotEntries, ApplyError> {
+        let (settled, changes) = self.advance(slot, voters, proposals)?;
         if let Some(state) = &self.state {
             match &mut self.view {
                 Some(cache) => cache.update(slot, state, &changes),
@@ -202,7 +226,7 @@ impl Registry {
             }
         }
         Ok(SlotEntries {
-            outcomes,
+            settled,
             changed: changes.into(),
         })
     }
@@ -211,11 +235,11 @@ impl Registry {
     /// the last. A view per slot would cost a pointer per shard each time.
     pub(crate) fn replay(
         &mut self,
-        slots: impl Iterator<Item = Result<(Slot, Vec<Proposal>), HaltReason>>,
+        slots: impl Iterator<Item = Result<ReplayedSlot, HaltReason>>,
     ) -> Result<(), HaltReason> {
         for entry in slots {
-            let (slot, proposals) = entry?;
-            self.advance(slot, &proposals)
+            let (slot, voters, proposals) = entry?;
+            self.advance(slot, voters.as_ref(), &proposals)
                 .map_err(|error| error.halts(slot))?;
         }
         self.view = self
@@ -229,8 +253,9 @@ impl Registry {
     fn advance(
         &mut self,
         slot: Slot,
+        voters: Option<&Decided>,
         proposals: &[Proposal],
-    ) -> Result<(Vec<Vec<Outcome>>, Changes), ApplyError> {
+    ) -> Result<(Vec<Option<Settled>>, Changes), ApplyError> {
         let expected = self.next_slot();
         if slot != expected {
             return Err(ApplyError::OutOfOrder { expected });
@@ -242,24 +267,12 @@ impl Registry {
             check_version(proposal.version)?;
         }
         let mut changes = Changes::default();
-        let outcomes = proposals
+        if let Some(state) = &mut self.state {
+            state.cluster.enter(slot, voters, &mut changes);
+        }
+        let settled = proposals
             .iter()
-            .map(|proposal| {
-                proposal
-                    .commands
-                    .iter()
-                    .map(|command| {
-                        apply(
-                            &mut self.state,
-                            slot,
-                            proposal.version,
-                            proposal.from,
-                            command,
-                            &mut changes,
-                        )
-                    })
-                    .collect()
-            })
+            .map(|proposal| settle(&mut self.state, slot, proposal, &mut changes))
             .collect();
         self.applied = Some(slot);
         if (slot.0 + 1).is_multiple_of(DIGEST_INTERVAL) {
@@ -271,7 +284,14 @@ impl Registry {
                 sha256: self.digest(),
             });
         }
-        Ok((outcomes, changes))
+        Ok((settled, changes))
+    }
+
+    /// What the state tells of `proposal`. It keeps nothing of a process
+    /// that has not booted or has been replaced.
+    pub(crate) fn fate(&self, proposal: &Proposal) -> Fate {
+        let sender = |state: &State| Some(state.booted(proposal.from?)?.record.fate(proposal));
+        self.state.as_ref().and_then(sender).unwrap_or(Fate::Lost)
     }
 
     /// The canonical snapshot: the schema version, the last applied slot

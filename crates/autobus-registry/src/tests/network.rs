@@ -9,6 +9,7 @@ use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, RequestId, SubmitError};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
+use bytes::Bytes;
 
 use super::cluster::{Cluster, LONG, cluster, order};
 use super::durable::create;
@@ -18,6 +19,7 @@ use crate::engine::{Engine, Pace, Request, Seat};
 use crate::testing::disk::{Memory, aftermaths};
 use crate::testing::network::Group;
 use crate::testing::{Random, Trail};
+use crate::transfer::{Offer, Wanted};
 use crate::{Outbox, SnapshotPull, Weather};
 
 const NODES: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
@@ -194,11 +196,20 @@ pub(super) fn engines(
     })
 }
 
-fn link_from(node: NodeId) -> Origin {
+/// The link on which `node`, which has no boot, sends `message`.
+pub(super) fn link_from(node: NodeId, message: &RegistryMessage) -> Origin {
+    let (class, dialed) = match message {
+        RegistryMessage::Relayed { .. } => (LinkClass::Control, true),
+        RegistryMessage::SnapshotRead { .. } => (LinkClass::Bulk, false),
+        RegistryMessage::SnapshotPart { .. } | RegistryMessage::SnapshotGone { .. } => {
+            (LinkClass::Bulk, true)
+        }
+        _ => (LinkClass::Control, false),
+    };
     Origin {
         peer: PeerId { node, boot: None },
-        class: LinkClass::Control,
-        dialed: false,
+        class,
+        dialed,
         link: 1,
     }
 }
@@ -268,13 +279,13 @@ fn commands_of(size: usize, from: Incarnation, ticks: usize) -> Vec<Command> {
             delta_ms: 1,
         };
         let mut commands = vec![stale; ticks];
-        commands.push(Command::Boot {
-            generation: GENERATION,
-            node: from.node,
-            expected_prev: Some(Slot(u64::MAX)),
-            nonce: [0; 16],
-            binary_version: "x".repeat(filler),
-            max_cluster_version: 1,
+        commands.push(Command::Admit {
+            token: autobus_core::id::TokenId([0; 16]),
+            key: NodeKey([0xee; 32]),
+            url: "x".repeat(filler),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
         });
         commands
     };
@@ -372,16 +383,18 @@ fn a_frame_counts_only_from_the_node_that_its_link_proves() {
     let question = sent.take(NODES[0]).pop().expect("the leader is asked");
 
     let right = LinkClass::Control;
-    for (node, class, answers) in [
-        (NodeId(3), right, false),
-        (NodeId(9), right, false),
-        (NodeId(2), LinkClass::Bulk, false),
-        (NodeId(2), LinkClass::Data, false),
-        (NodeId(2), right, true),
+    for (node, class, dialed, answers) in [
+        (NodeId(3), right, false, false),
+        (NodeId(9), right, false, false),
+        (NodeId(2), LinkClass::Bulk, false, false),
+        (NodeId(2), LinkClass::Data, false, false),
+        (NodeId(2), right, true, false),
+        (NodeId(2), right, false, true),
     ] {
         let origin = Origin {
             class,
-            ..link_from(node)
+            dialed,
+            ..link_from(node, &question)
         };
         answering.deliver(MonoTime::ZERO, origin, question.clone());
         answering.run(MonoTime::ZERO, &mut events).expect("goes on");
@@ -417,7 +430,7 @@ fn a_promise_is_kept_on_disk_before_it_leaves() {
             disk.fail_at = Some(disk.operations + operation);
         }
         for question in asked.iter().cloned() {
-            failing.deliver(MonoTime::ZERO, link_from(NODES[0]), question);
+            failing.deliver(MonoTime::ZERO, link_from(NODES[0], &question), question);
         }
         assert_eq!(
             failing.run(MonoTime::ZERO, &mut events),
@@ -426,7 +439,7 @@ fn a_promise_is_kept_on_disk_before_it_leaves() {
         assert_eq!(sent.take(NODES[0]), [], "operation {operation}");
     }
     for question in asked {
-        follower.deliver(MonoTime::ZERO, link_from(NODES[0]), question);
+        follower.deliver(MonoTime::ZERO, link_from(NODES[0], &question), question);
     }
     follower.run(MonoTime::ZERO, &mut events).expect("goes on");
     assert_ne!(sent.take(NODES[0]), []);
@@ -622,15 +635,22 @@ struct Damage {
     installed: AtomicUsize,
     unknown: AtomicUsize,
     slots: AtomicU64,
+    grown: AtomicUsize,
 }
 
 /// Lets a cluster work under bad weather, with cuts and power failures, and
 /// has everyone agree in the end.
-fn storm(seed: u64, others: usize, snapshots: (u64, u64), damage: &Damage) {
+fn storm(seed: u64, kind: Kind, damage: &Damage) {
+    let Kind {
+        voters,
+        others,
+        snapshots,
+    } = kind;
     let mut random = Random(seed);
-    let mut network = cluster(3, others, 4, seed);
+    let mut network = cluster(voters, others, 4, seed);
     network.compact_after(snapshots.0, snapshots.1);
     let nodes = network.nodes().collect::<Vec<_>>();
+    let first = nodes[0];
     let mut history = History::default();
     let mut nonce = 0_u64;
     for _ in 0..200 {
@@ -655,6 +675,23 @@ fn storm(seed: u64, others: usize, snapshots: (u64, u64), damage: &Damage) {
             4 | 5 => {
                 let now = network.now();
                 network.registry(node).expect("running").read_barrier(now);
+            }
+            6 if voters == 1 && network.boot_of(node).is_some() => {
+                let cluster = network.view(node).cluster.clone();
+                let votes = |id: &NodeId| cluster.voters.contains(&ReplicaId(id.0 as u32));
+                let width = if cluster.voters.len() == 1 { 2 } else { 1 };
+                let command = Command::Promote {
+                    by: ADMIN,
+                    expect: cluster.voters.clone(),
+                    nodes: nodes
+                        .iter()
+                        .copied()
+                        .filter(|id| !votes(id))
+                        .take(width)
+                        .collect(),
+                };
+                let request = network.send(node, command.clone());
+                history.open.insert((node, request), command);
             }
             _ => {
                 nonce += 1;
@@ -727,9 +764,19 @@ fn storm(seed: u64, others: usize, snapshots: (u64, u64), damage: &Damage) {
         .fetch_add(history.installed, Ordering::Relaxed);
     damage.unknown.fetch_add(history.unknown, Ordering::Relaxed);
     damage.slots.fetch_add(slots, Ordering::Relaxed);
+    let grown = network.view(first).cluster.voters.len() - voters;
+    damage.grown.fetch_add(grown, Ordering::Relaxed);
 }
 
-fn storms(seeds: std::ops::Range<u64>, others: usize, snapshots: (u64, u64)) -> Damage {
+/// Where a storm begins. A single voter asks for more on the way.
+#[derive(Clone, Copy)]
+struct Kind {
+    voters: usize,
+    others: usize,
+    snapshots: (u64, u64),
+}
+
+fn storms(seeds: std::ops::Range<u64>, kind: Kind) -> Damage {
     let next = AtomicU64::new(seeds.start);
     let damage = Damage::default();
     std::thread::scope(|scope| {
@@ -740,7 +787,7 @@ fn storms(seeds: std::ops::Range<u64>, others: usize, snapshots: (u64, u64)) -> 
                     if seed >= seeds.end {
                         break;
                     }
-                    storm(seed, others, snapshots, &damage);
+                    storm(seed, kind, &damage);
                 }
             });
         }
@@ -765,12 +812,35 @@ fn assert_rough(damage: &Damage, seeds: u64, installs: usize) {
 
 #[test]
 fn nothing_that_was_decided_is_lost_or_changed_in_a_storm() {
-    assert_rough(&storms(0..40, 0, (30, 25)), 40, 0);
+    let kind = Kind {
+        voters: 3,
+        others: 0,
+        snapshots: (30, 25),
+    };
+    assert_rough(&storms(0..40, kind), 40, 0);
 }
 
 #[test]
 fn nor_with_nodes_that_do_not_vote_and_snapshots_on_the_way() {
-    assert_rough(&storms(100..140, 2, (5, 0)), 40, 40);
+    let kind = Kind {
+        voters: 3,
+        others: 2,
+        snapshots: (5, 0),
+    };
+    assert_rough(&storms(100..140, kind), 40, 40);
+}
+
+#[test]
+fn nor_while_nodes_get_a_vote() {
+    let kind = Kind {
+        voters: 1,
+        others: 4,
+        snapshots: (25, 5),
+    };
+    let damage = storms(200..240, kind);
+    assert_rough(&damage, 40, 40);
+    let grown = damage.grown.load(Ordering::Relaxed);
+    assert!(grown > 80, "{grown} nodes got a vote");
 }
 
 #[test]
@@ -896,7 +966,7 @@ fn nothing_that_arrived_waits_for_something_else_to_arrive() {
     // One more than it takes in at once.
     for _ in 0..1_025 {
         let nothing = RegistryMessage::Consensus(Default::default());
-        inbox.deliver(link_from(NODES[0]), nothing);
+        inbox.deliver(link_from(NODES[0], &nothing), nothing);
     }
     let now = network.now();
     let barrier = network
@@ -927,13 +997,14 @@ fn exchange(
         let mut quiet = true;
         for at in 0..engines.len() {
             engines[at].run(now, &mut events[at]).expect("goes on");
-            let from = link_from(engines[at].node().expect("a node"));
+            let node = engines[at].node().expect("a node");
             for (to, message) in std::mem::take(&mut *sent.0.lock().expect("sent")) {
                 let to = engines.iter_mut().find(|e| e.node() == Some(to));
                 let Some(to) = to else {
                     strays.push(message);
                     continue;
                 };
+                let from = link_from(node, &message);
                 if matches!(message, RegistryMessage::Consensus(_)) {
                     // It counts on the link that it belongs on.
                     let class = LinkClass::Bulk;
@@ -949,7 +1020,7 @@ fn exchange(
     }
 }
 
-fn direct(id: u64, proposal: &Proposal) -> Request {
+pub(super) fn direct(id: u64, proposal: &Proposal) -> Request {
     Request::Submit {
         id: RequestId(id),
         proposal: proposal.id,
@@ -1020,16 +1091,16 @@ fn a_snapshot_covers_what_was_decided_in_the_same_turn() {
     leader.request(now, direct(1, &proposal_of(300, 1)), &mut events);
     leader.run(now, &mut events).expect("goes on");
     for question in sent.take(NODES[1]) {
-        follower.deliver(now, link_from(NODES[0]), question);
+        follower.deliver(now, link_from(NODES[0], &question), question);
     }
     follower.run(now, &mut events).expect("goes on");
     for answer in sent.take(NODES[0]) {
-        leader.deliver(now, link_from(NODES[1]), answer);
+        leader.deliver(now, link_from(NODES[1], &answer), answer);
     }
     // The answer decides the slot, and this arrives together with it.
     let mut pull = SnapshotPull::new(now, 1, Slot(0));
     let request = pull.poll(now).expect("goes on").expect("is due");
-    leader.deliver(now, link_from(NODES[2]), request);
+    leader.deliver(now, link_from(NODES[2], &request), request);
     leader.run(now, &mut events).expect("goes on");
     assert_eq!(completed(&events), [RequestId(1)]);
     let mut answers = sent.take(NODES[2]).into_iter();
@@ -1052,33 +1123,134 @@ fn a_snapshot_covers_what_was_decided_in_the_same_turn() {
 }
 
 #[test]
-fn a_node_that_boots_another_stays_itself() {
+fn a_node_boots_nobody_but_itself() {
     let mut network = three(10);
-    let own = network.boot(NODES[0], 1).boot_slot;
-    let command = network.boot_command(NODES[1], 2);
-    // The boot is not alone, so this node proposes it itself.
+    for booted in [false, true] {
+        if booted {
+            network.boot(NODES[0], 1);
+        }
+        let other = network.boot_command(NODES[1], 2);
+        let own = network.boot_command(NODES[0], 3);
+        let tick = network.tick(NODES[0]);
+        let registry = network.registry(NODES[0]).expect("running");
+        for commands in [
+            vec![other.clone()],
+            vec![tick.clone(), other],
+            vec![own.clone(), tick],
+            vec![own.clone(), own],
+        ] {
+            let request = registry.submit(commands);
+            let answer = std::iter::from_fn(|| registry.poll()).last();
+            let refused = matches!(
+                &answer,
+                Some(RegistryEvent::Refused { request: of, reason: SubmitError::NotBooted })
+                    if *of == request
+            );
+            assert!(refused, "{booted}: {answer:?}");
+        }
+    }
+    // It has not taken the name of any of these.
     let tick = network.tick(NODES[0]);
-    let registry = network.registry(NODES[0]).expect("running");
-    let request = registry.submit(vec![tick, command]);
-    let answer = network.answer(NODES[0], request);
-    assert!(
-        matches!(&answer, Some(RegistryEvent::Completed { outcomes, .. })
-            if outcomes.iter().all(Result::is_ok)),
-        "{answer:?}"
-    );
-    assert_eq!(network.boot_of(NODES[0]), Some(own));
+    assert!(network.submit(NODES[0], tick).is_ok());
 }
 
 #[test]
-fn a_voter_says_so_when_a_snapshot_hides_what_it_carried() {
+fn a_voter_that_restarts_still_knows_what_it_was_handed() {
     let sent = Sent::default();
-    let [mut leader, mut voter, mut third] = three_engines(&sent).map(|(_, engine)| engine);
+    let others = || vec![plain_node(), plain_node()];
+    let [(disk, mut voter), ..] = engines(&sent, Vec::new(), others());
+    let now = MonoTime::ZERO;
+    let booted = Incarnation {
+        generation: GENERATION,
+        node: NODES[2],
+        boot_slot: Slot(1),
+    };
+    // A node that has no vote may not advance the time.
+    let tick = Proposal {
+        id: ProposalId { seq: 2, ..ID },
+        from: Some(booted),
+        commands: vec![Command::Tick {
+            base_seq: 0,
+            delta_ms: 5,
+        }],
+        ..third_boots()
+    };
+    let relay = |voter: &mut Engine<Memory>, proposal: &Proposal| {
+        let message = RegistryMessage::Relay {
+            id: proposal.id,
+            proposal: proposal.to_bytes().into(),
+        };
+        let mut origin = link_from(NODES[2], &message);
+        origin.peer.boot = proposal.from.map(|from| from.boot_slot);
+        voter.deliver(now, origin, message);
+        voter.run(now, &mut Vec::new()).expect("goes on");
+        let answers = sent.take(NODES[2]);
+        answers.into_iter().find_map(|answer| match answer {
+            RegistryMessage::Relayed { result, .. } => Some(result),
+            _ => None,
+        })
+    };
+    assert_eq!(relay(&mut voter, &third_boots()), Some(Ok(Slot(1))));
+    assert_eq!(relay(&mut voter, &tick), Some(Ok(Slot(2))));
+    let snapshot = voter.registry().snapshot();
+    drop(voter);
+    let (group, _) = Group::found(bootstrap(3, 1), Vec::new(), others()).expect("valid");
+    let seat = Seat::new(group.genesis, ReplicaId(1), [9; 32], Box::new(sent.clone()));
+    let mut voter = Engine::open(disk, seat).expect("opens");
+    assert_eq!(relay(&mut voter, &tick), Some(Ok(Slot(2))));
+    assert_eq!(voter.registry().snapshot(), snapshot);
+}
+
+/// Three voters of which the second hands `carried` to the others, hears
+/// nothing from then on, and is behind by more than they still have in
+/// their logs. Returns the slot that `carried` got.
+fn left_behind(
+    sent: &Sent,
+    before: Option<&Proposal>,
+    (origin, carried): (Origin, &Proposal),
+) -> ([Engine<Memory>; 3], Slot) {
+    let [mut leader, mut voter, mut third] = three_engines(sent).map(|(_, engine)| engine);
     sent.0.lock().expect("sent").clear();
-    let (now, mut strays) = (MonoTime::ZERO, Vec::new());
+    let now = MonoTime::ZERO;
+    let nobody = &mut Vec::new();
+    if let Some(before) = before {
+        leader.request(now, direct(1, before), &mut Vec::new());
+        let all = &mut [&mut leader, &mut voter, &mut third];
+        exchange(all, sent, nobody, now);
+    }
     for engine in [&mut leader, &mut third] {
         engine.set_pace(Pace::of_slots(1, 0));
     }
-    let boot = Proposal {
+    let relay = RegistryMessage::Relay {
+        id: carried.id,
+        proposal: carried.to_bytes().into(),
+    };
+    let known = voter.registry().applied();
+    voter.deliver(now, origin, relay);
+    voter.run(now, &mut Vec::new()).expect("goes on");
+    for (to, message) in std::mem::take(&mut *sent.0.lock().expect("sent")) {
+        let engine = if to == NODES[0] {
+            &mut leader
+        } else {
+            &mut third
+        };
+        engine.deliver(now, link_from(NODES[1], &message), message);
+    }
+    let two = &mut [&mut leader, &mut third];
+    exchange(two, sent, nobody, now);
+    let slot = two[0].registry().applied().expect("a slot");
+    assert!(Some(slot) > known, "never decided");
+    for seq in 10..14 {
+        two[0].request(now, direct(seq, &proposal_of(300, seq)), &mut Vec::new());
+        exchange(two, sent, nobody, now);
+    }
+    assert_eq!(voter.registry().applied(), known);
+    ([leader, voter, third], slot)
+}
+
+/// The first boot of the third node.
+fn third_boots() -> Proposal {
+    Proposal {
         version: 1,
         id: ID,
         from: None,
@@ -1090,43 +1262,134 @@ fn a_voter_says_so_when_a_snapshot_hides_what_it_carried() {
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
         }],
-    };
-    let relay = RegistryMessage::Relay {
-        id: ID,
-        proposal: boot.to_bytes().into(),
-    };
-    voter.deliver(now, link_from(NODES[2]), relay);
-    voter.run(now, &mut Vec::new()).expect("goes on");
-    // The others decide it and more, and hear nothing from this one.
-    for (to, message) in std::mem::take(&mut *sent.0.lock().expect("sent")) {
-        let engine = if to == NODES[0] {
-            &mut leader
-        } else {
-            &mut third
-        };
-        engine.deliver(now, link_from(NODES[1]), message);
     }
-    let two = &mut [&mut leader, &mut third];
-    exchange(two, &sent, &mut Vec::new(), now);
-    for seq in 10..14 {
-        two[0].request(now, direct(seq, &proposal_of(300, seq)), &mut Vec::new());
-        exchange(two, &sent, &mut Vec::new(), now);
-    }
-    let boot = leader.registry().view().expect("a cluster").nodes[&NODES[2]].boot;
-    assert!(boot.is_some(), "never decided");
+}
 
-    let told = (1..4).any(|second| {
-        exchange(
-            &mut [&mut leader, &mut voter],
-            &sent,
-            &mut strays,
-            now + second * SECOND,
-        );
-        strays.iter().any(|message| {
-            matches!(message, RegistryMessage::Relayed { id: ID, result }
-                if *result == Err(RelayRefusal::Unknown))
-        })
-    });
-    assert!(told, "{strays:?}");
-    assert!(voter.registry().applied() >= Some(Slot(5)));
+#[test]
+fn a_voter_answers_for_what_a_snapshot_hides_with_the_first_slot_or_not_at_all() {
+    let boot = third_boots();
+    let booted = Incarnation {
+        generation: GENERATION,
+        node: NODES[2],
+        boot_slot: Slot(1),
+    };
+    let tick = Proposal {
+        version: 1,
+        id: ProposalId { seq: 2, ..ID },
+        from: Some(booted),
+        commands: vec![Command::Tick {
+            base_seq: 0,
+            delta_ms: 5,
+        }],
+    };
+    for (before, carried) in [(None, &boot), (Some(&boot), &tick)] {
+        let sent = Sent::default();
+        let peer = PeerId {
+            node: NODES[2],
+            boot: carried.from.map(|from| from.boot_slot),
+        };
+        let nothing = RegistryMessage::SnapshotGone { read: 0 };
+        let origin = Origin {
+            peer,
+            class: LinkClass::Control,
+            dialed: false,
+            ..link_from(NODES[2], &nothing)
+        };
+        let (engines, slot) = left_behind(&sent, before, (origin, carried));
+        let [mut leader, mut voter, _] = engines;
+        // The state says nothing of the name of a boot.
+        let expected = match before {
+            Some(_) => Ok(slot),
+            None => Err(RelayRefusal::Unknown),
+        };
+        let mut strays = Vec::new();
+        let told = (1..4).find_map(|second| {
+            let both = &mut [&mut leader, &mut voter];
+            exchange(both, &sent, &mut strays, MonoTime::ZERO + second * SECOND);
+            strays.iter().find_map(|message| match message {
+                RegistryMessage::Relayed { id, result } if *id == carried.id => Some(*result),
+                _ => None,
+            })
+        });
+        assert_eq!(told, Some(expected), "{strays:?}");
+        assert!(voter.registry().applied() >= Some(Slot(5)));
+    }
+}
+
+#[test]
+fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
+    type Edit = fn(&mut crate::state::State);
+    let edits: [(&str, Option<Edit>, bool); 4] = [
+        ("its own", Some(|_| {}), true),
+        ("no state", None, false),
+        (
+            "another cluster",
+            Some(|s| s.cluster.id = autobus_core::id::ClusterId([0xee; 16])),
+            false,
+        ),
+        (
+            "another generation",
+            Some(|s| s.cluster.generations.push(GenerationId([0xee; 16]))),
+            false,
+        ),
+    ];
+    let boot = third_boots();
+    let nothing = RegistryMessage::Consensus(Bytes::new());
+    for (what, edit, fits) in edits {
+        let sent = Sent::default();
+        let origin = link_from(NODES[2], &nothing);
+        let (engines, _) = left_behind(&sent, None, (origin, &boot));
+        let [leader, voter, _] = engines;
+        let mut snapshot = leader.export();
+        let mut registry = Registry::from_snapshot(&snapshot.state).expect("its own");
+        if let Some(edit) = edit {
+            registry.edit(edit);
+        } else {
+            registry = Registry::new();
+            for slot in 0..=snapshot.through.0 {
+                registry.apply_slot(Slot(slot), &[]).expect("next");
+            }
+        }
+        snapshot.state = registry.snapshot().into();
+        let (mut both, mut reads) = ([leader, voter], 0);
+        for tenth in 1..40 {
+            let now = MonoTime::ZERO + tenth * SECOND / 10;
+            for at in [1, 0] {
+                both[at].run(now, &mut Vec::new()).expect("goes on");
+                let messages = std::mem::take(&mut *sent.0.lock().expect("sent"));
+                for (to, message) in messages {
+                    // This stands in for what the leader would answer.
+                    let RegistryMessage::SnapshotRead {
+                        read,
+                        through,
+                        at_least,
+                        offset,
+                        max_bytes,
+                    } = message
+                    else {
+                        if let Some(to) = both.iter_mut().find(|e| e.node() == Some(to)) {
+                            to.deliver(now, link_from(NODES[at], &message), message);
+                        }
+                        continue;
+                    };
+                    reads += 1;
+                    assert!(read > 1_000, "an earlier process used that");
+                    let wanted = Wanted {
+                        read,
+                        through,
+                        at_least,
+                        offset,
+                        max_bytes,
+                    };
+                    let latest = || Some(snapshot.clone());
+                    let part = Offer::default().answer(now, &wanted, latest);
+                    both[1].deliver(now, link_from(NODES[0], &part), part);
+                }
+            }
+        }
+        let [_, voter] = both;
+        assert!(reads > 0, "{what}: it never asked");
+        let went_on = voter.registry().applied() >= Some(snapshot.through);
+        assert_eq!(went_on, fits, "{what}");
+    }
 }

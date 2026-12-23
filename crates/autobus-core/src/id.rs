@@ -281,6 +281,16 @@ byte_id! {
     ClusterId(16)
 }
 
+impl FromStr for ClusterId {
+    type Err = ParseIdError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse_lower_hex(text)
+            .map(Self)
+            .ok_or(ParseIdError("cluster id is not 32 lowercase hex digits"))
+    }
+}
+
 byte_id! {
     /// The Ed25519 public key pinned to a node at admission.
     NodeKey(32)
@@ -677,7 +687,10 @@ mod tests {
         assert_eq!(key.to_bytes(), [0xa5; 32]);
         assert_eq!(key.to_string(), "a5".repeat(32));
         assert_eq!(
-            format!("{:?}", ClusterId([1; 16])),
+            format!(
+                "{:?}",
+                "01".repeat(16).parse::<ClusterId>().expect("a cluster id")
+            ),
             format!("ClusterId({})", "01".repeat(16))
         );
     }

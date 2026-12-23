@@ -8,13 +8,14 @@ use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{
-    Bootstrap, Changed, Genesis, HaltReason, Proposal, ProposalId, RegistryEvent, Rejected,
-    RequestId, SubmitError,
+    Bootstrap, Changed, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryEvent,
+    Rejected, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 use bytes::Bytes;
 use quepaxa::{Action, Entry, Error, Frame, Input, Outbound, PersistId, Replica, Timestamp};
+use sha2::{Digest, Sha256};
 
 use crate::consensus::{
     Checkpoint, config, fits_links, link_class, max_payload, member, mono_time, timestamp,
@@ -24,10 +25,12 @@ use crate::files::Files;
 use crate::log::{Log, MAX_RECORD, OpenError};
 use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
 use crate::peer::Outbox;
-use crate::relay::{Carried, Errands};
+use crate::record::{Fate, Settled};
+use crate::relay::{Carried, Errands, Name};
 #[cfg(test)]
 use crate::testing::Trail;
 use crate::transfer::{Offer, Snapshot, SnapshotPull};
+use crate::voters::Decided;
 
 mod peers;
 
@@ -179,17 +182,17 @@ struct Submission {
     id: ProposalId,
     payload: Bytes,
     boots: bool,
-    /// Whether another node asked for it.
-    carried: bool,
+    /// The other node that asked for it.
+    sender: Option<NodeId>,
 }
 
 impl Submission {
-    fn carried(id: ProposalId, payload: Bytes) -> Self {
+    fn carried(sender: NodeId, id: ProposalId, payload: Bytes) -> Self {
         Self {
             id,
             payload,
             boots: false,
-            carried: true,
+            sender: Some(sender),
         }
     }
 }
@@ -197,8 +200,9 @@ impl Submission {
 /// A proposal that this replica put to consensus.
 struct Proposed {
     id: ProposalId,
-    /// Whether another node asked for it.
-    carried: bool,
+    payload: Bytes,
+    /// The other node that asked for it.
+    sender: Option<NodeId>,
 }
 
 /// A proposal of this node that was not found in the log yet.
@@ -272,6 +276,12 @@ pub(crate) struct Engine<F> {
     arrived: Option<Snapshot>,
     /// Whether the client believes that this voter leads.
     leads: bool,
+    /// New voters, until the slot that decided them arrives right behind.
+    elected: Option<Decided>,
+    /// The change of the voters that this replica has put to consensus.
+    driving: Option<quepaxa::ProposalId>,
+    /// When it may try again, if it could not.
+    drive_from: MonoTime,
     #[cfg(test)]
     trail: Trail,
 }
@@ -367,7 +377,7 @@ impl<F: Files> Engine<F> {
     }
 
     /// Opens a registry and applies what its log holds. A voter that needs
-    /// no other also applies whatever else was decided. Any other registry
+    /// no other, now or soon, also applies whatever else was decided. Any other registry
     /// can be behind what it showed before it stopped, until its first
     /// barrier completes.
     pub fn open(files: F, seat: Seat) -> Result<Self, OpenError> {
@@ -413,7 +423,7 @@ impl<F: Files> Engine<F> {
                 .compact()
                 .map_err(|reason| Failure::Halt(reason).refuses())?;
         }
-        let settled = if engine.is_alone() {
+        let settled = if engine.stays_alone() {
             engine.settle()
         } else {
             engine.advance(&mut Vec::new())
@@ -455,9 +465,13 @@ impl<F: Files> Engine<F> {
             next_probe: 0,
             offer: Offer::default(),
             pull: None,
-            next_read: 0,
+            // An answer to an earlier process of this node can still arrive.
+            next_read: first_read(&seat.seed),
             arrived: None,
             leads: true,
+            elected: None,
+            driving: None,
+            drive_from: MonoTime::ZERO,
             #[cfg(test)]
             trail: seat.trail,
         }
@@ -496,6 +510,7 @@ impl<F: Files> Engine<F> {
             self.offer.deadline(),
             pull,
             self.leads_from().filter(|at| *at > self.now),
+            self.new_voters().map(|_| self.drive_from),
         ];
         all.into_iter().flatten().min()
     }
@@ -532,7 +547,7 @@ impl<F: Files> Engine<F> {
                     id: proposal,
                     payload,
                     boots,
-                    carried: false,
+                    sender: None,
                 });
             }
             Request::Barrier { id, started } => {
@@ -565,7 +580,8 @@ impl<F: Files> Engine<F> {
         let Some(header) = quepaxa::peek_header(&frame) else {
             return;
         };
-        if Some(header.from) == self.replica_of(origin.peer.node)
+        if !origin.dialed
+            && Some(header.from) == self.replica_of(origin.peer.node)
             && link_class(header.class()) == origin.class
         {
             // A fenced replica ignores this, and `run` finds it fenced.
@@ -595,6 +611,9 @@ impl<F: Files> Engine<F> {
     }
 
     fn take_turn(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
+        // First of all, so that nothing is asked again or answered after its
+        // time, however late this turn comes.
+        self.expire(events);
         if self.timer().is_some_and(|at| at <= self.now) {
             let _ = self.call(|replica, now| replica.handle_timeout(now));
         }
@@ -602,17 +621,17 @@ impl<F: Files> Engine<F> {
         // it.
         self.carry_out_all(events)?;
         self.read_letters(events)?;
-        for id in self.carried.overdue(self.now) {
-            self.release(&id);
+        for name in self.carried.overdue(self.now) {
+            self.release(&name);
         }
         self.propose(events);
+        self.drive_change();
         self.send_due();
         self.advance(events)?;
         if let Some(snapshot) = self.arrived.take() {
             self.install(snapshot, events)?;
             self.advance(events)?;
         }
-        self.expire(events);
         let leads = self.leads_from().is_some_and(|at| at <= self.now);
         if leads != self.leads {
             self.leads = leads;
@@ -631,7 +650,7 @@ impl<F: Files> Engine<F> {
         let submitted = std::mem::take(&mut self.submitted);
         let (own, errands) = submitted
             .into_iter()
-            .partition::<Vec<_>, _>(|s| s.carried || votes && (alone || !s.boots));
+            .partition::<Vec<_>, _>(|s| s.sender.is_some() || votes && (alone || !s.boots));
         for errand in errands {
             self.errands.add(self.now, errand.id, errand.payload);
         }
@@ -639,18 +658,27 @@ impl<F: Files> Engine<F> {
         let results = self.call(|replica, now| replica.propose_batch(now, payloads));
         let results = results.unwrap_or_else(|error| vec![Err(error); own.len()]);
         for (submission, result) in own.into_iter().zip(results) {
-            let id = submission.id;
-            match result {
-                Ok(name) => {
-                    let carried = submission.carried;
-                    self.proposed.insert(name, Proposed { id, carried });
+            let Submission {
+                id,
+                payload,
+                sender,
+                ..
+            } = submission;
+            match (result, sender) {
+                (Ok(name), sender) => {
+                    let proposed = Proposed {
+                        id,
+                        payload,
+                        sender,
+                    };
+                    self.proposed.insert(name, proposed);
                 }
-                Err(_) if submission.carried => {
-                    if let Some(origin) = self.carried.forget(&id) {
+                (Err(_), Some(sender)) => {
+                    if let Some(origin) = self.carried.forget(&(sender, id)) {
                         self.answer(origin, id, Err(RelayRefusal::Busy));
                     }
                 }
-                Err(error) => {
+                (Err(error), None) => {
                     let open = self.open.remove(&id);
                     events.extend(open.map(|open| self.refusal(open.request, error)));
                 }
@@ -663,7 +691,7 @@ impl<F: Files> Engine<F> {
         let now = self.now;
         let late = self.open.iter().filter(|(_, open)| open.until <= now);
         for id in late.map(|(id, _)| *id).collect::<Vec<_>>() {
-            self.give_up(&id, events);
+            self.conclude(&id, None, events);
         }
         self.barriers.retain(|_, barrier| {
             let waits = barrier.until > now;
@@ -704,13 +732,16 @@ impl<F: Files> Engine<F> {
     /// Applies the slots that the replica read back from its records.
     fn replay(&mut self) -> Result<(), HaltReason> {
         let (actions, written) = (&mut self.actions, &mut self.written);
+        let elected = &mut self.elected;
         #[cfg(test)]
         let trail = &self.trail;
         let commits = std::iter::from_fn(|| {
-            let Some(Action::Commit { .. }) = actions.front() else {
-                return None;
-            };
-            let Some(Action::Commit { slot, entries }) = actions.pop_front() else {
+            let told = |action: &mut Action| matches!(action, Action::Reconfigured { .. });
+            if let Some(Action::Reconfigured { from, members, .. }) = actions.pop_front_if(told) {
+                *elected = Some(decided(from, &members));
+            }
+            let comes = |action: &mut Action| matches!(action, Action::Commit { .. });
+            let Some(Action::Commit { slot, entries }) = actions.pop_front_if(comes) else {
                 return None;
             };
             written.slots += 1;
@@ -718,7 +749,12 @@ impl<F: Files> Engine<F> {
             #[cfg(test)]
             trail.decided(slot, &entries);
             let proposals = entries.iter().map(|e| decode_proposal(slot, &e.payload));
-            Some(proposals.collect::<Result<_, _>>().map(|p| (slot, p)))
+            let voters = elected.take();
+            Some(
+                proposals
+                    .collect::<Result<_, _>>()
+                    .map(|p| (slot, voters, p)),
+            )
         });
         self.registry.replay(commits)?;
         #[cfg(test)]
@@ -727,7 +763,8 @@ impl<F: Files> Engine<F> {
     }
 
     /// Applies everything decided before now. The only voter waits for
-    /// nobody, so it need not wait for its timers either.
+    /// nobody, so it need not wait for its timers either. If it turns out
+    /// that others are about to vote, the rest needs them.
     fn settle(&mut self) -> Result<(), Failure> {
         let barrier = self
             .call(|replica, now| replica.read_barrier(now))
@@ -740,7 +777,8 @@ impl<F: Files> Engine<F> {
         self.barriers.insert(barrier, nobody);
         loop {
             self.advance(&mut Vec::new())?;
-            if self.barriers.is_empty() {
+            if self.barriers.is_empty() || !self.stays_alone() {
+                self.barriers.clear();
                 return Ok(());
             }
             // Without a timer nothing would ever happen again.
@@ -755,6 +793,13 @@ impl<F: Files> Engine<F> {
     fn is_alone(&self) -> bool {
         let members = self.replica.members();
         members.iter().all(|member| member.id == self.replica.id()) && !members.is_empty()
+    }
+
+    /// The same, now and in every slot known so far.
+    fn stays_alone(&self) -> bool {
+        let view = self.registry.view();
+        let change = view.and_then(|view| view.cluster.change.clone());
+        self.is_alone() && change.is_none_or(|change| change.effective.is_none())
     }
 
     fn carry_out_all(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
@@ -829,20 +874,24 @@ impl<F: Files> Engine<F> {
                     });
                 }
             }
+            Action::Committed { id, .. } if self.driving == Some(id) => self.driving = None,
             // The slot that holds a proposal tells its fate and comes before
-            // this. If it did not come, a snapshot took its place, and
-            // nobody here saw the outcome.
-            Action::Committed { id, .. } => match self.proposed.remove(&id) {
-                Some(Proposed { id, carried: true }) => {
-                    if let Some(origin) = self.carried.forget(&id) {
-                        self.answer(origin, id, Err(RelayRefusal::Unknown));
-                    }
+            // this. If it did not come, a snapshot took its place.
+            Action::Committed { id, .. } => {
+                if let Some(proposed) = self.proposed.remove(&id) {
+                    let settled = match self.fate(&proposed.payload) {
+                        Fate::Settled(settled) => Some(settled),
+                        Fate::Open | Fate::Lost => None,
+                    };
+                    self.settled(proposed, settled, events);
                 }
-                Some(Proposed { id, carried: false }) => self.give_up(&id, events),
-                None => {}
-            },
+            }
             Action::Dropped { id, .. } => {
                 self.proposed.remove(&id);
+                self.driving.take_if(|driving| *driving == id);
+            }
+            Action::Reconfigured { from, members, .. } => {
+                self.elected = Some(decided(from, &members));
             }
             Action::SnapshotNeeded { peer, through } => self.fetch(peer, Slot(through.0)),
             _ => {}
@@ -860,32 +909,57 @@ impl<F: Files> Engine<F> {
         self.trail.decided(slot, entries);
         let proposals = entries.iter().map(|e| decode_proposal(slot, &e.payload));
         let proposals = proposals.collect::<Result<Vec<_>, _>>()?;
+        let voters = self.elected.take();
         let applied = self
             .registry
-            .apply_slot(slot, &proposals)
+            .apply_decided(slot, voters.as_ref(), &proposals)
             .map_err(|error| error.halts(slot))?;
         #[cfg(test)]
         self.trail.applied(&self.registry);
         self.written.slots += 1;
         self.announce(applied.changed, events);
-        let decided = entries.iter().zip(proposals).zip(applied.outcomes);
-        for ((entry, Proposal { id, .. }), outcomes) in decided {
-            if let Some(origin) = self.carried.decide(&id, &entry.payload, slot) {
-                self.answer(origin, id, Ok(slot));
+        let decided = entries.iter().zip(proposals).zip(applied.settled);
+        for ((entry, proposal), settled) in decided {
+            let id = proposal.id;
+            if let Some(sender) = sender(&proposal) {
+                self.tell(&(sender, id), &entry.payload, settled.as_ref());
             }
             let completes = match self.take_proposed(entry) {
-                Some(proposed) => !proposed.carried,
+                Some(proposed) => proposed.sender.is_none(),
                 None => self.errands.complete(&id, &entry.payload),
             };
-            if completes && let Some(open) = self.open.remove(&id) {
-                events.push(RegistryEvent::Completed {
-                    request: open.request,
-                    slot,
-                    outcomes,
-                });
+            if completes {
+                self.conclude(&id, settled, events);
             }
         }
         Ok(())
+    }
+
+    /// Passes on what became of a proposal that this replica put to
+    /// consensus, or `None` if that cannot be found out.
+    fn settled(
+        &mut self,
+        proposed: Proposed,
+        settled: Option<Settled>,
+        events: &mut Vec<RegistryEvent>,
+    ) {
+        let Proposed {
+            id,
+            payload,
+            sender,
+        } = proposed;
+        match sender {
+            Some(sender) => self.tell(&(sender, id), &payload, settled.as_ref()),
+            None => self.conclude(&id, settled, events),
+        }
+    }
+
+    /// Answers the node that handed `payload` over, if one did.
+    fn tell(&mut self, name: &Name, payload: &Bytes, settled: Option<&Settled>) {
+        if let Some(origin) = self.carried.settle(name, payload) {
+            let slot = settled.map(|settled| settled.slot);
+            self.answer(origin, name.1, slot.ok_or(RelayRefusal::Unknown));
+        }
     }
 
     /// The record of `entry`, if this replica proposed it since it started.
@@ -1001,6 +1075,31 @@ fn follow_interval(registry: &Registry) -> u64 {
     view.map_or(u64::from(u32::MAX), |view| {
         view.cluster.settings.follow_interval_ms
     })
+}
+
+/// The node that `proposal` speaks for. Its own voter checked that.
+fn sender(proposal: &Proposal) -> Option<NodeId> {
+    match (proposal.from, proposal.commands.as_slice()) {
+        (Some(from), _) => Some(from.node),
+        (None, [Command::Boot { node, .. }]) => Some(*node),
+        (None, _) => None,
+    }
+}
+
+/// A number that the transfers of another process of this node do not use.
+fn first_read(seed: &[u8; 32]) -> u64 {
+    let digest = Sha256::digest(seed);
+    digest
+        .iter()
+        .take(8)
+        .fold(0, |n, byte| n << 8 | u64::from(*byte))
+}
+
+fn decided(from: quepaxa::Slot, members: &[quepaxa::NodeId]) -> Decided {
+    Decided {
+        voters: members.iter().map(|member| ReplicaId(member.0)).collect(),
+        from: Slot(from.0),
+    }
 }
 
 fn restore(state: &[u8]) -> Result<Registry, OpenError> {

@@ -7,6 +7,7 @@ use autobus_core::registry::{Applied, NodeState, Outcome, Rejected};
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, describes_node};
+use crate::record::Record;
 use crate::state::{Node, State, Token};
 
 /// The hash under which the registry knows the secret of a join token, as
@@ -123,6 +124,7 @@ impl State {
             up: false,
             boot: None,
             used_nonces: BTreeSet::new(),
+            record: Record::default(),
         };
         self.nodes.insert(node, admitted);
         changes.tokens = true;
