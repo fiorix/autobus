@@ -6,10 +6,9 @@
 //! through channels, so no lock is held across an await and the core is
 //! only ever touched by its own task.
 //!
-//! The loop reads the clocks again every time it wakes, before it hands
-//! anything to the core: the core dates commits and waits by the time it
-//! is given, and a reading from before the wait would be stale by as long
-//! as the loop slept.
+//! The core is given the machine's clocks and reads them itself whenever
+//! it dates something. The loop reads them too, for how long to sleep and
+//! for when a publish arrived.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,7 +28,7 @@ use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::core::{Core, Status};
+use crate::core::{Clock, Core, Status};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -86,7 +85,9 @@ pub struct Handle {
     calls: mpsc::Sender<Call>,
     shared: Arc<Shared>,
     wakeup: Wakeup,
-    clock: Clock,
+    clock: SystemClock,
+    // How long a publish may wait before it is admitted.
+    admission_budget: Duration,
 }
 
 impl Handle {
@@ -139,12 +140,17 @@ impl Backend for Handle {
         // The admission budget counts from here, not from when the loop
         // gets to the call.
         let arrived = self.clock.now();
+        let budget = self.admission_budget;
         async move {
             let (reply, outcome) = oneshot::channel();
-            // Nothing was handed over: the node is gone.
             let call = Call::Publish(publish, arrived, reply);
-            if calls.send(call).await.is_err() {
-                return Err(PublishError::ShardUnavailable);
+            // The wait for room in the queue is part of the wait for
+            // admission, and is bounded by the same budget.
+            match tokio::time::timeout(budget, calls.send(call)).await {
+                Ok(Ok(())) => {}
+                // Nothing was handed over: the node is gone.
+                Ok(Err(_)) => return Err(PublishError::ShardUnavailable),
+                Err(_) => return Err(PublishError::CapacityExhausted),
             }
             // Handed over and never answered: it may have been appended.
             outcome.await.unwrap_or(Err(PublishError::UnknownOutcome))
@@ -180,13 +186,14 @@ impl Backend for Handle {
     }
 }
 
-/// The local clocks the loop reads on behalf of the core.
+/// The clocks of this machine: a monotonic one that starts with the
+/// process, and the wall clock.
 #[derive(Clone, Copy, Debug)]
-pub struct Clock {
+pub struct SystemClock {
     origin: Instant,
 }
 
-impl Clock {
+impl SystemClock {
     /// A clock whose monotonic origin is now.
     pub fn start() -> Self {
         Self {
@@ -209,13 +216,23 @@ impl Clock {
     }
 }
 
+impl Clock for SystemClock {
+    fn now(&self) -> MonoTime {
+        SystemClock::now(self)
+    }
+
+    fn wall_ms(&self) -> u64 {
+        SystemClock::wall_ms(self)
+    }
+}
+
 /// The host loop of one node.
 pub struct Host<S, R> {
-    core: Core<S, R>,
+    core: Core<S, R, SystemClock>,
     calls: mpsc::Receiver<Call>,
     shared: Arc<Shared>,
     wakeup: Wakeup,
-    clock: Clock,
+    clock: SystemClock,
     info: ServerInfo,
     advertise: ConnectUrls,
 }
@@ -225,9 +242,9 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     /// node; `connect_urls` derives the client addresses of the cluster
     /// from each applied view.
     pub fn new(
-        core: Core<S, R>,
+        core: Core<S, R, SystemClock>,
         wakeup: Wakeup,
-        clock: Clock,
+        clock: SystemClock,
         info: ServerInfo,
         connect_urls: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
     ) -> (Self, Handle) {
@@ -243,6 +260,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             shared: Arc::clone(&shared),
             wakeup: wakeup.clone(),
             clock,
+            admission_budget: core.admission_budget(),
         };
         let host = Self {
             core,
@@ -260,19 +278,18 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     /// so its owner can close the store and the registry in order. What is
     /// still waiting for an answer then gets none: a publish is reported
     /// to its caller as an unknown outcome, a read as unavailable.
-    pub async fn run(mut self) -> Core<S, R> {
+    pub async fn run(mut self) -> Core<S, R, SystemClock> {
         let mut publishes: HashMap<u64, PublishReply> = HashMap::new();
         let mut reads: HashMap<u64, ReadReply> = HashMap::new();
         let mut next_id = 0_u64;
         let mut calls_open = true;
         let mut stop_passed_on = false;
         loop {
-            let (now, wall_ms) = (self.clock.now(), self.clock.wall_ms());
             if !stop_passed_on && self.shared.stopping.load(Ordering::Acquire) {
                 stop_passed_on = true;
-                self.core.stop(now);
+                self.core.stop();
             }
-            self.core.poll(now, wall_ms);
+            self.core.poll();
             for (token, result) in self.core.take_acks() {
                 if let Some(reply) = publishes.remove(&token) {
                     // The publisher may have gone away. The record stays.
@@ -297,28 +314,41 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 () = self.wakeup.0.notified() => {}
                 () = tokio::time::sleep(sleep) => {}
                 call = self.calls.recv(), if calls_open => {
-                    // The wait is over, and it may have been long.
-                    let (now, wall_ms) = (self.clock.now(), self.clock.wall_ms());
+                    // A stop may have been asked for while this call was on
+                    // its way out of the queue. It is honoured first: the
+                    // call is refused, not served by a node that was told
+                    // to stop.
+                    let stopping = self.shared.stopping.load(Ordering::Acquire);
                     match call {
+                        Some(Call::Publish(_, _, reply)) if stopping => {
+                            let _ = reply.send(Err(PublishError::ShardUnavailable));
+                        }
+                        Some(Call::Read(_, reply)) if stopping => {
+                            let _ = reply.send(Err(ReadError::Unavailable));
+                        }
+                        Some(Call::PublishInfo(_, reply)) if stopping => {
+                            let _ = reply.send(Err(PublishError::ShardUnavailable));
+                        }
                         Some(Call::Publish(publish, arrived, reply)) => {
                             // A publish that waited longer than the budget
                             // it was told is refused before a position is
                             // assigned. Once assigned it runs to its end.
-                            if now.saturating_since(arrived) > self.core.admission_budget() {
+                            let waited = self.clock.now().saturating_since(arrived);
+                            if waited > self.core.admission_budget() {
                                 let _ = reply.send(Err(PublishError::CapacityExhausted));
                             } else {
                                 next_id += 1;
                                 publishes.insert(next_id, reply);
-                                self.core.publish(now, wall_ms, next_id, publish);
+                                self.core.publish(next_id, publish);
                             }
                         }
                         Some(Call::Read(request, reply)) => {
                             next_id += 1;
                             reads.insert(next_id, reply);
-                            self.core.read(now, next_id, request);
+                            self.core.read(next_id, request);
                         }
                         Some(Call::PublishInfo(queue, reply)) => {
-                            let _ = reply.send(self.core.publish_info(now, &queue));
+                            let _ = reply.send(self.core.publish_info(&queue));
                         }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not

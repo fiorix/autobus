@@ -57,10 +57,17 @@ expect() {
     [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
 }
 
-# Runs a client command and returns its output only if it succeeded: a
-# pipeline would hide its exit status behind the last command's.
+# Runs a client command and prints its output only if it succeeded. Call it
+# in an assignment of its own, never in a pipeline or inside another
+# command's arguments: there its failure ends a subshell, and the script
+# would go on with whatever the rest of the line makes of no output.
 client() {
     "$BIN" "$@" 2> "$DIR/client.err" || fail "autobus $*: exit $?: $(cat "$DIR/client.err")"
+}
+
+# The lines of its argument on one line, each followed by a space.
+joined() {
+    printf '%s\n' "$1" | tr '\n' ' '
 }
 
 echo "== init"
@@ -76,20 +83,24 @@ export AUTOBUS_KEY="$DIR/admin.nk"
 
 echo "== publish and read"
 start
-client pub orders one > /dev/null
-client pub orders two > /dev/null
-expect "$(client read orders | tr '\n' ' ')" "one two " "first read"
-expect "$(client read invoices | wc -l)" 0 "another queue"
+OUT=$(client pub orders one)
+OUT=$(client pub orders two)
+OUT=$(client read orders)
+expect "$(joined "$OUT")" "one two " "first read"
+OUT=$(client read invoices)
+expect "$OUT" "" "another queue"
 
 echo "== graceful restart"
 stop TERM 0
 start
-expect "$(client read orders | tr '\n' ' ')" "one two " "read after a graceful restart"
-client pub orders three > /dev/null
-expect "$(client read orders --fail-on-gap | tr '\n' ' ')" "one two three " "read across epochs"
+OUT=$(client read orders)
+expect "$(joined "$OUT")" "one two " "read after a graceful restart"
+OUT=$(client pub orders three)
+OUT=$(client read orders --fail-on-gap)
+expect "$(joined "$OUT")" "one two three " "read across epochs"
 
 echo "== unclean restart"
-client pub orders four > /dev/null
+OUT=$(client pub orders four)
 stop KILL 137
 start
 # What survives a kill depends on what the store had flushed, so only
@@ -107,8 +118,9 @@ echo "$OUT" | tail -1 | grep -q '"gap":"loss"' || fail "the gap is not last: $OU
 code=0
 "$BIN" read orders --fail-on-gap > /dev/null 2>&1 || code=$?
 expect "$code" 6 "exit code of read --fail-on-gap"
-client pub orders five > /dev/null
-expect "$(client read orders | tr '\n' ' ')" "${RECORDS}five " "read past the gap"
+OUT=$(client pub orders five)
+OUT=$(client read orders)
+expect "$(joined "$OUT")" "${RECORDS}five " "read past the gap"
 
 echo "== stop"
 stop TERM 0

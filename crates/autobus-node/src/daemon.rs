@@ -22,11 +22,15 @@ use autobus_storage::StoreLock;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Config, Core, Status};
-use crate::host::{Clock, Host, Wakeup};
+use crate::host::{Host, SystemClock, Wakeup};
 
 const NODE_FILE: &str = "node.json";
 const NODE_KEY_FILE: &str = "node.key";
 const REGISTRY_DIR: &str = "registry";
+// The registry's own bounds on what a node says of itself. A request that
+// breaks them would be refused only after files were written.
+const MAX_URL: usize = 2_048;
+const MAX_ZONE: usize = 255;
 // The store's own mark of an initialised data directory.
 const STORE_ID_FILE: &str = "store.id";
 const NODE_FILE_FORMAT: u32 = 1;
@@ -143,8 +147,29 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, Error> {
-    std::path::absolute(path).map_err(|error| failed("resolve", path, error))
+// Where `path` really is: links and parent components are followed as far
+// as the path exists, so that two spellings of one place compare equal.
+// What does not exist yet is taken as written below the last directory
+// that does.
+fn resolved(path: &Path) -> Result<PathBuf, Error> {
+    let path = std::path::absolute(path).map_err(|error| failed("resolve", path, error))?;
+    let mut existing = path.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(real) => return Ok(rest.iter().rev().fold(real, |at, part| at.join(part))),
+            Err(_) => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(Error::usage(format!(
+                        "{} cannot be resolved",
+                        path.display()
+                    )));
+                };
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+        }
+    }
 }
 
 fn sync_dir(dir: &Path) -> Result<(), Error> {
@@ -193,13 +218,22 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
             options.shards
         )));
     }
-    if client_address(&options.advertise).is_none() {
+    if client_address(&options.advertise).is_none() || options.advertise.len() > MAX_URL {
         return Err(Error::usage(format!(
-            "advertise must be a ws:// or wss:// URL with a host, not {}",
+            "advertise must be a ws:// or wss:// URL with a host, at most {MAX_URL} bytes, not {}",
             options.advertise
         )));
     }
-    let key_out = absolute(&options.admin_key_out)?;
+    if options
+        .zone
+        .as_ref()
+        .is_some_and(|zone| zone.is_empty() || zone.len() > MAX_ZONE)
+    {
+        return Err(Error::usage(format!(
+            "a zone is between 1 and {MAX_ZONE} bytes"
+        )));
+    }
+    let key_out = resolved(&options.admin_key_out)?;
     if key_out.exists() {
         return Err(Error::usage(format!(
             "{} exists: the admin key is never written over a file",
@@ -210,7 +244,7 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     // created later.
     let owned = [Some(data), options.meta.as_ref()];
     for dir in owned.into_iter().flatten() {
-        if key_out.starts_with(absolute(dir)?) {
+        if key_out.starts_with(resolved(dir)?) {
             return Err(Error::usage(format!(
                 "{} is inside {}: the admin key belongs outside the node's directories",
                 key_out.display(),
@@ -307,20 +341,36 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
 // The client address a node advertises, as `host:port`.
 fn client_address(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split('/').next().filter(|host| !host.is_empty())?;
+    let authority = rest.split('/').next()?;
     let default_port = match scheme {
         "wss" => 443,
         "ws" => 80,
         _ => return None,
     };
-    let has_port = host
-        .rsplit_once(':')
-        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
-    Some(if has_port {
-        host.to_owned()
-    } else {
-        format!("{host}:{default_port}")
-    })
+    // A bracketed IPv6 address keeps its colons; anything after the
+    // bracket, or after the one colon of a name, must be a port.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (address, after) = bracketed.split_once(']')?;
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':')?),
+            };
+            (format!("[{address}]"), port)
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (authority.to_owned(), None),
+        },
+    };
+    if host.is_empty() || host == "[]" {
+        return None;
+    }
+    let port = match port {
+        Some(port) => port.parse::<u16>().ok()?,
+        None => default_port,
+    };
+    Some(format!("{host}:{port}"))
 }
 
 fn connect_urls(view: &RegistryView) -> Vec<String> {
@@ -383,7 +433,7 @@ pub async fn run(
     };
 
     let wakeup = Wakeup::default();
-    let clock = Clock::start();
+    let clock = SystemClock::start();
     let registry_dir = meta.join(REGISTRY_DIR);
     let registry = LocalRegistry::open(&registry_dir, wakeup.waker())
         .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
@@ -433,6 +483,23 @@ pub async fn run(
     // A registry that has applied less than that has lost history, and
     // with one voter there is nobody to catch up from: the node must not
     // propose anything on top of it.
+    // The store also remembers the last boot it began. A registry that
+    // does not know that boot, or shows an older one, has lost it, even
+    // if no marker of the store names a later slot.
+    let registered = view.nodes.get(&node_id).and_then(|known| known.boot);
+    if let Some(last) = store.startup().last_boot
+        && view.cluster.generations.last() == Some(&last.generation)
+        && registered.is_none_or(|slot| slot < last.boot_slot)
+    {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            format!(
+                "it does not hold the boot at slot {} that the store began",
+                last.boot_slot.0
+            ),
+        ));
+    }
     let recorded = store.startup().highest_slot;
     if recorded > view.applied {
         return Err(failed(
@@ -462,7 +529,7 @@ pub async fn run(
         max_payload: view.cluster.max_payload,
         connect_urls: connect_urls(&view),
     };
-    let core = Core::new(config, store, registry, clock.now());
+    let core = Core::new(config, store, registry, clock);
     let (host, handle) = Host::new(core, wakeup, clock, info, connect_urls);
     let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), ServerConfig::default())
         .await
@@ -505,9 +572,12 @@ pub async fn run(
         // the failure is reported: left behind it would hold the port with
         // nothing to serve.
         Err(error) => {
-            if tokio::time::timeout(EDGE_STOP_WAIT, &mut serving)
-                .await
-                .is_err()
+            // Unless the edge had already ended: its task is finished and
+            // must not be waited for again.
+            if edge.is_none()
+                && tokio::time::timeout(EDGE_STOP_WAIT, &mut serving)
+                    .await
+                    .is_err()
             {
                 serving.abort();
             }
@@ -581,5 +651,11 @@ mod tests {
         assert_eq!(address("ws://[::1]").as_deref(), Some("[::1]:80"));
         assert_eq!(address("http://n1"), None);
         assert_eq!(address("n1.example.com"), None);
+        // What follows the host must be a port.
+        assert_eq!(address("ws://localhost:bad"), None);
+        assert_eq!(address("ws://localhost:70000"), None);
+        assert_eq!(address("ws://[::1]bad"), None);
+        assert_eq!(address("ws://:7422"), None);
+        assert_eq!(address("ws://"), None);
     }
 }

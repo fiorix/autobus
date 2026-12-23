@@ -275,6 +275,33 @@ fn check(
     }
 }
 
+// Runs the node expecting it to refuse to start, and returns what it wrote
+// to stderr. A node that starts serving instead is killed and fails the
+// test, where waiting for it to exit would wait for ever.
+fn refused(data: &Path) -> String {
+    let mut child = Command::new(BIN)
+        .args(["run", "--data"])
+        .arg(data)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run starts");
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("the node can be waited for") {
+            let out = child.wait_with_output().expect("its output");
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(status.code(), Some(1), "{stderr}");
+            return stderr;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the node kept running where it should have refused to start");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // A port that was free a moment ago.
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -406,13 +433,49 @@ fn a_registry_that_ends_below_what_the_store_recorded_is_refused() {
     std::fs::remove_dir_all(&registry).expect("removed");
     std::fs::create_dir_all(&registry).expect("a directory");
     copy(&early, &registry);
-    let out = Command::new(BIN)
-        .args(["run", "--data"])
-        .arg(&data)
-        .output()
-        .expect("run runs");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("the store has recorded slot"), "{stderr}");
+    // Two checks see this rollback: the store began a boot the registry
+    // no longer holds, and its markers name slots the registry never
+    // applied. The first one to look refuses.
+    let stderr = refused(&data);
+    assert!(
+        stderr.contains("that the store began") || stderr.contains("the store has recorded slot"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and a free port"]
+fn a_registry_that_lost_the_boot_the_store_began_is_refused() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-boot-lost-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
+    let registry = data.join("registry");
+    let early = dir.join("registry-as-initialised");
+    std::fs::create_dir_all(&early).expect("a directory");
+    let copy = |from: &Path, to: &Path| {
+        for entry in std::fs::read_dir(from).expect("readable") {
+            let entry = entry.expect("an entry");
+            std::fs::copy(entry.path(), to.join(entry.file_name())).expect("copied");
+        }
+    };
+    copy(&registry, &early);
+
+    // One boot, killed before anything is stored or fenced: the store has
+    // begun a boot and no marker of it names a slot. The node is killed
+    // only once it answers a read, which it does not before its boot is
+    // through.
+    let node = Node::start(&data);
+    assert!(client.read_all().is_empty());
+    node.kill();
+
+    std::fs::remove_dir_all(&registry).expect("removed");
+    std::fs::create_dir_all(&registry).expect("a directory");
+    copy(&early, &registry);
+    // Nothing is proposed on the way: a second attempt finds the same.
+    for _ in 0..2 {
+        let stderr = refused(&data);
+        assert!(stderr.contains("that the store began"), "{stderr}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

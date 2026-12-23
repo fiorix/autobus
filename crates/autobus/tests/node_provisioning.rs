@@ -64,7 +64,11 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
     let data = dir.join("data");
     let key = dir.join("admin.nk");
     let inside = data.join("meta.ref");
-    let cases: [(&str, Vec<&str>, &Path); 4] = [
+    // The same reserved name, reached through a sibling directory.
+    fs::create_dir_all(dir.join("spare")).expect("a directory");
+    let aliased = dir.join("spare").join("..").join("data").join("meta.ref");
+    let long_zone = "z".repeat(256);
+    let cases: [(&str, Vec<&str>, &Path); 8] = [
         (
             "a replication the design does not have",
             vec!["--replication", "2"],
@@ -76,8 +80,20 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
             vec!["--advertise", "n1.example.com"],
             &key,
         ),
+        (
+            "a port that is no number",
+            vec!["--advertise", "ws://localhost:bad"],
+            &key,
+        ),
+        ("an empty zone", vec!["--zone", ""], &key),
+        (
+            "a zone too long for the registry",
+            vec!["--zone", &long_zone],
+            &key,
+        ),
         // A name the store itself uses later.
         ("an admin key inside the data directory", vec![], &inside),
+        ("the same place under another spelling", vec![], &aliased),
     ];
     for (what, extra, key_out) in cases {
         let out = init(&data, key_out, &extra);
