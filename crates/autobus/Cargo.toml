@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 autobus-core = { path = "../autobus-core" }
 autobus-nats = { path = "../autobus-nats" }
+autobus-node = { path = "../autobus-node" }
 base64 = "0.22"
 bytes = "1.12"
 clap = { version = "4", features = ["derive", "env"] }

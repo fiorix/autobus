@@ -64,6 +64,7 @@ version = "0.1.0"
 dependencies = [
  "autobus-core",
  "autobus-nats",
+ "autobus-node",
  "base64",
  "bytes",
  "clap",
@@ -104,6 +105,23 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "autobus-node"
+version = "0.1.0"
+dependencies = [
+ "autobus-core",
+ "autobus-nats",
+ "autobus-registry",
+ "autobus-shard",
+ "autobus-storage",
+ "bytes",
+ "getrandom 0.4.4",
+ "nkeys",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,985 @@
+//! The node on the registry state machine and the storage engine over its
+//! in-memory disk.
+//!
+//! The registry handle and the store here can be held back, refused or
+//! failed by a test, because the node's own mistakes hide between an event
+//! being submitted and its answer arriving.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use autobus_core::hash::shard_of;
+use autobus_core::id::{
+    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles,
+};
+use autobus_core::ingress::{
+    Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart,
+};
+use autobus_core::queue::QueueName;
+use autobus_core::registry::{
+    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, RegistryClient,
+    RegistryEvent, RegistryView, RequestId, Settings, SubmitError,
+};
+use autobus_core::store::{LocalStore, Started, Startup, StoreError, StoreEvent, StoreOp, Ticket};
+use autobus_core::time::MonoTime;
+use autobus_registry::{Registry, SCHEMA_VERSION};
+use autobus_shard::sequencer::Limits;
+use autobus_storage::{Memory, Store, Worker};
+use bytes::Bytes;
+
+use crate::{Config, Core, ReadId, Status};
+
+const GENERATION: GenerationId = GenerationId([0x47; 16]);
+const NODE: NodeId = NodeId(1);
+const ADMIN: ClientKey = ClientKey([9; 32]);
+const SHARDS: u32 = 4;
+const WALL: u64 = 1_800_000_000_000;
+
+// How a test has the registry answer its next submission.
+enum Answer {
+    Refuse,
+    Lose,
+}
+
+// What outlives a process, and what a test controls of the registry.
+#[derive(Default)]
+struct Durable {
+    registry: Registry,
+    log: Vec<(Command, Outcome)>,
+    // While set, submissions wait instead of applying.
+    hold: bool,
+    answer_next: Option<Answer>,
+    // The registry halts instead of applying anything further.
+    halt: bool,
+}
+
+// A registry handle that applies each submission when it is next polled,
+// as a single voter without a log would, unless a test holds it back.
+struct Handle {
+    durable: Rc<RefCell<Durable>>,
+    pending: VecDeque<(RequestId, Vec<Command>)>,
+    events: VecDeque<RegistryEvent>,
+    requests: u64,
+    boot: Option<Incarnation>,
+}
+
+impl Handle {
+    fn apply(&mut self, request: RequestId, commands: Vec<Command>) {
+        let booting = matches!(commands[..], [Command::Boot { .. }]);
+        let proposal = Proposal {
+            version: SCHEMA_VERSION,
+            from: if booting { None } else { self.boot },
+            commands: commands.clone(),
+        };
+        let mut durable = self.durable.borrow_mut();
+        let slot = durable.registry.next_slot();
+        let entry = durable.registry.apply(slot, &proposal).expect("in order");
+        if let [Ok(Applied::Boot { incarnation })] = entry.outcomes[..] {
+            self.boot = Some(incarnation);
+        }
+        durable
+            .log
+            .extend(commands.into_iter().zip(entry.outcomes.iter().cloned()));
+        self.events.push_back(RegistryEvent::Applied {
+            view: durable.registry.view().expect("bootstrapped"),
+            changed: entry.changed,
+        });
+        self.events.push_back(RegistryEvent::Completed {
+            request,
+            slot,
+            outcomes: entry.outcomes,
+        });
+    }
+}
+
+impl RegistryClient for Handle {
+    fn view(&self) -> Arc<RegistryView> {
+        self.durable.borrow().registry.view().expect("bootstrapped")
+    }
+
+    fn submit(&mut self, commands: Vec<Command>) -> RequestId {
+        self.requests += 1;
+        let request = RequestId(self.requests);
+        let answer = self.durable.borrow_mut().answer_next.take();
+        match answer {
+            Some(Answer::Refuse) => self.events.push_back(RegistryEvent::Refused {
+                request,
+                reason: SubmitError::Busy,
+            }),
+            Some(Answer::Lose) => self.events.push_back(RegistryEvent::Unknown { request }),
+            None => self.pending.push_back((request, commands)),
+        }
+        request
+    }
+
+    fn read_barrier(&mut self, _now: MonoTime) -> RequestId {
+        self.requests += 1;
+        RequestId(self.requests)
+    }
+
+    fn poll(&mut self) -> Option<RegistryEvent> {
+        if self.durable.borrow().halt {
+            self.durable.borrow_mut().halt = false;
+            self.pending.clear();
+            return Some(RegistryEvent::Halted(HaltReason::Storage));
+        }
+        if !self.durable.borrow().hold {
+            while let Some((request, commands)) = self.pending.pop_front() {
+                self.apply(request, commands);
+            }
+        }
+        self.events.pop_front()
+    }
+}
+
+// The engine with its workers run whenever it has nothing to report, so
+// IO completes as soon as it is asked for, unless a test holds it.
+struct Stepped {
+    store: Store,
+    // An event the store reports next.
+    inject: Option<StoreEvent>,
+    // While set, no IO completes.
+    hold: bool,
+    // The shutdown ends in an error instead of a clean close.
+    fail_shutdown: bool,
+    // IO stops completing from the moment a shutdown is asked for.
+    hold_at_shutdown: bool,
+    shutdown: Option<Ticket>,
+    // How often a shutdown was asked for.
+    shutdowns: u32,
+}
+
+impl Stepped {
+    fn new(store: Store) -> Self {
+        Self {
+            store,
+            inject: None,
+            hold: false,
+            fail_shutdown: false,
+            hold_at_shutdown: false,
+            shutdown: None,
+            shutdowns: 0,
+        }
+    }
+}
+
+impl LocalStore for Stepped {
+    fn startup(&self) -> &Startup {
+        self.store.startup()
+    }
+
+    fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started, StoreError> {
+        let closing = matches!(op, StoreOp::Shutdown);
+        let started = self.store.submit(op, now)?;
+        if closing {
+            self.shutdowns += 1;
+            self.hold |= self.hold_at_shutdown;
+            match &started {
+                Started::Pending(ticket) => self.shutdown = Some(*ticket),
+                Started::Ready(_) if self.fail_shutdown => return Err(StoreError::Io),
+                Started::Ready(_) => {}
+            }
+        }
+        Ok(started)
+    }
+
+    fn poll(&mut self) -> Option<StoreEvent> {
+        if let Some(event) = self.inject.take() {
+            return Some(event);
+        }
+        loop {
+            if let Some(event) = self.store.poll() {
+                return Some(match event {
+                    StoreEvent::Complete { ticket, .. }
+                        if self.fail_shutdown && self.shutdown == Some(ticket) =>
+                    {
+                        StoreEvent::Complete {
+                            ticket,
+                            result: Err(StoreError::Io),
+                        }
+                    }
+                    other => other,
+                });
+            }
+            if self.hold {
+                return None;
+            }
+            let stepped = self.store.step(Worker::Flusher)
+                || self.store.step(Worker::Cold(0))
+                || self.store.step(Worker::Cold(1));
+            if !stepped {
+                return None;
+            }
+        }
+    }
+
+    fn advance(&mut self, now: MonoTime, registry_ms: u64) {
+        self.store.advance(now, registry_ms);
+    }
+}
+
+fn storage_config() -> autobus_storage::Config {
+    autobus_storage::Config {
+        shards: SHARDS,
+        max_payload: 512,
+        buffer_bytes: 8192,
+        tail_bytes: 0,
+        segment_bytes: 4096,
+        partition_bytes: 8192,
+        index_bytes: 32768,
+        allocation_step: 4096,
+        ..autobus_storage::Config::default()
+    }
+}
+
+type Acked = Result<(u32, u64, bool), PublishError>;
+
+fn brief(result: &Result<PublishAck, PublishError>) -> Acked {
+    result
+        .as_ref()
+        .map(|ack| {
+            (
+                ack.position.epoch().get(),
+                ack.position.offset().get(),
+                ack.duplicate,
+            )
+        })
+        .map_err(|error| *error)
+}
+
+// One machine: a disk, a registry and at most one running process.
+struct Machine {
+    disk: Memory,
+    durable: Rc<RefCell<Durable>>,
+    core: Option<Core<Stepped, Handle>>,
+    starts: u8,
+    now: MonoTime,
+}
+
+impl Machine {
+    // A new cluster of one node, initialised and not started.
+    fn created() -> Self {
+        let durable = Rc::new(RefCell::new(Durable::default()));
+        let bootstrap = Bootstrap {
+            cluster_id: ClusterId([0xc1; 16]),
+            generation: GENERATION,
+            cluster_version: 1,
+            shard_count: SHARDS,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings {
+                replication: 1,
+                ..Settings::default()
+            },
+            node_key: NodeKey([1; 32]),
+            url: "https://node-1.test".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            admin_key: ADMIN,
+        };
+        let proposal = Proposal {
+            version: SCHEMA_VERSION,
+            from: None,
+            commands: vec![Command::Bootstrap(Box::new(bootstrap))],
+        };
+        let entry = durable
+            .borrow_mut()
+            .registry
+            .apply(autobus_core::id::Slot(0), &proposal)
+            .expect("in order");
+        assert!(entry.outcomes[0].is_ok(), "{:?}", entry.outcomes);
+        Self {
+            disk: Memory::default(),
+            durable,
+            core: None,
+            starts: 0,
+            now: MonoTime::ZERO,
+        }
+    }
+
+    // The same, started once.
+    fn init() -> Self {
+        let mut machine = Self::created();
+        machine.start();
+        machine
+    }
+
+    fn start(&mut self) {
+        assert!(self.core.is_none(), "one process at a time");
+        self.starts += 1;
+        let store = Stepped::new(self.disk.open(storage_config()).expect("opens"));
+        let handle = Handle {
+            durable: Rc::clone(&self.durable),
+            pending: VecDeque::new(),
+            events: VecDeque::new(),
+            requests: 0,
+            boot: None,
+        };
+        let config = Config {
+            node: NODE,
+            nonce: [self.starts; 16],
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+            limits: Limits::default(),
+            admission_budget_ms: 100,
+            shutdown_seal_grace_ms: 5_000,
+        };
+        self.core = Some(Core::new(config, store, handle, self.now));
+        self.poll();
+    }
+
+    fn core(&mut self) -> &mut Core<Stepped, Handle> {
+        self.core.as_mut().expect("a running process")
+    }
+
+    fn store(&mut self) -> &mut Stepped {
+        self.core().store_mut()
+    }
+
+    fn poll(&mut self) {
+        let now = self.now;
+        self.core().poll(now, WALL);
+    }
+
+    fn pass(&mut self, ms: u64) {
+        self.now = self.now + Duration::from_millis(ms);
+        self.poll();
+    }
+
+    // A graceful stop, to the end.
+    fn stop(&mut self) {
+        let now = self.now;
+        self.core().stop(now);
+        self.poll();
+        assert_eq!(self.core().status(), Status::Stopped);
+        drop(self.core.take().expect("running").into_store());
+    }
+
+    // The process dies and the disk loses what was not synced.
+    fn crash(&mut self) {
+        drop(self.core.take().expect("running").into_store());
+        self.disk.crash();
+    }
+
+    // Hands a publish to the node and reports nothing.
+    fn submit(&mut self, token: u64, queue: &str, msg_id: Option<&str>) {
+        let now = self.now;
+        self.core().publish(
+            now,
+            WALL,
+            token,
+            Publish {
+                queue: QueueName::new(queue).expect("valid"),
+                msg_id: msg_id.map(|id| Bytes::copy_from_slice(id.as_bytes())),
+                headers: Bytes::new(),
+                payload: Bytes::from(format!("payload-{token}")),
+                expected_generation: None,
+                min_dedup_ms: None,
+            },
+        );
+    }
+
+    // Outcomes since the last call.
+    fn acks(&mut self) -> Vec<(u64, Acked)> {
+        self.core()
+            .take_acks()
+            .iter()
+            .map(|(token, result)| (*token, brief(result)))
+            .collect()
+    }
+
+    // Publishes and expects exactly this publish to be answered.
+    fn publish(&mut self, token: u64, queue: &str, msg_id: Option<&str>) -> Acked {
+        self.submit(token, queue, msg_id);
+        self.poll();
+        let acks = self.acks();
+        let [(acked, result)] = &acks[..] else {
+            panic!("expected one outcome for {token}, got {acks:?}");
+        };
+        assert_eq!(*acked, token);
+        *result
+    }
+
+    fn flush(&mut self) {
+        let now = self.now;
+        self.store()
+            .submit(StoreOp::Flush, now)
+            .expect("flush accepted");
+        self.poll();
+    }
+
+    // Starts a read under `id` and returns what has finished.
+    fn read_as(
+        &mut self,
+        id: ReadId,
+        queue: &str,
+        wait_ms: u64,
+    ) -> Vec<(ReadId, Result<ReadBatch, ReadError>)> {
+        let now = self.now;
+        self.core().read(
+            now,
+            id,
+            ReadRequest {
+                queue: QueueName::new(queue).expect("valid"),
+                start: ReadStart::Oldest,
+                max_items: 1_000,
+                max_bytes: 1 << 20,
+                wait_ms,
+            },
+        );
+        self.poll();
+        self.core().take_reads()
+    }
+
+    fn read(&mut self, queue: &str, wait_ms: u64) -> Option<ReadBatch> {
+        let mut reads = self.read_as(7, queue, wait_ms);
+        assert!(reads.len() <= 1, "{reads:?}");
+        reads.pop().map(|(id, result)| {
+            assert_eq!(id, 7);
+            result.expect("batch")
+        })
+    }
+
+    fn finished(&mut self) -> Option<ReadBatch> {
+        let mut reads = self.core().take_reads();
+        assert!(reads.len() <= 1, "{reads:?}");
+        reads.pop().map(|(_, result)| result.expect("batch"))
+    }
+
+    fn commands(&self) -> Vec<&'static str> {
+        self.durable
+            .borrow()
+            .log
+            .iter()
+            .map(|(command, outcome)| {
+                assert!(outcome.is_ok(), "{outcome:?} for {command:?}");
+                match command {
+                    Command::Tick { .. } => "Tick",
+                    Command::Boot { .. } => "Boot",
+                    Command::Down { .. } => "Down",
+                    Command::Reseat { .. } => "Reseat",
+                    Command::SealClean { .. } => "SealClean",
+                    Command::Decided { .. } => "Decided",
+                    Command::StopSequencer { .. } => "StopSequencer",
+                    Command::Recovered { .. } => "Recovered",
+                    _ => "other",
+                }
+            })
+            .collect()
+    }
+}
+
+fn delivered(batch: &ReadBatch) -> Vec<String> {
+    batch
+        .items
+        .iter()
+        .map(|item| match item {
+            ReadItem::Record(record) => {
+                let position = record.position();
+                format!("{}:{}", position.epoch(), position.offset())
+            }
+            ReadItem::Gap(gap) => {
+                format!(
+                    "gap>{}",
+                    &gap.next_after.to_string()[GenerationId::TEXT_LEN + 1..]
+                )
+            }
+        })
+        .collect()
+}
+
+fn queue(name: &str) -> QueueName {
+    QueueName::new(name).expect("valid")
+}
+
+#[test]
+fn a_node_boots_publishes_and_reads() {
+    let mut machine = Machine::init();
+    assert_eq!(machine.core().status(), Status::Running);
+    assert!(machine.core().is_ready());
+    assert_eq!(machine.core().permissions(&ADMIN), Permissions::ALL);
+    assert_eq!(
+        machine.core().permissions(&ClientKey([0; 32])),
+        Permissions::NONE
+    );
+
+    assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
+    assert_eq!(machine.publish(2, "orders", Some("m2")), Ok((1, 2, false)));
+    assert_eq!(machine.publish(3, "orders", Some("m2")), Ok((1, 2, true)));
+    let batch = machine.read("orders", 0).expect("a batch");
+    assert_eq!(delivered(&batch), ["1:1", "1:2"]);
+    assert_eq!(
+        delivered(&machine.read("invoices", 0).expect("a batch")),
+        Vec::<String>::new()
+    );
+
+    let now = machine.now;
+    let info = machine
+        .core()
+        .publish_info(now, &queue("orders"))
+        .expect("info");
+    assert_eq!(info.generation, GENERATION);
+    assert_eq!(info.epoch.map(|epoch| epoch.get()), Some(1));
+    assert!(info.ready && info.id_ready);
+    assert_eq!(info.dedup_window_ms, 120_000);
+    assert_eq!(machine.commands(), ["Boot"]);
+}
+
+#[test]
+fn registry_time_follows_the_local_clock_one_tick_per_base() {
+    let mut machine = Machine::init();
+    assert_eq!(machine.core().view().time_ms, 0);
+    machine.pass(999);
+    assert_eq!(machine.core().view().time_ms, 0);
+    machine.pass(1);
+    assert_eq!(machine.core().view().time_ms, 1_000);
+    // Polling again without time passing proposes nothing more.
+    machine.poll();
+    machine.pass(2_500);
+    assert_eq!(machine.core().view().time_ms, 3_500);
+    assert_eq!(machine.commands(), ["Boot", "Tick", "Tick"]);
+    assert_eq!(
+        machine.core().next_deadline(),
+        Some(MonoTime::from_millis(4_500))
+    );
+}
+
+#[test]
+fn a_graceful_stop_and_restart_loses_nothing() {
+    let mut machine = Machine::init();
+    for token in 1..=3 {
+        machine
+            .publish(token, "orders", None)
+            .expect("acknowledged");
+    }
+    machine.stop();
+    // One clean handoff per shard, the idle ones included.
+    assert_eq!(
+        machine.commands(),
+        [
+            "Boot",
+            "Down",
+            "SealClean",
+            "SealClean",
+            "SealClean",
+            "SealClean"
+        ]
+    );
+
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Running);
+    assert!(machine.store().startup().clean_shutdown);
+    assert_eq!(machine.publish(4, "orders", None), Ok((2, 1, false)));
+    let batch = machine.read("orders", 0).expect("a batch");
+    assert_eq!(delivered(&batch), ["1:1", "1:2", "1:3", "2:1"]);
+    assert_eq!(machine.commands().len(), 7, "{:?}", machine.commands());
+}
+
+#[test]
+fn an_unclean_restart_reports_what_was_lost() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.publish(2, "orders", None).expect("acknowledged");
+    machine.flush();
+    // Acknowledged from memory, never flushed.
+    machine.publish(3, "orders", None).expect("acknowledged");
+    machine.crash();
+
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Running);
+    let commands = machine.commands();
+    let count = |name: &str| commands.iter().filter(|c| **c == name).count();
+    assert_eq!(count("SealClean"), 3, "{commands:?}");
+    assert_eq!(count("Decided"), 1, "{commands:?}");
+    assert_eq!(count("StopSequencer"), 1, "{commands:?}");
+    assert_eq!(count("Recovered"), 1, "{commands:?}");
+    let view = Arc::clone(machine.core().view());
+    for shard in &view.shards {
+        let phases: Vec<Phase> = shard.epochs.iter().map(|epoch| epoch.phase).collect();
+        assert_eq!(phases, [Phase::Recovered, Phase::Open]);
+    }
+
+    let batch = machine.read("orders", 0).expect("a batch");
+    assert_eq!(delivered(&batch), ["1:1", "1:2", "gap>1:end"]);
+    assert_eq!(machine.publish(4, "orders", None), Ok((2, 1, false)));
+    // Message IDs wait a full window after the loss, and a publisher that
+    // asks first is told so.
+    let now = machine.now;
+    let info = machine.core().publish_info(now, &queue("orders"));
+    assert!(!info.expect("info").id_ready);
+    assert_eq!(
+        machine.publish(5, "orders", Some("m5")),
+        Err(PublishError::IdNotReady)
+    );
+    machine.pass(120_000);
+    let now = machine.now;
+    let info = machine.core().publish_info(now, &queue("orders"));
+    assert!(info.expect("info").id_ready);
+    assert_eq!(machine.publish(6, "orders", Some("m5")), Ok((2, 2, false)));
+    let batch = machine.read("orders", 0).expect("a batch");
+    assert_eq!(delivered(&batch), ["1:1", "1:2", "gap>1:end", "2:1", "2:2"]);
+}
+
+#[test]
+fn what_a_publisher_is_told_about_message_ids_is_what_admission_does() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.stop();
+    // A clean restart: nothing is unrecovered and no loss is on record.
+    // The sequencer still waits out a window for the history it could not
+    // load, and the node says so instead of guessing from the registry.
+    machine.start();
+    let now = machine.now;
+    let info = machine
+        .core()
+        .publish_info(now, &queue("orders"))
+        .expect("info");
+    assert!(info.ready && !info.id_ready);
+    assert_eq!(
+        machine.publish(2, "orders", Some("m")),
+        Err(PublishError::IdNotReady)
+    );
+}
+
+#[test]
+fn a_message_id_window_runs_from_the_time_its_commit_was_given() {
+    let mut machine = Machine::init();
+    // The node was last run at time zero and the publish arrives 40 ms
+    // later, as it does when a host has slept in between. The commit is
+    // dated by the time given with the publish, not by the last run.
+    machine.now = MonoTime::from_millis(40);
+    assert_eq!(machine.publish(1, "orders", Some("m")), Ok((1, 1, false)));
+    // 119,970 ms after the commit, and 120,010 ms after the node was last
+    // run before it: still inside the window.
+    machine.now = MonoTime::from_millis(120_010);
+    machine.poll();
+    assert_eq!(machine.publish(2, "orders", Some("m")), Ok((1, 1, true)));
+    machine.now = MonoTime::from_millis(120_040);
+    machine.poll();
+    assert_eq!(machine.publish(3, "orders", Some("m")), Ok((1, 2, false)));
+}
+
+#[test]
+fn a_read_that_waits_returns_on_its_queue_or_at_its_deadline() {
+    let mut machine = Machine::init();
+    // The two queues share a shard, so the traffic of one wakes a read of
+    // the other.
+    let shard = |name: &str| shard_of(&queue(name), SHARDS);
+    assert_eq!(shard("orders"), shard("abc"));
+    // Nothing to read yet: the read stays.
+    assert!(machine.read_as(21, "orders", 5_000).is_empty());
+    // Traffic on the other queue does not end it.
+    machine.publish(1, "abc", None).expect("acknowledged");
+    assert!(machine.core().take_reads().is_empty());
+    // A record of its own queue does, and it is that record under the id
+    // of that read.
+    assert_eq!(machine.publish(2, "orders", None), Ok((1, 2, false)));
+    let reads = machine.core().take_reads();
+    let [(id, Ok(batch))] = &reads[..] else {
+        panic!("expected one batch, got {reads:?}");
+    };
+    assert_eq!(*id, 21);
+    let [ReadItem::Record(record)] = &batch.items[..] else {
+        panic!("expected one record, got {batch:?}");
+    };
+    assert_eq!(record.queue(), &queue("orders"));
+    assert_eq!(record.payload(), &Bytes::from_static(b"payload-2"));
+    assert_eq!(record.position().offset().get(), 2);
+
+    // An idle wait ends at its deadline with an empty batch.
+    assert!(machine.read("quiet", 5_000).is_none());
+    machine.pass(4_999);
+    assert!(machine.finished().is_none());
+    machine.pass(1);
+    let batch = machine.finished().expect("a batch");
+    assert!(batch.items.is_empty());
+}
+
+#[test]
+fn a_read_that_waits_is_not_ended_by_others_appending() {
+    let mut machine = Machine::init();
+    assert!(machine.read_as(21, "orders", 30_000).is_empty());
+    // More appends on the shard than one batch may take pages. Each one
+    // wakes the read, which finds nothing of its own.
+    for token in 1..=70 {
+        machine.publish(token, "abc", None).expect("acknowledged");
+        assert!(
+            machine.core().take_reads().is_empty(),
+            "ended after {token} unrelated records"
+        );
+    }
+    assert_eq!(machine.publish(71, "orders", None), Ok((1, 71, false)));
+    let reads = machine.core().take_reads();
+    let [(21, Ok(batch))] = &reads[..] else {
+        panic!("expected one batch, got {reads:?}");
+    };
+    assert_eq!(delivered(batch), ["1:71"]);
+}
+
+#[test]
+fn a_reseat_onto_the_same_process_leaves_the_shard_writable() {
+    let mut machine = Machine::init();
+    // The store is slow: the first store of the epoch does not complete.
+    machine.store().hold = true;
+    machine.submit(1, "orders", None);
+    machine.poll();
+    assert!(machine.acks().is_empty());
+    // Past the store timeout the sequencer asks for a new epoch. With one
+    // node the registry places it on the same process.
+    machine.pass(3_001);
+    assert!(
+        machine.commands().contains(&"Reseat"),
+        "{:?}",
+        machine.commands()
+    );
+    // The disk catches up.
+    machine.store().hold = false;
+    machine.pass(1_000);
+    machine.pass(1_000);
+    // The publish that was outstanding is answered exactly once.
+    let acks = machine.acks();
+    assert_eq!(acks.len(), 1, "{acks:?}");
+    assert_eq!(acks[0].0, 1);
+    // And the successor epoch has a sequencer here: a new publish commits
+    // in it without a restart.
+    let view = Arc::clone(machine.core().view());
+    let shard = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .expect("shard");
+    assert_eq!(shard.epochs.len(), 2);
+    assert_eq!(machine.publish(2, "orders", None), Ok((2, 1, false)));
+}
+
+#[test]
+fn a_stop_during_boot_is_carried_out_once_the_boot_is_through() {
+    let mut machine = Machine::created();
+    // The registry is slow to apply the boot.
+    machine.durable.borrow_mut().hold = true;
+    machine.start();
+    assert_eq!(machine.core().status(), Status::Booting);
+    let now = machine.now;
+    machine.core().stop(now);
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Booting);
+    assert!(!machine.core().is_ready());
+    // The boot applies. The node takes it back in order and never serves.
+    machine.durable.borrow_mut().hold = false;
+    for _ in 0..4 {
+        machine.poll();
+        assert!(!machine.core().is_ready());
+    }
+    assert_eq!(machine.core().status(), Status::Stopped);
+    assert_eq!(machine.commands()[..2], ["Boot", "Down"]);
+    assert!(machine.acks().is_empty());
+}
+
+#[test]
+fn a_boot_that_is_refused_or_lost_is_asked_again() {
+    for answer in [Answer::Refuse, Answer::Lose] {
+        let mut machine = Machine::created();
+        machine.durable.borrow_mut().answer_next = Some(answer);
+        machine.start();
+        assert_eq!(machine.core().status(), Status::Booting);
+        // Something is due, so a host comes back.
+        assert_eq!(
+            machine.core().next_deadline(),
+            Some(MonoTime::from_millis(1_000))
+        );
+        machine.pass(999);
+        assert_eq!(machine.core().status(), Status::Booting);
+        machine.pass(1);
+        assert_eq!(machine.core().status(), Status::Running);
+        assert_eq!(machine.commands(), ["Boot"]);
+    }
+    // With a stop already asked for there is nothing to retry for.
+    let mut machine = Machine::created();
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse);
+    machine.durable.borrow_mut().hold = true;
+    machine.start();
+    let now = machine.now;
+    machine.core().stop(now);
+    assert_eq!(machine.core().status(), Status::Stopped);
+}
+
+#[test]
+fn the_store_stays_open_until_the_stop_is_applied_and_its_seals_answered() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    // The registry is slow to apply the stop.
+    machine.durable.borrow_mut().hold = true;
+    let now = machine.now;
+    machine.core().stop(now);
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Stopping);
+    assert!(!machine.core().is_ready());
+    assert_eq!(
+        machine.store().shutdowns,
+        0,
+        "closed before the stop applied"
+    );
+    machine.pass(10_000);
+    assert_eq!(machine.store().shutdowns, 0);
+    // It applies: the epochs are sealed while the store is still open,
+    // and only then does it close.
+    machine.durable.borrow_mut().hold = false;
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Stopped);
+    assert_eq!(machine.store().shutdowns, 1);
+    assert_eq!(
+        machine.commands(),
+        [
+            "Boot",
+            "Down",
+            "SealClean",
+            "SealClean",
+            "SealClean",
+            "SealClean"
+        ]
+    );
+    drop(machine.core.take().expect("running").into_store());
+    machine.start();
+    assert!(machine.store().startup().clean_shutdown);
+}
+
+#[test]
+fn a_stop_whose_report_is_refused_still_closes_the_store() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse);
+    let now = machine.now;
+    machine.core().stop(now);
+    machine.poll();
+    // Nothing is unresolved, since the stop never applied: no wait.
+    assert_eq!(machine.core().status(), Status::Stopped);
+    assert_eq!(machine.commands(), ["Boot"]);
+}
+
+#[test]
+fn a_shutdown_that_fails_is_not_a_clean_stop() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.store().fail_shutdown = true;
+    let now = machine.now;
+    machine.core().stop(now);
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+}
+
+#[test]
+fn nothing_is_committed_or_acknowledged_after_a_halt() {
+    let mut machine = Machine::init();
+    // The two queues are on different shards.
+    let shard = |name: &str| shard_of(&queue(name), SHARDS);
+    assert_ne!(shard("orders"), shard("invoices"));
+    machine.publish(1, "invoices", None).expect("acknowledged");
+    machine.flush();
+    // The first publish of another shard, whose store waits for its open
+    // marker, and a read whose page is still out.
+    machine.store().hold = true;
+    machine.submit(2, "orders", None);
+    assert!(machine.read_as(31, "invoices", 0).is_empty());
+    machine.poll();
+    assert!(machine.acks().is_empty());
+    // The store halts, and then its pending work completes all the same.
+    machine.store().inject = Some(StoreEvent::Halted);
+    machine.store().hold = false;
+    machine.poll();
+    machine.pass(1_000);
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+    assert!(!machine.core().is_ready());
+    // The publish gets no outcome from the node, least of all a success.
+    assert!(machine.acks().is_empty());
+    // The read is answered, as unavailable.
+    let reads = machine.core().take_reads();
+    assert!(
+        matches!(&reads[..], [(31, Err(ReadError::Unavailable))]),
+        "{reads:?}"
+    );
+    assert_eq!(machine.core().next_deadline(), None);
+    // What arrives later is refused.
+    machine.submit(3, "orders", None);
+    assert_eq!(machine.acks(), [(3, Err(PublishError::ShardUnavailable))]);
+}
+
+#[test]
+fn a_halt_is_not_turned_into_a_clean_stop() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    // The stop runs up to the shutdown of the store, which is slow.
+    machine.store().hold_at_shutdown = true;
+    let now = machine.now;
+    machine.core().stop(now);
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Stopping);
+    assert_eq!(machine.store().shutdowns, 1);
+    // The registry halts, and then the shutdown completes cleanly.
+    machine.durable.borrow_mut().halt = true;
+    machine.store().hold = false;
+    machine.poll();
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+}
+
+#[test]
+fn a_failed_flush_stops_the_node() {
+    let mut machine = Machine::init();
+    assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
+    let view = Arc::clone(machine.core().view());
+    let key = view.shards[0].current.expect("an epoch");
+    machine.store().inject = Some(StoreEvent::Fault {
+        key,
+        last_durable: autobus_core::id::Offset::ZERO,
+        error: StoreError::Io,
+    });
+    machine.poll();
+    // With one member nobody can take the epoch over. Left open it would
+    // keep a committed tail that can never be read.
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+}
+
+#[test]
+fn a_read_waiting_for_its_page_does_not_keep_the_host_awake() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.flush();
+    machine.pass(10);
+    // A read that does not wait, whose page comes from disk and is slow.
+    machine.store().hold = true;
+    assert!(machine.read_as(41, "orders", 0).is_empty());
+    let now = machine.now;
+    let next = machine.core().next_deadline();
+    assert!(next.is_none_or(|due| due > now), "{next:?} at {now:?}");
+    machine.store().hold = false;
+    machine.poll();
+    let reads = machine.core().take_reads();
+    assert!(matches!(&reads[..], [(41, Ok(_))]), "{reads:?}");
+}
+
+#[test]
+fn a_stop_answers_unfinished_reads_as_unavailable() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.flush();
+    // One read with a page still out and one waiting for more.
+    machine.store().hold = true;
+    assert!(machine.read_as(51, "orders", 0).is_empty());
+    assert!(machine.read_as(52, "quiet", 30_000).is_empty());
+    let now = machine.now;
+    machine.core().stop(now);
+    let mut reads = machine.core().take_reads();
+    reads.sort_by_key(|(id, _)| *id);
+    assert!(
+        matches!(
+            &reads[..],
+            [
+                (51, Err(ReadError::Unavailable)),
+                (52, Err(ReadError::Unavailable))
+            ]
+        ),
+        "{reads:?}"
+    );
+}

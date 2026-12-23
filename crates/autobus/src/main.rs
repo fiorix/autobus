@@ -1,5 +1,7 @@
-//! The `autobus` binary: client commands (`pub`, `read`).
+//! The `autobus` binary: the node (`init`, `run`) and client commands
+//! (`pub`, `read`).
 
+mod cmd_node;
 mod cmd_pub;
 mod cmd_read;
 mod cursor_file;
@@ -85,6 +87,10 @@ pub struct GlobalOpts {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Create a new cluster of one node in an empty data directory.
+    Init(cmd_node::InitArgs),
+    /// Run an initialised node until it is told to stop.
+    Run(cmd_node::RunArgs),
     /// Publish one record or stream delimited records to a queue.
     Pub(cmd_pub::PubArgs),
     /// Read records and gaps from a queue using verified batches.
@@ -171,6 +177,8 @@ fn main() -> ExitCode {
 
     let code = rt.block_on(async move {
         match cli.command {
+            Commands::Init(args) => cmd_node::init(&args),
+            Commands::Run(args) => cmd_node::run(args).await,
             Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
             Commands::Read(args) => cmd_read::run(&cli.global, args).await,
         }

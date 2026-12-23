@@ -1,0 +1,585 @@
+//! A node on disk: creating one, and running it until it is told to stop.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::task::Waker;
+use std::time::Duration;
+
+use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Roles};
+use autobus_core::ingress::ServerInfo;
+use autobus_core::registry::{Bootstrap, MAX_SHARDS, RegistryClient, RegistryView, Settings};
+use autobus_core::store::LocalStore;
+use autobus_nats::{NKeySeed, Server, ServerConfig};
+use autobus_registry::{LocalRegistry, SCHEMA_VERSION};
+use autobus_shard::sequencer::Limits;
+use autobus_storage::StoreLock;
+use serde::{Deserialize, Serialize};
+
+use crate::core::{Config, Core, Status};
+use crate::host::{Clock, Host, Wakeup};
+
+const NODE_FILE: &str = "node.json";
+const NODE_KEY_FILE: &str = "node.key";
+const REGISTRY_DIR: &str = "registry";
+// The store's own mark of an initialised data directory.
+const STORE_ID_FILE: &str = "store.id";
+const NODE_FILE_FORMAT: u32 = 1;
+/// The first node of a cluster. The registry gives it this identity when
+/// it applies the bootstrap.
+const FIRST_NODE: NodeId = NodeId(1);
+/// How long clients are given to notice a graceful stop.
+const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
+/// How long the client edge is given to end after it is told to.
+const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a node could not be created or run.
+#[derive(Debug)]
+pub struct Error {
+    message: String,
+    usage: bool,
+}
+
+impl Error {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            usage: false,
+        }
+    }
+
+    // What was asked for cannot be done as asked, and nothing was touched.
+    fn usage(message: String) -> Self {
+        Self {
+            message,
+            usage: true,
+        }
+    }
+
+    /// Whether the arguments were at fault, with nothing created or
+    /// changed. A caller reports that as an invalid invocation.
+    pub fn is_usage(&self) -> bool {
+        self.usage
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error {
+    Error::new(format!("{what} {}: {error}", path.display()))
+}
+
+/// What `init` needs to create a cluster of one node.
+#[derive(Clone, Debug)]
+pub struct InitOptions {
+    /// The data directory. It must be empty or absent.
+    pub data: PathBuf,
+    /// A separate metadata directory, if the node keeps one.
+    pub meta: Option<PathBuf>,
+    /// The URL other nodes and clients reach this node at.
+    pub advertise: String,
+    /// Where to write the seed of the first admin key. It must not exist.
+    pub admin_key_out: PathBuf,
+    /// The address the node listens on.
+    pub listen: SocketAddr,
+    /// Number of shards, fixed for the life of the cluster.
+    pub shards: u32,
+    /// Replicas per epoch: 1 or 3.
+    pub replication: u8,
+    /// The zone of this node.
+    pub zone: Option<String>,
+    /// Accept a filesystem the store would otherwise refuse.
+    pub allow_unsafe_fs: bool,
+}
+
+/// What `run` needs to serve an initialised node.
+#[derive(Clone, Debug)]
+pub struct RunOptions {
+    /// The data directory.
+    pub data: PathBuf,
+    /// The metadata directory, if it is given and not left to the data
+    /// directory to name.
+    pub meta: Option<PathBuf>,
+    /// Overrides the listen address recorded at init.
+    pub listen: Option<SocketAddr>,
+    /// Accept a filesystem the store would otherwise refuse.
+    pub allow_unsafe_fs: bool,
+    /// Overrides the store's limits. The shard count and payload limit are
+    /// always taken from the cluster.
+    pub storage: Option<autobus_storage::Config>,
+}
+
+// The node's local record of who it is. The registry is the authority for
+// everything else.
+#[derive(Debug, Serialize, Deserialize)]
+struct NodeFile {
+    format: u32,
+    node_id: u64,
+    cluster_id: String,
+    generation: String,
+    store_id: String,
+    listen: String,
+    advertise: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|error| Error::new(format!("no random bytes: {error}")))?;
+    Ok(bytes)
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, Error> {
+    std::path::absolute(path).map_err(|error| failed("resolve", path, error))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), Error> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| failed("sync directory", dir, error))
+}
+
+// Writes a file that must not exist yet, readable by its owner only, and
+// syncs it and its directory.
+fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| failed("create", path, error))?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| failed("write", path, error))?;
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => sync_dir(parent),
+        None => sync_dir(Path::new(".")),
+    }
+}
+
+/// Creates a cluster of one node in `options.data`: the store, the node's
+/// key, the first admin key and the registry with its bootstrap entry.
+pub fn init(options: &InitOptions) -> Result<(), Error> {
+    let data = &options.data;
+    // Everything that can be wrong with the request is found before
+    // anything is created: a failed init must not leave a directory that
+    // a corrected one then refuses as used.
+    if !matches!(options.replication, 1 | 3) {
+        return Err(Error::usage(format!(
+            "replication must be 1 or 3, not {}",
+            options.replication
+        )));
+    }
+    if options.shards == 0 || options.shards > MAX_SHARDS {
+        return Err(Error::usage(format!(
+            "shards must be between 1 and {MAX_SHARDS}, not {}",
+            options.shards
+        )));
+    }
+    if client_address(&options.advertise).is_none() {
+        return Err(Error::usage(format!(
+            "advertise must be a ws:// or wss:// URL with a host, not {}",
+            options.advertise
+        )));
+    }
+    let key_out = absolute(&options.admin_key_out)?;
+    if key_out.exists() {
+        return Err(Error::usage(format!(
+            "{} exists: the admin key is never written over a file",
+            key_out.display()
+        )));
+    }
+    // The store owns every name in its directories, some of them only
+    // created later.
+    let owned = [Some(data), options.meta.as_ref()];
+    for dir in owned.into_iter().flatten() {
+        if key_out.starts_with(absolute(dir)?) {
+            return Err(Error::usage(format!(
+                "{} is inside {}: the admin key belongs outside the node's directories",
+                key_out.display(),
+                dir.display()
+            )));
+        }
+    }
+    fs::create_dir_all(data).map_err(|error| failed("create", data, error))?;
+    let occupied = fs::read_dir(data)
+        .map_err(|error| failed("read", data, error))?
+        .next()
+        .is_some();
+    if occupied {
+        return Err(Error::new(format!(
+            "{} is not empty: init needs a new data directory",
+            data.display()
+        )));
+    }
+    let lock = StoreLock::create(
+        data,
+        options.meta.as_deref(),
+        FIRST_NODE,
+        options.allow_unsafe_fs,
+    )
+    .map_err(|error| failed("create the store in", data, error))?;
+    let meta = lock.meta_dir().to_path_buf();
+
+    let node_key = nkeys::KeyPair::new_server();
+    let node_seed = node_key
+        .seed()
+        .map_err(|error| Error::new(format!("node key has no seed: {error}")))?;
+    let (_, node_public) = nkeys::from_public_key(&node_key.public_key())
+        .map_err(|error| Error::new(format!("node key does not decode: {error}")))?;
+    write_private(&meta.join(NODE_KEY_FILE), node_seed.as_bytes())?;
+
+    let admin = NKeySeed::generate_user();
+    write_private(
+        &options.admin_key_out,
+        format!("{}\n", admin.seed_string()).as_bytes(),
+    )?;
+
+    let cluster_id = ClusterId(random()?);
+    let generation = GenerationId(random()?);
+    let settings = Settings {
+        replication: options.replication,
+        ..Settings::default()
+    };
+    let bootstrap = Bootstrap {
+        cluster_id,
+        generation,
+        cluster_version: SCHEMA_VERSION,
+        shard_count: options.shards,
+        max_payload: 1 << 20,
+        max_dedup_window_ms: settings.dedup_window_ms,
+        settings,
+        node_key: NodeKey(node_public),
+        url: options.advertise.clone(),
+        zone: options.zone.clone(),
+        roles: Roles::ALL,
+        weight: 1,
+        admin_key: admin.client_key(),
+    };
+    let registry_dir = meta.join(REGISTRY_DIR);
+    fs::create_dir(&registry_dir).map_err(|error| failed("create", &registry_dir, error))?;
+    sync_dir(&meta)?;
+    // Creating the registry writes and syncs the bootstrap entry. Dropping
+    // the handle waits for that.
+    let registry = LocalRegistry::create(&registry_dir, bootstrap, Waker::noop().clone()).map_err(
+        |error| {
+            failed(
+                "create the registry in",
+                &registry_dir,
+                format!("{error:?}"),
+            )
+        },
+    )?;
+    drop(registry);
+
+    let node = NodeFile {
+        format: NODE_FILE_FORMAT,
+        node_id: FIRST_NODE.0,
+        cluster_id: cluster_id.to_string(),
+        generation: generation.to_string(),
+        store_id: hex(&lock.store_id()),
+        listen: options.listen.to_string(),
+        advertise: options.advertise.clone(),
+    };
+    let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
+    // The node file is written last: a directory without it was never
+    // fully initialised.
+    write_private(&meta.join(NODE_FILE), &json)
+}
+
+// The client address a node advertises, as `host:port`.
+fn client_address(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next().filter(|host| !host.is_empty())?;
+    let default_port = match scheme {
+        "wss" => 443,
+        "ws" => 80,
+        _ => return None,
+    };
+    let has_port = host
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    Some(if has_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{default_port}")
+    })
+}
+
+fn connect_urls(view: &RegistryView) -> Vec<String> {
+    view.nodes
+        .values()
+        .filter_map(|node| client_address(&node.url))
+        .collect()
+}
+
+/// Runs the node in `options.data` until `shutdown` completes, then stops
+/// it gracefully. `notify` is told the address the node listens on as soon
+/// as it is bound, and when a stop takes the registry's majority away.
+pub async fn run(
+    options: RunOptions,
+    shutdown: impl Future<Output = ()>,
+    notify: impl Fn(Notice),
+) -> Result<(), Error> {
+    let data = &options.data;
+    // Opening the store creates its lock file. A directory that was never
+    // initialised is left as it is, so that init can still take it.
+    if !data.join(STORE_ID_FILE).is_file() {
+        return Err(failed(
+            "run",
+            data,
+            "not an initialised data directory: run init first",
+        ));
+    }
+    let lock = StoreLock::open(data, options.meta.as_deref(), options.allow_unsafe_fs)
+        .map_err(|error| failed("open the store in", data, error))?;
+    let meta = lock.meta_dir().to_path_buf();
+    let node_path = meta.join(NODE_FILE);
+    let node: NodeFile = fs::read(&node_path)
+        .map_err(|error| failed("read", &node_path, error))
+        .and_then(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| failed("parse", &node_path, error))
+        })?;
+    if node.format != NODE_FILE_FORMAT {
+        return Err(failed(
+            "read",
+            &node_path,
+            format!("unsupported format {}", node.format),
+        ));
+    }
+    // The store and the node file must describe the same node: a store
+    // moved under another identity is refused before the registry opens.
+    let node_id = NodeId(node.node_id);
+    if lock.node_id() != node_id || hex(&lock.store_id()) != node.store_id {
+        return Err(failed(
+            "open",
+            data,
+            "the store does not belong to this node",
+        ));
+    }
+    let listen = match options.listen {
+        Some(listen) => listen,
+        None => node
+            .listen
+            .parse()
+            .map_err(|error| failed("parse the listen address in", &node_path, error))?,
+    };
+
+    let wakeup = Wakeup::default();
+    let clock = Clock::start();
+    let registry_dir = meta.join(REGISTRY_DIR);
+    let registry = LocalRegistry::open(&registry_dir, wakeup.waker())
+        .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
+    let view = registry.view();
+    // The registry directory sits beside the store and can be swapped for
+    // another cluster's, where this node id exists too. Before the store
+    // is started or anything is proposed, the registry must be the one
+    // this node was made for and must know this node by its own key.
+    if view.cluster.cluster_id.to_string() != node.cluster_id
+        || !view
+            .cluster
+            .generations
+            .iter()
+            .any(|generation| generation.to_string() == node.generation)
+    {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            "it belongs to another cluster than this node",
+        ));
+    }
+    let key_path = meta.join(NODE_KEY_FILE);
+    let seed = fs::read_to_string(&key_path).map_err(|error| failed("read", &key_path, error))?;
+    let public = nkeys::KeyPair::from_seed(seed.trim())
+        .map_err(|error| failed("parse", &key_path, error))
+        .and_then(|pair| {
+            nkeys::from_public_key(&pair.public_key())
+                .map_err(|error| failed("parse", &key_path, error))
+        })?
+        .1;
+    if view.nodes.get(&node_id).map(|known| known.key) != Some(NodeKey(public)) {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            "it does not hold this node under its key",
+        ));
+    }
+    let storage = autobus_storage::Config {
+        shards: view.cluster.shard_count,
+        max_payload: view.cluster.max_payload,
+        ..options.storage.unwrap_or_default()
+    };
+    let store = lock
+        .start(node_id, lock.store_id(), storage, wakeup.waker())
+        .map_err(|error| failed("start the store in", data, error))?;
+    // The store records the registry slot each of its markers relied on.
+    // A registry that has applied less than that has lost history, and
+    // with one voter there is nobody to catch up from: the node must not
+    // propose anything on top of it.
+    let recorded = store.startup().highest_slot;
+    if recorded > view.applied {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            format!(
+                "it ends at slot {} and the store has recorded slot {}",
+                view.applied.0, recorded.0
+            ),
+        ));
+    }
+
+    let config = Config {
+        node: node_id,
+        nonce: random()?,
+        binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+        max_cluster_version: SCHEMA_VERSION,
+        limits: Limits::default(),
+        admission_budget_ms: 100,
+        shutdown_seal_grace_ms: 5_000,
+    };
+    let info = ServerInfo {
+        server_id: format!("{}-{}", view.cluster.cluster_id, node_id),
+        server_name: format!("autobus-{node_id}"),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        cluster_id: view.cluster.cluster_id,
+        max_payload: view.cluster.max_payload,
+        connect_urls: connect_urls(&view),
+    };
+    let core = Core::new(config, store, registry, clock.now());
+    let (host, handle) = Host::new(core, wakeup, clock, info, connect_urls);
+    let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), ServerConfig::default())
+        .await
+        .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
+    notify(Notice::Listening(ingress.local_addr()));
+    let mut serving = tokio::spawn(server.run());
+    let mut running = tokio::spawn(host.run());
+
+    // The node runs until it is asked to stop, stops by itself, or loses
+    // its client edge. Whatever is still up is then brought down in order.
+    tokio::pin!(shutdown);
+    let ended = tokio::select! {
+        () = &mut shutdown => Ended::Asked,
+        core = &mut running => Ended::Core(core),
+        edge = &mut serving => Ended::Edge(edge),
+    };
+    let (core, edge) = match ended {
+        Ended::Asked => {
+            // This node is the registry's only voter. Without it nothing
+            // can be decided until it runs again.
+            notify(Notice::StoppingLastVoter);
+            // Clients first, so nothing new is admitted, then the node.
+            ingress.close_all_clients(CLIENT_CLOSE_JITTER);
+            handle.stop();
+            (running.await, None)
+        }
+        // The node stopped or halted by itself.
+        Ended::Core(core) => (core, None),
+        // Without its listener the node serves nobody. It stops cleanly
+        // and the failure is reported.
+        Ended::Edge(edge) => {
+            handle.stop();
+            (running.await, Some(edge))
+        }
+    };
+    ingress.shutdown();
+    let core = match core {
+        Ok(core) => core,
+        // The node's own task died. The listener goes down with it before
+        // the failure is reported: left behind it would hold the port with
+        // nothing to serve.
+        Err(error) => {
+            if tokio::time::timeout(EDGE_STOP_WAIT, &mut serving)
+                .await
+                .is_err()
+            {
+                serving.abort();
+            }
+            return Err(Error::new(format!("the node task failed: {error}")));
+        }
+    };
+    let edge_failure = match edge {
+        Some(Ok(Ok(()))) => Some("the client edge stopped by itself".to_owned()),
+        Some(Ok(Err(error))) => Some(format!("the client edge failed: {error}")),
+        Some(Err(error)) => Some(format!("the client edge task failed: {error}")),
+        // A peer that will not let go of its connection does not keep the
+        // process: the store is already closed, so nothing is lost by
+        // leaving.
+        None => match tokio::time::timeout(EDGE_STOP_WAIT, &mut serving).await {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(error))) => Some(format!("the client edge failed: {error}")),
+            Ok(Err(error)) => Some(format!("the client edge task failed: {error}")),
+            Err(_) => {
+                serving.abort();
+                None
+            }
+        },
+    };
+    let status = core.status();
+    // The store and the registry close before the locks are released.
+    drop(core);
+    drop(lock);
+    match (status, edge_failure) {
+        (Status::Stopped, None) => Ok(()),
+        (Status::Stopped, Some(failure)) => Err(Error::new(failure)),
+        (other, _) => Err(Error::new(format!("the node ended as {other:?}"))),
+    }
+}
+
+/// What a running node tells whoever started it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Notice {
+    /// The client edge is bound to this address.
+    Listening(SocketAddr),
+    /// A stop was asked for, and it takes the registry's majority with it.
+    StoppingLastVoter,
+}
+
+// What ended the wait of a running node.
+enum Ended<C, E> {
+    Asked,
+    Core(C),
+    Edge(E),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_addresses_carry_a_port() {
+        let address = |url| client_address(url);
+        assert_eq!(
+            address("wss://n1.example.com").as_deref(),
+            Some("n1.example.com:443")
+        );
+        assert_eq!(
+            address("wss://n1.example.com:8443/x").as_deref(),
+            Some("n1.example.com:8443")
+        );
+        assert_eq!(
+            address("ws://127.0.0.1:7422").as_deref(),
+            Some("127.0.0.1:7422")
+        );
+        assert_eq!(address("ws://[::1]:7422").as_deref(), Some("[::1]:7422"));
+        assert_eq!(address("ws://[::1]").as_deref(), Some("[::1]:80"));
+        assert_eq!(address("http://n1"), None);
+        assert_eq!(address("n1.example.com"), None);
+    }
+}
