@@ -40,7 +40,7 @@ impl Replica {
         for pull in std::mem::take(&mut self.pulls).into_values() {
             pull.work.answer(Err(RangeError::Io), out);
         }
-        for work in self.alternates.drain(..) {
+        for work in self.alternates.drain(..).chain(self.rechecks.drain(..)) {
             work.answer(Err(RangeError::Io), out);
         }
     }
@@ -109,17 +109,20 @@ impl Replica {
         result: Result<RangeDone, RangeError>,
         out: &mut Vec<Output>,
     ) {
-        if work.source.is_some() {
-            while let Some(next) = self.next_source(work.call.key, now, out) {
-                if let Ok(RangeDone::Verified(receipt)) = &result {
-                    next.answer(Ok(RangeDone::Verified(receipt.clone())), out);
-                } else {
-                    work.answer(result, out);
-                    return self.on_verify(store, now, next.origin, next.call, next.source, out);
-                }
-            }
-        }
         work.answer(result, out);
+        // The next caller may have learned of damage after this read
+        // but before its receipt synced. It needs its own observation.
+        let next = if work.source.is_some() {
+            self.next_source(work.call.key, now, out)
+        } else {
+            self.rechecks
+                .iter()
+                .position(|w| work.same_check(w))
+                .map(|index| self.rechecks.swap_remove(index))
+        };
+        if let Some(next) = next {
+            self.on_verify(store, now, next.origin, next.call, next.source, out);
+        }
     }
 
     fn failed_pull(
@@ -154,7 +157,7 @@ impl Replica {
         self.pull_seq = next;
         let timeout_ms = work.deadline.saturating_since(now).as_millis() as u64;
         if timeout_ms == 0 {
-            return self.failed_pull(work, range, now, RangeError::Busy, out);
+            return self.failed_pull(work, range, now, RangeError::OutOfTime, out);
         }
         let mut call = work.call;
         call.id = id;

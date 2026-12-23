@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
-use autobus_core::peer::{MAX_RECORD_BYTES, Origin};
+use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{EpochView, Location, NodeState, Phase, RepairReceipt, ShardView};
 use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
@@ -84,6 +84,18 @@ impl Work {
             && receipt.ranges == [range]
     }
 
+    // A reconnect can change the link while the same boot waits for
+    // the same bytes. Repairs have their own source queue.
+    fn same_check(&self, check: &Self) -> bool {
+        self.origin.class == LinkClass::Control
+            && self.source.is_none()
+            && self.origin.peer == check.origin.peer
+            && self.call.key == check.call.key
+            && self.call.to == check.call.to
+            && self.call.decision == check.call.decision
+            && self.call.range == check.call.range
+    }
+
     fn answer(self, result: Result<RangeDone, RangeError>, out: &mut Vec<Output>) {
         if matches!(result, Err(RangeError::Behind { .. })) {
             out.push(Output::CatchUp {
@@ -101,6 +113,36 @@ impl Work {
 }
 
 impl Replica {
+    fn wait_for_check(&mut self, work: Work, out: &mut Vec<Output>) -> bool {
+        let Some(active) = self.pending.values().find_map(|pending| match pending {
+            Pending::Range(active) if active.same_check(&work) => Some(active),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let repeated = |other: &Work| other.origin == work.origin && other.call == work.call;
+        if repeated(active) {
+            return true;
+        }
+        // Keep the running check for its observation and its timing.
+        // Only the newest retry can still prove anything to this caller.
+        if work.call.id <= active.call.id {
+            work.answer(Err(RangeError::Busy), out);
+        } else if let Some(waiting) = self.rechecks.iter_mut().find(|w| w.same_check(&work)) {
+            if !repeated(waiting) {
+                let skipped = if work.call.id > waiting.call.id {
+                    std::mem::replace(waiting, work)
+                } else {
+                    work
+                };
+                skipped.answer(Err(RangeError::Busy), out);
+            }
+        } else {
+            self.rechecks.push(work);
+        }
+        true
+    }
+
     pub(super) fn on_verify(
         &mut self,
         store: &mut dyn LocalStore,
@@ -120,8 +162,10 @@ impl Replica {
             }),
             Err(error) => return work.answer(Err(error), out),
         };
-        if source.is_some() && self.repair_busy(work, out) {
-            return;
+        match source {
+            Some(_) if self.repair_busy(work, out) => return,
+            None if self.wait_for_check(work, out) => return,
+            _ => {}
         }
         if self.range_count + self.pulls.len() >= MAX_RANGES {
             return work.answer(Err(RangeError::Busy), out);
@@ -436,7 +480,7 @@ impl Replica {
         // Expiry prevents another operation. A final result already
         // on disk remains useful if its binding still holds.
         if now >= work.deadline {
-            return self.end_range(store, now, work, Err(RangeError::Busy), out);
+            return self.end_range(store, now, work, Err(RangeError::OutOfTime), out);
         }
         work.step = step;
         self.start(store, now, op, Pending::Range(work), out);

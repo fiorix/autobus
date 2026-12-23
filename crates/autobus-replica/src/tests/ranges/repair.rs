@@ -347,7 +347,7 @@ fn a_source_that_reboots_during_install_leaves_the_next_caller_to_verify() {
 }
 
 #[test]
-fn waiting_calls_share_the_synced_proof_or_learn_of_a_halt() {
+fn waiting_calls_verify_the_synced_copy_or_learn_of_a_halt() {
     for halt in [false, true] {
         let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
         let first = request(&source, &target);
@@ -456,8 +456,7 @@ fn both_sides_can_crash_between_pages_and_resume_from_the_first_missing_offset()
     }
 }
 
-#[test]
-fn a_short_original_is_fenced_and_never_promotes_copies_into_its_tail() {
+fn short_original() -> (Host, Host, Member) {
     let mut source = Host::new();
     source.write(3);
     source.flush();
@@ -470,6 +469,46 @@ fn a_short_original_is_fenced_and_never_promotes_copies_into_its_tail() {
     target.send(origin(LinkClass::Data, 1), Request::Store(store));
     target.drive();
     update(&mut source, &mut target);
+    (source, target, member)
+}
+
+#[test]
+fn a_slow_scan_leaves_time_to_fetch_on_the_longer_retry() {
+    let (mut source, mut target, _) = short_original();
+    let mut repair = request(&source, &target);
+    // Fence and seal once so the delayed operation is the scan itself.
+    assert_eq!(
+        target.query(Request::Verify(repair.call)),
+        Err(RangeError::Unavailable(span(2, 3)))
+    );
+    let caller = origin(LinkClass::Control, 77);
+    for timeout in [60_000, 120_000] {
+        repair.call.id += 1;
+        repair.call.timeout_ms = timeout;
+        target.out.clear();
+        target.send(caller, Request::Repair(repair));
+        assert_eq!(target.replica.range_count, 1);
+        target.now = target.now + std::time::Duration::from_millis(60_100);
+        target.drive();
+        if timeout == 60_000 {
+            assert_eq!(
+                answer(&mut target, caller, repair),
+                Err(RangeError::OutOfTime)
+            );
+            assert!(target.out.is_empty() && target.replica.pulls.is_empty());
+        }
+    }
+    let fetch = take_fetch(&mut target);
+    assert_eq!(fetch.call.timeout_ms, 59_900);
+    assert_eq!(fetch.call.range, span(2, 3));
+    let reply = serve(&mut source, &target, fetch);
+    deliver(&mut target, link(repair.source, true), reply);
+    done(&mut target, repair);
+}
+
+#[test]
+fn a_short_original_is_fenced_and_never_promotes_copies_into_its_tail() {
+    let (mut source, mut target, member) = short_original();
     let repair = request(&source, &target);
     start(&mut target, repair);
     let fetch = take_fetch(&mut target);
