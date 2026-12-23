@@ -1,0 +1,200 @@
+//! The read side: plain data built from the replicated state.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use autobus_core::id::{NodeId, ShardId, Slot};
+use autobus_core::registry::{
+    Changed, ClusterView, Decision, EpochView, IdHold, Location, NodeView, RegistryView, ShardView,
+    WriteCap,
+};
+
+use crate::apply::Changes;
+use crate::state::{Copies, EpochState, Node, Shard, State};
+
+/// The latest view and the epochs it was built from. An epoch that is still
+/// the same allocation has not changed, so its view is shared.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewCache {
+    pub view: Arc<RegistryView>,
+    epochs: Vec<Vec<Arc<EpochState>>>,
+}
+
+impl ViewCache {
+    /// Builds every part of the view of `state` after `applied`.
+    pub fn build(applied: Slot, state: &State) -> Self {
+        let shards = state.shards.iter().zip(0..);
+        Self {
+            view: Arc::new(RegistryView {
+                applied,
+                time_ms: state.clock.time_ms,
+                tick_seq: state.clock.seq,
+                cluster: Arc::new(cluster_view(state)),
+                nodes: Arc::new(node_views(state)),
+                keys: Arc::new(state.keys.clone()),
+                shards: shards
+                    .map(|(shard, id)| Arc::new(shard_view(ShardId(id), shard, None)))
+                    .collect(),
+            }),
+            epochs: state.shards.iter().map(|s| s.epochs.clone()).collect(),
+        }
+    }
+
+    /// Rebuilds the parts that `changes` names and shares the rest.
+    pub fn update(&mut self, applied: Slot, state: &State, changes: &Changes) {
+        let old = &self.view;
+        let mut shards = old.shards.clone();
+        for id in &changes.shards {
+            let index = id.0 as usize;
+            let known = (&old.shards[index], self.epochs[index].as_slice());
+            shards[index] = Arc::new(shard_view(*id, &state.shards[index], Some(known)));
+            self.epochs[index].clone_from(&state.shards[index].epochs);
+        }
+        self.view = Arc::new(RegistryView {
+            applied,
+            time_ms: state.clock.time_ms,
+            tick_seq: state.clock.seq,
+            cluster: if changes.cluster {
+                Arc::new(cluster_view(state))
+            } else {
+                old.cluster.clone()
+            },
+            nodes: if changes.nodes.is_empty() {
+                old.nodes.clone()
+            } else {
+                Arc::new(node_views(state))
+            },
+            keys: if changes.keys {
+                Arc::new(state.keys.clone())
+            } else {
+                old.keys.clone()
+            },
+            shards,
+        });
+    }
+}
+
+impl From<Changes> for Changed {
+    fn from(changes: Changes) -> Self {
+        Self {
+            all: false,
+            cluster: changes.cluster,
+            nodes: changes.nodes.into_iter().collect(),
+            keys: changes.keys,
+            shards: changes.shards.into_iter().collect(),
+        }
+    }
+}
+
+fn cluster_view(state: &State) -> ClusterView {
+    let cluster = &state.cluster;
+    ClusterView {
+        cluster_id: cluster.id,
+        cluster_version: cluster.version,
+        generations: cluster.generations.clone(),
+        shard_count: cluster.shard_count,
+        max_payload: cluster.max_payload,
+        max_dedup_window_ms: cluster.max_dedup_window_ms,
+        settings: cluster.settings.clone(),
+        voters: cluster.voters.clone(),
+    }
+}
+
+fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {
+    state
+        .nodes
+        .iter()
+        .map(|(id, node)| (*id, node_view(node)))
+        .collect()
+}
+
+fn node_view(node: &Node) -> NodeView {
+    NodeView {
+        replica: node.replica,
+        key: node.key,
+        url: node.url.clone(),
+        zone: node.zone.clone(),
+        roles: node.roles,
+        weight: node.weight,
+        state: node.state,
+        up: node.up,
+        boot: node.boot_slot(),
+    }
+}
+
+fn shard_view(
+    id: ShardId,
+    shard: &Shard,
+    known: Option<(&Arc<ShardView>, &[Arc<EpochState>])>,
+) -> ShardView {
+    let reuse = |epoch: &Arc<EpochState>| {
+        let (view, states) = known?;
+        let index = states.iter().position(|old| Arc::ptr_eq(old, epoch))?;
+        view.epochs.get(index).cloned()
+    };
+    let unresolved = shard.has_unresolved();
+    ShardView {
+        shard: id,
+        current: shard.open().map(|epoch| epoch.key),
+        epochs: shard
+            .epochs
+            .iter()
+            .map(|epoch| reuse(epoch).unwrap_or_else(|| Arc::new(epoch_view(epoch))))
+            .collect(),
+        high_water: shard.high_water,
+        trim: None,
+        store_gate: shard.store_gate(),
+        write_cap: shard.chain.as_ref().map(|chain| WriteCap {
+            since_ms: chain.since_ms,
+            used_bytes: shard.chain_bytes(chain),
+        }),
+        // While a predecessor is unresolved nothing with an ID is admitted
+        // anyway, and what is left of the hold still depends on its fate.
+        id_hold: shard.hold.filter(|_| !unresolved).map(|hold| IdHold {
+            since: hold.since,
+            base_ms: hold.base_ms,
+            window_ms: hold.window_ms,
+        }),
+    }
+}
+
+fn epoch_view(epoch: &EpochState) -> EpochView {
+    let locations = |copies: &[Copies]| {
+        copies
+            .iter()
+            .map(|copy| Location {
+                node: copy.node,
+                range: copy.range,
+            })
+            .collect()
+    };
+    EpochView {
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        replicas: epoch.members.iter().map(|m| m.replica).collect(),
+        dedup_window_ms: epoch.dedup_window_ms,
+        created: epoch.created,
+        superseded: epoch.superseded,
+        phase: epoch.phase,
+        last_transition_ms: epoch.last_transition_ms,
+        fenced: epoch
+            .members
+            .iter()
+            .filter(|m| m.fence.is_some())
+            .map(|m| m.replica.node)
+            .collect(),
+        committed_prefix: epoch.committed,
+        durable: epoch.members.iter().map(|m| m.durable).collect(),
+        decision: epoch.decision.as_ref().map(|d| Decision {
+            decided_at: d.decided_at,
+            version: d.version,
+            end: d.end,
+            losses: d.losses.clone(),
+            sources: locations(&d.sources),
+            retained_bytes: d.retained_bytes,
+        }),
+        stopped: epoch.stop.is_some(),
+        recovered: epoch.recovered,
+        locations: locations(&epoch.locations),
+    }
+}

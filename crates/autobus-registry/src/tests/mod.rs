@@ -1,0 +1,379 @@
+//! Tests of the state machine through encoded proposals.
+
+mod canonical;
+mod client;
+mod commands;
+mod durable;
+mod model;
+mod placement;
+mod recovery;
+mod tick;
+
+use std::sync::Arc;
+
+use autobus_core::codec::Encode;
+use autobus_core::id::{
+    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey, Offset,
+    Roles, ShardId, Slot,
+};
+use autobus_core::range::{LossRange, OffsetRange};
+use autobus_core::registry::{
+    Applied, Bootstrap, Command, CommitReport, DurableReport, EpochView, FenceReceipt, Outcome,
+    Proposal, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer, Settings, ShardView,
+    StopEvidence, TailReport,
+};
+
+use crate::{Entry, Registry, TestNode, decode_proposal};
+
+pub(crate) const GENERATION: GenerationId = GenerationId([0x11; 16]);
+pub(crate) const ADMIN: ClientKey = ClientKey([0xad; 32]);
+const S0: ShardId = ShardId(0);
+
+pub(crate) fn offset(value: u64) -> Offset {
+    Offset::new(value).expect("offset in range")
+}
+
+pub(crate) fn range(first: u64, last: u64) -> OffsetRange {
+    OffsetRange::new(offset(first), offset(last)).expect("ordered range")
+}
+
+pub(crate) fn bootstrap(replication: u8, shard_count: u32) -> Bootstrap {
+    Bootstrap {
+        cluster_id: ClusterId([0xc1; 16]),
+        generation: GENERATION,
+        cluster_version: 1,
+        shard_count,
+        max_payload: 1 << 20,
+        max_dedup_window_ms: 120_000,
+        settings: Settings {
+            replication,
+            ..Settings::default()
+        },
+        node_key: NodeKey([1; 32]),
+        url: "https://node-1.test".to_owned(),
+        zone: None,
+        roles: Roles::ALL,
+        weight: 1,
+        admin_key: ADMIN,
+    }
+}
+
+pub(crate) fn plain_node() -> TestNode {
+    TestNode {
+        roles: Roles::ALL,
+        weight: 1,
+        zone: None,
+    }
+}
+
+/// A tail that ends at `tail`, with a commit the member heard of.
+pub(crate) fn tail(clean: bool, tail: u64, committed: u64) -> TailReport {
+    TailReport {
+        clean,
+        floor: Offset::ZERO,
+        tail: offset(tail),
+        beyond: Vec::new(),
+        unavailable: Vec::new(),
+        committed: offset(committed),
+        retained_bytes: tail * 100,
+    }
+}
+
+/// Drives a registry through encoded proposals, one per slot, and checks
+/// after every slot what has to hold whatever the commands were.
+pub(crate) struct Rig {
+    pub registry: Registry,
+    /// Restored from a snapshot after every slot, so each test also proves
+    /// that a snapshot carries everything later slots depend on.
+    restored: Registry,
+}
+
+impl Rig {
+    /// `nodes` identical nodes, all booted, so every shard is placed.
+    pub fn new(replication: u8, shards: u32, nodes: u64) -> Self {
+        let mut rig = Self::cold(
+            bootstrap(replication, shards),
+            (1..nodes).map(|_| plain_node()).collect(),
+        );
+        for node in 1..=nodes {
+            rig.boot(node);
+        }
+        rig
+    }
+
+    pub fn cold(bootstrap: Bootstrap, nodes: Vec<TestNode>) -> Self {
+        let registry = Registry::with_nodes(bootstrap, nodes).expect("valid bootstrap");
+        Self {
+            restored: registry.clone(),
+            registry,
+        }
+    }
+
+    pub fn state_bytes(&self) -> Vec<u8> {
+        self.registry.state().to_bytes()
+    }
+
+    pub fn entry(&mut self, from: Option<Incarnation>, commands: Vec<Command>) -> Entry {
+        let before = self.state_bytes();
+        let payload = Proposal {
+            version: 1,
+            from,
+            commands,
+        }
+        .to_bytes();
+        let slot = self.registry.next_slot();
+        let proposal = decode_proposal(slot, &payload).expect("canonical proposal");
+        let entry = self.registry.apply(slot, &proposal).expect("next slot");
+        if entry.outcomes.iter().all(Result::is_err) {
+            assert_eq!(self.state_bytes(), before, "a rejection left a trace");
+        }
+        if let Some(state) = self.registry.state() {
+            state.check(slot).expect("invariants hold");
+        }
+
+        let again = self.restored.apply(slot, &proposal).expect("next slot");
+        assert_eq!(again, entry, "a restored registry decides differently");
+        let snapshot = self.registry.snapshot();
+        assert_eq!(self.restored.snapshot(), snapshot);
+        self.restored = Registry::from_snapshot(&snapshot).expect("own snapshot");
+        assert_eq!(self.restored.snapshot(), snapshot);
+        // The live view is updated in parts and the restored one is built
+        // whole, so a part that was not refreshed shows up here.
+        assert_eq!(
+            format!("{:?}", self.registry.view()),
+            format!("{:?}", self.restored.view()),
+        );
+        entry
+    }
+
+    pub fn apply(&mut self, from: Option<Incarnation>, command: Command) -> Outcome {
+        self.entry(from, vec![command])
+            .outcomes
+            .pop()
+            .expect("one outcome per command")
+    }
+
+    /// Applies `command` as the current boot of `node`.
+    pub fn by(&mut self, node: u64, command: Command) -> Outcome {
+        let from = self.incarnation(node);
+        self.apply(Some(from), command)
+    }
+
+    /// Applies `command` as node 1.
+    pub fn run(&mut self, command: Command) -> Outcome {
+        self.by(1, command)
+    }
+
+    pub fn boot_command(&self, node: u64) -> Command {
+        let mut nonce = [0; 16];
+        nonce[..8].copy_from_slice(&self.registry.next_slot().0.to_le_bytes());
+        nonce[8] = node as u8;
+        Command::Boot {
+            generation: GENERATION,
+            node: NodeId(node),
+            expected_prev: self.view().nodes[&NodeId(node)].boot,
+            nonce,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+        }
+    }
+
+    pub fn boot(&mut self, node: u64) -> Incarnation {
+        let command = self.boot_command(node);
+        match self.apply(None, command) {
+            Ok(Applied::Boot { incarnation }) => incarnation,
+            other => panic!("boot of node {node}: {other:?}"),
+        }
+    }
+
+    pub fn down(&mut self, node: u64) -> Outcome {
+        let incarnation = self.incarnation(node);
+        self.by(node, Command::Down { incarnation })
+    }
+
+    pub fn tick(&mut self, delta_ms: u64) -> Outcome {
+        let base_seq = self.view().tick_seq;
+        self.run(Command::Tick { base_seq, delta_ms })
+    }
+
+    /// Advances registry time by `ms`, in as many ticks as that takes.
+    pub fn elapse(&mut self, mut ms: u64) {
+        let step = self.view().cluster.settings.max_tick_delta_ms;
+        while ms > 0 {
+            let delta = ms.min(step);
+            self.tick(delta).expect("current base");
+            ms -= delta;
+        }
+    }
+
+    pub fn reseat(&mut self, timed_out: &[u64], committed: u64) -> Outcome {
+        self.reseat_shard(S0, timed_out, committed)
+    }
+
+    pub fn reseat_shard(&mut self, shard: ShardId, timed_out: &[u64], committed: u64) -> Outcome {
+        let view = self.view();
+        let epoch = view
+            .shard(shard)
+            .and_then(ShardView::current)
+            .expect("assigned");
+        self.apply(
+            Some(epoch.sequencer),
+            Command::Reseat {
+                key: epoch.key,
+                sequencer: epoch.sequencer,
+                timed_out: timed_out.iter().copied().map(NodeId).collect(),
+                committed: offset(committed),
+                durable: Vec::new(),
+                unreleased_bytes: 0,
+            },
+        )
+    }
+
+    pub fn view(&self) -> Arc<RegistryView> {
+        self.registry.view().expect("bootstrapped")
+    }
+
+    pub fn shard(&self) -> Arc<ShardView> {
+        self.view().shards[0].clone()
+    }
+
+    pub fn current(&self) -> EpochKey {
+        self.shard().current.expect("assigned")
+    }
+
+    pub fn epoch(&self, key: EpochKey) -> EpochView {
+        self.view().epoch(key).expect("retained").clone()
+    }
+
+    pub fn applied(&self) -> Slot {
+        self.registry.applied().expect("applied")
+    }
+
+    /// The current boot of `node`.
+    pub fn incarnation(&self, node: u64) -> Incarnation {
+        Incarnation {
+            generation: GENERATION,
+            node: NodeId(node),
+            boot_slot: self.view().nodes[&NodeId(node)].boot.expect("booted"),
+        }
+    }
+
+    /// What `node` answers to a seal of `key`.
+    pub fn answer(&self, key: EpochKey, node: u64, tail: Option<TailReport>) -> SealAnswer {
+        SealAnswer {
+            fence: FenceReceipt {
+                key,
+                member: self
+                    .epoch(key)
+                    .replica(NodeId(node))
+                    .unwrap_or_else(|| self.incarnation(node)),
+                answered_by: self.incarnation(node),
+                applied: self.applied(),
+            },
+            tail,
+        }
+    }
+
+    pub fn answers(&self, key: EpochKey, tails: &[(u64, TailReport)]) -> Vec<SealAnswer> {
+        tails
+            .iter()
+            .map(|(node, tail)| self.answer(key, *node, Some(tail.clone())))
+            .collect()
+    }
+
+    pub fn decided(&self, key: EpochKey, tails: &[(u64, TailReport)]) -> Command {
+        Command::Decided {
+            key,
+            answers: self.answers(key, tails),
+            commits: Vec::new(),
+            durable: Vec::new(),
+        }
+    }
+
+    pub fn seal_clean(&self, key: EpochKey, tails: &[(u64, TailReport)]) -> Command {
+        Command::SealClean {
+            key,
+            answers: self.answers(key, tails),
+            commits: Vec::new(),
+        }
+    }
+
+    pub fn commit(&self, key: EpochKey, committed: u64) -> CommitReport {
+        CommitReport {
+            key,
+            sequencer: self.epoch(key).sequencer,
+            committed: offset(committed),
+        }
+    }
+
+    pub fn durable(&self, key: EpochKey, node: u64, through: u64) -> DurableReport {
+        DurableReport {
+            member: Member {
+                key,
+                sequencer: self.epoch(key).sequencer,
+                replica: self.epoch(key).replica(NodeId(node)).expect("member"),
+            },
+            through: offset(through),
+        }
+    }
+
+    /// Recovery of `key` with a receipt for each node and its ranges.
+    pub fn recovered(&self, key: EpochKey, receipts: &[(u64, &[OffsetRange])]) -> Command {
+        let decision = self.epoch(key).decision.expect("decided");
+        Command::Recovered {
+            key,
+            decided_at: decision.decided_at,
+            version: decision.version,
+            receipts: receipts
+                .iter()
+                .map(|(node, ranges)| RepairReceipt {
+                    key,
+                    decided_at: decision.decided_at,
+                    holder: self.incarnation(*node),
+                    ranges: ranges.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    /// `command`, a forced end, with what the registry derives right now as
+    /// the reviewed end and losses.
+    pub fn review(&self, mut command: Command) -> Command {
+        let mut changed = |end: Offset, losses: Vec<LossRange>| {
+            if let Command::ForceEnd { reviewed, .. } = &mut command {
+                *reviewed = Some(ReviewedEnd { end, losses });
+            }
+            let proposal = Proposal {
+                version: 1,
+                from: Some(self.incarnation(1)),
+                commands: vec![command.clone()],
+            };
+            let mut registry = self.registry.clone();
+            let entry = registry.apply(registry.next_slot(), &proposal);
+            match entry.expect("next slot").outcomes[0] {
+                Err(Rejected::ReviewChanged { end }) => Some(end),
+                _ => None,
+            }
+        };
+        if let Some(end) = changed(Offset::MAX, Vec::new())
+            && changed(end, Vec::new()).is_some()
+        {
+            let tail = end.next().and_then(LossRange::unknown_tail);
+            changed(end, tail.into_iter().collect());
+        }
+        command
+    }
+
+    pub fn stop(&self, key: EpochKey, committed: u64) -> Command {
+        let sequencer = self.epoch(key).sequencer;
+        Command::StopSequencer {
+            key,
+            sequencer,
+            evidence: StopEvidence::Stopped {
+                key,
+                sequencer,
+                committed: offset(committed),
+            },
+        }
+    }
+}
