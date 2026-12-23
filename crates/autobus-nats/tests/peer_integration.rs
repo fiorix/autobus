@@ -1,0 +1,2044 @@
+//! Integration tests for `/_autobus/peer` links, Ed25519 handshakes, control
+//! and data link classes, chunking, backpressure, and shared listener isolation.
+
+#[path = "common/stub.rs"]
+mod stub;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use autobus_core::codec::{Decode, Encode};
+use autobus_core::id::{
+    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, Member, NodeId, NodeKey,
+    Offset, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
+};
+use autobus_core::ingress::AdminError;
+use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId, PeerMessage};
+use autobus_core::position::Position;
+use autobus_core::queue::QueueName;
+use autobus_core::record::{Record, RecordFields};
+use autobus_core::registry::{
+    ClusterView, Command, FenceReceipt, Genesis, NodeState, NodeView, RegistryView, Rejected,
+    SealAnswer, Settings, TailReport,
+};
+use autobus_core::wire::{
+    Fetch, JoinAnswer, JoinRefusal, JoinRequest, RangeCall, RangeDone, RangeReply, RegistryMessage,
+    Reply, Request, Seal, Store, StoreAnswer,
+};
+use autobus_nats::peer::proto::{
+    ClientAuth, ClientHello, ConnectHello, HandshakeRole, PeerFrame, ServerAuthAck,
+    ServerHandshakeMsg, TranscriptInput, build_link_transcript,
+};
+use autobus_nats::{
+    Client, ClientConfig, ClientError, DisconnectReason, EdgeLimits, HandshakeReject,
+    IngressHandle, JoinError, JoinOutcome, NKeySeed, NodeSigner, PeerAcceptor, PeerCatchUp,
+    PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError, ProbeError,
+    ProbeResult, Server, ServerConfig, TokenCreateRequest, dial_join, peer_endpoint_url,
+    peer_transport, probe_peer, token_hash,
+};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use stub::StubBackend;
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+const CLUSTER: ClusterId = ClusterId([0x42; 16]);
+const GEN: GenerationId = GenerationId([0x77; 16]);
+
+fn node_view(id: u64, key: NodeKey, url: String, state: NodeState, boot: Option<Slot>) -> NodeView {
+    NodeView {
+        replica: ReplicaId(id as u32),
+        key,
+        url,
+        zone: Some("z1".into()),
+        roles: Roles::ALL,
+        weight: 1,
+        state,
+        up: matches!(state, NodeState::Active | NodeState::Draining),
+        boot,
+        stopped: false,
+        suspected_by: BTreeMap::new(),
+    }
+}
+
+fn build_view(
+    cluster_id: ClusterId,
+    generation: GenerationId,
+    applied: Slot,
+    nodes: BTreeMap<NodeId, NodeView>,
+) -> Arc<RegistryView> {
+    Arc::new(RegistryView {
+        applied,
+        time_ms: 1_000,
+        tick_seq: 1,
+        cluster: Arc::new(ClusterView {
+            cluster_id,
+            cluster_version: 1,
+            generations: vec![generation],
+            shard_count: 16,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            voters: vec![ReplicaId(1)],
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: Vec::new(),
+    })
+}
+
+struct TestNode {
+    addr: SocketAddr,
+    ingress: IngressHandle,
+    peers: PeerHandle,
+    rx: PeerReceivers,
+    server_task: tokio::task::JoinHandle<()>,
+    peer_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestNode {
+    async fn stop(self) {
+        self.peers.shutdown();
+        self.ingress.shutdown();
+        tokio::time::timeout(Duration::from_secs(3), self.peer_task)
+            .await
+            .expect("peer runner must stop within bound")
+            .expect("peer runner task panicked");
+        tokio::time::timeout(Duration::from_secs(3), self.server_task)
+            .await
+            .expect("server must stop within bound")
+            .expect("server task panicked");
+    }
+}
+
+async fn spawn_peer_node(
+    listener: TcpListener,
+    backend: Arc<StubBackend>,
+    edge_limits: EdgeLimits,
+    peer_cfg: PeerConfig,
+) -> TestNode {
+    let (runner, peers, rx, acceptor) = peer_transport(peer_cfg);
+    let server_cfg = ServerConfig {
+        limits: edge_limits,
+        health_check: None,
+        peer: Some(acceptor),
+    };
+    let (server, ingress) =
+        Server::from_listener(listener, Arc::clone(&backend), server_cfg).expect("server");
+    let addr = ingress.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let peer_task = tokio::spawn(runner.run());
+    TestNode {
+        addr,
+        ingress,
+        peers,
+        rx,
+        server_task,
+        peer_task,
+    }
+}
+
+async fn wait_for_up(
+    rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+    peer_node: NodeId,
+    dialed: bool,
+) -> Origin {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let PeerEvent::Up { origin } = ev
+                && origin.peer.node == peer_node
+                && origin.dialed == dialed
+            {
+                return origin;
+            }
+        }
+        panic!("event channel closed before Up for node {peer_node}");
+    })
+    .await
+    .expect("timed out waiting for peer Up")
+}
+
+async fn wait_for_message(
+    rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+) -> (Origin, PeerMessage) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let PeerEvent::Message { origin, message } = ev {
+                return (origin, message);
+            }
+        }
+        panic!("event channel closed before Message");
+    })
+    .await
+    .expect("timed out waiting for PeerEvent::Message")
+}
+
+async fn wait_for_down(
+    rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+    target_link: u64,
+) -> DisconnectReason {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let PeerEvent::Down { origin, reason } = ev
+                && origin.link == target_link
+            {
+                return reason;
+            }
+        }
+        panic!("event channel closed before Down for link {target_link}");
+    })
+    .await
+    .expect("timed out waiting for PeerEvent::Down")
+}
+
+#[tokio::test]
+async fn two_listeners_exchange_store_max_payload_on_data_and_seal_on_control() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(6)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+
+    let b1 = StubBackend::new(CLUSTER, GEN);
+    let b2 = StubBackend::new(CLUSTER, GEN);
+    // Keep client readiness FALSE on node 2 while peer traffic succeeds,
+    // verifying /_autobus/peer stays open whenever the daemon is healthy.
+    b2.set_ready(false);
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        b1,
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s1,
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(5)),
+            },
+        ),
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        b2,
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s2,
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(6)),
+            },
+        ),
+    )
+    .await;
+
+    // Wait for node 1's outbound Control and Data links to node 2 to come Up.
+    let ctrl_out = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+    let data_out = wait_for_up(&mut n1.rx.data, NodeId(2), true).await;
+    assert_eq!(ctrl_out.class, LinkClass::Control);
+    assert_eq!(data_out.class, LinkClass::Data);
+    assert_eq!(ctrl_out.peer.boot, Some(Slot(6)));
+
+    // 1. Exchange Request::Store carrying a max-size 1 MiB client record (which
+    //    chunks over Data) and verify Reply::Store returns on the same dialed link.
+    let key = EpochKey {
+        generation: GEN,
+        shard: ShardId(7),
+        epoch: Epoch::FIRST,
+    };
+    let seq_inc = Incarnation {
+        generation: GEN,
+        node: NodeId(1),
+        boot_slot: Slot(5),
+    };
+    let rep_inc = Incarnation {
+        generation: GEN,
+        node: NodeId(2),
+        boot_slot: Slot(6),
+    };
+    let member = Member {
+        key,
+        sequencer: seq_inc,
+        replica: rep_inc,
+    };
+    let max_record = Record::new(RecordFields {
+        position: Position::new(GEN, Epoch::FIRST, Offset::new(1).expect("o")).expect("p"),
+        queue: QueueName::new("orders").expect("q"),
+        timestamp_ms: 1_700_000_000_001,
+        msg_id: Some(Bytes::from_static(b"big-1")),
+        headers: Bytes::from_static(b"X-Trace: ok\r\n"),
+        payload: Bytes::from(vec![0xab; 1 << 20]),
+    });
+    let store_msg = PeerMessage::Request(Request::Store(Store {
+        member,
+        required_slot: Slot(10),
+        committed: Offset::ZERO,
+        records: vec![max_record],
+    }));
+
+    // Control link refuses messages exceeding MAX_UNCHUNKED.
+    assert!(matches!(
+        n1.peers.try_send(NodeId(2), LinkClass::Control, store_msg.clone()),
+        Err(PeerSendError::TooLarge { limit, .. }) if limit == MAX_UNCHUNKED
+    ));
+
+    let sent_data_origin = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Data, store_msg.clone())
+        .expect("send max-payload store on data");
+    assert_eq!(sent_data_origin, data_out);
+
+    let (inbound_data_origin, received_store) = wait_for_message(&mut n2.rx.data).await;
+    assert!(!inbound_data_origin.dialed);
+    assert_eq!(inbound_data_origin.peer.node, NodeId(1));
+    assert_eq!(received_store, store_msg);
+
+    let store_reply = PeerMessage::Reply(Reply::Store {
+        member,
+        responder: rep_inc,
+        answer: StoreAnswer::Stored {
+            tail: Offset::new(1).expect("o"),
+        },
+    });
+    n2.peers
+        .reply(inbound_data_origin, store_reply.clone())
+        .expect("reply on inbound data link");
+
+    let (reply_origin, received_reply) = wait_for_message(&mut n1.rx.data).await;
+    assert_eq!(reply_origin, data_out);
+    assert_eq!(received_reply, store_reply);
+
+    // 2. Exchange Request::Seal and Reply::Sealed on Control and verify reply
+    //    returns on node 1's dialed Control link.
+    let seal_msg = PeerMessage::Request(Request::Seal(Seal {
+        member,
+        required_slot: Slot(10),
+    }));
+    let sent_ctrl_origin = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Control, seal_msg.clone())
+        .expect("send seal on control");
+    assert_eq!(sent_ctrl_origin, ctrl_out);
+
+    let (inbound_ctrl_origin, received_seal) = wait_for_message(&mut n2.rx.control).await;
+    assert!(!inbound_ctrl_origin.dialed);
+    assert_eq!(received_seal, seal_msg);
+
+    let sealed_reply = PeerMessage::Reply(Reply::Sealed(SealAnswer {
+        fence: FenceReceipt {
+            key,
+            member: rep_inc,
+            answered_by: rep_inc,
+            applied: Slot(10),
+        },
+        tail: Some(TailReport {
+            clean: true,
+            floor: Offset::ZERO,
+            tail: Offset::new(1).expect("o"),
+            beyond: Vec::new(),
+            unavailable: Vec::new(),
+            committed: Offset::new(1).expect("o"),
+            retained_bytes: (1 << 20) + 64,
+        }),
+    }));
+    n2.peers
+        .reply(inbound_ctrl_origin, sealed_reply.clone())
+        .expect("reply sealed on control");
+
+    let (ctrl_reply_origin, received_sealed) = wait_for_message(&mut n1.rx.control).await;
+    assert_eq!(ctrl_reply_origin, ctrl_out);
+    assert_eq!(received_sealed, sealed_reply);
+
+    // 3. Verify node 2's /_autobus/health is 200 while /_autobus/ready is 503.
+    let health_resp = raw_http_status(n2.addr, "/_autobus/health").await;
+    let ready_resp = raw_http_status(n2.addr, "/_autobus/ready").await;
+    assert_eq!(health_resp, 200);
+    assert_eq!(ready_resp, 503);
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+async fn raw_http_status(addr: SocketAddr, path: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    tcp.write_all(req.as_bytes()).await.expect("write");
+    let mut resp = Vec::new();
+    tcp.read_to_end(&mut resp).await.expect("read");
+    let text = String::from_utf8_lossy(&resp);
+    text.split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("u16")
+}
+
+#[tokio::test]
+async fn client_connection_cap_does_not_starve_peer_endpoint() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(1)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(1)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(2), nodes);
+
+    let b1 = StubBackend::new(CLUSTER, GEN);
+    let user_seed = NKeySeed::generate_user();
+    b1.grant_key(user_seed.client_key(), Permissions::ALL);
+
+    // Restrict client connections to 1 on node 1, while peer limit stays 16.
+    let edge_limits = EdgeLimits {
+        max_connections: 1,
+        ..Default::default()
+    };
+    let mut n1 = spawn_peer_node(
+        l1,
+        b1,
+        edge_limits,
+        PeerConfig::new(
+            s1,
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(1)),
+            },
+        ),
+    )
+    .await;
+
+    // Occupy 100% of node 1's client connection cap.
+    let client1 = Client::connect(ClientConfig {
+        servers: vec![url1.clone()],
+        seed: user_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("client 1 connects");
+
+    // A second client is rejected while client 1 holds the single client slot.
+    let client2 = Client::connect(ClientConfig {
+        servers: vec![url1.clone()],
+        seed: user_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(1),
+        verbose: false,
+    })
+    .await;
+    assert!(client2.is_err(), "2nd client must hit client limit");
+
+    // Meanwhile node 2 still connects cleanly over /_autobus/peer!
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s2,
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(1)),
+            },
+        ),
+    )
+    .await;
+
+    let _ = wait_for_up(&mut n2.rx.control, NodeId(1), true).await;
+    let _ = wait_for_up(&mut n1.rx.control, NodeId(2), false).await;
+
+    client1.close().await;
+    n2.stop().await;
+    n1.stop().await;
+}
+
+#[tokio::test]
+async fn handshake_matrix_rejects_bad_peers_enforces_pre_boot_and_catches_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let peer_url = peer_endpoint_url(&format!("ws://{addr}")).expect("url");
+
+    let server_signer = NodeSigner::generate();
+    let valid_signer = NodeSigner::generate();
+    let wrong_signer = NodeSigner::generate();
+    let blocked_signer = NodeSigner::generate();
+    let removed_signer = NodeSigner::generate();
+    let late_signer = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            server_signer.node_key(),
+            format!("ws://{addr}"),
+            NodeState::Active,
+            Some(Slot(10)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            valid_signer.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(20)),
+        ),
+    );
+    nodes.insert(
+        NodeId(3),
+        node_view(
+            3,
+            blocked_signer.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Blocked,
+            Some(Slot(15)),
+        ),
+    );
+    nodes.insert(
+        NodeId(4),
+        node_view(
+            4,
+            removed_signer.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Removed,
+            Some(Slot(15)),
+        ),
+    );
+    let initial_view = build_view(CLUSTER, GEN, Slot(25), nodes.clone());
+
+    // Catch-up view adds NodeId(5) at slot 30.
+    let mut later_nodes = nodes;
+    later_nodes.insert(
+        NodeId(5),
+        node_view(
+            5,
+            late_signer.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(30)),
+        ),
+    );
+    let later_view = build_view(CLUSTER, GEN, Slot(30), later_nodes);
+    let catch_up_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&catch_up_calls);
+    let later_ref = Arc::clone(&later_view);
+    let catch_up: PeerCatchUp = Arc::new(move |_slot| {
+        calls_ref.fetch_add(1, Ordering::AcqRel);
+        let v = Arc::clone(&later_ref);
+        Box::pin(async move { Some(v) })
+    });
+
+    let mut cfg = PeerConfig::new(
+        server_signer,
+        initial_view,
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(10)),
+        },
+    );
+    cfg.min_version = 1;
+    cfg.max_version = 2;
+    cfg.catch_up = Some(catch_up);
+
+    let mut node = spawn_peer_node(
+        listener,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg,
+    )
+    .await;
+
+    let send_step1 = |hello: ClientHello| {
+        let url = peer_url.clone();
+        async move {
+            let (mut ws, _) = connect_async(&url).await.expect("ws");
+            ws.send(Message::Binary(Bytes::from(
+                ConnectHello::Link(hello).to_bytes(),
+            )))
+            .await
+            .expect("send hello");
+            let Message::Binary(reply) = ws.next().await.expect("reply").expect("ok") else {
+                panic!("expected binary handshake response");
+            };
+            let msg = ServerHandshakeMsg::from_slice(&reply).expect("decode response");
+            (ws, msg)
+        }
+    };
+
+    let base_hello = |node_id: NodeId, boot: Option<Slot>, class: LinkClass| ClientHello {
+        min_version: 1,
+        max_version: 1,
+        capabilities: 0,
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        node: node_id,
+        boot_slot: boot,
+        nonce: [0x11; 32],
+        dialed_url: peer_url.clone(),
+        class,
+        registry_slot: Slot(25),
+    };
+
+    // 1. Cluster mismatch.
+    let mut h = base_hello(NodeId(2), Some(Slot(20)), LinkClass::Control);
+    h.cluster_id = ClusterId([0x99; 16]);
+    let (_, resp) = send_step1(h).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::ClusterMismatch)
+    );
+
+    // 2. Generation mismatch names both generations.
+    let other_gen = GenerationId([0xee; 16]);
+    let mut h = base_hello(NodeId(2), Some(Slot(20)), LinkClass::Control);
+    h.recovery_generation = other_gen;
+    let (_, resp) = send_step1(h).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::GenerationMismatch {
+            local: GEN,
+            remote: other_gen,
+        })
+    );
+
+    // 3. Incompatible wire version.
+    let mut h = base_hello(NodeId(2), Some(Slot(20)), LinkClass::Control);
+    h.min_version = 3;
+    h.max_version = 4;
+    let (_, resp) = send_step1(h).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::IncompatibleVersion {
+            local_min: 1,
+            local_max: 2,
+        })
+    );
+
+    // 4. Unknown node (even after catch-up).
+    let h = base_hello(NodeId(99), Some(Slot(1)), LinkClass::Control);
+    let (_, resp) = send_step1(h).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::UnknownNode)
+    );
+
+    // 5. Blocked and Removed nodes rejected.
+    let (_, resp) = send_step1(base_hello(NodeId(3), Some(Slot(15)), LinkClass::Control)).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+    );
+    let (_, resp) = send_step1(base_hello(NodeId(4), Some(Slot(15)), LinkClass::Control)).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+    );
+
+    // 6. Stale boot_slot rejected with current boot slot.
+    let (_, resp) = send_step1(base_hello(NodeId(2), Some(Slot(19)), LinkClass::Control)).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::StaleBoot { current: Slot(20) })
+    );
+
+    // 7. Pre-boot peer rejected on Data link.
+    let (_, resp) = send_step1(base_hello(NodeId(2), None, LinkClass::Data)).await;
+    assert_eq!(
+        resp,
+        ServerHandshakeMsg::Reject(HandshakeReject::ClassNotAllowedBeforeBoot)
+    );
+
+    // 8. Wrong key / forged signature rejected in step 3 with BadSignature.
+    let h = base_hello(NodeId(2), Some(Slot(20)), LinkClass::Control);
+    let (mut ws, resp) = send_step1(h.clone()).await;
+    let ServerHandshakeMsg::Hello(sh) = resp else {
+        panic!("expected ServerHello, got {resp:?}");
+    };
+    let transcript = build_link_transcript(&TranscriptInput {
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        version: sh.version,
+        capabilities: sh.capabilities,
+        dialer_node: h.node,
+        acceptor_node: sh.node,
+        dialer_boot: h.boot_slot,
+        acceptor_boot: sh.boot_slot,
+        dialer_nonce: &h.nonce,
+        acceptor_nonce: &sh.nonce,
+        dialed_url: &h.dialed_url,
+        class: h.class,
+        dialer_slot: h.registry_slot,
+        acceptor_slot: sh.registry_slot,
+        role: HandshakeRole::Dialer,
+    });
+    let forged_sig = wrong_signer.sign(&transcript).expect("sign");
+    ws.send(Message::Binary(Bytes::from(
+        ClientAuth {
+            signature: forged_sig,
+        }
+        .to_bytes(),
+    )))
+    .await
+    .expect("send auth");
+    let Message::Binary(ack) = ws.next().await.expect("ack").expect("ok") else {
+        panic!("expected binary ack");
+    };
+    assert_eq!(
+        ServerAuthAck::from_slice(&ack).expect("decode ack"),
+        ServerAuthAck::Reject(HandshakeReject::BadSignature)
+    );
+
+    // 9. Wrong nonce signed in step 3 rejected with BadSignature.
+    let (mut ws, resp) = send_step1(h.clone()).await;
+    let ServerHandshakeMsg::Hello(sh) = resp else {
+        panic!("expected ServerHello");
+    };
+    let wrong_nonce = [0x99; 32];
+    let bad_transcript = build_link_transcript(&TranscriptInput {
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        version: sh.version,
+        capabilities: sh.capabilities,
+        dialer_node: h.node,
+        acceptor_node: sh.node,
+        dialer_boot: h.boot_slot,
+        acceptor_boot: sh.boot_slot,
+        dialer_nonce: &h.nonce,
+        acceptor_nonce: &wrong_nonce,
+        dialed_url: &h.dialed_url,
+        class: h.class,
+        dialer_slot: h.registry_slot,
+        acceptor_slot: sh.registry_slot,
+        role: HandshakeRole::Dialer,
+    });
+    let bad_sig = valid_signer.sign(&bad_transcript).expect("sign");
+    ws.send(Message::Binary(Bytes::from(
+        ClientAuth { signature: bad_sig }.to_bytes(),
+    )))
+    .await
+    .expect("send auth");
+    let Message::Binary(ack) = ws.next().await.expect("ack").expect("ok") else {
+        panic!("expected binary ack");
+    };
+    assert_eq!(
+        ServerAuthAck::from_slice(&ack).expect("decode ack"),
+        ServerAuthAck::Reject(HandshakeReject::BadSignature)
+    );
+
+    // 10. Catch-up admits NodeId(5) and N/N+1 negotiates version 2!
+    let mut h5 = base_hello(NodeId(5), Some(Slot(30)), LinkClass::Control);
+    h5.min_version = 2;
+    h5.max_version = 3;
+    h5.registry_slot = Slot(30);
+    let (mut ws5, resp5) = send_step1(h5.clone()).await;
+    let ServerHandshakeMsg::Hello(sh5) = resp5 else {
+        panic!("catch-up must admit NodeId(5), got {resp5:?}");
+    };
+    assert_eq!(sh5.version, 2);
+    assert!(catch_up_calls.load(Ordering::Acquire) >= 1);
+    let t5 = build_link_transcript(&TranscriptInput {
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        version: sh5.version,
+        capabilities: sh5.capabilities,
+        dialer_node: h5.node,
+        acceptor_node: sh5.node,
+        dialer_boot: h5.boot_slot,
+        acceptor_boot: sh5.boot_slot,
+        dialer_nonce: &h5.nonce,
+        acceptor_nonce: &sh5.nonce,
+        dialed_url: &h5.dialed_url,
+        class: h5.class,
+        dialer_slot: h5.registry_slot,
+        acceptor_slot: sh5.registry_slot,
+        role: HandshakeRole::Dialer,
+    });
+    let sig5 = late_signer.sign(&t5).expect("sign");
+    ws5.send(Message::Binary(Bytes::from(
+        ClientAuth { signature: sig5 }.to_bytes(),
+    )))
+    .await
+    .expect("send auth 5");
+    let Message::Binary(ack5) = ws5.next().await.expect("ack5").expect("ok") else {
+        panic!("expected ack5");
+    };
+    assert_eq!(
+        ServerAuthAck::from_slice(&ack5).expect("decode"),
+        ServerAuthAck::Ok
+    );
+    let _ = wait_for_up(&mut node.rx.control, NodeId(5), false).await;
+    drop(ws5);
+
+    // 11. Pre-boot peer (boot: None) admitted on Control: Registry message
+    //     passes, then a non-allowed_before_boot() message closes the link.
+    let h_pre = base_hello(NodeId(2), None, LinkClass::Control);
+    let (mut ws_pre, resp_pre) = send_step1(h_pre.clone()).await;
+    let ServerHandshakeMsg::Hello(sh_pre) = resp_pre else {
+        panic!("pre-boot Control must be admitted, got {resp_pre:?}");
+    };
+    let t_pre = build_link_transcript(&TranscriptInput {
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        version: sh_pre.version,
+        capabilities: sh_pre.capabilities,
+        dialer_node: h_pre.node,
+        acceptor_node: sh_pre.node,
+        dialer_boot: h_pre.boot_slot,
+        acceptor_boot: sh_pre.boot_slot,
+        dialer_nonce: &h_pre.nonce,
+        acceptor_nonce: &sh_pre.nonce,
+        dialed_url: &h_pre.dialed_url,
+        class: h_pre.class,
+        dialer_slot: h_pre.registry_slot,
+        acceptor_slot: sh_pre.registry_slot,
+        role: HandshakeRole::Dialer,
+    });
+    let sig_pre = valid_signer.sign(&t_pre).expect("sign");
+    ws_pre
+        .send(Message::Binary(Bytes::from(
+            ClientAuth { signature: sig_pre }.to_bytes(),
+        )))
+        .await
+        .expect("send auth pre");
+    let Message::Binary(ack_pre) = ws_pre.next().await.expect("ack").expect("ok") else {
+        panic!("expected ack");
+    };
+    assert_eq!(
+        ServerAuthAck::from_slice(&ack_pre).expect("decode"),
+        ServerAuthAck::Ok
+    );
+    let pre_origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
+    assert_eq!(pre_origin.peer.boot, None);
+
+    // Allowed message before boot passes through.
+    let reg_msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 });
+    ws_pre
+        .send(Message::Binary(Bytes::from(
+            PeerFrame::Single(Bytes::from(reg_msg.to_bytes())).to_bytes(),
+        )))
+        .await
+        .expect("send registry msg");
+    let (got_origin, got_msg) = wait_for_message(&mut node.rx.control).await;
+    assert_eq!(got_origin, pre_origin);
+    assert_eq!(got_msg, reg_msg);
+
+    // Disallowed message before boot closes the link immediately.
+    let bad_pre_msg = PeerMessage::Request(Request::Seal(Seal {
+        member: Member {
+            key: EpochKey {
+                generation: GEN,
+                shard: ShardId(1),
+                epoch: Epoch::FIRST,
+            },
+            sequencer: Incarnation {
+                generation: GEN,
+                node: NodeId(2),
+                boot_slot: Slot(20),
+            },
+            replica: Incarnation {
+                generation: GEN,
+                node: NodeId(1),
+                boot_slot: Slot(10),
+            },
+        },
+        required_slot: Slot(25),
+    }));
+    ws_pre
+        .send(Message::Binary(Bytes::from(
+            PeerFrame::Single(Bytes::from(bad_pre_msg.to_bytes())).to_bytes(),
+        )))
+        .await
+        .expect("send forbidden pre-boot msg");
+
+    let reason = wait_for_down(&mut node.rx.control, pre_origin.link).await;
+    assert!(
+        matches!(reason, DisconnectReason::ProtocolError(_)),
+        "expected ProtocolError, got {reason:?}"
+    );
+
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn full_queue_returns_full_drop_discards_inflight_and_redial_plus_block_work() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(6)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes.clone());
+
+    // Small bounded send queue on node 1 to verify PeerSendError::Full cleanly.
+    let mut cfg1 = PeerConfig::new(
+        s1.clone(),
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+    cfg1.limits = PeerLimits {
+        data_queue_msgs: 2,
+        data_queue_bytes: 256 * 1024,
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        ..Default::default()
+    };
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+
+    let mut cfg2 = PeerConfig::new(
+        s2.clone(),
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        },
+    );
+    cfg2.limits = PeerLimits {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        ..Default::default()
+    };
+    let n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    let data_origin1 = wait_for_up(&mut n1.rx.data, NodeId(2), true).await;
+    let ctrl_origin1 = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+
+    // 1. Burst messages on Data without yielding so the 2-msg queue fills and
+    //    returns PeerSendError::Full immediately without blocking.
+    let small_msg = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![7u8; 4096])));
+    let mut saw_full = false;
+    for _ in 0..64 {
+        if matches!(
+            n1.peers
+                .try_send(NodeId(2), LinkClass::Data, small_msg.clone()),
+            Err(PeerSendError::Full {
+                class: LinkClass::Data,
+                ..
+            })
+        ) {
+            saw_full = true;
+            break;
+        }
+    }
+    assert!(
+        saw_full,
+        "bounded data queue must return PeerSendError::Full"
+    );
+
+    // 2. Stop node 2 -> node 1 observes Down, reply to old Origin fails with
+    //    Disconnected, and nothing is replayed once node 2 returns at a new URL.
+    n2.stop().await;
+    let _ = wait_for_down(&mut n1.rx.data, data_origin1.link).await;
+    let _ = wait_for_down(&mut n1.rx.control, ctrl_origin1.link).await;
+    assert_eq!(
+        n1.peers.reply(data_origin1, small_msg.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+
+    // Start node 2 on a fresh listener and update topology (UrlChanged).
+    let l2_new = TcpListener::bind("127.0.0.1:0").await.expect("bind 2b");
+    let url2_new = format!("ws://{}", l2_new.local_addr().expect("addr2b"));
+    let mut nodes2 = nodes.clone();
+    nodes2.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2_new, NodeState::Active, Some(Slot(6))),
+    );
+    let view2 = build_view(CLUSTER, GEN, Slot(11), nodes2.clone());
+    let mut n2_new = spawn_peer_node(
+        l2_new,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s2,
+            Arc::clone(&view2),
+            PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(6)),
+            },
+        ),
+    )
+    .await;
+    n1.peers.update(
+        Arc::clone(&view2),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+
+    let data_origin2 = wait_for_up(&mut n1.rx.data, NodeId(2), true).await;
+    assert_ne!(data_origin2.link, data_origin1.link);
+
+    // Send one fresh message and confirm only that fresh message arrives (none
+    // of the old link's dropped burst was replayed).
+    let fresh = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 2 });
+    let sent_fresh_origin = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Data, fresh.clone())
+        .expect("send fresh");
+    assert_eq!(sent_fresh_origin, data_origin2);
+    // Reply to the old Origin must still fail even while a new link to node 2 is up.
+    assert_eq!(
+        n1.peers.reply(data_origin1, small_msg.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+    let (_, got_fresh) = wait_for_message(&mut n2_new.rx.data).await;
+    assert_eq!(got_fresh, fresh);
+
+    // 3. Blocking node 2 immediately closes active links with Blocked.
+    let mut blocked_nodes = nodes2;
+    blocked_nodes.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    let blocked_view = build_view(CLUSTER, GEN, Slot(12), blocked_nodes);
+    n1.peers.update(
+        blocked_view,
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+    let block_reason = wait_for_down(&mut n1.rx.data, data_origin2.link).await;
+    assert_eq!(block_reason, DisconnectReason::Blocked);
+
+    n1.stop().await;
+    n2_new.stop().await;
+}
+
+#[tokio::test]
+async fn bulk_links_carry_chunked_snapshot_and_fetch_and_allow_pre_boot_registry_only() {
+    use autobus_core::range::OffsetRange;
+    use autobus_core::store::{ReadItems, ReadPage, Select};
+    use autobus_core::wire::DecisionRef;
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    // Node 1 starts pre-boot (boot: None); Node 2 is booted (boot: Some(Slot(6))).
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1.clone(), NodeState::Active, None),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(6)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes.clone());
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s1.clone(),
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(1),
+                boot: None,
+            },
+        ),
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            s2.clone(),
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(6)),
+            },
+        ),
+    )
+    .await;
+
+    // 1. Pre-boot node 1 connects on Bulk to node 2 and pulls a >1 MiB chunked
+    //    SnapshotPart.
+    let bulk_pre = wait_for_up(&mut n1.rx.bulk, NodeId(2), true).await;
+    assert_eq!(bulk_pre.class, LinkClass::Bulk);
+    let snap_req = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+        read: 1,
+        through: None,
+        at_least: Slot(10),
+        offset: 0,
+        max_bytes: 2 << 20,
+    });
+    let sent_bulk_pre = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Bulk, snap_req.clone())
+        .expect("send snapshot read before boot");
+    assert_eq!(sent_bulk_pre, bulk_pre);
+    let (in_bulk_pre, got_req) = wait_for_message(&mut n2.rx.bulk).await;
+    assert_eq!(in_bulk_pre.peer.boot, None);
+    assert_eq!(got_req, snap_req);
+
+    // Reply with a 1.5 MiB SnapshotPart that chunks cleanly over Bulk.
+    let big_part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+        read: 1,
+        through: Slot(10),
+        total: (3 << 19) as u64,
+        sha256: [0x33; 32],
+        offset: 0,
+        bytes: Bytes::from(vec![0x5c; 3 << 19]),
+    });
+    n2.peers
+        .reply(in_bulk_pre, big_part.clone())
+        .expect("reply chunked snapshot part");
+    let (got_reply_origin, got_part) = wait_for_message(&mut n1.rx.bulk).await;
+    assert_eq!(got_reply_origin, bulk_pre);
+    assert_eq!(got_part, big_part);
+
+    // 2. Sending a non-allowed_before_boot() message (Request::Fetch) from
+    //    pre-boot node 1 causes node 2 to close the Bulk link.
+    let epoch_key = EpochKey {
+        generation: GEN,
+        shard: ShardId(2),
+        epoch: Epoch::FIRST,
+    };
+    let fetch_call = RangeCall {
+        id: 1,
+        to: Incarnation {
+            generation: GEN,
+            node: NodeId(2),
+            boot_slot: Slot(6),
+        },
+        key: epoch_key,
+        required_slot: Slot(10),
+        decision: Some(DecisionRef {
+            decided_at: Slot(8),
+            version: 1,
+        }),
+        range: OffsetRange::new(Offset::new(1).expect("o"), Offset::new(10).expect("o"))
+            .expect("range"),
+        timeout_ms: 2_000,
+    };
+    let fetch_msg = PeerMessage::Request(Request::Fetch(Fetch {
+        call: fetch_call,
+        select: Select::Queue(QueueName::new("orders").expect("q")),
+        start_ms: None,
+        max_items: 10,
+        max_bytes: 2 << 20,
+    }));
+    n1.peers
+        .try_send(NodeId(2), LinkClass::Bulk, fetch_msg.clone())
+        .expect("send fetch pre-boot");
+    let reason = wait_for_down(&mut n2.rx.bulk, in_bulk_pre.link).await;
+    assert!(matches!(reason, DisconnectReason::ProtocolError(_)));
+
+    // 3. Boot node 1 (Slot(11)); now Fetch and RangeReply exchange cleanly over Bulk.
+    let mut booted_nodes = nodes;
+    booted_nodes.get_mut(&NodeId(1)).expect("n1").boot = Some(Slot(11));
+    let booted_view = build_view(CLUSTER, GEN, Slot(11), booted_nodes);
+    n2.peers.update(
+        Arc::clone(&booted_view),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        },
+    );
+    n1.peers.update(
+        booted_view,
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(11)),
+        },
+    );
+
+    // Wait for a fresh booted Bulk outbound link from node 1 to node 2.
+    let bulk_booted = loop {
+        let up = wait_for_up(&mut n1.rx.bulk, NodeId(2), true).await;
+        if up.link != bulk_pre.link {
+            break up;
+        }
+    };
+    n1.peers
+        .try_send(NodeId(2), LinkClass::Bulk, fetch_msg.clone())
+        .expect("send fetch booted");
+    let (in_bulk_booted, got_fetch) = wait_for_message(&mut n2.rx.bulk).await;
+    assert_eq!(in_bulk_booted.peer.boot, Some(Slot(11)));
+    assert_eq!(got_fetch, fetch_msg);
+
+    let range_reply = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
+        call: fetch_call,
+        result: Ok(RangeDone::Page(ReadPage {
+            items: ReadItems::Records(Vec::new()),
+            scanned_through: Offset::new(10).expect("o"),
+        })),
+    })));
+    n2.peers
+        .reply(in_bulk_booted, range_reply.clone())
+        .expect("reply range page");
+    let (reply_origin, got_range) = wait_for_message(&mut n1.rx.bulk).await;
+    assert_eq!(reply_origin, bulk_booted);
+    assert_eq!(got_range, range_reply);
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+// Test-only ECDSA P-256 CA and leaf certificate for 127.0.0.1 / localhost.
+const TEST_CA_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBmzCCAUGgAwIBAgIUbe9uvAxLjdJFYY5IDiqkjwoXt6IwCgYIKoZIzj0EAwIw\n\
+GjEYMBYGA1UEAwwPYXV0b2J1cy10ZXN0LWNhMCAXDTI2MTIyMzEwNTMxMFoYDzIx\n\
+MjYxMTI5MTA1MzEwWjAaMRgwFgYDVQQDDA9hdXRvYnVzLXRlc3QtY2EwWTATBgcq\n\
+hkjOPQIBBggqhkjOPQMBBwNCAASlIJwUf31uPySpIPnk6XMPzzEUeIKyTLUJ/bxi\n\
+HBcsoCjJ6KkiyXNKPt+qasL1Z9pXVCkVWlW0zSBMmUGEGBe7o2MwYTAdBgNVHQ4E\n\
+FgQUUHSHcB/kp63YMmCvyFJwdSsR78YwHwYDVR0jBBgwFoAUUHSHcB/kp63YMmCv\n\
+yFJwdSsR78YwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI\n\
+zj0EAwIDSAAwRQIgOjd4Iex0XI5Kpi0dtzlXRAkfXHaXP8wqIWRs/cRzwbUCIQCN\n\
+17az/jer+e0IDYrNRa4yZRMzonKFCznICbKiXw4hpA==\n\
+-----END CERTIFICATE-----\n";
+
+const TEST_SRV_CERT_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBxjCCAWugAwIBAgIUR/KIGiHmZZ0ActoahbXUlXMt4YgwCgYIKoZIzj0EAwIw\n\
+GjEYMBYGA1UEAwwPYXV0b2J1cy10ZXN0LWNhMCAXDTI2MTIyMzEwNTMxMFoYDzIx\n\
+MjYxMTI5MTA1MzEwWjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAATvK6IeKbMNve3cztDk+Lv96LaWPgb4nB/8yrVppeQcpbz+\n\
+3zt26QReNIo0OezYp7IgoMkFpW0TcEO/1Wes5u5fo4GSMIGPMAwGA1UdEwEB/wQC\n\
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQT\n\
+MBGHBH8AAAGCCWxvY2FsaG9zdDAdBgNVHQ4EFgQUbyR6TH18tSqYiOY42ftJdwQ3\n\
+YmUwHwYDVR0jBBgwFoAUUHSHcB/kp63YMmCvyFJwdSsR78YwCgYIKoZIzj0EAwID\n\
+SQAwRgIhAKQPfLLsyZHy3x3hyvlboPnwHdk1y0CjHLDEZaWiIhoSAiEA0xxCnP2g\n\
+9N6nRF6VQwEWKfwU1n20FgcDEAKyoufe+hg=\n\
+-----END CERTIFICATE-----\n";
+
+const TEST_SRV_KEY_PEM: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJnsJmPw/LkT+0rNY\n\
+75ULGgndkYpnS7USx6alXULri1ihRANCAATvK6IeKbMNve3cztDk+Lv96LaWPgb4\n\
+nB/8yrVppeQcpbz+3zt26QReNIo0OezYp7IgoMkFpW0TcEO/1Wes5u5f\n\
+-----END PRIVATE KEY-----\n";
+
+struct TlsProxy {
+    addr: SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TlsProxy {
+    fn start(upstream_addr: SocketAddr) -> Self {
+        use std::io::{Cursor as IoCursor, Read, Write};
+        use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+
+        let certs: Vec<_> = rustls_pemfile::certs(&mut IoCursor::new(TEST_SRV_CERT_PEM))
+            .collect::<Result<_, _>>()
+            .expect("cert pem");
+        let key = rustls_pemfile::private_key(&mut IoCursor::new(TEST_SRV_KEY_PEM))
+            .expect("key pem")
+            .expect("key present");
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server cert"),
+        );
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("tls bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("tls addr");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let (mut client_tcp, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let cfg = Arc::clone(&tls_server_cfg);
+                let stop_conn = Arc::clone(&stop_bg);
+                std::thread::spawn(move || {
+                    let _ = client_tcp.set_nonblocking(false);
+                    let _ = client_tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                    let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    if conn.complete_io(&mut client_tcp).is_err() {
+                        return;
+                    }
+                    let Ok(mut upstream) = StdTcpStream::connect(upstream_addr) else {
+                        return;
+                    };
+                    let _ = client_tcp.set_nodelay(true);
+                    let _ = upstream.set_nodelay(true);
+                    let _ = client_tcp.set_nonblocking(true);
+                    let _ = upstream.set_nonblocking(true);
+
+                    let mut to_upstream: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 65_536];
+                    let mut client_eof = false;
+                    let mut upstream_eof = false;
+
+                    while !stop_conn.load(Ordering::Acquire) {
+                        let mut progressed = false;
+
+                        // Flush encrypted TLS records to client.
+                        while conn.wants_write() {
+                            match conn.write_tls(&mut client_tcp) {
+                                Ok(0) => {
+                                    client_eof = true;
+                                    break;
+                                }
+                                Ok(_) => progressed = true,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Read TLS bytes from client.
+                        if !client_eof && to_upstream.len() < 256 * 1024 {
+                            match conn.read_tls(&mut client_tcp) {
+                                Ok(0) => client_eof = true,
+                                Ok(_) => {
+                                    progressed = true;
+                                    if conn.process_new_packets().is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Drain any decrypted plaintext (including bytes buffered
+                        // during complete_io) into `to_upstream`.
+                        while to_upstream.len() < 256 * 1024 {
+                            match conn.reader().read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    to_upstream.extend_from_slice(&buf[..n]);
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Drain decrypted bytes to upstream.
+                        while !to_upstream.is_empty() {
+                            match upstream.write(&to_upstream) {
+                                Ok(0) => return,
+                                Ok(n) => {
+                                    to_upstream.drain(..n);
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Read plaintext from upstream and encrypt into TLS buffer.
+                        if !upstream_eof {
+                            match upstream.read(&mut buf) {
+                                Ok(0) => {
+                                    upstream_eof = true;
+                                    conn.send_close_notify();
+                                    progressed = true;
+                                }
+                                Ok(n) => {
+                                    if conn.writer().write_all(&buf[..n]).is_err() {
+                                        return;
+                                    }
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Flush any newly encrypted records immediately.
+                        while conn.wants_write() {
+                            match conn.write_tls(&mut client_tcp) {
+                                Ok(0) => {
+                                    client_eof = true;
+                                    break;
+                                }
+                                Ok(_) => progressed = true,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
+                            }
+                        }
+
+                        if (client_eof && to_upstream.is_empty())
+                            || (upstream_eof && !conn.wants_write())
+                        {
+                            break;
+                        }
+                        if !progressed {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TlsProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn wss_peer_links_and_probe_verify_custom_ca_reject_untrusted_and_answer_probe_only() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let addr1 = l1.local_addr().expect("addr1");
+    let addr2 = l2.local_addr().expect("addr2");
+    let proxy2 = TlsProxy::start(addr2);
+
+    let url1 = format!("ws://{addr1}");
+    let wss_url2 = format!("wss://127.0.0.1:{}", proxy2.addr.port());
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let other_signer = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            wss_url2.clone(),
+            NodeState::Active,
+            Some(Slot(6)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+
+    let mut cfg1 = PeerConfig::new(
+        s1.clone(),
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+    cfg1.ca_pem = Some(TEST_CA_PEM.to_vec());
+
+    let mut cfg2 = PeerConfig::new(
+        s2.clone(),
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        },
+    );
+    cfg2.ca_pem = Some(TEST_CA_PEM.to_vec());
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    // 1. Node 1 dials node 2 over wss:// with custom CA across all 3 link classes.
+    let ctrl_up = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+    let data_up = wait_for_up(&mut n1.rx.data, NodeId(2), true).await;
+    let bulk_up = wait_for_up(&mut n1.rx.bulk, NodeId(2), true).await;
+    assert_eq!(ctrl_up.peer.node, NodeId(2));
+    assert_eq!(data_up.peer.node, NodeId(2));
+    assert_eq!(bulk_up.peer.node, NodeId(2));
+
+    let msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 3 });
+    let sent_wss_origin = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Control, msg.clone())
+        .expect("send over wss");
+    assert_eq!(sent_wss_origin, ctrl_up);
+    let (_, got) = wait_for_message(&mut n2.rx.control).await;
+    assert_eq!(got, msg);
+
+    // 2. PeerHandle::probe over wss:// returns verified NodeKey + PeerId.
+    let res = n1
+        .peers
+        .probe(&wss_url2, Some(s2.node_key()), Duration::from_secs(3))
+        .await
+        .expect("wss probe succeeds with custom CA");
+    assert_eq!(
+        res,
+        ProbeResult {
+            key: s2.node_key(),
+            peer: Some(PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(6)),
+            }),
+        }
+    );
+
+    // 3. Probe rejects wrong expected_key with UnexpectedKey.
+    let mismatch = n1
+        .peers
+        .probe(
+            &wss_url2,
+            Some(other_signer.node_key()),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("wrong expected_key must fail");
+    assert_eq!(
+        mismatch,
+        ProbeError::UnexpectedKey {
+            expected: other_signer.node_key(),
+            actual: s2.node_key(),
+        }
+    );
+
+    // 4. Standalone probe_peer over wss:// WITHOUT custom CA rejects untrusted cert.
+    let untrusted = probe_peer(&wss_url2, Some(s2.node_key()), None, Duration::from_secs(3))
+        .await
+        .expect_err("untrusted cert must be rejected");
+    assert!(matches!(untrusted, ProbeError::Transport(_)));
+
+    // 5. Probe-only acceptor (pre-admission joiner listener) returns verified
+    //    NodeKey with peer: None.
+    let joiner_signer = NodeSigner::generate();
+    let joiner_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind joiner");
+    let joiner_url = format!("ws://{}", joiner_listener.local_addr().expect("addr"));
+    let joiner_backend = StubBackend::new(CLUSTER, GEN);
+    joiner_backend.set_ready(false);
+    let joiner_cfg = ServerConfig {
+        limits: EdgeLimits::default(),
+        health_check: None,
+        peer: Some(PeerAcceptor::probe_only(joiner_signer.clone(), 8)),
+    };
+    let (joiner_srv, joiner_handle) =
+        Server::from_listener(joiner_listener, joiner_backend, joiner_cfg).expect("joiner srv");
+    let joiner_task = tokio::spawn(async move {
+        let _ = joiner_srv.run().await;
+    });
+
+    let joiner_probe = probe_peer(
+        &joiner_url,
+        Some(joiner_signer.node_key()),
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("probe-only listener answers");
+    assert_eq!(
+        joiner_probe,
+        ProbeResult {
+            key: joiner_signer.node_key(),
+            peer: None,
+        }
+    );
+
+    joiner_handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), joiner_task).await;
+    n1.stop().await;
+    n2.stop().await;
+    drop(proxy2);
+}
+
+#[tokio::test]
+async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_snapshots() {
+    let seed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind seed");
+    let seed_addr = seed_listener.local_addr().expect("seed addr");
+    let seed_url = format!("ws://{seed_addr}");
+    let tls_proxy = TlsProxy::start(seed_addr);
+    let seed_wss = format!("wss://127.0.0.1:{}", tls_proxy.addr.port());
+
+    let seed_signer = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            seed_signer.node_key(),
+            seed_url.clone(),
+            NodeState::Active,
+            Some(Slot(1)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+
+    let mut seed = spawn_peer_node(
+        seed_listener,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            seed_signer,
+            view,
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(1)),
+            },
+        ),
+    )
+    .await;
+
+    // Fresh joiner key that is NOT present in seed's RegistryView.
+    let joiner_signer = NodeSigner::generate();
+    let base_req = JoinRequest {
+        cluster: CLUSTER,
+        token: TokenId([0x77; 16]),
+        secret: [0xcd; 32],
+        url: "ws://127.0.0.1:9002".into(),
+        zone: Some("z2".into()),
+        roles: Roles::ALL,
+    };
+
+    // 1. Cluster mismatch fails on the joiner BEFORE sending JoinRequest.
+    let mut wrong_cluster_req = base_req.clone();
+    wrong_cluster_req.cluster = ClusterId([0x99; 16]);
+    let wrong_err = dial_join(
+        &seed_url,
+        &joiner_signer,
+        wrong_cluster_req,
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect_err("wrong cluster must fail");
+    assert_eq!(
+        wrong_err,
+        JoinError::WrongCluster {
+            expected: ClusterId([0x99; 16]),
+            actual: CLUSTER,
+        }
+    );
+
+    // 2. Seed refusing a join request delivers JoinOutcome::Refused and closes cleanly.
+    let seed_handle_refuse = seed.peers.clone();
+    let refuse_signer = joiner_signer.clone();
+    let refuse_req = base_req.clone();
+    let refuse_task = tokio::spawn(async move {
+        dial_join(
+            &seed_url,
+            &refuse_signer,
+            refuse_req,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+    });
+    let (refuse_link, got_key, got_req) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = seed.rx.control.recv().await {
+            if let PeerEvent::Join { link, key, request } = ev {
+                return (link, key, request);
+            }
+        }
+        panic!("control closed before PeerEvent::Join");
+    })
+    .await
+    .expect("join event");
+    assert_eq!(got_key, joiner_signer.node_key());
+    assert_eq!(got_req.token, TokenId([0x77; 16]));
+    assert_eq!(got_req.secret, [0xcd; 32]);
+    seed_handle_refuse
+        .answer_join(refuse_link, JoinAnswer::Refused(JoinRefusal::Token))
+        .expect("answer refused");
+    let refused = refuse_task.await.expect("join").expect("outcome");
+    assert!(matches!(refused, JoinOutcome::Refused(JoinRefusal::Token)));
+
+    // 3. Untrusted wss:// join without custom CA fails TLS verification.
+    let untrusted = dial_join(
+        &seed_wss,
+        &joiner_signer,
+        base_req.clone(),
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect_err("untrusted wss must fail");
+    assert!(matches!(untrusted, JoinError::Transport(_)));
+
+    // 4. Seed admitting a join over wss:// with custom CA promotes the exact
+    //    same connection into LinkClass::Bulk for PeerId { node: 2, boot: None }
+    //    and exchanges a >1 MiB chunked SnapshotPart!
+    let joiner_signer_ok = joiner_signer.clone();
+    let admit_req = base_req.clone();
+    let admit_task = tokio::spawn(async move {
+        dial_join(
+            &seed_wss,
+            &joiner_signer_ok,
+            admit_req,
+            Some(TEST_CA_PEM),
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    let (admit_link, proven_key, proven_req) =
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = seed.rx.control.recv().await {
+                if let PeerEvent::Join { link, key, request } = ev {
+                    return (link, key, request);
+                }
+            }
+            panic!("control closed before PeerEvent::Join");
+        })
+        .await
+        .expect("admit join event");
+    assert_eq!(proven_key, joiner_signer.node_key());
+    assert_eq!(proven_req, base_req);
+
+    let genesis = Genesis {
+        generation: GEN,
+        voters: vec![ReplicaId(1)],
+        leader_order: vec![ReplicaId(1)],
+        max_entry_bytes: 523_264,
+        max_message_bytes: 1_047_552,
+    };
+    seed.peers
+        .answer_join(
+            admit_link,
+            JoinAnswer::Admitted {
+                node: NodeId(2),
+                replica: ReplicaId(2),
+                genesis: genesis.clone(),
+                through: Slot(10),
+            },
+        )
+        .expect("answer admitted");
+
+    // Seed sees PeerEvent::Up on Bulk with PeerId { node: 2, boot: None } and
+    // the exact same link ID.
+    let promoted_origin = wait_for_up(&mut seed.rx.bulk, NodeId(2), false).await;
+    assert_eq!(promoted_origin.class, LinkClass::Bulk);
+    assert_eq!(
+        promoted_origin.peer,
+        PeerId {
+            node: NodeId(2),
+            boot: None,
+        }
+    );
+    assert_eq!(promoted_origin.link, admit_link);
+
+    let outcome = admit_task.await.expect("join task").expect("join ok");
+    let JoinOutcome::Admitted {
+        node,
+        replica,
+        genesis: got_genesis,
+        through,
+        mut link,
+    } = outcome
+    else {
+        panic!("expected Admitted");
+    };
+    assert_eq!(node, NodeId(2));
+    assert_eq!(replica, ReplicaId(2));
+    assert_eq!(got_genesis, genesis);
+    assert_eq!(through, Slot(10));
+
+    // Exchange SnapshotRead and a >1 MiB chunked SnapshotPart on the same link.
+    let snap_read = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+        read: 7,
+        through: None,
+        at_least: Slot(10),
+        offset: 0,
+        max_bytes: 2 << 20,
+    });
+    link.send(snap_read.clone(), Duration::from_secs(3))
+        .await
+        .expect("joiner send SnapshotRead");
+    let (msg_origin, got_snap_read) = wait_for_message(&mut seed.rx.bulk).await;
+    assert_eq!(msg_origin, promoted_origin);
+    assert_eq!(got_snap_read, snap_read);
+
+    let chunked_part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+        read: 7,
+        through: Slot(10),
+        total: (3 << 19) as u64,
+        sha256: [0xaa; 32],
+        offset: 0,
+        bytes: Bytes::from(vec![0x7e; 3 << 19]),
+    });
+    seed.peers
+        .reply(promoted_origin, chunked_part.clone())
+        .expect("seed reply chunked SnapshotPart");
+    let got_part = link
+        .recv(Duration::from_secs(5))
+        .await
+        .expect("joiner recv chunked SnapshotPart");
+    assert_eq!(got_part, chunked_part);
+
+    // Sending a non-allowed_before_boot() message on the promoted pre-boot link
+    // causes the seed to close it with ProtocolError.
+    let disallowed = PeerMessage::Request(Request::Seal(Seal {
+        member: Member {
+            key: EpochKey {
+                generation: GEN,
+                shard: ShardId(1),
+                epoch: Epoch::FIRST,
+            },
+            sequencer: Incarnation {
+                generation: GEN,
+                node: NodeId(1),
+                boot_slot: Slot(1),
+            },
+            replica: Incarnation {
+                generation: GEN,
+                node: NodeId(2),
+                boot_slot: Slot(1),
+            },
+        },
+        required_slot: Slot(10),
+    }));
+    let _ = link.send(disallowed, Duration::from_secs(2)).await;
+    let down_reason = wait_for_down(&mut seed.rx.bulk, promoted_origin.link).await;
+    assert!(
+        matches!(down_reason, DisconnectReason::ProtocolError(_)),
+        "expected ProtocolError, got {down_reason:?}"
+    );
+
+    link.close().await;
+    seed.stop().await;
+    drop(tls_proxy);
+}
+
+#[tokio::test]
+async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission() {
+    let backend = StubBackend::new(CLUSTER, GEN);
+    let admin_seed = NKeySeed::generate_user();
+    let user_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(
+        user_seed.client_key(),
+        Permissions::PUBLISH.union(Permissions::READ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    // 1. Non-admin key is refused with 403 permission_denied.
+    let user_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: user_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("user connect");
+    let join_token = JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0x44; 16]),
+        secret: [0x99; 32],
+    };
+    let req = TokenCreateRequest::from_join_token(&join_token, 3_600_000, 2, Roles::ALL);
+    let denied = user_client
+        .create_token(&req)
+        .await
+        .expect_err("non-admin must fail");
+    assert!(matches!(denied, ClientError::Server(ref env) if env.error.code == 403));
+    assert!(backend.recorded_admin_commands().is_empty());
+    user_client.close().await;
+
+    // 2. Admin key succeeds; backend receives Command::TokenCreate with exact
+    //    canonical token_hash and caller key.
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+    let resp = admin_client
+        .create_token(&req)
+        .await
+        .expect("admin token create");
+    assert_eq!(resp.token_id, join_token.token.to_string());
+    assert_eq!(resp.ttl_ms, 3_600_000);
+    assert_eq!(resp.uses, 2);
+    assert_eq!(resp.roles, vec!["storage", "sequencer"]);
+
+    let log = backend.recorded_admin_commands();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].0, admin_seed.client_key());
+    assert_eq!(
+        log[0].1,
+        Command::TokenCreate {
+            by: admin_seed.client_key(),
+            token: join_token.token,
+            secret_sha256: token_hash(&join_token),
+            ttl_ms: 3_600_000,
+            uses: 2,
+            roles: Roles::ALL,
+        }
+    );
+
+    // 3. Invalid request (ttl_ms == 0) returns 400 without calling backend.
+    let mut bad_req = req.clone();
+    bad_req.ttl_ms = 0;
+    let bad = admin_client
+        .create_token(&bad_req)
+        .await
+        .expect_err("zero ttl must fail");
+    assert!(matches!(bad, ClientError::Server(ref env) if env.error.code == 400));
+
+    // 4. Backend NotReady -> retryable 503; registry NotPermitted -> 403.
+    backend.script_admin(Err(AdminError::NotReady));
+    let nr = admin_client
+        .create_token(&req)
+        .await
+        .expect_err("not ready");
+    assert!(
+        matches!(nr, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
+    );
+
+    backend.script_admin(Ok(Err(Rejected::NotPermitted)));
+    let np = admin_client.create_token(&req).await.expect_err("rejected");
+    assert!(matches!(np, ClientError::Server(ref env) if env.error.code == 403));
+
+    admin_client.close().await;
+    handle.shutdown();
+    server_task.await.expect("stopped");
+}

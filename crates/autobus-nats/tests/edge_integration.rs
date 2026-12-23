@@ -205,11 +205,15 @@ async fn auth_permissions_and_non_fatal_err_keep_connection_open() {
     );
 
     // 4. Connection is STILL open: subscribe to valid reply inbox and check 403
-    //    envelope with reply + 501 for unsupported $AB.API.INFO.
+    //    envelope with reply + 501 for unsupported $AB.API.CONFIG.SET.
     let mut batch = Vec::new();
     batch.extend_from_slice(&encode_sub("_INBOX.mux.*", "2"));
     batch.extend_from_slice(&encode_pub("orders", Some("_INBOX.mux.1"), b"hi"));
-    batch.extend_from_slice(&encode_pub("$AB.API.INFO", Some("_INBOX.mux.2"), b"{}"));
+    batch.extend_from_slice(&encode_pub(
+        "$AB.API.CONFIG.SET",
+        Some("_INBOX.mux.2"),
+        b"{}",
+    ));
     ws.send(Message::Binary(Bytes::from(batch)))
         .await
         .expect("send");
@@ -1003,7 +1007,7 @@ async fn spawn_server_with_limits(
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
     let config = ServerConfig {
         limits,
-        health_check: None,
+        ..Default::default()
     };
     let (server, handle) = Server::bind(addr, backend, config).await.expect("bind");
     let bound = handle.local_addr();

@@ -6,10 +6,12 @@
 
 use autobus_core::id::Epoch;
 use autobus_core::ingress::{
-    InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest, ReadStart,
+    AdminError, InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest,
+    ReadStart,
 };
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
+use autobus_core::registry::Rejected;
 use serde::{Deserialize, Serialize};
 
 use crate::headers::parse_rfc3339_ceil_ms;
@@ -35,6 +37,8 @@ pub const ERR_CODE_PERMISSION_DENIED: u32 = 40006;
 pub const ERR_CODE_UNKNOWN_OUTCOME: u32 = 40007;
 /// Autobus error code for an unsupported API endpoint.
 pub const ERR_CODE_UNSUPPORTED: u32 = 40008;
+/// Autobus error code for a registry state or precondition conflict.
+pub const ERR_CODE_CONFLICT: u32 = 40009;
 /// Autobus error code for an unexpected internal failure.
 pub const ERR_CODE_INTERNAL: u32 = 50000;
 
@@ -141,6 +145,115 @@ impl ErrorEnvelope {
         }
     }
 
+    /// Builds an envelope from a backend [`AdminError`].
+    pub fn from_admin_error(err: AdminError) -> Self {
+        let (code, err_code, retryable, reason) = match err {
+            AdminError::NotReady => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, true, "not_ready"),
+            AdminError::NotAdmin => (403, ERR_CODE_PERMISSION_DENIED, false, "permission_denied"),
+            AdminError::TooLarge => (413, ERR_CODE_TOO_LARGE, false, "too_large"),
+            AdminError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME, false, "unknown_outcome"),
+        };
+        Self {
+            error: ErrorBody {
+                code,
+                err_code,
+                description: err.to_string(),
+                retryable,
+                reason: reason.to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds an envelope from a registry [`Rejected`] outcome.
+    pub fn from_rejected(rejected: Rejected) -> Self {
+        let (code, err_code, retryable, reason, description) = match rejected {
+            Rejected::NotPermitted => (
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                false,
+                "permission_denied",
+                "command not permitted by registry".to_owned(),
+            ),
+            Rejected::Invalid => (
+                400,
+                ERR_CODE_INVALID_REQUEST,
+                false,
+                "invalid_request",
+                "registry rejected command as invalid".to_owned(),
+            ),
+            Rejected::TokenRefused => (
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                false,
+                "token_refused",
+                "join token refused".to_owned(),
+            ),
+            Rejected::RetryAfter { registry_ms } => (
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                true,
+                "temporarily_unavailable",
+                format!("retry after registry time {registry_ms} ms"),
+            ),
+            Rejected::NotReady { node } => (
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                true,
+                "node_not_ready",
+                format!("node {node} is not up and ready"),
+            ),
+            Rejected::UnknownNode => (
+                404,
+                ERR_CODE_INVALID_REQUEST,
+                false,
+                "not_found",
+                "unknown node".to_owned(),
+            ),
+            Rejected::UnknownEpoch => (
+                404,
+                ERR_CODE_INVALID_REQUEST,
+                false,
+                "not_found",
+                "unknown epoch".to_owned(),
+            ),
+            Rejected::ChangePending => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "change_pending",
+                "a voter reconfiguration is already pending".to_owned(),
+            ),
+            Rejected::VotersChanged { voters } => {
+                let ids: Vec<String> = voters.iter().map(|v| v.0.to_string()).collect();
+                (
+                    409,
+                    ERR_CODE_CONFLICT,
+                    false,
+                    "voters_changed",
+                    format!("voter set changed (current voters: [{}])", ids.join(",")),
+                )
+            }
+            other => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "conflict",
+                format!("registry rejected command: {other:?}"),
+            ),
+        };
+        Self {
+            error: ErrorBody {
+                code,
+                err_code,
+                description,
+                retryable,
+                reason: reason.to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
     /// Builds a 403 permission-denied envelope for a refused publish carrying a
     /// reply subject.
     pub fn permission_denied(description: impl Into<String>) -> Self {
@@ -194,6 +307,34 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "invalid_request".to_owned(),
                 required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 404 not-found envelope.
+    pub fn not_found(description: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 404,
+                err_code: ERR_CODE_INVALID_REQUEST,
+                description: description.into(),
+                retryable: false,
+                reason: "not_found".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 413 payload-too-large envelope reporting the required limit.
+    pub fn too_large(description: impl Into<String>, required_bytes: u64) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 413,
+                err_code: ERR_CODE_TOO_LARGE,
+                description: description.into(),
+                retryable: false,
+                reason: "too_large".to_owned(),
+                required_bytes: Some(required_bytes),
             },
         }
     }

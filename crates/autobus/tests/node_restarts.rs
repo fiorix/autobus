@@ -112,16 +112,24 @@ impl Client {
     }
 
     // Publishes one record and returns the epoch and offset it was given.
+    // A node listens before it is ready and turns a connection away with
+    // a 503 until then. Nothing was sent on a connection that was never
+    // made, so that refusal is asked again; any other failure is final.
     fn publish(&self, body: &str) -> (u64, u64) {
-        let out = self.run(&["pub", QUEUE, body, "--json"]);
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "publish of {body} failed: {} {}",
-            text,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        position(field(&text, "cursor").expect("a cursor"))
+        let started = Instant::now();
+        loop {
+            let out = self.run(&["pub", QUEUE, body, "--json"]);
+            let text = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                return position(field(&text, "cursor").expect("a cursor"));
+            }
+            assert!(
+                stderr.contains("HTTP error: 503") && started.elapsed() < Duration::from_secs(20),
+                "publish of {body} failed: {text} {stderr}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     // Reads the queue from its oldest record to the release tip. Recovery

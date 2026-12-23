@@ -1,0 +1,1842 @@
+//! Admin API JSON wire types, token hashing, role/hex helpers, and sans-IO
+//! response builders shared between the NATS edge server, client, and CLI.
+
+use std::fmt;
+
+use autobus_core::id::{JoinToken, NodeId, Paths, ReplicaId, Roles, ShardId, TokenId};
+use autobus_core::range::{LossRange, OffsetRange, retained};
+use autobus_core::registry::{
+    Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase, RegistryView, Settings,
+    ShardView, VoterChange, WriteCap,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Maximum wire bytes added by `,"next_cursor":"18446744073709551615"` to a
+/// paginated `.LIST` JSON reply.
+const NEXT_CURSOR_JSON_RESERVE: usize = 37;
+
+/// Computes the canonical SHA-256 digest stored in `Command::TokenCreate`:
+/// `SHA-256("autobus-token-v1\0" || cluster_id || token_id || secret)`.
+pub fn token_hash(token: &JoinToken) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"autobus-token-v1\0");
+    hasher.update(token.cluster.0);
+    hasher.update(token.token.0);
+    hasher.update(token.secret);
+    hasher.finalize().into()
+}
+
+/// Failure produced when validating an admin request or building a reply from a
+/// [`RegistryView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdminBuildError {
+    /// Request parameters or cursor syntax were invalid (`400`).
+    InvalidRequest(String),
+    /// Named resource does not exist in the applied view (`404`).
+    NotFound(String),
+    /// Even a single reply item exceeds the connection `max_payload` (`413`).
+    TooLarge {
+        /// Serialized byte length required for the reply.
+        required_bytes: u64,
+    },
+}
+
+impl fmt::Display for AdminBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(msg) | Self::NotFound(msg) => f.write_str(msg),
+            Self::TooLarge { required_bytes } => {
+                write!(
+                    f,
+                    "response requires {required_bytes} bytes and exceeds max_payload"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AdminBuildError {}
+
+/// JSON request payload for `$AB.API.TOKEN.CREATE`.
+///
+/// The client generates the secret locally and sends only its SHA-256 hash; the
+/// plaintext secret never crosses the wire or enters the registry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenCreateRequest {
+    /// Public token identifier (32 lowercase hex characters).
+    pub token_id: String,
+    /// SHA-256 digest of the token secret (64 lowercase hex characters).
+    pub secret_sha256: String,
+    /// Token validity duration in milliseconds (`> 0`).
+    pub ttl_ms: u64,
+    /// Number of nodes this token may admit (`>= 1`).
+    pub uses: u32,
+    /// Node roles permitted by this token (`"storage"`, `"sequencer"`).
+    pub roles: Vec<String>,
+}
+
+/// JSON reply payload for `$AB.API.TOKEN.CREATE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenCreateResponse {
+    /// Public token identifier.
+    pub token_id: String,
+    /// Token validity duration in milliseconds.
+    pub ttl_ms: u64,
+    /// Remaining admissions granted at creation.
+    pub uses: u32,
+    /// Node roles permitted by this token.
+    pub roles: Vec<String>,
+}
+
+/// Validated fields extracted from [`TokenCreateRequest`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParsedTokenCreate {
+    /// Public token identifier.
+    pub token: TokenId,
+    /// Canonical SHA-256 digest of the token secret.
+    pub secret_sha256: [u8; 32],
+    /// Token validity duration in milliseconds.
+    pub ttl_ms: u64,
+    /// Number of admissions allowed.
+    pub uses: u32,
+    /// Allowed node roles.
+    pub roles: Roles,
+}
+
+impl TokenCreateRequest {
+    /// Builds a [`TokenCreateRequest`] from a locally generated [`JoinToken`]
+    /// without exposing the plaintext secret.
+    pub fn from_join_token(token: &JoinToken, ttl_ms: u64, uses: u32, roles: Roles) -> Self {
+        let digest = token_hash(token);
+        Self {
+            token_id: token.token.to_string(),
+            secret_sha256: encode_lower_hex(&digest),
+            ttl_ms,
+            uses,
+            roles: roles_to_strings(roles),
+        }
+    }
+
+    /// Parses and validates the JSON request fields before proposing
+    /// `Command::TokenCreate`.
+    pub fn parse_and_validate(&self) -> Result<ParsedTokenCreate, String> {
+        let token_bytes = parse_lower_hex::<16>(&self.token_id)
+            .ok_or_else(|| "token_id must be 32 lowercase hex digits".to_owned())?;
+        let secret_sha256 = parse_lower_hex::<32>(&self.secret_sha256)
+            .ok_or_else(|| "secret_sha256 must be 64 lowercase hex digits".to_owned())?;
+        if self.ttl_ms == 0 {
+            return Err("ttl_ms must be greater than zero".into());
+        }
+        if self.uses == 0 {
+            return Err("uses must be at least 1".into());
+        }
+        let roles = parse_roles(&self.roles)?;
+        Ok(ParsedTokenCreate {
+            token: TokenId(token_bytes),
+            secret_sha256,
+            ttl_ms: self.ttl_ms,
+            uses: self.uses,
+            roles,
+        })
+    }
+}
+
+/// Mutable cluster settings reported by `$AB.API.INFO`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterSettingsInfo {
+    /// Replicas per new epoch (`1` or `3`).
+    pub replication: u8,
+    /// Retention age in registry milliseconds.
+    pub retention_ms: u64,
+    /// Deduplication window for new epochs in milliseconds.
+    pub dedup_window_ms: u64,
+    /// Heartbeat, reverse probe and ingress barrier interval in milliseconds.
+    pub liveness_interval_ms: u64,
+    /// Base tick interval in milliseconds.
+    pub tick_interval_ms: u64,
+    /// Silence threshold after which a node is suspected.
+    pub node_timeout_ms: u64,
+    /// Replica store silence threshold before requesting a reseat.
+    pub store_timeout_ms: u64,
+    /// Cooldown window for repeated reseats.
+    pub reseat_cooldown_ms: u64,
+    /// Polling interval for nodes following decided registry slots.
+    pub follow_interval_ms: u64,
+    /// Maximum registry time delta carried by one tick.
+    pub max_tick_delta_ms: u64,
+    /// Cold-start placement holddown delay.
+    pub placement_holddown_ms: u64,
+    /// Background rebalance pace in shards per minute (`0` disables it).
+    pub trickle_rebalance_rate: u32,
+    /// Registry time before the next ranked recovery candidate takes over.
+    pub recovery_takeover_timeout_ms: u64,
+    /// Fresh TLS dial interval in milliseconds.
+    pub fresh_dial_interval_ms: u64,
+    /// Lag reply budget before requesting a reseat.
+    pub lag_reply_budget_ms: u64,
+    /// Wait after the first fence receipt for remaining clean answers.
+    pub seal_clean_wait_ms: u64,
+    /// Maximum planned handoffs active concurrently.
+    pub max_planned_moves: u32,
+    /// Maximum stalled handoffs tracked concurrently.
+    pub max_stalled_moves: u32,
+    /// Cumulative encoded byte cap per shard while a predecessor is unrecovered.
+    pub unrecovered_write_cap_bytes: u64,
+    /// Registry time cap per shard while a predecessor is unrecovered.
+    pub unrecovered_write_cap_age_ms: u64,
+}
+
+impl From<&Settings> for ClusterSettingsInfo {
+    fn from(s: &Settings) -> Self {
+        Self {
+            replication: s.replication,
+            retention_ms: s.retention_ms,
+            dedup_window_ms: s.dedup_window_ms,
+            liveness_interval_ms: s.liveness_interval_ms,
+            tick_interval_ms: s.tick_interval_ms,
+            node_timeout_ms: s.node_timeout_ms,
+            store_timeout_ms: s.store_timeout_ms,
+            reseat_cooldown_ms: s.reseat_cooldown_ms,
+            follow_interval_ms: s.follow_interval_ms,
+            max_tick_delta_ms: s.max_tick_delta_ms,
+            placement_holddown_ms: s.placement_holddown_ms,
+            trickle_rebalance_rate: s.trickle_rebalance_rate,
+            recovery_takeover_timeout_ms: s.recovery_takeover_timeout_ms,
+            fresh_dial_interval_ms: s.fresh_dial_interval_ms,
+            lag_reply_budget_ms: s.lag_reply_budget_ms,
+            seal_clean_wait_ms: s.seal_clean_wait_ms,
+            max_planned_moves: s.max_planned_moves,
+            max_stalled_moves: s.max_stalled_moves,
+            unrecovered_write_cap_bytes: s.unrecovered_write_cap_bytes,
+            unrecovered_write_cap_age_ms: s.unrecovered_write_cap_age_ms,
+        }
+    }
+}
+
+/// Pending consensus voter reconfiguration reported by `$AB.API.INFO`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VoterChangeInfo {
+    /// Registry slot that recorded the voter change.
+    pub requested_slot: u64,
+    /// Target voter consensus replica IDs once the change takes effect.
+    pub voters: Vec<u32>,
+    /// Slot at which the new voter set activates, once fixed by consensus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_slot: Option<u64>,
+}
+
+impl From<&VoterChange> for VoterChangeInfo {
+    fn from(change: &VoterChange) -> Self {
+        Self {
+            requested_slot: change.requested.0,
+            voters: change.voters.iter().map(|r| r.0).collect(),
+            effective_slot: change.effective.map(|s| s.0),
+        }
+    }
+}
+
+/// JSON reply payload for `$AB.API.INFO`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterInfoResponse {
+    /// Logical cluster identifier (32 lowercase hex characters).
+    pub cluster_id: String,
+    /// Active cluster schema version.
+    pub cluster_version: u32,
+    /// Active recovery generation (32 lowercase hex characters), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_generation: Option<String>,
+    /// All recovery generations in history order, active generation last.
+    pub generations: Vec<String>,
+    /// Last applied registry slot.
+    pub applied_slot: u64,
+    /// Applied registry time in milliseconds.
+    pub registry_time_ms: u64,
+    /// Sequence number of the last applied tick.
+    pub tick_seq: u64,
+    /// Fixed number of shards in the cluster.
+    pub shard_count: u32,
+    /// Fixed maximum client message size (headers plus payload).
+    pub max_payload: u32,
+    /// Fixed upper bound on configurable deduplication window in milliseconds.
+    pub max_dedup_window_ms: u64,
+    /// Consensus replica IDs currently voting.
+    pub voters: Vec<u32>,
+    /// Permanent node IDs corresponding to `voters`, where resolved in the view.
+    pub voter_nodes: Vec<u64>,
+    /// Pending voter reconfiguration, if one is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voter_change: Option<VoterChangeInfo>,
+    /// Current mutable cluster settings.
+    pub settings: ClusterSettingsInfo,
+    /// Total registered nodes in the view.
+    pub node_count: usize,
+    /// Active join tokens still able to admit.
+    pub active_tokens: usize,
+}
+
+/// Builds a [`ClusterInfoResponse`] directly from an applied [`RegistryView`].
+pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
+    let voter_nodes = view
+        .cluster
+        .voters
+        .iter()
+        .filter_map(|voter_replica| {
+            view.nodes
+                .iter()
+                .find(|(_, node)| node.replica == *voter_replica)
+                .map(|(node_id, _)| node_id.0)
+        })
+        .collect();
+    ClusterInfoResponse {
+        cluster_id: view.cluster.cluster_id.to_string(),
+        cluster_version: view.cluster.cluster_version,
+        active_generation: view.active_generation().map(|g| g.to_string()),
+        generations: view
+            .cluster
+            .generations
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        applied_slot: view.applied.0,
+        registry_time_ms: view.time_ms,
+        tick_seq: view.tick_seq,
+        shard_count: view.cluster.shard_count,
+        max_payload: view.cluster.max_payload,
+        max_dedup_window_ms: view.cluster.max_dedup_window_ms,
+        voters: view.cluster.voters.iter().map(|r| r.0).collect(),
+        voter_nodes,
+        voter_change: view.cluster.change.as_ref().map(VoterChangeInfo::from),
+        settings: ClusterSettingsInfo::from(&view.cluster.settings),
+        node_count: view.nodes.len(),
+        active_tokens: view.tokens.len(),
+    }
+}
+
+/// JSON request payload for `$AB.API.NODE.PROMOTE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePromoteRequest {
+    /// One or more permanent node IDs to add to the consensus voter set.
+    pub nodes: Vec<u64>,
+    /// Optional expected current voter consensus replica IDs; when omitted,
+    /// the edge reads `view.cluster.voters` from `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Vec<u32>>,
+}
+
+/// Validated fields extracted from [`NodePromoteRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedNodePromote {
+    /// Deduplicated node IDs in ascending order (at least one).
+    pub nodes: Vec<NodeId>,
+    /// Optional caller-supplied expected voters.
+    pub expect: Option<Vec<ReplicaId>>,
+}
+
+/// JSON reply payload for `$AB.API.NODE.PROMOTE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodePromoteResponse {
+    /// Consensus replica IDs that will vote once the recorded change activates.
+    pub voters: Vec<u32>,
+}
+
+impl NodePromoteRequest {
+    /// Validates and canonicalizes the node list (non-empty, unique, ascending)
+    /// without imposing voter-count width policy (which belongs to the registry).
+    pub fn parse_and_validate(&self) -> Result<ParsedNodePromote, String> {
+        if self.nodes.is_empty() {
+            return Err("at least one node id is required".into());
+        }
+        let mut nodes: Vec<NodeId> = self.nodes.iter().copied().map(NodeId).collect();
+        nodes.sort_unstable();
+        for pair in nodes.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(format!("duplicate node id {}", pair[0]));
+            }
+        }
+        let expect = self
+            .expect
+            .as_ref()
+            .map(|ids| ids.iter().copied().map(ReplicaId).collect());
+        Ok(ParsedNodePromote { nodes, expect })
+    }
+}
+
+/// JSON request payload for `$AB.API.NODE.LIST`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeListRequest {
+    /// Opaque pagination token returned as `next_cursor` by the previous page
+    /// (canonical decimal node ID to resume strictly after).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum number of nodes to return in this page (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Standing voter suspicion against a node's current boot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SuspicionInfo {
+    /// Reporting voter node ID.
+    pub reporter_node_id: u64,
+    /// Reporting voter incarnation (`generation:node:slot`).
+    pub reporter: String,
+    /// Monotonic sequence number of the report.
+    pub seq: u64,
+    /// Peer paths that failed (`"heartbeat"`, `"probe"`, `"fresh_dial"`).
+    pub failed_paths: Vec<String>,
+}
+
+/// One peer node entry returned by `$AB.API.NODE.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    /// Permanent node ID allocated at admission.
+    pub node_id: u64,
+    /// Consensus member replica ID.
+    pub replica_id: u32,
+    /// Pinned Ed25519 node public key (64 lowercase hex characters).
+    pub key: String,
+    /// Advertised peer/client URL.
+    pub url: String,
+    /// Placement zone, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// Assigned node roles (`"storage"`, `"sequencer"`).
+    pub roles: Vec<String>,
+    /// Placement weight (`1..=64`).
+    pub weight: u32,
+    /// Administrative state (`"active"`, `"draining"`, `"blocked"`, `"removed"`).
+    pub state: String,
+    /// Whether the registry currently considers this node up.
+    pub up: bool,
+    /// Slot of the node's current boot, or `null` before first boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_slot: Option<u64>,
+    /// Whether the current boot recorded graceful shutdown.
+    pub stopped: bool,
+    /// Whether this node's consensus replica is currently a voter.
+    pub voter: bool,
+    /// Standing liveness suspicion reports for the node's current boot.
+    pub suspected_by: Vec<SuspicionInfo>,
+}
+
+/// JSON reply payload for `$AB.API.NODE.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeListResponse {
+    /// Applied registry slot this page was read from.
+    pub applied_slot: u64,
+    /// Page of nodes in ascending `node_id` order.
+    pub nodes: Vec<NodeInfo>,
+    /// Opaque pagination token to pass as `after` for the next page, omitted
+    /// once all nodes have been returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Builds a paginated [`NodeListResponse`] from `view`, ensuring the serialized
+/// JSON fits within `max_payload` bytes.
+pub fn build_node_list(
+    view: &RegistryView,
+    req: &NodeListRequest,
+    max_payload: usize,
+) -> Result<NodeListResponse, AdminBuildError> {
+    let after_id = match req.after.as_deref() {
+        Some(raw) => Some(parse_canonical_u64(raw).ok_or_else(|| {
+            AdminBuildError::InvalidRequest(format!("invalid node pagination cursor {raw:?}"))
+        })?),
+        None => None,
+    };
+    let max_items = match req.limit {
+        Some(0) => {
+            return Err(AdminBuildError::InvalidRequest(
+                "limit must be at least 1".into(),
+            ));
+        }
+        Some(n) => n as usize,
+        None => usize::MAX,
+    };
+
+    let empty_resp = NodeListResponse {
+        applied_slot: view.applied.0,
+        nodes: Vec::new(),
+        next_cursor: None,
+    };
+    let mut running_bytes = serde_json::to_vec(&empty_resp)
+        .expect("NodeListResponse serialization cannot fail")
+        .len();
+
+    let mut nodes: Vec<NodeInfo> = Vec::new();
+    let mut next_cursor: Option<String> = None;
+
+    let mut iter = view
+        .nodes
+        .iter()
+        .filter(|(id, _)| after_id.is_none_or(|a| id.0 > a))
+        .peekable();
+
+    while let Some((&node_id, node_view)) = iter.next() {
+        let info = build_node_info(view, node_id, node_view);
+        let item_len = serde_json::to_vec(&info)
+            .expect("NodeInfo serialization cannot fail")
+            .len();
+        let comma = usize::from(!nodes.is_empty());
+        let has_more = iter.peek().is_some();
+        let cursor_reserve = if has_more {
+            NEXT_CURSOR_JSON_RESERVE
+        } else {
+            0
+        };
+        let projected = running_bytes + comma + item_len + cursor_reserve;
+
+        if projected > max_payload {
+            if nodes.is_empty() {
+                return Err(AdminBuildError::TooLarge {
+                    required_bytes: projected as u64,
+                });
+            }
+            if let Some(last) = nodes.last() {
+                next_cursor = Some(last.node_id.to_string());
+            }
+            break;
+        }
+
+        running_bytes += comma + item_len;
+        nodes.push(info);
+
+        if nodes.len() >= max_items {
+            if has_more {
+                next_cursor = Some(node_id.0.to_string());
+            }
+            break;
+        }
+    }
+
+    let resp = NodeListResponse {
+        applied_slot: view.applied.0,
+        nodes,
+        next_cursor,
+    };
+    let encoded_len = serde_json::to_vec(&resp)
+        .expect("NodeListResponse serialization cannot fail")
+        .len();
+    if encoded_len > max_payload {
+        return Err(AdminBuildError::TooLarge {
+            required_bytes: encoded_len as u64,
+        });
+    }
+    Ok(resp)
+}
+
+fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> NodeInfo {
+    let suspected_by = node
+        .suspected_by
+        .iter()
+        .map(|(reporter_id, s)| SuspicionInfo {
+            reporter_node_id: reporter_id.0,
+            reporter: s.reporter.to_string(),
+            seq: s.seq,
+            failed_paths: paths_to_strings(s.failed),
+        })
+        .collect();
+    NodeInfo {
+        node_id: node_id.0,
+        replica_id: node.replica.0,
+        key: node.key.to_string(),
+        url: node.url.clone(),
+        zone: node.zone.clone(),
+        roles: roles_to_strings(node.roles),
+        weight: node.weight,
+        state: node_state_str(node.state).to_owned(),
+        up: node.up,
+        boot_slot: node.boot.map(|s| s.0),
+        stopped: node.stopped,
+        voter: view.cluster.voters.contains(&node.replica),
+        suspected_by,
+    }
+}
+
+/// JSON request payload for `$AB.API.SHARD.LIST`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardListRequest {
+    /// Opaque pagination token returned as `next_cursor` by the previous page
+    /// (canonical decimal shard ID to resume strictly after).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum number of shards to return in this page (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// When `true`, include only shards that are unassigned, have unresolved
+    /// predecessor epochs, have a closed store gate, or carry a write cap or ID
+    /// hold.
+    #[serde(default)]
+    pub stalled: bool,
+}
+
+/// Active write cap reported for a shard with an unrecovered predecessor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WriteCapInfo {
+    /// Registry time of the first superseding transition.
+    pub since_ms: u64,
+    /// Encoded bytes consumed by earlier successor epochs, or `null` while
+    /// usage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+}
+
+impl From<WriteCap> for WriteCapInfo {
+    fn from(cap: WriteCap) -> Self {
+        Self {
+            since_ms: cap.since_ms,
+            used_bytes: cap.used_bytes,
+        }
+    }
+}
+
+/// Active hold on message-ID-bearing publishes for a shard.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IdHoldInfo {
+    /// Registry slot whose transition started the hold.
+    pub since_slot: u64,
+    /// First tick registry time after `since_slot`, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ms: Option<u64>,
+    /// Deduplication window duration to wait out in milliseconds.
+    pub window_ms: u64,
+}
+
+impl From<IdHold> for IdHoldInfo {
+    fn from(hold: IdHold) -> Self {
+        Self {
+            since_slot: hold.since.0,
+            base_ms: hold.base_ms,
+            window_ms: hold.window_ms,
+        }
+    }
+}
+
+/// Summary of one shard returned by `$AB.API.SHARD.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardSummary {
+    /// Shard identifier.
+    pub shard: u32,
+    /// Generation of the current writable assignment, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_generation: Option<String>,
+    /// Current writable epoch number, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_epoch: Option<u32>,
+    /// Phase of the current epoch, if assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// Current sequencer incarnation (`generation:node:slot`), if assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequencer: Option<String>,
+    /// Current replica incarnations (`generation:node:slot`).
+    pub replicas: Vec<String>,
+    /// Total retained epochs in history order.
+    pub retained_epochs: usize,
+    /// Number of superseded epochs not yet `recovered`.
+    pub unresolved_count: usize,
+    /// Highest epoch allocated in the active generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water: Option<u32>,
+    /// Trim position (`generation:epoch:offset`), if trimmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<String>,
+    /// Store gate slot required for writes to the current epoch, if open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gate: Option<u64>,
+    /// Active unrecovered-predecessor write cap, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_cap: Option<WriteCapInfo>,
+    /// Active hold on ID-bearing publishes, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_hold: Option<IdHoldInfo>,
+    /// Whether the shard currently allows ID-bearing publishes at the registry
+    /// level.
+    pub id_ready: bool,
+    /// Whether the shard needs recovery/placement attention (unassigned,
+    /// unresolved predecessor, closed store gate, active write cap, or ID hold).
+    pub stalled: bool,
+    /// Registry-time age in milliseconds of the oldest unresolved epoch since
+    /// its last transition, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_unresolved_age_ms: Option<u64>,
+    /// Summary of outstanding blockers across the shard.
+    pub blocked_on: Vec<String>,
+}
+
+/// JSON reply payload for `$AB.API.SHARD.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardListResponse {
+    /// Applied registry slot this page was read from.
+    pub applied_slot: u64,
+    /// Applied registry time in milliseconds.
+    pub registry_time_ms: u64,
+    /// Page of shards in ascending `shard` order.
+    pub shards: Vec<ShardSummary>,
+    /// Opaque pagination token to pass as `after` for the next page, omitted
+    /// once all matching shards have been returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Builds a paginated [`ShardListResponse`] from `view`, ensuring the
+/// serialized JSON fits within `max_payload` bytes.
+pub fn build_shard_list(
+    view: &RegistryView,
+    req: &ShardListRequest,
+    max_payload: usize,
+) -> Result<ShardListResponse, AdminBuildError> {
+    let after_id = match req.after.as_deref() {
+        Some(raw) => Some(parse_canonical_u32(raw).ok_or_else(|| {
+            AdminBuildError::InvalidRequest(format!("invalid shard pagination cursor {raw:?}"))
+        })?),
+        None => None,
+    };
+    let max_items = match req.limit {
+        Some(0) => {
+            return Err(AdminBuildError::InvalidRequest(
+                "limit must be at least 1".into(),
+            ));
+        }
+        Some(n) => n as usize,
+        None => usize::MAX,
+    };
+
+    let empty_resp = ShardListResponse {
+        applied_slot: view.applied.0,
+        registry_time_ms: view.time_ms,
+        shards: Vec::new(),
+        next_cursor: None,
+    };
+    let mut running_bytes = serde_json::to_vec(&empty_resp)
+        .expect("ShardListResponse serialization cannot fail")
+        .len();
+
+    let mut shards: Vec<ShardSummary> = Vec::new();
+    let mut next_cursor: Option<String> = None;
+
+    let mut iter = view
+        .shards
+        .iter()
+        .map(std::sync::Arc::as_ref)
+        .filter(|s| after_id.is_none_or(|a| s.shard.0 > a))
+        .filter(|s| !req.stalled || is_shard_stalled(s))
+        .peekable();
+
+    while let Some(shard_view) = iter.next() {
+        let summary = build_shard_summary(view, shard_view);
+        let item_len = serde_json::to_vec(&summary)
+            .expect("ShardSummary serialization cannot fail")
+            .len();
+        let comma = usize::from(!shards.is_empty());
+        let has_more = iter.peek().is_some();
+        let cursor_reserve = if has_more {
+            NEXT_CURSOR_JSON_RESERVE
+        } else {
+            0
+        };
+        let projected = running_bytes + comma + item_len + cursor_reserve;
+
+        if projected > max_payload {
+            if shards.is_empty() {
+                return Err(AdminBuildError::TooLarge {
+                    required_bytes: projected as u64,
+                });
+            }
+            if let Some(last) = shards.last() {
+                next_cursor = Some(last.shard.to_string());
+            }
+            break;
+        }
+
+        running_bytes += comma + item_len;
+        shards.push(summary);
+
+        if shards.len() >= max_items {
+            if has_more {
+                next_cursor = Some(shard_view.shard.0.to_string());
+            }
+            break;
+        }
+    }
+
+    let resp = ShardListResponse {
+        applied_slot: view.applied.0,
+        registry_time_ms: view.time_ms,
+        shards,
+        next_cursor,
+    };
+    let encoded_len = serde_json::to_vec(&resp)
+        .expect("ShardListResponse serialization cannot fail")
+        .len();
+    if encoded_len > max_payload {
+        return Err(AdminBuildError::TooLarge {
+            required_bytes: encoded_len as u64,
+        });
+    }
+    Ok(resp)
+}
+
+/// JSON request payload for `$AB.API.SHARD.INFO`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardInfoRequest {
+    /// Shard identifier to inspect.
+    pub shard: u32,
+}
+
+/// Inclusive record offset range `[first, last]` within one epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OffsetRangeInfo {
+    /// First offset (inclusive, `>= 1`).
+    pub first: u64,
+    /// Last offset (inclusive).
+    pub last: u64,
+}
+
+impl From<OffsetRange> for OffsetRangeInfo {
+    fn from(r: OffsetRange) -> Self {
+        Self {
+            first: r.first().get(),
+            last: r.last().get(),
+        }
+    }
+}
+
+/// Loss range within a decided or recovered epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LossRangeInfo {
+    /// First lost offset (`>= 1`).
+    pub first: u64,
+    /// Last lost offset, or `null` for an unknown tail to the epoch boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<u64>,
+}
+
+impl From<LossRange> for LossRangeInfo {
+    fn from(r: LossRange) -> Self {
+        Self {
+            first: r.first().get(),
+            last: r.last().map(|o| o.get()),
+        }
+    }
+}
+
+/// Verified copy location of an offset range on one node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocationInfo {
+    /// Node holding the verified copy.
+    pub node_id: u64,
+    /// First offset covered (inclusive).
+    pub first: u64,
+    /// Last offset covered (inclusive).
+    pub last: u64,
+}
+
+impl From<Location> for LocationInfo {
+    fn from(loc: Location) -> Self {
+        Self {
+            node_id: loc.node.0,
+            first: loc.range.first().get(),
+            last: loc.range.last().get(),
+        }
+    }
+}
+
+/// Per-member durability evidence for one epoch replica.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MemberDurableInfo {
+    /// Replica node ID.
+    pub node_id: u64,
+    /// Replica incarnation (`generation:node:slot`).
+    pub incarnation: String,
+    /// Highest verified durable offset reported by this member.
+    pub offset: u64,
+}
+
+/// Canonical end decision recorded for an epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionInfo {
+    /// Registry slot that fixed the end of the epoch.
+    pub decided_at_slot: u64,
+    /// Monotonic version counting loss declarations since `decided_at_slot`.
+    pub version: u32,
+    /// Last surviving offset of the epoch.
+    pub end: u64,
+    /// Recorded loss ranges in ascending order.
+    pub losses: Vec<LossRangeInfo>,
+    /// Verified source locations for the retained range.
+    pub sources: Vec<LocationInfo>,
+    /// Encoded bytes retained through `end`.
+    pub retained_bytes: u64,
+}
+
+impl From<&Decision> for DecisionInfo {
+    fn from(d: &Decision) -> Self {
+        Self {
+            decided_at_slot: d.decided_at.0,
+            version: d.version,
+            end: d.end.get(),
+            losses: d.losses.iter().copied().map(LossRangeInfo::from).collect(),
+            sources: d.sources.iter().copied().map(LocationInfo::from).collect(),
+            retained_bytes: d.retained_bytes,
+        }
+    }
+}
+
+/// Detailed view of one retained shard epoch returned by `$AB.API.SHARD.INFO`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EpochInfo {
+    /// Recovery generation owning this epoch.
+    pub generation: String,
+    /// Shard identifier.
+    pub shard: u32,
+    /// Epoch number.
+    pub epoch: u32,
+    /// Lifecycle phase (`"open"`, `"closing"`, `"fenced"`, `"decided"`, `"recovered"`).
+    pub phase: String,
+    /// Sequencer incarnation (`generation:node:slot`).
+    pub sequencer: String,
+    /// Replica incarnations (`generation:node:slot`) in ascending node order.
+    pub replicas: Vec<String>,
+    /// Epoch deduplication window in milliseconds.
+    pub dedup_window_ms: u64,
+    /// Registry slot that created this epoch.
+    pub created_slot: u64,
+    /// Registry slot that superseded this epoch, if superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_slot: Option<u64>,
+    /// Registry time of the epoch's most recent phase transition.
+    pub last_transition_ms: u64,
+    /// Original member node IDs with a recorded fence.
+    pub fenced: Vec<u64>,
+    /// Highest proven committed offset (capped at decision end once decided).
+    pub committed_prefix: u64,
+    /// Per-member verified durable progress.
+    pub durable: Vec<MemberDurableInfo>,
+    /// Lowest per-member verified durable offset.
+    pub durable_prefix: u64,
+    /// Lower of `committed_prefix` and `durable_prefix`.
+    pub repair_from: u64,
+    /// Stretches needing verified copies before this epoch can recover.
+    pub repair_ranges: Vec<OffsetRangeInfo>,
+    /// Whether sequencer stop evidence has been recorded.
+    pub stopped: bool,
+    /// Registry slot that marked this epoch recovered, if recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_slot: Option<u64>,
+    /// Canonical decision details once the end is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionInfo>,
+    /// Verified range locations once recovered.
+    pub locations: Vec<LocationInfo>,
+    /// Outstanding conditions blocking recovery of this epoch.
+    pub blocked_on: Vec<String>,
+}
+
+/// Detailed reply payload for `$AB.API.SHARD.INFO`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardInfoResponse {
+    /// Applied registry slot this response was read from.
+    pub applied_slot: u64,
+    /// Applied registry time in milliseconds.
+    pub registry_time_ms: u64,
+    /// Shard identifier.
+    pub shard: u32,
+    /// Generation of the current writable assignment, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_generation: Option<String>,
+    /// Current writable epoch number, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_epoch: Option<u32>,
+    /// Highest epoch allocated in the active generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water: Option<u32>,
+    /// Trim position (`generation:epoch:offset`), if trimmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<String>,
+    /// Store gate slot required for writes to the current epoch, if open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_gate: Option<u64>,
+    /// Active unrecovered-predecessor write cap, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_cap: Option<WriteCapInfo>,
+    /// Active hold on ID-bearing publishes, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_hold: Option<IdHoldInfo>,
+    /// Whether the shard currently allows ID-bearing publishes at the registry
+    /// level.
+    pub id_ready: bool,
+    /// Whether the shard needs recovery/placement attention.
+    pub stalled: bool,
+    /// Retained epochs in history order.
+    pub epochs: Vec<EpochInfo>,
+}
+
+/// Builds a [`ShardInfoResponse`] for `shard` from an applied [`RegistryView`].
+pub fn build_shard_info(
+    view: &RegistryView,
+    shard: ShardId,
+) -> Result<ShardInfoResponse, AdminBuildError> {
+    let Some(shard_view) = view.shard(shard) else {
+        return Err(AdminBuildError::NotFound(format!(
+            "unknown shard {}",
+            shard.0
+        )));
+    };
+    let epochs = shard_view
+        .epochs
+        .iter()
+        .map(|e| build_epoch_info(e))
+        .collect();
+    Ok(ShardInfoResponse {
+        applied_slot: view.applied.0,
+        registry_time_ms: view.time_ms,
+        shard: shard_view.shard.0,
+        current_generation: shard_view.current.map(|k| k.generation.to_string()),
+        current_epoch: shard_view.current.map(|k| k.epoch.get()),
+        high_water: shard_view.high_water.map(|e| e.get()),
+        trim: shard_view.trim.map(|p| p.to_string()),
+        store_gate: shard_view.store_gate.map(|s| s.0),
+        write_cap: shard_view.write_cap.map(WriteCapInfo::from),
+        id_hold: shard_view.id_hold.map(IdHoldInfo::from),
+        id_ready: is_shard_id_ready(shard_view),
+        stalled: is_shard_stalled(shard_view),
+        epochs,
+    })
+}
+
+fn is_shard_id_ready(shard: &ShardView) -> bool {
+    shard.current.is_some()
+        && shard.store_gate.is_some()
+        && shard.id_hold.is_none()
+        && shard.unresolved().next().is_none()
+}
+
+fn is_shard_stalled(shard: &ShardView) -> bool {
+    shard.current.is_none()
+        || shard.store_gate.is_none()
+        || shard.write_cap.is_some()
+        || shard.id_hold.is_some()
+        || shard.unresolved().next().is_some()
+}
+
+fn build_shard_summary(view: &RegistryView, shard: &ShardView) -> ShardSummary {
+    let current = shard.current();
+    let unresolved: Vec<&EpochView> = shard.unresolved().collect();
+    let oldest_unresolved_age_ms = unresolved
+        .iter()
+        .map(|e| view.time_ms.saturating_sub(e.last_transition_ms))
+        .max();
+
+    let mut blocked_on = Vec::new();
+    if shard.current.is_none() {
+        blocked_on.push("unassigned".to_owned());
+    } else if shard.store_gate.is_none() {
+        blocked_on.push("store_gate_closed".to_owned());
+    }
+    if shard.write_cap.is_some() {
+        blocked_on.push("write_cap".to_owned());
+    }
+    if shard.id_hold.is_some() {
+        blocked_on.push("id_hold".to_owned());
+    }
+    for ep in &unresolved {
+        for reason in epoch_blocked_on(ep) {
+            let entry = format!("epoch-{}:{reason}", ep.key.epoch.get());
+            if !blocked_on.contains(&entry) {
+                blocked_on.push(entry);
+            }
+        }
+    }
+
+    ShardSummary {
+        shard: shard.shard.0,
+        current_generation: shard.current.map(|k| k.generation.to_string()),
+        current_epoch: shard.current.map(|k| k.epoch.get()),
+        phase: current.map(|e| phase_str(e.phase).to_owned()),
+        sequencer: current.map(|e| e.sequencer.to_string()),
+        replicas: current
+            .map(|e| e.replicas.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        retained_epochs: shard.epochs.len(),
+        unresolved_count: unresolved.len(),
+        high_water: shard.high_water.map(|e| e.get()),
+        trim: shard.trim.map(|p| p.to_string()),
+        store_gate: shard.store_gate.map(|s| s.0),
+        write_cap: shard.write_cap.map(WriteCapInfo::from),
+        id_hold: shard.id_hold.map(IdHoldInfo::from),
+        id_ready: is_shard_id_ready(shard),
+        stalled: is_shard_stalled(shard),
+        oldest_unresolved_age_ms,
+        blocked_on,
+    }
+}
+
+fn build_epoch_info(epoch: &EpochView) -> EpochInfo {
+    let repair_ranges = epoch_repair_ranges(epoch);
+    let blocked_on = epoch_blocked_on(epoch);
+    let durable = epoch
+        .replicas
+        .iter()
+        .enumerate()
+        .map(|(i, inc)| MemberDurableInfo {
+            node_id: inc.node.0,
+            incarnation: inc.to_string(),
+            offset: epoch.durable.get(i).map_or(0, |o| o.get()),
+        })
+        .collect();
+    EpochInfo {
+        generation: epoch.key.generation.to_string(),
+        shard: epoch.key.shard.0,
+        epoch: epoch.key.epoch.get(),
+        phase: phase_str(epoch.phase).to_owned(),
+        sequencer: epoch.sequencer.to_string(),
+        replicas: epoch.replicas.iter().map(ToString::to_string).collect(),
+        dedup_window_ms: epoch.dedup_window_ms,
+        created_slot: epoch.created.0,
+        superseded_slot: epoch.superseded.map(|s| s.0),
+        last_transition_ms: epoch.last_transition_ms,
+        fenced: epoch.fenced.iter().map(|n| n.0).collect(),
+        committed_prefix: epoch.committed_prefix.get(),
+        durable,
+        durable_prefix: epoch.durable_prefix().get(),
+        repair_from: epoch.repair_from().get(),
+        repair_ranges: repair_ranges
+            .into_iter()
+            .map(OffsetRangeInfo::from)
+            .collect(),
+        stopped: epoch.stopped,
+        recovered_slot: epoch.recovered.map(|s| s.0),
+        decision: epoch.decision.as_ref().map(DecisionInfo::from),
+        locations: epoch
+            .locations
+            .iter()
+            .copied()
+            .map(LocationInfo::from)
+            .collect(),
+        blocked_on,
+    }
+}
+
+fn epoch_repair_ranges(epoch: &EpochView) -> Vec<OffsetRange> {
+    if epoch.phase != Phase::Decided {
+        return Vec::new();
+    }
+    let Some(decision) = epoch.decision.as_ref() else {
+        return Vec::new();
+    };
+    retained(epoch.repair_from(), decision.end, &decision.losses)
+}
+
+fn epoch_blocked_on(epoch: &EpochView) -> Vec<String> {
+    match epoch.phase {
+        Phase::Open | Phase::Recovered => Vec::new(),
+        Phase::Closing => {
+            let mut out = Vec::new();
+            for inc in &epoch.replicas {
+                if !epoch.fenced.contains(&inc.node) {
+                    out.push(format!("fence:node-{}", inc.node.0));
+                }
+            }
+            if out.is_empty() {
+                out.push("fence".to_owned());
+            }
+            out
+        }
+        Phase::Fenced => vec!["decision".to_owned()],
+        Phase::Decided => {
+            let mut out = Vec::new();
+            if let Some(decision) = epoch.decision.as_ref() {
+                if !epoch.stopped && !decision.losses.is_empty() {
+                    out.push("sequencer_stop".to_owned());
+                }
+                for stretch in retained(epoch.repair_from(), decision.end, &decision.losses) {
+                    out.push(format!("repair:{stretch}"));
+                }
+            }
+            if out.is_empty() {
+                out.push("recovery".to_owned());
+            }
+            out
+        }
+    }
+}
+
+/// Parses an optional JSON request payload: an empty or whitespace-only payload
+/// produces `T::default()`.
+pub fn parse_optional_json_request<T: Default + DeserializeOwned>(
+    payload: &[u8],
+) -> Result<T, String> {
+    if payload.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(payload).map_err(|e| format!("invalid JSON request: {e}"))
+}
+
+/// Parses an empty or empty-object (`{}`) JSON payload.
+pub fn parse_empty_json_request(payload: &[u8]) -> Result<(), String> {
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    let _: Empty = parse_optional_json_request(payload)?;
+    Ok(())
+}
+
+/// Parses role names (`"storage"`, `"sequencer"`) into a [`Roles`] bit set.
+pub fn parse_roles(names: &[String]) -> Result<Roles, String> {
+    if names.is_empty() {
+        return Err("at least one role (storage, sequencer) is required".into());
+    }
+    let mut roles = Roles::NONE;
+    for raw in names {
+        match raw.trim() {
+            "storage" => roles = roles.union(Roles::STORAGE),
+            "sequencer" => roles = roles.union(Roles::SEQUENCER),
+            other => return Err(format!("unknown node role {other:?}")),
+        }
+    }
+    if roles == Roles::NONE {
+        return Err("at least one role (storage, sequencer) is required".into());
+    }
+    Ok(roles)
+}
+
+/// Formats a [`Roles`] bit set into canonical sorted role strings.
+pub fn roles_to_strings(roles: Roles) -> Vec<String> {
+    let mut out = Vec::new();
+    if roles.contains(Roles::STORAGE) {
+        out.push("storage".to_owned());
+    }
+    if roles.contains(Roles::SEQUENCER) {
+        out.push("sequencer".to_owned());
+    }
+    out
+}
+
+/// Formats a [`Paths`] bit set into canonical path strings.
+pub fn paths_to_strings(paths: Paths) -> Vec<String> {
+    let mut out = Vec::new();
+    if paths.contains(Paths::HEARTBEAT) {
+        out.push("heartbeat".to_owned());
+    }
+    if paths.contains(Paths::PROBE) {
+        out.push("probe".to_owned());
+    }
+    if paths.contains(Paths::FRESH_DIAL) {
+        out.push("fresh_dial".to_owned());
+    }
+    out
+}
+
+/// Formats a [`NodeState`] as its canonical lowercase wire token.
+pub fn node_state_str(state: NodeState) -> &'static str {
+    match state {
+        NodeState::Active => "active",
+        NodeState::Draining => "draining",
+        NodeState::Blocked => "blocked",
+        NodeState::Removed => "removed",
+    }
+}
+
+/// Formats a [`Phase`] as its canonical lowercase wire token.
+pub fn phase_str(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Open => "open",
+        Phase::Closing => "closing",
+        Phase::Fenced => "fenced",
+        Phase::Decided => "decided",
+        Phase::Recovered => "recovered",
+    }
+}
+
+/// Parses a canonical decimal `u64` (no sign, whitespace, or leading zeros
+/// except `"0"`).
+pub fn parse_canonical_u64(text: &str) -> Option<u64> {
+    let digits = text.as_bytes();
+    let canonical = match digits {
+        [] => false,
+        [b'0'] => true,
+        [b'0', ..] => false,
+        _ => digits.iter().all(u8::is_ascii_digit),
+    };
+    if canonical { text.parse().ok() } else { None }
+}
+
+/// Parses a canonical decimal `u32` (no sign, whitespace, or leading zeros
+/// except `"0"`).
+pub fn parse_canonical_u32(text: &str) -> Option<u32> {
+    parse_canonical_u64(text).and_then(|v| u32::try_from(v).ok())
+}
+
+/// Encodes `bytes` as lowercase hexadecimal text.
+pub fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Decodes exactly `2 * N` lowercase hexadecimal digits into `[u8; N]`.
+pub fn parse_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.as_bytes();
+    if digits.len() != 2 * N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        *byte = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use autobus_core::id::{
+        ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeKey, Offset, ReplicaId, Slot,
+    };
+    use autobus_core::position::Position;
+    use autobus_core::registry::{ClusterView, Suspicion, TokenView};
+
+    use super::*;
+
+    fn sample_view() -> RegistryView {
+        let cluster_id = ClusterId([0x11; 16]);
+        let gen1 = GenerationId([0x22; 16]);
+        let gen2 = GenerationId([0x33; 16]);
+
+        let mut nodes = BTreeMap::new();
+        for id in 1u64..=5 {
+            let mut suspected_by = BTreeMap::new();
+            if id == 3 {
+                suspected_by.insert(
+                    NodeId(1),
+                    Suspicion {
+                        reporter: Incarnation {
+                            generation: gen2,
+                            node: NodeId(1),
+                            boot_slot: Slot(5),
+                        },
+                        seq: 9,
+                        failed: Paths::HEARTBEAT.union(Paths::PROBE),
+                    },
+                );
+            }
+            nodes.insert(
+                NodeId(id),
+                NodeView {
+                    replica: ReplicaId(id as u32),
+                    key: NodeKey([id as u8; 32]),
+                    url: format!("wss://n{id}.example.com:7422"),
+                    zone: Some(format!("z{}", (id % 3) + 1)),
+                    roles: if id == 5 { Roles::STORAGE } else { Roles::ALL },
+                    weight: 10,
+                    state: if id == 4 {
+                        NodeState::Draining
+                    } else {
+                        NodeState::Active
+                    },
+                    up: id != 3,
+                    boot: if id == 5 { None } else { Some(Slot(5 + id)) },
+                    stopped: false,
+                    suspected_by,
+                },
+            );
+        }
+
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen2,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let off = |v: u64| Offset::new(v).expect("offset");
+
+        // Shard 0: healthy steady-state open epoch.
+        let s0_key = EpochKey {
+            generation: gen2,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let s0_ep1 = Arc::new(EpochView {
+            key: s0_key,
+            sequencer: inc(1, 6),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(4, 9)],
+            dedup_window_ms: 120_000,
+            created: Slot(10),
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 1000,
+            fenced: Vec::new(),
+            committed_prefix: off(40),
+            durable: vec![off(40), off(40), off(40)],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+        });
+        let shard0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: Some(s0_key),
+            epochs: vec![s0_ep1],
+            high_water: Some(Epoch::FIRST),
+            trim: Position::new(gen2, Epoch::FIRST, off(5)),
+            store_gate: Some(Slot(10)),
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 1: stalled with decided epoch 1 needing sequencer stop + repair
+        // and open epoch 2 under write cap.
+        let s1_k1 = EpochKey {
+            generation: gen2,
+            shard: ShardId(1),
+            epoch: Epoch::FIRST,
+        };
+        let s1_k2 = EpochKey {
+            generation: gen2,
+            shard: ShardId(1),
+            epoch: Epoch::new(2).expect("epoch 2"),
+        };
+        let s1_ep1 = Arc::new(EpochView {
+            key: s1_k1,
+            sequencer: inc(1, 6),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+            dedup_window_ms: 120_000,
+            created: Slot(10),
+            superseded: Some(Slot(20)),
+            phase: Phase::Decided,
+            last_transition_ms: 5_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(100),
+            durable: vec![off(100), off(50), off(50)],
+            decision: Some(Decision {
+                decided_at: Slot(22),
+                version: 1,
+                end: off(100),
+                losses: vec![LossRange::unknown_tail(off(101)).expect("tail")],
+                sources: vec![Location {
+                    node: NodeId(1),
+                    range: OffsetRange::new(off(1), off(100)).expect("range"),
+                }],
+                retained_bytes: 8_192,
+            }),
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+        });
+        let s1_ep2 = Arc::new(EpochView {
+            key: s1_k2,
+            sequencer: inc(2, 7),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(4, 9)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 5_000,
+            fenced: Vec::new(),
+            committed_prefix: off(12),
+            durable: vec![off(12), off(12), off(12)],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+        });
+        let shard1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            current: Some(s1_k2),
+            epochs: vec![s1_ep1, s1_ep2],
+            high_water: Epoch::new(2),
+            trim: None,
+            store_gate: Some(Slot(22)),
+            write_cap: Some(WriteCap {
+                since_ms: 5_000,
+                used_bytes: Some(2_048),
+            }),
+            id_hold: Some(IdHold {
+                since: Slot(22),
+                base_ms: Some(6_000),
+                window_ms: 120_000,
+            }),
+        });
+
+        // Shard 2: unassigned shard.
+        let shard2 = Arc::new(ShardView {
+            shard: ShardId(2),
+            current: None,
+            epochs: Vec::new(),
+            high_water: None,
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        let mut tokens = BTreeMap::new();
+        tokens.insert(
+            TokenId([0xaa; 16]),
+            TokenView {
+                secret_sha256: [0xbb; 32],
+                expires_ms: 999_999,
+                uses_left: 2,
+                roles: Roles::ALL,
+            },
+        );
+
+        RegistryView {
+            applied: Slot(30),
+            time_ms: 70_000,
+            tick_seq: 42,
+            cluster: Arc::new(ClusterView {
+                cluster_id,
+                cluster_version: 1,
+                generations: vec![gen1, gen2],
+                shard_count: 3,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                change: Some(VoterChange {
+                    requested: Slot(28),
+                    voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(4)],
+                    effective: Some(Slot(35)),
+                }),
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(tokens),
+            shards: vec![shard0, shard1, shard2],
+        }
+    }
+
+    #[test]
+    fn token_hash_matches_canonical_domain_separated_sha256() {
+        let token = JoinToken {
+            cluster: ClusterId([0x22; 16]),
+            token: TokenId([0x77; 16]),
+            secret: [0xcd; 32],
+        };
+        let digest = token_hash(&token);
+
+        // Independently assemble the exact 81-byte input specified in Command::TokenCreate.
+        let mut expected_input = Vec::new();
+        expected_input.extend_from_slice(b"autobus-token-v1");
+        expected_input.push(0);
+        expected_input.extend_from_slice(&[0x22; 16]);
+        expected_input.extend_from_slice(&[0x77; 16]);
+        expected_input.extend_from_slice(&[0xcd; 32]);
+        assert_eq!(expected_input.len(), 81);
+        let expected: [u8; 32] = Sha256::digest(&expected_input).into();
+        assert_eq!(digest, expected);
+
+        // Request constructed from JoinToken omits the plaintext secret.
+        let req = TokenCreateRequest::from_join_token(&token, 3_600_000, 2, Roles::ALL);
+        let json = serde_json::to_string(&req).expect("json");
+        assert!(!json.contains(&"cd".repeat(32)));
+        let parsed = req.parse_and_validate().expect("valid");
+        assert_eq!(parsed.token, token.token);
+        assert_eq!(parsed.secret_sha256, digest);
+        assert_eq!(parsed.ttl_ms, 3_600_000);
+        assert_eq!(parsed.uses, 2);
+        assert_eq!(parsed.roles, Roles::ALL);
+    }
+
+    #[test]
+    fn node_promote_request_validates_and_sorts_ascending() {
+        let req = NodePromoteRequest {
+            nodes: vec![3, 2],
+            expect: None,
+        };
+        let parsed = req.parse_and_validate().expect("valid");
+        assert_eq!(parsed.nodes, vec![NodeId(2), NodeId(3)]);
+        assert_eq!(parsed.expect, None);
+
+        let empty = NodePromoteRequest {
+            nodes: Vec::new(),
+            expect: None,
+        };
+        assert!(empty.parse_and_validate().is_err());
+
+        let dup = NodePromoteRequest {
+            nodes: vec![2, 3, 2],
+            expect: None,
+        };
+        assert!(dup.parse_and_validate().is_err());
+    }
+
+    #[test]
+    fn token_create_request_rejects_bad_fields() {
+        let valid = TokenCreateRequest {
+            token_id: "11".repeat(16),
+            secret_sha256: "22".repeat(32),
+            ttl_ms: 1_000,
+            uses: 1,
+            roles: vec!["storage".into()],
+        };
+        assert!(valid.parse_and_validate().is_ok());
+
+        let mut bad_ttl = valid.clone();
+        bad_ttl.ttl_ms = 0;
+        assert!(bad_ttl.parse_and_validate().is_err());
+
+        let mut bad_uses = valid.clone();
+        bad_uses.uses = 0;
+        assert!(bad_uses.parse_and_validate().is_err());
+
+        let mut bad_role = valid.clone();
+        bad_role.roles = vec!["bogus".into()];
+        assert!(bad_role.parse_and_validate().is_err());
+
+        let mut bad_hex = valid;
+        bad_hex.token_id = "ZZ".repeat(16);
+        assert!(bad_hex.parse_and_validate().is_err());
+    }
+
+    #[test]
+    fn cluster_info_builder_populates_generations_voters_change_and_settings() {
+        let view = sample_view();
+        let info = build_cluster_info(&view);
+        assert_eq!(info.cluster_id, ClusterId([0x11; 16]).to_string());
+        assert_eq!(info.cluster_version, 1);
+        assert_eq!(
+            info.active_generation.as_deref(),
+            Some(GenerationId([0x33; 16]).to_string().as_str())
+        );
+        assert_eq!(info.generations.len(), 2);
+        assert_eq!(info.applied_slot, 30);
+        assert_eq!(info.registry_time_ms, 70_000);
+        assert_eq!(info.tick_seq, 42);
+        assert_eq!(info.shard_count, 3);
+        assert_eq!(info.voters, vec![1, 2, 3]);
+        assert_eq!(info.voter_nodes, vec![1, 2, 3]);
+        assert_eq!(
+            info.voter_change,
+            Some(VoterChangeInfo {
+                requested_slot: 28,
+                voters: vec![1, 2, 4],
+                effective_slot: Some(35),
+            })
+        );
+        assert_eq!(info.node_count, 5);
+        assert_eq!(info.active_tokens, 1);
+        assert_eq!(info.settings.replication, 3);
+    }
+
+    #[test]
+    fn node_list_paginates_by_limit_and_max_payload_without_skipping_or_duplicating() {
+        let view = sample_view();
+
+        // Limit-based pagination across all 5 nodes (pages of 2, 2, 1).
+        let p1 = build_node_list(
+            &view,
+            &NodeListRequest {
+                after: None,
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 1");
+        assert_eq!(
+            p1.nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+
+        let p2 = build_node_list(
+            &view,
+            &NodeListRequest {
+                after: p1.next_cursor.clone(),
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 2");
+        assert_eq!(
+            p2.nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(p2.nodes[0].suspected_by.len(), 1);
+        assert_eq!(
+            p2.nodes[0].suspected_by[0].failed_paths,
+            vec!["heartbeat", "probe"]
+        );
+        assert_eq!(p2.nodes[1].state, "draining");
+        assert!(!p2.nodes[1].voter);
+        assert_eq!(p2.next_cursor.as_deref(), Some("4"));
+
+        let p3 = build_node_list(
+            &view,
+            &NodeListRequest {
+                after: p2.next_cursor.clone(),
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 3");
+        assert_eq!(
+            p3.nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+            vec![5]
+        );
+        assert_eq!(p3.nodes[0].boot_slot, None);
+        assert_eq!(p3.next_cursor, None);
+
+        // Byte-budget pagination: cap max_payload so at most 1-2 nodes fit per page.
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        let tiny_limit = 700;
+        for _ in 0..10 {
+            let page = build_node_list(
+                &view,
+                &NodeListRequest {
+                    after: cursor,
+                    limit: None,
+                },
+                tiny_limit,
+            )
+            .expect("tiny page");
+            let wire = serde_json::to_vec(&page).expect("json");
+            assert!(
+                wire.len() <= tiny_limit,
+                "wire {} > {tiny_limit}",
+                wire.len()
+            );
+            assert!(!page.nodes.is_empty());
+            collected.extend(page.nodes.into_iter().map(|n| n.node_id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(collected, vec![1, 2, 3, 4, 5]);
+
+        // Reject zero limit, non-canonical cursor, and impossible max_payload.
+        assert!(matches!(
+            build_node_list(
+                &view,
+                &NodeListRequest {
+                    after: None,
+                    limit: Some(0),
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_node_list(
+                &view,
+                &NodeListRequest {
+                    after: Some("01".into()),
+                    limit: None,
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_node_list(&view, &NodeListRequest::default(), 64),
+            Err(AdminBuildError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn shard_list_and_shard_info_report_stalled_filter_repair_ranges_and_blocked_on() {
+        let view = sample_view();
+
+        let all = build_shard_list(&view, &ShardListRequest::default(), 1 << 20).expect("all");
+        assert_eq!(all.shards.len(), 3);
+        assert!(!all.shards[0].stalled);
+        assert!(all.shards[0].id_ready);
+        assert!(all.shards[1].stalled);
+        assert!(!all.shards[1].id_ready);
+        assert_eq!(all.shards[1].oldest_unresolved_age_ms, Some(65_000));
+        assert!(all.shards[2].stalled);
+        assert_eq!(all.shards[2].blocked_on, vec!["unassigned"]);
+        assert_eq!(all.next_cursor, None);
+
+        // --stalled skips healthy shard 0 and paginates shard 1 -> shard 2 cleanly.
+        let st1 = build_shard_list(
+            &view,
+            &ShardListRequest {
+                after: None,
+                limit: Some(1),
+                stalled: true,
+            },
+            1 << 20,
+        )
+        .expect("stalled 1");
+        assert_eq!(st1.shards.len(), 1);
+        assert_eq!(st1.shards[0].shard, 1);
+        assert_eq!(st1.next_cursor.as_deref(), Some("1"));
+
+        let st2 = build_shard_list(
+            &view,
+            &ShardListRequest {
+                after: st1.next_cursor.clone(),
+                limit: Some(1),
+                stalled: true,
+            },
+            1 << 20,
+        )
+        .expect("stalled 2");
+        assert_eq!(st2.shards.len(), 1);
+        assert_eq!(st2.shards[0].shard, 2);
+        assert_eq!(st2.next_cursor, None);
+
+        // Detailed shard info for shard 1 surfaces decision, repair_ranges, and blocked_on.
+        let info = build_shard_info(&view, ShardId(1)).expect("shard 1 info");
+        assert_eq!(info.shard, 1);
+        assert_eq!(info.current_epoch, Some(2));
+        assert_eq!(info.epochs.len(), 2);
+        let ep1 = &info.epochs[0];
+        assert_eq!(ep1.phase, "decided");
+        assert_eq!(ep1.committed_prefix, 100);
+        assert_eq!(ep1.durable_prefix, 50);
+        assert_eq!(ep1.repair_from, 50);
+        assert_eq!(
+            ep1.repair_ranges,
+            vec![OffsetRangeInfo {
+                first: 51,
+                last: 100
+            }]
+        );
+        assert_eq!(ep1.blocked_on, vec!["sequencer_stop", "repair:51:100"]);
+        let dec = ep1.decision.as_ref().expect("decision");
+        assert_eq!(dec.version, 1);
+        assert_eq!(dec.end, 100);
+        assert_eq!(dec.retained_bytes, 8_192);
+        assert_eq!(
+            dec.losses,
+            vec![LossRangeInfo {
+                first: 101,
+                last: None
+            }]
+        );
+
+        assert!(matches!(
+            build_shard_info(&view, ShardId(99)),
+            Err(AdminBuildError::NotFound(_))
+        ));
+    }
+}

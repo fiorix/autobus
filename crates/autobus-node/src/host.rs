@@ -43,6 +43,11 @@ use crate::core::{Clock, Core, Outbound, Status};
 /// interval, run on calls from the loop.
 const IDLE_TICK: Duration = Duration::from_millis(50);
 
+/// The most control events the loop takes in a row before it looks at
+/// everything else that waits. Control goes first, and never alone for
+/// long: a flood of it must not keep clients, data and timers waiting.
+const CONTROL_BURST: usize = 32;
+
 type PublishReply = oneshot::Sender<Result<PublishAck, PublishError>>;
 // Derives the client addresses of the cluster from an applied view.
 type ConnectUrls = Box<dyn Fn(&RegistryView) -> Vec<String> + Send>;
@@ -280,8 +285,9 @@ pub enum LinkEvent {
     /// A link is gone. What was sent on it and not answered will not be
     /// answered there.
     Down(Origin),
-    /// A message arrived.
-    Message(Origin, PeerMessage),
+    /// A message arrived, at this reading of the node's clock. The time
+    /// it then waits in its queue is charged to what it carries.
+    Message(Origin, PeerMessage, MonoTime),
 }
 
 /// The events of the links, one queue per class, so that a flood on one
@@ -399,6 +405,10 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 self.core.stop();
             }
             self.core.poll();
+            // The links learn of a changed view or boot before anything
+            // more is sent on them: what the view no longer allows must
+            // not carry a message that was queued under the old one.
+            self.tell_links();
             self.carry();
             for (token, result) in self.core.take_acks() {
                 if let Some(reply) = publishes.remove(&token) {
@@ -420,15 +430,38 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .core
                 .next_deadline()
                 .map_or(IDLE_TICK, |at| at.saturating_since(now).min(IDLE_TICK));
+            // What keeps the cluster together goes first: a burst of the
+            // control events that are already there.
+            let mut burst = 0;
+            while burst < CONTROL_BURST {
+                let Some(queue) = &mut self.control else {
+                    break;
+                };
+                match queue.try_recv() {
+                    Ok(event) => self.on_link(LinkClass::Control, Some(event)),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.on_link(LinkClass::Control, None);
+                    }
+                }
+                burst += 1;
+            }
+            if burst > 0 {
+                // What those events led to is carried before the loop
+                // waits, and the rest gets its turn below.
+                self.core.poll();
+                self.carry();
+            }
+            // Then whatever is ready, with no order among them: each of
+            // these gets its turn however busy the others are.
             tokio::select! {
-                // Control before data before bulk: what keeps the cluster
-                // together is never behind what it carries.
-                biased;
-                event = next_event(&mut self.control) => self.on_link(LinkClass::Control, event),
+                event = next_event(&mut self.control), if burst == 0 => {
+                    self.on_link(LinkClass::Control, event);
+                }
                 () = self.wakeup.0.notified() => {}
                 event = next_event(&mut self.data) => self.on_link(LinkClass::Data, event),
                 event = next_event(&mut self.bulk) => self.on_link(LinkClass::Bulk, event),
-                () = tokio::time::sleep(sleep) => {}
+                () = tokio::time::sleep(if burst == 0 { sleep } else { Duration::ZERO }) => {}
                 call = self.calls.recv(), if calls_open => {
                     // A stop may have been asked for while this call was on
                     // its way out of the queue. It is honoured first: the
@@ -515,10 +548,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
 
     fn on_link(&mut self, class: LinkClass, event: Option<LinkEvent>) {
         match event {
-            Some(LinkEvent::Message(origin, PeerMessage::Registry(message))) => {
+            Some(LinkEvent::Message(origin, PeerMessage::Registry(message), _)) => {
                 self.links.registry(origin, message);
             }
-            Some(LinkEvent::Message(origin, message)) => self.core.peer(origin, message),
+            Some(LinkEvent::Message(origin, message, arrived)) => {
+                let waited = self.clock.now().saturating_since(arrived);
+                self.core.peer_after(origin, message, waited);
+            }
             Some(LinkEvent::Down(origin)) => self.core.peer_down(origin),
             Some(LinkEvent::Up(origin)) => self.core.peer_up(origin),
             // That queue is closed for good: the links are gone. The
@@ -531,9 +567,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         }
     }
 
-    // Makes the latest view and readiness visible to the edge, and to the
-    // links whenever the view or this node's boot moved.
-    fn publish_state(&mut self) {
+    // Tells the links whenever the view or this node's boot moved.
+    fn tell_links(&mut self) {
         let view = Arc::clone(self.core.view());
         let local = PeerId {
             node: self.core.node(),
@@ -541,8 +576,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         };
         if self.told != Some((view.applied, local)) {
             self.told = Some((view.applied, local));
-            self.links.update(Arc::clone(&view), local);
+            self.links.update(view, local);
         }
+    }
+
+    // Makes the latest view and readiness visible to the edge.
+    fn publish_state(&mut self) {
+        let view = Arc::clone(self.core.view());
         self.shared
             .ready
             .store(self.core.is_ready(), Ordering::Release);

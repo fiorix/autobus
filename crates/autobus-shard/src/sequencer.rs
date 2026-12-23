@@ -299,14 +299,15 @@ impl Sequencer {
     /// committed is not known, and a longer wait is always safe.
     ///
     /// Returns `false` and loads nothing if an earlier epoch is not
-    /// recovered yet, or if the IDs do not fit the table. The sequencer
-    /// then keeps waiting out a full window instead.
+    /// recovered yet, if the IDs do not fit the table, or if the
+    /// sequencer has already waited out a window instead and takes
+    /// publishes with IDs. Otherwise it keeps waiting.
     pub fn load_ids(
         &mut self,
         ids: impl IntoIterator<Item = (QueueName, Bytes, Position, u64)>,
         now: MonoTime,
     ) -> bool {
-        if self.recovered_at.is_none() {
+        if self.recovered_at.is_none() || !self.wants_ids(now) {
             return false;
         }
         let mut loaded: BTreeMap<(QueueName, Bytes), IdEntry> = BTreeMap::new();
@@ -407,17 +408,34 @@ impl Sequencer {
         if self.ids_complete {
             return true;
         }
-        // Earlier epochs may have had a longer window than this one.
-        let longest = self
-            .view
+        now.saturating_since(recovered_at) >= self.longest_window()
+    }
+
+    // The longest window an ID of this shard can still be inside: earlier
+    // epochs may have had a longer one than this.
+    fn longest_window(&self) -> Duration {
+        self.view
             .shard(self.key.shard)
             .into_iter()
             .flat_map(|shard| shard.epochs.iter())
             .map(|epoch| epoch.dedup_window_ms)
             .max()
             .map_or(self.dedup_window, Duration::from_millis)
-            .max(self.dedup_window);
-        now.saturating_since(recovered_at) >= longest
+            .max(self.dedup_window)
+    }
+
+    /// Whether the message IDs of earlier epochs can still be loaded: the
+    /// sequencer runs, lacks them, and has not yet waited out a window in
+    /// their place. Once it has, it takes publishes with IDs and forgets
+    /// entries as they run out. What history held then no longer belongs
+    /// beside what it holds: an old position of an ID could come back to
+    /// life next to a newer one that was forgotten.
+    pub fn wants_ids(&self, now: MonoTime) -> bool {
+        self.state == State::Active
+            && !self.ids_complete
+            && self
+                .recovered_at
+                .is_none_or(|at| now.saturating_since(at) < self.longest_window())
     }
 
     // `Err` carries an immediate outcome: a refusal, or the position of an
@@ -796,26 +814,57 @@ impl Sequencer {
         }
     }
 
-    /// A link to `node` came up. The commit is sent to its member again:
-    /// one that went out on the link before may never have arrived, and
-    /// nothing else would send it until the next store, so a reader on
-    /// that node would wait for records it already holds.
-    pub fn on_link_up(&mut self, node: NodeId, out: &mut Vec<Output>) {
-        if self.committed == Offset::ZERO {
+    /// A link to the boot `peer` of a member's node came up. The commit
+    /// is sent to that member again: one that went out on the link before
+    /// may never have arrived, and nothing else would send it until the
+    /// next store, so a reader on that node would wait for records it
+    /// already holds.
+    pub fn on_link_up(&mut self, peer: Incarnation, out: &mut Vec<Output>) {
+        if self.state != State::Active || self.committed == Offset::ZERO {
             return;
         }
         for index in 0..self.members.len() {
-            if self.members[index].replica.node != node || self.progress[index].refused {
+            if self.members[index].replica != peer || self.progress[index].refused {
                 continue;
             }
             self.progress[index].commit_sent = self.committed;
             out.push(Output::Send {
-                to: node,
+                to: peer.node,
                 request: Request::Commit(Commit {
                     member: self.members[index],
                     committed: self.committed,
                 }),
             });
+        }
+    }
+
+    /// A request of this sequencer was not taken for sending: the link
+    /// was down or its queue full. The member was told nothing, so what
+    /// the request carried is owed again after a pause, without waiting
+    /// for a timeout that would ask for a new epoch.
+    pub fn on_unsent(&mut self, now: MonoTime, request: &Request) {
+        let member = match request {
+            Request::Commit(commit) => commit.member,
+            Request::Store(store) => store.member,
+            _ => return,
+        };
+        let Some(index) = self.members.iter().position(|known| *known == member) else {
+            return;
+        };
+        let progress = &mut self.progress[index];
+        if progress.refused {
+            return;
+        }
+        match request {
+            Request::Commit(_) => {
+                progress.commit_sent = Offset::ZERO;
+                self.commit_due.get_or_insert(now + COMMIT_IDLE);
+            }
+            _ => {
+                progress.commit_sent = Offset::ZERO;
+                progress.resend_from = Some(progress.tail);
+                progress.retry_at.get_or_insert(now + LAG_RETRY);
+            }
         }
     }
 
@@ -2357,6 +2406,99 @@ mod tests {
         out.clear();
         stored(&mut seq, at(4), 3, 4, &mut out);
         assert_eq!(acks(&out).last().map(|(token, _)| *token), Some(4));
+    }
+
+    #[test]
+    fn a_commit_or_a_store_that_was_not_sent_is_owed_again() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        for node in 1..=3 {
+            stored(&mut seq, at(1), node, 1, &mut out);
+        }
+        // The commit goes out on its own a moment after, and the link to
+        // the third member does not take it.
+        out.clear();
+        seq.on_timeout(at(21), &mut out);
+        let lost = out
+            .iter()
+            .find_map(|output| match output {
+                Output::Send {
+                    to,
+                    request: request @ Request::Commit(_),
+                } if *to == NodeId(3) => Some(request.clone()),
+                _ => None,
+            })
+            .expect("a commit for the third member");
+        seq.on_unsent(at(21), &lost);
+        // Nothing else is published. The commit is sent to that member
+        // again, and only to it.
+        out.clear();
+        seq.on_timeout(at(40), &mut out);
+        assert!(out.is_empty());
+        seq.on_timeout(at(41), &mut out);
+        assert_eq!(
+            out,
+            [Output::Send {
+                to: NodeId(3),
+                request: lost
+            }]
+        );
+        // A store that was not sent goes again after a pause, long before
+        // the member would count as silent.
+        out.clear();
+        seq.publish(at(50), WALL, 2, message("orders", None), &mut out);
+        let unsent = out
+            .iter()
+            .find_map(|output| match output {
+                Output::Send {
+                    to,
+                    request: request @ Request::Store(_),
+                } if *to == NodeId(3) => Some(request.clone()),
+                _ => None,
+            })
+            .expect("a store for the third member");
+        seq.on_unsent(at(50), &unsent);
+        out.clear();
+        seq.on_timeout(at(100), &mut out);
+        assert_eq!(stores(&out), [(3, vec![2], 1)]);
+    }
+
+    #[test]
+    fn history_loaded_after_the_wait_ran_out_changes_nothing() {
+        // Epoch 2 follows a recovered epoch 1 and starts without its IDs.
+        let view = successor_view(Phase::Recovered, 13, |_| {});
+        let mut seq = successor(Arc::clone(&view), IdReadiness::Incomplete);
+        let mut out = Vec::new();
+        seq.on_view(at(0), view, &mut out);
+        assert!(seq.wants_ids(at(119_999)));
+        // It waits out a window, then takes X in its own epoch.
+        seq.publish(at(120_000), WALL, 1, message("orders", Some("x")), &mut out);
+        let stored = StoreAnswer::Stored { tail: offset(1) };
+        answer_in(&mut seq, 2, at(120_001), 1, stored, &mut out);
+        assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+        // A scan of epoch 1 that found X there completes only now. What
+        // it found is not put beside what the sequencer holds.
+        let stale =
+            Position::new(key(0, 1).generation, key(0, 1).epoch, offset(3)).expect("a position");
+        let history = [(queue("orders"), Bytes::from_static(b"x"), stale, 120_000)];
+        assert!(!seq.wants_ids(at(120_002)));
+        assert!(!seq.load_ids(history, at(120_002)));
+        out.clear();
+        seq.publish(at(120_003), WALL, 2, message("orders", Some("x")), &mut out);
+        // The duplicate is the one of this epoch.
+        let [(2, Ok(ack))] = &out
+            .iter()
+            .filter_map(|output| match output {
+                Output::Ack { token, result } => Some((*token, *result)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one acknowledgement, got {out:?}");
+        };
+        assert!(ack.duplicate);
+        assert_eq!(ack.position.epoch().get(), 2);
     }
 
     #[test]
