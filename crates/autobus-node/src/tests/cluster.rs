@@ -1425,6 +1425,53 @@ fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
 }
 
 #[test]
+fn a_member_copies_from_its_second_source_when_the_first_never_answers() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, third) = others(&cluster, "orders");
+    for _ in 0..3 {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+    }
+    // One member dies before what it acknowledged reaches its disk, and
+    // the sequencer asks for a new epoch when its store gets no answer.
+    cluster.crash(member);
+    let token = cluster.submit(sequencer, "orders", None);
+    cluster.pass(3_001);
+    let _ = cluster.acked(sequencer, token);
+    // It comes back. Of the two that hold everything, the one it is
+    // told to copy from first never gets its request: the queue of that
+    // link takes nothing, and the link stays up.
+    let first = sequencer.min(third);
+    cluster.full.insert((member, first, LinkClass::Bulk));
+    cluster.start(member);
+    let carried_before = cluster.carried.len();
+    // A copy is given a minute. While it runs out, the registry records
+    // no transition, so more nodes than one come to act for the epoch
+    // and ask the member in turn.
+    for _ in 0..400 {
+        cluster.pass(500);
+    }
+    let proposed = cluster.proposed();
+    assert!(proposed.contains(&"Recovered"), "{proposed:?}");
+    let asked = cluster.carried[carried_before..]
+        .iter()
+        .filter(|kind| **kind == "Repair")
+        .count();
+    assert!(asked > 1, "only {asked} copies were asked for");
+    // The member holds what it had lost, from the source that answers.
+    cluster.full.clear();
+    for node in [sequencer, member, third] {
+        let read = cluster.read(node, "orders");
+        assert!(
+            read.starts_with(&["1:1".to_owned(), "1:2".to_owned(), "1:3".to_owned()]),
+            "node {node} reads {read:?}"
+        );
+        assert!(!read.iter().any(|item| item.starts_with("gap")), "{read:?}");
+    }
+}
+
+#[test]
 fn an_epoch_is_closed_though_no_node_leads() {
     let mut cluster = Cluster::new();
     let (sequencer, member, third) = others(&cluster, "orders");
