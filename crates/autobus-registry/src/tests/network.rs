@@ -8,13 +8,13 @@ use std::time::Duration;
 use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, RequestId, SubmitError};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{RegistryMessage, RelayRefusal};
 
 use super::cluster::{Cluster, LONG, cluster, order};
 use super::durable::create;
 use super::*;
 use crate::consensus::max_payload;
-use crate::engine::{Engine, Request, Seat};
+use crate::engine::{Engine, Pace, Request, Seat};
 use crate::testing::disk::{Memory, aftermaths};
 use crate::testing::network::Group;
 use crate::testing::{Random, Trail};
@@ -915,10 +915,11 @@ fn a_snapshot_after_no_slot_at_all_is_a_mistake() {
 }
 
 /// Runs every engine at `now` and hands around what they send, until
-/// nothing is left to do.
+/// nothing is left to do. Adds what goes to anybody else to `strays`.
 fn exchange(
     engines: &mut [&mut Engine<Memory>],
     sent: &Sent,
+    strays: &mut Vec<RegistryMessage>,
     now: MonoTime,
 ) -> Vec<Vec<RegistryEvent>> {
     let mut events = vec![Vec::new(); engines.len()];
@@ -926,18 +927,20 @@ fn exchange(
         let mut quiet = true;
         for at in 0..engines.len() {
             engines[at].run(now, &mut events[at]).expect("goes on");
+            let from = link_from(engines[at].node().expect("a node"));
             for (to, message) in std::mem::take(&mut *sent.0.lock().expect("sent")) {
                 let to = engines.iter_mut().find(|e| e.node() == Some(to));
-                if let Some(to) = to {
-                    let bulk = Origin {
-                        class: LinkClass::Bulk,
-                        ..link_from(NODES[at])
-                    };
-                    // It counts on the one that it belongs on.
-                    to.deliver(now, link_from(NODES[at]), message.clone());
-                    to.deliver(now, bulk, message);
-                    quiet = false;
+                let Some(to) = to else {
+                    strays.push(message);
+                    continue;
+                };
+                if matches!(message, RegistryMessage::Consensus(_)) {
+                    // It counts on the link that it belongs on.
+                    let class = LinkClass::Bulk;
+                    to.deliver(now, Origin { class, ..from }, message.clone());
                 }
+                to.deliver(now, from, message);
+                quiet = false;
             }
         }
         if quiet {
@@ -997,7 +1000,8 @@ fn what_an_earlier_start_proposed_is_not_taken_for_a_new_proposal() {
     let mut told = Vec::new();
     for tenth in 0..40 {
         let now = MonoTime::ZERO + tenth * SECOND / 10;
-        let [events, _] = &exchange(&mut [&mut first, &mut second], &sent, now)[..] else {
+        let both = &mut [&mut first, &mut second];
+        let [events, _] = &exchange(both, &sent, &mut Vec::new(), now)[..] else {
             panic!("two of them");
         };
         told.extend(completed(events));
@@ -1063,4 +1067,66 @@ fn a_node_that_boots_another_stays_itself() {
         "{answer:?}"
     );
     assert_eq!(network.boot_of(NODES[0]), Some(own));
+}
+
+#[test]
+fn a_voter_says_so_when_a_snapshot_hides_what_it_carried() {
+    let sent = Sent::default();
+    let [mut leader, mut voter, mut third] = three_engines(&sent).map(|(_, engine)| engine);
+    sent.0.lock().expect("sent").clear();
+    let (now, mut strays) = (MonoTime::ZERO, Vec::new());
+    for engine in [&mut leader, &mut third] {
+        engine.set_pace(Pace::of_slots(1, 0));
+    }
+    let boot = Proposal {
+        version: 1,
+        id: ID,
+        from: None,
+        commands: vec![Command::Boot {
+            generation: GENERATION,
+            node: NODES[2],
+            expected_prev: None,
+            nonce: ID.process,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+        }],
+    };
+    let relay = RegistryMessage::Relay {
+        id: ID,
+        proposal: boot.to_bytes().into(),
+    };
+    voter.deliver(now, link_from(NODES[2]), relay);
+    voter.run(now, &mut Vec::new()).expect("goes on");
+    // The others decide it and more, and hear nothing from this one.
+    for (to, message) in std::mem::take(&mut *sent.0.lock().expect("sent")) {
+        let engine = if to == NODES[0] {
+            &mut leader
+        } else {
+            &mut third
+        };
+        engine.deliver(now, link_from(NODES[1]), message);
+    }
+    let two = &mut [&mut leader, &mut third];
+    exchange(two, &sent, &mut Vec::new(), now);
+    for seq in 10..14 {
+        two[0].request(now, direct(seq, &proposal_of(300, seq)), &mut Vec::new());
+        exchange(two, &sent, &mut Vec::new(), now);
+    }
+    let boot = leader.registry().view().expect("a cluster").nodes[&NODES[2]].boot;
+    assert!(boot.is_some(), "never decided");
+
+    let told = (1..4).any(|second| {
+        exchange(
+            &mut [&mut leader, &mut voter],
+            &sent,
+            &mut strays,
+            now + second * SECOND,
+        );
+        strays.iter().any(|message| {
+            matches!(message, RegistryMessage::Relayed { id: ID, result }
+                if *result == Err(RelayRefusal::Unknown))
+        })
+    });
+    assert!(told, "{strays:?}");
+    assert!(voter.registry().applied() >= Some(Slot(5)));
 }

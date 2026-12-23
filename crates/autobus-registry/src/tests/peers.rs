@@ -372,6 +372,38 @@ fn an_outcome_that_a_snapshot_hides_is_unknown() {
     }
 }
 
+#[test]
+fn a_snapshot_from_elsewhere_ends_the_wait_of_an_older_one() {
+    let node = NodeId(3);
+    // One of these ends while a snapshot of its own waits for its lag.
+    for before in 0..7 {
+        let mut network = cluster(3, 0, 4, 8);
+        network.compact_after(4, 3);
+        network.boot_all();
+        let ticks = |network: &mut Cluster, count: u32| {
+            for _ in 0..count {
+                let command = network.tick(NodeId(1));
+                network.submit(NodeId(1), command).expect("applies");
+            }
+        };
+        ticks(&mut network, before);
+        network.level();
+        cut_off(&mut network, node);
+        ticks(&mut network, 15);
+        network.heal();
+        network.catch_up(node);
+        assert!(has_installed(&mut network, node), "{before}");
+        ticks(&mut network, 9);
+        network.catch_up(node);
+        network.level();
+        assert!(network.is_up(node), "{before}");
+        network.crash(node);
+        network.restart(node).expect("opens");
+        network.catch_up(node);
+        network.level();
+    }
+}
+
 /// Leaves `node` behind by more than the others still have in their logs.
 fn fall_behind(network: &mut Cluster, node: NodeId) {
     network.crash(node);
