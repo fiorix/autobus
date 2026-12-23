@@ -177,11 +177,6 @@ enum Work {
     Request(Request),
     ToSequencer(Reply),
     ToCoordinator(Reply),
-    Verify(
-        autobus_core::id::EpochKey,
-        autobus_core::id::Slot,
-        autobus_core::range::OffsetRange,
-    ),
 }
 
 impl Rig {
@@ -332,24 +327,6 @@ impl Rig {
                     process.coordinator.on_reply(now, reply, &mut out);
                     self.route_coordinator(out);
                 }
-                Work::Verify(key, decided_at, range) => {
-                    let now = self.now;
-                    let result = self.call(StoreOp::Verify {
-                        key,
-                        decided_at,
-                        range,
-                    });
-                    let mut out = Vec::new();
-                    if let Some(process) = &mut self.process {
-                        match result {
-                            Ok(StoreReply::Verified(receipt)) => {
-                                process.coordinator.on_verified(now, receipt, &mut out);
-                            }
-                            _ => process.coordinator.on_verify_failed(now, key, range),
-                        }
-                    }
-                    self.route_coordinator(out);
-                }
             }
         }
     }
@@ -461,11 +438,6 @@ impl Rig {
             self.work.push_back(match output {
                 coordinator::Output::Send { request, .. } => Work::Request(request),
                 coordinator::Output::Propose(commands) => Work::Propose(commands),
-                coordinator::Output::Verify {
-                    key,
-                    decided_at,
-                    range,
-                } => Work::Verify(key, decided_at, range),
             });
         }
     }

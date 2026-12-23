@@ -18,7 +18,6 @@ use autobus_core::ingress::{
 };
 use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
-use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Applied, Command, HaltReason, RegistryClient, RegistryEvent, RegistryView, RequestId,
 };
@@ -158,7 +157,6 @@ enum Work {
     Request(Request),
     ToSequencer(Reply),
     ToCoordinator(Reply),
-    Verify(EpochKey, Slot, OffsetRange),
 }
 
 struct Read {
@@ -210,7 +208,6 @@ pub struct Core<S, R, C> {
     catch_up_to: Slot,
     catching_up: Option<RequestId>,
     catch_up_at: Option<MonoTime>,
-    verifying: BTreeMap<Ticket, (EpochKey, OffsetRange)>,
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
@@ -286,7 +283,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
-            verifying: BTreeMap::new(),
             reads: BTreeMap::new(),
             acks: Vec::new(),
             finished: Vec::new(),
@@ -851,7 +847,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // A refusal stays true and is delivered.
     fn abandon(&mut self) {
         self.work.clear();
-        self.verifying.clear();
         self.down = None;
         // A publish that left for another node may have been appended
         // there. One that never left was not. One that came from another
@@ -1157,7 +1152,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     fn on_store(&mut self, event: StoreEvent) {
-        let now = self.now;
         match event {
             StoreEvent::Complete { ticket, result } => {
                 if self.opening.is_some_and(|(opening, _)| opening == ticket) {
@@ -1177,17 +1171,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         }
                         _ => self.halt(HaltReason::Storage),
                     }
-                } else if let Some((key, range)) = self.verifying.remove(&ticket) {
-                    let mut out = Vec::new();
-                    if let Some(process) = &mut self.process {
-                        match result {
-                            Ok(StoreReply::Verified(receipt)) => {
-                                process.coordinator.on_verified(now, receipt, &mut out);
-                            }
-                            _ => process.coordinator.on_verify_failed(now, key, range),
-                        }
-                    }
-                    self.route_coordinator(out);
                 } else if let Some(id) = self
                     .reads
                     .iter()
@@ -1244,30 +1227,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 let mut out = Vec::new();
                 if let Some(process) = &mut self.process {
                     process.coordinator.on_reply(now, reply, &mut out);
-                }
-                self.route_coordinator(out);
-            }
-            Work::Verify(key, decided_at, range) => {
-                let op = StoreOp::Verify {
-                    key,
-                    decided_at,
-                    range,
-                };
-                let mut out = Vec::new();
-                match self.store.submit(op, now) {
-                    Ok(Started::Pending(ticket)) => {
-                        self.verifying.insert(ticket, (key, range));
-                    }
-                    Ok(Started::Ready(StoreReply::Verified(receipt))) => {
-                        if let Some(process) = &mut self.process {
-                            process.coordinator.on_verified(now, receipt, &mut out);
-                        }
-                    }
-                    _ => {
-                        if let Some(process) = &mut self.process {
-                            process.coordinator.on_verify_failed(now, key, range);
-                        }
-                    }
                 }
                 self.route_coordinator(out);
             }
@@ -1405,11 +1364,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 coordinator::Output::Propose(commands) => {
                     self.work.push_back(Work::Propose(commands));
                 }
-                coordinator::Output::Verify {
-                    key,
-                    decided_at,
-                    range,
-                } => self.work.push_back(Work::Verify(key, decided_at, range)),
             }
         }
     }

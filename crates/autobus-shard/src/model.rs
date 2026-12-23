@@ -658,6 +658,30 @@ pub(crate) fn epoch_view(
     }
 }
 
+/// `view` with `node` in it, up and on the boot of slot `boot`.
+pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<RegistryView> {
+    let mut edited = view.clone();
+    let mut nodes = (*edited.nodes).clone();
+    nodes.insert(
+        NodeId(node),
+        autobus_core::registry::NodeView {
+            replica: ReplicaId(node as u32),
+            key: autobus_core::id::NodeKey([0; 32]),
+            url: String::new(),
+            zone: None,
+            roles: autobus_core::id::Roles::ALL,
+            weight: 1,
+            state: autobus_core::registry::NodeState::Active,
+            up: true,
+            boot: Some(Slot(boot)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+        },
+    );
+    edited.nodes = Arc::new(nodes);
+    Arc::new(edited)
+}
+
 /// A view of a one-shard cluster holding `epochs`, applied through
 /// `applied`. The last epoch is current when it is open.
 pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {

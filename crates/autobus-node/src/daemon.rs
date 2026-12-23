@@ -11,12 +11,14 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Roles};
+use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, ReplicaId, Roles};
 use autobus_core::ingress::ServerInfo;
-use autobus_core::registry::{Bootstrap, MAX_SHARDS, RegistryClient, RegistryView, Settings};
+use autobus_core::registry::{
+    Bootstrap, Genesis, MAX_SHARDS, RegistryClient, RegistryView, Settings,
+};
 use autobus_core::store::LocalStore;
 use autobus_nats::{NKeySeed, Server, ServerConfig};
-use autobus_registry::{LocalRegistry, SCHEMA_VERSION};
+use autobus_registry::{LocalRegistry, SCHEMA_VERSION, genesis};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::StoreLock;
 use serde::{Deserialize, Serialize};
@@ -33,10 +35,12 @@ const MAX_URL: usize = 2_048;
 const MAX_ZONE: usize = 255;
 // The store's own mark of an initialised data directory.
 const STORE_ID_FILE: &str = "store.id";
-const NODE_FILE_FORMAT: u32 = 1;
+const NODE_FILE_FORMAT: u32 = 2;
 /// The first node of a cluster. The registry gives it this identity when
 /// it applies the bootstrap.
 const FIRST_NODE: NodeId = NodeId(1);
+/// Its member id in consensus, which the bootstrap gives it as well.
+const FIRST_REPLICA: ReplicaId = ReplicaId(1);
 /// How long clients are given to notice a graceful stop.
 const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
 /// How long the client edge is given to end after it is told to.
@@ -137,6 +141,47 @@ struct NodeFile {
     store_id: String,
     listen: String,
     advertise: String,
+    // The node's member id in consensus, and the configuration every
+    // member of the generation started from. A node that joined received
+    // both from its seed; neither can be derived later. They are absent
+    // from a file of an earlier format, which is refused by its format.
+    #[serde(default)]
+    replica: u32,
+    #[serde(default)]
+    consensus: ConsensusFile,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ConsensusFile {
+    voters: Vec<u32>,
+    leader_order: Vec<u32>,
+    max_entry_bytes: u32,
+    max_message_bytes: u32,
+}
+
+impl ConsensusFile {
+    fn of(genesis: &Genesis) -> Self {
+        Self {
+            voters: genesis.voters.iter().map(|replica| replica.0).collect(),
+            leader_order: genesis
+                .leader_order
+                .iter()
+                .map(|replica| replica.0)
+                .collect(),
+            max_entry_bytes: genesis.max_entry_bytes,
+            max_message_bytes: genesis.max_message_bytes,
+        }
+    }
+
+    fn genesis(&self, generation: GenerationId) -> Genesis {
+        Genesis {
+            generation,
+            voters: self.voters.iter().copied().map(ReplicaId).collect(),
+            leader_order: self.leader_order.iter().copied().map(ReplicaId).collect(),
+            max_entry_bytes: self.max_entry_bytes,
+            max_message_bytes: self.max_message_bytes,
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -341,15 +386,22 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     sync_dir(&meta)?;
     // Creating the registry writes and syncs the bootstrap entry. Dropping
     // the handle waits for that.
-    let registry = LocalRegistry::create(&registry_dir, bootstrap, Waker::noop().clone()).map_err(
-        |error| {
-            failed(
-                "create the registry in",
-                &registry_dir,
-                format!("{error:?}"),
-            )
-        },
-    )?;
+    // The first node is the first voter, alone, and reaches nobody.
+    let consensus = genesis(generation, FIRST_REPLICA);
+    let registry = LocalRegistry::create(
+        &registry_dir,
+        consensus.clone(),
+        bootstrap,
+        Box::new(()),
+        Waker::noop().clone(),
+    )
+    .map_err(|error| {
+        failed(
+            "create the registry in",
+            &registry_dir,
+            format!("{error:?}"),
+        )
+    })?;
     drop(registry);
 
     let node = NodeFile {
@@ -360,6 +412,8 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         store_id: hex(&lock.store_id()),
         listen: options.listen.to_string(),
         advertise: options.advertise.clone(),
+        replica: FIRST_REPLICA.0,
+        consensus: ConsensusFile::of(&consensus),
     };
     let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
     // The node file is written last: a directory without it was never
@@ -464,8 +518,18 @@ pub async fn run(
     let wakeup = Wakeup::default();
     let clock = SystemClock::start();
     let registry_dir = meta.join(REGISTRY_DIR);
-    let registry = LocalRegistry::open(&registry_dir, wakeup.waker())
-        .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
+    let generation: GenerationId = node
+        .generation
+        .parse()
+        .map_err(|_| failed("read", &node_path, "its generation is not one"))?;
+    let registry = LocalRegistry::open(
+        &registry_dir,
+        node.consensus.genesis(generation),
+        ReplicaId(node.replica),
+        Box::new(()),
+        wakeup.waker(),
+    )
+    .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
     let view = registry.view();
     // The registry directory sits beside the store and can be swapped for
     // another cluster's, where this node id exists too. Before the store
