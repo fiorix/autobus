@@ -248,6 +248,19 @@ codec_struct!(Fetch {
     max_bytes
 });
 
+/// Asks a node to make itself a holder of a stretch of a decided epoch:
+/// to read it page by page from `source`, write and check each page, and
+/// answer with a statement that it holds the stretch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Repair {
+    /// The stretch, the decision and the boot that is asked.
+    pub call: RangeCall,
+    /// A holder the coordinator has verified for the stretch.
+    pub source: Incarnation,
+}
+
+codec_struct!(Repair { call, source });
+
 /// Why a node did not carry out a [`RangeCall`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RangeError {
@@ -347,6 +360,10 @@ pub enum Request {
     /// Reader, coordinator or sequencer to a holder: one page of a
     /// stretch.
     Fetch(Fetch),
+    /// Coordinator to a node that lacks a stretch: copy it from a holder.
+    /// The answer is a [`RangeDone::Verified`] for what the node then
+    /// holds, as for a [`Request::Verify`].
+    Repair(Repair),
 }
 
 codec_enum!(Request {
@@ -356,6 +373,7 @@ codec_enum!(Request {
     3 => Stop(stop),
     4 => Verify(call),
     5 => Fetch(fetch),
+    6 => Repair(repair),
 });
 
 impl Request {
@@ -364,7 +382,7 @@ impl Request {
         use crate::peer::LinkClass;
         match self {
             Self::Store(_) | Self::Commit(_) => LinkClass::Data,
-            Self::Seal(_) | Self::Stop(_) | Self::Verify(_) => LinkClass::Control,
+            Self::Seal(_) | Self::Stop(_) | Self::Verify(_) | Self::Repair(_) => LinkClass::Control,
             Self::Fetch(_) => LinkClass::Bulk,
         }
     }
@@ -826,6 +844,10 @@ mod tests {
             Request::Fetch(fetch(Select::Queue(
                 QueueName::new("orders").expect("valid"),
             ))),
+            Request::Repair(Repair {
+                call: call(9),
+                source: incarnation(3, 7),
+            }),
         ];
         let classes: Vec<LinkClass> = requests.iter().map(Request::class).collect();
         assert_eq!(
@@ -836,7 +858,8 @@ mod tests {
                 LinkClass::Control,
                 LinkClass::Control,
                 LinkClass::Control,
-                LinkClass::Bulk
+                LinkClass::Bulk,
+                LinkClass::Control
             ]
         );
         for (tag, request) in requests.into_iter().enumerate() {
@@ -844,8 +867,10 @@ mod tests {
             assert_eq!(usize::from(encoded[0]), tag);
             assert_eq!(Request::from_slice(&encoded), Ok(request));
         }
-        let ids = Request::Fetch(fetch(Select::Ids));
-        assert_eq!(Request::from_slice(&ids.to_bytes()), Ok(ids));
+        for select in [Select::Ids, Select::Copy] {
+            let request = Request::Fetch(fetch(select));
+            assert_eq!(Request::from_slice(&request.to_bytes()), Ok(request));
+        }
     }
 
     #[test]
