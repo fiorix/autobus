@@ -571,6 +571,42 @@ fn wrong_route_call_or_boot_cannot_displace_a_pull_and_silence_expires() {
 }
 
 #[test]
+fn a_source_error_at_the_deadline_survives_until_the_pull_expires() {
+    for tick_first in [false, true] {
+        for error in [
+            RangeError::Corrupt(span(1, 3)),
+            RangeError::Unavailable(span(2, 3)),
+        ] {
+            let (source, mut target) = pair(&Memory::default(), &Memory::default());
+            let repair = request(&source, &target);
+            start(&mut target, repair);
+            let fetch = take_fetch(&mut target);
+            let reply = Reply::Range(Box::new(RangeReply {
+                call: fetch.call,
+                result: Err(error),
+            }));
+            target.now = target.replica.next_deadline().unwrap();
+            if tick_first {
+                target.replica.on_timeout(target.now, &mut target.out);
+            }
+            deliver(&mut target, link(repair.source, true), reply);
+            if !tick_first {
+                target.replica.on_timeout(target.now, &mut target.out);
+            }
+            // Once the timer answered the caller, the late reply has no
+            // pull left to match. Neither order produces a second answer.
+            let expected = if tick_first { RangeError::Busy } else { error };
+            assert_eq!(
+                answer(&mut target, origin(LinkClass::Control, 77), repair),
+                Err(expected)
+            );
+            assert!(target.out.is_empty());
+            assert_eq!(target.replica.next_deadline(), None);
+        }
+    }
+}
+
+#[test]
 fn checks_offsets_watermark_and_decision_before_installing() {
     let dst = Memory::default();
     let (mut source, mut target) = pair(&Memory::default(), &dst);

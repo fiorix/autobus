@@ -75,7 +75,10 @@ joined() {
 # only says the port is bound, and a node turns clients away until the
 # registry has applied its boot.
 start() {
-    "$BIN" run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
+    # The third node says every link that comes up or goes down.
+    verbose=""
+    [ "$1" = 3 ] && verbose="-v"
+    "$BIN" $verbose run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
     pid=$!
     PIDS="$PIDS $pid"
     echo "$pid" > "$DIR/pid$1"
@@ -283,6 +286,9 @@ served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 
 echo "== a node that loses the majority turns clients away"
 expect "$(http 1 ready)" 200 "readiness of a node in contact"
+# Asked to, a node names each link as it comes up.
+grep -q "control link to node 1 is up" "$DIR/run3.log" || fail "node 3 did not name its links"
+before=$(wc -l < "$DIR/run1.log")
 stop 2 KILL 137
 stop 3 KILL 137
 # One voter of three is left. For as long as its last proof of contact
@@ -294,6 +300,7 @@ for _ in $(seq 1 150); do
 done
 expect "$(http 1 ready)" 503 "readiness of a node without a majority"
 expect "$(http 1 health)" 200 "health of a node without a majority"
+says 1 "$before" "not ready: clients are turned away"
 # The command would go on to the other nodes it was told of, which are
 # dead: whatever it reports last, it is served nothing.
 if "$BIN" --server "$(url 1)" read orders --timeout 1s > /dev/null 2>&1; then
@@ -305,10 +312,20 @@ start 2
 start 3
 shards_open 1
 expect "$(http 1 ready)" 200 "readiness once the majority is back"
+says 1 "$before" "ready: clients are admitted"
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 
 echo "== stop"
 stop 3 TERM 0
 stop 2 TERM 0
 stop 1 TERM 0
+# A node says that it was asked to stop, and that it has. The last one
+# to go also says that it leaves no majority behind.
+for n in 1 2 3; do
+    tail -3 "$DIR/run$n.old" | grep -qx "autobus: stopping" \
+        && [ "$(tail -1 "$DIR/run$n.old")" = "autobus: stopped" ] \
+        || fail "node $n did not say how it ended: $(tail -3 "$DIR/run$n.old")"
+done
+tail -3 "$DIR/run1.old" | grep -q "without a majority of its voters" \
+    || fail "the last voter to stop did not say what that means"
 echo "e2e: ok"
