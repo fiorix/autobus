@@ -966,6 +966,50 @@ fn a_silent_member_with_proven_history_must_be_declared_too() {
 }
 
 #[test]
+fn a_copy_of_a_rejected_loss_declares_nothing_later() {
+    let mut s = closing(0);
+    let key = s.key;
+    let tails = s.members.map(|n| (n, tail(true, 9, 9)));
+    let command = s.seal_clean(key, &tails);
+    s.run(command).expect("sealed");
+    let members = s.members;
+    let loss = force(&s, Some(range(3, 4)), &members, 1);
+    let named = |seq| Proposal {
+        id: ProposalId { seq, ..ID },
+        ..by_first(&s, loss.clone())
+    };
+    let (first, second) = (named(700), named(701));
+    let slot = s.registry.next_slot();
+    let entry = s.registry.apply(slot, &first).expect("next");
+    let rejected = [Err(Rejected::StopRequired)];
+    assert_eq!(entry.outcomes, rejected);
+    let stop = Proposal {
+        id: ProposalId { seq: 702, ..ID },
+        ..by_first(&s, s.stop(key, 9))
+    };
+    let next = s.registry.next_slot();
+    let entry = s.registry.apply(next, &stop).expect("next");
+    assert!(entry.outcomes[0].is_ok());
+
+    // Now it could be declared, and the first voter was only slow. It makes
+    // no difference whether the registry was restarted meanwhile.
+    let before = effects(&s.registry);
+    let restored = Registry::from_snapshot(&s.registry.snapshot()).expect("own snapshot");
+    for mut registry in [s.registry.clone(), restored] {
+        let entries = registry
+            .apply_slot(registry.next_slot(), std::slice::from_ref(&first))
+            .expect("next");
+        let settled = entries.settled[0].as_ref().expect("known");
+        assert_eq!((settled.slot, &settled.outcomes[..]), (slot, &rejected[..]));
+        assert_eq!(entries.changed, Default::default());
+        assert_eq!(effects(&registry), before);
+        // The same request made anew is another matter.
+        let entry = registry.apply(registry.next_slot(), &second).expect("next");
+        assert!(entry.outcomes[0].is_ok());
+    }
+}
+
+#[test]
 fn loss_after_recovery_needs_a_stop_and_starts_a_fresh_hold() {
     let mut s = closing(0);
     let key = s.key;

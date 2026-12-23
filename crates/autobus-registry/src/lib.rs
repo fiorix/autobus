@@ -22,6 +22,7 @@ mod log;
 mod machine;
 mod peer;
 mod placement;
+mod record;
 mod recovery;
 mod relay;
 mod state;
@@ -42,6 +43,7 @@ pub use machine::{
     ApplyError, Entry, Registry, SlotEntries, SnapshotError, StateDigest, decode_proposal,
 };
 pub use peer::{Inbox, Outbox};
+pub use record::Settled;
 pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{Network, TestNode, Weather};

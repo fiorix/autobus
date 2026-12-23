@@ -14,6 +14,7 @@ use autobus_core::id::{
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
 
+use crate::record::Record;
 use crate::voters::Change;
 
 /// The version of the snapshot schema and of the newest command schema this
@@ -147,6 +148,8 @@ pub(crate) struct Node {
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
+    /// Of the current boot.
+    pub record: Record,
 }
 
 codec_struct!(Node {
@@ -159,7 +162,8 @@ codec_struct!(Node {
     state,
     up,
     boot,
-    used_nonces
+    used_nonces,
+    record
 });
 
 impl Node {
@@ -502,6 +506,12 @@ impl State {
         })
     }
 
+    /// The node of `incarnation`, if that is its current boot.
+    pub fn booted(&self, incarnation: Incarnation) -> Option<&Node> {
+        self.is_current(incarnation)
+            .then(|| self.nodes.get(&incarnation.node))?
+    }
+
     pub fn is_current(&self, incarnation: Incarnation) -> bool {
         self.incarnation(incarnation.node) == Some(incarnation)
     }
@@ -538,6 +548,12 @@ impl State {
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
             "boot from a later slot",
+        )?;
+        ensure(
+            self.nodes
+                .values()
+                .all(|n| n.record.is_valid(n.boot_slot(), applied)),
+            "a proposal that cannot have applied",
         )?;
         let keys = self.nodes.values().map(|node| node.key);
         ensure(

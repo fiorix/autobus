@@ -224,6 +224,9 @@ pub(crate) struct Handle {
     /// The nonce of the last boot submitted, which names this process in
     /// its proposals.
     process: [u8; 16],
+    /// Counts its proposals and nothing else, because the registry tells by
+    /// the count which of them are too old to apply.
+    next_proposal: u64,
     incarnation: Option<Incarnation>,
 }
 
@@ -271,6 +274,7 @@ pub(crate) fn connect<F: Files>(
         #[cfg(any(test, feature = "testing"))]
         probed: 0,
         process: [0; 16],
+        next_proposal: 0,
         incarnation: None,
     };
     let worker = Worker {
@@ -341,19 +345,21 @@ impl Handle {
     /// Encodes `commands` within the limits, so that nothing oversized
     /// waits in memory for its refusal.
     fn encode(&self, id: RequestId, commands: Vec<Command>) -> Result<Request, SubmitError> {
-        // Without a boot nothing in a proposal says who it is from.
-        let boots = |c: &Command| matches!(c, Command::Boot { node, .. } if *node == self.node);
-        let boots_alone = commands.len() == 1 && commands.iter().all(boots);
-        if self.incarnation.is_none() && !boots_alone {
+        // Without a boot nothing in a proposal says who it is from. A boot
+        // says it itself, so it stands alone and is the node's own.
+        let boots = |command: &Command| matches!(command, Command::Boot { .. });
+        let boots_alone =
+            matches!(&commands[..], [Command::Boot { node, .. }] if *node == self.node);
+        if !boots_alone && (self.incarnation.is_none() || commands.iter().any(boots)) {
             return Err(SubmitError::NotBooted);
         }
         let proposal = Proposal {
             version: self.view().cluster.cluster_version,
             id: ProposalId {
                 process: self.process,
-                seq: id.0,
+                seq: self.next_proposal,
             },
-            from: self.incarnation,
+            from: self.incarnation.filter(|_| !boots_alone),
             commands,
         };
         let payload = Bytes::from(proposal.to_bytes());
@@ -369,9 +375,11 @@ impl Handle {
         })
     }
 
-    fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
+    fn try_submit(&mut self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
         self.shared.check()?;
-        self.send(self.encode(id, commands)?)
+        self.send(self.encode(id, commands)?)?;
+        self.next_proposal += 1;
+        Ok(())
     }
 
     /// Reports a request that was not admitted.
@@ -396,7 +404,8 @@ impl RegistryClient for Handle {
                 self.process = *nonce;
             }
         }
-        self.report(id, self.try_submit(id, commands));
+        let admitted = self.try_submit(id, commands);
+        self.report(id, admitted);
         id
     }
 

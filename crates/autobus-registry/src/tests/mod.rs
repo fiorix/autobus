@@ -30,12 +30,14 @@ use autobus_core::registry::{
     ShardView, StopEvidence, TailReport,
 };
 
+use crate::record::Record;
 use crate::{Entry, Registry, TestNode, decode_proposal};
 
 pub(crate) const GENERATION: GenerationId = GenerationId([0x11; 16]);
 pub(crate) const ADMIN: ClientKey = ClientKey([0xad; 32]);
 const S0: ShardId = ShardId(0);
-/// Apply never looks at the name of a proposal, so these tests share one.
+/// For tests in which a sender proposes once. A second proposal under the
+/// same name does nothing.
 pub(crate) const ID: ProposalId = ProposalId {
     process: [0x1d; 16],
     seq: 1,
@@ -91,6 +93,16 @@ pub(crate) fn tail(clean: bool, tail: u64, committed: u64) -> TailReport {
     }
 }
 
+/// The state without the record of what was proposed, which rejections go
+/// into as well.
+pub(crate) fn effects(registry: &Registry) -> Vec<u8> {
+    let mut state = registry.state().cloned();
+    for node in state.iter_mut().flat_map(|state| state.nodes.values_mut()) {
+        node.record = Record::default();
+    }
+    state.to_bytes()
+}
+
 /// Drives a registry through encoded proposals, one per slot, and checks
 /// after every slot what has to hold whatever the commands were.
 pub(crate) struct Rig {
@@ -122,19 +134,19 @@ impl Rig {
     }
 
     pub fn state_bytes(&self) -> Vec<u8> {
-        self.registry.state().to_bytes()
+        effects(&self.registry)
     }
 
     pub fn entry(&mut self, from: Option<Incarnation>, commands: Vec<Command>) -> Entry {
         let before = self.state_bytes();
+        let slot = self.registry.next_slot();
         let payload = Proposal {
             version: 1,
-            id: ID,
+            id: ProposalId { seq: slot.0, ..ID },
             from,
             commands,
         }
         .to_bytes();
-        let slot = self.registry.next_slot();
         let proposal = decode_proposal(slot, &payload).expect("canonical proposal");
         let entry = self.registry.apply(slot, &proposal).expect("next slot");
         if entry.outcomes.iter().all(Result::is_err) {
@@ -356,13 +368,14 @@ impl Rig {
             if let Command::ForceEnd { reviewed, .. } = &mut command {
                 *reviewed = Some(ReviewedEnd { end, losses });
             }
+            let mut registry = self.registry.clone();
+            let seq = registry.next_slot().0;
             let proposal = Proposal {
                 version: 1,
-                id: ID,
+                id: ProposalId { seq, ..ID },
                 from: Some(self.incarnation(1)),
                 commands: vec![command.clone()],
             };
-            let mut registry = self.registry.clone();
             let entry = registry.apply(registry.next_slot(), &proposal);
             match entry.expect("next slot").outcomes[0] {
                 Err(Rejected::ReviewChanged { end }) => Some(end),

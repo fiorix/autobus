@@ -134,9 +134,9 @@ fn new_voters_count_from_the_slot_that_consensus_names() {
         from,
     };
     let base_seq = rig.view().tick_seq;
-    let tick = Proposal {
+    let tick = |slot: Slot| Proposal {
         version: 1,
-        id: ID,
+        id: ProposalId { seq: slot.0, ..ID },
         from: Some(rig.incarnation(2)),
         commands: vec![Command::Tick {
             base_seq,
@@ -148,11 +148,12 @@ fn new_voters_count_from_the_slot_that_consensus_names() {
         let slot = registry.next_slot();
         let voters = (slot == decided_in).then(|| decided.clone());
         let applied = registry
-            .apply_decided(slot, voters.as_ref(), std::slice::from_ref(&tick))
+            .apply_decided(slot, voters.as_ref(), &[tick(slot)])
             .expect("next");
-        slots.push(Ok((slot, voters, vec![tick.clone()])));
+        slots.push(Ok((slot, voters, vec![tick(slot)])));
         let votes = slot == from;
-        assert_eq!(applied.outcomes[0][0].is_ok(), votes, "{slot}");
+        let settled = applied.settled[0].as_ref().expect("a new name");
+        assert_eq!(settled.outcomes[0].is_ok(), votes, "{slot}");
         assert_eq!(applied.changed.cluster, votes || slot == decided_in);
         let view = registry.view().expect("a cluster");
         let change = (!votes).then(|| VoterChange {
