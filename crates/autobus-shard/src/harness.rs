@@ -124,12 +124,8 @@ impl World {
             expected_generation: None,
             min_dedup_ms: None,
         };
-        self.oracle.invoke(
-            token,
-            ShardId(0),
-            publish.queue.clone(),
-            publish.msg_id.clone(),
-        );
+        let now_ms = self.now_ms();
+        self.oracle.invoke(token, ShardId(0), &publish, now_ms);
         let mut out = Vec::new();
         let now = self.now;
         self.sequencer

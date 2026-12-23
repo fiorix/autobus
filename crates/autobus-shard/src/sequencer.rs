@@ -817,11 +817,18 @@ impl Sequencer {
             .unwrap_or(progress.sent)
             .max(committed);
         let skip = (after.get() - committed.get()) as usize;
+        // A member that could not reserve space is offered nothing past the
+        // store it is blocked on. A record it has never been sent would
+        // only make the reservation larger and keep it failing.
+        let blocked = progress.blocked;
         let records: Vec<Record> = self
             .pending
             .iter()
             .skip(skip)
             .map(|pending| pending.record.clone())
+            .take_while(|record| {
+                blocked.is_none_or(|through| record.position().offset() <= through)
+            })
             .collect();
         let Some(last) = records.last() else {
             return;
@@ -2335,5 +2342,34 @@ mod tests {
         out.clear();
         seq.publish(at(235_000), WALL, 2, message("orders", Some("m")), &mut out);
         assert_eq!(stores(&out).len(), 1);
+    }
+
+    #[test]
+    fn a_retry_to_a_blocked_member_offers_nothing_new() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        seq.publish(at(0), WALL, 2, message("orders", None), &mut out);
+        // The member is behind for the second store, so a retry is owed.
+        // A third record is admitted meanwhile and left for that retry.
+        let behind = StoreAnswer::Lag(Lag::Behind { applied: Slot(7) });
+        answer(&mut seq, at(1), 1, behind, &mut out);
+        seq.publish(at(2), WALL, 3, message("orders", None), &mut out);
+        // Then its answer to the first store arrives: no space reserved.
+        // It was sent through 2, so that is what it is blocked on.
+        answer(
+            &mut seq,
+            at(3),
+            1,
+            StoreAnswer::Lag(Lag::RecoveryStalled),
+            &mut out,
+        );
+        out.clear();
+        seq.on_timeout(at(503), &mut out);
+        assert_eq!(stores(&out), [(1, vec![1, 2], 0)]);
+        // Once it holds the blocked records the rest follows at once.
+        out.clear();
+        stored(&mut seq, at(504), 1, 2, &mut out);
+        assert_eq!(stores(&out), [(1, vec![3], 2)]);
     }
 }
