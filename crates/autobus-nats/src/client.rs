@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use autobus_core::id::GenerationId;
+use autobus_core::id::{GenerationId, ShardId};
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use bytes::Bytes;
@@ -24,6 +24,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
+use crate::admin::{
+    ClusterInfoResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    NodePromoteResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse,
+    TokenCreateRequest, TokenCreateResponse,
+};
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
 use crate::headers::encode_publish_headers;
@@ -324,6 +329,101 @@ impl Client {
         parse_json_or_error::<PublishInfoResponse>(&payload)
     }
 
+    /// Creates a join token via `$AB.API.TOKEN.CREATE` (admin permission).
+    pub async fn create_token(
+        &self,
+        req: &TokenCreateRequest,
+    ) -> Result<TokenCreateResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("TokenCreateRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.TOKEN.CREATE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<TokenCreateResponse>(&payload)
+    }
+
+    /// Fetches cluster overview and settings via `$AB.API.INFO` (read permission).
+    pub async fn cluster_info(&self) -> Result<ClusterInfoResponse, ClientError> {
+        let payload = self
+            .request_single(
+                "$AB.API.INFO",
+                Bytes::new(),
+                Bytes::new(),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ClusterInfoResponse>(&payload)
+    }
+
+    /// Fetches one page of cluster nodes via `$AB.API.NODE.LIST` (read permission).
+    pub async fn node_list(&self, req: &NodeListRequest) -> Result<NodeListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeListResponse>(&payload)
+    }
+
+    /// Promotes one or more nodes into the consensus voter set via
+    /// `$AB.API.NODE.PROMOTE` (admin permission).
+    pub async fn promote_nodes(
+        &self,
+        req: &NodePromoteRequest,
+    ) -> Result<NodePromoteResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodePromoteRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.PROMOTE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodePromoteResponse>(&payload)
+    }
+
+    /// Fetches one page of shard summaries via `$AB.API.SHARD.LIST` (read permission).
+    pub async fn shard_list(
+        &self,
+        req: &ShardListRequest,
+    ) -> Result<ShardListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ShardListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.SHARD.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ShardListResponse>(&payload)
+    }
+
+    /// Fetches detailed epoch history for one shard via `$AB.API.SHARD.INFO`
+    /// (read permission).
+    pub async fn shard_info(&self, shard: ShardId) -> Result<ShardInfoResponse, ClientError> {
+        let body = serde_json::to_vec(&ShardInfoRequest { shard: shard.0 })
+            .expect("ShardInfoRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.SHARD.INFO",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ShardInfoResponse>(&payload)
+    }
+
     /// Publishes one record with a reply inbox and awaits the JetStream-shaped
     /// acknowledgement or error envelope using the configured request timeout.
     pub async fn publish(&self, req: &ClientPublish) -> Result<PublishReply, ClientError> {
@@ -525,7 +625,9 @@ fn parse_json_or_error<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
         .map_err(|e| ClientError::Protocol(format!("invalid JSON reply: {e}")))
 }
 
-fn build_tls_config(ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+pub(crate) fn build_tls_config(
+    ca_pem: Option<&[u8]>,
+) -> Result<Arc<rustls::ClientConfig>, ClientError> {
     let mut roots = RootCertStore::empty();
     if let Some(pem) = ca_pem {
         let mut reader = IoCursor::new(pem);

@@ -1376,3 +1376,270 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
     handle2.shutdown();
     task2.await.expect("node 2 stopped");
 }
+
+#[tokio::test]
+async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{
+        EpochKey, Incarnation, JoinToken, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::registry::{
+        ClusterView, Command as RegCommand, EpochView, NodeState, NodeView, Phase, RegistryView,
+        Rejected, Settings, ShardView,
+    };
+    use autobus_nats::{
+        ClusterInfoResponse, NodeListResponse, NodePromoteResponse, ShardInfoResponse,
+        ShardListResponse, token_hash,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x5a; 16]);
+    let gen_id: GenerationId = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a".parse().expect("g");
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let mut nodes = BTreeMap::new();
+    for id in 1u64..=4 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("wss://n{id}.example.com:7422"),
+                zone: Some(format!("z{id}")),
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                up: true,
+                boot: Some(Slot(5 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+            },
+        );
+    }
+    let inc = |n: u64, s: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(n),
+        boot_slot: Slot(s),
+    };
+    let s0_key = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let shard0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(s0_key),
+        epochs: vec![Arc::new(EpochView {
+            key: s0_key,
+            sequencer: inc(1, 6),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+            dedup_window_ms: 120_000,
+            created: Slot(10),
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 1_000,
+            fenced: Vec::new(),
+            committed_prefix: Offset::new(12).expect("o"),
+            durable: vec![
+                Offset::new(12).expect("o"),
+                Offset::new(12).expect("o"),
+                Offset::new(12).expect("o"),
+            ],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        store_gate: Some(Slot(10)),
+        write_cap: None,
+        id_hold: None,
+    });
+    let shard1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: None,
+        epochs: Vec::new(),
+        high_water: None,
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(20),
+        time_ms: 50_000,
+        tick_seq: 5,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 2,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            voters: vec![ReplicaId(1)],
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![shard0, shard1],
+    })));
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. autobus info --json
+    let info_out = run_cli(&["--server", &url, "--key", key, "--json", "info"], None).await;
+    assert_eq!(
+        info_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&info_out.stderr)
+    );
+    let info: ClusterInfoResponse = serde_json::from_slice(&info_out.stdout).expect("info json");
+    assert_eq!(info.cluster_id, cluster.to_string());
+    assert_eq!(info.voters, vec![1]);
+    assert_eq!(info.node_count, 4);
+
+    // 2. autobus node list --json (force multi-page pagination under 800B cap)
+    backend.set_max_payload(800);
+    let nl_out = run_cli(
+        &["--server", &url, "--key", key, "--json", "node", "list"],
+        None,
+    )
+    .await;
+    backend.set_max_payload(1 << 20);
+    assert_eq!(
+        nl_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&nl_out.stderr)
+    );
+    let nl: NodeListResponse = serde_json::from_slice(&nl_out.stdout).expect("node list json");
+    assert_eq!(
+        nl.nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(nl.next_cursor, None);
+
+    // 3. autobus node promote 3 2 --json (multi-node promote sorted ascending)
+    let pr_out = run_cli(
+        &[
+            "--server", &url, "--key", key, "--json", "node", "promote", "3", "2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pr_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pr_out.stderr)
+    );
+    let pr: NodePromoteResponse = serde_json::from_slice(&pr_out.stdout).expect("promote json");
+    assert_eq!(pr.voters, vec![1, 2, 3]);
+
+    // Refusal printed on stderr with non-zero exit code.
+    backend.script_admin(Ok(Err(Rejected::ChangePending)));
+    let pr_fail = run_cli(
+        &["--server", &url, "--key", key, "node", "promote", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(pr_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&pr_fail.stderr)
+            .contains("voter reconfiguration is already pending"),
+        "stderr={}",
+        String::from_utf8_lossy(&pr_fail.stderr)
+    );
+
+    // 4. autobus shard list --stalled --json & autobus shard info 0 --json
+    let sl_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "--json",
+            "shard",
+            "list",
+            "--stalled",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        sl_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&sl_out.stderr)
+    );
+    let sl: ShardListResponse = serde_json::from_slice(&sl_out.stdout).expect("shard list json");
+    assert_eq!(
+        sl.shards.iter().map(|s| s.shard).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let si_out = run_cli(
+        &[
+            "--server", &url, "--key", key, "--json", "shard", "info", "0",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        si_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&si_out.stderr)
+    );
+    let si: ShardInfoResponse = serde_json::from_slice(&si_out.stdout).expect("shard info json");
+    assert_eq!(si.shard, 0);
+    assert_eq!(si.epochs.len(), 1);
+    assert_eq!(si.epochs[0].committed_prefix, 12);
+
+    // 5. autobus token create --ttl 2h --uses 3 --roles storage --json
+    let tc_out = run_cli(
+        &[
+            "--server", &url, "--key", key, "--json", "token", "create", "--ttl", "2h", "--uses",
+            "3", "--roles", "storage",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        tc_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&tc_out.stderr)
+    );
+    let tc_json: serde_json::Value = serde_json::from_slice(&tc_out.stdout).expect("token json");
+    let token_str = tc_json["token"].as_str().expect("token string");
+    let parsed_token: JoinToken = token_str.parse().expect("valid JoinToken text");
+    assert_eq!(parsed_token.cluster, cluster);
+
+    let recorded = backend.recorded_admin_commands();
+    let last_cmd = &recorded.last().expect("recorded token create").1;
+    assert_eq!(
+        *last_cmd,
+        RegCommand::TokenCreate {
+            by: admin_seed.client_key(),
+            token: parsed_token.token,
+            secret_sha256: token_hash(&parsed_token),
+            ttl_ms: 7_200_000,
+            uses: 3,
+            roles: Roles::STORAGE,
+        }
+    );
+
+    handle.shutdown();
+    task.await.expect("server stopped");
+}

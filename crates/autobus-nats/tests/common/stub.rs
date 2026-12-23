@@ -12,12 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use autobus_core::hash::shard_of;
 use autobus_core::id::{ClientKey, ClusterId, Epoch, GenerationId, Offset, Permissions, ShardId};
 use autobus_core::ingress::{
-    Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError, PublishInfo,
-    ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart, ServerInfo,
+    AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
+    PublishInfo, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart, ServerInfo,
 };
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
+use autobus_core::registry::{Applied, Command, Outcome, RegistryView};
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
 use bytes::Bytes;
@@ -55,6 +56,9 @@ struct StubState {
     sticky_read_err: Option<ReadError>,
     payload_publish_scripts: HashMap<Bytes, VecDeque<PublishError>>,
     payload_hold_until_scripts_done: HashSet<Bytes>,
+    registry_view: Option<Arc<RegistryView>>,
+    admin_scripts: VecDeque<Result<Outcome, AdminError>>,
+    admin_log: Vec<(ClientKey, Command)>,
     next_timestamp_ms: u64,
 }
 
@@ -110,6 +114,9 @@ impl StubBackend {
                 sticky_read_err: None,
                 payload_publish_scripts: HashMap::new(),
                 payload_hold_until_scripts_done: HashSet::new(),
+                registry_view: None,
+                admin_scripts: VecDeque::new(),
+                admin_log: Vec::new(),
                 next_timestamp_ms: now_ms,
             }),
             notify: Notify::new(),
@@ -365,6 +372,22 @@ impl StubBackend {
             .insert(Bytes::copy_from_slice(payload));
     }
 
+    pub fn set_registry_view(&self, view: Option<Arc<RegistryView>>) {
+        self.state.lock().expect("stub lock").registry_view = view;
+    }
+
+    pub fn script_admin(&self, result: Result<Outcome, AdminError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .admin_scripts
+            .push_back(result);
+    }
+
+    pub fn recorded_admin_commands(&self) -> Vec<(ClientKey, Command)> {
+        self.state.lock().expect("stub lock").admin_log.clone()
+    }
+
     pub fn clear_scripts(&self) {
         let mut s = self.state.lock().expect("stub lock");
         s.publish_scripts.clear();
@@ -374,6 +397,7 @@ impl StubBackend {
         s.sticky_read_err = None;
         s.payload_publish_scripts.clear();
         s.payload_hold_until_scripts_done.clear();
+        s.admin_scripts.clear();
         drop(s);
         self.script_notify.notify_waiters();
         self.accept_then_err
@@ -747,6 +771,46 @@ impl Backend for StubBackend {
                 return self.try_read_once(&req_now)?.ok_or(ReadError::Unavailable);
             }
             let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    async fn registry(&self) -> Result<Arc<RegistryView>, NotReady> {
+        if !self.is_ready() {
+            return Err(NotReady);
+        }
+        self.state
+            .lock()
+            .expect("stub lock")
+            .registry_view
+            .clone()
+            .ok_or(NotReady)
+    }
+
+    async fn admin(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        if !self.is_ready() {
+            return Err(AdminError::NotReady);
+        }
+        let mut s = self.state.lock().expect("stub lock");
+        s.admin_log.push((caller, command.clone()));
+        if let Some(scripted) = s.admin_scripts.pop_front() {
+            return scripted;
+        }
+        match command {
+            Command::TokenCreate { .. } => Ok(Ok(Applied::TokenCreate)),
+            Command::Promote { expect, nodes, .. } => {
+                let mut voters = expect;
+                if let Some(ref view) = s.registry_view {
+                    for id in nodes {
+                        if let Some(nv) = view.nodes.get(&id)
+                            && !voters.contains(&nv.replica)
+                        {
+                            voters.push(nv.replica);
+                        }
+                    }
+                }
+                Ok(Ok(Applied::Promote { voters }))
+            }
+            _ => Err(AdminError::NotAdmin),
         }
     }
 }

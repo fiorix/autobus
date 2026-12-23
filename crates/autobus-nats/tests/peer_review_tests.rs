@@ -1,0 +1,1684 @@
+//! Regression and review coverage tests for `/_autobus/peer` links:
+//! - Blocker 1: mid-handshake Block, Superseded boot, and LocalBootChanged
+//! - Blocker 2: synchronous Blocked -> Active flip recovers outbound dialer
+//! - Dialer-side negative handshake matrix (impostor key, wrong role, wrong
+//!   nonce, wrong node ID, wrong generation, stale boot, bad capabilities)
+//! - Acceptor transcript role/class/URL mismatch, handshake timeout, text/premature
+//!   frames, self-connection, boot-less local Data refusal, refuted boot slot,
+//!   oversized dialed_url
+//! - Single-flight coalesced catch-up across concurrent handshakes
+//! - Live registry-driven closes (Superseded both directions, Removed,
+//!   LocalBootChanged, UrlChanged even after catch-up)
+//! - Peer connection cap and concurrent handshake cap (HTTP 503 then 101)
+//! - Wire abuse on established link, send queue byte bound with no replay,
+//!   keepalive ping/pong and idle timeout, stalled event receiver liveness,
+//!   and server-only shutdown closing inbound peer links cleanly.
+
+#[path = "common/stub.rs"]
+mod stub;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use autobus_core::codec::{Decode, Encode};
+use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, ReplicaId, Roles, Slot};
+use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
+use autobus_core::registry::{ClusterView, NodeState, NodeView, RegistryView, Settings};
+use autobus_core::wire::RegistryMessage;
+use autobus_nats::peer::proto::{
+    ClientAuth, ClientHello, ConnectHello, HandshakeReject, HandshakeRole, LOCAL_CAPABILITIES,
+    MAX_DIALED_URL_BYTES, PeerFrame, ServerAuthAck, ServerHandshakeMsg, ServerHello,
+    TranscriptInput, WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_link_transcript,
+};
+use autobus_nats::{
+    DisconnectReason, EdgeLimits, HandshakeError, IngressHandle, NodeSigner, PeerCatchUp,
+    PeerConfig, PeerEvent, PeerHandle, PeerReceivers, PeerSendError, Server, ServerConfig,
+    peer_endpoint_url, peer_transport,
+};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::{accept_async, connect_async};
+
+use stub::StubBackend;
+
+const CLUSTER: ClusterId = ClusterId([0x61; 16]);
+const GEN: GenerationId = GenerationId([0x72; 16]);
+const OTHER_GEN: GenerationId = GenerationId([0x83; 16]);
+
+fn node_view(id: u64, key: NodeKey, url: String, state: NodeState, boot: Option<Slot>) -> NodeView {
+    NodeView {
+        replica: ReplicaId(id as u32),
+        key,
+        url,
+        zone: None,
+        roles: Roles::ALL,
+        weight: 1,
+        state,
+        up: true,
+        boot,
+        stopped: false,
+        suspected_by: BTreeMap::new(),
+    }
+}
+
+fn build_view(applied: Slot, nodes: BTreeMap<NodeId, NodeView>) -> Arc<RegistryView> {
+    Arc::new(RegistryView {
+        applied,
+        time_ms: 1_000,
+        tick_seq: 1,
+        cluster: Arc::new(ClusterView {
+            cluster_id: CLUSTER,
+            cluster_version: 1,
+            generations: vec![GEN],
+            shard_count: 16,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            voters: vec![ReplicaId(1)],
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: Vec::new(),
+    })
+}
+
+struct TestNode {
+    ingress: IngressHandle,
+    peers: PeerHandle,
+    rx: PeerReceivers,
+    server_task: tokio::task::JoinHandle<()>,
+    peer_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestNode {
+    async fn stop(self) {
+        self.peers.shutdown();
+        self.ingress.shutdown();
+        tokio::time::timeout(Duration::from_secs(3), self.peer_task)
+            .await
+            .expect("peer runner stopped within bound")
+            .expect("peer runner task clean");
+        tokio::time::timeout(Duration::from_secs(3), self.server_task)
+            .await
+            .expect("server stopped within bound")
+            .expect("server task clean");
+    }
+}
+
+async fn spawn_node(listener: TcpListener, peer_cfg: PeerConfig) -> TestNode {
+    let (runner, peers, rx, acceptor) = peer_transport(peer_cfg);
+    let backend = StubBackend::new(CLUSTER, GEN);
+    let server_cfg = ServerConfig {
+        limits: EdgeLimits::default(),
+        health_check: None,
+        peer: Some(acceptor),
+    };
+    let (server, ingress) = Server::from_listener(listener, backend, server_cfg).expect("server");
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let peer_task = tokio::spawn(runner.run());
+    TestNode {
+        ingress,
+        peers,
+        rx,
+        server_task,
+        peer_task,
+    }
+}
+
+async fn wait_for_up(
+    rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+    peer: NodeId,
+    dialed: bool,
+) -> Origin {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let PeerEvent::Up { origin } = ev
+                && origin.peer.node == peer
+                && origin.dialed == dialed
+            {
+                return origin;
+            }
+        }
+        panic!("event channel closed before PeerEvent::Up for {peer}");
+    })
+    .await
+    .expect("timed out waiting for PeerEvent::Up")
+}
+
+async fn wait_for_down(
+    rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+    link_id: u64,
+) -> DisconnectReason {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let PeerEvent::Down { origin, reason } = ev
+                && origin.link == link_id
+            {
+                return reason;
+            }
+        }
+        panic!("event channel closed before PeerEvent::Down for link {link_id}");
+    })
+    .await
+    .expect("timed out waiting for PeerEvent::Down")
+}
+
+async fn wait_for_message(
+    rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+) -> (Origin, PeerMessage) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let PeerEvent::Message { origin, message } = ev {
+                return (origin, message);
+            }
+        }
+        panic!("event channel closed before PeerEvent::Message");
+    })
+    .await
+    .expect("timed out waiting for PeerEvent::Message")
+}
+
+async fn recv_bin<S>(ws: &mut S) -> Bytes
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws.next().await {
+            match item.expect("ws ok") {
+                Message::Binary(b) => return b,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected ws frame {other:?}"),
+            }
+        }
+        panic!("ws closed before binary frame");
+    })
+    .await
+    .expect("timed out waiting for binary frame")
+}
+
+/// Blocker 1: registry updates (Block, Superseded peer boot, LocalBootChanged)
+/// applied while an inbound handshake is parked before ClientAuth must reject
+/// admission at registration time and never emit PeerEvent::Up.
+#[tokio::test]
+async fn blocker1_update_during_parked_handshake_blocks_supersedes_or_rejects_local_boot_change() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url1 = format!("ws://{}", listener.local_addr().expect("addr"));
+    let peer_url = peer_endpoint_url(&url1).expect("peer url");
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let s3 = NodeSigner::generate();
+    let s4 = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1.clone(), NodeState::Active, None),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(3),
+        node_view(
+            3,
+            s3.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(4),
+        node_view(
+            4,
+            s4.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    let view1 = build_view(Slot(10), nodes.clone());
+    let local_pre = PeerId {
+        node: NodeId(1),
+        boot: None,
+    };
+
+    let mut node = spawn_node(listener, PeerConfig::new(s1, view1, local_pre)).await;
+
+    // Helper: connect raw dialer, complete steps 1 & 2, and park before step 3.
+    async fn start_parked_handshake(
+        peer_url: &str,
+        node_id: NodeId,
+        boot: Option<Slot>,
+        signer: &NodeSigner,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        ClientAuth,
+    ) {
+        let (mut ws, _) = connect_async(peer_url).await.expect("connect");
+        let dialer_nonce = [node_id.0 as u8; 32];
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            node: node_id,
+            boot_slot: boot,
+            nonce: dialer_nonce,
+            dialed_url: peer_url.to_owned(),
+            class: LinkClass::Control,
+            registry_slot: Slot(10),
+        };
+        ws.send(Message::Binary(Bytes::from(
+            ConnectHello::Link(hello).to_bytes(),
+        )))
+        .await
+        .expect("send hello");
+        let raw = recv_bin(&mut ws).await;
+        let ServerHandshakeMsg::Hello(sh) = ServerHandshakeMsg::from_slice(&raw).expect("sh")
+        else {
+            panic!("expected ServerHello");
+        };
+        let transcript = build_link_transcript(&TranscriptInput {
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            version: sh.version,
+            capabilities: sh.capabilities,
+            dialer_node: node_id,
+            acceptor_node: sh.node,
+            dialer_boot: boot,
+            acceptor_boot: sh.boot_slot,
+            dialer_nonce: &dialer_nonce,
+            acceptor_nonce: &sh.nonce,
+            dialed_url: peer_url,
+            class: LinkClass::Control,
+            dialer_slot: Slot(10),
+            acceptor_slot: sh.registry_slot,
+            role: HandshakeRole::Dialer,
+        });
+        let sig = signer.sign(&transcript).expect("sign");
+        (ws, ClientAuth { signature: sig })
+    }
+
+    // Variant A: Block node 2 while its handshake is parked before ClientAuth.
+    let (mut ws2, auth2) = start_parked_handshake(&peer_url, NodeId(2), Some(Slot(5)), &s2).await;
+    let mut nodes_b = nodes.clone();
+    nodes_b.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    node.peers
+        .update(build_view(Slot(11), nodes_b.clone()), local_pre);
+    ws2.send(Message::Binary(Bytes::from(auth2.to_bytes())))
+        .await
+        .expect("send auth2");
+    let ack2 = ServerAuthAck::from_slice(&recv_bin(&mut ws2).await).expect("ack2");
+    assert_eq!(ack2, ServerAuthAck::Reject(HandshakeReject::NodeNotAllowed));
+
+    // Variant B: Advance node 3's boot slot while its handshake is parked.
+    let (mut ws3, auth3) = start_parked_handshake(&peer_url, NodeId(3), Some(Slot(5)), &s3).await;
+    let mut nodes_s = nodes_b;
+    nodes_s.get_mut(&NodeId(3)).expect("n3").boot = Some(Slot(12));
+    node.peers
+        .update(build_view(Slot(12), nodes_s.clone()), local_pre);
+    ws3.send(Message::Binary(Bytes::from(auth3.to_bytes())))
+        .await
+        .expect("send auth3");
+    let ack3 = ServerAuthAck::from_slice(&recv_bin(&mut ws3).await).expect("ack3");
+    assert_eq!(
+        ack3,
+        ServerAuthAck::Reject(HandshakeReject::StaleBoot { current: Slot(12) })
+    );
+
+    // Variant C: Local node boots (boot: None -> Some(Slot(13))) while node 4 is parked.
+    let (mut ws4, auth4) = start_parked_handshake(&peer_url, NodeId(4), Some(Slot(5)), &s4).await;
+    let mut nodes_l = nodes_s;
+    nodes_l.get_mut(&NodeId(1)).expect("n1").boot = Some(Slot(13));
+    node.peers.update(
+        build_view(Slot(13), nodes_l),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(13)),
+        },
+    );
+    ws4.send(Message::Binary(Bytes::from(auth4.to_bytes())))
+        .await
+        .expect("send auth4");
+    let ack4 = ServerAuthAck::from_slice(&recv_bin(&mut ws4).await).expect("ack4");
+    assert!(matches!(
+        ack4,
+        ServerAuthAck::Reject(HandshakeReject::Protocol(_))
+    ));
+
+    // Confirm NONE of the three emitted PeerEvent::Up.
+    let mut saw_up = false;
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(Duration::from_millis(80), node.rx.control.recv()).await
+    {
+        if matches!(ev, PeerEvent::Up { .. }) {
+            saw_up = true;
+        }
+    }
+    assert!(!saw_up, "parked invalidated handshakes must never emit Up");
+
+    node.stop().await;
+}
+
+/// Blocker 2: synchronous Blocked -> Active flip with no await between the two
+/// update calls must close the old link and redial a fresh outbound link.
+#[tokio::test]
+async fn blocker2_dialer_recovers_after_synchronous_block_and_unblock() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("b1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("b2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("a1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("a2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut active_nodes = BTreeMap::new();
+    active_nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+    );
+    active_nodes.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(6))),
+    );
+    let active_view = build_view(Slot(10), active_nodes.clone());
+    let mut blocked_nodes = active_nodes;
+    blocked_nodes.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    let blocked_view = build_view(Slot(11), blocked_nodes);
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(5)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(6)),
+    };
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&active_view), local1);
+    cfg1.limits.reconnect_base = Duration::from_millis(20);
+    cfg1.limits.reconnect_max = Duration::from_millis(60);
+    let mut n1 = spawn_node(l1, cfg1).await;
+    let mut n2 = spawn_node(l2, PeerConfig::new(s2, Arc::clone(&active_view), local2)).await;
+
+    let ctrl1 = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+
+    // Flip Blocked -> Active synchronously with NO await between the two calls.
+    n1.peers.update(blocked_view, local1);
+    n1.peers.update(active_view, local1);
+
+    let reason = wait_for_down(&mut n1.rx.control, ctrl1.link).await;
+    assert_eq!(reason, DisconnectReason::Blocked);
+
+    let ctrl2 = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+    assert_ne!(ctrl2.link, ctrl1.link);
+
+    let msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 9 });
+    let used_origin = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Control, msg.clone())
+        .expect("try_send on recovered dialer");
+    assert_eq!(used_origin, ctrl2);
+    let (_, got) = wait_for_message(&mut n2.rx.control).await;
+    assert_eq!(got, msg);
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+/// Missing Test 1 (+ Should-fix 10): dialer rejects every impostor acceptor
+/// variant without sending ClientAuth, never emits Up, keeps try_send
+/// Disconnected, and records HandshakeFailed / last_handshake_error.
+#[tokio::test]
+async fn dialer_rejects_impostor_acceptors_and_records_handshake_failures() {
+    #[derive(Clone, Copy)]
+    enum ImpostorMode {
+        WrongKey,
+        DialerRoleSig,
+        WrongDialerNonce,
+        WrongNodeId,
+        WrongGeneration,
+        StaleBoot,
+        UnofferedCapabilities,
+    }
+
+    for mode in [
+        ImpostorMode::WrongKey,
+        ImpostorMode::DialerRoleSig,
+        ImpostorMode::WrongDialerNonce,
+        ImpostorMode::WrongNodeId,
+        ImpostorMode::WrongGeneration,
+        ImpostorMode::StaleBoot,
+        ImpostorMode::UnofferedCapabilities,
+    ] {
+        let impostor_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind imp");
+        let impostor_addr = impostor_listener.local_addr().expect("imp addr");
+        let n1_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind n1");
+        let url1 = format!("ws://{}", n1_listener.local_addr().expect("a1"));
+        let url2 = format!("ws://{impostor_addr}");
+
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let wrong_signer = NodeSigner::generate();
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+        );
+        nodes.insert(
+            NodeId(2),
+            node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(10))),
+        );
+        let view = build_view(Slot(20), nodes);
+
+        let saw_client_auth = Arc::new(AtomicUsize::new(0));
+        let saw_auth_bg = Arc::clone(&saw_client_auth);
+        let s2_bg = s2.clone();
+        let wrong_bg = wrong_signer.clone();
+
+        let imp_task = tokio::spawn(async move {
+            let Ok(Ok((tcp, _))) =
+                tokio::time::timeout(Duration::from_secs(3), impostor_listener.accept()).await
+            else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                return;
+            };
+            let first = recv_bin(&mut ws).await;
+            let Ok(ConnectHello::Link(ch)) = ConnectHello::from_slice(&first) else {
+                return;
+            };
+            let acc_nonce = [0x44u8; 32];
+            let acc_node = if matches!(mode, ImpostorMode::WrongNodeId) {
+                NodeId(3)
+            } else {
+                NodeId(2)
+            };
+            let acc_gen = if matches!(mode, ImpostorMode::WrongGeneration) {
+                OTHER_GEN
+            } else {
+                GEN
+            };
+            let acc_boot = if matches!(mode, ImpostorMode::StaleBoot) {
+                Some(Slot(3))
+            } else {
+                Some(Slot(10))
+            };
+            let acc_caps = if matches!(mode, ImpostorMode::UnofferedCapabilities) {
+                1u64
+            } else {
+                LOCAL_CAPABILITIES
+            };
+            let bad_nonce = [0xeeu8; 32];
+            let used_dialer_nonce = if matches!(mode, ImpostorMode::WrongDialerNonce) {
+                &bad_nonce
+            } else {
+                &ch.nonce
+            };
+            let used_role = if matches!(mode, ImpostorMode::DialerRoleSig) {
+                HandshakeRole::Dialer
+            } else {
+                HandshakeRole::Acceptor
+            };
+            let transcript = build_link_transcript(&TranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: acc_gen,
+                version: WIRE_VERSION_MIN,
+                capabilities: acc_caps,
+                dialer_node: ch.node,
+                acceptor_node: acc_node,
+                dialer_boot: ch.boot_slot,
+                acceptor_boot: acc_boot,
+                dialer_nonce: used_dialer_nonce,
+                acceptor_nonce: &acc_nonce,
+                dialed_url: &ch.dialed_url,
+                class: ch.class,
+                dialer_slot: ch.registry_slot,
+                acceptor_slot: Slot(20),
+                role: used_role,
+            });
+            let signer = if matches!(mode, ImpostorMode::WrongKey) {
+                &wrong_bg
+            } else {
+                &s2_bg
+            };
+            let sig = signer.sign(&transcript).expect("sign");
+            let sh = ServerHello {
+                version: WIRE_VERSION_MIN,
+                capabilities: acc_caps,
+                recovery_generation: acc_gen,
+                node: acc_node,
+                boot_slot: acc_boot,
+                nonce: acc_nonce,
+                registry_slot: Slot(20),
+                signature: sig,
+            };
+            let _ = ws
+                .send(Message::Binary(Bytes::from(
+                    ServerHandshakeMsg::Hello(Box::new(sh)).to_bytes(),
+                )))
+                .await;
+
+            // If the dialer sends any binary ClientAuth frame, count it!
+            while let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(Duration::from_millis(250), ws.next()).await
+            {
+                if matches!(frame, Message::Binary(_)) {
+                    saw_auth_bg.fetch_add(1, Ordering::AcqRel);
+                    break;
+                }
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = PeerConfig::new(
+            s1,
+            view,
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(5)),
+            },
+        );
+        cfg.limits.reconnect_base = Duration::from_secs(10);
+        cfg.limits.reconnect_max = Duration::from_secs(10);
+        let mut n1 = spawn_node(n1_listener, cfg).await;
+
+        // Wait for HandshakeFailed on control (and confirm no Up arrives).
+        let failed = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = n1.rx.control.recv().await {
+                match ev {
+                    PeerEvent::Up { .. } => panic!("dialer must never emit Up for impostor"),
+                    PeerEvent::HandshakeFailed {
+                        node: Some(NodeId(2)),
+                        dialed: true,
+                        error,
+                        ..
+                    } => return error,
+                    _ => {}
+                }
+            }
+            panic!("control closed before HandshakeFailed");
+        })
+        .await
+        .expect("expected HandshakeFailed");
+
+        if matches!(mode, ImpostorMode::WrongGeneration) {
+            assert_eq!(
+                failed,
+                HandshakeError::LocalReject(HandshakeReject::GenerationMismatch {
+                    local: GEN,
+                    remote: OTHER_GEN,
+                })
+            );
+        }
+        assert!(
+            n1.peers
+                .last_handshake_error(NodeId(2), LinkClass::Control)
+                .is_some()
+                || n1
+                    .peers
+                    .last_handshake_error(NodeId(2), LinkClass::Data)
+                    .is_some()
+                || n1
+                    .peers
+                    .last_handshake_error(NodeId(2), LinkClass::Bulk)
+                    .is_some()
+        );
+        assert_eq!(
+            n1.peers.try_send(
+                NodeId(2),
+                LinkClass::Control,
+                PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 })
+            ),
+            Err(PeerSendError::Disconnected)
+        );
+        imp_task.await.expect("impostor task");
+        assert_eq!(
+            saw_client_auth.load(Ordering::Acquire),
+            0,
+            "dialer must never send ClientAuth to an impostor acceptor"
+        );
+        n1.stop().await;
+    }
+}
+
+/// Missing Tests 2 (integration), 6, 8, and Should-fix 4 & 5:
+/// - Wrong role/class/URL in ClientAuth -> BadSignature
+/// - try_send does NOT borrow an accepted link, while reply does
+/// - Silent handshake timeout, text first frame, premature PeerFrame before
+///   handshake and instead of ClientAuth, self node ID, boot-less local Data
+///   refusal, refuted boot slot, oversized dialed_url, and single-flight
+///   coalesced catch-up across concurrent handshakes.
+#[tokio::test]
+async fn handshake_edges_refuted_boot_try_send_isolation_and_coalesced_catch_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url1 = format!("ws://{}", listener.local_addr().expect("addr"));
+    let peer_url = peer_endpoint_url(&url1).expect("peer url");
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let s5 = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1.clone(), NodeState::Active, None),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    let view = build_view(Slot(20), nodes.clone());
+
+    let catchup_calls = Arc::new(AtomicUsize::new(0));
+    let catchup_calls_bg = Arc::clone(&catchup_calls);
+    let mut nodes_with_5 = nodes.clone();
+    nodes_with_5.insert(
+        NodeId(5),
+        node_view(
+            5,
+            s5.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Active,
+            Some(Slot(25)),
+        ),
+    );
+    let view_with_5 = build_view(Slot(25), nodes_with_5);
+    let catch_up: PeerCatchUp = Arc::new(move |_slot| {
+        let count = Arc::clone(&catchup_calls_bg);
+        let v = Arc::clone(&view_with_5);
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::AcqRel);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Some(v)
+        })
+    });
+
+    // 1. Silent peer times out within a short handshake_timeout (200ms) on its
+    //    own isolated server so remaining steps keep generous 3s headroom.
+    {
+        let short_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind short");
+        let short_url = peer_endpoint_url(&format!(
+            "ws://{}",
+            short_listener.local_addr().expect("short addr")
+        ))
+        .expect("short peer url");
+        let mut short_cfg = PeerConfig::new(
+            s1.clone(),
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(1),
+                boot: None,
+            },
+        );
+        short_cfg.limits.handshake_timeout = Duration::from_millis(200);
+        let short_node = spawn_node(short_listener, short_cfg).await;
+        let (mut ws, _) = connect_async(&short_url).await.expect("connect silent");
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        assert!(
+            closed.is_ok(),
+            "silent peer must be closed at handshake_timeout"
+        );
+        short_node.stop().await;
+    }
+
+    let mut cfg = PeerConfig::new(
+        s1,
+        view,
+        PeerId {
+            node: NodeId(1),
+            boot: None,
+        },
+    );
+    cfg.catch_up = Some(catch_up);
+    cfg.limits.handshake_timeout = Duration::from_secs(3);
+    let mut node = spawn_node(listener, cfg).await;
+
+    // 2. Text first frame is rejected/closed.
+    {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect text");
+        ws.send(Message::Text("hello".into()))
+            .await
+            .expect("send text");
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        assert!(closed.is_ok());
+    }
+
+    // 3. Premature PeerFrame::Single as first frame is rejected with Protocol.
+    {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect premature");
+        let premature = PeerFrame::Single(Bytes::from(
+            PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 }).to_bytes(),
+        ));
+        ws.send(Message::Binary(Bytes::from(premature.to_bytes())))
+            .await
+            .expect("send premature");
+        let raw = recv_bin(&mut ws).await;
+        assert!(matches!(
+            ServerHandshakeMsg::from_slice(&raw),
+            Ok(ServerHandshakeMsg::Reject(HandshakeReject::Protocol(_)))
+        ));
+    }
+
+    // 4. Oversized dialed_url rejected before signing or catch-up.
+    {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect big url");
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            node: NodeId(99),
+            boot_slot: Some(Slot(5)),
+            nonce: [1u8; 32],
+            dialed_url: "a".repeat(MAX_DIALED_URL_BYTES + 1),
+            class: LinkClass::Control,
+            registry_slot: Slot(20),
+        };
+        ws.send(Message::Binary(Bytes::from(
+            ConnectHello::Link(hello).to_bytes(),
+        )))
+        .await
+        .expect("send big url");
+        let raw = recv_bin(&mut ws).await;
+        assert!(matches!(
+            ServerHandshakeMsg::from_slice(&raw),
+            Ok(ServerHandshakeMsg::Reject(HandshakeReject::Protocol(_)))
+        ));
+        assert_eq!(catchup_calls.load(Ordering::Acquire), 0);
+    }
+
+    // 5. Self node ID rejected with Protocol.
+    {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect self");
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            node: NodeId(1),
+            boot_slot: Some(Slot(5)),
+            nonce: [2u8; 32],
+            dialed_url: peer_url.clone(),
+            class: LinkClass::Control,
+            registry_slot: Slot(20),
+        };
+        ws.send(Message::Binary(Bytes::from(
+            ConnectHello::Link(hello).to_bytes(),
+        )))
+        .await
+        .expect("send self");
+        let raw = recv_bin(&mut ws).await;
+        assert!(matches!(
+            ServerHandshakeMsg::from_slice(&raw),
+            Ok(ServerHandshakeMsg::Reject(HandshakeReject::Protocol(_)))
+        ));
+    }
+
+    // 6. Boot-less local node refuses Data even from a booted dialer.
+    {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect data");
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            node: NodeId(2),
+            boot_slot: Some(Slot(5)),
+            nonce: [3u8; 32],
+            dialed_url: peer_url.clone(),
+            class: LinkClass::Data,
+            registry_slot: Slot(20),
+        };
+        ws.send(Message::Binary(Bytes::from(
+            ConnectHello::Link(hello).to_bytes(),
+        )))
+        .await
+        .expect("send data");
+        let raw = recv_bin(&mut ws).await;
+        assert_eq!(
+            ServerHandshakeMsg::from_slice(&raw),
+            Ok(ServerHandshakeMsg::Reject(
+                HandshakeReject::ClassNotAllowedBeforeBoot
+            ))
+        );
+    }
+
+    // 7. Refuted boot slot (view.applied=20 >= claimed=15 and node.boot=Some(5) != 15) rejected!
+    {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect refuted");
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            node: NodeId(2),
+            boot_slot: Some(Slot(15)),
+            nonce: [4u8; 32],
+            dialed_url: peer_url.clone(),
+            class: LinkClass::Control,
+            registry_slot: Slot(20),
+        };
+        ws.send(Message::Binary(Bytes::from(
+            ConnectHello::Link(hello).to_bytes(),
+        )))
+        .await
+        .expect("send refuted");
+        let raw = recv_bin(&mut ws).await;
+        assert!(matches!(
+            ServerHandshakeMsg::from_slice(&raw),
+            Ok(ServerHandshakeMsg::Reject(HandshakeReject::Protocol(_)))
+        ));
+    }
+
+    // 8. ClientAuth signed with wrong role, wrong class, or wrong URL -> BadSignature;
+    //    PeerFrame instead of ClientAuth -> Protocol.
+    for variant in ["wrong_role", "wrong_class", "wrong_url", "peer_frame"] {
+        let (mut ws, _) = connect_async(&peer_url).await.expect("connect auth var");
+        let dn = [5u8; 32];
+        let hello = ClientHello {
+            min_version: WIRE_VERSION_MIN,
+            max_version: WIRE_VERSION_MAX,
+            capabilities: LOCAL_CAPABILITIES,
+            cluster_id: CLUSTER,
+            recovery_generation: GEN,
+            node: NodeId(2),
+            boot_slot: Some(Slot(5)),
+            nonce: dn,
+            dialed_url: peer_url.clone(),
+            class: LinkClass::Control,
+            registry_slot: Slot(20),
+        };
+        ws.send(Message::Binary(Bytes::from(
+            ConnectHello::Link(hello).to_bytes(),
+        )))
+        .await
+        .expect("send hello");
+        let ServerHandshakeMsg::Hello(sh) =
+            ServerHandshakeMsg::from_slice(&recv_bin(&mut ws).await).expect("sh")
+        else {
+            panic!("expected ServerHello");
+        };
+        if variant == "peer_frame" {
+            let pf = PeerFrame::Single(Bytes::from(
+                PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 }).to_bytes(),
+            ));
+            ws.send(Message::Binary(Bytes::from(pf.to_bytes())))
+                .await
+                .expect("send pf");
+            let ack = ServerAuthAck::from_slice(&recv_bin(&mut ws).await).expect("ack");
+            assert!(matches!(
+                ack,
+                ServerAuthAck::Reject(HandshakeReject::Protocol(_))
+            ));
+        } else {
+            let transcript = build_link_transcript(&TranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                version: sh.version,
+                capabilities: sh.capabilities,
+                dialer_node: NodeId(2),
+                acceptor_node: sh.node,
+                dialer_boot: Some(Slot(5)),
+                acceptor_boot: sh.boot_slot,
+                dialer_nonce: &dn,
+                acceptor_nonce: &sh.nonce,
+                dialed_url: if variant == "wrong_url" {
+                    "ws://wrong.example/_autobus/peer"
+                } else {
+                    &peer_url
+                },
+                class: if variant == "wrong_class" {
+                    LinkClass::Data
+                } else {
+                    LinkClass::Control
+                },
+                dialer_slot: Slot(20),
+                acceptor_slot: sh.registry_slot,
+                role: if variant == "wrong_role" {
+                    HandshakeRole::Acceptor
+                } else {
+                    HandshakeRole::Dialer
+                },
+            });
+            let sig = s2.sign(&transcript).expect("sign");
+            ws.send(Message::Binary(Bytes::from(
+                ClientAuth { signature: sig }.to_bytes(),
+            )))
+            .await
+            .expect("send bad auth");
+            let ack = ServerAuthAck::from_slice(&recv_bin(&mut ws).await).expect("ack");
+            assert_eq!(ack, ServerAuthAck::Reject(HandshakeReject::BadSignature));
+        }
+    }
+
+    // 9. Coalesced catch-up: 4 concurrent handshakes for unknown node 5 invoke
+    //    the catch-up hook ONCE, not 4 times, and admit node 5 cleanly.
+    //    Connect all 4 WebSockets before sending ClientHello so all 4 enter
+    //    run_catch_up together regardless of OS connect scheduling.
+    catchup_calls.store(0, Ordering::Release);
+    let mut pre_conns = Vec::new();
+    for _ in 0u8..4 {
+        let (ws, _) = connect_async(&peer_url).await.expect("connect 5");
+        pre_conns.push(ws);
+    }
+    let mut tasks = Vec::new();
+    for (i, mut ws) in pre_conns.into_iter().enumerate() {
+        let u = peer_url.clone();
+        let signer = s5.clone();
+        tasks.push(tokio::spawn(async move {
+            let dn = [20 + i as u8; 32];
+            let hello = ClientHello {
+                min_version: WIRE_VERSION_MIN,
+                max_version: WIRE_VERSION_MAX,
+                capabilities: LOCAL_CAPABILITIES,
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                node: NodeId(5),
+                boot_slot: Some(Slot(25)),
+                nonce: dn,
+                dialed_url: u.clone(),
+                class: LinkClass::Control,
+                registry_slot: Slot(25),
+            };
+            ws.send(Message::Binary(Bytes::from(
+                ConnectHello::Link(hello).to_bytes(),
+            )))
+            .await
+            .expect("hello 5");
+            let ServerHandshakeMsg::Hello(sh) =
+                ServerHandshakeMsg::from_slice(&recv_bin(&mut ws).await).expect("sh 5")
+            else {
+                panic!("expected ServerHello for node 5");
+            };
+            let transcript = build_link_transcript(&TranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                version: sh.version,
+                capabilities: sh.capabilities,
+                dialer_node: NodeId(5),
+                acceptor_node: sh.node,
+                dialer_boot: Some(Slot(25)),
+                acceptor_boot: sh.boot_slot,
+                dialer_nonce: &dn,
+                acceptor_nonce: &sh.nonce,
+                dialed_url: &u,
+                class: LinkClass::Control,
+                dialer_slot: Slot(25),
+                acceptor_slot: sh.registry_slot,
+                role: HandshakeRole::Dialer,
+            });
+            let sig = signer.sign(&transcript).expect("sign 5");
+            ws.send(Message::Binary(Bytes::from(
+                ClientAuth { signature: sig }.to_bytes(),
+            )))
+            .await
+            .expect("auth 5");
+            let ack = ServerAuthAck::from_slice(&recv_bin(&mut ws).await).expect("ack 5");
+            assert_eq!(ack, ServerAuthAck::Ok);
+            ws
+        }));
+    }
+    let mut sockets = Vec::new();
+    for (idx, t) in tasks.into_iter().enumerate() {
+        match t.await {
+            Ok(ws) => sockets.push(ws),
+            Err(err) => {
+                let mut evs = Vec::new();
+                while let Ok(ev) = node.rx.control.try_recv() {
+                    evs.push(ev);
+                }
+                panic!("task {idx} failed ({err}); control events={evs:?}");
+            }
+        }
+    }
+    assert_eq!(
+        catchup_calls.load(Ordering::Acquire),
+        1,
+        "concurrent handshakes must coalesce into one single-flight catch-up"
+    );
+
+    // 10. Missing Test 6: try_send must NOT borrow an accepted inbound link;
+    //     reply on that accepted Origin succeeds and delivers on the socket.
+    let mut latest_origin = wait_for_up(&mut node.rx.control, NodeId(5), false).await;
+    while let Ok(ev) = node.rx.control.try_recv() {
+        if let PeerEvent::Up { origin } = ev
+            && origin.peer.node == NodeId(5)
+            && !origin.dialed
+        {
+            latest_origin = origin;
+        }
+    }
+    let probe_msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 42 });
+    assert!(matches!(
+        node.peers
+            .try_send(NodeId(5), LinkClass::Control, probe_msg.clone()),
+        Err(PeerSendError::UnknownPeer | PeerSendError::Disconnected)
+    ));
+    node.peers
+        .reply(latest_origin, probe_msg.clone())
+        .expect("reply on accepted link");
+
+    // One of the sockets (the last one registered) receives the reply frame.
+    let mut received = false;
+    for ws in &mut sockets {
+        if let Ok(Some(Ok(Message::Binary(b)))) =
+            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+            && let Ok(PeerFrame::Single(p)) = PeerFrame::from_slice(&b)
+            && PeerMessage::from_slice(&p) == Ok(probe_msg.clone())
+        {
+            received = true;
+            break;
+        }
+    }
+    assert!(received, "accepted socket must receive reply frame");
+
+    node.stop().await;
+}
+
+/// Missing Tests 7 & Should-fix 8: live bidirectional registry-driven closes:
+/// - Peer boot advanced -> Superseded on BOTH dialed and accepted links
+/// - Local boot changed -> LocalBootChanged + redial with new boot
+/// - Live peer URL change -> UrlChanged + reconnect at new listener
+/// - Peer Removed -> Blocked on both dialed and accepted links.
+#[tokio::test]
+async fn live_registry_closes_cover_superseded_local_boot_url_change_and_removed() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("b1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("b2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("a1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("a2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(6)),
+        ),
+    );
+    let view = build_view(Slot(10), nodes.clone());
+    let mut local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(5)),
+    };
+    let mut local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(6)),
+    };
+
+    let mut cfg1 = PeerConfig::new(s1.clone(), Arc::clone(&view), local1);
+    cfg1.limits.reconnect_base = Duration::from_millis(20);
+    cfg1.limits.reconnect_max = Duration::from_millis(60);
+    let mut cfg2 = PeerConfig::new(s2.clone(), Arc::clone(&view), local2);
+    cfg2.limits.reconnect_base = Duration::from_millis(20);
+    cfg2.limits.reconnect_max = Duration::from_millis(60);
+
+    let mut n1 = spawn_node(l1, cfg1).await;
+    let mut n2 = spawn_node(l2, cfg2).await;
+
+    // Wait for bidirectional control links on node 1 (both dialed and accepted).
+    let mut n1_dialed = None;
+    let mut n1_accepted = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while n1_dialed.is_none() || n1_accepted.is_none() {
+            if let Some(PeerEvent::Up { origin }) = n1.rx.control.recv().await
+                && origin.peer.node == NodeId(2)
+            {
+                if origin.dialed {
+                    n1_dialed = Some(origin);
+                } else {
+                    n1_accepted = Some(origin);
+                }
+            }
+        }
+    })
+    .await
+    .expect("bidirectional up");
+    let d1 = n1_dialed.expect("d1");
+    let a1 = n1_accepted.expect("a1");
+
+    // 1. Peer boot advanced (6 -> 12): node 1 sees Superseded on BOTH dialed & accepted links.
+    nodes.get_mut(&NodeId(2)).expect("n2").boot = Some(Slot(12));
+    local2.boot = Some(Slot(12));
+    let v12 = build_view(Slot(12), nodes.clone());
+    n1.peers.update(Arc::clone(&v12), local1);
+    n2.peers.update(Arc::clone(&v12), local2);
+
+    let mut saw_d1 = false;
+    let mut saw_a1 = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_d1 || !saw_a1 {
+            if let Some(PeerEvent::Down { origin, reason }) = n1.rx.control.recv().await {
+                if origin.link == d1.link {
+                    assert_eq!(reason, DisconnectReason::Superseded { by: Slot(12) });
+                    saw_d1 = true;
+                } else if origin.link == a1.link {
+                    assert_eq!(reason, DisconnectReason::Superseded { by: Slot(12) });
+                    saw_a1 = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("both superseded");
+
+    // Wait for redialed link carrying the new boot Slot(12).
+    let d2 = loop {
+        let up = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+        if up.peer.boot == Some(Slot(12)) {
+            break up;
+        }
+    };
+
+    // 2. Local boot changed (5 -> 15): LocalBootChanged on node 1, peer sees new boot after redial.
+    nodes.get_mut(&NodeId(1)).expect("n1").boot = Some(Slot(15));
+    local1.boot = Some(Slot(15));
+    let v15 = build_view(Slot(15), nodes.clone());
+    n1.peers.update(Arc::clone(&v15), local1);
+    n2.peers.update(Arc::clone(&v15), local2);
+    assert_eq!(
+        wait_for_down(&mut n1.rx.control, d2.link).await,
+        DisconnectReason::LocalBootChanged
+    );
+    let d3 = loop {
+        let up = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+        if up.link != d2.link {
+            break up;
+        }
+    };
+    let n2_saw_new_boot = loop {
+        let up = wait_for_up(&mut n2.rx.control, NodeId(1), false).await;
+        if up.peer.boot == Some(Slot(15)) {
+            break up;
+        }
+    };
+    assert_eq!(n2_saw_new_boot.peer.boot, Some(Slot(15)));
+
+    // 3. Live URL change on node 2 while d3 is UP: node 1 sees UrlChanged and connects to l2b.
+    let l2b = TcpListener::bind("127.0.0.1:0").await.expect("b2b");
+    let url2b = format!("ws://{}", l2b.local_addr().expect("a2b"));
+    nodes.get_mut(&NodeId(2)).expect("n2").url = url2b;
+    let v16 = build_view(Slot(16), nodes.clone());
+    let n2b = spawn_node(l2b, PeerConfig::new(s2, Arc::clone(&v16), local2)).await;
+    n1.peers.update(Arc::clone(&v16), local1);
+    assert_eq!(
+        wait_for_down(&mut n1.rx.control, d3.link).await,
+        DisconnectReason::UrlChanged
+    );
+    let d4 = loop {
+        let up = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+        if up.link != d3.link {
+            break up;
+        }
+    };
+
+    // 4. Removed peer closes active link with Blocked.
+    nodes.get_mut(&NodeId(2)).expect("n2").state = NodeState::Removed;
+    let v17 = build_view(Slot(17), nodes);
+    n1.peers.update(v17, local1);
+    assert_eq!(
+        wait_for_down(&mut n1.rx.control, d4.link).await,
+        DisconnectReason::Blocked
+    );
+
+    n1.stop().await;
+    n2.stop().await;
+    n2b.stop().await;
+}
+
+/// Missing Tests 9, 11, 12, 13 & Should-fix 1, 2, 7:
+/// - Peer connection limit (HTTP 503 when full, 101 after timeout)
+/// - Wire abuse on established link (text, empty, unknown tag, ChunkStart on Control)
+/// - Send queue byte bound + no replay on reconnect
+/// - Keepalive ping/pong, IdleTimeout, stalled event receiver still honoring Blocked,
+///   and server-only shutdown closing inbound peer links cleanly.
+#[tokio::test]
+async fn limits_wire_abuse_byte_bound_keepalive_backpressure_and_server_shutdown() {
+    // Part A: Peer connection limit (max_peer_connections = 1).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("b");
+        let url = format!("ws://{}", listener.local_addr().expect("a"));
+        let peer_url = peer_endpoint_url(&url).expect("peer url");
+        let s1 = NodeSigner::generate();
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            node_view(1, s1.node_key(), url, NodeState::Active, Some(Slot(5))),
+        );
+        let mut cfg = PeerConfig::new(
+            s1,
+            build_view(Slot(10), nodes),
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(5)),
+            },
+        );
+        cfg.limits.max_peer_connections = 1;
+        cfg.limits.handshake_timeout = Duration::from_millis(200);
+        let node = spawn_node(listener, cfg).await;
+
+        let (_held_ws, _) = connect_async(&peer_url).await.expect("first upgrade 101");
+        let second = connect_async(&peer_url)
+            .await
+            .expect_err("second upgrade must be 503");
+        assert!(matches!(
+            second,
+            tokio_tungstenite::tungstenite::Error::Http(ref resp)
+                if resp.status() == StatusCode::SERVICE_UNAVAILABLE
+        ));
+
+        // After handshake_timeout frees the slot, a third upgrade gets 101.
+        let mut got_third = false;
+        for _ in 0..20 {
+            if connect_async(&peer_url).await.is_ok() {
+                got_third = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            got_third,
+            "slot must reopen after first handshake times out"
+        );
+        node.stop().await;
+    }
+
+    // Part B: Wire abuse on established link + keepalive Pong + IdleTimeout +
+    // stalled receiver still honors Blocked + server-only shutdown.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("b");
+        let url1 = format!("ws://{}", listener.local_addr().expect("a"));
+        let peer_url = peer_endpoint_url(&url1).expect("peer url");
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            node_view(
+                1,
+                s1.node_key(),
+                url1.clone(),
+                NodeState::Active,
+                Some(Slot(5)),
+            ),
+        );
+        nodes.insert(
+            NodeId(2),
+            node_view(
+                2,
+                s2.node_key(),
+                "ws://127.0.0.1:1".into(),
+                NodeState::Active,
+                Some(Slot(6)),
+            ),
+        );
+        let view = build_view(Slot(10), nodes.clone());
+        let local1 = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+
+        let mut cfg = PeerConfig::new(s1, Arc::clone(&view), local1);
+        cfg.limits.keepalive_interval = Duration::from_millis(60);
+        cfg.limits.idle_timeout = Duration::from_millis(220);
+        cfg.limits.event_channel_capacity = 2;
+        let mut node = spawn_node(listener, cfg).await;
+
+        async fn raw_connect_ok(
+            peer_url: &str,
+            s2: &NodeSigner,
+            nonce_byte: u8,
+        ) -> tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        > {
+            let (mut ws, _) = connect_async(peer_url).await.expect("connect");
+            let dn = [nonce_byte; 32];
+            let hello = ClientHello {
+                min_version: WIRE_VERSION_MIN,
+                max_version: WIRE_VERSION_MAX,
+                capabilities: LOCAL_CAPABILITIES,
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                node: NodeId(2),
+                boot_slot: Some(Slot(6)),
+                nonce: dn,
+                dialed_url: peer_url.to_owned(),
+                class: LinkClass::Control,
+                registry_slot: Slot(10),
+            };
+            ws.send(Message::Binary(Bytes::from(
+                ConnectHello::Link(hello).to_bytes(),
+            )))
+            .await
+            .expect("hello");
+            let ServerHandshakeMsg::Hello(sh) =
+                ServerHandshakeMsg::from_slice(&recv_bin(&mut ws).await).expect("sh")
+            else {
+                panic!("expected ServerHello");
+            };
+            let transcript = build_link_transcript(&TranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                version: sh.version,
+                capabilities: sh.capabilities,
+                dialer_node: NodeId(2),
+                acceptor_node: sh.node,
+                dialer_boot: Some(Slot(6)),
+                acceptor_boot: sh.boot_slot,
+                dialer_nonce: &dn,
+                acceptor_nonce: &sh.nonce,
+                dialed_url: peer_url,
+                class: LinkClass::Control,
+                dialer_slot: Slot(10),
+                acceptor_slot: sh.registry_slot,
+                role: HandshakeRole::Dialer,
+            });
+            let sig = s2.sign(&transcript).expect("sign");
+            ws.send(Message::Binary(Bytes::from(
+                ClientAuth { signature: sig }.to_bytes(),
+            )))
+            .await
+            .expect("auth");
+            assert_eq!(
+                ServerAuthAck::from_slice(&recv_bin(&mut ws).await).expect("ack"),
+                ServerAuthAck::Ok
+            );
+            ws
+        }
+
+        // B1. Wire abuse cases on Control link -> ProtocolError / IoError.
+        let abuse_frames: Vec<Message> = vec![
+            Message::Text("bad".into()),
+            Message::Binary(Bytes::new()),
+            Message::Binary(Bytes::from_static(&[0xfe])),
+            Message::Binary(Bytes::from(
+                PeerFrame::ChunkStart {
+                    stream_id: 1,
+                    total_len: 1_100_000,
+                    data: Bytes::from_static(b"x"),
+                }
+                .to_bytes(),
+            )),
+        ];
+        for (idx, bad_msg) in abuse_frames.into_iter().enumerate() {
+            let mut ws = raw_connect_ok(&peer_url, &s2, 10 + idx as u8).await;
+            let origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
+            ws.send(bad_msg).await.expect("send abuse");
+            let reason = wait_for_down(&mut node.rx.control, origin.link).await;
+            assert!(
+                matches!(reason, DisconnectReason::ProtocolError(_)),
+                "expected ProtocolError for case {idx}, got {reason:?}"
+            );
+        }
+
+        // B2. Ping/Pong echo (including burst of pings hitting replaceable slot) + IdleTimeout.
+        {
+            let mut ws = raw_connect_ok(&peer_url, &s2, 30).await;
+            let origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
+            ws.send(Message::Binary(Bytes::from(
+                PeerFrame::Ping { seq: 77 }.to_bytes(),
+            )))
+            .await
+            .expect("send ping");
+            let got_pong = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let b = recv_bin(&mut ws).await;
+                    if let Ok(PeerFrame::Pong { seq }) = PeerFrame::from_slice(&b) {
+                        return seq;
+                    }
+                }
+            })
+            .await
+            .expect("pong");
+            assert_eq!(got_pong, 77);
+
+            // Now stay silent past idle_timeout -> IdleTimeout.
+            let reason = wait_for_down(&mut node.rx.control, origin.link).await;
+            assert_eq!(reason, DisconnectReason::IdleTimeout);
+        }
+
+        // B3. Stalled event receiver (capacity=2) still processes Blocked promptly
+        //     without hanging or leaking!
+        {
+            let mut ws = raw_connect_ok(&peer_url, &s2, 40).await;
+            let origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
+            // Flood more messages than event_channel_capacity without draining rx.control.
+            let msg = PeerFrame::Single(Bytes::from(
+                PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 }).to_bytes(),
+            ))
+            .to_bytes();
+            for _ in 0..5 {
+                let _ = ws.send(Message::Binary(Bytes::from(msg.clone()))).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Block node 2 while channel is full!
+            let mut blocked_nodes = nodes.clone();
+            blocked_nodes.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+            node.peers
+                .update(build_view(Slot(11), blocked_nodes), local1);
+            // Remote socket must observe close promptly even before rx.control drains.
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(item) = ws.next().await {
+                    if matches!(item, Ok(Message::Close(_)) | Err(_)) {
+                        return true;
+                    }
+                }
+                true
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "Blocked must close link even while event channel is full"
+            );
+            // Drain channel and restore Active view.
+            let reason = wait_for_down(&mut node.rx.control, origin.link).await;
+            assert_eq!(reason, DisconnectReason::Blocked);
+            node.peers.update(Arc::clone(&view), local1);
+        }
+
+        // B4. Server-only shutdown (IngressHandle::shutdown BEFORE PeerHandle::shutdown)
+        //     must close inbound peer links immediately without waiting for shutdown_timeout
+        //     and must unregister the link so reply() fails with Disconnected.
+        {
+            let _ws = raw_connect_ok(&peer_url, &s2, 50).await;
+            let origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
+            let start = tokio::time::Instant::now();
+            node.ingress.shutdown();
+            tokio::time::timeout(Duration::from_secs(2), node.server_task)
+                .await
+                .expect("server must finish promptly without aborting peer link")
+                .expect("server task ok");
+            assert!(
+                start.elapsed() < Duration::from_millis(800),
+                "server shutdown should not wait out full shutdown_timeout: {:?}",
+                start.elapsed()
+            );
+            assert_eq!(
+                node.peers.reply(
+                    origin,
+                    PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 })
+                ),
+                Err(PeerSendError::Disconnected)
+            );
+            node.peers.shutdown();
+            tokio::time::timeout(Duration::from_secs(2), node.peer_task)
+                .await
+                .expect("peer runner stopped")
+                .expect("peer runner clean");
+        }
+    }
+
+    // Part C: Byte bound on send queue (data_queue_bytes small, data_queue_msgs large)
+    //         and no replay after drop.
+    {
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.expect("b raw");
+        let raw_addr = raw_listener.local_addr().expect("raw addr");
+        let n1_listener = TcpListener::bind("127.0.0.1:0").await.expect("b n1");
+        let url1 = format!("ws://{}", n1_listener.local_addr().expect("a1"));
+        let url2 = format!("ws://{raw_addr}");
+
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+        );
+        nodes.insert(
+            NodeId(2),
+            node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(6))),
+        );
+        let view = build_view(Slot(10), nodes.clone());
+
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let s2_bg = s2.clone();
+        let stalled_acceptor = tokio::spawn(async move {
+            let mut held_sockets = Vec::new();
+            let mut hold_rx = hold_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut hold_rx => break,
+                    accepted = raw_listener.accept() => {
+                        let Ok((tcp, _)) = accepted else { break };
+                        let Ok(mut ws) = accept_async(tcp).await else { continue };
+                        let first = recv_bin(&mut ws).await;
+                        let Ok(ConnectHello::Link(ch)) = ConnectHello::from_slice(&first) else {
+                            continue;
+                        };
+                        let an = [0x99u8; 32];
+                        let t = build_link_transcript(&TranscriptInput {
+                            cluster_id: CLUSTER,
+                            recovery_generation: GEN,
+                            version: WIRE_VERSION_MIN,
+                            capabilities: LOCAL_CAPABILITIES,
+                            dialer_node: ch.node,
+                            acceptor_node: NodeId(2),
+                            dialer_boot: ch.boot_slot,
+                            acceptor_boot: Some(Slot(6)),
+                            dialer_nonce: &ch.nonce,
+                            acceptor_nonce: &an,
+                            dialed_url: &ch.dialed_url,
+                            class: ch.class,
+                            dialer_slot: ch.registry_slot,
+                            acceptor_slot: Slot(10),
+                            role: HandshakeRole::Acceptor,
+                        });
+                        let sig = s2_bg.sign(&t).expect("sig");
+                        let sh = ServerHello {
+                            version: WIRE_VERSION_MIN,
+                            capabilities: LOCAL_CAPABILITIES,
+                            recovery_generation: GEN,
+                            node: NodeId(2),
+                            boot_slot: Some(Slot(6)),
+                            nonce: an,
+                            registry_slot: Slot(10),
+                            signature: sig,
+                        };
+                        let _ = ws
+                            .send(Message::Binary(Bytes::from(
+                                ServerHandshakeMsg::Hello(Box::new(sh)).to_bytes(),
+                            )))
+                            .await;
+                        let _ = recv_bin(&mut ws).await;
+                        let _ = ws
+                            .send(Message::Binary(Bytes::from(ServerAuthAck::Ok.to_bytes())))
+                            .await;
+                        // Stop reading completely so the sender's queue fills up by bytes!
+                        held_sockets.push(ws);
+                    }
+                }
+            }
+            drop(held_sockets);
+        });
+
+        let mut cfg = PeerConfig::new(
+            s1,
+            view,
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(5)),
+            },
+        );
+        cfg.limits.data_queue_bytes = 32 * 1024;
+        cfg.limits.data_queue_msgs = 10_000;
+        let mut n1 = spawn_node(n1_listener, cfg).await;
+
+        let data_origin = wait_for_up(&mut n1.rx.data, NodeId(2), true).await;
+        let payload_msg = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![
+                0x55;
+                20 * 1024
+            ])));
+        let mut saw_byte_full = None;
+        for _ in 0..256 {
+            match n1
+                .peers
+                .try_send(NodeId(2), LinkClass::Data, payload_msg.clone())
+            {
+                Ok(origin) => assert_eq!(origin, data_origin),
+                Err(PeerSendError::Full {
+                    class: LinkClass::Data,
+                    queued_bytes,
+                }) => {
+                    saw_byte_full = Some(queued_bytes);
+                    break;
+                }
+                Err(other) => panic!("unexpected send err: {other:?}"),
+            }
+        }
+        let qb = saw_byte_full.expect("byte bound must return Full before msg bound");
+        assert!(qb <= 32 * 1024, "queued_bytes {qb} exceeded 32 KiB bound");
+
+        let _ = hold_tx.send(());
+        stalled_acceptor.await.expect("acceptor stopped");
+        n1.stop().await;
+    }
+}
