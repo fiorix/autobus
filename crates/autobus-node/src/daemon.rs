@@ -1,4 +1,5 @@
-//! A node on disk: creating one, and running it until it is told to stop.
+//! A node on disk: creating the first one of a cluster, joining a cluster
+//! as another, and running a node until it is told to stop.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -11,20 +12,34 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, ReplicaId, Roles};
-use autobus_core::ingress::ServerInfo;
+use autobus_core::id::{
+    ClientKey, ClusterId, GenerationId, JoinToken, NodeId, NodeKey, Permissions, ReplicaId, Roles,
+    Slot,
+};
+use autobus_core::ingress::{
+    Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
+    ReadRequest, ServerInfo,
+};
+use autobus_core::peer::{PeerId, PeerMessage};
+use autobus_core::queue::QueueName;
 use autobus_core::registry::{
     Bootstrap, Genesis, MAX_SHARDS, RegistryClient, RegistryView, Settings,
 };
 use autobus_core::store::LocalStore;
+use autobus_core::wire::{JoinRefusal, JoinRequest};
+use autobus_nats::peer::{
+    JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, dial_join,
+    peer_transport,
+};
 use autobus_nats::{NKeySeed, Server, ServerConfig};
-use autobus_registry::{LocalRegistry, SCHEMA_VERSION, genesis};
+use autobus_registry::{LocalRegistry, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Config, Core, Status};
 use crate::host::{Host, SystemClock, Wakeup};
+use crate::peers::{self, Wire};
 
 const NODE_FILE: &str = "node.json";
 const NODE_KEY_FILE: &str = "node.key";
@@ -50,6 +65,14 @@ const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
 const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 /// How long a failed node waits for its store and registry to close.
 const TEARDOWN_WAIT: Duration = Duration::from_secs(5);
+/// How long a joining node waits for its seed to admit it. The seed
+/// reaches the registry and dials back within this.
+const JOIN_WAIT: Duration = Duration::from_secs(30);
+/// How long one message of the snapshot may take either way.
+const JOIN_STEP: Duration = Duration::from_secs(10);
+/// How many connections a joining node accepts while it waits for its
+/// seed to dial back. Nobody else has a reason to come.
+const JOIN_CONNECTIONS: usize = 8;
 
 /// Why a node could not be created or run.
 #[derive(Debug)]
@@ -112,6 +135,31 @@ pub struct InitOptions {
     pub replication: u8,
     /// The zone of this node.
     pub zone: Option<String>,
+    /// Accept a filesystem the store would otherwise refuse.
+    pub allow_unsafe_fs: bool,
+}
+
+/// What `join` needs to make a node of an existing cluster.
+#[derive(Clone, Debug)]
+pub struct JoinOptions {
+    /// The data directory. It must be empty, absent, or left by a join
+    /// that did not finish.
+    pub data: PathBuf,
+    /// A separate metadata directory, if the node keeps one.
+    pub meta: Option<PathBuf>,
+    /// The URL of a node of the cluster to join through.
+    pub seed: String,
+    /// The URL other nodes and clients reach this node at. The seed
+    /// dials it before it admits the node.
+    pub advertise: String,
+    /// The token an admin created for this join.
+    pub token: JoinToken,
+    /// The address the node listens on.
+    pub listen: SocketAddr,
+    /// The zone of this node.
+    pub zone: Option<String>,
+    /// The roles it asks for.
+    pub roles: Roles,
     /// Accept a filesystem the store would otherwise refuse.
     pub allow_unsafe_fs: bool,
 }
@@ -441,6 +489,269 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     sync_dir(&meta)
 }
 
+// What a node that is still joining tells a client that finds its
+// listener: nothing is served here yet.
+struct Joining(ServerInfo);
+
+impl Backend for Joining {
+    fn server_info(&self) -> ServerInfo {
+        self.0.clone()
+    }
+
+    fn is_ready(&self) -> bool {
+        false
+    }
+
+    async fn authorize(&self, _: ClientKey) -> Result<Permissions, NotReady> {
+        Err(NotReady)
+    }
+
+    async fn publish(&self, _: Publish) -> Result<PublishAck, PublishError> {
+        Err(PublishError::ShardUnavailable)
+    }
+
+    async fn publish_info(&self, _: QueueName) -> Result<PublishInfo, PublishError> {
+        Err(PublishError::ShardUnavailable)
+    }
+
+    async fn read(&self, _: ReadRequest) -> Result<ReadBatch, ReadError> {
+        Err(ReadError::Unavailable)
+    }
+}
+
+// What the seed gave a node it admitted.
+struct Admission {
+    node: NodeId,
+    replica: ReplicaId,
+    genesis: Genesis,
+    snapshot: Snapshot,
+}
+
+/// Makes a node of an existing cluster in `options.data`: the node's
+/// key, its admission through the seed, the registry as the seed holds
+/// it, and the store. The node is then started with [`run`].
+///
+/// A join that was interrupted is finished by the next one under the
+/// same key. The cluster admits a key once, so that takes no further use
+/// of the token.
+pub async fn join(options: &JoinOptions) -> Result<(), Error> {
+    let data = &options.data;
+    for (name, url) in [("advertise", &options.advertise), ("seed", &options.seed)] {
+        if client_address(url).is_none() || url.len() > MAX_URL {
+            return Err(Error::usage(format!(
+                "{name} must be a ws:// or wss:// URL with a host, at most {MAX_URL} bytes, not {url}"
+            )));
+        }
+    }
+    if options
+        .zone
+        .as_ref()
+        .is_some_and(|zone| zone.is_empty() || zone.len() > MAX_ZONE)
+    {
+        return Err(Error::usage(format!(
+            "a zone is between 1 and {MAX_ZONE} bytes"
+        )));
+    }
+    fs::create_dir_all(data).map_err(|error| failed("create", data, error))?;
+    // Both directories are locked before anything is written. The lock
+    // is given for a new directory and for one that no node was ever
+    // published in: such a directory never ran.
+    let guard = ProvisionLock::acquire(data, options.meta.as_deref(), options.allow_unsafe_fs)
+        .map_err(|error| failed("join in", data, error))?;
+    let meta = guard.meta_dir().to_path_buf();
+    // The key of an earlier attempt is kept: the cluster may have pinned
+    // it already, and gives the same identity for it again. Whatever
+    // else that attempt left was never opened by a running node, because
+    // it published no node file, and is read anew.
+    let registry_dir = meta.join(REGISTRY_DIR);
+    let staged = meta.join(NODE_FILE_TMP);
+    match fs::remove_file(&staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed("remove", &staged, error)),
+    }
+    match fs::remove_dir_all(&registry_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed("remove", &registry_dir, error)),
+    }
+    let key_path = meta.join(NODE_KEY_FILE);
+    let node_seed = match fs::read_to_string(&key_path) {
+        Ok(seed) => seed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let seed = nkeys::KeyPair::new_server()
+                .seed()
+                .map_err(|error| Error::new(format!("node key has no seed: {error}")))?;
+            write_private(&key_path, seed.as_bytes())?;
+            seed
+        }
+        Err(error) => return Err(failed("read", &key_path, error)),
+    };
+    let signer = NodeSigner::from_seed(node_seed.trim())
+        .map_err(|error| failed("parse", &key_path, error))?;
+
+    // The seed dials the advertised address before it admits the node,
+    // and expects the node's key to answer there. Nothing else is served
+    // while the node joins.
+    let info = ServerInfo {
+        server_id: format!("{}-joining", options.token.cluster),
+        server_name: "autobus-joining".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        cluster_id: options.token.cluster,
+        max_payload: 0,
+        connect_urls: Vec::new(),
+    };
+    let edge = ServerConfig {
+        peer: Some(PeerAcceptor::probe_only(signer.clone(), JOIN_CONNECTIONS)),
+        ..ServerConfig::default()
+    };
+    let listen = options.listen;
+    let (server, ingress) = Server::bind(listen, Arc::new(Joining(info)), edge)
+        .await
+        .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
+    let mut serving = tokio::spawn(server.run());
+    let admitted = admission(options, &signer).await;
+    ingress.shutdown();
+    if tokio::time::timeout(EDGE_STOP_WAIT, &mut serving)
+        .await
+        .is_err()
+    {
+        serving.abort();
+    }
+    let admitted = admitted?;
+
+    // The registry first, whole or not at all. Then the store, which
+    // needs the node's identity, and last the node file: a directory
+    // without it was never a node, and a join may finish it.
+    fs::create_dir(&registry_dir).map_err(|error| failed("create", &registry_dir, error))?;
+    sync_dir(&meta)?;
+    let generation = admitted.genesis.generation;
+    LocalRegistry::join(
+        &registry_dir,
+        admitted.genesis.clone(),
+        admitted.replica,
+        admitted.snapshot,
+    )
+    .map_err(|error| {
+        failed(
+            "create the registry in",
+            &registry_dir,
+            format!("{error:?}"),
+        )
+    })?;
+    let lock = guard
+        .create(admitted.node)
+        .map_err(|error| failed("create the store in", data, error))?;
+    let node = NodeFile {
+        format: NODE_FILE_FORMAT,
+        node_id: admitted.node.0,
+        cluster_id: options.token.cluster.to_string(),
+        generation: generation.to_string(),
+        store_id: hex(&lock.store_id()),
+        listen: options.listen.to_string(),
+        advertise: options.advertise.clone(),
+        replica: admitted.replica.0,
+        consensus: ConsensusFile::of(&admitted.genesis),
+    };
+    let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
+    write_private(&staged, &json)?;
+    let node_path = meta.join(NODE_FILE);
+    fs::rename(&staged, &node_path).map_err(|error| failed("publish", &node_path, error))?;
+    sync_dir(&meta)
+}
+
+// Asks the seed for admission and reads the registry from it.
+async fn admission(options: &JoinOptions, signer: &NodeSigner) -> Result<Admission, Error> {
+    let seed = &options.seed;
+    let request = JoinRequest {
+        cluster: options.token.cluster,
+        token: options.token.token,
+        secret: options.token.secret,
+        url: options.advertise.clone(),
+        zone: options.zone.clone(),
+        roles: options.roles,
+    };
+    let outcome = dial_join(seed, signer, request, None, JOIN_WAIT)
+        .await
+        .map_err(|error| Error::new(format!("join through {seed}: {error}")))?;
+    let (node, replica, genesis, through, link) = match outcome {
+        JoinOutcome::Admitted {
+            node,
+            replica,
+            genesis,
+            through,
+            link,
+        } => (node, replica, genesis, through, link),
+        JoinOutcome::Refused(refusal) => {
+            let why = match refusal {
+                JoinRefusal::Token => {
+                    "the token is unknown, expired or used up, its secret is wrong, \
+                     or it does not allow these roles"
+                        .to_owned()
+                }
+                JoinRefusal::WrongCluster => "the token is for another cluster".to_owned(),
+                JoinRefusal::NotReachable { url } => {
+                    format!("the seed did not reach this node at {url} under its key")
+                }
+                JoinRefusal::Blocked => "this node's key is banned".to_owned(),
+                JoinRefusal::Retry => {
+                    "the seed cannot reach the registry now: ask again, here or at another node"
+                        .to_owned()
+                }
+                JoinRefusal::Joined => {
+                    "this key belongs to a node that has run before: it has its registry \
+                     and does not join again"
+                        .to_owned()
+                }
+            };
+            return Err(Error::new(format!("{seed} refused the join: {why}")));
+        }
+    };
+    let snapshot = pull(link, through)
+        .await
+        .map_err(|error| Error::new(format!("read the registry from {seed}: {error}")))?;
+    Ok(Admission {
+        node,
+        replica,
+        genesis,
+        snapshot,
+    })
+}
+
+// Reads a snapshot of the registry that covers `through`, over the
+// connection the node was admitted on.
+async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, String> {
+    let clock = SystemClock::start();
+    let mut pull = SnapshotPull::new(clock.now(), 1, through);
+    loop {
+        let ask = pull
+            .poll(clock.now())
+            .map_err(|error| format!("{error:?}"))?;
+        if let Some(ask) = ask {
+            link.send(PeerMessage::Registry(ask), JOIN_STEP)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let wait = pull
+            .deadline()
+            .saturating_since(clock.now())
+            .max(Duration::from_millis(1));
+        match link.recv(wait).await {
+            Ok(PeerMessage::Registry(answer)) => {
+                let taken = pull.receive(clock.now(), answer);
+                if let Some(snapshot) = taken.map_err(|error| format!("{error:?}"))? {
+                    return Ok(snapshot);
+                }
+            }
+            // Nothing else is expected here, and nothing else is used.
+            Ok(_) => {}
+            // No answer in time: the pull asks again, or gives up.
+            Err(JoinError::Timeout) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
 // The client address a node advertises, as `host:port`.
 fn client_address(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -542,14 +853,19 @@ pub async fn run(
         .generation
         .parse()
         .map_err(|_| failed("read", &node_path, "its generation is not one"))?;
+    let consensus = node.consensus.genesis(generation);
+    // The registry opens before the links exist, which start from its
+    // view. Until they are bound to it, it reaches nobody.
+    let wire = Wire::default();
     let registry = LocalRegistry::open(
         &registry_dir,
-        node.consensus.genesis(generation),
+        consensus.clone(),
         ReplicaId(node.replica),
-        Box::new(()),
+        Box::new(wire.clone()),
         wakeup.waker(),
     )
     .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
+    let inbox = registry.inbox();
     let view = registry.view();
     // The registry directory sits beside the store and can be swapped for
     // another cluster's, where this node id exists too. Before the store
@@ -570,6 +886,8 @@ pub async fn run(
     }
     let key_path = meta.join(NODE_KEY_FILE);
     let seed = fs::read_to_string(&key_path).map_err(|error| failed("read", &key_path, error))?;
+    let signer =
+        NodeSigner::from_seed(seed.trim()).map_err(|error| failed("parse", &key_path, error))?;
     let public = nkeys::KeyPair::from_seed(seed.trim())
         .map_err(|error| failed("parse", &key_path, error))
         .and_then(|pair| {
@@ -642,14 +960,46 @@ pub async fn run(
         max_payload: view.cluster.max_payload,
         connect_urls: connect_urls(&view),
     };
+    let cluster_id = view.cluster.cluster_id;
     let core = Core::new(config, store, registry, clock);
     let (host, handle) = Host::new(core, wakeup, clock, info, connect_urls);
-    let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), ServerConfig::default())
+    // The links to the other nodes. They dial whom the view names, admit
+    // whom it allows, and serve the same listener as the clients. A peer
+    // that names a registry slot this node has not applied is checked
+    // against a view that is proved current first.
+    let local = PeerId {
+        node: node_id,
+        boot: None,
+    };
+    let mut links = PeerConfig::new(signer, Arc::clone(&view), local);
+    let asking = handle.clone();
+    links.catch_up = Some(Arc::new(move |_| {
+        let handle = asking.clone();
+        Box::pin(async move { handle.registry().await.ok() })
+    }));
+    let (dialer, peer, receivers, acceptor) = peer_transport(links);
+    wire.bind(peer.clone());
+    let (links, events) = peers::fit(
+        peer.clone(),
+        receivers,
+        inbox,
+        handle.clone(),
+        clock,
+        cluster_id,
+        consensus,
+    );
+    let host = host.with_links(Box::new(links), events);
+    let edge = ServerConfig {
+        peer: Some(acceptor),
+        ..ServerConfig::default()
+    };
+    let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), edge)
         .await
         .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
     notify(Notice::Listening(ingress.local_addr()));
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());
+    let mut dialing = tokio::spawn(dialer.run());
 
     // The node runs until it is asked to stop, stops by itself, or loses
     // its client edge. Whatever is still up is then brought down in order.
@@ -661,9 +1011,12 @@ pub async fn run(
     };
     let (core, edge) = match ended {
         Ended::Asked => {
-            // This node is the registry's only voter. Without it nothing
-            // can be decided until it runs again.
-            notify(Notice::StoppingLastVoter);
+            // When this node is the registry's only voter, nothing can
+            // be decided without it until it runs again.
+            let voters = handle.view().map(|view| view.cluster.voters.clone());
+            if voters.is_none_or(|voters| voters == [ReplicaId(node.replica)]) {
+                notify(Notice::StoppingLastVoter);
+            }
             // Clients first, so nothing new is admitted, then the node.
             ingress.close_all_clients(CLIENT_CLOSE_JITTER);
             handle.stop();
@@ -678,6 +1031,15 @@ pub async fn run(
             (running.await, Some(edge))
         }
     };
+    // The links go once the node has stopped: a graceful stop hands its
+    // epochs over through them.
+    peer.shutdown();
+    if tokio::time::timeout(EDGE_STOP_WAIT, &mut dialing)
+        .await
+        .is_err()
+    {
+        dialing.abort();
+    }
     ingress.shutdown();
     let core = match core {
         Ok(core) => core,
