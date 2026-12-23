@@ -545,16 +545,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if self.is_over() {
             return;
         }
+        // The grace covers the whole attempt. Once it has run out the
+        // store is asked nothing more, not even a close it would now
+        // accept: a failed node ends on time.
+        if self.now >= until {
+            self.halt(HaltReason::Storage);
+            return;
+        }
         if self.shutdown.is_some() {
-            if self.now >= until {
-                self.halt(HaltReason::Storage);
-            }
             return;
         }
         match self.store.submit(StoreOp::Shutdown, self.now) {
             Ok(Started::Pending(ticket)) => self.shutdown = Some(ticket),
             // Reads still hold the store. Asked again on the next call.
-            Err(StoreError::Busy) if self.now < until => {}
+            Err(StoreError::Busy) => {}
             // Closed at once, or not at all: either way the node is done.
             _ => self.halt(HaltReason::Storage),
         }
