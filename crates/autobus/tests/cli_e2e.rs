@@ -1622,6 +1622,10 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     assert_eq!(si.epochs[0].committed_prefix, 12);
 
     // 5. autobus token create --ttl 2h --uses 3 --roles storage --json
+    //    reads registry_time_ms (50_000) once from $AB.API.INFO, adds 2h
+    //    (7_200_000 ms), and sends the exact same fixed expires_ms (7_250_000)
+    //    even across a transient NotReady retry.
+    backend.script_admin(Err(autobus_core::ingress::AdminError::NotReady));
     let tc_out = run_cli(
         &[
             "--server", &url, "--key", key, "--json", "token", "create", "--ttl", "2h", "--uses",
@@ -1638,21 +1642,41 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     );
     let tc_json: serde_json::Value = serde_json::from_slice(&tc_out.stdout).expect("token json");
     let token_str = tc_json["token"].as_str().expect("token string");
+    assert_eq!(tc_json["expires_ms"].as_u64(), Some(7_250_000));
     let parsed_token: JoinToken = token_str.parse().expect("valid JoinToken text");
     assert_eq!(parsed_token.cluster, cluster);
 
     let recorded = backend.recorded_admin_commands();
-    let last_cmd = &recorded.last().expect("recorded token create").1;
-    assert_eq!(
-        *last_cmd,
-        RegCommand::TokenCreate {
-            by: admin_seed.client_key(),
-            token: parsed_token.token,
-            secret_sha256: token_hash(&parsed_token),
-            ttl_ms: 7_200_000,
-            uses: 3,
-            roles: Roles::STORAGE,
-        }
+    let expected_cmd = RegCommand::TokenCreate {
+        by: admin_seed.client_key(),
+        token: parsed_token.token,
+        secret_sha256: token_hash(&parsed_token),
+        expires_ms: 7_250_000,
+        uses: 3,
+        roles: Roles::STORAGE,
+    };
+    let len = recorded.len();
+    assert!(len >= 2);
+    // Both the failed first attempt and the successful retry carried the exact
+    // same request and expires_ms.
+    assert_eq!(recorded[len - 2].1, expected_cmd);
+    assert_eq!(recorded[len - 1].1, expected_cmd);
+
+    // 5b. Rejected::TokenRefused on token create means expiry had already
+    //     passed: CLI says so on stderr and exits 1 (refusal, not retryable).
+    backend.script_admin(Ok(Err(Rejected::TokenRefused)));
+    let tc_expired = run_cli(
+        &[
+            "--server", &url, "--key", key, "token", "create", "--ttl", "1s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(tc_expired.status.code(), Some(1));
+    let tc_exp_err = String::from_utf8_lossy(&tc_expired.stderr);
+    assert!(
+        tc_exp_err.contains("expiry") && tc_exp_err.contains("passed"),
+        "stderr={tc_exp_err}"
     );
 
     handle.shutdown();
