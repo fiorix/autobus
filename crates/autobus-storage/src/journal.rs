@@ -260,6 +260,13 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    // Provisioning may repeat a torn first write. Even one byte of a
+    // later entry is evidence that somebody started using this store.
+    #[cfg(target_os = "linux")]
+    pub fn initial_prefix(bytes: &[u8]) -> bool {
+        frame(0, &[]).starts_with(bytes)
+    }
+
     pub fn init(d: &Device) -> io::Result<()> {
         d.write_meta(LOG, &frame(0, &[]), false)?;
         d.sync_data(LOG)?;

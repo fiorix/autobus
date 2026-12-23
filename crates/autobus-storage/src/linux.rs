@@ -1,5 +1,8 @@
 //! Linux storage and exclusive ownership of the paired directories.
 
+mod provision;
+pub use provision::ProvisionLock;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -46,6 +49,18 @@ pub struct StoreLock {
     id: [u8; 16],
 }
 
+const STORE_MAGIC: &[u8; 8] = b"ABSTORE1";
+
+// Even a short first write must match the known parts of the format,
+// including any checksum bytes that reached disk.
+fn store_id_prefix(bytes: &[u8]) -> bool {
+    if bytes.len() < STORE_MAGIC.len() {
+        return STORE_MAGIC.starts_with(bytes);
+    }
+    bytes.starts_with(STORE_MAGIC)
+        && (bytes.len() <= 32 || crc32c(&bytes[..32]).to_le_bytes().starts_with(&bytes[32..]))
+}
+
 fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)
         .and_then(|file| file.sync_all())
@@ -73,53 +88,40 @@ fn canonical(path: &Path, create: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-impl StoreLock {
+impl Pair {
     fn acquire(
         data: &Path,
-        meta: Option<&Path>,
         create: bool,
         allow: bool,
-    ) -> io::Result<Arc<Pair>> {
-        let data = canonical(data, create)?;
-        let reference = data.join("meta.ref");
-        let requested = meta.map(|p| canonical(p, create)).transpose()?;
-        let meta = if create {
-            requested.unwrap_or_else(|| data.clone())
-        } else {
-            let paired = match fs::read(&reference) {
-                Ok(raw) => canonical(Path::new(OsStr::from_bytes(&raw)), false)?,
-                Err(e) if e.kind() == ErrorKind::NotFound => data.clone(),
-                Err(e) => return Err(e).at("read", &reference),
-            };
-            if requested.as_ref().is_some_and(|p| p != &paired) {
-                return Err(invalid(format!(
-                    "metadata directory conflicts with {}",
-                    reference.display()
-                )));
-            }
-            paired
-        };
-        let mut locks = Vec::new();
-        for path in [&data, &meta] {
+        resolve_meta: impl FnOnce(&Path) -> io::Result<PathBuf>,
+    ) -> io::Result<Arc<Self>> {
+        let lock = |path: &Path| {
             if !allow && !Linux::detect_fs(path)? {
                 return Err(invalid(format!(
                     "unsupported filesystem for {}",
                     path.display()
                 )));
             }
-            locks.push(Linux::lock_dir(path)?);
-            if data == meta {
-                break;
-            }
+            Linux::lock_dir(path)
+        };
+        let data = canonical(data, create)?;
+        // A provisioning attempt may still be publishing meta.ref.
+        // Resolve the pair only after its writer has released DATA.
+        let mut locks = vec![lock(&data)?];
+        let meta = resolve_meta(&data)?;
+        if data != meta {
+            locks.push(lock(&meta)?);
         }
-        Ok(Arc::new(Pair {
+        Ok(Arc::new(Self {
             data,
             meta,
             locks,
             running: AtomicBool::new(false),
         }))
     }
+}
 
+impl StoreLock {
     /// Creates an empty store and a random store ID. The host persists
     /// that ID together with the node ID in node.json.
     pub fn create(
@@ -128,10 +130,14 @@ impl StoreLock {
         node: NodeId,
         allow_unsafe_fs: bool,
     ) -> io::Result<Self> {
-        let pair = Self::acquire(data, meta, true, allow_unsafe_fs)?;
+        let pair = Pair::acquire(data, true, allow_unsafe_fs, |data| match meta {
+            Some(path) => canonical(path, true),
+            None => Ok(data.to_path_buf()),
+        })?;
         for path in [
             pair.data.join("store.id"),
             pair.data.join("meta.ref"),
+            pair.data.join("meta.ref.tmp"),
             pair.data.join("log"),
             pair.meta.join("node.json"),
             pair.meta.join("meta.journal"),
@@ -145,24 +151,25 @@ impl StoreLock {
                 ));
             }
         }
+        if pair.data != pair.meta {
+            provision::persist_reference(&pair)?;
+        }
+        Self::initialize(pair, node)
+    }
+
+    fn initialize(pair: Arc<Pair>, node: NodeId) -> io::Result<Self> {
         let mut id = [0; 16];
         File::open("/dev/urandom")
             .at("open", Path::new("/dev/urandom"))?
             .read_exact(&mut id)
             .at("read store id from", Path::new("/dev/urandom"))?;
-        let mut bytes = b"ABSTORE1".to_vec();
+        let mut bytes = STORE_MAGIC.to_vec();
         bytes.extend_from_slice(&node.0.to_le_bytes());
         bytes.extend_from_slice(&id);
         bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
         create_file(&pair.data.join("store.id"), &bytes)?;
-        if pair.data != pair.meta {
-            create_file(
-                &pair.data.join("meta.ref"),
-                pair.meta.as_os_str().as_bytes(),
-            )?;
-        }
         let log = pair.data.join("log");
-        fs::create_dir(&log).at("create", &log)?;
+        fs::create_dir_all(&log).at("create", &log)?;
         sync_dir(&pair.data)?;
         let guard = Self { pair, node, id };
         Journal::init(&guard.device(Config::default())?)?;
@@ -172,13 +179,26 @@ impl StoreLock {
     /// Locks a previously initialized store. An omitted metadata path is
     /// resolved from DATA/meta.ref. Check identity before registry use.
     pub fn open(data: &Path, meta: Option<&Path>, allow_unsafe_fs: bool) -> io::Result<Self> {
-        let pair = Self::acquire(data, meta, false, allow_unsafe_fs)?;
+        let pair = Pair::acquire(data, false, allow_unsafe_fs, |data| {
+            let reference = data.join("meta.ref");
+            let paired = match fs::read(&reference) {
+                Ok(raw) => canonical(Path::new(OsStr::from_bytes(&raw)), false)?,
+                Err(e) if e.kind() == ErrorKind::NotFound => data.to_path_buf(),
+                Err(e) => return Err(e).at("read", &reference),
+            };
+            if let Some(path) = meta
+                && canonical(path, false)? != paired
+            {
+                return Err(invalid(format!(
+                    "metadata directory conflicts with {}",
+                    reference.display()
+                )));
+            }
+            Ok(paired)
+        })?;
         let path = pair.data.join("store.id");
         let bytes = fs::read(&path).at("read", &path)?;
-        if bytes.len() != 36
-            || &bytes[..8] != b"ABSTORE1"
-            || crc32c(&bytes[..32]).to_le_bytes() != bytes[32..]
-        {
+        if bytes.len() != 36 || !store_id_prefix(&bytes) {
             return Err(invalid(format!("invalid {}", path.display())));
         }
         let node = NodeId(u64::from_le_bytes(

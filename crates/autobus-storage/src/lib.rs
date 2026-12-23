@@ -3,7 +3,9 @@
 //! monotonic time. See [`Memory`] for deterministic scheduling and crash
 //! injection.
 //!
-//! On Linux acquire `StoreLock` before opening the registry. Match the
+//! On Linux acquire `ProvisionLock` before creating a key or joining,
+//! then turn that guard into a `StoreLock` once the node ID is known.
+//! On restart acquire `StoreLock` before opening the registry. Match the
 //! guard's node and store IDs against node.json, recover the registry,
 //! and call `start` with those expected IDs and the event loop's waker.
 //! Apply the registry through the startup report's highest slot before
@@ -161,4 +163,4 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod threaded;
 #[cfg(target_os = "linux")]
-pub use linux::StoreLock;
+pub use linux::{ProvisionLock, StoreLock};
