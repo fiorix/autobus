@@ -31,6 +31,8 @@ use bytes::Bytes;
 
 use crate::{Clock, Config, Core, ReadId, Status};
 
+mod cluster;
+
 const GENERATION: GenerationId = GenerationId([0x47; 16]);
 const NODE: NodeId = NodeId(1);
 const ADMIN: ClientKey = ClientKey([9; 32]);
