@@ -20,16 +20,21 @@ use std::time::Duration;
 use autobus_core::id::{NodeId, NodeKey, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::RegistryView;
+use autobus_core::wire::{JoinAnswer, JoinRequest};
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::client::build_tls_config;
-use crate::peer::link::{run_inbound_connection, run_probe, run_probe_only_connection};
+use crate::peer::link::{
+    run_dial_join, run_inbound_connection, run_probe, run_probe_only_connection,
+};
 use crate::peer::manager::{EventSenders, PeerRunner, PeerState};
 use crate::peer::proto::{WIRE_VERSION_MAX, WIRE_VERSION_MIN};
 
-pub use crate::peer::link::{HandshakeError, ProbeError, ProbeResult};
+pub use crate::peer::link::{
+    HandshakeError, JoinError, JoinLink, JoinOutcome, ProbeError, ProbeResult,
+};
 pub use crate::peer::manager::PeerRunner as PeerTransportRunner;
 pub use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
 pub use crate::peer::signer::{NodeSigner, verify_node_signature};
@@ -50,6 +55,9 @@ pub struct PeerLimits {
     pub max_peer_connections: usize,
     /// Upper bound for completing the 3-step peer handshake (including catch-up).
     pub handshake_timeout: Duration,
+    /// Upper bound for the seed to process a [`PeerEvent::Join`] request
+    /// (catch-up, dial-back probe, and `Admit` proposal) before dropping it.
+    pub join_timeout: Duration,
     /// Upper bound for a single outbound WebSocket write before closing the link.
     pub write_timeout: Duration,
     /// Interval between application-level keepalive pings on an active link.
@@ -83,6 +91,7 @@ impl Default for PeerLimits {
         Self {
             max_peer_connections: 256,
             handshake_timeout: Duration::from_secs(5),
+            join_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(3),
             keepalive_interval: Duration::from_secs(1),
             idle_timeout: Duration::from_secs(4),
@@ -245,6 +254,17 @@ pub enum PeerEvent {
         /// The decoded core peer message.
         message: PeerMessage,
     },
+    /// An unadmitted node proved ownership of `key` on `/_autobus/peer` and
+    /// asked to join the cluster. Delivered on [`PeerReceivers::control`];
+    /// answer via [`PeerHandle::answer_join`].
+    Join {
+        /// Connection identifier to pass to [`PeerHandle::answer_join`].
+        link: u64,
+        /// Verified Ed25519 public key of the joining node.
+        key: NodeKey,
+        /// Signed join request carrying the token secret and node metadata.
+        request: JoinRequest,
+    },
 }
 
 /// Per-class bounded event receivers so the node loop can prioritize `control`
@@ -302,10 +322,36 @@ impl PeerHandle {
         self.state.probe(url, expected_key, timeout).await
     }
 
+    /// Answers an incoming [`PeerEvent::Join`] request on `link`.
+    ///
+    /// On [`JoinAnswer::Admitted { node, .. }`], the seed sends the answer and
+    /// promotes that same connection into an authenticated `LinkClass::Bulk`
+    /// link for `PeerId { node, boot: None }` (emitting [`PeerEvent::Up`] on
+    /// [`PeerReceivers::bulk`]). On [`JoinAnswer::Refused`], the seed sends the
+    /// refusal and closes the connection.
+    pub fn answer_join(&self, link: u64, answer: JoinAnswer) -> Result<(), PeerSendError> {
+        self.state.answer_join(link, answer)
+    }
+
     /// Stops all outbound dialers and closes active peer links.
     pub fn shutdown(&self) {
         self.state.shutdown();
     }
+}
+
+/// Connects to `seed_url` (`/_autobus/peer`) with an unadmitted [`NodeSigner`],
+/// verifies the seed's cluster ID and signature, sends `request` bound to
+/// `signer`'s Ed25519 signature, receives [`JoinAnswer`], and on admission
+/// returns a live [`JoinLink`] over the exact same WebSocket connection.
+pub async fn dial_join(
+    seed_url: &str,
+    signer: &NodeSigner,
+    request: JoinRequest,
+    ca_pem: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<JoinOutcome, JoinError> {
+    let tls = build_tls_config(ca_pem).map_err(|e| JoinError::Config(e.to_string()))?;
+    run_dial_join(seed_url, signer, request, tls, timeout).await
 }
 
 /// Standalone peer probe without a running [`PeerHandle`]. Opens a fresh

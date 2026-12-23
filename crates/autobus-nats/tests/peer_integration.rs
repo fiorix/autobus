@@ -12,29 +12,32 @@ use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{
-    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey, Offset,
-    Permissions, ReplicaId, Roles, ShardId, Slot,
+    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, Member, NodeId, NodeKey,
+    Offset, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
+use autobus_core::ingress::AdminError;
 use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId, PeerMessage};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    ClusterView, FenceReceipt, NodeState, NodeView, RegistryView, SealAnswer, Settings, TailReport,
+    ClusterView, Command, FenceReceipt, Genesis, NodeState, NodeView, RegistryView, Rejected,
+    SealAnswer, Settings, TailReport,
 };
 use autobus_core::wire::{
-    Fetch, RangeCall, RangeDone, RangeReply, RegistryMessage, Reply, Request, Seal, Store,
-    StoreAnswer,
+    Fetch, JoinAnswer, JoinRefusal, JoinRequest, RangeCall, RangeDone, RangeReply, RegistryMessage,
+    Reply, Request, Seal, Store, StoreAnswer,
 };
 use autobus_nats::peer::proto::{
     ClientAuth, ClientHello, ConnectHello, HandshakeRole, PeerFrame, ServerAuthAck,
     ServerHandshakeMsg, TranscriptInput, build_link_transcript,
 };
 use autobus_nats::{
-    Client, ClientConfig, DisconnectReason, EdgeLimits, HandshakeReject, IngressHandle, NKeySeed,
-    NodeSigner, PeerAcceptor, PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits,
-    PeerReceivers, PeerSendError, ProbeError, ProbeResult, Server, ServerConfig, peer_endpoint_url,
-    peer_transport, probe_peer,
+    Client, ClientConfig, ClientError, DisconnectReason, EdgeLimits, HandshakeReject,
+    IngressHandle, JoinError, JoinOutcome, NKeySeed, NodeSigner, PeerAcceptor, PeerCatchUp,
+    PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError, ProbeError,
+    ProbeResult, Server, ServerConfig, TokenCreateRequest, dial_join, peer_endpoint_url,
+    peer_transport, probe_peer, token_hash,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -1342,62 +1345,123 @@ impl TlsProxy {
                 let stop_conn = Arc::clone(&stop_bg);
                 std::thread::spawn(move || {
                     let _ = client_tcp.set_nonblocking(false);
-                    let _ = client_tcp.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = client_tcp.set_read_timeout(Some(Duration::from_secs(2)));
                     let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
                         return;
                     };
                     if conn.complete_io(&mut client_tcp).is_err() {
                         return;
                     }
-                    let Ok(upstream) = StdTcpStream::connect(upstream_addr) else {
+                    let Ok(mut upstream) = StdTcpStream::connect(upstream_addr) else {
                         return;
                     };
-                    let _ = client_tcp.set_read_timeout(Some(Duration::from_millis(20)));
-                    let _ = upstream.set_read_timeout(Some(Duration::from_millis(20)));
-                    let mut tls_stream = rustls::StreamOwned::new(conn, client_tcp);
-                    let Ok(mut up_clone) = upstream.try_clone() else {
-                        return;
-                    };
-                    let mut buf_c = [0u8; 8192];
-                    let mut buf_u = [0u8; 8192];
+                    let _ = client_tcp.set_nodelay(true);
+                    let _ = upstream.set_nodelay(true);
+                    let _ = client_tcp.set_nonblocking(true);
+                    let _ = upstream.set_nonblocking(true);
+
+                    let mut to_upstream: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 65_536];
+                    let mut client_eof = false;
+                    let mut upstream_eof = false;
+
                     while !stop_conn.load(Ordering::Acquire) {
                         let mut progressed = false;
-                        match tls_stream.read(&mut buf_c) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if up_clone.write_all(&buf_c[..n]).is_err()
-                                    || up_clone.flush().is_err()
-                                {
+
+                        // Flush encrypted TLS records to client.
+                        while conn.wants_write() {
+                            match conn.write_tls(&mut client_tcp) {
+                                Ok(0) => {
+                                    client_eof = true;
                                     break;
                                 }
-                                progressed = true;
+                                Ok(_) => progressed = true,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
                             }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                                ) => {}
-                            Err(_) => break,
                         }
-                        match (&upstream).read(&mut buf_u) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if tls_stream.write_all(&buf_u[..n]).is_err()
-                                    || tls_stream.flush().is_err()
-                                {
+
+                        // Read TLS bytes from client.
+                        if !client_eof && to_upstream.len() < 256 * 1024 {
+                            match conn.read_tls(&mut client_tcp) {
+                                Ok(0) => client_eof = true,
+                                Ok(_) => {
+                                    progressed = true;
+                                    if conn.process_new_packets().is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Drain any decrypted plaintext (including bytes buffered
+                        // during complete_io) into `to_upstream`.
+                        while to_upstream.len() < 256 * 1024 {
+                            match conn.reader().read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    to_upstream.extend_from_slice(&buf[..n]);
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Drain decrypted bytes to upstream.
+                        while !to_upstream.is_empty() {
+                            match upstream.write(&to_upstream) {
+                                Ok(0) => return,
+                                Ok(n) => {
+                                    to_upstream.drain(..n);
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Read plaintext from upstream and encrypt into TLS buffer.
+                        if !upstream_eof {
+                            match upstream.read(&mut buf) {
+                                Ok(0) => {
+                                    upstream_eof = true;
+                                    conn.send_close_notify();
+                                    progressed = true;
+                                }
+                                Ok(n) => {
+                                    if conn.writer().write_all(&buf[..n]).is_err() {
+                                        return;
+                                    }
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => return,
+                            }
+                        }
+
+                        // Flush any newly encrypted records immediately.
+                        while conn.wants_write() {
+                            match conn.write_tls(&mut client_tcp) {
+                                Ok(0) => {
+                                    client_eof = true;
                                     break;
                                 }
-                                progressed = true;
+                                Ok(_) => progressed = true,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => return,
                             }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                                ) => {}
-                            Err(_) => break,
+                        }
+
+                        if (client_eof && to_upstream.is_empty())
+                            || (upstream_eof && !conn.wants_write())
+                        {
+                            break;
                         }
                         if !progressed {
-                            std::thread::sleep(Duration::from_millis(2));
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                 });
@@ -1589,4 +1653,365 @@ async fn wss_peer_links_and_probe_verify_custom_ca_reject_untrusted_and_answer_p
     n1.stop().await;
     n2.stop().await;
     drop(proxy2);
+}
+
+#[tokio::test]
+async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_snapshots() {
+    let seed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind seed");
+    let seed_addr = seed_listener.local_addr().expect("seed addr");
+    let seed_url = format!("ws://{seed_addr}");
+    let tls_proxy = TlsProxy::start(seed_addr);
+    let seed_wss = format!("wss://127.0.0.1:{}", tls_proxy.addr.port());
+
+    let seed_signer = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            seed_signer.node_key(),
+            seed_url.clone(),
+            NodeState::Active,
+            Some(Slot(1)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+
+    let mut seed = spawn_peer_node(
+        seed_listener,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        PeerConfig::new(
+            seed_signer,
+            view,
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(1)),
+            },
+        ),
+    )
+    .await;
+
+    // Fresh joiner key that is NOT present in seed's RegistryView.
+    let joiner_signer = NodeSigner::generate();
+    let base_req = JoinRequest {
+        cluster: CLUSTER,
+        token: TokenId([0x77; 16]),
+        secret: [0xcd; 32],
+        url: "ws://127.0.0.1:9002".into(),
+        zone: Some("z2".into()),
+        roles: Roles::ALL,
+    };
+
+    // 1. Cluster mismatch fails on the joiner BEFORE sending JoinRequest.
+    let mut wrong_cluster_req = base_req.clone();
+    wrong_cluster_req.cluster = ClusterId([0x99; 16]);
+    let wrong_err = dial_join(
+        &seed_url,
+        &joiner_signer,
+        wrong_cluster_req,
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect_err("wrong cluster must fail");
+    assert_eq!(
+        wrong_err,
+        JoinError::WrongCluster {
+            expected: ClusterId([0x99; 16]),
+            actual: CLUSTER,
+        }
+    );
+
+    // 2. Seed refusing a join request delivers JoinOutcome::Refused and closes cleanly.
+    let seed_handle_refuse = seed.peers.clone();
+    let refuse_signer = joiner_signer.clone();
+    let refuse_req = base_req.clone();
+    let refuse_task = tokio::spawn(async move {
+        dial_join(
+            &seed_url,
+            &refuse_signer,
+            refuse_req,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+    });
+    let (refuse_link, got_key, got_req) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = seed.rx.control.recv().await {
+            if let PeerEvent::Join { link, key, request } = ev {
+                return (link, key, request);
+            }
+        }
+        panic!("control closed before PeerEvent::Join");
+    })
+    .await
+    .expect("join event");
+    assert_eq!(got_key, joiner_signer.node_key());
+    assert_eq!(got_req.token, TokenId([0x77; 16]));
+    assert_eq!(got_req.secret, [0xcd; 32]);
+    seed_handle_refuse
+        .answer_join(refuse_link, JoinAnswer::Refused(JoinRefusal::Token))
+        .expect("answer refused");
+    let refused = refuse_task.await.expect("join").expect("outcome");
+    assert!(matches!(refused, JoinOutcome::Refused(JoinRefusal::Token)));
+
+    // 3. Untrusted wss:// join without custom CA fails TLS verification.
+    let untrusted = dial_join(
+        &seed_wss,
+        &joiner_signer,
+        base_req.clone(),
+        None,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect_err("untrusted wss must fail");
+    assert!(matches!(untrusted, JoinError::Transport(_)));
+
+    // 4. Seed admitting a join over wss:// with custom CA promotes the exact
+    //    same connection into LinkClass::Bulk for PeerId { node: 2, boot: None }
+    //    and exchanges a >1 MiB chunked SnapshotPart!
+    let joiner_signer_ok = joiner_signer.clone();
+    let admit_req = base_req.clone();
+    let admit_task = tokio::spawn(async move {
+        dial_join(
+            &seed_wss,
+            &joiner_signer_ok,
+            admit_req,
+            Some(TEST_CA_PEM),
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    let (admit_link, proven_key, proven_req) =
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = seed.rx.control.recv().await {
+                if let PeerEvent::Join { link, key, request } = ev {
+                    return (link, key, request);
+                }
+            }
+            panic!("control closed before PeerEvent::Join");
+        })
+        .await
+        .expect("admit join event");
+    assert_eq!(proven_key, joiner_signer.node_key());
+    assert_eq!(proven_req, base_req);
+
+    let genesis = Genesis {
+        generation: GEN,
+        voters: vec![ReplicaId(1)],
+        leader_order: vec![ReplicaId(1)],
+        max_entry_bytes: 523_264,
+        max_message_bytes: 1_047_552,
+    };
+    seed.peers
+        .answer_join(
+            admit_link,
+            JoinAnswer::Admitted {
+                node: NodeId(2),
+                replica: ReplicaId(2),
+                genesis: genesis.clone(),
+                through: Slot(10),
+            },
+        )
+        .expect("answer admitted");
+
+    // Seed sees PeerEvent::Up on Bulk with PeerId { node: 2, boot: None } and
+    // the exact same link ID.
+    let promoted_origin = wait_for_up(&mut seed.rx.bulk, NodeId(2), false).await;
+    assert_eq!(promoted_origin.class, LinkClass::Bulk);
+    assert_eq!(
+        promoted_origin.peer,
+        PeerId {
+            node: NodeId(2),
+            boot: None,
+        }
+    );
+    assert_eq!(promoted_origin.link, admit_link);
+
+    let outcome = admit_task.await.expect("join task").expect("join ok");
+    let JoinOutcome::Admitted {
+        node,
+        replica,
+        genesis: got_genesis,
+        through,
+        mut link,
+    } = outcome
+    else {
+        panic!("expected Admitted");
+    };
+    assert_eq!(node, NodeId(2));
+    assert_eq!(replica, ReplicaId(2));
+    assert_eq!(got_genesis, genesis);
+    assert_eq!(through, Slot(10));
+
+    // Exchange SnapshotRead and a >1 MiB chunked SnapshotPart on the same link.
+    let snap_read = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+        through: None,
+        at_least: Slot(10),
+        offset: 0,
+    });
+    link.send(snap_read.clone(), Duration::from_secs(3))
+        .await
+        .expect("joiner send SnapshotRead");
+    let (msg_origin, got_snap_read) = wait_for_message(&mut seed.rx.bulk).await;
+    assert_eq!(msg_origin, promoted_origin);
+    assert_eq!(got_snap_read, snap_read);
+
+    let chunked_part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+        through: Slot(10),
+        total: (3 << 19) as u64,
+        sha256: [0xaa; 32],
+        offset: 0,
+        bytes: Bytes::from(vec![0x7e; 3 << 19]),
+    });
+    seed.peers
+        .reply(promoted_origin, chunked_part.clone())
+        .expect("seed reply chunked SnapshotPart");
+    let got_part = link
+        .recv(Duration::from_secs(5))
+        .await
+        .expect("joiner recv chunked SnapshotPart");
+    assert_eq!(got_part, chunked_part);
+
+    // Sending a non-allowed_before_boot() message on the promoted pre-boot link
+    // causes the seed to close it with ProtocolError.
+    let disallowed = PeerMessage::Request(Request::Seal(Seal {
+        member: Member {
+            key: EpochKey {
+                generation: GEN,
+                shard: ShardId(1),
+                epoch: Epoch::FIRST,
+            },
+            sequencer: Incarnation {
+                generation: GEN,
+                node: NodeId(1),
+                boot_slot: Slot(1),
+            },
+            replica: Incarnation {
+                generation: GEN,
+                node: NodeId(2),
+                boot_slot: Slot(1),
+            },
+        },
+        required_slot: Slot(10),
+    }));
+    let _ = link.send(disallowed, Duration::from_secs(2)).await;
+    let down_reason = wait_for_down(&mut seed.rx.bulk, promoted_origin.link).await;
+    assert!(
+        matches!(down_reason, DisconnectReason::ProtocolError(_)),
+        "expected ProtocolError, got {down_reason:?}"
+    );
+
+    link.close().await;
+    seed.stop().await;
+    drop(tls_proxy);
+}
+
+#[tokio::test]
+async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission() {
+    let backend = StubBackend::new(CLUSTER, GEN);
+    let admin_seed = NKeySeed::generate_user();
+    let user_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(
+        user_seed.client_key(),
+        Permissions::PUBLISH.union(Permissions::READ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    // 1. Non-admin key is refused with 403 permission_denied.
+    let user_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: user_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("user connect");
+    let join_token = JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0x44; 16]),
+        secret: [0x99; 32],
+    };
+    let req = TokenCreateRequest::from_join_token(&join_token, 3_600_000, 2, Roles::ALL);
+    let denied = user_client
+        .create_token(&req)
+        .await
+        .expect_err("non-admin must fail");
+    assert!(matches!(denied, ClientError::Server(ref env) if env.error.code == 403));
+    assert!(backend.recorded_admin_commands().is_empty());
+    user_client.close().await;
+
+    // 2. Admin key succeeds; backend receives Command::TokenCreate with exact
+    //    canonical token_hash and caller key.
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+    let resp = admin_client
+        .create_token(&req)
+        .await
+        .expect("admin token create");
+    assert_eq!(resp.token_id, join_token.token.to_string());
+    assert_eq!(resp.ttl_ms, 3_600_000);
+    assert_eq!(resp.uses, 2);
+    assert_eq!(resp.roles, vec!["storage", "sequencer"]);
+
+    let log = backend.recorded_admin_commands();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].0, admin_seed.client_key());
+    assert_eq!(
+        log[0].1,
+        Command::TokenCreate {
+            by: admin_seed.client_key(),
+            token: join_token.token,
+            secret_sha256: token_hash(&join_token),
+            ttl_ms: 3_600_000,
+            uses: 2,
+            roles: Roles::ALL,
+        }
+    );
+
+    // 3. Invalid request (ttl_ms == 0) returns 400 without calling backend.
+    let mut bad_req = req.clone();
+    bad_req.ttl_ms = 0;
+    let bad = admin_client
+        .create_token(&bad_req)
+        .await
+        .expect_err("zero ttl must fail");
+    assert!(matches!(bad, ClientError::Server(ref env) if env.error.code == 400));
+
+    // 4. Backend NotReady -> retryable 503; registry NotPermitted -> 403.
+    backend.script_admin(Err(AdminError::NotReady));
+    let nr = admin_client
+        .create_token(&req)
+        .await
+        .expect_err("not ready");
+    assert!(
+        matches!(nr, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
+    );
+
+    backend.script_admin(Ok(Err(Rejected::NotPermitted)));
+    let np = admin_client.create_token(&req).await.expect_err("rejected");
+    assert!(matches!(np, ClientError::Server(ref env) if env.error.code == 403));
+
+    admin_client.close().await;
+    handle.shutdown();
+    server_task.await.expect("stopped");
 }

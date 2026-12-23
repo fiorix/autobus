@@ -17,6 +17,7 @@ use autobus_core::id::{ClientKey, Permissions};
 use autobus_core::ingress::{Backend, InvalidPublish, Publish, ReadError};
 use autobus_core::peer::FRAME_BYTES;
 use autobus_core::queue::{QueueName, QueueNameError};
+use autobus_core::registry::{Applied, Command};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::{Body, Frame, Incoming};
@@ -36,6 +37,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use crate::admin::{TokenCreateRequest, TokenCreateResponse, roles_to_strings};
 use crate::envelope::{
     ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload, invalid_publish_envelope,
 };
@@ -54,6 +56,7 @@ use crate::proto::{
 
 const API_PUB_INFO_PREFIX: &str = "$AB.API.PUB.INFO.";
 const API_READ_PREFIX: &str = "$AB.API.READ.";
+const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_PREFIX: &str = "$AB.API.";
 
 /// Grace given to the outbound WebSocket writer task to flush final `-ERR` or
@@ -1443,6 +1446,94 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: read_charge,
                 messages,
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.TOKEN.CREATE
+    if subject == API_TOKEN_CREATE {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: TokenCreateRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env =
+                    ErrorEnvelope::invalid_request(format!("invalid token create payload: {err}"));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let parsed = match req.parse_and_validate() {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let cmd = Command::TokenCreate {
+            by: caller,
+            token: parsed.token,
+            secret_sha256: parsed.secret_sha256,
+            ttl_ms: parsed.ttl_ms,
+            uses: parsed.uses,
+            roles: parsed.roles,
+        };
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let body = match backend.admin(caller, cmd).await {
+                Ok(Ok(Applied::TokenCreate)) => serde_json::to_vec(&TokenCreateResponse {
+                    token_id: parsed.token.to_string(),
+                    ttl_ms: parsed.ttl_ms,
+                    uses: parsed.uses,
+                    roles: roles_to_strings(parsed.roles),
+                })
+                .expect("TokenCreateResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for TokenCreate: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
             }
         });
         return DispatchResult::Continue;

@@ -3,6 +3,7 @@
 
 #![warn(missing_docs)]
 
+pub mod admin;
 pub mod batch;
 pub mod client;
 pub mod envelope;
@@ -14,6 +15,10 @@ pub mod proto;
 pub mod retry;
 pub mod server;
 
+pub use admin::{
+    ParsedTokenCreate, TokenCreateRequest, TokenCreateResponse, encode_lower_hex, parse_lower_hex,
+    parse_roles, roles_to_strings, token_hash,
+};
 pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
 pub use client::{Client, ClientConfig, ClientError, ClientPublish};
 pub use envelope::{
@@ -28,10 +33,10 @@ pub use headers::{
 pub use inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
 pub use nkey::{NKeyError, NKeySeed, UserPublicKey, generate_nonce, generate_token};
 pub use peer::{
-    CatchUpFuture, DisconnectReason, HandshakeError, HandshakeReject, NodeSigner, PeerAcceptor,
-    PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError,
-    PeerTransportRunner, ProbeError, ProbeResult, peer_endpoint_url, peer_transport, probe_peer,
-    verify_node_signature,
+    CatchUpFuture, DisconnectReason, HandshakeError, HandshakeReject, JoinError, JoinLink,
+    JoinOutcome, NodeSigner, PeerAcceptor, PeerCatchUp, PeerConfig, PeerEvent, PeerHandle,
+    PeerLimits, PeerReceivers, PeerSendError, PeerTransportRunner, ProbeError, ProbeResult,
+    dial_join, peer_endpoint_url, peer_transport, probe_peer, verify_node_signature,
 };
 pub use proto::{
     ClientOp, ClientParser, ConnectInfo, EdgeLimits, ProtoError, ServerOp, ServerParser,

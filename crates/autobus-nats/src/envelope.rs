@@ -6,10 +6,12 @@
 
 use autobus_core::id::Epoch;
 use autobus_core::ingress::{
-    InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest, ReadStart,
+    AdminError, InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest,
+    ReadStart,
 };
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
+use autobus_core::registry::Rejected;
 use serde::{Deserialize, Serialize};
 
 use crate::headers::parse_rfc3339_ceil_ms;
@@ -35,6 +37,8 @@ pub const ERR_CODE_PERMISSION_DENIED: u32 = 40006;
 pub const ERR_CODE_UNKNOWN_OUTCOME: u32 = 40007;
 /// Autobus error code for an unsupported API endpoint.
 pub const ERR_CODE_UNSUPPORTED: u32 = 40008;
+/// Autobus error code for a registry state or precondition conflict.
+pub const ERR_CODE_CONFLICT: u32 = 40009;
 /// Autobus error code for an unexpected internal failure.
 pub const ERR_CODE_INTERNAL: u32 = 50000;
 
@@ -137,6 +141,55 @@ impl ErrorEnvelope {
                 retryable: err.is_retryable(),
                 reason: err.reason().to_owned(),
                 required_bytes,
+            },
+        }
+    }
+
+    /// Builds an envelope from a backend [`AdminError`].
+    pub fn from_admin_error(err: AdminError) -> Self {
+        let (code, err_code, retryable, reason) = match err {
+            AdminError::NotReady => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, true, "not_ready"),
+            AdminError::NotAdmin => (403, ERR_CODE_PERMISSION_DENIED, false, "permission_denied"),
+            AdminError::TooLarge => (413, ERR_CODE_TOO_LARGE, false, "too_large"),
+            AdminError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME, false, "unknown_outcome"),
+        };
+        Self {
+            error: ErrorBody {
+                code,
+                err_code,
+                description: err.to_string(),
+                retryable,
+                reason: reason.to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds an envelope from a registry [`Rejected`] outcome.
+    pub fn from_rejected(rejected: Rejected) -> Self {
+        let (code, err_code, retryable, reason) = match rejected {
+            Rejected::NotPermitted => (403, ERR_CODE_PERMISSION_DENIED, false, "permission_denied"),
+            Rejected::Invalid => (400, ERR_CODE_INVALID_REQUEST, false, "invalid_request"),
+            Rejected::TokenRefused => (403, ERR_CODE_PERMISSION_DENIED, false, "token_refused"),
+            Rejected::RetryAfter { .. } | Rejected::NotReady { .. } => (
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                true,
+                "temporarily_unavailable",
+            ),
+            Rejected::UnknownNode | Rejected::UnknownEpoch => {
+                (404, ERR_CODE_INVALID_REQUEST, false, "not_found")
+            }
+            _ => (409, ERR_CODE_CONFLICT, false, "conflict"),
+        };
+        Self {
+            error: ErrorBody {
+                code,
+                err_code,
+                description: format!("registry rejected command: {rejected:?}"),
+                retryable,
+                reason: reason.to_owned(),
+                required_bytes: None,
             },
         }
     }

@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
+use crate::admin::{TokenCreateRequest, TokenCreateResponse};
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
 use crate::headers::encode_publish_headers;
@@ -322,6 +323,23 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<PublishInfoResponse>(&payload)
+    }
+
+    /// Creates a join token via `$AB.API.TOKEN.CREATE` (admin permission).
+    pub async fn create_token(
+        &self,
+        req: &TokenCreateRequest,
+    ) -> Result<TokenCreateResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("TokenCreateRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.TOKEN.CREATE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<TokenCreateResponse>(&payload)
     }
 
     /// Publishes one record with a reply inbox and awaits the JetStream-shaped

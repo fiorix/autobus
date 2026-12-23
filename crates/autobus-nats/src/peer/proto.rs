@@ -9,6 +9,7 @@ use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Slot};
 use autobus_core::peer::{
     ENVELOPE_RESERVE, FRAME_BYTES, LinkClass, MAX_CHUNKED, MAX_UNCHUNKED, PeerId, PeerMessage,
 };
+use autobus_core::wire::JoinRequest;
 use autobus_core::{codec_enum, codec_struct};
 use bytes::Bytes;
 
@@ -23,6 +24,8 @@ pub const LOCAL_CAPABILITIES: u64 = 0;
 const LINK_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-peer-v1\0";
 /// Domain separation tag for peer identity probe transcripts.
 const PROBE_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-probe-v1\0";
+/// Domain separation tag for pre-admission join transcripts.
+const JOIN_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-join-v1\0";
 
 /// Maximum body bytes placed inside one `ChunkStart` or `ChunkData` frame.
 /// Leaves `ENVELOPE_RESERVE` bytes for the frame envelope so every WebSocket
@@ -49,12 +52,128 @@ pub enum ConnectHello {
     /// Fresh-connection identity probe (dial-back, duplicate-boot check, or
     /// fresh TLS reachability check).
     Probe(ProbeHello),
+    /// Pre-admission join link opened by a new node to a seed.
+    Join(JoinHello),
 }
 
 codec_enum!(ConnectHello {
     0 => Link(hello),
     1 => Probe(probe),
+    2 => Join(join),
 });
+
+/// Join handshake step 1 (Joiner -> Seed): introduces an unadmitted node key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JoinHello {
+    /// Lowest wire version supported by the joiner.
+    pub min_version: u16,
+    /// Highest wire version supported by the joiner.
+    pub max_version: u16,
+    /// Joiner's Ed25519 public key (not yet pinned in the registry).
+    pub key: NodeKey,
+    /// Fresh 32-byte random nonce chosen by the joiner.
+    pub nonce: [u8; 32],
+    /// Exact URL the joiner dialed.
+    pub dialed_url: String,
+}
+
+codec_struct!(JoinHello {
+    min_version,
+    max_version,
+    key,
+    nonce,
+    dialed_url,
+});
+
+/// Join handshake step 2 (Seed -> Joiner): proves the seed's identity and
+/// cluster ID before the joiner reveals its token secret.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JoinServerHello {
+    /// Proceed with step 3 ([`JoinSubmit`]).
+    Challenge {
+        /// Negotiated wire protocol version.
+        version: u16,
+        /// Logical cluster ID of the seed.
+        cluster_id: ClusterId,
+        /// Seed's Ed25519 public key.
+        seed_key: NodeKey,
+        /// Fresh 32-byte random nonce chosen by the seed.
+        nonce: [u8; 32],
+        /// Seed's Ed25519 signature over [`build_join_challenge_transcript`].
+        signature: [u8; 64],
+    },
+    /// Reject the join handshake before token submission.
+    Reject(HandshakeReject),
+}
+
+codec_enum!(JoinServerHello {
+    0 => Challenge { version, cluster_id, seed_key, nonce, signature },
+    1 => Reject(reject),
+});
+
+/// Join handshake step 3 (Joiner -> Seed): delivers the [`JoinRequest`] bound
+/// to the joiner's Ed25519 signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JoinSubmit {
+    /// Token secret and advertised node metadata.
+    pub request: JoinRequest,
+    /// Joiner's Ed25519 signature over [`build_join_submit_transcript`].
+    pub signature: [u8; 64],
+}
+
+codec_struct!(JoinSubmit { request, signature });
+
+/// Builds the canonical transcript signed by the seed in [`JoinServerHello::Challenge`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_join_challenge_transcript(
+    cluster_id: ClusterId,
+    version: u16,
+    joiner_key: NodeKey,
+    seed_key: NodeKey,
+    joiner_nonce: &[u8; 32],
+    seed_nonce: &[u8; 32],
+    dialed_url: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(192 + dialed_url.len());
+    out.extend_from_slice(JOIN_TRANSCRIPT_DOMAIN);
+    cluster_id.encode(&mut out);
+    version.encode(&mut out);
+    joiner_key.encode(&mut out);
+    seed_key.encode(&mut out);
+    joiner_nonce.encode(&mut out);
+    seed_nonce.encode(&mut out);
+    dialed_url.to_owned().encode(&mut out);
+    (HandshakeRole::Acceptor as u8).encode(&mut out);
+    out
+}
+
+/// Builds the canonical transcript signed by the joiner in [`JoinSubmit`],
+/// cryptographically binding `request` to the joiner's key and both nonces.
+#[allow(clippy::too_many_arguments)]
+pub fn build_join_submit_transcript(
+    cluster_id: ClusterId,
+    version: u16,
+    joiner_key: NodeKey,
+    seed_key: NodeKey,
+    joiner_nonce: &[u8; 32],
+    seed_nonce: &[u8; 32],
+    dialed_url: &str,
+    request: &JoinRequest,
+) -> Vec<u8> {
+    let req_bytes = request.to_bytes();
+    let mut out = Vec::with_capacity(192 + dialed_url.len() + req_bytes.len());
+    out.extend_from_slice(JOIN_TRANSCRIPT_DOMAIN);
+    cluster_id.encode(&mut out);
+    version.encode(&mut out);
+    joiner_key.encode(&mut out);
+    seed_key.encode(&mut out);
+    joiner_nonce.encode(&mut out);
+    seed_nonce.encode(&mut out);
+    dialed_url.to_owned().encode(&mut out);
+    out.extend_from_slice(&req_bytes);
+    (HandshakeRole::Dialer as u8).encode(&mut out);
+    out
+}
 
 /// Identity probe challenge sent on `/_autobus/peer`.
 #[derive(Clone, Debug, Eq, PartialEq)]

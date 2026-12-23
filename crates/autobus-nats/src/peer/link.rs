@@ -7,23 +7,29 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{NodeId, NodeKey, Slot};
+use autobus_core::id::{ClusterId, NodeId, NodeKey, ReplicaId, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
-use autobus_core::registry::{NodeState, RegistryView};
+use autobus_core::registry::{Genesis, NodeState, RegistryView};
+use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use tokio::sync::{mpsc, watch};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 
 use crate::peer::manager::PeerState;
 use crate::peer::proto::{
     ClientAuth, ClientHello, ConnectHello, DecodedFrame, FrameDecoder, HandshakeReject,
-    HandshakeRole, LOCAL_CAPABILITIES, PeerFrame, ProbeHello, ProbeReply, ServerAuthAck,
-    ServerHandshakeMsg, ServerHello, TranscriptInput, build_link_transcript,
-    build_probe_transcript, encode_message_frames, negotiate_version, peer_endpoint_url,
+    HandshakeRole, JoinHello, JoinServerHello, JoinSubmit, LOCAL_CAPABILITIES, PeerFrame,
+    ProbeHello, ProbeReply, ServerAuthAck, ServerHandshakeMsg, ServerHello, TranscriptInput,
+    WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_join_challenge_transcript,
+    build_join_submit_transcript, build_link_transcript, build_probe_transcript,
+    encode_message_frames, negotiate_version, peer_endpoint_url,
 };
 use crate::peer::signer::{NodeSigner, verify_node_signature};
 use crate::peer::{DisconnectReason, PeerEvent, PeerSendError};
@@ -436,8 +442,504 @@ where
     send_binary_frame(ws_tx, reply.to_bytes(), deadline).await
 }
 
-/// Runs an accepted `/_autobus/peer` WebSocket connection through either a
-/// `Probe` response or the 3-step link handshake and active message loop.
+/// Failure during a join handshake or post-admission message exchange on a
+/// [`JoinLink`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JoinError {
+    /// Invalid seed URL or TLS CA configuration.
+    Config(String),
+    /// Handshake, admission, or message I/O exceeded `timeout`.
+    Timeout,
+    /// Seed belongs to a different cluster than the join token named.
+    WrongCluster {
+        /// Cluster ID from the join token.
+        expected: ClusterId,
+        /// Cluster ID reported by the seed.
+        actual: ClusterId,
+    },
+    /// Seed explicitly rejected the join handshake.
+    Rejected(HandshakeReject),
+    /// Seed's Ed25519 challenge signature did not verify.
+    BadSignature,
+    /// Transport, TLS verification, or WebSocket error.
+    Transport(String),
+    /// Malformed frame or protocol violation.
+    Protocol(String),
+    /// Encoded [`PeerMessage`] exceeded [`LinkClass::Bulk`] size limit.
+    TooLarge {
+        /// Encoded message length in bytes.
+        len: usize,
+        /// Maximum allowed message length.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(msg) => write!(f, "join config error: {msg}"),
+            Self::Timeout => f.write_str("join operation timed out"),
+            Self::WrongCluster { expected, actual } => {
+                write!(
+                    f,
+                    "seed cluster mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::Rejected(r) => write!(f, "seed rejected join handshake: {r}"),
+            Self::BadSignature => f.write_str("seed signature verification failed"),
+            Self::Transport(msg) => write!(f, "join transport error: {msg}"),
+            Self::Protocol(msg) => write!(f, "join protocol error: {msg}"),
+            Self::TooLarge { len, limit } => {
+                write!(f, "join message {len} bytes exceeds limit {limit}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JoinError {}
+
+/// Active post-admission connection on the joiner side, carrying chunked
+/// [`LinkClass::Bulk`] [`PeerMessage`] frames over the exact WebSocket used for
+/// admission (for example, to pull the initial registry snapshot).
+pub struct JoinLink {
+    inner: Box<JoinLinkInner>,
+}
+
+struct JoinLinkInner {
+    ws_tx: futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+    ws_rx: futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    decoder: FrameDecoder,
+    next_stream_id: u32,
+}
+
+impl fmt::Debug for JoinLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JoinLink(..)")
+    }
+}
+
+impl JoinLink {
+    /// Sends one [`PeerMessage`] over the admitted join connection, chunking
+    /// up to `MAX_CHUNKED` across `<= FRAME_BYTES` binary WebSocket frames.
+    pub async fn send(&mut self, message: PeerMessage, timeout: Duration) -> Result<(), JoinError> {
+        let frames =
+            encode_message_frames(LinkClass::Bulk, &message, &mut self.inner.next_stream_id)
+                .map_err(|e| JoinError::TooLarge {
+                    len: e.len,
+                    limit: e.limit,
+                })?;
+        let deadline = Instant::now() + timeout;
+        for frame in frames {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(JoinError::Timeout);
+            }
+            tokio::time::timeout(rem, self.inner.ws_tx.send(Message::Binary(frame)))
+                .await
+                .map_err(|_| JoinError::Timeout)?
+                .map_err(|e| JoinError::Transport(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Receives the next [`PeerMessage`] from the seed on the admitted join
+    /// connection, answering keepalive pings transparently.
+    pub async fn recv(&mut self, timeout: Duration) -> Result<PeerMessage, JoinError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(JoinError::Timeout);
+            }
+            let item = tokio::time::timeout(rem, self.inner.ws_rx.next())
+                .await
+                .map_err(|_| JoinError::Timeout)?;
+            let Some(frame_res) = item else {
+                return Err(JoinError::Transport("join link closed".into()));
+            };
+            let frame = frame_res.map_err(|e| JoinError::Transport(e.to_string()))?;
+            match frame {
+                Message::Binary(data) => match self.inner.decoder.feed(&data) {
+                    Ok(DecodedFrame::Message(msg)) => return Ok(msg),
+                    Ok(DecodedFrame::Partial) | Ok(DecodedFrame::Pong(_)) => {}
+                    Ok(DecodedFrame::Ping(seq)) => {
+                        let pong = Bytes::from(PeerFrame::Pong { seq }.to_bytes());
+                        let _ = tokio::time::timeout(
+                            WRITER_FLUSH_GRACE,
+                            self.inner.ws_tx.send(Message::Binary(pong)),
+                        )
+                        .await;
+                    }
+                    Err(err) => return Err(JoinError::Protocol(err.to_string())),
+                },
+                Message::Ping(data) => {
+                    let _ = tokio::time::timeout(
+                        WRITER_FLUSH_GRACE,
+                        self.inner.ws_tx.send(Message::Pong(data)),
+                    )
+                    .await;
+                }
+                Message::Pong(_) => {}
+                Message::Close(_) => {
+                    return Err(JoinError::Transport("seed closed join link".into()));
+                }
+                Message::Text(_) | Message::Frame(_) => {
+                    return Err(JoinError::Protocol(
+                        "non-binary WebSocket frame on join link".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Gracefully closes the join WebSocket connection.
+    pub async fn close(mut self) {
+        let _ = tokio::time::timeout(
+            WRITER_FLUSH_GRACE,
+            self.inner.ws_tx.send(Message::Close(None)),
+        )
+        .await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, self.inner.ws_tx.close()).await;
+    }
+}
+
+/// Result of dialing a seed on `/_autobus/peer` for admission.
+#[derive(Debug)]
+pub enum JoinOutcome {
+    /// The seed admitted this node. `link` stays open as a bulk-framed
+    /// [`PeerMessage`] connection to pull the initial registry snapshot.
+    Admitted {
+        /// Permanent node ID allocated by the registry.
+        node: NodeId,
+        /// Consensus member ID allocated by the registry.
+        replica: ReplicaId,
+        /// Consensus genesis configuration of the active generation.
+        genesis: Genesis,
+        /// Registry slot that recorded admission.
+        through: Slot,
+        /// Live connection over which the joiner pulls its snapshot.
+        link: JoinLink,
+    },
+    /// The seed refused admission.
+    Refused(JoinRefusal),
+}
+
+pub(crate) async fn run_dial_join(
+    seed_url: &str,
+    signer: &NodeSigner,
+    request: JoinRequest,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> Result<JoinOutcome, JoinError> {
+    let ws_url = peer_endpoint_url(seed_url).map_err(JoinError::Config)?;
+    let deadline = Instant::now() + timeout;
+
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(FRAME_BYTES);
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(JoinError::Timeout);
+    }
+    let (ws, _) = tokio::time::timeout(
+        rem,
+        connect_async_tls_with_config(
+            &ws_url,
+            Some(ws_cfg),
+            true,
+            Some(Connector::Rustls(tls_config)),
+        ),
+    )
+    .await
+    .map_err(|_| JoinError::Timeout)?
+    .map_err(|e| JoinError::Transport(e.to_string()))?;
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let joiner_nonce = random_nonce_32().map_err(|e| JoinError::Transport(e.to_string()))?;
+    let joiner_key = signer.node_key();
+    let hello = ConnectHello::Join(JoinHello {
+        min_version: WIRE_VERSION_MIN,
+        max_version: WIRE_VERSION_MAX,
+        key: joiner_key,
+        nonce: joiner_nonce,
+        dialed_url: ws_url.clone(),
+    });
+    send_binary_frame(&mut ws_tx, hello.to_bytes(), deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+
+    let raw_challenge = recv_binary_frame(&mut ws_rx, deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+    let (version, cluster_id, seed_key, seed_nonce) =
+        match JoinServerHello::from_slice(&raw_challenge) {
+            Ok(JoinServerHello::Challenge {
+                version,
+                cluster_id,
+                seed_key,
+                nonce,
+                signature,
+            }) => {
+                if cluster_id != request.cluster {
+                    let _ =
+                        tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None)))
+                            .await;
+                    return Err(JoinError::WrongCluster {
+                        expected: request.cluster,
+                        actual: cluster_id,
+                    });
+                }
+                let transcript = build_join_challenge_transcript(
+                    cluster_id,
+                    version,
+                    joiner_key,
+                    seed_key,
+                    &joiner_nonce,
+                    &nonce,
+                    &ws_url,
+                );
+                if verify_node_signature(seed_key, &transcript, &signature).is_err() {
+                    return Err(JoinError::BadSignature);
+                }
+                (version, cluster_id, seed_key, nonce)
+            }
+            Ok(JoinServerHello::Reject(reason)) => return Err(JoinError::Rejected(reason)),
+            Err(err) => return Err(JoinError::Protocol(err.to_string())),
+        };
+
+    let submit_transcript = build_join_submit_transcript(
+        cluster_id,
+        version,
+        joiner_key,
+        seed_key,
+        &joiner_nonce,
+        &seed_nonce,
+        &ws_url,
+        &request,
+    );
+    let submit_sig = signer
+        .sign(&submit_transcript)
+        .map_err(|e| JoinError::Transport(e.to_string()))?;
+    let submit = JoinSubmit {
+        request,
+        signature: submit_sig,
+    };
+    send_binary_frame(&mut ws_tx, submit.to_bytes(), deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+
+    let raw_answer = recv_binary_frame(&mut ws_rx, deadline)
+        .await
+        .map_err(map_handshake_to_join_err)?;
+    let answer = JoinAnswer::from_slice(&raw_answer)
+        .map_err(|e| JoinError::Protocol(format!("invalid JoinAnswer: {e}")))?;
+
+    match answer {
+        JoinAnswer::Admitted {
+            node,
+            replica,
+            genesis,
+            through,
+        } => Ok(JoinOutcome::Admitted {
+            node,
+            replica,
+            genesis,
+            through,
+            link: JoinLink {
+                inner: Box::new(JoinLinkInner {
+                    ws_tx,
+                    ws_rx,
+                    decoder: FrameDecoder::new(LinkClass::Bulk),
+                    next_stream_id: 1,
+                }),
+            },
+        }),
+        JoinAnswer::Refused(refusal) => {
+            let _ =
+                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            Ok(JoinOutcome::Refused(refusal))
+        }
+    }
+}
+
+fn map_handshake_to_join_err(err: HandshakeError) -> JoinError {
+    match err {
+        HandshakeError::Timeout => JoinError::Timeout,
+        HandshakeError::Transport(msg) => JoinError::Transport(msg),
+        HandshakeError::Rejected(r) | HandshakeError::LocalReject(r) => JoinError::Rejected(r),
+    }
+}
+
+async fn run_inbound_join<Tx, Rx>(
+    mut ws_tx: Tx,
+    mut ws_rx: Rx,
+    state: Arc<PeerState>,
+    hello: JoinHello,
+    handshake_deadline: Instant,
+) where
+    Tx: Sink<Message, Error = WsError> + Send + Unpin + 'static,
+    Rx: Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    let Some(version) = negotiate_version(
+        state.min_version,
+        state.max_version,
+        hello.min_version,
+        hello.max_version,
+    ) else {
+        let reject = HandshakeReject::IncompatibleVersion {
+            local_min: state.min_version,
+            local_max: state.max_version,
+        };
+        let _ = send_binary_frame(
+            &mut ws_tx,
+            JoinServerHello::Reject(reject).to_bytes(),
+            handshake_deadline,
+        )
+        .await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        return;
+    };
+
+    let (view, _) = state.snapshot();
+    let cluster_id = view.cluster.cluster_id;
+    let seed_key = state.signer.node_key();
+    let Ok(seed_nonce) = random_nonce_32() else {
+        return;
+    };
+    let challenge_transcript = build_join_challenge_transcript(
+        cluster_id,
+        version,
+        hello.key,
+        seed_key,
+        &hello.nonce,
+        &seed_nonce,
+        &hello.dialed_url,
+    );
+    let Ok(seed_sig) = state.signer.sign(&challenge_transcript) else {
+        return;
+    };
+    let challenge = JoinServerHello::Challenge {
+        version,
+        cluster_id,
+        seed_key,
+        nonce: seed_nonce,
+        signature: seed_sig,
+    };
+    if send_binary_frame(&mut ws_tx, challenge.to_bytes(), handshake_deadline)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let Ok(raw_submit) = recv_binary_frame(&mut ws_rx, handshake_deadline).await else {
+        return;
+    };
+    let Ok(submit) = JoinSubmit::from_slice(&raw_submit) else {
+        return;
+    };
+    let submit_transcript = build_join_submit_transcript(
+        cluster_id,
+        version,
+        hello.key,
+        seed_key,
+        &hello.nonce,
+        &seed_nonce,
+        &hello.dialed_url,
+        &submit.request,
+    );
+    if verify_node_signature(hello.key, &submit_transcript, &submit.signature).is_err() {
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        return;
+    }
+
+    let link_id = state.next_link_id();
+    let (answer_tx, answer_rx) = oneshot::channel::<JoinAnswer>();
+    if !state.register_pending_join(link_id, answer_tx) {
+        return;
+    }
+
+    let control_tx = state.event_sender(LinkClass::Control);
+    if control_tx
+        .send(PeerEvent::Join {
+            link: link_id,
+            key: hello.key,
+            request: submit.request,
+        })
+        .await
+        .is_err()
+    {
+        state.remove_pending_join(link_id);
+        return;
+    }
+
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let join_deadline = tokio::time::sleep(state.limits.join_timeout);
+    tokio::pin!(join_deadline);
+
+    let answer = tokio::select! {
+        res = answer_rx => match res {
+            Ok(ans) => ans,
+            Err(_) => {
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+                return;
+            }
+        },
+        _ = &mut join_deadline => {
+            state.remove_pending_join(link_id);
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+        _ = shutdown_rx.changed() => {
+            state.remove_pending_join(link_id);
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+        frame = ws_rx.next() => {
+            let _ = frame;
+            state.remove_pending_join(link_id);
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+    };
+
+    let write_deadline = Instant::now() + state.limits.write_timeout;
+    if send_binary_frame(&mut ws_tx, answer.to_bytes(), write_deadline)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    match answer {
+        JoinAnswer::Admitted { node, .. } => {
+            let origin = Origin {
+                peer: PeerId { node, boot: None },
+                class: LinkClass::Bulk,
+                dialed: false,
+                link: link_id,
+            };
+            run_active_link(ws_tx, ws_rx, state, origin).await;
+        }
+        JoinAnswer::Refused(_) => {
+            let _ =
+                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        }
+    }
+}
+
+/// Runs an accepted `/_autobus/peer` WebSocket connection through a `Probe`
+/// response, a `Join` admission link, or the 3-step link handshake and active
+/// message loop.
 pub(crate) async fn run_inbound_connection<S>(ws: S, state: Arc<PeerState>)
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
@@ -462,6 +964,10 @@ where
             let _ =
                 tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
             let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+        Ok(ConnectHello::Join(join_hello)) => {
+            run_inbound_join(ws_tx, ws_rx, state, join_hello, deadline).await;
             return;
         }
         Ok(ConnectHello::Link(hello)) => hello,

@@ -1,6 +1,7 @@
 //! The `autobus` binary: the node (`init`, `run`) and client commands
 //! (`pub`, `read`).
 
+mod cmd_admin;
 mod cmd_node;
 mod cmd_pub;
 mod cmd_read;
@@ -95,6 +96,8 @@ enum Commands {
     Pub(cmd_pub::PubArgs),
     /// Read records and gaps from a queue using verified batches.
     Read(cmd_read::ReadArgs),
+    /// Manage cluster join tokens.
+    Token(cmd_admin::TokenArgs),
 }
 
 /// Builds a [`ClientConfig`] from global CLI flags and environment variables.
@@ -181,6 +184,7 @@ fn main() -> ExitCode {
             Commands::Run(args) => cmd_node::run(args).await,
             Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
             Commands::Read(args) => cmd_read::run(&cli.global, args).await,
+            Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
         }
     });
     ExitCode::from(code)

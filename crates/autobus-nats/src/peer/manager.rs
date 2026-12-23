@@ -8,7 +8,8 @@ use std::time::Duration;
 use autobus_core::id::{NodeId, NodeKey, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{NodeState, RegistryView};
-use tokio::sync::{mpsc, watch};
+use autobus_core::wire::JoinAnswer;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
@@ -56,6 +57,7 @@ pub(crate) struct PeerState {
     topology_seq: AtomicU64,
     topology_tx: watch::Sender<u64>,
     links: Mutex<ActiveLinks>,
+    pending_joins: Mutex<HashMap<u64, oneshot::Sender<JoinAnswer>>>,
     events: EventSenders,
     tls_config: Result<Arc<rustls::ClientConfig>, String>,
     dial_bulk: bool,
@@ -84,11 +86,46 @@ impl PeerState {
             topology_seq: AtomicU64::new(0),
             topology_tx,
             links: Mutex::new(ActiveLinks::default()),
+            pending_joins: Mutex::new(HashMap::new()),
             events,
             tls_config,
             dial_bulk,
         });
         (state, topology_rx, shutdown_rx)
+    }
+
+    pub(crate) fn register_pending_join(&self, link: u64, tx: oneshot::Sender<JoinAnswer>) -> bool {
+        if self.is_shutting_down() {
+            return false;
+        }
+        let mut pending = self
+            .pending_joins
+            .lock()
+            .expect("pending_joins lock poisoned");
+        if self.is_shutting_down() {
+            return false;
+        }
+        pending.insert(link, tx);
+        true
+    }
+
+    pub(crate) fn remove_pending_join(&self, link: u64) {
+        self.pending_joins
+            .lock()
+            .expect("pending_joins lock poisoned")
+            .remove(&link);
+    }
+
+    pub(crate) fn answer_join(&self, link: u64, answer: JoinAnswer) -> Result<(), PeerSendError> {
+        let sender = self
+            .pending_joins
+            .lock()
+            .expect("pending_joins lock poisoned")
+            .remove(&link);
+        match sender {
+            Some(tx) => tx.send(answer).map_err(|_| PeerSendError::Disconnected),
+            None => Err(PeerSendError::Disconnected),
+        }
     }
 
     pub(crate) fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
@@ -293,6 +330,10 @@ impl PeerState {
     pub(crate) fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
+        self.pending_joins
+            .lock()
+            .expect("pending_joins lock poisoned")
+            .clear();
         let links = self.links.lock().expect("peer links lock poisoned");
         for reg in links.by_link_id.values() {
             let _ = reg.close_tx.send(Some(DisconnectReason::Shutdown));
