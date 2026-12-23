@@ -8,6 +8,7 @@
 //! harness.
 
 pub mod coordinator;
+pub mod reader;
 pub mod replica;
 pub mod sequencer;
 
