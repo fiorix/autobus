@@ -149,6 +149,8 @@ struct Cluster {
     link_seq: u64,
     // Pairs that cannot reach each other.
     cut: BTreeSet<(u64, u64)>,
+    // Links whose queue is full: they take nothing and stay up.
+    full: BTreeSet<(u64, u64, LinkClass)>,
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
@@ -202,6 +204,7 @@ impl Cluster {
             links: BTreeMap::new(),
             link_seq: 0,
             cut: BTreeSet::new(),
+            full: BTreeSet::new(),
             token: 0,
             carried: Vec::new(),
         };
@@ -273,7 +276,10 @@ impl Cluster {
         match outbound {
             Outbound::To { to, class, .. } => {
                 let to = to.0;
-                if self.cut.contains(&(from, to)) || !self.running(to) {
+                if self.cut.contains(&(from, to))
+                    || self.full.contains(&(from, to, class))
+                    || !self.running(to)
+                {
                     self.core(from).send_failed(outbound);
                     return;
                 }
@@ -844,6 +850,95 @@ fn a_commit_lost_with_its_link_is_sent_again_when_the_link_is_back() {
     cluster.heal(sequencer, member);
     cluster.settle();
     assert_eq!(cluster.read(member, "orders"), ["1:1"]);
+}
+
+#[test]
+fn a_commit_that_a_full_queue_refused_is_sent_again() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // The sequencer says what committed a moment after, and the queue of
+    // its link to this member is full just then. The link stays up, so
+    // nothing ever reports it as back.
+    cluster.full.insert((sequencer, member, LinkClass::Data));
+    cluster.pass(25);
+    assert!(cluster.read(member, "orders").is_empty());
+    // The queue drains. Nothing else is published, and the member learns
+    // the commit all the same.
+    cluster.full.clear();
+    cluster.pass(25);
+    assert_eq!(cluster.read(member, "orders"), ["1:1"]);
+}
+
+#[test]
+fn a_publish_that_used_up_its_time_in_this_nodes_queue_is_refused() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    cluster
+        .publish(ingress, "orders", None)
+        .expect("acknowledged");
+    let origin = link_of(&cluster, sequencer, ingress, LinkClass::Data, false);
+    let handed = |id, budget_ms| {
+        PeerMessage::Forward(Forward {
+            id,
+            publish: Publish {
+                queue: queue("orders"),
+                msg_id: None,
+                headers: Bytes::new(),
+                payload: Bytes::from_static(b"late"),
+                expected_generation: None,
+                min_dedup_ms: None,
+            },
+            budget_ms,
+        })
+    };
+    let outcome = |outbound: &[Outbound], wanted: u64| {
+        outbound.iter().find_map(|outbound| match outbound {
+            Outbound::Reply {
+                message: PeerMessage::Forwarded(Forwarded { id, result }),
+                ..
+            } if *id == wanted => Some(*result),
+            _ => None,
+        })
+    };
+    // It had 50 ms left when it arrived and sat in this node's queue for
+    // 60. No position is assigned and nothing is stored.
+    cluster.core(sequencer).peer_after(
+        origin,
+        handed(901, 50),
+        std::time::Duration::from_millis(60),
+    );
+    let said = cluster.core(sequencer).take_outbound();
+    assert_eq!(
+        outcome(&said, 901),
+        Some(Err(PublishError::CapacityExhausted))
+    );
+    assert!(
+        !said.iter().any(|outbound| matches!(
+            outbound,
+            Outbound::To {
+                message: PeerMessage::Request(Request::Store(_)),
+                ..
+            }
+        )),
+        "{said:?}"
+    );
+    // One that waited less than it had left is sequenced.
+    cluster.core(sequencer).peer_after(
+        origin,
+        handed(902, 50),
+        std::time::Duration::from_millis(10),
+    );
+    let said = cluster.core(sequencer).take_outbound();
+    assert!(said.iter().any(|outbound| matches!(
+        outbound,
+        Outbound::To {
+            message: PeerMessage::Request(Request::Store(_)),
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -1510,8 +1605,9 @@ mod hosts {
     use super::*;
     use crate::host::{Handle, Host, LinkEvent, LinkEvents, Links, SystemClock, Wakeup};
 
-    #[derive(Default)]
     struct Wire {
+        // One clock for every loop of the test, as one machine has.
+        clock: SystemClock,
         queues: BTreeMap<(u64, LinkClass), mpsc::Sender<LinkEvent>>,
         // What each node last said of itself.
         peers: BTreeMap<u64, PeerId>,
@@ -1543,9 +1639,10 @@ mod hosts {
                 dialed: false,
                 link,
             };
+            let now = wire.clock.now();
             wire.queues
                 .get(&(to.0, class))?
-                .try_send(LinkEvent::Message(arrives, message))
+                .try_send(LinkEvent::Message(arrives, message, now))
                 .ok()?;
             Some(Origin {
                 peer: other,
@@ -1574,7 +1671,7 @@ mod hosts {
                 dialed: true,
                 link: origin.link,
             };
-            let _ = queue.try_send(LinkEvent::Message(arrives, message));
+            let _ = queue.try_send(LinkEvent::Message(arrives, message, wire.clock.now()));
         }
 
         fn update(&self, _: Arc<RegistryView>, local: PeerId) {
@@ -1610,7 +1707,7 @@ mod hosts {
             admission_budget_ms: 1_000,
             shutdown_seal_grace_ms: 5_000,
         };
-        let clock = SystemClock::start();
+        let clock = wire.lock().expect("the wire").clock;
         let core = Core::new(config, store, voice, clock);
         let info = ServerInfo {
             server_id: format!("node-{node}"),
@@ -1723,6 +1820,79 @@ mod hosts {
         Host::new(core, Wakeup::default(), clock, info, advertise)
     }
 
+    // Links that take nothing.
+    struct Deaf;
+
+    impl Links for Deaf {
+        fn send(&self, _: NodeId, _: LinkClass, _: PeerMessage) -> Option<Origin> {
+            None
+        }
+
+        fn reply(&self, _: Origin, _: PeerMessage) {}
+
+        fn update(&self, _: Arc<RegistryView>, _: PeerId) {}
+
+        fn registry(&self, _: Origin, _: RegistryMessage) {}
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_control_events_does_not_keep_a_client_waiting() {
+        let local = tokio::task::LocalSet::new();
+        let done =
+            local.run_until(async {
+                let (host, handle) = solo(|_| Vec::new());
+                let (control, control_events) = mpsc::channel(1_024);
+                let (_data, data_events) = mpsc::channel(1);
+                let (_bulk, bulk_events) = mpsc::channel(1);
+                let host = host.with_links(
+                    Box::new(Deaf),
+                    LinkEvents {
+                        control: control_events,
+                        data: data_events,
+                        bulk: bulk_events,
+                    },
+                );
+                // Somebody keeps the control queue full for as long as the
+                // test runs.
+                let origin = Origin {
+                    peer: PeerId {
+                        node: NodeId(2),
+                        boot: Some(Slot(9)),
+                    },
+                    class: LinkClass::Control,
+                    dialed: false,
+                    link: 77,
+                };
+                // From a thread of its own: a task of this one would only run
+                // when the loop waits, and could not keep the queue full while
+                // the loop is at work.
+                let flood = std::thread::spawn(move || {
+                    while control.blocking_send(LinkEvent::Up(origin)).is_ok() {}
+                });
+                tokio::task::spawn_local(async move {
+                    let _ = host.run().await;
+                });
+                // A client's publish is served all the same.
+                loop {
+                    match handle.publish(message("through the flood")).await {
+                        Ok(_) => break,
+                        Err(error) => {
+                            assert!(error.is_retryable(), "{error:?}");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+                handle.stop();
+                flood
+            });
+        let flood = tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the publish is served while control events keep coming");
+        // The loop has ended and dropped its queue, which ends the flood.
+        local.await;
+        let _ = flood.join();
+    }
+
     #[tokio::test]
     async fn a_call_taken_from_the_queue_after_a_stop_is_refused() {
         use std::sync::OnceLock;
@@ -1800,7 +1970,13 @@ mod hosts {
             for node in 1..=3 {
                 cluster.stop(node);
             }
-            let wire = Arc::new(Mutex::new(Wire::default()));
+            let wire = Arc::new(Mutex::new(Wire {
+                clock: SystemClock::start(),
+                queues: BTreeMap::new(),
+                peers: BTreeMap::new(),
+                links: BTreeMap::new(),
+                link_seq: 0,
+            }));
             let handles: Vec<Handle> = (1..=3).map(|node| start(&cluster, &wire, node)).collect();
             // One publish through each node, as soon as the shard has an
             // epoch on the three of them.

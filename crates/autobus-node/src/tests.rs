@@ -204,6 +204,8 @@ struct Stepped {
     shutdown: Option<Ticket>,
     // How often a shutdown was accepted.
     shutdowns: u32,
+    // How often a read was asked for.
+    reads: u32,
 }
 
 impl Stepped {
@@ -217,6 +219,7 @@ impl Stepped {
             busy_at_shutdown: false,
             shutdown: None,
             shutdowns: 0,
+            reads: 0,
         }
     }
 }
@@ -230,6 +233,9 @@ impl LocalStore for Stepped {
         let closing = matches!(op, StoreOp::Shutdown);
         if closing && self.busy_at_shutdown {
             return Err(StoreError::Busy);
+        }
+        if matches!(op, StoreOp::Read(_)) {
+            self.reads += 1;
         }
         let started = self.store.submit(op, now)?;
         if closing {
@@ -315,6 +321,8 @@ struct Machine {
     core: Option<Core<Stepped, Handle, TestClock>>,
     starts: u8,
     clock: TestClock,
+    // How many message IDs a sequencer of the next start may hold.
+    max_ids: usize,
 }
 
 impl Machine {
@@ -360,6 +368,7 @@ impl Machine {
             core: None,
             starts: 0,
             clock: TestClock::default(),
+            max_ids: Limits::default().max_ids,
         }
     }
 
@@ -386,7 +395,10 @@ impl Machine {
             nonce: [self.starts; 16],
             binary_version: "0.1.0".to_owned(),
             max_cluster_version: 1,
-            limits: Limits::default(),
+            limits: Limits {
+                max_ids: self.max_ids,
+                ..Limits::default()
+            },
             admission_budget_ms: 100,
             shutdown_seal_grace_ms: 5_000,
         };
@@ -702,6 +714,31 @@ fn message_ids_are_known_again_after_a_clean_restart() {
     assert_eq!(machine.publish(5, "orders", Some("n")), Ok((2, 1, true)));
     let batch = machine.read("orders", 0).expect("a batch");
     assert_eq!(delivered(&batch), ["1:1", "2:1"]);
+}
+
+#[test]
+fn a_scan_that_came_to_nothing_is_not_read_again() {
+    let mut machine = Machine::init();
+    for (token, id) in [(1, "a"), (2, "b"), (3, "c")] {
+        machine
+            .publish(token, "orders", Some(id))
+            .expect("acknowledged");
+    }
+    machine.stop();
+    // The next sequencer may hold two IDs, and history holds three: the
+    // scan cannot be loaded, and the sequencer waits out its window.
+    machine.max_ids = 2;
+    machine.start();
+    let info = machine.core().publish_info(&queue("orders")).expect("info");
+    assert!(info.ready && !info.id_ready);
+    let reads = machine.store().reads;
+    assert!(reads > 0, "the history was read once");
+    // Registry time moves on, tick after tick. Each is a new view, and
+    // none of them changes the history the scan failed on.
+    for _ in 0..5 {
+        machine.pass(1_000);
+    }
+    assert_eq!(machine.store().reads, reads);
 }
 
 #[test]
