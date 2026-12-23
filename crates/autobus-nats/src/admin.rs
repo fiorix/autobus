@@ -70,8 +70,8 @@ pub struct TokenCreateRequest {
     pub token_id: String,
     /// SHA-256 digest of the token secret (64 lowercase hex characters).
     pub secret_sha256: String,
-    /// Token validity duration in milliseconds (`> 0`).
-    pub ttl_ms: u64,
+    /// Registry time in milliseconds at which the token stops admitting (`> 0`).
+    pub expires_ms: u64,
     /// Number of nodes this token may admit (`>= 1`).
     pub uses: u32,
     /// Node roles permitted by this token (`"storage"`, `"sequencer"`).
@@ -83,8 +83,8 @@ pub struct TokenCreateRequest {
 pub struct TokenCreateResponse {
     /// Public token identifier.
     pub token_id: String,
-    /// Token validity duration in milliseconds.
-    pub ttl_ms: u64,
+    /// Registry time in milliseconds at which the token stops admitting.
+    pub expires_ms: u64,
     /// Remaining admissions granted at creation.
     pub uses: u32,
     /// Node roles permitted by this token.
@@ -98,8 +98,8 @@ pub struct ParsedTokenCreate {
     pub token: TokenId,
     /// Canonical SHA-256 digest of the token secret.
     pub secret_sha256: [u8; 32],
-    /// Token validity duration in milliseconds.
-    pub ttl_ms: u64,
+    /// Registry time in milliseconds at which the token stops admitting.
+    pub expires_ms: u64,
     /// Number of admissions allowed.
     pub uses: u32,
     /// Allowed node roles.
@@ -109,12 +109,12 @@ pub struct ParsedTokenCreate {
 impl TokenCreateRequest {
     /// Builds a [`TokenCreateRequest`] from a locally generated [`JoinToken`]
     /// without exposing the plaintext secret.
-    pub fn from_join_token(token: &JoinToken, ttl_ms: u64, uses: u32, roles: Roles) -> Self {
+    pub fn from_join_token(token: &JoinToken, expires_ms: u64, uses: u32, roles: Roles) -> Self {
         let digest = token_hash(token);
         Self {
             token_id: token.token.to_string(),
             secret_sha256: encode_lower_hex(&digest),
-            ttl_ms,
+            expires_ms,
             uses,
             roles: roles_to_strings(roles),
         }
@@ -127,8 +127,8 @@ impl TokenCreateRequest {
             .ok_or_else(|| "token_id must be 32 lowercase hex digits".to_owned())?;
         let secret_sha256 = parse_lower_hex::<32>(&self.secret_sha256)
             .ok_or_else(|| "secret_sha256 must be 64 lowercase hex digits".to_owned())?;
-        if self.ttl_ms == 0 {
-            return Err("ttl_ms must be greater than zero".into());
+        if self.expires_ms == 0 {
+            return Err("expires_ms must be greater than zero".into());
         }
         if self.uses == 0 {
             return Err("uses must be at least 1".into());
@@ -137,7 +137,7 @@ impl TokenCreateRequest {
         Ok(ParsedTokenCreate {
             token: TokenId(token_bytes),
             secret_sha256,
-            ttl_ms: self.ttl_ms,
+            expires_ms: self.expires_ms,
             uses: self.uses,
             roles,
         })
@@ -1558,7 +1558,7 @@ mod tests {
         let parsed = req.parse_and_validate().expect("valid");
         assert_eq!(parsed.token, token.token);
         assert_eq!(parsed.secret_sha256, digest);
-        assert_eq!(parsed.ttl_ms, 3_600_000);
+        assert_eq!(parsed.expires_ms, 3_600_000);
         assert_eq!(parsed.uses, 2);
         assert_eq!(parsed.roles, Roles::ALL);
     }
@@ -1591,15 +1591,15 @@ mod tests {
         let valid = TokenCreateRequest {
             token_id: "11".repeat(16),
             secret_sha256: "22".repeat(32),
-            ttl_ms: 1_000,
+            expires_ms: 1_000,
             uses: 1,
             roles: vec!["storage".into()],
         };
         assert!(valid.parse_and_validate().is_ok());
 
-        let mut bad_ttl = valid.clone();
-        bad_ttl.ttl_ms = 0;
-        assert!(bad_ttl.parse_and_validate().is_err());
+        let mut bad_expiry = valid.clone();
+        bad_expiry.expires_ms = 0;
+        assert!(bad_expiry.parse_and_validate().is_err());
 
         let mut bad_uses = valid.clone();
         bad_uses.uses = 0;

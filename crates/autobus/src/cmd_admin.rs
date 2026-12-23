@@ -134,7 +134,7 @@ pub struct TokenCreateArgs {
 struct TokenCreateJsonOutput {
     token: String,
     token_id: String,
-    ttl_ms: u64,
+    expires_ms: u64,
     uses: u32,
     roles: Vec<String>,
 }
@@ -513,6 +513,33 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
     };
     let cluster = ClusterId(cluster_bytes);
 
+    // Read registry_time_ms once before creating the request so every retry of
+    // this invocation sends the exact same fixed expires_ms.
+    let info_start = Instant::now();
+    let mut info_attempt: u32 = 0;
+    let info = loop {
+        match client.cluster_info().await {
+            Ok(info) => break info,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "token create",
+                    info_start,
+                    op_timeout,
+                    &mut info_attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    let expires_ms = info.registry_time_ms.saturating_add(ttl_ms);
+
     let mut token_bytes = [0u8; 16];
     let mut secret_bytes = [0u8; 32];
     if let Err(err) =
@@ -530,13 +557,22 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
 
     // Only the canonical SHA-256 digest crosses the wire; the plaintext secret
     // stays local and is printed once on stdout.
-    let req = TokenCreateRequest::from_join_token(&join_token, ttl_ms, args.uses, roles);
+    let req = TokenCreateRequest::from_join_token(&join_token, expires_ms, args.uses, roles);
 
     let start = Instant::now();
     let mut attempt: u32 = 0;
     let resp = loop {
         match client.create_token(&req).await {
             Ok(resp) => break resp,
+            Err(ClientError::Server(env))
+                if env.error.reason == "token_expired" || env.error.reason == "token_refused" =>
+            {
+                eprintln!(
+                    "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied"
+                );
+                client.close().await;
+                return EXIT_ERR;
+            }
             Err(err) => {
                 if let Err(code) = maybe_retry_admin(
                     global,
@@ -562,7 +598,7 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
             let payload = TokenCreateJsonOutput {
                 token: join_token.to_string(),
                 token_id: resp.token_id,
-                ttl_ms: resp.ttl_ms,
+                expires_ms: resp.expires_ms,
                 uses: resp.uses,
                 roles: roles_to_strings(roles),
             };

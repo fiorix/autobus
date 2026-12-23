@@ -1911,7 +1911,7 @@ fn handle_publish_op<B: Backend>(
             by: caller,
             token: parsed.token,
             secret_sha256: parsed.secret_sha256,
-            ttl_ms: parsed.ttl_ms,
+            expires_ms: parsed.expires_ms,
             uses: parsed.uses,
             roles: parsed.roles,
         };
@@ -1920,7 +1920,7 @@ fn handle_publish_op<B: Backend>(
             let body = match backend.admin(caller, cmd).await {
                 Ok(Ok(Applied::TokenCreate)) => serde_json::to_vec(&TokenCreateResponse {
                     token_id: parsed.token.to_string(),
-                    ttl_ms: parsed.ttl_ms,
+                    expires_ms: parsed.expires_ms,
                     uses: parsed.uses,
                     roles: roles_to_strings(parsed.roles),
                 })
@@ -1929,6 +1929,9 @@ fn handle_publish_op<B: Backend>(
                     "unexpected registry outcome for TokenCreate: {other:?}"
                 ))
                 .to_json_bytes(),
+                Ok(Err(autobus_core::registry::Rejected::TokenRefused)) => {
+                    ErrorEnvelope::token_expired().to_json_bytes()
+                }
                 Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
                 Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
             };
