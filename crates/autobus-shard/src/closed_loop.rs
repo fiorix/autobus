@@ -567,7 +567,7 @@ impl Rig {
         let batch: ReadBatch = loop {
             match reader.step(shard, committed, MonoTime::ZERO) {
                 Step::Read(op) => match self.call(StoreOp::Read(op.clone())) {
-                    Ok(StoreReply::Page(page)) => reader.on_page(&op, page),
+                    Ok(StoreReply::Page(page)) => reader.on_page(shard, committed, &op, page),
                     Ok(other) => panic!("unexpected {other:?}"),
                     Err(error) => reader.on_error(error),
                 },

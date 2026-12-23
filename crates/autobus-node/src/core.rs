@@ -745,7 +745,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             // How long the batch may wait for new records is another matter.
             match read.reader.step(shard, committed, now + STORE_READ_BUDGET) {
                 Step::Read(op) => match self.store.submit(StoreOp::Read(op.clone()), now) {
-                    Ok(Started::Ready(StoreReply::Page(page))) => read.reader.on_page(&op, page),
+                    Ok(Started::Ready(StoreReply::Page(page))) => {
+                        read.reader.on_page(shard, committed, &op, page);
+                    }
                     Ok(Started::Pending(ticket)) => {
                         read.waiting = Some((ticket, op));
                         return;
@@ -772,13 +774,22 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     }
 
     fn on_read(&mut self, id: ReadId, result: Result<StoreReply, StoreError>) {
+        let Some(shard_id) = self.reads.get(&id).map(|read| read.shard) else {
+            return;
+        };
+        // The page is judged against the state as it is now: the registry
+        // may have moved while the store worked.
+        let committed = self.committed(shard_id);
+        let view = Arc::clone(&self.view);
         if let Some(read) = self.reads.get_mut(&id)
             && let Some((_, op)) = read.waiting.take()
         {
-            match result {
-                Ok(StoreReply::Page(page)) => read.reader.on_page(&op, page),
-                Ok(_) => read.reader.on_error(StoreError::Invalid),
-                Err(error) => read.reader.on_error(error),
+            match (result, view.shard(shard_id)) {
+                (Ok(StoreReply::Page(page)), Some(shard)) => {
+                    read.reader.on_page(shard, committed, &op, page);
+                }
+                (Ok(_), _) => read.reader.on_error(StoreError::Invalid),
+                (Err(error), _) => read.reader.on_error(error),
             }
         }
         self.step_read(id);
