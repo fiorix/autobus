@@ -311,6 +311,12 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         allow_unsafe_fs: args.allow_unsafe_fs,
         storage: None,
         ca: global.ca.clone(),
+        verbose: global.verbose,
+    };
+    let class_of = |class| match class {
+        LinkClass::Control => "control",
+        LinkClass::Data => "data",
+        LinkClass::Bulk => "bulk",
     };
     let notify = |notice| match notice {
         Notice::Listening(addr) => eprintln!("autobus: listening on {addr}"),
@@ -324,16 +330,24 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             dialed,
             reason,
         } => {
-            let class = match class {
-                Some(LinkClass::Control) => "control ",
-                Some(LinkClass::Data) => "data ",
-                Some(LinkClass::Bulk) => "bulk ",
-                None => "",
-            };
+            let class = class.map(class_of).map(|class| format!("{class} "));
+            let class = class.as_deref().unwrap_or("");
             let way = if dialed { "to" } else { "from" };
             eprintln!("autobus: no {class}link {way} node {node}: {reason}");
         }
         Notice::LinkUp(node) => eprintln!("autobus: linked with node {node} again"),
+        Notice::Link {
+            node,
+            class,
+            dialed,
+            up,
+        } => {
+            let (class, way) = (class_of(class), if dialed { "to" } else { "from" });
+            let state = if up { "up" } else { "down" };
+            eprintln!("autobus: {class} link {way} node {node} is {state}");
+        }
+        Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),
+        Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
     };
     match daemon::run(options, signals.received(), notify).await {
         Ok(()) => EXIT_OK,

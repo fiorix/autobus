@@ -279,7 +279,14 @@ fn differs(known: &autobus_core::registry::NodeView, request: &JoinRequest) -> O
 // saying it at every attempt would bury everything else.
 struct Voice {
     troubles: Mutex<Troubles>,
-    notices: mpsc::Sender<Notice>,
+    said: Said,
+}
+
+/// Where the node says what happens to its links, and how much of it.
+pub(crate) struct Said {
+    pub(crate) notices: mpsc::Sender<Notice>,
+    /// Every link that comes up or goes down, not only what fails.
+    pub(crate) every_link: bool,
 }
 
 impl Voice {
@@ -289,8 +296,20 @@ impl Voice {
     }
 
     fn up(&self, origin: Origin) {
+        self.link(origin, true);
         let notice = self.troubles().up(origin.peer.node, origin.class);
         self.say(notice);
+    }
+
+    fn link(&self, origin: Origin, up: bool) {
+        if self.said.every_link {
+            self.say(Some(Notice::Link {
+                node: origin.peer.node,
+                class: origin.class,
+                dialed: origin.dialed,
+                up,
+            }));
+        }
     }
 
     fn troubles(&self) -> std::sync::MutexGuard<'_, Troubles> {
@@ -304,7 +323,7 @@ impl Voice {
     // Nobody waits for a notice. One that does not fit is dropped.
     fn say(&self, notice: Option<Notice>) {
         if let Some(notice) = notice {
-            let _ = self.notices.try_send(notice);
+            let _ = self.said.notices.try_send(notice);
         }
     }
 }
@@ -355,7 +374,7 @@ impl Troubles {
 
 /// Fits the transport to the node: the links for the host loop, and the
 /// queues its events arrive on. Requests to join go to `desk`, and what
-/// goes wrong with a link is said on `notices`. Must be called inside the
+/// happens to a link is said as `said` has it. Must be called inside the
 /// runtime that runs the loop.
 pub(crate) fn fit(
     peer: PeerHandle,
@@ -363,7 +382,7 @@ pub(crate) fn fit(
     inbox: Inbox,
     desk: Desk,
     clock: SystemClock,
-    notices: mpsc::Sender<Notice>,
+    said: Said,
 ) -> (NodeLinks, LinkEvents) {
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
@@ -375,7 +394,7 @@ pub(crate) fn fit(
     };
     let voice = Arc::new(Voice {
         troubles: Mutex::default(),
-        notices,
+        said,
     });
     for (from, to) in [
         (receivers.control, control),
@@ -418,7 +437,10 @@ async fn pump(
                 voice.up(origin);
                 LinkEvent::Up(origin)
             }
-            PeerEvent::Down { origin, .. } => LinkEvent::Down(origin),
+            PeerEvent::Down { origin, .. } => {
+                voice.link(origin, false);
+                LinkEvent::Down(origin)
+            }
             // The transport says when the message arrived. On the node's
             // clock that is now, less what has passed since: the time
             // in the transport's queue counts as time waited, like the

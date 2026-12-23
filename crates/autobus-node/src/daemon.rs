@@ -203,6 +203,9 @@ pub struct RunOptions {
     /// A file of PEM certificates to trust for `wss://` links to other
     /// nodes, in place of the public roots.
     pub ca: Option<PathBuf>,
+    /// Say every link that comes up or goes down, not only the ones
+    /// that fail.
+    pub verbose: bool,
 }
 
 // The node's local record of who it is. The registry is the authority for
@@ -1224,7 +1227,12 @@ pub async fn run(
     wire.bind(peer.clone());
     let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
     let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
-    let (links, events) = peers::fit(peer.clone(), receivers, inbox, desk, clock, link_notices);
+    let ready_notices = link_notices.clone();
+    let said = peers::Said {
+        notices: link_notices,
+        every_link: options.verbose,
+    };
+    let (links, events) = peers::fit(peer.clone(), receivers, inbox, desk, clock, said);
     let host = host.with_links(Box::new(links), events);
     let edge = ServerConfig {
         peer: Some(acceptor),
@@ -1249,6 +1257,9 @@ pub async fn run(
                 let ready = handle.is_ready();
                 if was_ready && !ready {
                     ingress.close_all_clients(CLIENT_CLOSE_JITTER);
+                }
+                if was_ready != ready {
+                    let _ = ready_notices.try_send(Notice::Ready(ready));
                 }
                 was_ready = ready;
             }
@@ -1401,6 +1412,22 @@ pub enum Notice {
     /// Every link that failed with a node of which `LinkFailed` was
     /// said is up.
     LinkUp(NodeId),
+    /// A link came up or went down. Said only when asked for: a
+    /// cluster that forms or a node that restarts makes many of them.
+    Link {
+        /// The other node.
+        node: NodeId,
+        /// The class of the link.
+        class: LinkClass,
+        /// Whether this node dialed, or was dialed.
+        dialed: bool,
+        /// Whether it came up.
+        up: bool,
+    },
+    /// The node began to admit clients, or stopped: it can no longer
+    /// show that it is in contact with a majority of the voters, is
+    /// full, or is on its way down.
+    Ready(bool),
 }
 
 // Whether the registry is left without a majority of its voters once the
