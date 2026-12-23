@@ -1,5 +1,6 @@
 //! The storage replica of a node. It accepts stores and commits, seals
-//! members, verifies decided ranges and serves bounded pages.
+//! members, verifies decided ranges, pulls missing stretches from other
+//! holders and serves bounded pages.
 //!
 //! The replica holds no data. It checks each request against the applied
 //! registry view and hands the work to the local store, which owns the
@@ -24,6 +25,14 @@ use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Seal, Store, Stor
 /// What the host must do for the replica.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Output {
+    /// Send a request over a link this node dialed, using its class.
+    /// Deliver the answer to [`Replica::on_reply`].
+    Ask {
+        /// The holder.
+        to: NodeId,
+        /// A page request for a repair.
+        request: Request,
+    },
     /// Answer on the exact link that delivered the request. Drop the
     /// answer if that link has gone away.
     Reply {
@@ -75,6 +84,10 @@ pub struct Replica {
     pending: BTreeMap<Ticket, Pending>,
     commits: BTreeMap<ShardId, (EpochKey, Offset)>,
     faults: BTreeSet<EpochKey>,
+    range_count: usize,
+    halted: bool,
+    pull_seq: u64,
+    pulls: BTreeMap<u64, range::Pull>,
 }
 
 impl Replica {
@@ -87,6 +100,10 @@ impl Replica {
             pending: BTreeMap::new(),
             commits: BTreeMap::new(),
             faults: BTreeSet::new(),
+            range_count: 0,
+            halted: false,
+            pull_seq: 1 << 63,
+            pulls: BTreeMap::new(),
         }
     }
 
@@ -100,7 +117,7 @@ impl Replica {
     /// The open epoch's commit learned from its sequencer at this replica.
     /// A reader must still respect unresolved earlier epochs.
     pub fn open_committed(&self, key: EpochKey) -> Offset {
-        if self.view.shard(key.shard).and_then(|s| s.current) != Some(key) {
+        if self.halted || self.view.shard(key.shard).and_then(|s| s.current) != Some(key) {
             return Offset::ZERO;
         }
         self.commits
@@ -134,7 +151,11 @@ impl Replica {
         request: Request,
         out: &mut Vec<Output>,
     ) {
-        if origin.dialed || origin.class != request.class() || origin.peer.boot.is_none() {
+        if self.halted
+            || origin.dialed
+            || origin.class != request.class()
+            || origin.peer.boot.is_none()
+        {
             return;
         }
         match request {
@@ -152,7 +173,10 @@ impl Replica {
             }
             Request::Seal(request) => self.on_seal(store, now, origin, request, out),
             Request::Stop(_) => {}
-            Request::Verify(call) => self.on_verify(store, now, origin, call, out),
+            Request::Verify(call) => self.on_verify(store, now, origin, call, None, out),
+            Request::Repair(repair) => {
+                self.on_verify(store, now, origin, repair.call, Some(repair.source), out)
+            }
             Request::Fetch(fetch) => self.on_fetch(store, now, origin, fetch, out),
         }
     }
@@ -165,9 +189,15 @@ impl Replica {
         event: StoreEvent,
         out: &mut Vec<Output>,
     ) {
+        if self.halted {
+            return;
+        }
         match event {
             StoreEvent::Complete { ticket, result } => {
                 if let Some(pending) = self.pending.remove(&ticket) {
+                    if matches!(pending, Pending::Range(_)) {
+                        self.range_count -= 1;
+                    }
                     self.finish(store, now, pending, result, out);
                 }
             }
@@ -178,8 +208,11 @@ impl Replica {
             StoreEvent::Fault { key, .. } => {
                 self.faults.insert(key);
             }
-            // The host pauses admission or stops.
-            StoreEvent::Capacity { .. } | StoreEvent::Halted => {}
+            StoreEvent::Halted => {
+                self.halted = true;
+                self.fail_ranges(out);
+            }
+            StoreEvent::Capacity { .. } => {}
         }
     }
 
@@ -336,6 +369,9 @@ impl Replica {
         match store.submit(op, now) {
             Ok(Started::Ready(reply)) => self.finish(store, now, pending, Ok(reply), out),
             Ok(Started::Pending(ticket)) => {
+                if matches!(pending, Pending::Range(_)) {
+                    self.range_count += 1;
+                }
                 self.pending.insert(ticket, pending);
             }
             Err(error) => self.finish(store, now, pending, Err(error), out),

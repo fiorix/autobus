@@ -1,0 +1,553 @@
+use super::*;
+use autobus_core::codec::Encode;
+use autobus_core::peer::{MAX_CHUNKED, PeerMessage};
+use autobus_core::registry::RepairReceipt;
+use autobus_core::store::Startup;
+use autobus_core::wire::RangeReply;
+
+#[test]
+fn both_endpoints_must_be_present_current_and_allowed_through_completion() {
+    for node in [NodeId(1), NodeId(2)] {
+        for change in 0..5 {
+            let mut host = Host::new();
+            host.write(3);
+            host.flush();
+            host.replica.on_view(view(decided(), 11));
+            let call = decided_call(span(1, 3));
+            let mut newer = view(decided(), 12);
+            let inner = Arc::make_mut(&mut newer);
+            let nodes = Arc::make_mut(&mut inner.nodes);
+            match change {
+                0 => {
+                    nodes.remove(&node);
+                }
+                1 => nodes.get_mut(&node).unwrap().boot = Some(Slot(12)),
+                2 => nodes.get_mut(&node).unwrap().state = NodeState::Blocked,
+                3 => nodes.get_mut(&node).unwrap().state = NodeState::Removed,
+                _ => Arc::make_mut(&mut inner.cluster)
+                    .generations
+                    .push(GenerationId([9; 16])),
+            }
+            host.out.clear();
+            host.send(origin(LinkClass::Bulk, 1), Request::Fetch(fetch(call)));
+            host.send(origin(LinkClass::Control, 2), Request::Verify(call));
+            assert_eq!(host.replica.range_count, 2);
+            host.replica.on_view(newer);
+            host.drive();
+            assert!(host.replica.pending.is_empty());
+            assert_eq!(host.out.len(), 2);
+            for answer in host.out.drain(..) {
+                assert!(
+                    matches!(answer,Output::Reply{reply:Reply::Range(r),..} if r.result==Err(RangeError::Stale))
+                );
+            }
+            assert_eq!(host.query(Request::Verify(call)), Err(RangeError::Stale));
+            assert_eq!(host.page(fetch(call)), Err(RangeError::Stale));
+        }
+    }
+}
+
+#[test]
+fn local_tail_cannot_extend_the_decision_or_fill_a_declared_gap() {
+    let mut host = Host::new();
+    host.write(4);
+    host.replica.on_view(view(decided(), 11));
+    assert_eq!(
+        host.query(Request::Verify(decided_call(span(1, 4)))),
+        Err(RangeError::Unavailable(span(4, 4)))
+    );
+    assert_eq!(
+        host.page(fetch(decided_call(span(4, 4)))),
+        Err(RangeError::Unavailable(span(4, 4)))
+    );
+    assert!(
+        host.query(Request::Verify(decided_call(span(1, 3))))
+            .is_ok()
+    );
+    let mut epoch = recovered();
+    epoch
+        .decision
+        .as_mut()
+        .unwrap()
+        .losses
+        .push(LossRange::bounded(span(2, 2)));
+    host.replica.on_view(view(epoch, 12));
+    assert_eq!(
+        host.page(fetch(decided_call(span(1, 3)))),
+        Err(RangeError::Unavailable(span(2, 2)))
+    );
+    for at in [1, 3] {
+        assert!(host.page(fetch(decided_call(span(at, at)))).is_ok());
+    }
+}
+
+#[test]
+fn pages_require_the_right_shard_slot_selection_and_member() {
+    let mut host = Host::new();
+    host.write(3);
+    let mut request = fetch(call(span(1, 3)));
+    request.select = Select::Ids;
+    assert_eq!(
+        host.page(request.clone()),
+        Err(RangeError::Unavailable(span(1, 3)))
+    );
+    host.send(origin(LinkClass::Data, 1), commit(3));
+    let mut wrong = fetch(call(span(1, 1)));
+    wrong.max_items = 0;
+    assert_eq!(host.page(wrong.clone()), Err(RangeError::Invalid));
+    wrong.max_items = 1;
+    wrong.call.required_slot = Slot(7);
+    assert_eq!(host.page(wrong.clone()), Err(RangeError::Invalid));
+    let mut two = view(epoch(), 8);
+    Arc::make_mut(&mut Arc::make_mut(&mut two).cluster).shard_count = 2;
+    host.replica.on_view(two);
+    wrong.call.required_slot = Slot(8);
+    let other = (0..100)
+        .map(|n| QueueName::new(&format!("q{n}")).unwrap())
+        .find(|q| autobus_core::hash::shard_of(q, 2) == ShardId(1))
+        .unwrap();
+    wrong.select = Select::Queue(other);
+    assert_eq!(host.page(wrong), Err(RangeError::Invalid));
+
+    let mut closing = epoch();
+    closing.superseded = Some(Slot(9));
+    closing.phase = Phase::Closing;
+    closing.committed_prefix = offset(1);
+    host.replica.on_view(view(closing.clone(), 9));
+    assert_eq!(
+        host.page(fetch(call(span(1, 3)))),
+        Err(RangeError::Unavailable(span(2, 3)))
+    );
+    assert!(host.page(fetch(call(span(1, 1)))).is_ok());
+    closing.replicas.remove(1);
+    host.replica.on_view(view(closing, 10));
+    assert_eq!(
+        host.page(fetch(call(span(1, 1)))),
+        Err(RangeError::Unavailable(span(1, 1)))
+    );
+    host.replica.on_view(view(decided(), 11));
+    request.call = decided_call(span(1, 3));
+    assert_eq!(
+        host.page(request.clone()),
+        Err(RangeError::Unavailable(span(1, 3)))
+    );
+    request.call.required_slot = Slot(9);
+    assert_eq!(host.page(request.clone()), Err(RangeError::Invalid));
+    host.replica.on_view(view(recovered(), 12));
+    request.call.required_slot = Slot(10);
+    assert_eq!(host.page(request), Err(RangeError::Stale));
+}
+
+#[test]
+fn failed_appends_wrong_commit_senders_and_a_fault_cannot_raise_release() {
+    let mut host = Host::new();
+    host.write(1);
+    let key = member().key;
+    let Request::Store(mut gap) = append(3) else {
+        unreachable!()
+    };
+    gap.committed = offset(3);
+    host.send(origin(LinkClass::Data, 1), Request::Store(gap));
+    let mut wrong = origin(LinkClass::Data, 2);
+    wrong.peer.boot = Some(Slot(3));
+    host.send(wrong, commit(1));
+    assert_eq!(host.replica.open_committed(key), Offset::ZERO);
+    host.send(origin(LinkClass::Data, 1), commit(1));
+    assert_eq!(host.replica.open_committed(key), offset(1));
+    host.replica.on_store_event(
+        &mut host.store,
+        NOW,
+        StoreEvent::Fault {
+            key,
+            last_durable: Offset::ZERO,
+            error: StoreError::Io,
+        },
+        &mut host.out,
+    );
+    assert_eq!(host.replica.open_committed(key), Offset::ZERO);
+    assert_eq!(
+        host.page(fetch(call(span(1, 1)))),
+        Err(RangeError::Unavailable(span(1, 1)))
+    );
+    host.replica.on_view(view(decided(), 11));
+    assert!(
+        host.query(Request::Verify(decided_call(span(1, 1))))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_late_store_completion_cannot_displace_the_next_epochs_commit() {
+    let mut host = Host::new();
+    let Request::Store(mut first) = append(1) else {
+        unreachable!()
+    };
+    first.committed = offset(1);
+    host.send(origin(LinkClass::Data, 1), Request::Store(first));
+    assert_eq!(host.replica.pending.len(), 1);
+    let mut next = epoch();
+    next.key.epoch = Epoch::new(2).unwrap();
+    let key = next.key;
+    let mut view = view(next, 12);
+    Arc::make_mut(&mut Arc::make_mut(&mut view).shards[0])
+        .epochs
+        .insert(0, Arc::new(recovered()));
+    host.replica.on_view(view);
+    host.replica.note_commit(key, offset(5));
+    host.drive();
+    assert_eq!(host.replica.open_committed(member().key), Offset::ZERO);
+    assert_eq!(host.replica.open_committed(key), offset(5));
+}
+
+#[test]
+fn trim_order_uses_generation_history_and_is_rechecked_after_a_sync() {
+    for generation in [GENERATION, GenerationId([9; 16])] {
+        let mut host = Host::new();
+        host.write(3);
+        host.replica.on_view(view(decided(), 11));
+        let link = origin(LinkClass::Control, 9);
+        let mut call = decided_call(span(1, 3));
+        assert!(host.query(Request::Verify(call)).is_ok());
+        host.out.clear();
+        host.send(link, Request::Verify(call));
+        let mut trimmed = view(decided(), 12);
+        let shard = Arc::make_mut(&mut Arc::make_mut(&mut trimmed).shards[0]);
+        shard.trim = Position::new(GENERATION, Epoch::new(2).unwrap(), offset(1));
+        Arc::make_mut(&mut Arc::make_mut(&mut trimmed).cluster)
+            .generations
+            .insert(0, GenerationId([9; 16]));
+        host.replica.on_view(trimmed);
+        let trimmed = Err(RangeError::Trimmed { floor: Offset::MAX });
+        assert_eq!(host.receive(link, call), trimmed);
+        call.key.generation = generation;
+        assert_eq!(host.query(Request::Verify(call)), trimmed);
+        call.key.generation = GenerationId([6; 16]);
+        assert_eq!(host.query(Request::Verify(call)), Err(RangeError::Stale));
+    }
+}
+
+struct Recorder {
+    startup: Startup,
+    ops: Vec<StoreOp>,
+}
+impl LocalStore for Recorder {
+    fn startup(&self) -> &Startup {
+        &self.startup
+    }
+    fn submit(&mut self, op: StoreOp, _: MonoTime) -> Result<Started, StoreError> {
+        self.ops.push(op);
+        Ok(Started::Pending(Ticket(self.ops.len() as u64)))
+    }
+    fn poll(&mut self) -> Option<StoreEvent> {
+        None
+    }
+    fn advance(&mut self, _: MonoTime, _: u64) {}
+}
+fn recorder() -> (Replica, Recorder) {
+    let host = Host::new();
+    (
+        Replica::new(member().replica, view(decided(), 11)),
+        Recorder {
+            startup: host.store.startup().clone(),
+            ops: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn only_a_matching_final_receipt_can_survive_expiry() {
+    for change in 0..5 {
+        let (mut replica, mut store) = recorder();
+        let mut out = Vec::new();
+        let link = origin(LinkClass::Control, 1);
+        let call = decided_call(span(1, 2));
+        replica.on_request(&mut store, NOW, link, Request::Verify(call), &mut out);
+        let mut receipt = RepairReceipt {
+            key: call.key,
+            holder: call.to,
+            decided_at: Slot(10),
+            ranges: vec![call.range],
+        };
+        match change {
+            1 => receipt.holder = boot(2, 9),
+            2 => receipt.key.shard = ShardId(7),
+            3 => receipt.decided_at = Slot(9),
+            4 => receipt.ranges = vec![span(1, 1)],
+            _ => {}
+        }
+        let fence = FenceReceipt {
+            key: call.key,
+            member: call.to,
+            answered_by: call.to,
+            applied: Slot(11),
+        };
+        for (ticket, result) in [
+            (1, Ok(StoreReply::Fenced(fence))),
+            (2, Err(StoreError::Corrupt(span(3, 3)))),
+            (3, Ok(StoreReply::Done)),
+            (4, Ok(StoreReply::Verified(receipt))),
+        ] {
+            let now = if ticket == 4 {
+                MonoTime::from_millis(101)
+            } else {
+                NOW
+            };
+            replica.on_store_event(
+                &mut store,
+                now,
+                StoreEvent::Complete {
+                    ticket: Ticket(ticket),
+                    result,
+                },
+                &mut out,
+            );
+        }
+        assert!(replica.pending.is_empty());
+        let [
+            Output::Reply {
+                origin,
+                reply: Reply::Range(result),
+            },
+        ] = out.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(*origin, link);
+        if change == 0 {
+            assert!(matches!(result.result, Ok(RangeDone::Verified(_))));
+        } else {
+            assert_eq!(result.result, Err(RangeError::Invalid));
+        }
+    }
+}
+
+#[test]
+fn wrong_links_and_expired_fences_start_no_further_work() {
+    let (mut replica, mut store) = recorder();
+    let mut out = Vec::new();
+    let link = origin(LinkClass::Control, 1);
+    let call = decided_call(span(1, 2));
+    for bad in [
+        Origin {
+            dialed: true,
+            ..link
+        },
+        Origin {
+            peer: PeerId {
+                boot: None,
+                ..link.peer
+            },
+            ..link
+        },
+        origin(LinkClass::Bulk, 1),
+    ] {
+        replica.on_request(&mut store, NOW, bad, Request::Verify(call), &mut out);
+    }
+    replica.on_request(&mut store, NOW, link, Request::Fetch(fetch(call)), &mut out);
+    assert!(out.is_empty() && store.ops.is_empty());
+    replica.on_request(
+        &mut store,
+        NOW,
+        link,
+        Request::Verify(RangeCall {
+            timeout_ms: 0,
+            ..call
+        }),
+        &mut out,
+    );
+    assert!(
+        matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Invalid))
+    );
+    replica.on_request(&mut store, NOW, link, Request::Verify(call), &mut out);
+    let result = Ok(StoreReply::Fenced(FenceReceipt {
+        key: call.key,
+        member: call.to,
+        answered_by: call.to,
+        applied: Slot(11),
+    }));
+    replica.on_store_event(
+        &mut store,
+        MonoTime::from_millis(100),
+        StoreEvent::Complete {
+            ticket: Ticket(1),
+            result,
+        },
+        &mut out,
+    );
+    assert_eq!(store.ops.len(), 1);
+    assert!(replica.pending.is_empty());
+    assert!(
+        matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Busy))
+    );
+}
+
+#[test]
+fn concurrent_calls_are_bounded_and_halt_releases_each_waiter_once() {
+    let (mut replica, mut store) = recorder();
+    let mut out = Vec::new();
+    let call = decided_call(span(1, 3));
+    for id in 1..=65 {
+        replica.on_request(
+            &mut store,
+            NOW,
+            origin(LinkClass::Control, id),
+            Request::Verify(call),
+            &mut out,
+        );
+    }
+    assert_eq!(store.ops.len(), 64);
+    assert!(
+        matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Busy))
+    );
+    replica.on_store_event(&mut store, NOW, StoreEvent::Halted, &mut out);
+    assert_eq!(out.len(), 64);
+    for (i, answer) in out.iter().enumerate() {
+        assert!(
+            matches!(answer,Output::Reply{origin,reply:Reply::Range(r)} if origin.link==1+i as u64 && r.result==Err(RangeError::Io))
+        );
+    }
+    assert!(replica.pending.is_empty() && replica.range_count == 0);
+}
+
+#[test]
+fn page_budgets_saturate_at_the_last_offset_and_the_largest_deadline() {
+    let call = RangeCall {
+        timeout_ms: u64::MAX,
+        range: OffsetRange::new(Offset::MAX, Offset::MAX).unwrap(),
+        ..decided_call(span(1, 1))
+    };
+    let (mut replica, mut store) = recorder();
+    let mut epoch = recovered();
+    epoch.decision.as_mut().unwrap().end = Offset::MAX;
+    epoch.locations[0].range = call.range;
+    replica.on_view(view(epoch, 12));
+    let mut out = Vec::new();
+    replica.on_request(
+        &mut store,
+        MonoTime::from_millis(1),
+        origin(LinkClass::Bulk, 12),
+        Request::Fetch(fetch(call)),
+        &mut out,
+    );
+    let [StoreOp::Read(op)] = store.ops.as_slice() else {
+        panic!()
+    };
+    assert_eq!(op.through, Offset::MAX);
+    assert_eq!(op.deadline.as_nanos(), u64::MAX);
+    replica.on_store_event(&mut store, NOW, StoreEvent::Halted, &mut out);
+    assert!(replica.pending.is_empty());
+}
+
+#[test]
+fn full_record_and_id_pages_fit_in_one_chunked_reply() {
+    const P: u32 = 1 << 20;
+    for ids in [false, true] {
+        let boot = member().replica;
+        let mut initial = view(epoch(), 8);
+        Arc::make_mut(&mut Arc::make_mut(&mut initial).cluster).max_payload = P;
+        let mut host = Host {
+            replica: Replica::new(boot, initial),
+            store: Memory::default()
+                .open(Config {
+                    shards: 1,
+                    max_payload: P,
+                    buffer_bytes: 16 << 20,
+                    tail_bytes: 0,
+                    segment_bytes: 4 << 20,
+                    partition_bytes: 16 << 20,
+                    index_bytes: 32 << 20,
+                    allocation_step: 4096,
+                    cold_slots: 1,
+                    ..Config::default()
+                })
+                .unwrap(),
+            out: Vec::new(),
+            now: NOW,
+        };
+        host.store.submit(StoreOp::BeginBoot(boot), NOW).unwrap();
+        host.drive();
+        let call = decided_call(span(1, 4));
+        let mut request = fetch(call);
+        if ids {
+            request.select = Select::Ids;
+        }
+        request.max_bytes = u64::MAX;
+        let room = MAX_CHUNKED - 126;
+        let records = (0..4)
+            .map(|i| {
+                // Charge the six-byte queue and fixed fields of each item.
+                let n = room / 4 + usize::from(i < room % 4) - if ids { 22 } else { 55 };
+                Record::new(RecordFields {
+                    position: Position::new(GENERATION, Epoch::FIRST, offset(i as u64 + 1))
+                        .unwrap(),
+                    queue: QueueName::new("orders").unwrap(),
+                    headers: Default::default(),
+                    timestamp_ms: i as u64,
+                    msg_id: ids.then(|| vec![7; n].into()),
+                    payload: vec![9; if ids { 0 } else { n }].into(),
+                })
+            })
+            .collect();
+        host.send(
+            origin(LinkClass::Data, 1),
+            Request::Store(Store {
+                member: member(),
+                required_slot: Slot(8),
+                committed: Offset::ZERO,
+                records,
+            }),
+        );
+        host.drive();
+        host.flush();
+        let mut epoch = recovered();
+        epoch.decision.as_mut().unwrap().end = offset(4);
+        epoch.locations[0].range = call.range;
+        let mut updated = view(epoch, 11);
+        Arc::make_mut(&mut Arc::make_mut(&mut updated).cluster).max_payload = P;
+        host.replica.on_view(updated);
+        let page = host.page(request).unwrap();
+        assert_eq!(page.scanned_through, call.range.last());
+        let answer = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
+            call,
+            result: Ok(RangeDone::Page(page)),
+        })));
+        assert_eq!(answer.to_bytes().len(), MAX_CHUNKED);
+    }
+}
+
+#[test]
+fn simultaneous_verifications_on_different_links_each_get_one_answer() {
+    let mut host = Host::new();
+    host.write(3);
+    host.replica.on_view(view(decided(), 11));
+    let call = decided_call(span(1, 3));
+    host.query(Request::Verify(call)).unwrap();
+    host.out.clear();
+    for link in [7, 8] {
+        host.send(origin(LinkClass::Control, link), Request::Verify(call));
+    }
+    host.drive();
+    let mut links: Vec<_> = host
+        .out
+        .iter()
+        .map(|output| {
+            let Output::Reply {
+                origin: from,
+                reply: Reply::Range(answer),
+            } = output
+            else {
+                panic!()
+            };
+            assert_eq!(answer.call, call);
+            assert!(matches!(
+                answer.result,
+                Ok(RangeDone::Verified(_)) | Err(RangeError::Busy)
+            ));
+            assert_eq!(*from, origin(LinkClass::Control, from.link));
+            from.link
+        })
+        .collect();
+    links.sort_unstable();
+    assert_eq!(links, [7, 8]);
+    assert!(host.replica.pending.is_empty() && host.replica.range_count == 0);
+}
