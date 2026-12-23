@@ -10,7 +10,7 @@
 
 mod range;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, ShardId, Slot};
@@ -88,6 +88,7 @@ pub struct Replica {
     halted: bool,
     pull_seq: u64,
     pulls: BTreeMap<u64, range::Pull>,
+    alternates: VecDeque<range::Work>,
 }
 
 impl Replica {
@@ -104,6 +105,7 @@ impl Replica {
             halted: false,
             pull_seq: 1 << 63,
             pulls: BTreeMap::new(),
+            alternates: VecDeque::new(),
         }
     }
 

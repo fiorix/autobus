@@ -1,8 +1,10 @@
 //! One outstanding source page per repair. The original control request
 //! stays separate from each bulk call over the target's own link.
 
+use std::time::Duration;
+
 use autobus_core::hash::shard_of;
-use autobus_core::id::Member;
+use autobus_core::id::{EpochKey, Member};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
@@ -16,6 +18,9 @@ use crate::{Output, Pending, Replica};
 
 // Bound aggregate page credit even if every coordinator asks at once.
 const MAX_PULLS: usize = 4;
+// Waiting requests own no page credit. Keep at most this many per
+// active repair, including while the disk is fencing or installing.
+const MAX_ALTERNATES: usize = 2;
 const PAGE_ITEMS: u32 = 1024;
 
 #[derive(Debug)]
@@ -35,33 +40,103 @@ impl Replica {
         for pull in std::mem::take(&mut self.pulls).into_values() {
             pull.work.answer(Err(RangeError::Io), out);
         }
+        for work in self.alternates.drain(..) {
+            work.answer(Err(RangeError::Io), out);
+        }
     }
 
-    pub(super) fn repair_busy(&self, work: &Work, out: &mut Vec<Output>) -> bool {
+    pub(super) fn repair_busy(&mut self, work: Work, out: &mut Vec<Output>) -> bool {
         let disk = self.pending.values().filter_map(|p| match p {
             Pending::Range(other) if other.source.is_some() => Some(other),
             _ => None,
         });
         let mut count = 0;
         for other in self.pulls.values().map(|p| &p.work).chain(disk) {
-            if other.call.key == work.call.key {
-                // Sending Busy for a repeated in-flight call could race
-                // the final answer to the very same caller.
-                if other.call != work.call
-                    || other.origin != work.origin
-                    || other.source != work.source
-                {
-                    work.answer(Err(RangeError::Busy), out);
-                }
+            if other.call.key != work.call.key {
+                count += 1;
+                continue;
+            }
+            // A second answer to the same call could race the first.
+            let repeated = |w: &Work| {
+                w.origin == work.origin && w.call == work.call && w.source == work.source
+            };
+            if repeated(other) || self.alternates.iter().any(repeated) {
                 return true;
             }
-            count += 1;
+            let mut waiting = self
+                .alternates
+                .iter()
+                .filter(|w| w.call.key == work.call.key);
+            if other.call.decision == work.call.decision
+                && other.call.range == work.call.range
+                && other.source != work.source
+                && waiting.clone().count() < MAX_ALTERNATES
+                && !waiting.any(|w| w.source == work.source)
+            {
+                self.alternates.push_back(work);
+            } else {
+                work.answer(Err(RangeError::RepairBusy), out);
+            }
+            return true;
         }
         if count >= MAX_PULLS {
             work.answer(Err(RangeError::Busy), out);
             return true;
         }
         false
+    }
+
+    fn next_source(&mut self, key: EpochKey, now: MonoTime, out: &mut Vec<Output>) -> Option<Work> {
+        while let Some(index) = self.alternates.iter().position(|w| w.call.key == key) {
+            let mut next = self.alternates.remove(index).expect("queued source");
+            if let Err(error) = self.check_call(&next) {
+                next.answer(Err(error), out);
+                continue;
+            }
+            // A simultaneous offer must still get a turn when the first
+            // source uses its entire budget. The asker times out separately.
+            next.deadline = now + Duration::from_millis(next.call.timeout_ms);
+            return Some(next);
+        }
+        None
+    }
+
+    pub(super) fn end_range(
+        &mut self,
+        store: &mut dyn LocalStore,
+        now: MonoTime,
+        work: Work,
+        result: Result<RangeDone, RangeError>,
+        out: &mut Vec<Output>,
+    ) {
+        if work.source.is_some() {
+            while let Some(next) = self.next_source(work.call.key, now, out) {
+                if let Ok(RangeDone::Verified(receipt)) = &result {
+                    next.answer(Ok(RangeDone::Verified(receipt.clone())), out);
+                } else {
+                    work.answer(result, out);
+                    return self.on_verify(store, now, next.origin, next.call, next.source, out);
+                }
+            }
+        }
+        work.answer(result, out);
+    }
+
+    fn failed_pull(
+        &mut self,
+        work: Work,
+        range: OffsetRange,
+        now: MonoTime,
+        error: RangeError,
+        out: &mut Vec<Output>,
+    ) {
+        work.answer(Err(error), out);
+        if let Some(mut next) = self.next_source(work.call.key, now, out) {
+            // Only the unfilled suffix is left. Preserve the timestamp
+            // check against the last page installed from the old source.
+            next.step = work.step;
+            self.ask(next, range, now, out);
+        }
     }
 
     pub(super) fn ask(
@@ -74,12 +149,12 @@ impl Replica {
         let source = work.source.expect("only a repair asks a source");
         let id = self.pull_seq;
         let Some(next) = id.checked_add(1) else {
-            return work.answer(Err(RangeError::Busy), out);
+            return self.failed_pull(work, range, now, RangeError::Busy, out);
         };
         self.pull_seq = next;
         let timeout_ms = work.deadline.saturating_since(now).as_millis() as u64;
         if timeout_ms == 0 {
-            return work.answer(Err(RangeError::Busy), out);
+            return self.failed_pull(work, range, now, RangeError::Busy, out);
         }
         let mut call = work.call;
         call.id = id;
@@ -113,15 +188,12 @@ impl Replica {
     }
 
     /// Expires unanswered source requests, including those lost to a
-    /// disconnect. The coordinator can retry with a different holder.
+    /// disconnect. A waiting source gets the next turn immediately.
     pub fn on_timeout(&mut self, now: MonoTime, out: &mut Vec<Output>) {
-        self.pulls.retain(|_, pull| {
-            if now < pull.work.deadline {
-                return true;
-            }
-            pull.work.answer(Err(RangeError::Busy), out);
-            false
-        });
+        while let Some((&id, _)) = self.pulls.iter().find(|(_, p)| now >= p.work.deadline) {
+            let pull = self.pulls.remove(&id).expect("expired pull");
+            self.failed_pull(pull.work, pull.fetch.call.range, now, RangeError::Busy, out);
+        }
     }
 
     /// Takes a reply to [`Output::Ask`] on the authenticated outbound
@@ -149,28 +221,9 @@ impl Replica {
         }
         let pull = self.pulls.remove(&id).expect("matched source call");
         let mut work = pull.work;
-        let epoch = match self.check_range(store.startup(), &work) {
-            Ok(epoch) => epoch,
-            Err(error) => return work.answer(Err(error), out),
-        };
-        if now >= work.deadline {
-            return work.answer(Err(RangeError::Busy), out);
-        }
-        let page = match answer.result {
-            Ok(RangeDone::Page(page)) => page,
-            Ok(RangeDone::Verified(_)) => return work.answer(Err(RangeError::Invalid), out),
-            // The source catches up against its own registry. This
-            // target has already applied through the required slot.
-            Err(RangeError::Behind { .. }) => return work.answer(Err(RangeError::Busy), out),
-            Err(error) => return work.answer(Err(error), out),
-        };
-        let min_ms = match work.step {
-            Step::Install { last_ms, .. } => last_ms,
-            _ => 0,
-        };
-        let (install, last_ms) = match self.check_copy(epoch, &pull.fetch, page, min_ms) {
-            Ok(install) => install,
-            Err(error) => return work.answer(Err(error), out),
+        let (install, last_ms) = match self.source_page(now, &pull, answer.result) {
+            Ok(page) => page,
+            Err(error) => return self.failed_pull(work, pull.fetch.call.range, now, error, out),
         };
         work.step = Step::Install {
             page: install.range,
@@ -184,6 +237,31 @@ impl Replica {
             Pending::Range(work),
             out,
         );
+    }
+
+    fn source_page(
+        &self,
+        now: MonoTime,
+        pull: &Pull,
+        result: Result<RangeDone, RangeError>,
+    ) -> Result<(Install, u64), RangeError> {
+        let (_, epoch) = self.check_call(&pull.work)?;
+        if now >= pull.work.deadline {
+            return Err(RangeError::Busy);
+        }
+        let page = match result {
+            Ok(RangeDone::Page(page)) => page,
+            Ok(RangeDone::Verified(_)) => return Err(RangeError::Invalid),
+            // The source catches up against its own registry. This
+            // target has already applied through the required slot.
+            Err(RangeError::Behind { .. }) => return Err(RangeError::Busy),
+            Err(error) => return Err(error),
+        };
+        let min_ms = match pull.work.step {
+            Step::Install { last_ms, .. } => last_ms,
+            _ => 0,
+        };
+        self.check_copy(epoch, &pull.fetch, page, min_ms)
     }
 
     fn check_copy(
