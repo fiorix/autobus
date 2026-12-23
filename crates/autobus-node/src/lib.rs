@@ -9,7 +9,7 @@ mod core;
 pub mod daemon;
 pub mod host;
 
-pub use crate::core::{Clock, Config, Core, ReadId, Status};
+pub use crate::core::{Clock, Config, Core, Outbound, ReadId, Status};
 
 #[cfg(test)]
 mod tests;

@@ -134,6 +134,7 @@ impl ModelStore {
                 highest_slot: Slot(0),
                 full: false,
                 epochs: Vec::new(),
+                copies: Vec::new(),
             },
             draining: false,
             full: false,
@@ -198,6 +199,7 @@ impl ModelStore {
             highest_slot: self.highest_slot,
             full: self.full,
             epochs: survivors,
+            copies: Vec::new(),
         };
         self.boot = None;
     }
@@ -438,6 +440,7 @@ impl ModelStore {
                     ),
                     None => (false, 0),
                 },
+                Select::Copy => (true, record.encoded_len() as u64),
             };
             if matches {
                 let count = (records.len() + ids.len()) as u32;
@@ -452,7 +455,7 @@ impl ModelStore {
                 bytes += cost;
                 delivered = offset(at);
                 match &op.select {
-                    Select::Queue(_) => records.push(record.clone()),
+                    Select::Queue(_) | Select::Copy => records.push(record.clone()),
                     Select::Ids => ids.push(IdHit {
                         offset: offset(at),
                         queue: record.queue().clone(),
@@ -463,7 +466,7 @@ impl ModelStore {
             scanned = offset(at);
         }
         let items = match op.select {
-            Select::Queue(_) => ReadItems::Records(records),
+            Select::Queue(_) | Select::Copy => ReadItems::Records(records),
             Select::Ids => ReadItems::Ids(ids),
         };
         Ok(Started::Ready(StoreReply::Page(ReadPage {
@@ -567,6 +570,8 @@ impl LocalStore for ModelStore {
                 range,
             }),
             StoreOp::Read(op) => self.read(&op),
+            // The model holds originals only.
+            StoreOp::Install(_) => Err(StoreError::Invalid),
             StoreOp::Drain => {
                 self.draining = true;
                 Ok(Started::Ready(StoreReply::Done))
