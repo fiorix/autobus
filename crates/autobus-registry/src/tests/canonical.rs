@@ -176,13 +176,14 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         by: ADMIN,
         token,
         secret_sha256: [8; 32],
-        ttl_ms: 600_000,
+        expires_ms: 600_000_000,
         uses: 2,
         roles: Roles::ALL,
     };
     run(&mut rig, 1, command).expect("token");
     let command = Command::Admit {
         token,
+        secret_sha256: [8; 32],
         key: NodeKey([9; 32]),
         url: "https://node-5.test".to_owned(),
         zone: Some("z".to_owned()),
@@ -419,9 +420,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "5bbba4207ea9371855af6cd40c340ebe32f126d0be1ec8c17b9e82d44f620af0",
+    "a538db255685a76be3599070bc6f8b20735d43095d08375f6f3c8738ae9beed4",
     "65826cf33a25a34b74f84e908875ffffeca21edd2173aa63ede0085ace639379",
-    "dafc797892aeb00881823d864ff99e17ffae9d52e7a26b8247da96b6aa604f54",
+    "b05e3774f963af4392f7e1a2cc2f64ce9e968dc1e7c313fca5e22ca8065c8383",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {

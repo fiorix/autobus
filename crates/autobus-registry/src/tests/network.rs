@@ -281,6 +281,7 @@ fn commands_of(size: usize, from: Incarnation, ticks: usize) -> Vec<Command> {
         let mut commands = vec![stale; ticks];
         commands.push(Command::Admit {
             token: autobus_core::id::TokenId([0; 16]),
+            secret_sha256: [0; 32],
             key: NodeKey([0xee; 32]),
             url: "x".repeat(filler),
             zone: None,
@@ -1117,8 +1118,7 @@ fn a_snapshot_covers_what_was_decided_in_the_same_turn() {
     .0
     .genesis;
     let seat = Seat::new(genesis, ReplicaId(3), [9; 32], Box::new(sent.clone()));
-    let (state, core) = (snapshot.state, snapshot.core);
-    let adopted = Engine::adopt(Memory::default(), seat, state, core).expect("fits");
+    let adopted = Engine::adopt(Memory::default(), seat, snapshot).expect("fits");
     assert_eq!(adopted.registry().applied(), Some(Slot(1)));
 }
 
@@ -1246,6 +1246,68 @@ fn left_behind(
     }
     assert_eq!(voter.registry().applied(), known);
     ([leader, voter, third], slot)
+}
+
+#[test]
+fn a_registry_that_halts_in_mid_turn_shows_only_what_it_still_has() {
+    let sent = Sent::default();
+    let [(_, leader), (disk, mut behind), (_, third)] = three_engines(&sent);
+    sent.0.lock().expect("sent").clear();
+    let now = MonoTime::ZERO;
+    let known = behind.registry().applied();
+    let mut others = [(NODES[0], Some(leader)), (NODES[2], Some(third))];
+    let mut mail = Vec::new();
+    let newer = Proposal {
+        version: 2,
+        ..proposal_of(300, 2)
+    };
+    for (seq, proposal) in [(1, proposal_of(300, 1)), (2, newer)] {
+        let leader = others[0].1.as_mut().expect("runs");
+        leader.request(now, direct(seq, &proposal), &mut Vec::new());
+        loop {
+            let mut letters = Vec::new();
+            for (node, engine) in &mut others {
+                let result = engine.as_mut().map(|e| e.run(now, &mut Vec::new()));
+                if let Some(Err(reason)) = result {
+                    assert_eq!(reason, HaltReason::UnsupportedVersion { needed: 2 });
+                    *engine = None;
+                }
+                let posted = std::mem::take(&mut *sent.0.lock().expect("sent"));
+                letters.extend(posted.into_iter().map(|letter| (*node, letter)));
+            }
+            if letters.is_empty() {
+                break;
+            }
+            for (from, (to, message)) in letters {
+                let origin = link_from(from, &message);
+                match others.iter_mut().find(|(node, _)| *node == to) {
+                    Some((_, Some(engine))) => engine.deliver(now, origin, message),
+                    Some((_, None)) => {}
+                    None => mail.push((origin, message)),
+                }
+            }
+        }
+    }
+
+    // It reads of both slots at once and cannot apply the second.
+    for (origin, message) in mail {
+        behind.deliver(now, origin, message);
+    }
+    let mut events = Vec::new();
+    let result = behind.run(now, &mut events);
+    assert_eq!(result, Err(HaltReason::UnsupportedVersion { needed: 2 }));
+    assert!(behind.registry().applied() > known, "nothing was at stake");
+    assert!(events.is_empty(), "{events:?}");
+    drop(behind);
+    let (group, _) = Group::found(
+        bootstrap(3, 1),
+        vec![plain_node(), plain_node()],
+        Vec::new(),
+    )
+    .expect("valid");
+    let seat = Seat::new(group.genesis, ReplicaId(2), [9; 32], Box::new(()));
+    let again = Engine::open(disk, seat).expect("opens");
+    assert_eq!(again.registry().applied(), known);
 }
 
 /// The first boot of the third node.

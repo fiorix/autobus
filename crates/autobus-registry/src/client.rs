@@ -22,6 +22,7 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::RegistryMessage;
 use bytes::Bytes;
 
+use crate::admission::Admitted;
 #[cfg(any(test, feature = "testing"))]
 use crate::engine::Pace;
 use crate::engine::{Engine, Request, Seat};
@@ -100,8 +101,8 @@ impl LocalRegistry {
     /// applies its log. An interrupted last write is discarded. Damage to
     /// anything written before it is refused.
     ///
-    /// If other voters exist or are about to, the registry can be behind
-    /// what it showed before it stopped, until a
+    /// The registry holds at least what it showed before it stopped. If other
+    /// voters exist or are about to, they can have decided more, until a
     /// [`read_barrier`](RegistryClient::read_barrier) completes. The only
     /// voter has caught up when this returns.
     ///
@@ -121,23 +122,20 @@ impl LocalRegistry {
     /// `dir`, which must exist and be locked by the caller. If this fails or
     /// the process dies, `dir` holds either the whole registry or none.
     ///
-    /// `genesis` and `replica` are what the seed answered with, and
-    /// `snapshot` was read from it. The caller keeps the first two for
-    /// [`open`](Self::open).
+    /// `snapshot` was read from a seed and covers `admitted.through`. It has
+    /// to hold the node as `admitted` describes it, active and never booted,
+    /// or it is [`Unfit`](OpenError::Unfit) and nothing is written. A node
+    /// that has booted or votes is refused, because what it told the others
+    /// is not in the snapshot. The caller keeps the genesis and the replica
+    /// for [`open`](Self::open).
     ///
     /// Nothing is sent. Until somebody opens the registry, `dir` can be
-    /// emptied and filled again. A node that has booted or votes is refused,
-    /// because what it told the others is not in the snapshot.
+    /// emptied and filled again.
     ///
     /// Blocks on file operations.
-    pub fn join(
-        dir: &Path,
-        genesis: Genesis,
-        replica: ReplicaId,
-        snapshot: Snapshot,
-    ) -> Result<(), OpenError> {
-        let seat = seat(genesis, replica, Box::new(()))?;
-        Engine::join(Directory::new(dir.into()), seat, snapshot).map(drop)
+    pub fn join(dir: &Path, admitted: Admitted, snapshot: Snapshot) -> Result<(), OpenError> {
+        let files = Directory::new(dir.into());
+        Engine::join(files, admitted, random_seed()?, snapshot).map(drop)
     }
 
     pub(crate) fn start<F>(engine: Engine<F>, waker: Waker) -> Result<Self, OpenError>
@@ -161,9 +159,13 @@ impl LocalRegistry {
 }
 
 fn seat(genesis: Genesis, replica: ReplicaId, outbox: Box<dyn Outbox>) -> Result<Seat, OpenError> {
+    Ok(Seat::new(genesis, replica, random_seed()?, outbox))
+}
+
+fn random_seed() -> io::Result<[u8; 32]> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(io::Error::other)?;
-    Ok(Seat::new(genesis, replica, seed, outbox))
+    Ok(seed)
 }
 
 impl RegistryClient for LocalRegistry {
@@ -480,16 +482,16 @@ impl Shared {
     }
 
     /// Publishes `events`, answers every other admitted request with `rest`
-    /// and announces the halt after them. Nothing is admitted from then on.
+    /// and announces the halt after them. Nothing is admitted from then on,
+    /// and the view stays as it is.
     fn halt(
         &self,
         reason: HaltReason,
-        view: Option<Arc<RegistryView>>,
         events: Vec<RegistryEvent>,
         rest: impl Fn(RequestId) -> RegistryEvent,
     ) {
         let mut published = self.lock();
-        published.push(view, events);
+        published.push(None, events);
         let open = std::mem::take(&mut published.pending);
         published.push(None, open.into_iter().map(rest).collect());
         published.halted = true;
@@ -595,7 +597,6 @@ impl<F: Files> Worker<F> {
             // More may wait, and nothing says so again.
             Some(self.engine.now())
         };
-        let view = self.engine.registry().view();
         if let Err(reason) = result {
             // The engine answered what it was given. The others never
             // reached the log.
@@ -603,9 +604,10 @@ impl<F: Files> Worker<F> {
                 request,
                 reason: SubmitError::Halted,
             };
-            self.shared.halt(reason, view, events, rest);
+            self.shared.halt(reason, events, rest);
             return false;
         }
+        let view = self.engine.registry().view();
         self.shared.publish(view, events);
         !stops
     }
@@ -642,10 +644,9 @@ impl Drop for HaltOnPanic {
     fn drop(&mut self) {
         if thread::panicking() {
             // Any of the requests may have reached the log.
-            self.0
-                .halt(HaltReason::Storage, None, Vec::new(), |request| {
-                    RegistryEvent::Unknown { request }
-                });
+            self.0.halt(HaltReason::Storage, Vec::new(), |request| {
+                RegistryEvent::Unknown { request }
+            });
         }
     }
 }

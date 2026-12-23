@@ -147,13 +147,13 @@ fn no_failed_operation_loses_an_acknowledged_slot() {
     // Each operation is a run of its own, so spread them over threads.
     let next = AtomicUsize::new(0);
     let seen = Mutex::new(BTreeSet::new());
-    let unknown_fates: u32 = std::thread::scope(|scope| {
+    let unknown_fates: usize = std::thread::scope(|scope| {
         let work = || {
             let fail_at =
                 || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|at| *at < operations);
             std::iter::from_fn(fail_at)
-                .map(|at| u32::from(fail_one(at, &proposals, &snapshots, &seen)))
-                .sum::<u32>()
+                .map(|at| usize::from(fail_one(at, &proposals, &snapshots, &seen)))
+                .sum::<usize>()
         };
         let workers: Vec<_> = (0..6).map(|_| scope.spawn(work)).collect();
         let joined = workers.into_iter().map(|worker| worker.join());
@@ -161,8 +161,8 @@ fn no_failed_operation_loses_an_acknowledged_slot() {
     });
     assert_eq!(
         unknown_fates,
-        11 * 4,
-        "whatever fails before the slot is accepted durably"
+        operations - created,
+        "a turn that fails reports no outcome"
     );
 }
 
