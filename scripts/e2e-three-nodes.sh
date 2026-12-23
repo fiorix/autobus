@@ -4,8 +4,9 @@
 # them through a node without a vote, and both are made voters. Then a
 # record published through any node is read from every node, a graceful
 # restart of one node loses nothing, a node that is killed comes back and
-# the cluster recovers what it held, and a node left without a majority
-# of the voters turns clients away until the others return.
+# the cluster recovers what it held, a node that falls silent is counted
+# down and up again, and a node left without a majority of the voters
+# turns clients away until the others return.
 #
 # The data directories must be on a filesystem the store accepts, so they
 # are created under target/ and not under /tmp. Needs curl, for the two
@@ -282,6 +283,18 @@ served invoices "bill-1 bill-2 bill-3 "
 for n in 1 2 3; do
     OUT=$(client "$n" pub orders "three-$n")
 done
+served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
+
+echo "== a node that falls silent is counted down, and up again when it answers"
+# The process stands still: it holds its connections and says nothing.
+# The voters stop hearing it, and when the node timeout has passed the
+# registry has it down, without anybody having said so.
+kill -STOP "$(cat "$DIR/pid3")"
+nodes_up 1 2
+# It goes on under the same boot, and is up again once it is heard.
+kill -CONT "$(cat "$DIR/pid3")"
+nodes_up 1 3
+shards_open 1
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 
 echo "== a node that loses the majority turns clients away"
