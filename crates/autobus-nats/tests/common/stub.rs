@@ -1,0 +1,543 @@
+//! In-memory scripted stub [`Backend`] shared by integration, CLI and
+//! interoperability tests (never compiled into the product binary).
+
+#![allow(dead_code)]
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use autobus_core::hash::shard_of;
+use autobus_core::id::{ClientKey, ClusterId, Epoch, GenerationId, Offset, Permissions, ShardId};
+use autobus_core::ingress::{
+    Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError, PublishInfo,
+    ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart, ServerInfo,
+};
+use autobus_core::position::{Cursor, Position};
+use autobus_core::queue::QueueName;
+use autobus_core::record::{Record, RecordFields};
+use autobus_nats::batch::compare_within_generation;
+use autobus_nats::read_item_wire_bytes;
+use bytes::Bytes;
+use tokio::sync::Notify;
+
+#[derive(Clone, Debug)]
+pub struct ScriptedPublish {
+    pub result: Result<PublishAck, PublishError>,
+    pub delay: Duration,
+}
+
+#[derive(Clone, Debug)]
+struct StoredEntry {
+    queue: Option<QueueName>,
+    item: ReadItem,
+}
+
+struct StubState {
+    server_info: ServerInfo,
+    generation: GenerationId,
+    generation_order: Vec<GenerationId>,
+    epoch: Option<Epoch>,
+    next_offset: u64,
+    dedup_window_ms: u64,
+    shard_ready: bool,
+    id_ready: bool,
+    admission_budget_ms: u64,
+    keys: HashMap<ClientKey, Permissions>,
+    entries: Vec<StoredEntry>,
+    dedup: HashMap<(String, Bytes), PublishAck>,
+    publish_scripts: VecDeque<ScriptedPublish>,
+    publish_info_scripts: VecDeque<Result<PublishInfo, PublishError>>,
+    read_scripts: VecDeque<Result<ReadBatch, ReadError>>,
+    next_timestamp_ms: u64,
+}
+
+/// Configurable in-memory backend for testing `autobus-nats` and the `autobus`
+/// CLI end to end.
+pub struct StubBackend {
+    ready: AtomicBool,
+    authorize_not_ready: AtomicBool,
+    state: Mutex<StubState>,
+    notify: Notify,
+}
+
+impl StubBackend {
+    pub fn new(cluster_id: ClusterId, generation: GenerationId) -> Arc<Self> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1_700_000_000_000, |d| d.as_millis() as u64);
+        Arc::new(Self {
+            ready: AtomicBool::new(true),
+            authorize_not_ready: AtomicBool::new(false),
+            state: Mutex::new(StubState {
+                server_info: ServerInfo {
+                    server_id: "node-1".into(),
+                    server_name: "stub-node-1".into(),
+                    version: "0.1.0-test".into(),
+                    cluster_id,
+                    max_payload: 1024 * 1024,
+                    connect_urls: Vec::new(),
+                },
+                generation,
+                generation_order: vec![generation],
+                epoch: Some(Epoch::FIRST),
+                next_offset: 1,
+                dedup_window_ms: 120_000,
+                shard_ready: true,
+                id_ready: true,
+                admission_budget_ms: 100,
+                keys: HashMap::new(),
+                entries: Vec::new(),
+                dedup: HashMap::new(),
+                publish_scripts: VecDeque::new(),
+                publish_info_scripts: VecDeque::new(),
+                read_scripts: VecDeque::new(),
+                next_timestamp_ms: now_ms,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, AtomicOrdering::Release);
+    }
+
+    pub fn set_authorize_not_ready(&self, not_ready: bool) {
+        self.authorize_not_ready
+            .store(not_ready, AtomicOrdering::Release);
+    }
+
+    pub fn set_connect_urls(&self, urls: Vec<String>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .server_info
+            .connect_urls = urls;
+    }
+
+    pub fn set_max_payload(&self, max_payload: u32) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .server_info
+            .max_payload = max_payload;
+    }
+
+    pub fn grant_key(&self, key: ClientKey, perms: Permissions) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .keys
+            .insert(key, perms);
+    }
+
+    pub fn revoke_key(&self, key: ClientKey) {
+        self.state.lock().expect("stub lock").keys.remove(&key);
+    }
+
+    pub fn set_epoch(&self, epoch: Option<Epoch>, next_offset: u64) {
+        let mut s = self.state.lock().expect("stub lock");
+        s.epoch = epoch;
+        s.next_offset = next_offset;
+    }
+
+    pub fn set_dedup_window_ms(&self, ms: u64) {
+        self.state.lock().expect("stub lock").dedup_window_ms = ms;
+    }
+
+    pub fn set_generation(&self, generation: GenerationId, emit_recovery_gap: bool) {
+        let mut s = self.state.lock().expect("stub lock");
+        if emit_recovery_gap && s.generation != generation {
+            s.entries.push(StoredEntry {
+                queue: None,
+                item: ReadItem::Gap(Gap {
+                    kind: GapKind::Loss,
+                    next_after: Cursor::GenerationStart(generation),
+                    reason: Some(GapReason::ClusterRecovery),
+                }),
+            });
+        }
+        if !s.generation_order.contains(&generation) {
+            s.generation_order.push(generation);
+        }
+        s.generation = generation;
+        s.epoch = Some(Epoch::FIRST);
+        s.next_offset = 1;
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    pub fn push_gap(&self, queue: Option<QueueName>, gap: Gap) {
+        let mut s = self.state.lock().expect("stub lock");
+        s.entries.push(StoredEntry {
+            queue,
+            item: ReadItem::Gap(gap),
+        });
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    pub fn push_record_explicit(
+        &self,
+        queue: QueueName,
+        position: Position,
+        timestamp_ms: u64,
+        msg_id: Option<Bytes>,
+        headers: Bytes,
+        payload: Bytes,
+    ) {
+        let record = Record::new(RecordFields {
+            position,
+            queue: queue.clone(),
+            timestamp_ms,
+            msg_id,
+            headers,
+            payload,
+        });
+        let mut s = self.state.lock().expect("stub lock");
+        if !s.generation_order.contains(&position.generation()) {
+            s.generation_order.push(position.generation());
+        }
+        s.entries.push(StoredEntry {
+            queue: Some(queue),
+            item: ReadItem::Record(record),
+        });
+        drop(s);
+        self.notify.notify_waiters();
+    }
+
+    pub fn script_publish(&self, result: Result<PublishAck, PublishError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .publish_scripts
+            .push_back(ScriptedPublish {
+                result,
+                delay: Duration::ZERO,
+            });
+    }
+
+    pub fn script_publish_delayed(
+        &self,
+        result: Result<PublishAck, PublishError>,
+        delay: Duration,
+    ) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .publish_scripts
+            .push_back(ScriptedPublish { result, delay });
+    }
+
+    pub fn script_publish_info(&self, result: Result<PublishInfo, PublishError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .publish_info_scripts
+            .push_back(result);
+    }
+
+    pub fn script_read(&self, result: Result<ReadBatch, ReadError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .read_scripts
+            .push_back(result);
+    }
+
+    pub fn clear_scripts(&self) {
+        let mut s = self.state.lock().expect("stub lock");
+        s.publish_scripts.clear();
+        s.publish_info_scripts.clear();
+        s.read_scripts.clear();
+    }
+
+    pub fn record_count(&self, queue: &str) -> usize {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .entries
+            .iter()
+            .filter(|e| matches!(&e.item, ReadItem::Record(r) if r.queue().as_str() == queue))
+            .count()
+    }
+
+    pub fn records_for(&self, queue: &str) -> Vec<Record> {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .entries
+            .iter()
+            .filter_map(|e| match &e.item {
+                ReadItem::Record(r) if r.queue().as_str() == queue => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn try_read_once(&self, request: &ReadRequest) -> Result<Option<ReadBatch>, ReadError> {
+        let mut s = self.state.lock().expect("stub lock");
+        if let Some(scripted) = s.read_scripts.pop_front() {
+            return scripted.map(Some);
+        }
+
+        let active_gen = s.generation;
+        let gen_order = s.generation_order.clone();
+
+        let item_cursor = |item: &ReadItem| -> Cursor {
+            match item {
+                ReadItem::Record(r) => r.position().cursor(),
+                ReadItem::Gap(g) => g.next_after,
+            }
+        };
+
+        let compare_cursors = |a: Cursor, b: Cursor| -> Option<Ordering> {
+            let ga = gen_order.iter().position(|g| *g == a.generation())?;
+            let gb = gen_order.iter().position(|g| *g == b.generation())?;
+            if ga != gb {
+                return Some(ga.cmp(&gb));
+            }
+            compare_within_generation(a, b)
+        };
+
+        // Determine tip watermark across the shard.
+        let tip_cursor = s
+            .entries
+            .last()
+            .map(|e| item_cursor(&e.item))
+            .unwrap_or(Cursor::GenerationStart(active_gen));
+
+        match request.start {
+            ReadStart::Tail => {
+                return Ok(Some(ReadBatch {
+                    items: Vec::new(),
+                    next_after: tip_cursor,
+                }));
+            }
+            ReadStart::After(cursor) => {
+                if !gen_order.contains(&cursor.generation()) {
+                    return Err(ReadError::HistoryUnavailable);
+                }
+            }
+            ReadStart::Oldest | ReadStart::Time(_) => {}
+        }
+
+        let mut items = Vec::new();
+        let mut bytes_used: u64 = 0;
+        let mut watermark = match request.start {
+            ReadStart::After(c) => c,
+            ReadStart::Oldest | ReadStart::Time(_) | ReadStart::Tail => {
+                Cursor::GenerationStart(active_gen)
+            }
+        };
+
+        for entry in &s.entries {
+            let c = item_cursor(&entry.item);
+
+            let after_start = match request.start {
+                ReadStart::Oldest => true,
+                ReadStart::After(after) => {
+                    matches!(compare_cursors(after, c), Some(Ordering::Less))
+                }
+                ReadStart::Time(start_ms) => match &entry.item {
+                    ReadItem::Record(r) => r.timestamp_ms() >= start_ms,
+                    ReadItem::Gap(_) => true,
+                },
+                ReadStart::Tail => false,
+            };
+            if !after_start {
+                continue;
+            }
+
+            let matches_queue = match &entry.queue {
+                None => true,
+                Some(q) => q == &request.queue,
+            };
+
+            if !matches_queue {
+                // Watermark may step past records of other queues only if we
+                // haven't stopped early due to count/byte limits.
+                if items.len() < request.max_items as usize {
+                    watermark = c;
+                }
+                continue;
+            }
+
+            let item_bytes = read_item_wire_bytes(&entry.item);
+            if items.is_empty() && item_bytes > request.max_bytes {
+                return Err(ReadError::TooLarge {
+                    required: item_bytes,
+                });
+            }
+            if items.len() >= request.max_items as usize
+                || bytes_used.saturating_add(item_bytes) > request.max_bytes
+            {
+                break;
+            }
+
+            bytes_used = bytes_used.saturating_add(item_bytes);
+            items.push(entry.item.clone());
+            watermark = c;
+        }
+
+        if items.is_empty() {
+            if matches!(request.start, ReadStart::Time(_)) {
+                watermark = tip_cursor;
+            }
+            if request.wait_ms > 0 {
+                return Ok(None);
+            }
+        }
+
+        Ok(Some(ReadBatch {
+            items,
+            next_after: watermark,
+        }))
+    }
+}
+
+impl Backend for StubBackend {
+    fn server_info(&self) -> ServerInfo {
+        self.state.lock().expect("stub lock").server_info.clone()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(AtomicOrdering::Acquire)
+    }
+
+    async fn authorize(&self, key: ClientKey) -> Result<Permissions, NotReady> {
+        if self.authorize_not_ready.load(AtomicOrdering::Acquire) || !self.is_ready() {
+            return Err(NotReady);
+        }
+        let perms = self
+            .state
+            .lock()
+            .expect("stub lock")
+            .keys
+            .get(&key)
+            .copied()
+            .unwrap_or(Permissions::NONE);
+        Ok(perms)
+    }
+
+    async fn publish(&self, publish: Publish) -> Result<PublishAck, PublishError> {
+        let scripted = self
+            .state
+            .lock()
+            .expect("stub lock")
+            .publish_scripts
+            .pop_front();
+        if let Some(script) = scripted {
+            if !script.delay.is_zero() {
+                tokio::time::sleep(script.delay).await;
+            }
+            return script.result;
+        }
+
+        let mut s = self.state.lock().expect("stub lock");
+        if let Some(expected_gen) = publish.expected_generation
+            && expected_gen != s.generation
+        {
+            return Err(PublishError::GenerationChanged {
+                active: s.generation,
+            });
+        }
+        if let Some(min_dedup) = publish.min_dedup_ms
+            && s.dedup_window_ms < min_dedup
+        {
+            return Err(PublishError::DedupWindowTooShort {
+                effective_ms: s.dedup_window_ms,
+            });
+        }
+        if !s.shard_ready {
+            return Err(PublishError::ShardUnavailable);
+        }
+        if publish.msg_id.is_some() && !s.id_ready {
+            return Err(PublishError::IdNotReady);
+        }
+        let Some(epoch) = s.epoch else {
+            return Err(PublishError::ShardUnavailable);
+        };
+
+        if let Some(ref msg_id) = publish.msg_id {
+            let dedup_key = (publish.queue.as_str().to_owned(), msg_id.clone());
+            if let Some(existing) = s.dedup.get(&dedup_key).copied() {
+                return Ok(PublishAck {
+                    duplicate: true,
+                    ..existing
+                });
+            }
+        }
+
+        let offset = Offset::new(s.next_offset).ok_or(PublishError::CapacityExhausted)?;
+        let position =
+            Position::new(s.generation, epoch, offset).ok_or(PublishError::CapacityExhausted)?;
+        s.next_offset += 1;
+
+        let ts = s.next_timestamp_ms;
+        s.next_timestamp_ms += 1;
+
+        let shard: ShardId = shard_of(&publish.queue, 256);
+        let record = Record::new(RecordFields {
+            position,
+            queue: publish.queue.clone(),
+            timestamp_ms: ts,
+            msg_id: publish.msg_id.clone(),
+            headers: publish.headers,
+            payload: publish.payload,
+        });
+        s.entries.push(StoredEntry {
+            queue: Some(publish.queue.clone()),
+            item: ReadItem::Record(record),
+        });
+
+        let ack = PublishAck {
+            shard,
+            position,
+            duplicate: false,
+        };
+        if let Some(msg_id) = publish.msg_id {
+            s.dedup
+                .insert((publish.queue.as_str().to_owned(), msg_id), ack);
+        }
+        drop(s);
+        self.notify.notify_waiters();
+        Ok(ack)
+    }
+
+    async fn publish_info(&self, queue: QueueName) -> Result<PublishInfo, PublishError> {
+        let mut s = self.state.lock().expect("stub lock");
+        if let Some(scripted) = s.publish_info_scripts.pop_front() {
+            return scripted;
+        }
+        Ok(PublishInfo {
+            generation: s.generation,
+            shard: shard_of(&queue, 256),
+            epoch: s.epoch,
+            dedup_window_ms: s.dedup_window_ms,
+            ready: s.shard_ready,
+            id_ready: s.id_ready,
+            max_payload: s.server_info.max_payload,
+            admission_budget_ms: s.admission_budget_ms,
+        })
+    }
+
+    async fn read(&self, request: ReadRequest) -> Result<ReadBatch, ReadError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(request.wait_ms);
+        loop {
+            let notified = self.notify.notified();
+            if let Some(batch) = self.try_read_once(&request)? {
+                return Ok(batch);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let mut req_now = request;
+                req_now.wait_ms = 0;
+                return self.try_read_once(&req_now)?.ok_or(ReadError::Unavailable);
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+}
