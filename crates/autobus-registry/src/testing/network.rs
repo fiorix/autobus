@@ -6,9 +6,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-#[cfg(test)]
-use autobus_core::id::Slot;
-use autobus_core::id::{NodeId, ReplicaId};
+use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Bootstrap, Genesis, RegistryClient, RegistryView, Rejected};
 use autobus_core::time::MonoTime;
@@ -28,6 +26,7 @@ use crate::machine::{Registry, founding};
 #[cfg(test)]
 use crate::peer::Inbox;
 use crate::peer::Outbox;
+use crate::transfer::{PullError, Snapshot, SnapshotPull};
 
 /// What the network between the nodes does to a message.
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +73,8 @@ pub struct Network {
     cuts: BTreeSet<(NodeId, NodeId)>,
     weather: Weather,
     pace: Pace,
+    /// What arrived for the node that joins right now.
+    joining: Option<(NodeId, Vec<RegistryMessage>)>,
     #[cfg(test)]
     trail: Trail,
     #[cfg(test)]
@@ -159,6 +160,7 @@ impl Network {
             cuts: BTreeSet::new(),
             weather: Weather::default(),
             pace: Pace::default(),
+            joining: None,
             #[cfg(test)]
             trail: Trail::new(),
             #[cfg(test)]
@@ -267,6 +269,68 @@ impl Network {
         let (seat, outbox) = self.seat(replica);
         let engine = Engine::open(disk, seat)?;
         self.start(node, engine, outbox)
+    }
+
+    /// Reads the registry at `at_least` or later from `seed`, as `node`,
+    /// which was admitted and has nothing yet. The network runs meanwhile.
+    pub fn read_snapshot(
+        &mut self,
+        node: NodeId,
+        seed: NodeId,
+        at_least: Slot,
+    ) -> Result<Snapshot, PullError> {
+        self.joining = Some((node, Vec::new()));
+        let snapshot = self.pull(node, seed, at_least);
+        self.joining = None;
+        snapshot
+    }
+
+    fn pull(&mut self, node: NodeId, seed: NodeId, at_least: Slot) -> Result<Snapshot, PullError> {
+        self.starts += 1;
+        let origin = Origin {
+            peer: PeerId { node, boot: None },
+            class: LinkClass::Bulk,
+            dialed: false,
+            link: self.starts << 32,
+        };
+        let mut pull = SnapshotPull::new(self.now, self.starts, at_least);
+        loop {
+            while let Some(request) = pull.poll(self.now)? {
+                self.post(seed, origin, request);
+            }
+            let due = pull.deadline();
+            let next = self.deadline().map_or(due, |at| at.min(due));
+            self.run(next);
+            let arrived = self.joining.as_mut().map(|(_, mail)| std::mem::take(mail));
+            for answer in arrived.into_iter().flatten() {
+                if let Some(snapshot) = pull.receive(self.now, answer)? {
+                    return Ok(snapshot);
+                }
+            }
+        }
+    }
+
+    /// Gives the admitted `node` a disk with the registry that `snapshot`
+    /// holds, and starts it.
+    pub fn join(
+        &mut self,
+        node: NodeId,
+        replica: ReplicaId,
+        snapshot: Snapshot,
+    ) -> Result<(), OpenError> {
+        if self.nodes.contains_key(&node) {
+            return Err(OpenError::Exists);
+        }
+        let disk = Memory::default();
+        let (seat, _) = self.seat(replica);
+        Engine::join(disk.clone(), seat, snapshot)?;
+        let host = Host {
+            replica,
+            disk,
+            process: None,
+        };
+        self.nodes.insert(node, host);
+        self.restart(node)
     }
 
     /// Whether `node` runs and its registry has not halted.
@@ -419,6 +483,12 @@ impl Network {
     }
 
     fn deliver(&mut self, flight: Flight) {
+        if let Some((node, mail)) = &mut self.joining
+            && *node == flight.to
+        {
+            mail.push(flight.message);
+            return;
+        }
         let host = self.nodes.get_mut(&flight.to);
         if let Some(process) = host.and_then(|host| host.process.as_mut()) {
             process

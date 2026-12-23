@@ -9,7 +9,7 @@ use std::sync::Arc;
 use autobus_core::codec_struct;
 use autobus_core::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
-    Permissions, ReplicaId, Roles, ShardId, Slot,
+    Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
@@ -23,7 +23,14 @@ pub(crate) struct State {
     pub cluster: Cluster,
     pub clock: Clock,
     pub nodes: BTreeMap<NodeId, Node>,
+    /// The identities the next admission grants. Neither ever comes back,
+    /// whatever becomes of the node.
+    pub next_node: NodeId,
+    pub next_replica: ReplicaId,
     pub keys: BTreeMap<ClientKey, Permissions>,
+    /// None of them has expired. One that is used up stays until it does,
+    /// so that creating it again changes nothing.
+    pub tokens: BTreeMap<TokenId, Token>,
     /// Registry time of the first boot applied while no shard had an
     /// assignment. Set until a shard is placed.
     pub cold_since_ms: Option<u64>,
@@ -37,10 +44,36 @@ codec_struct!(State {
     cluster,
     clock,
     nodes,
+    next_node,
+    next_replica,
     keys,
+    tokens,
     cold_since_ms,
     admin_results,
     shards
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Token {
+    /// These five are the request, which tells a retry from another one.
+    pub by: ClientKey,
+    pub secret_sha256: [u8; 32],
+    pub ttl_ms: u64,
+    pub uses: u32,
+    pub roles: Roles,
+    /// The registry time from which it admits nobody.
+    pub expires_ms: u64,
+    pub uses_left: u32,
+}
+
+codec_struct!(Token {
+    by,
+    secret_sha256,
+    ttl_ms,
+    uses,
+    roles,
+    expires_ms,
+    uses_left
 });
 
 /// How many admin results are kept.
@@ -486,6 +519,24 @@ impl State {
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
             "boot from a later slot",
+        )?;
+        let keys = self.nodes.values().map(|node| node.key);
+        let replicas = self.nodes.values().map(|node| node.replica);
+        ensure(
+            keys.collect::<BTreeSet<_>>().len() == self.nodes.len()
+                && replicas.clone().collect::<BTreeSet<_>>().len() == self.nodes.len(),
+            "two nodes with one identity",
+        )?;
+        ensure(
+            self.nodes.keys().all(|id| *id < self.next_node)
+                && replicas.max() < Some(self.next_replica),
+            "a node beyond the allocated ones",
+        )?;
+        ensure(
+            self.tokens
+                .values()
+                .all(|t| t.expires_ms > self.clock.time_ms && t.uses_left <= t.uses),
+            "a token beyond its terms",
         )?;
         for (index, shard) in self.shards.iter().enumerate() {
             let latest = shard.last_decision.max(shard.hold.map(|hold| hold.since));

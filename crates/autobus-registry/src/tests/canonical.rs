@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use autobus_core::id::ShardId;
+use autobus_core::id::{ShardId, TokenId};
 use autobus_core::registry::{Applied, Changed, Command, ExpectedState, Phase, StopEvidence};
 
 use super::*;
@@ -167,6 +167,27 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         .collect();
     let command = rig.seal_clean(second, &tails);
     run(&mut rig, 1, command).expect("sealed");
+
+    // Two more nodes may come and one does.
+    let token = TokenId([7; 16]);
+    let command = Command::TokenCreate {
+        by: ADMIN,
+        token,
+        secret_sha256: [8; 32],
+        ttl_ms: 600_000,
+        uses: 2,
+        roles: Roles::ALL,
+    };
+    run(&mut rig, 1, command).expect("token");
+    let command = Command::Admit {
+        token,
+        key: NodeKey([9; 32]),
+        url: "https://node-5.test".to_owned(),
+        zone: Some("z".to_owned()),
+        roles: Roles::STORAGE,
+        weight: 3,
+    };
+    run(&mut rig, 2, command).expect("admitted");
     let base_seq = rig.view().tick_seq;
     run(
         &mut rig,
@@ -190,7 +211,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 }
 
 #[test]
@@ -331,21 +352,22 @@ fn a_fixed_snapshot_has_fixed_bytes() {
     assert_eq!(hex(&rig.registry.digest()), SNAPSHOT_DIGEST);
 }
 
-const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c10100000001000000111111111111\
-    111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d4010000000000e8\
-    03000000000000e8030000000000008813000000000000b80b0000000000003075000000000000c800000000\
-    00000060ea000000000000307500000000000001000000983a00000000000060ea0000000000001027000000\
-    000000f40100000000000008000000080000000000000400000000c027090000000000010000000100000000\
-    0000000000000000000000000000000100000001000000000000000100000001010101010101010101010101\
-    010101010101010101010101010101010101011300000068747470733a2f2f6e6f64652d312e746573740003\
-    010000000001010100000000000000000100000000000000010000000000000005000000302e312e30010000\
-    000000000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad070000\
-    0000000100000001010000000100000011111111111111111111111111111111000000000100000011111111\
-    1111111111111111111111110100000000000000010000000000000001000000111111111111111111111111\
-    111111110100000000000000010000000000000000000000000000000000c0d4010000000000010000000000\
-    0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    0000000000";
-const SNAPSHOT_DIGEST: &str = "bcffe01b23fca96d28e9af2c0663a8105a5501b12a9b674ac8251fa4529516f4";
+const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c101000000010000001111\
+    11111111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d401\
+    0000000000e803000000000000e8030000000000008813000000000000b80b0000000000003075000000\
+    000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
+    00000000001027000000000000f40100000000000008000000080000000000000400000000c027090000\
+    000000010000000100000000000000000000000000000000000000010000000100000000000000010000\
+    000101010101010101010101010101010101010101010101010101010101010101130000006874747073\
+    3a2f2f6e6f64652d312e7465737400030100000000010101000000000000000001000000000000000100\
+    00000000000005000000302e312e30010000000000000002000000000000000200000001000000adadad\
+    adadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000000000000000000010000\
+    000101000000010000001111111111111111111111111111111100000000010000001111111111111111\
+    111111111111111101000000000000000100000000000000010000001111111111111111111111111111\
+    11110100000000000000010000000000000000000000000000000000c0d4010000000000010000000000\
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    00000000000000";
+const SNAPSHOT_DIGEST: &str = "b4aefc86bfcec78fe11766ea2013e0693dc769cbe02adf342e05f99cbec698ce";
 
 #[test]
 fn a_fixed_trace_has_a_fixed_digest() {
@@ -358,9 +380,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "fb9469f128ec327aecb18d43fcfaeeca8d4d783e06ff332509f62aec8ae547bb",
-    "6d6e84f6fe664a438e1fb956039f6f9e4e4616dc359473878bf96c5c185d29b8",
-    "896cd79b56ba010311872d714618ccdda485e766f5a965e299b559141dd42936",
+    "f0a43c6dbf61ac07096ab6186e721d9b8b951ddb6f49a2e9ef8eadaf857bb955",
+    "943d695648da9dca9411b14a794e9fe8d5c5a88bb4dced9686abcb2b0f07c0e2",
+    "f117c6273ce6abdb9e507603c4d699d0a863f06e9fb1c4f730d6861f976dbd75",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -424,15 +446,22 @@ fn damaged_snapshots_are_refused() {
     }
 }
 
+fn node_of(state: &mut crate::state::State) -> &mut crate::state::Node {
+    state.nodes.get_mut(&NodeId(1)).expect("node")
+}
+
 fn boot_of(state: &mut crate::state::State) -> &mut crate::state::Boot {
-    let node = state.nodes.get_mut(&NodeId(1)).expect("node");
-    node.boot.as_mut().expect("booted")
+    node_of(state).boot.as_mut().expect("booted")
+}
+
+fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
+    state.tokens.values_mut().next().expect("token")
 }
 
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 14] = [
+    let edits: [Edit; 20] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
@@ -448,6 +477,12 @@ fn impossible_states_are_refused() {
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).recovered = Some(Slot(1_000)),
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).forced[0].slot = Slot(1_000),
         |s| s.cluster.version = 0,
+        |s| s.next_node = NodeId(5),
+        |s| s.next_replica = ReplicaId(5),
+        |s| node_of(s).key = NodeKey([2; 32]),
+        |s| node_of(s).replica = ReplicaId(2),
+        |s| token_of(s).uses_left = 3,
+        |s| token_of(s).expires_ms = s.clock.time_ms,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

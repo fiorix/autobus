@@ -79,6 +79,8 @@ impl Registry {
                         used_nonces: BTreeSet::new(),
                     },
                 );
+                state.next_node = NodeId(u64::from(id) + 1);
+                state.next_replica = ReplicaId(u32::from(id) + 1);
             }
         });
         Ok(registry)

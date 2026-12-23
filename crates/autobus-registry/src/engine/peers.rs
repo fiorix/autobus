@@ -347,7 +347,7 @@ fn booting<'a>(
     Ok(state.boot.map(|_| (*node, state)))
 }
 
-fn latest(registry: &Registry, replica: &quepaxa::Replica) -> Option<Snapshot> {
+pub(super) fn latest(registry: &Registry, replica: &quepaxa::Replica) -> Option<Snapshot> {
     registry.applied().map(|through| Snapshot {
         through,
         state: registry.snapshot().into(),

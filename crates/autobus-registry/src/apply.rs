@@ -17,6 +17,7 @@ use autobus_core::registry::{
     Rejected, Settings,
 };
 
+use crate::admission::{Candidate, TokenRequest};
 use crate::placement::{Vacancy, can_place, place};
 use crate::state::{
     Boot, Chain, Clock, Cluster, EpochState, MAX_WEIGHT, MemberState, Node, Shard, State,
@@ -45,6 +46,7 @@ const FIRST_REPLICA: ReplicaId = ReplicaId(1);
 pub(crate) struct Changes {
     pub cluster: bool,
     pub keys: bool,
+    pub tokens: bool,
     pub nodes: BTreeSet<NodeId>,
     pub shards: BTreeSet<ShardId>,
     /// Whether the slot has advanced registry time.
@@ -164,12 +166,44 @@ pub(crate) fn apply(
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
+        Command::TokenCreate {
+            by,
+            token,
+            secret_sha256,
+            ttl_ms,
+            uses,
+            roles,
+        } => {
+            let request = TokenRequest {
+                by: *by,
+                secret_sha256: *secret_sha256,
+                ttl_ms: *ttl_ms,
+                uses: *uses,
+                roles: *roles,
+            };
+            state.token_create(*token, request, changes)
+        }
+        Command::Admit {
+            token,
+            key,
+            url,
+            zone,
+            roles,
+            weight,
+        } => {
+            let candidate = Candidate {
+                key: *key,
+                url,
+                zone: zone.as_ref(),
+                roles: *roles,
+                weight: *weight,
+            };
+            state.admit(*token, candidate, changes)
+        }
         // The schema has these and this binary has no rules for them.
-        Command::TokenCreate { .. }
-        | Command::Admit { .. }
-        | Command::Suspect { .. }
-        | Command::Unsuspect { .. }
-        | Command::Promote { .. } => Err(Rejected::Invalid),
+        Command::Suspect { .. } | Command::Unsuspect { .. } | Command::Promote { .. } => {
+            Err(Rejected::Invalid)
+        }
     }
 }
 
@@ -184,6 +218,13 @@ struct Reseat<'a> {
 
 fn is_text(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len())
+}
+
+/// Whether a node can be entered with these.
+pub(crate) fn describes_node(url: &str, zone: Option<&String>, weight: u32) -> bool {
+    is_text(url, MAX_URL)
+        && zone.is_none_or(|zone| is_text(zone, MAX_ZONE))
+        && (1..=MAX_WEIGHT).contains(&weight)
 }
 
 fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
@@ -209,9 +250,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
         && (1..=MAX_SHARDS).contains(&request.shard_count)
         && (1..=MAX_PAYLOAD).contains(&request.max_payload)
         && settings_are_valid(&request.settings, request.max_dedup_window_ms)
-        && is_text(&request.url, MAX_URL)
-        && request.zone.as_ref().is_none_or(|z| is_text(z, MAX_ZONE))
-        && (1..=MAX_WEIGHT).contains(&request.weight);
+        && describes_node(&request.url, request.zone.as_ref(), request.weight);
     if !valid {
         return Err(Rejected::Invalid);
     }
@@ -240,9 +279,12 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
         },
         clock: Clock::default(),
         nodes: BTreeMap::from([(FIRST_NODE, node)]),
+        next_node: NodeId(FIRST_NODE.0 + 1),
+        next_replica: ReplicaId(FIRST_REPLICA.0 + 1),
         // Permissions never imply each other, so the only key of a new
         // cluster needs all of them to be of any use.
         keys: BTreeMap::from([(request.admin_key, Permissions::ALL)]),
+        tokens: BTreeMap::new(),
         cold_since_ms: None,
         admin_results: Vec::new(),
         shards: (0..request.shard_count).map(|_| Shard::default()).collect(),
@@ -312,6 +354,7 @@ impl State {
         };
         self.clock = Clock { time_ms, seq };
         changes.ticked = true;
+        self.expire_tokens(changes);
         let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
         for (shard, id) in self.shards.iter_mut().zip(0..) {
             if shard.elapse(time_ms, cooldown_ms) {

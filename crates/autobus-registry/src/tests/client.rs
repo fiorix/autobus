@@ -208,6 +208,33 @@ fn a_registry_survives_restarts_on_a_real_directory() {
 }
 
 #[test]
+fn an_admitted_node_joins_in_a_real_directory() {
+    let dir = Scratch::new("join");
+    let genesis = crate::genesis(GENERATION, ReplicaId(1));
+    let (_, snapshot) = super::admission::admitted();
+    let through = snapshot.through();
+    let join = || LocalRegistry::join(&dir.0, genesis.clone(), ReplicaId(2), snapshot.clone());
+    let open = || {
+        let outbox = Box::new(());
+        LocalRegistry::open(&dir.0, genesis.clone(), ReplicaId(2), outbox, waker())
+    };
+    assert!(matches!(open(), Err(OpenError::Missing)));
+    join().expect("joins");
+    assert!(matches!(join(), Err(OpenError::Exists)));
+    for _ in 0..2 {
+        let view = open().expect("opens").view();
+        assert_eq!(view.applied, through);
+        assert_eq!(view.nodes[&NodeId(2)].replica, ReplicaId(2));
+    }
+    // Whoever did not note down that it joined begins again.
+    for file in std::fs::read_dir(&dir.0).expect("a directory") {
+        std::fs::remove_file(file.expect("a file").path()).expect("removed");
+    }
+    join().expect("joins again");
+    open().expect("opens");
+}
+
+#[test]
 fn requests_that_wait_for_a_sync_share_the_next_slot() {
     let memory = Memory::default();
     let engine = create(&memory, bootstrap(1, 1)).expect("created");

@@ -737,7 +737,9 @@ fn a_log_of_another_format_is_refused_as_such() {
     };
     let first = [&1_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 10]].concat();
     let second = [&2_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 40]].concat();
-    for header in [&first, &second] {
+    // This one looked the same and stood for another state.
+    let third = [&3_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 32]].concat();
+    for header in [&first, &second, &third] {
         let whole = three_records().with_file("log", &frame(header));
         let mut alone = whole.clone();
         alone.names.retain(|name, _| *name == "log");

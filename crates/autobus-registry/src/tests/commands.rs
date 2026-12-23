@@ -1,7 +1,7 @@
 //! Cluster, clock, node and assignment commands, and every rejection.
 
 use autobus_core::id::{
-    ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Paths, ShardId, Slot, TokenId,
+    ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Paths, ShardId, Slot,
 };
 use autobus_core::registry::{
     Applied, Bootstrap, Command, ExpectedState, HaltReason, MAX_PAYLOAD, Phase, Proposal, Rejected,
@@ -898,24 +898,7 @@ fn a_snapshot_of_a_newer_cluster_is_not_served() {
 fn commands_without_rules_are_refused_and_change_nothing() {
     let mut rig = Rig::new(1, 1, 2);
     let target = rig.incarnation(2);
-    let token = TokenId([7; 16]);
     for command in [
-        Command::TokenCreate {
-            by: ADMIN,
-            token,
-            secret_sha256: [8; 32],
-            ttl_ms: 60_000,
-            uses: 1,
-            roles: Roles::ALL,
-        },
-        Command::Admit {
-            token,
-            key: NodeKey([9; 32]),
-            url: "https://node-3.test".to_owned(),
-            zone: None,
-            roles: Roles::ALL,
-            weight: 1,
-        },
         Command::Suspect {
             target,
             seq: 1,
