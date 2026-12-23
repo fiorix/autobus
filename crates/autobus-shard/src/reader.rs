@@ -18,6 +18,17 @@ use autobus_core::registry::{EpochView, Phase, RegistryView, ShardView};
 use autobus_core::store::{ReadItems, ReadOp, ReadPage, Select, StoreError};
 use autobus_core::time::MonoTime;
 
+/// How often one read begins again before it gives up. A conflicting
+/// change of decision is a rare act of an operator or of recovery, and a
+/// read that meets several in a row lets its caller try afresh.
+const MAX_RESTARTS: u8 = 3;
+
+/// How many store pages one batch may take. A queue with few records on a
+/// busy shard could otherwise scan for as long as others keep appending.
+/// The batch then ends where the scan stands, and the watermark carries
+/// the progress to the next read.
+const MAX_PAGES: u32 = 64;
+
 /// What the host does next for a read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
@@ -51,9 +62,49 @@ pub struct Reader {
     // Where the read began, to begin again from.
     start: Cursor,
     start_since_ms: Option<u64>,
-    // The decision each epoch stood under when the batch first took
-    // something from it or passed through it.
-    seen: BTreeMap<EpochKey, Option<(Slot, u32)>>,
+    // What the batch drew from each epoch, and under which decision.
+    seen: BTreeMap<EpochKey, Drawn>,
+    restarts: u8,
+    pages: u32,
+}
+
+// The stretch of one epoch a batch covered: delivered, reported as a gap
+// or proven not to match.
+#[derive(Debug)]
+struct Drawn {
+    // The decision the stretch was covered under, with its losses.
+    decision: Option<(Slot, u32)>,
+    losses: Vec<LossRange>,
+    // After `from`, through `through`. `u64::MAX` reaches past an unknown
+    // tail.
+    from: u64,
+    through: u64,
+}
+
+impl Drawn {
+    // Whether the epoch as it stands now contradicts what was covered: a
+    // loss inside the stretch that was not there, or an end fixed below
+    // it. A decision that appears or changes elsewhere, such as a clean
+    // seal of an epoch read while it was open, contradicts nothing.
+    fn contradicted_by(&self, epoch: &EpochView) -> bool {
+        let Some(decision) = &epoch.decision else {
+            return self.decision.is_some();
+        };
+        let within = |losses: &[LossRange]| -> Vec<LossRange> {
+            losses
+                .iter()
+                .filter(|loss| {
+                    loss.first().get() <= self.through
+                        && loss.last().is_none_or(|last| last.get() > self.from)
+                })
+                .copied()
+                .collect()
+        };
+        let cut_short = self.decision.is_none()
+            && self.through != u64::MAX
+            && decision.end.get() < self.through;
+        cut_short || within(&decision.losses) != within(&self.losses)
+    }
 }
 
 impl Reader {
@@ -100,6 +151,8 @@ impl Reader {
             start: at,
             start_since_ms: since_ms,
             seen: BTreeMap::new(),
+            restarts: 0,
+            pages: 0,
         })
     }
 
@@ -124,20 +177,19 @@ impl Reader {
         if let Some(error) = self.failed.take() {
             return Step::Done(Err(error));
         }
-        loop {
-            // A batch is gathered over time, and it must be a prefix of the
-            // log as released when it is handed over. A decision that
-            // appeared or changed for an epoch the batch already drew on,
-            // such as a loss declared in a stretch it delivered, leaves it
-            // a mix of two states that never existed together. The read
-            // begins again from its cursor.
-            let stands = self
-                .seen
-                .iter()
-                .all(|(key, decision)| shard.epoch(*key).map(decision_of) == Some(*decision));
-            if !stands {
-                self.restart();
+        // A batch is gathered over time, and it must be a prefix of the log
+        // as released when it is handed over. A loss declared in a stretch
+        // the batch already covered, or an end fixed below it, leaves it a
+        // mix of two states that never existed together, and the read
+        // begins again from its cursor. The state does not change within
+        // one call, so once is enough.
+        if !self.stands(shard) {
+            if self.restarts >= MAX_RESTARTS {
+                return Step::Done(Err(ReadError::Unavailable));
             }
+            self.restart();
+        }
+        loop {
             if self.items.len() >= self.request.max_items as usize {
                 return Step::Done(Ok(self.batch()));
             }
@@ -154,15 +206,22 @@ impl Reader {
             }
             self.at = cursor;
             let epoch = &shard.epochs[index];
-            self.seen
-                .entry(epoch.key)
-                .or_insert_with(|| decision_of(epoch));
+            self.seen.entry(epoch.key).or_insert_with(|| Drawn {
+                decision: decision_of(epoch),
+                losses: epoch
+                    .decision
+                    .as_ref()
+                    .map_or_else(Vec::new, |d| d.losses.clone()),
+                from: offset.get(),
+                through: offset.get(),
+            });
             match self.ahead(shard, open_committed, index, offset) {
                 Ahead::Wait => return Step::Idle,
                 Ahead::Consumed { tail_lost } => {
                     // An unknown tail is reported once, by moving to the
                     // cursor that resumes after it.
                     if tail_lost {
+                        self.reach(epoch.key, u64::MAX);
                         self.at = Cursor::EpochEnd {
                             generation: epoch.key.generation,
                             epoch: epoch.key.epoch,
@@ -181,6 +240,7 @@ impl Reader {
                 }
                 // A declared loss right ahead is reported instead of read.
                 Ahead::Loss { last } => {
+                    self.reach(epoch.key, last.get());
                     self.at = at(epoch, last);
                     self.items.push(ReadItem::Gap(Gap {
                         kind: GapKind::Loss,
@@ -191,6 +251,9 @@ impl Reader {
                 Ahead::Records { through } => {
                     if self.stalled {
                         return Step::Idle;
+                    }
+                    if self.pages >= MAX_PAGES {
+                        return Step::Done(Ok(self.batch()));
                     }
                     return Step::Read(ReadOp {
                         key: epoch.key,
@@ -207,13 +270,46 @@ impl Reader {
         }
     }
 
+    // Whether everything the batch covered still agrees with `shard`.
+    fn stands(&mut self, shard: &ShardView) -> bool {
+        let mut found = 0;
+        for epoch in &shard.epochs {
+            let Some(drawn) = self.seen.get_mut(&epoch.key) else {
+                continue;
+            };
+            found += 1;
+            if drawn.decision == decision_of(epoch) {
+                continue;
+            }
+            if drawn.contradicted_by(epoch) {
+                return false;
+            }
+            // The epoch moved on without touching the stretch.
+            drawn.decision = decision_of(epoch);
+            drawn.losses = epoch
+                .decision
+                .as_ref()
+                .map_or_else(Vec::new, |d| d.losses.clone());
+        }
+        // An epoch the batch drew on is no longer held at all.
+        found == self.seen.len()
+    }
+
     fn restart(&mut self) {
+        self.restarts += 1;
         self.at = self.start;
         self.since_ms = self.start_since_ms;
         self.items.clear();
         self.bytes = 0;
         self.stalled = false;
         self.seen.clear();
+    }
+
+    // Notes that the batch covered `key` through `through`.
+    fn reach(&mut self, key: EpochKey, through: u64) {
+        if let Some(drawn) = self.seen.get_mut(&key) {
+            drawn.through = drawn.through.max(through);
+        }
     }
 
     // What the applied state allows a read that stands after `offset` of
@@ -302,8 +398,10 @@ impl Reader {
             self.stalled = false;
             return;
         };
+        self.pages += 1;
         let scanned = page.scanned_through.min(allowed);
         let cut = page.scanned_through > allowed;
+        self.reach(op.key, scanned.get());
         // The scan made no progress: the store holds no more of this
         // stretch than was already seen.
         self.stalled = !cut && records.is_empty() && scanned <= op.after;
@@ -1226,5 +1324,159 @@ mod tests {
             read_across_a_later_loss("nothing"),
             (vec!["gap>1:4".into()], "2:3".into())
         );
+    }
+
+    // The page a step asks for, read from the store.
+    fn page_for(store: &mut ModelStore, step: Step) -> (ReadOp, ReadPage) {
+        let Step::Read(op) = step else {
+            panic!("expected a store read, got {step:?}");
+        };
+        let Ok(Started::Ready(StoreReply::Page(page))) =
+            store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO)
+        else {
+            panic!("expected a page");
+        };
+        (op, page)
+    }
+
+    #[test]
+    fn a_clean_end_of_an_epoch_read_while_open_does_not_start_the_read_again() {
+        let mut store = two_filled();
+        let shard_id = autobus_core::id::ShardId(0);
+        let seq = incarnation(1, 5);
+        let recovered = |epoch: u32, created: u64, end: u64| {
+            let mut view = epoch_view(epoch, seq, &[seq], created, Phase::Recovered);
+            view.committed_prefix = offset(end);
+            view.decision = Some(Decision {
+                decided_at: Slot(12 + u64::from(epoch)),
+                version: 0,
+                end: offset(end),
+                losses: Vec::new(),
+                sources: Vec::new(),
+                retained_bytes: 0,
+            });
+            view
+        };
+        let before = view(
+            13,
+            vec![
+                recovered(1, 8, 6),
+                epoch_view(2, seq, &[seq], 9, Phase::Open),
+            ],
+        );
+        // Epoch 2 is sealed clean at what was read of it and more, and a
+        // third epoch opens, while the page of epoch 2 is out.
+        let after = view(
+            15,
+            vec![
+                recovered(1, 8, 6),
+                recovered(2, 9, 4),
+                epoch_view(3, seq, &[seq], 14, Phase::Open),
+            ],
+        );
+        let old = before.shard(shard_id).expect("shard");
+        let mut reader =
+            Reader::new(request(ReadStart::Oldest, 100), &before, old, offset(2)).expect("valid");
+        let (first, page) = page_for(&mut store, reader.step(old, offset(2), MonoTime::ZERO));
+        assert_eq!(first.key, key(0, 1));
+        reader.on_page(old, offset(2), &first, page);
+        let (held, page) = page_for(&mut store, reader.step(old, offset(2), MonoTime::ZERO));
+        assert_eq!(held.key, key(0, 2));
+        let shard = after.shard(shard_id).expect("shard");
+        reader.on_page(shard, Offset::ZERO, &held, page);
+        // The read goes on from where it stood: epoch 1 is not read again.
+        let mut asked = Vec::new();
+        let batch = loop {
+            match reader.step(shard, Offset::ZERO, MonoTime::ZERO) {
+                Step::Read(op) => {
+                    asked.push(op.key);
+                    let (op, page) = page_for(&mut store, Step::Read(op));
+                    reader.on_page(shard, Offset::ZERO, &op, page);
+                }
+                Step::Idle => break reader.finish().expect("batch"),
+                Step::Done(result) => break result.expect("batch"),
+            }
+        };
+        assert!(!asked.contains(&key(0, 1)), "{asked:?}");
+        assert_eq!(shape(&batch).0, ["1:1", "1:3", "1:5", "2:1", "2:3"]);
+    }
+
+    #[test]
+    fn a_read_gives_up_after_beginning_again_too_often() {
+        let mut store = two_filled();
+        let shard_id = autobus_core::id::ShardId(0);
+        // Each round a loss is declared inside the stretch just read.
+        let lossy = |holes: u64| {
+            let losses = (0..holes)
+                .map(|n| {
+                    let at = offset(1 + n);
+                    LossRange::bounded(OffsetRange::new(at, at).expect("range"))
+                })
+                .collect();
+            let mut state = (*two_epochs(Phase::Recovered, 6, Some((6, losses)))).clone();
+            let mut shard = (*state.shards[0]).clone();
+            let mut epoch = (*shard.epochs[0]).clone();
+            epoch.decision.as_mut().expect("decided").version = holes as u32;
+            shard.epochs[0] = Arc::new(epoch);
+            state.shards = vec![Arc::new(shard)];
+            state
+        };
+        let start = lossy(0);
+        let shard = start.shard(shard_id).expect("shard");
+        let mut reader =
+            Reader::new(request(ReadStart::Oldest, 100), &start, shard, offset(4)).expect("valid");
+        let mut outcome = None;
+        for holes in 0..6 {
+            let state = lossy(holes);
+            let shard = state.shard(shard_id).expect("shard");
+            // Skip the gaps reported at the head of the epoch, take one
+            // page, and let the next round declare one more loss in it.
+            match reader.step(shard, offset(4), MonoTime::ZERO) {
+                Step::Read(op) => {
+                    let (op, page) = page_for(&mut store, Step::Read(op));
+                    reader.on_page(shard, offset(4), &op, page);
+                }
+                Step::Done(result) => {
+                    outcome = Some((holes, result));
+                    break;
+                }
+                Step::Idle => panic!("the read went idle"),
+            }
+        }
+        // Three fresh starts are allowed. The fourth conflict ends it, and
+        // the caller may ask again.
+        assert_eq!(
+            outcome,
+            Some((MAX_RESTARTS as u64 + 1, Err(ReadError::Unavailable)))
+        );
+    }
+
+    #[test]
+    fn a_batch_ends_after_a_bounded_number_of_pages() {
+        let mut store = booted();
+        fill(&mut store, 1, 200);
+        let state = open(9);
+        let shard = state.shard(autobus_core::id::ShardId(0)).expect("shard");
+        // Nothing of this queue is in the log, and the commit moves on by
+        // one record after every page.
+        let request = ReadRequest {
+            queue: queue("nothing"),
+            ..request(ReadStart::Oldest, 100)
+        };
+        let mut reader = Reader::new(request, &state, shard, offset(1)).expect("valid");
+        let mut committed = 1;
+        let batch = loop {
+            match reader.step(shard, offset(committed), MonoTime::ZERO) {
+                Step::Read(op) => {
+                    let (op, page) = page_for(&mut store, Step::Read(op));
+                    reader.on_page(shard, offset(committed), &op, page);
+                    committed += 1;
+                }
+                Step::Done(result) => break result.expect("batch"),
+                Step::Idle => panic!("the read went idle with more committed"),
+            }
+        };
+        // The batch is empty, and its watermark keeps what was scanned.
+        assert_eq!(shape(&batch), (vec![], format!("1:{MAX_PAGES}")));
     }
 }
