@@ -231,6 +231,28 @@ struct Recorder {
     startup: Startup,
     ops: Vec<StoreOp>,
 }
+
+impl Recorder {
+    fn complete(
+        &mut self,
+        replica: &mut Replica,
+        now: MonoTime,
+        ticket: u64,
+        result: Result<StoreReply, StoreError>,
+        out: &mut Vec<Output>,
+    ) {
+        replica.on_store_event(
+            self,
+            now,
+            StoreEvent::Complete {
+                ticket: Ticket(ticket),
+                result,
+            },
+            out,
+        );
+    }
+}
+
 impl LocalStore for Recorder {
     fn startup(&self) -> &Startup {
         &self.startup
@@ -253,6 +275,73 @@ fn recorder() -> (Replica, Recorder) {
             ops: Vec::new(),
         },
     )
+}
+
+#[test]
+fn a_queued_repair_checks_again_after_an_earlier_read_succeeds() {
+    let (_, mut store) = recorder();
+    let to = boot(4, 8);
+    let mut replica = Replica::new(to, view(decided(), 11));
+    let mut out = Vec::new();
+    let first = RangeCall {
+        to,
+        ..decided_call(span(1, 3))
+    };
+    let check = RangeCall { id: 1, ..first };
+    let second = RangeCall { id: 2, ..first };
+    let y = origin(LinkClass::Control, 1);
+    let x = Origin {
+        peer: PeerId {
+            node: NodeId(3),
+            boot: Some(Slot(7)),
+        },
+        ..origin(LinkClass::Control, 2)
+    };
+    let repair = |call, source| Request::Repair(Repair { call, source });
+    replica.on_request(
+        &mut store,
+        NOW,
+        y,
+        repair(first, member().replica),
+        &mut out,
+    );
+    // The first read succeeded and its journal sync is still pending.
+    let receipt = RepairReceipt {
+        key: first.key,
+        decided_at: Slot(10),
+        holder: to,
+        ranges: vec![first.range],
+    };
+    replica.on_request(&mut store, NOW, x, Request::Verify(check), &mut out);
+    let damage = Err(StoreError::Corrupt(first.range));
+    store.complete(&mut replica, NOW, 2, damage.clone(), &mut out);
+    assert!(
+        matches!(out.pop(), Some(Output::Reply { origin, reply: Reply::Range(r) })
+        if origin == x && r.call == check && r.result == Err(RangeError::Corrupt(first.range)))
+    );
+    let source = boot(3, 7);
+    replica.on_request(&mut store, NOW, x, repair(second, source), &mut out);
+    assert_eq!(store.ops.len(), 2);
+    store.complete(
+        &mut replica,
+        NOW,
+        1,
+        Ok(StoreReply::Verified(receipt)),
+        &mut out,
+    );
+    assert!(
+        matches!(out.as_slice(), [Output::Reply { origin, reply: Reply::Range(r) }]
+        if *origin == y && r.call == first && matches!(r.result, Ok(RangeDone::Verified(_))))
+    );
+    assert!(
+        matches!(store.ops.get(2), Some(StoreOp::Verify { range, .. }) if *range == second.range)
+    );
+    out.clear();
+    store.complete(&mut replica, NOW, 3, damage, &mut out);
+    assert!(
+        matches!(out.as_slice(), [Output::Ask { request: Request::Fetch(fetch), .. }]
+        if fetch.call.to == source && fetch.call.range == second.range)
+    );
 }
 
 #[test]

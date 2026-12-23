@@ -347,7 +347,7 @@ fn a_source_that_reboots_during_install_leaves_the_next_caller_to_verify() {
 }
 
 #[test]
-fn waiting_calls_share_the_synced_proof_or_learn_of_a_halt() {
+fn waiting_calls_verify_the_synced_copy_or_learn_of_a_halt() {
     for halt in [false, true] {
         let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
         let first = request(&source, &target);

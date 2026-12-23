@@ -109,17 +109,14 @@ impl Replica {
         result: Result<RangeDone, RangeError>,
         out: &mut Vec<Output>,
     ) {
-        if work.source.is_some() {
-            while let Some(next) = self.next_source(work.call.key, now, out) {
-                if let Ok(RangeDone::Verified(receipt)) = &result {
-                    next.answer(Ok(RangeDone::Verified(receipt.clone())), out);
-                } else {
-                    work.answer(result, out);
-                    return self.on_verify(store, now, next.origin, next.call, next.source, out);
-                }
-            }
-        }
         work.answer(result, out);
+        // The next caller may have learned of damage after this read
+        // but before its receipt synced. It needs its own observation.
+        if work.source.is_some()
+            && let Some(next) = self.next_source(work.call.key, now, out)
+        {
+            self.on_verify(store, now, next.origin, next.call, next.source, out);
+        }
     }
 
     fn failed_pull(
