@@ -511,8 +511,8 @@ impl Rig {
             expected_generation: None,
             min_dedup_ms: None,
         };
-        self.oracle
-            .invoke(token, shard, publish.queue.clone(), publish.msg_id.clone());
+        let now_ms = self.now_ms();
+        self.oracle.invoke(token, shard, &publish, now_ms);
         let now = self.now;
         let process = self.process.as_mut().expect("a running process");
         let mut out = Vec::new();

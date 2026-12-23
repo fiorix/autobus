@@ -12,12 +12,16 @@
 //! an end and a loss never change once fixed, loss is released only after
 //! the old sequencer is proven stopped, an acknowledged record is either
 //! readable or inside a declared loss, and a read is a prefix of what is
-//! released, in position order, with gaps exactly where losses are.
+//! released, in position order, with gaps exactly where losses are and a
+//! watermark that covers what it delivered and passes nothing it owed.
+//!
+//! The oracle tells publishes apart by their bodies, so a harness gives
+//! every publish a body of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{EpochKey, Offset, ShardId};
-use autobus_core::ingress::{PublishAck, PublishError, ReadBatch, ReadItem};
+use autobus_core::ingress::{GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem};
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::LossRange;
@@ -51,18 +55,41 @@ struct Invoked {
     shard: ShardId,
     queue: QueueName,
     msg_id: Option<Bytes>,
+    headers: Bytes,
+    payload: Bytes,
+    at_ms: u64,
     // The latest position any publish of the shard had been told about when
     // this one was invoked.
     floor: Option<Position>,
 }
 
-/// One thing a read is expected to deliver.
+// One thing a read is expected to deliver.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Entry {
-    /// The record at a position.
+enum Entry {
+    // The record at a position.
     Data(Position),
-    /// A gap that resumes at a cursor.
+    // A gap that resumes at a cursor.
     Gap(Cursor),
+}
+
+// A place in the history of one shard: the index of an epoch and an offset
+// in it, with `u64::MAX` for the cursor after an unknown tail. Places order
+// as the log does.
+type Place = (usize, u64);
+
+// An entry and the first place it covers.
+#[derive(Debug)]
+struct Expected {
+    entry: Entry,
+    first: Place,
+}
+
+// A hold on message IDs after a loss was released: when it began and when
+// it ends.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    since_ms: u64,
+    until_ms: u64,
 }
 
 /// The independent account of one run.
@@ -79,8 +106,17 @@ pub struct Oracle {
     accepted: BTreeMap<At, u64>,
     succeeded: BTreeMap<ShardId, Position>,
     ends: BTreeMap<EpochKey, Offset>,
+    // Losses as declared, from the decision on.
     losses: BTreeMap<EpochKey, Vec<LossRange>>,
+    // Losses a reader can have been told about.
+    released: BTreeSet<(EpochKey, LossRange)>,
     recovered: BTreeSet<EpochKey>,
+    // Bodies of publishes that were refused outright.
+    refused: BTreeSet<Bytes>,
+    holds: BTreeMap<ShardId, Hold>,
+    // Shards with a released loss and an epoch still to recover: the hold
+    // runs a full window from the last recovery.
+    loss_pending: BTreeSet<ShardId>,
 }
 
 impl Oracle {
@@ -93,21 +129,18 @@ impl Oracle {
         }
     }
 
-    /// A client sends a publish.
-    pub fn invoke(
-        &mut self,
-        token: Token,
-        shard: ShardId,
-        queue: QueueName,
-        msg_id: Option<Bytes>,
-    ) {
+    /// A client sends `publish` to `shard` at local time `now_ms`.
+    pub fn invoke(&mut self, token: Token, shard: ShardId, publish: &Publish, now_ms: u64) {
         let floor = self.succeeded.get(&shard).copied();
         self.invoked.insert(
             token,
             Invoked {
                 shard,
-                queue,
-                msg_id,
+                queue: publish.queue.clone(),
+                msg_id: publish.msg_id.clone(),
+                headers: publish.headers.clone(),
+                payload: publish.payload.clone(),
+                at_ms: now_ms,
                 floor,
             },
         );
@@ -121,6 +154,10 @@ impl Oracle {
             "record at {position} sent under {key:?}"
         );
         let at = (key, position.offset());
+        ensure!(
+            !self.refused.contains(record.payload()),
+            "a refused publish was sent to be stored at {position}"
+        );
         match self.issued.get(&at) {
             Some(first) => ensure!(first == record, "position reused: {position}"),
             None => {
@@ -142,9 +179,26 @@ impl Oracle {
         let Some(invoked) = self.invoked.remove(&token) else {
             return Err(format!("outcome for a publish never sent: {token}"));
         };
-        // A refusal or an unknown outcome claims nothing.
-        let Ok(ack) = result else {
-            return Ok(());
+        let ack = match result {
+            Ok(ack) => ack,
+            // Nothing is claimed either way.
+            Err(PublishError::UnknownOutcome) => return Ok(()),
+            // A refusal says the record is not in the log and never will
+            // be.
+            Err(_) => {
+                let stored = self
+                    .issued
+                    .values()
+                    .find(|record| record.payload() == &invoked.payload);
+                if let Some(record) = stored {
+                    return Err(format!(
+                        "publish {token} was refused after its record was sent to be stored at {}",
+                        record.position()
+                    ));
+                }
+                self.refused.insert(invoked.payload);
+                return Ok(());
+            }
         };
         ensure!(
             ack.shard == invoked.shard,
@@ -164,7 +218,25 @@ impl Oracle {
             "publish {token} answered with another record at {}",
             ack.position
         );
+        // A new append holds exactly what was sent. A duplicate points at
+        // the first append of the ID, whatever that one carried.
+        ensure!(
+            ack.duplicate
+                || (record.payload() == &invoked.payload && record.headers() == &invoked.headers),
+            "publish {token} was stored with other content at {}",
+            ack.position
+        );
         if invoked.msg_id.is_some() {
+            // After a loss is released nothing is known of the IDs it took
+            // along. A publish sent from then on is not decided until the
+            // hold has run out.
+            if let Some(hold) = self.holds.get(&ack.shard) {
+                ensure!(
+                    invoked.at_ms < hold.since_ms || now_ms >= hold.until_ms,
+                    "message ID decided inside the hold after a loss at {}",
+                    ack.position
+                );
+            }
             // Message IDs are decided only on complete history: every epoch
             // before the one that answered is recovered. An append is
             // answered by its own epoch, a duplicate by the current one.
@@ -255,10 +327,6 @@ impl Oracle {
                 };
                 let end = *self.ends.entry(key).or_insert(decision.end);
                 ensure!(end == decision.end, "end changed: {key:?}");
-                if epoch.phase != Phase::Recovered {
-                    ensure!(!self.recovered.contains(&key), "recovery undone: {key:?}");
-                    continue;
-                }
                 for loss in &decision.losses {
                     match loss.last() {
                         Some(last) => ensure!(
@@ -271,21 +339,39 @@ impl Oracle {
                         ),
                     }
                 }
-                ensure!(
-                    decision.losses.is_empty() || epoch.stopped,
-                    "loss released before the sequencer stopped: {key:?}"
-                );
-                // A loss may be added to a recovered epoch. One that was
-                // released never changes or goes away.
+                // A loss may be added. One that was declared never changes
+                // or goes away, recovered or not.
                 if let Some(before) = self.losses.get(&key) {
                     for loss in before {
                         ensure!(
                             decision.losses.contains(loss),
-                            "released loss changed in {key:?}: {loss:?}"
+                            "declared loss changed in {key:?}: {loss:?}"
                         );
                     }
                 }
                 self.losses.insert(key, decision.losses.clone());
+                if epoch.phase != Phase::Recovered {
+                    ensure!(!self.recovered.contains(&key), "recovery undone: {key:?}");
+                    continue;
+                }
+                ensure!(
+                    decision.losses.is_empty() || epoch.stopped,
+                    "loss released before the sequencer stopped: {key:?}"
+                );
+                // A loss a reader can now be told about takes its message
+                // IDs with it: none is decided for a full window, counted
+                // on the window of the epoch that lost them.
+                for loss in &decision.losses {
+                    if self.released.insert((key, *loss)) {
+                        let until_ms = now_ms + epoch.dedup_window_ms;
+                        let hold = self.holds.entry(key.shard).or_insert(Hold {
+                            since_ms: now_ms,
+                            until_ms,
+                        });
+                        hold.until_ms = hold.until_ms.max(until_ms);
+                        self.loss_pending.insert(key.shard);
+                    }
+                }
                 let lost = |offset: Offset| decision.losses.iter().any(|l| l.contains(offset));
                 // Whatever a client was told is there or is declared lost.
                 for (acked_key, offset) in self.acked.keys() {
@@ -308,20 +394,42 @@ impl Oracle {
                     }
                 }
             }
+            // With a loss released and an epoch still to recover, the hold
+            // runs a full window from the moment the last one is recovered.
+            if self.loss_pending.contains(&shard.shard) && shard.unresolved().next().is_none() {
+                self.loss_pending.remove(&shard.shard);
+                let window = shard
+                    .epochs
+                    .iter()
+                    .filter(|epoch| {
+                        epoch
+                            .decision
+                            .as_ref()
+                            .is_some_and(|d| !d.losses.is_empty())
+                    })
+                    .map(|epoch| epoch.dedup_window_ms)
+                    .max()
+                    .unwrap_or(0);
+                if let Some(hold) = self.holds.get_mut(&shard.shard) {
+                    hold.until_ms = hold.until_ms.max(now_ms + window);
+                }
+            }
         }
         Ok(())
     }
 
-    /// What a read of `queue` from the oldest record may deliver under
-    /// `shard`, where `open_committed` is the commit of its current epoch.
-    pub fn released(
+    // What a read of `queue` from the oldest record may deliver under
+    // `shard`, and the place the release reaches. `open_committed` is the
+    // commit of the current epoch.
+    fn released(
         &self,
         shard: &ShardView,
         queue: &QueueName,
         open_committed: Offset,
-    ) -> Result<Vec<Entry>, String> {
+    ) -> Result<(Vec<Expected>, Place), String> {
         let mut expected = Vec::new();
-        for epoch in &shard.epochs {
+        let mut tip: Place = (0, 0);
+        for (index, epoch) in shard.epochs.iter().enumerate() {
             let key = epoch.key;
             let recovered = epoch.phase == Phase::Recovered;
             let losses: &[LossRange] = epoch.decision.as_ref().map_or(&[], |d| &d.losses);
@@ -331,19 +439,26 @@ impl Oracle {
                 (Some(decision), _) => decision.end.min(epoch.committed_prefix),
                 (None, _) => epoch.committed_prefix,
             };
+            tip = (index, 0);
             for offset in (1..=limit.get()).filter_map(Offset::new) {
+                let first = (index, offset.get());
                 if let Some(loss) = losses.iter().find(|loss| loss.contains(offset)) {
                     // Nothing is released into a loss before recovery, and
                     // nothing after it either.
                     if !recovered {
-                        return Ok(expected);
+                        return Ok((expected, tip));
                     }
                     if loss.first() == offset
                         && let Some(last) = loss.last()
                     {
                         let position = Position::new(key.generation, key.epoch, last.min(limit));
-                        expected.push(Entry::Gap(position.ok_or("loss at offset zero")?.cursor()));
+                        let after = position.ok_or("loss at offset zero")?.cursor();
+                        expected.push(Expected {
+                            entry: Entry::Gap(after),
+                            first,
+                        });
                     }
+                    tip = first;
                     continue;
                 }
                 let Some(record) = self.issued.get(&(key, offset)) else {
@@ -352,20 +467,28 @@ impl Oracle {
                     ));
                 };
                 if record.queue() == queue {
-                    expected.push(Entry::Data(record.position()));
+                    expected.push(Expected {
+                        entry: Entry::Data(record.position()),
+                        first,
+                    });
                 }
+                tip = first;
             }
             if !recovered {
                 break;
             }
             if losses.iter().any(|loss| loss.last().is_none()) {
-                expected.push(Entry::Gap(Cursor::EpochEnd {
-                    generation: key.generation,
-                    epoch: key.epoch,
-                }));
+                expected.push(Expected {
+                    entry: Entry::Gap(Cursor::EpochEnd {
+                        generation: key.generation,
+                        epoch: key.epoch,
+                    }),
+                    first: (index, limit.get() + 1),
+                });
+                tip = (index, u64::MAX);
             }
         }
-        Ok(expected)
+        Ok((expected, tip))
     }
 
     /// A read of `queue` from the oldest record returned `batch`. `complete`
@@ -379,7 +502,7 @@ impl Oracle {
         batch: &ReadBatch,
         complete: bool,
     ) -> Result<(), String> {
-        let expected = self.released(shard, queue, open_committed)?;
+        let (expected, tip) = self.released(shard, queue, open_committed)?;
         let mut got = Vec::new();
         for item in &batch.items {
             match item {
@@ -390,18 +513,60 @@ impl Oracle {
                         self.issued.get(&at) == Some(record),
                         "read delivered a record nobody sent at {position}"
                     );
+                    ensure!(
+                        !self.refused.contains(record.payload()),
+                        "read delivered a refused publish at {position}"
+                    );
                     got.push(Entry::Data(position));
                 }
-                ReadItem::Gap(gap) => got.push(Entry::Gap(gap.next_after)),
+                ReadItem::Gap(gap) => {
+                    // Nothing is trimmed in these runs: every gap is a loss.
+                    ensure!(
+                        gap.kind == GapKind::Loss,
+                        "gap of the wrong kind before {}",
+                        gap.next_after
+                    );
+                    got.push(Entry::Gap(gap.next_after));
+                }
             }
         }
+        let wanted: Vec<&Entry> = expected.iter().map(|expected| &expected.entry).collect();
         ensure!(
-            expected.starts_with(&got),
-            "read passed an unresolved end, skipped or reordered: got {got:?}, released {expected:?}"
+            got.len() <= wanted.len()
+                && got.iter().zip(&wanted).all(|(got, wanted)| got == *wanted),
+            "read passed an unresolved end, skipped or reordered: got {got:?}, released {wanted:?}"
         );
         ensure!(
-            !complete || got == expected,
-            "read stopped before the release tip: got {got:?}, released {expected:?}"
+            !complete || got.len() == wanted.len(),
+            "read stopped before the release tip: got {got:?}, released {wanted:?}"
+        );
+        // The watermark is where the next read starts. It covers what was
+        // delivered, passes nothing that was owed and stays within what is
+        // released.
+        let mark = place(shard, &batch.next_after)?;
+        if let Some(last) = got.last() {
+            let delivered = match last {
+                Entry::Data(position) => place(shard, &position.cursor())?,
+                Entry::Gap(after) => place(shard, after)?,
+            };
+            ensure!(
+                mark >= delivered,
+                "watermark {} is behind the last item delivered",
+                batch.next_after
+            );
+        }
+        if let Some(next) = expected.get(got.len()) {
+            ensure!(
+                mark < next.first,
+                "watermark {} passes {:?}, which was not delivered",
+                batch.next_after,
+                next.entry
+            );
+        }
+        ensure!(
+            mark <= tip,
+            "watermark {} is past what is released",
+            batch.next_after
         );
         // An acknowledgment means every member held the record, so the
         // commit of the open epoch covers it.
@@ -421,6 +586,32 @@ impl Oracle {
     pub fn stats(&self) -> (usize, usize, usize) {
         (self.issued.len(), self.acked.len(), self.accepted.len())
     }
+}
+
+// Where a cursor stands in the history of `shard`.
+fn place(shard: &ShardView, cursor: &Cursor) -> Result<Place, String> {
+    let index = |generation, epoch| {
+        shard
+            .epochs
+            .iter()
+            .position(|e| e.key.generation == generation && e.key.epoch == epoch)
+            .ok_or_else(|| format!("cursor {cursor} names an epoch the shard does not hold"))
+    };
+    Ok(match *cursor {
+        Cursor::GenerationStart(generation) => {
+            let first = shard
+                .epochs
+                .iter()
+                .position(|e| e.key.generation == generation);
+            (first.unwrap_or(0), 0)
+        }
+        Cursor::At {
+            generation,
+            epoch,
+            offset,
+        } => (index(generation, epoch)?, offset.get()),
+        Cursor::EpochEnd { generation, epoch } => (index(generation, epoch)?, u64::MAX),
+    })
 }
 
 #[cfg(test)]
@@ -472,6 +663,18 @@ mod tests {
         })
     }
 
+    // What a client sends for the record the model builds at offset `at`.
+    fn sent(at: u64, msg_id: Option<Bytes>) -> Publish {
+        Publish {
+            queue: queue("orders"),
+            msg_id,
+            headers: Bytes::new(),
+            payload: Bytes::from(format!("payload-{at}")),
+            expected_generation: None,
+            min_dedup_ms: None,
+        }
+    }
+
     // Sends a publish, has its record assigned at `at` of `epoch` and
     // acknowledges it.
     fn publish(
@@ -483,7 +686,7 @@ mod tests {
         now_ms: u64,
     ) -> Result<(), String> {
         let key = key(0, epoch);
-        oracle.invoke(token, key.shard, queue("orders"), msg_id.clone());
+        oracle.invoke(token, key.shard, &sent(at, msg_id.clone()), now_ms);
         let text = msg_id
             .as_ref()
             .map(|id| std::str::from_utf8(id).expect("text"));
@@ -501,7 +704,7 @@ mod tests {
         publish(&mut oracle, 1, 1, 1, None, 0).expect("first");
         publish(&mut oracle, 2, 1, 2, id("m"), 1).expect("second");
         // A retry of the same ID is told where the first one went.
-        oracle.invoke(3, key(0, 1).shard, queue("orders"), id("m"));
+        oracle.invoke(3, key(0, 1).shard, &sent(2, id("m")), 2);
         oracle
             .outcome(3, &ack(1, 2, true), &open(), 2)
             .expect("duplicate");
@@ -557,7 +760,7 @@ mod tests {
             .applied(&ended(Phase::Recovered, 1, Vec::new(), false), 1_000)
             .expect("recovered");
         let new = key(0, 2);
-        oracle.invoke(7, new.shard, queue("orders"), id("m"));
+        oracle.invoke(7, new.shard, &sent(1, id("m")), 2_000);
         oracle
             .assigned(new, &record(new, 1, "orders", Some("m")))
             .expect("assigned");
@@ -570,7 +773,7 @@ mod tests {
     fn a_message_id_is_not_decided_during_recovery() {
         let mut oracle = Oracle::new(WINDOW);
         let new = key(0, 2);
-        oracle.invoke(1, new.shard, queue("orders"), id("m"));
+        oracle.invoke(1, new.shard, &sent(1, id("m")), 0);
         oracle
             .assigned(new, &record(new, 1, "orders", Some("m")))
             .expect("assigned");
@@ -583,7 +786,7 @@ mod tests {
     fn a_duplicate_must_point_at_an_append() {
         let mut oracle = Oracle::new(WINDOW);
         let key = key(0, 1);
-        oracle.invoke(1, key.shard, queue("orders"), id("m"));
+        oracle.invoke(1, key.shard, &sent(1, id("m")), 0);
         oracle
             .assigned(key, &record(key, 1, "orders", Some("m")))
             .expect("assigned");
@@ -607,7 +810,7 @@ mod tests {
             .applied(&ended(Phase::Recovered, 6, vec![hole], true), 0)
             .expect("recovered with a loss");
         let error = failure(oracle.applied(&ended(Phase::Recovered, 6, Vec::new(), true), 1));
-        assert!(error.contains("released loss changed"), "{error}");
+        assert!(error.contains("declared loss changed"), "{error}");
     }
 
     #[test]
@@ -672,11 +875,21 @@ mod tests {
         oracle
     }
 
+    // A batch whose watermark stands right after its last item.
     fn batch(items: Vec<ReadItem>) -> ReadBatch {
-        ReadBatch {
-            items,
-            next_after: Cursor::GenerationStart(key(0, 1).generation),
-        }
+        let next_after = match items.last() {
+            Some(ReadItem::Record(record)) => record.position().cursor(),
+            Some(ReadItem::Gap(gap)) => gap.next_after,
+            None => Cursor::GenerationStart(key(0, 1).generation),
+        };
+        ReadBatch { items, next_after }
+    }
+
+    fn after(epoch: u32, at: u64) -> Cursor {
+        let key = key(0, epoch);
+        Position::new(key.generation, key.epoch, offset(at))
+            .expect("position")
+            .cursor()
     }
 
     #[test]
@@ -751,5 +964,148 @@ mod tests {
         // Both were acknowledged, and the commit covers only one.
         let error = failure(oracle.read(shard, &orders, offset(1), &batch(vec![data(1, 1)]), true));
         assert!(error.contains("past the commit"), "{error}");
+    }
+
+    #[test]
+    fn a_watermark_covers_what_was_delivered_and_passes_nothing_owed() {
+        let oracle = filled();
+        let orders = queue("orders");
+        let state = ended(Phase::Recovered, 6, Vec::new(), false);
+        let shard = &state.shards[0];
+        let one = vec![data(1, 1)];
+        // A full batch of one item may stop after it.
+        let honest = ReadBatch {
+            items: one.clone(),
+            next_after: after(1, 1),
+        };
+        oracle
+            .read(shard, &orders, offset(2), &honest, false)
+            .expect("stands after its last item");
+        // One record delivered and the watermark after the second: the
+        // next read would never see it.
+        let skipping = ReadBatch {
+            items: one.clone(),
+            next_after: after(1, 2),
+        };
+        let error = failure(oracle.read(shard, &orders, offset(2), &skipping, false));
+        assert!(error.contains("passes"), "{error}");
+        // A watermark before the item delivered: the next read repeats it.
+        let repeating = ReadBatch {
+            items: vec![data(1, 1), data(1, 2)],
+            next_after: after(1, 1),
+        };
+        let error = failure(oracle.read(shard, &orders, offset(2), &repeating, false));
+        assert!(error.contains("behind the last item"), "{error}");
+        // Everything delivered, and a watermark beyond the commit of the
+        // open epoch.
+        let all: Vec<ReadItem> = (1..=6)
+            .map(|at| data(1, at))
+            .chain((1..=2).map(|at| data(2, at)))
+            .collect();
+        let beyond = ReadBatch {
+            items: all,
+            next_after: after(2, 3),
+        };
+        let error = failure(oracle.read(shard, &orders, offset(2), &beyond, true));
+        assert!(error.contains("past what is released"), "{error}");
+    }
+
+    #[test]
+    fn a_gap_says_what_kind_it_is() {
+        let oracle = filled();
+        let orders = queue("orders");
+        let hole = LossRange::bounded(OffsetRange::new(offset(3), offset(4)).expect("range"));
+        let state = ended(Phase::Recovered, 6, vec![hole], true);
+        let shard = &state.shards[0];
+        let trimmed = ReadItem::Gap(Gap {
+            kind: GapKind::Trimmed,
+            next_after: after(1, 4),
+            reason: None,
+        });
+        let items = vec![data(1, 1), data(1, 2), trimmed];
+        let error = failure(oracle.read(shard, &orders, offset(2), &batch(items), false));
+        assert!(error.contains("wrong kind"), "{error}");
+    }
+
+    #[test]
+    fn a_new_append_holds_what_was_sent() {
+        let mut oracle = Oracle::new(WINDOW);
+        let key = key(0, 1);
+        // The client sent the body of offset 1 and the record stored for
+        // it carries another.
+        oracle.invoke(1, key.shard, &sent(1, None), 0);
+        oracle
+            .assigned(key, &record(key, 2, "orders", None))
+            .expect("assigned");
+        let error = failure(oracle.outcome(1, &ack(1, 2, false), &open(), 0));
+        assert!(error.contains("other content"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_publish_is_nowhere_in_the_log() {
+        // Refused after its record went to the members.
+        let mut oracle = Oracle::new(WINDOW);
+        let key = key(0, 1);
+        oracle.invoke(1, key.shard, &sent(1, None), 0);
+        oracle
+            .assigned(key, &record(key, 1, "orders", None))
+            .expect("assigned");
+        let refused = Err(PublishError::ShardUnavailable);
+        let error = failure(oracle.outcome(1, &refused, &open(), 0));
+        assert!(error.contains("was refused after"), "{error}");
+        // Refused first and sent to the members afterwards.
+        let mut oracle = Oracle::new(WINDOW);
+        oracle.invoke(1, key.shard, &sent(1, None), 0);
+        oracle.outcome(1, &refused, &open(), 0).expect("a refusal");
+        let error = failure(oracle.assigned(key, &record(key, 1, "orders", None)));
+        assert!(error.contains("refused publish was sent"), "{error}");
+        // An unknown outcome claims nothing either way.
+        let mut oracle = Oracle::new(WINDOW);
+        oracle.invoke(1, key.shard, &sent(1, None), 0);
+        oracle
+            .assigned(key, &record(key, 1, "orders", None))
+            .expect("assigned");
+        oracle
+            .outcome(1, &Err(PublishError::UnknownOutcome), &open(), 0)
+            .expect("unknown");
+    }
+
+    #[test]
+    fn no_message_id_is_decided_inside_the_hold_after_a_loss() {
+        let tail = LossRange::unknown_tail(offset(3)).expect("tail");
+        let recovered = ended(Phase::Recovered, 2, vec![tail], true);
+        let new = key(0, 2);
+        // The loss is released at 10 s. A fresh ID sent a second later is
+        // appended at once: every epoch is recovered, there is no
+        // duplicate, and still nothing is known of the IDs that were lost.
+        let mut oracle = Oracle::new(WINDOW);
+        oracle.applied(&recovered, 10_000).expect("recovered");
+        oracle.invoke(1, new.shard, &sent(1, id("m")), 11_000);
+        oracle
+            .assigned(new, &record(new, 1, "orders", Some("m")))
+            .expect("assigned");
+        let error = failure(oracle.outcome(1, &ack(2, 1, false), &recovered, 11_000));
+        assert!(error.contains("inside the hold"), "{error}");
+        // Once the window has run out it may be.
+        let mut oracle = Oracle::new(WINDOW);
+        oracle.applied(&recovered, 10_000).expect("recovered");
+        oracle.invoke(1, new.shard, &sent(1, id("m")), 10_000 + WINDOW);
+        oracle
+            .assigned(new, &record(new, 1, "orders", Some("m")))
+            .expect("assigned");
+        oracle
+            .outcome(1, &ack(2, 1, false), &recovered, 10_000 + WINDOW)
+            .expect("after the hold");
+    }
+
+    #[test]
+    fn a_loss_declared_with_the_end_is_still_there_at_recovery() {
+        let mut oracle = Oracle::new(WINDOW);
+        let hole = LossRange::bounded(OffsetRange::new(offset(3), offset(4)).expect("range"));
+        oracle
+            .applied(&ended(Phase::Decided, 6, vec![hole], false), 0)
+            .expect("decided with a loss");
+        let error = failure(oracle.applied(&ended(Phase::Recovered, 6, Vec::new(), true), 1));
+        assert!(error.contains("declared loss changed"), "{error}");
     }
 }
