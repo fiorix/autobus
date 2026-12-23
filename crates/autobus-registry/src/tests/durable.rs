@@ -211,6 +211,10 @@ impl Memory {
         self.0.0.lock().expect("disk")
     }
 
+    pub fn content(&self, name: &str) -> Vec<u8> {
+        self.disk().file(name).to_vec()
+    }
+
     pub fn pause(&self, paused: bool) {
         self.0.1.close(paused);
     }
@@ -335,6 +339,7 @@ fn payloads() -> Vec<Vec<u8>> {
         rig.apply(from, command.clone()).expect("applies");
         let proposal = Proposal {
             version: 1,
+            id: ID,
             from,
             commands: vec![command],
         };
@@ -879,6 +884,7 @@ fn files_of_two_histories_never_open_together() {
         };
         let after = Proposal {
             version: 1,
+            id: ID,
             from: None,
             commands: vec![command],
         };
@@ -1055,6 +1061,7 @@ fn a_newer_entry_is_named_when_the_log_is_read() {
     let mut engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");
     let newer = Proposal {
         version: 3,
+        id: ID,
         from: None,
         commands: Vec::new(),
     };

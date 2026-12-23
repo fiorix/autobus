@@ -217,6 +217,26 @@ fn requests_that_wait_for_a_sync_share_the_next_slot() {
 }
 
 #[test]
+fn a_proposal_is_named_by_the_boot_that_submits_it() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    let named = |nonce: u8, request: RequestId| {
+        let id = ProposalId {
+            process: [nonce; 16],
+            seq: request.0,
+        };
+        let (log, id) = (memory.content("log"), id.to_bytes());
+        log.windows(id.len()).any(|bytes| bytes == id)
+    };
+    let boot = registry.submit(vec![boot(None, 7)]);
+    answer(&mut registry, boot);
+    let tick = registry.submit(vec![tick(&registry)]);
+    answer(&mut registry, tick);
+    assert!(named(7, boot) && named(7, tick));
+    assert!(!named(7, RequestId(tick.0 + 1)));
+}
+
+#[test]
 fn no_slot_exceeds_the_payload_limit() {
     let memory = Memory::default();
     let engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");

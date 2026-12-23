@@ -32,6 +32,7 @@ impl ViewCache {
                 cluster: Arc::new(cluster_view(state)),
                 nodes: Arc::new(node_views(state)),
                 keys: Arc::new(state.keys.clone()),
+                tokens: Arc::default(),
                 shards: shards
                     .map(|(shard, id)| Arc::new(shard_view(ShardId(id), shard, None)))
                     .collect(),
@@ -69,6 +70,7 @@ impl ViewCache {
             } else {
                 old.keys.clone()
             },
+            tokens: old.tokens.clone(),
             shards,
         });
     }
@@ -97,6 +99,7 @@ fn cluster_view(state: &State) -> ClusterView {
         max_dedup_window_ms: cluster.max_dedup_window_ms,
         settings: cluster.settings.clone(),
         voters: cluster.voters.clone(),
+        change: None,
     }
 }
 
@@ -119,6 +122,8 @@ fn node_view(node: &Node) -> NodeView {
         state: node.state,
         up: node.up,
         boot: node.boot_slot(),
+        stopped: false,
+        suspected_by: BTreeMap::new(),
     }
 }
 
