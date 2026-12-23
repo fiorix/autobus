@@ -62,7 +62,8 @@ pub struct ReadArgs {
     #[arg(long, default_value = "1MiB", value_name = "SIZE")]
     pub max_bytes: String,
 
-    /// Follow wait per batch (e.g. `1s`). Defaults to `1s` with `--follow`.
+    /// Wait up to this duration for records when none are ready (e.g. `1s`).
+    /// Defaults to `1s` with `--follow` and `0` without.
     #[arg(long, value_name = "DUR")]
     pub wait: Option<String>,
 
@@ -339,6 +340,7 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
     };
 
     let mut emitted_records: u64 = 0;
+    let mut wait_deadline: Option<Instant> = None;
     let mut skip_leading_gaps = args.skip_gap;
     let raw_single_no_newline = args.no_newline || args.limit == Some(1);
 
@@ -356,10 +358,20 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
             args.batch
                 .min(u32::try_from(rem).unwrap_or(u32::MAX).max(1))
         });
-        let req_wait_ms = if args.follow && !pending_tail {
-            u64::try_from(wait_duration.as_millis()).unwrap_or(u64::MAX)
-        } else {
+        let req_wait_ms = if pending_tail {
             0
+        } else if args.follow {
+            u64::try_from(wait_duration.as_millis()).unwrap_or(u64::MAX)
+        } else if emitted_records > 0 || wait_duration.is_zero() {
+            0
+        } else {
+            let deadline = *wait_deadline.get_or_insert_with(|| Instant::now() + wait_duration);
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                0
+            } else {
+                u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1)
+            }
         };
 
         let was_tail = pending_tail;
@@ -565,12 +577,21 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
         {
             break;
         }
-        // Without --follow, stop only when the batch is empty AND the watermark
-        // did not advance past our input cursor (or a --tail check returned
-        // empty at tip). An empty batch that advanced the watermark scanned
-        // past other queues in the shard and must continue.
-        if !args.follow && item_count == 0 && (was_tail || prev_after == Some(batch.next_after)) {
-            break;
+        // Without --follow, stop once the batch is empty and no wait remains:
+        // either a --tail check returned empty with no --wait, or the watermark
+        // did not advance past our input cursor. An empty batch that advanced
+        // the watermark scanned past other queues in the shard and must
+        // continue.
+        if !args.follow && item_count == 0 {
+            let wait_remaining =
+                emitted_records == 0 && wait_deadline.is_some_and(|d| Instant::now() < d);
+            let tail_needs_wait = was_tail && !wait_duration.is_zero();
+            if !wait_remaining
+                && !tail_needs_wait
+                && (was_tail || prev_after == Some(batch.next_after))
+            {
+                break;
+            }
         }
     }
 

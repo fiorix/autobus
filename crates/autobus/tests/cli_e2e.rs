@@ -1397,15 +1397,17 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     use std::collections::BTreeMap;
 
     use autobus_core::id::{
-        EpochKey, Incarnation, JoinToken, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
+        ClientKey, EpochKey, Incarnation, JoinToken, NodeId, NodeKey, ReplicaId, Roles, ShardId,
+        Slot, TokenId,
     };
     use autobus_core::registry::{
         ClusterView, Command as RegCommand, EpochView, NodeState, NodeView, Phase, RegistryView,
-        Rejected, Settings, ShardView,
+        Rejected, Settings, ShardView, TokenView,
     };
     use autobus_nats::{
-        ClusterInfoResponse, NodeListResponse, NodePromoteResponse, ShardInfoResponse,
-        ShardListResponse, token_hash,
+        ClusterInfoResponse, KeyListResponse, NodeListResponse, NodePromoteResponse,
+        ShardInfoResponse, ShardListResponse, TokenListResponse, encode_lower_hex,
+        encode_user_public_key, token_hash,
     };
 
     let dir = tempdir().expect("tempdir");
@@ -1413,9 +1415,13 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     let gen_id: GenerationId = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a".parse().expect("g");
     let backend = StubBackend::new(cluster, gen_id);
     let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
     backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
     let key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
     let key = key_path.to_str().expect("utf8");
+    let read_key_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let read_key = read_key_path.to_str().expect("utf8");
 
     let mut nodes = BTreeMap::new();
     for id in 1u64..=4 {
@@ -1487,6 +1493,31 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         id_hold: None,
     });
 
+    let mut keys = BTreeMap::new();
+    keys.insert(admin_seed.client_key(), Permissions::ALL);
+    keys.insert(read_seed.client_key(), Permissions::READ);
+    keys.insert(ClientKey([0x77; 32]), Permissions::PUBLISH);
+
+    let mut tokens = BTreeMap::new();
+    tokens.insert(
+        TokenId([0x12; 16]),
+        TokenView {
+            secret_sha256: [0xde; 32],
+            expires_ms: 900_000,
+            uses_left: 2,
+            roles: Roles::ALL,
+        },
+    );
+    tokens.insert(
+        TokenId([0x34; 16]),
+        TokenView {
+            secret_sha256: [0xad; 32],
+            expires_ms: 950_000,
+            uses_left: 1,
+            roles: Roles::STORAGE,
+        },
+    );
+
     backend.set_registry_view(Some(Arc::new(RegistryView {
         applied: Slot(20),
         time_ms: 50_000,
@@ -1503,8 +1534,8 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
             change: None,
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
-        tokens: Arc::new(BTreeMap::new()),
+        keys: Arc::new(keys),
+        tokens: Arc::new(tokens),
         shards: vec![shard0, shard1],
     })));
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
@@ -1677,6 +1708,252 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     assert!(
         tc_exp_err.contains("expiry") && tc_exp_err.contains("passed"),
         "stderr={tc_exp_err}"
+    );
+
+    // 6. autobus token list [--json] auto-paginates, includes the created token
+    //    without exposing secrets or hashes, and requires admin permission.
+    backend.set_max_payload(340);
+    let tl_out = run_cli(
+        &["--server", &url, "--key", key, "--json", "token", "list"],
+        None,
+    )
+    .await;
+    backend.set_max_payload(1 << 20);
+    assert_eq!(
+        tl_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&tl_out.stderr)
+    );
+    let tl_text = String::from_utf8_lossy(&tl_out.stdout);
+    assert!(!tl_text.contains("secret"));
+    assert!(!tl_text.contains(&encode_lower_hex(&[0xde; 32])));
+    assert!(!tl_text.contains(&encode_lower_hex(&token_hash(&parsed_token))));
+    let tl: TokenListResponse = serde_json::from_slice(&tl_out.stdout).expect("token list json");
+    assert_eq!(tl.tokens.len(), 3);
+    assert_eq!(tl.next_cursor, None);
+    let created_entry = tl
+        .tokens
+        .iter()
+        .find(|t| t.token_id == parsed_token.token.to_string())
+        .expect("created token listed");
+    assert_eq!(created_entry.expires_ms, 7_250_000);
+    assert_eq!(created_entry.uses_left, 3);
+    assert_eq!(created_entry.roles, vec!["storage"]);
+
+    let tl_denied = run_cli(
+        &["--server", &url, "--key", read_key, "token", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(tl_denied.status.code(), Some(4));
+
+    let tl_plain = run_cli(&["--server", &url, "--key", key, "token", "list"], None).await;
+    assert_eq!(tl_plain.status.code(), Some(0));
+    let tl_plain_out = String::from_utf8_lossy(&tl_plain.stdout);
+    assert!(tl_plain_out.contains("TOKEN_ID\tUSES_LEFT\tEXPIRES_MS\tROLES"));
+    assert!(tl_plain_out.contains(&parsed_token.token.to_string()));
+    assert!(!tl_plain_out.contains(&encode_lower_hex(&token_hash(&parsed_token))));
+
+    // 7. autobus key list [--json] auto-paginates canonical U... NKeys and
+    //    requires admin permission.
+    backend.set_max_payload(340);
+    let kl_out = run_cli(
+        &["--server", &url, "--key", key, "--json", "key", "list"],
+        None,
+    )
+    .await;
+    backend.set_max_payload(1 << 20);
+    assert_eq!(
+        kl_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&kl_out.stderr)
+    );
+    let kl: KeyListResponse = serde_json::from_slice(&kl_out.stdout).expect("key list json");
+    assert_eq!(kl.keys.len(), 3);
+    assert_eq!(kl.next_cursor, None);
+    assert!(
+        kl.keys.iter().any(|k| k.key == admin_seed.public_key()
+            && k.permissions == vec!["publish", "read", "admin"])
+    );
+    assert!(
+        kl.keys
+            .iter()
+            .any(|k| k.key == read_seed.public_key() && k.permissions == vec!["read"])
+    );
+    assert!(
+        kl.keys
+            .iter()
+            .any(|k| k.key == encode_user_public_key(ClientKey([0x77; 32]))
+                && k.permissions == vec!["publish"])
+    );
+
+    let kl_denied = run_cli(&["--server", &url, "--key", read_key, "key", "list"], None).await;
+    assert_eq!(kl_denied.status.code(), Some(4));
+
+    let kl_plain = run_cli(&["--server", &url, "--key", key, "key", "list"], None).await;
+    assert_eq!(kl_plain.status.code(), Some(0));
+    let kl_plain_out = String::from_utf8_lossy(&kl_plain.stdout);
+    assert!(kl_plain_out.contains("KEY\tPERMISSIONS"));
+    assert!(kl_plain_out.contains(&format!("{}\tpublish,read,admin", admin_seed.public_key())));
+
+    handle.shutdown();
+    task.await.expect("server stopped");
+}
+
+#[tokio::test]
+async fn read_wait_without_follow_waits_for_record_and_no_wait_returns_at_once() {
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "cccccccccccccccccccccccccccccccc".parse().expect("g");
+    let backend = StubBackend::new(ClusterId([0xcc; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "wait.nk", &seed);
+    let key = key_path.to_str().expect("utf8").to_owned();
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Without --wait, reading an empty queue returns at once with nothing.
+    let immediate = run_cli(&["--server", &url, "--key", &key, "read", "waitq"], None).await;
+    assert_eq!(
+        immediate.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&immediate.stderr)
+    );
+    assert!(immediate.stdout.is_empty());
+
+    // 2. With --wait (no --follow) on an empty queue, read waits until a record
+    //    is published a moment later, emits it, and exits promptly without
+    //    waiting out the remaining budget.
+    let backend_pub = Arc::clone(&backend);
+    let url_pub = url.clone();
+    let key_pub = key.clone();
+    let publisher = tokio::spawn(async move {
+        backend_pub.wait_for_read_waits(1).await;
+        let pub_out = run_cli(
+            &[
+                "--server",
+                &url_pub,
+                "--key",
+                &key_pub,
+                "pub",
+                "waitq",
+                "arrived-during-wait",
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            pub_out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&pub_out.stderr)
+        );
+    });
+
+    let wait_start = std::time::Instant::now();
+    let waited = run_cli(
+        &[
+            "--server", &url, "--key", &key, "read", "waitq", "--wait", "10s",
+        ],
+        None,
+    )
+    .await;
+    let wait_elapsed = wait_start.elapsed();
+    publisher.await.expect("publisher");
+    assert_eq!(
+        waited.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&waited.stdout),
+        "arrived-during-wait\n"
+    );
+    assert!(
+        wait_elapsed < Duration::from_secs(8),
+        "read --wait should exit promptly after receiving a record, took {wait_elapsed:?}"
+    );
+
+    // 3. --tail --wait (no --follow) resolves the tip and waits for a new
+    //    record without re-emitting the earlier one.
+    let backend_tail = Arc::clone(&backend);
+    let url_tail = url.clone();
+    let key_tail = key.clone();
+    let tail_pub = tokio::spawn(async move {
+        backend_tail.wait_for_read_waits(2).await;
+        let pub_out = run_cli(
+            &[
+                "--server",
+                &url_tail,
+                "--key",
+                &key_tail,
+                "pub",
+                "waitq",
+                "after-tail-wait",
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(pub_out.status.code(), Some(0));
+    });
+    let tail_start = std::time::Instant::now();
+    let tail_waited = run_cli(
+        &[
+            "--server", &url, "--key", &key, "read", "waitq", "--tail", "--wait", "10s",
+        ],
+        None,
+    )
+    .await;
+    let tail_elapsed = tail_start.elapsed();
+    tail_pub.await.expect("tail publisher");
+    assert_eq!(
+        tail_waited.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&tail_waited.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tail_waited.stdout),
+        "after-tail-wait\n"
+    );
+    assert!(
+        tail_elapsed < Duration::from_secs(8),
+        "read --tail --wait should exit promptly after receiving a record, took {tail_elapsed:?}"
+    );
+
+    // 4. With --wait on a permanently empty queue, read waits for the duration
+    //    and exits 0 with empty stdout once it expires.
+    let empty_start = std::time::Instant::now();
+    let expired = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "read",
+            "always_empty",
+            "--wait",
+            "150ms",
+        ],
+        None,
+    )
+    .await;
+    let empty_elapsed = empty_start.elapsed();
+    assert_eq!(
+        expired.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&expired.stderr)
+    );
+    assert!(expired.stdout.is_empty());
+    assert!(
+        empty_elapsed >= Duration::from_millis(120),
+        "read --wait 150ms returned too quickly: {empty_elapsed:?}"
     );
 
     handle.shutdown();

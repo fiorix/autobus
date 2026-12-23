@@ -17,14 +17,15 @@ pub mod server;
 
 pub use admin::{
     AdminBuildError, ClusterInfoResponse, ClusterSettingsInfo, DecisionInfo, EpochInfo, IdHoldInfo,
-    LocationInfo, LossRangeInfo, MemberDurableInfo, NodeInfo, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, NodePromoteResponse, OffsetRangeInfo, ParsedNodePromote, ParsedTokenCreate,
-    ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
-    SuspicionInfo, TokenCreateRequest, TokenCreateResponse, VoterChangeInfo, WriteCapInfo,
-    build_cluster_info, build_node_list, build_shard_info, build_shard_list, encode_lower_hex,
-    node_state_str, parse_canonical_u32, parse_canonical_u64, parse_empty_json_request,
-    parse_lower_hex, parse_optional_json_request, parse_roles, paths_to_strings, phase_str,
-    roles_to_strings, token_hash,
+    KeyInfo, KeyListRequest, KeyListResponse, LocationInfo, LossRangeInfo, MemberDurableInfo,
+    NodeInfo, NodeListRequest, NodeListResponse, NodePromoteRequest, NodePromoteResponse,
+    OffsetRangeInfo, ParsedNodePromote, ParsedTokenCreate, ShardInfoRequest, ShardInfoResponse,
+    ShardListRequest, ShardListResponse, ShardSummary, SuspicionInfo, TokenCreateRequest,
+    TokenCreateResponse, TokenInfo, TokenListRequest, TokenListResponse, VoterChangeInfo,
+    WriteCapInfo, build_cluster_info, build_key_list, build_node_list, build_shard_info,
+    build_shard_list, build_token_list, encode_lower_hex, node_state_str, parse_canonical_u32,
+    parse_canonical_u64, parse_empty_json_request, parse_lower_hex, parse_optional_json_request,
+    parse_roles, paths_to_strings, permissions_to_strings, phase_str, roles_to_strings, token_hash,
 };
 pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
 pub use client::{Client, ClientConfig, ClientError, ClientPublish};
@@ -38,7 +39,10 @@ pub use headers::{
     parse_wire_headers, read_item_wire_bytes, validate_user_header,
 };
 pub use inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
-pub use nkey::{NKeyError, NKeySeed, UserPublicKey, generate_nonce, generate_token};
+pub use nkey::{
+    NKeyError, NKeySeed, UserPublicKey, decode_user_public_key, encode_user_public_key,
+    generate_nonce, generate_token,
+};
 pub use peer::{
     CatchUpFuture, DisconnectReason, HandshakeError, HandshakeReject, JoinError, JoinLink,
     JoinOutcome, MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, NodeSigner, PeerAcceptor,
