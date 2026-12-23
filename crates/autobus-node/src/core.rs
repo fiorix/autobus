@@ -16,6 +16,7 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError, ReadRequest,
 };
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
@@ -67,6 +68,9 @@ const STORE_READ_BUDGET: Duration = Duration::from_secs(5);
 /// How long a boot that the registry refused or lost waits before it is
 /// asked again.
 const BOOT_RETRY: Duration = Duration::from_secs(1);
+
+/// Names the node's link to itself, which no connection ever has.
+const LOCAL_LINK: u64 = 0;
 
 /// How long a node whose store reported a failed flush waits for the store
 /// to save what it still holds before the node ends anyway.
@@ -883,10 +887,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.route_sequencer(out);
             return;
         }
+        // The node asks itself, as a link to itself would carry it.
+        let origin = Origin {
+            peer: PeerId {
+                node,
+                boot: Some(process.boot.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: LOCAL_LINK,
+        };
         let mut out = Vec::new();
         process
             .replica
-            .on_request(&mut self.store, now, node, request, &mut out);
+            .on_request(&mut self.store, now, origin, request, &mut out);
         self.route_replica(out);
     }
 
@@ -984,13 +998,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn route_replica(&mut self, out: Vec<replica::Output>) {
         for output in out {
             match output {
-                replica::Output::Send { to, reply } if to == self.config.node => {
+                replica::Output::Reply { origin, reply } if origin.link == LOCAL_LINK => {
                     self.work.push_back(match reply {
-                        Reply::Store { .. } | Reply::Durable { .. } => Work::ToSequencer(reply),
+                        Reply::Store { .. } => Work::ToSequencer(reply),
                         other => Work::ToCoordinator(other),
                     });
                 }
-                replica::Output::Send { .. } | replica::Output::CatchUp { .. } => {}
+                replica::Output::Report { to, reply } if to == self.config.node => {
+                    self.work.push_back(Work::ToSequencer(reply));
+                }
+                replica::Output::Reply { .. }
+                | replica::Output::Report { .. }
+                | replica::Output::CatchUp { .. } => {}
             }
         }
     }

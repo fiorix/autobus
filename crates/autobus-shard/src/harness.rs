@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use autobus_core::id::{Incarnation, NodeId, Offset, ShardId, Slot};
 use autobus_core::ingress::{Publish, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart};
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{Command, Decision, EpochView, Phase, RegistryView, StopEvidence};
 use autobus_core::store::{LocalStore, Started, StoreEvent, StoreOp, StoreReply};
@@ -232,9 +233,20 @@ impl World {
         let Some(node) = self.nodes.get_mut(&to.0) else {
             return;
         };
+        // Every request of these scenarios comes from the one process
+        // that sequences and coordinates.
+        let origin = Origin {
+            peer: PeerId {
+                node: from,
+                boot: Some(self.home.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: 1,
+        };
         let mut out = Vec::new();
         node.replica
-            .on_request(&mut node.store, self.now, from, request, &mut out);
+            .on_request(&mut node.store, self.now, origin, request, &mut out);
         loop {
             node.store.settle();
             let mut progressed = false;
@@ -248,7 +260,9 @@ impl World {
             }
         }
         for output in out {
-            if let replica::Output::Send { reply, .. } = output {
+            if let replica::Output::Reply { reply, .. } | replica::Output::Report { reply, .. } =
+                output
+            {
                 match reply {
                     Reply::Store { .. } | Reply::Durable { .. } => {
                         let mut out = Vec::new();

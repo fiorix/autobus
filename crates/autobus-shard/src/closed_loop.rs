@@ -17,6 +17,7 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
 };
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, ProposalId, RegistryView,
@@ -492,10 +493,20 @@ impl Rig {
             self.route_sequencer(out);
             return;
         }
+        // The node asks itself, as a link to itself would carry it.
+        let origin = Origin {
+            peer: PeerId {
+                node: NODE,
+                boot: Some(process.boot.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: 0,
+        };
         let mut out = Vec::new();
         process
             .replica
-            .on_request(self.store.local(), now, NODE, request, &mut out);
+            .on_request(self.store.local(), now, origin, request, &mut out);
         self.pump(out);
     }
 
@@ -517,7 +528,9 @@ impl Rig {
             }
         }
         for output in out {
-            if let replica::Output::Send { reply, .. } = output {
+            if let replica::Output::Reply { reply, .. } | replica::Output::Report { reply, .. } =
+                output
+            {
                 self.work.push_back(match reply {
                     Reply::Store { .. } | Reply::Durable { .. } => Work::ToSequencer(reply),
                     other => Work::ToCoordinator(other),
