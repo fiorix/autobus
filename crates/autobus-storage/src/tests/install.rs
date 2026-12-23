@@ -1,4 +1,5 @@
 use super::*;
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
 
 pub(super) fn page(first: u64, last: u64, original: Option<Member>) -> Install {
     Install {
@@ -28,6 +29,53 @@ fn records(first: u64, last: u64) -> StoreReply {
         items: ReadItems::Records((first..=last).map(record).collect()),
         scanned_through: off(last),
     })
+}
+
+#[test]
+fn append_and_install_check_id_and_payload_independently() {
+    for (max_payload, payload, id, valid) in [
+        (64, 64, MAX_MSG_ID_BYTES, true),
+        (64, 65, MAX_MSG_ID_BYTES, false),
+        (512, 64, MAX_MSG_ID_BYTES + 1, false),
+    ] {
+        let record = Record::new(RecordFields {
+            position: record(1).position(),
+            queue: QueueName::new("q").unwrap(),
+            timestamp_ms: 1,
+            headers: Bytes::new(),
+            payload: vec![0; payload].into(),
+            msg_id: Some(vec![b'a'; id].into()),
+        });
+        let StoreOp::Append(mut append) = append(1, 1) else {
+            unreachable!()
+        };
+        append.records = vec![record.clone()];
+        let mut install = page(1, 1, None);
+        install.records = append.records.clone();
+        for op in [StoreOp::Append(append), StoreOp::Install(install)] {
+            let mut s = Memory::default()
+                .open(Config {
+                    max_payload,
+                    ..config()
+                })
+                .unwrap();
+            call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+            let result = call(&mut s, op);
+            if !valid {
+                assert_eq!(result, Err(StoreError::Invalid));
+                continue;
+            }
+            result.unwrap();
+            call(&mut s, StoreOp::Flush).unwrap();
+            assert_eq!(
+                call(&mut s, copy(1, 1)),
+                Ok(StoreReply::Page(ReadPage {
+                    items: ReadItems::Records(vec![record.clone()]),
+                    scanned_through: off(1),
+                }))
+            );
+        }
+    }
 }
 
 #[test]

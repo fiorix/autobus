@@ -3,6 +3,7 @@
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::Member;
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::EpochView;
@@ -215,7 +216,7 @@ impl Replica {
                 || record.headers().len() + record.payload().len() > cluster.max_payload as usize
                 || record
                     .msg_id()
-                    .is_some_and(|id| id.len() > cluster.max_payload as usize)
+                    .is_some_and(|id| id.len() > MAX_MSG_ID_BYTES)
             {
                 return Err(RangeError::Invalid);
             }

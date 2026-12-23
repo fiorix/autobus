@@ -1,10 +1,10 @@
 use super::*;
 use autobus_core::codec::Encode;
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
-use autobus_core::peer::{MAX_CHUNKED, MAX_RECORD_BYTES, PeerMessage};
+use autobus_core::peer::{MAX_CHUNKED, MAX_RECORD_BYTES, PAGE_ENVELOPE, PeerMessage};
 use autobus_core::registry::{MAX_PAYLOAD, RepairReceipt};
-use autobus_core::store::Startup;
-use autobus_core::wire::RangeReply;
+use autobus_core::store::{IdHit, Startup};
+use autobus_core::wire::{RangeReply, Repair};
 
 #[test]
 fn both_endpoints_must_be_present_current_and_allowed_through_completion() {
@@ -253,6 +253,86 @@ fn recorder() -> (Replica, Recorder) {
             ops: Vec::new(),
         },
     )
+}
+
+#[test]
+fn a_pull_checks_the_id_before_handing_the_page_to_the_store() {
+    let source = member().replica;
+    let to = boot(4, 8);
+    let call = RangeCall {
+        to,
+        ..decided_call(span(1, 1))
+    };
+    for (max_payload, id, valid) in [
+        (64, MAX_MSG_ID_BYTES, true),
+        (512, MAX_MSG_ID_BYTES + 1, false),
+    ] {
+        let mut view = with_boot(view(decided(), 11), to);
+        Arc::make_mut(&mut Arc::make_mut(&mut view).cluster).max_payload = max_payload;
+        let mut replica = Replica::new(to, view);
+        let (_, mut store) = recorder();
+        let mut out = Vec::new();
+        replica.on_request(
+            &mut store,
+            NOW,
+            origin(LinkClass::Control, 1),
+            Request::Repair(Repair { call, source }),
+            &mut out,
+        );
+        replica.on_store_event(
+            &mut store,
+            NOW,
+            StoreEvent::Complete {
+                ticket: Ticket(1),
+                result: Err(StoreError::Unavailable(call.range)),
+            },
+            &mut out,
+        );
+        let Some(Output::Ask {
+            request: Request::Fetch(fetch),
+            ..
+        }) = out.pop()
+        else {
+            panic!("expected a pull")
+        };
+        let from = Origin {
+            peer: PeerId {
+                node: source.node,
+                boot: Some(source.boot_slot),
+            },
+            dialed: true,
+            ..origin(LinkClass::Bulk, 2)
+        };
+        let record = Record::new(RecordFields {
+            position: Position::new(GENERATION, Epoch::FIRST, offset(1)).unwrap(),
+            queue: QueueName::new("q").unwrap(),
+            headers: Default::default(),
+            timestamp_ms: 1,
+            msg_id: Some(vec![b'a'; id].into()),
+            payload: vec![0; 64].into(),
+        });
+        let result = Ok(RangeDone::Page(ReadPage {
+            items: ReadItems::Records(vec![record.clone()]),
+            scanned_through: offset(1),
+        }));
+        let reply = Reply::Range(Box::new(RangeReply {
+            call: fetch.call,
+            result,
+        }));
+        replica.on_reply(&mut store, NOW, from, reply, &mut out);
+        if valid {
+            assert!(
+                matches!(store.ops.as_slice(), [StoreOp::Verify { .. }, StoreOp::Install(page)]
+                if page.records == [record])
+            );
+        } else {
+            assert!(matches!(store.ops.as_slice(), [StoreOp::Verify { .. }]));
+            assert!(
+                matches!(out.as_slice(), [Output::Reply { reply: Reply::Range(answer), .. }]
+                if answer.result == Err(RangeError::Invalid))
+            );
+        }
+    }
 }
 
 #[test]
@@ -527,39 +607,52 @@ fn a_maximum_record_fills_a_queue_or_copy_page_alone() {
 }
 
 #[test]
-fn full_record_and_id_pages_fit_in_one_chunked_reply() {
-    const P: u32 = 1 << 20;
-    for ids in [false, true] {
-        let call = decided_call(span(1, 4));
-        let mut request = fetch(call);
-        if ids {
-            request.select = Select::Ids;
-        }
-        request.max_bytes = u64::MAX;
-        let room = MAX_RECORD_BYTES;
-        let records = (0..4)
-            .map(|i| {
-                // Charge the six-byte queue and fixed fields of each item.
-                let n = room / 4 + usize::from(i < room % 4) - if ids { 22 } else { 55 };
-                Record::new(RecordFields {
-                    position: Position::new(GENERATION, Epoch::FIRST, offset(i as u64 + 1))
-                        .unwrap(),
-                    queue: QueueName::new("orders").unwrap(),
-                    headers: Default::default(),
-                    timestamp_ms: i as u64,
-                    msg_id: ids.then(|| vec![7; n].into()),
-                    payload: vec![9; if ids { 0 } else { n }].into(),
-                })
+fn record_and_id_pages_fill_their_respective_byte_budgets() {
+    let call = decided_call(span(1, 4));
+    let queue = QueueName::new(&"q".repeat(QueueName::MAX_BYTES)).unwrap();
+    let hit = IdHit {
+        offset: offset(1),
+        queue: queue.clone(),
+        msg_id: vec![1; MAX_MSG_ID_BYTES].into(),
+    };
+    let records = (0..4)
+        .map(|i| {
+            let size = MAX_RECORD_BYTES / 4 + usize::from(i < MAX_RECORD_BYTES % 4);
+            Record::new(RecordFields {
+                position: Position::new(GENERATION, Epoch::FIRST, offset(i as u64 + 1)).unwrap(),
+                queue: queue.clone(),
+                headers: Default::default(),
+                timestamp_ms: i as u64,
+                msg_id: Some(vec![i as u8 + 1; MAX_MSG_ID_BYTES].into()),
+                payload: vec![9; size - Record::max_encoded_len(0)].into(),
             })
-            .collect();
-        let mut host = page_source(P, records);
+        })
+        .collect();
+    let mut host = page_source(1 << 20, records);
+    // Legal IDs hit the scan limit before the link limit. Give the
+    // caller exactly enough room for three of the four hits.
+    for (select, credit, through) in [
+        (Select::Queue(queue), MAX_RECORD_BYTES, 4),
+        (Select::Ids, 3 * hit.encoded_len(), 3),
+    ] {
+        let mut request = fetch(call);
+        request.select = select.clone();
+        request.max_bytes = credit as u64;
         let page = host.page(request).unwrap();
-        assert_eq!(page.scanned_through, call.range.last());
+        assert_eq!(page.scanned_through, offset(through));
+        match (select, &page.items) {
+            (Select::Queue(_), ReadItems::Records(records)) => assert_eq!(records.len(), 4),
+            (Select::Ids, ReadItems::Ids(hits)) => {
+                assert_eq!(hits.len(), 3);
+                assert_eq!(hits[0], hit);
+            }
+            _ => panic!("wrong page selection"),
+        }
         let answer = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
             call,
             result: Ok(RangeDone::Page(page)),
         })));
-        assert_eq!(answer.to_bytes().len(), MAX_CHUNKED);
+        assert_eq!(answer.to_bytes().len(), PAGE_ENVELOPE + credit);
     }
 }
 

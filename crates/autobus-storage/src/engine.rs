@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
@@ -366,8 +367,7 @@ impl Store {
                 || shard_of(r.queue(), self.cfg.shards) != key.shard
                 || first.get() + i as u64 != r.position().offset().get()
                 || r.headers().len() + r.payload().len() > self.cfg.max_payload as usize
-                || r.msg_id()
-                    .is_some_and(|id| id.len() > self.cfg.max_payload as usize)
+                || r.msg_id().is_some_and(|id| id.len() > MAX_MSG_ID_BYTES)
                 || (i != 0 && r.timestamp_ms() < a.records[i - 1].timestamp_ms())
             {
                 return Err(StoreError::Invalid);
@@ -886,8 +886,7 @@ impl Store {
                 r.position().epoch_key(key.shard) != key
                     || shard_of(r.queue(), self.cfg.shards) != key.shard
                     || r.headers().len() + r.payload().len() > self.cfg.max_payload as usize
-                    || r.msg_id()
-                        .is_some_and(|id| id.len() > self.cfg.max_payload as usize)
+                    || r.msg_id().is_some_and(|id| id.len() > MAX_MSG_ID_BYTES)
             })
             || request.records.iter().enumerate().any(|(i, r)| {
                 r.position().offset().get() != request.range.first().get() + i as u64
