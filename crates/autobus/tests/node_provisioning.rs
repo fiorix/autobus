@@ -177,6 +177,16 @@ fn an_init_that_was_interrupted_is_finished_by_the_next_one() {
 fn what_no_key_accounts_for_is_refused_and_left_alone() {
     let dir = scratch("unaccounted");
     let key = dir.join("admin.nk");
+    // A real node seed, taken from a node made for the purpose.
+    let made = dir.join("made");
+    let out = init(&made, &dir.join("made.nk"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = fs::read_to_string(made.join("node.key")).expect("a node key");
+    let seed = text
+        .lines()
+        .find(|line| !line.starts_with('#'))
+        .expect("a seed")
+        .to_owned();
     // A registry directory and nothing that says whose it is.
     let orphan = dir.join("orphan");
     fs::create_dir_all(orphan.join("registry")).expect("a directory");
@@ -184,21 +194,32 @@ fn what_no_key_accounts_for_is_refused_and_left_alone() {
     // A node key that names no purpose, as a file put there by hand.
     let foreign = dir.join("foreign");
     fs::create_dir_all(&foreign).expect("a directory");
-    fs::write(
-        foreign.join("node.key"),
-        "SNAGHDEYOQTYX2JSDWI5GH2X2CQF6KA6VZ7ZIMP2NUUZKWQRX6FVVCZPE4\n",
-    )
-    .expect("a file");
+    fs::write(foreign.join("node.key"), format!("{seed}\n")).expect("a file");
     // A key that says the directory was being made into a node of some
     // cluster by a join that did not finish.
     let joining = dir.join("joining");
     fs::create_dir_all(&joining).expect("a directory");
     let line = format!(
-        "# autobus node key, made to join cluster {}\nSNAGHDEYOQTYX2JSDWI5GH2X2CQF6KA6VZ7ZIMP2NUUZKWQRX6FVVCZPE4\n",
+        "# autobus node key, made to join cluster {}\n{seed}\n",
         "ab".repeat(16)
     );
     fs::write(joining.join("node.key"), &line).expect("a file");
     fs::create_dir_all(joining.join("registry")).expect("a directory");
+    // A key that says it was made to create a cluster, as an init leaves
+    // one that did not finish, and whose seed is cut short: it accounts
+    // for nothing, and what lies beside it stays.
+    let damaged = dir.join("damaged");
+    fs::create_dir_all(damaged.join("registry").join("empty")).expect("a directory");
+    fs::write(damaged.join("registry").join("log"), "kept").expect("a file");
+    fs::write(
+        damaged.join("node.key"),
+        format!(
+            "# autobus node key, made to create cluster {}\n{}\n",
+            "cd".repeat(16),
+            &seed[..seed.len() / 2]
+        ),
+    )
+    .expect("a file");
 
     for (what, data, word) in [
         (
@@ -212,6 +233,11 @@ fn what_no_key_accounts_for_is_refused_and_left_alone() {
             "nothing says what it belongs to",
         ),
         ("an unfinished join", &joining, "unfinished join"),
+        (
+            "a key cut short",
+            &damaged,
+            "nothing says what it belongs to",
+        ),
     ] {
         let before = listing(data);
         let out = init(data, &key, &[]);
@@ -225,17 +251,20 @@ fn what_no_key_accounts_for_is_refused_and_left_alone() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-// Every file below `dir` with its content, except the store's lock.
-fn listing(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+// Everything below `dir`: every directory, also an empty one, and every
+// file with its bytes. Only the store's own lock file, at the top, is
+// left out.
+fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     let mut found = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(next) = todo.pop() {
         for entry in fs::read_dir(&next).expect("readable") {
             let path = entry.expect("an entry").path();
             if path.is_dir() {
+                found.push((path.clone(), None));
                 todo.push(path);
-            } else if path.file_name().is_some_and(|name| name != "lock") {
-                found.push((path.clone(), fs::read(&path).expect("readable")));
+            } else if path != dir.join("lock") {
+                found.push((path.clone(), Some(fs::read(&path).expect("readable"))));
             }
         }
     }

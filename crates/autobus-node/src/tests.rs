@@ -958,6 +958,22 @@ fn a_barrier_without_proof_fails_only_the_questions_it_covered() {
     machine.core().fresh_view(2);
     machine.poll();
     assert_eq!(answers(&mut machine), [(2, "no view".to_owned())]);
+    // A question that was put while a barrier was out is not lost with
+    // it: the barrier that fails covers the first, and the next one,
+    // asked for at once, answers the second.
+    let asked = machine.durable.borrow().barriers;
+    machine.durable.borrow_mut().hold_barriers = true;
+    machine.durable.borrow_mut().lose_barriers = 1;
+    machine.core().fresh_view(5);
+    machine.core().fresh_view(6);
+    machine.durable.borrow_mut().hold_barriers = false;
+    machine.poll();
+    let applied = machine.core().view().applied.0;
+    assert_eq!(
+        answers(&mut machine),
+        [(5, "no view".to_owned()), (6, format!("view at {applied}"))]
+    );
+    assert_eq!(machine.durable.borrow().barriers, asked + 2);
     // A command is decided, and the next question gets a view that
     // holds it.
     machine.core().propose(3, token(ADMIN));
@@ -1256,6 +1272,61 @@ fn a_stop_does_not_wait_for_ever_for_a_boot_nobody_accounts_for() {
     machine.pass(5_000);
     assert_eq!(machine.durable.borrow().barriers, asked);
     assert!(machine.commands().is_empty());
+}
+
+#[test]
+fn a_stop_does_not_wait_for_ever_for_the_journal_of_a_boot() {
+    // The stop comes after the registry applied the boot, while the
+    // store has not yet synced its journal for it.
+    let mut machine = Machine::created();
+    machine.make();
+    machine.store().hold = true;
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Booting);
+    assert_eq!(machine.commands(), ["Boot"]);
+    machine.core().stop();
+    for _ in 0..4 {
+        machine.pass(1_000);
+        assert_eq!(machine.core().status(), Status::Booting);
+        assert!(!machine.core().is_ready());
+    }
+    // The registry has decided. What keeps the node is its store, and it
+    // ends as for a store that does not answer.
+    machine.pass(1_000);
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+    assert_eq!(machine.core().next_deadline(), None);
+
+    // The stop comes before the boot is answered, and the journal is
+    // held all the same: the deadline set by the stop is still there.
+    let mut machine = Machine::created();
+    machine.make();
+    machine.store().hold = true;
+    machine.durable.borrow_mut().hold = true;
+    machine.poll();
+    machine.core().stop();
+    machine.durable.borrow_mut().hold = false;
+    machine.poll();
+    assert_eq!(machine.commands(), ["Boot"]);
+    assert_eq!(machine.core().status(), Status::Booting);
+    machine.pass(5_000);
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+
+    // A journal that is synced within the time is a boot like any other
+    // under a stop: taken back in order, and nothing is left due.
+    let mut machine = Machine::created();
+    machine.make();
+    machine.store().hold = true;
+    machine.poll();
+    machine.core().stop();
+    machine.pass(2_000);
+    machine.store().hold = false;
+    for _ in 0..4 {
+        machine.poll();
+        assert!(!machine.core().is_ready());
+    }
+    assert_eq!(machine.core().status(), Status::Stopped);
+    assert_eq!(machine.commands()[..2], ["Boot", "Down"]);
+    assert_eq!(machine.core().next_deadline(), None);
 }
 
 #[test]
