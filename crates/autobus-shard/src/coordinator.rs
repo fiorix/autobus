@@ -54,6 +54,10 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a holder that lacked a stretch is left alone while nobody is
 /// known to hold it, before it is asked what it holds now.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// The longest a holder is ever given for one call, whatever it has
+/// earned. Past a week nothing is gained, and a time that keeps doubling
+/// would in the end not fit the clock or the wire.
+const ALLOWANCE_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How many calls that were given up on are remembered for what they may
 /// still report. The oldest are forgotten first.
 const RETIRED: usize = 512;
@@ -152,9 +156,13 @@ struct Recovery {
     // and the same for the next copy.
     patience: BTreeMap<Held, Duration>,
     copy_patience: BTreeMap<Held, Duration>,
-    // The last call to each holder during which a success came in from a
-    // call that is not remembered: it earned the holder more time, and
-    // no other such success does until another call is made.
+    // How many verifications of each holder were given their time and
+    // got no answer in it, and how many of those had passed when a
+    // success last came in from a call that is not remembered. Such a
+    // success earns the holder more time once for each call that ran
+    // out: a call that never left, or answers that come in a burst,
+    // earn nothing more.
+    expired: BTreeMap<Held, u64>,
     earned: BTreeMap<Held, u64>,
     // What the calls that are out rely on, the decision's version and the
     // holders' boots, and the registry slot at which that was first seen.
@@ -291,9 +299,9 @@ impl Coordinator {
                 // The next call is given twice that. Where the call is
                 // not remembered any more the time is not known: the
                 // next verification is given twice what the last was,
-                // once for each call made, so that a holder which
-                // answers every call, however late, is given enough in
-                // the end.
+                // once for each call that ran out of time, so that a
+                // holder which answers every call, however late, is
+                // given enough in the end.
                 let worked = match &result {
                     Ok(RangeDone::Verified(receipt)) => proves(receipt),
                     Err(RangeError::OutOfTime) => true,
@@ -312,8 +320,9 @@ impl Coordinator {
                             give(recovery, held, source.is_some(), longer);
                         }
                         None if !counts && present => {
-                            let during = recovery.latest.get(&held).copied().unwrap_or(0);
-                            if recovery.earned.insert(held, during) != Some(during) {
+                            let ran_out = recovery.expired.get(&held).copied().unwrap_or(0);
+                            let credited = recovery.earned.insert(held, ran_out).unwrap_or(0);
+                            if ran_out > credited {
                                 let last = recovery
                                     .patience
                                     .get(&held)
@@ -353,6 +362,18 @@ impl Coordinator {
                                 self.drive(now, out);
                             }
                             return;
+                        }
+                        // A copy reads the holder's store on its way, and
+                        // what it finds damaged outside the stretch it
+                        // mends its receipt does not say. Whatever else
+                        // the holder was counted for is looked at again.
+                        if answers_it && out_now.is_some_and(|asked| asked.source.is_some()) {
+                            recovery.receipts.retain(|known| {
+                                known.holder != call.to || known.ranges == [call.range]
+                            });
+                            recovery.latest.retain(|(holder, stretch), _| {
+                                *holder != call.to || *stretch == call.range
+                            });
                         }
                         recovery.receipts.retain(|known| *known != receipt);
                         recovery.receipts.push(receipt);
@@ -443,8 +464,7 @@ impl Coordinator {
                     // not done. Asked again with the same time it may
                     // end the same way for ever: it is given twice as
                     // long, whatever that comes to, since this is no
-                    // silence. A copy names the same source again, which
-                    // was not at fault.
+                    // silence.
                     Err(RangeError::OutOfTime) => {
                         recovery.verifying.remove(&held);
                         recovery.verify_again_at.insert(held, now + ASK_AGAIN);
@@ -452,7 +472,7 @@ impl Coordinator {
                             let longer = asked.allowed.checked_mul(2).unwrap_or(asked.allowed);
                             give(recovery, held, asked.source.is_some(), longer);
                             if let Some(source) = asked.source {
-                                recovery.same_source.insert(held, source.node);
+                                unheard(recovery, source, call.range);
                             }
                         }
                     }
@@ -463,10 +483,19 @@ impl Coordinator {
                     // nodes that ask in turn would otherwise each move
                     // on from a source nobody had tried.
                     other => {
-                        if matches!(other, Err(RangeError::RepairBusy))
-                            && let Some(source) = out_now.and_then(|asked| asked.source)
-                        {
-                            recovery.same_source.insert(held, source.node);
+                        if let Some(source) = out_now.and_then(|asked| asked.source) {
+                            match other {
+                                Err(RangeError::RepairBusy) => {
+                                    recovery.same_source.insert(held, source.node);
+                                }
+                                // Nothing was asked of the source.
+                                Err(
+                                    RangeError::Behind { .. }
+                                    | RangeError::Stale
+                                    | RangeError::Invalid,
+                                ) => {}
+                                _ => unheard(recovery, source, call.range),
+                            }
                         }
                         recovery.verifying.remove(&held);
                         recovery.verify_again_at.insert(held, now + ASK_AGAIN);
@@ -551,8 +580,9 @@ impl Coordinator {
                 recovery.verify_again_at.insert(held, now + ASK_AGAIN);
                 // A copy may have been made all the same. The holder is
                 // asked what it holds before it copies again.
-                if asked.source.is_some() {
+                if let Some(source) = asked.source {
                     recovery.lacking.remove(&held);
+                    unheard(recovery, source, held.1);
                 }
             }
         }
@@ -922,6 +952,7 @@ impl Coordinator {
         recovery.verify_again_at.retain(|held, _| current(held));
         recovery.look_again_at.retain(|held, _| current(held));
         recovery.earned.retain(|held, _| current(held));
+        recovery.expired.retain(|held, _| current(held));
         recovery.lacking.retain(current);
         recovery.last_source.retain(|held, _| current(held));
         recovery.same_source.retain(|held, _| current(held));
@@ -950,13 +981,14 @@ impl Coordinator {
                 // counts until the next call is made.
                 None => {
                     let longer = (asked.allowed * 2).min(VERIFY_TIMEOUT_MAX);
-                    let patience = recovery.patience.entry(held).or_insert(VERIFY_TIMEOUT);
-                    *patience = (*patience).max(longer);
+                    give(recovery, held, false, longer);
+                    *recovery.expired.entry(held).or_default() += 1;
                 }
                 // A copy that was never answered may have been made. The
                 // holder is asked what it holds before it copies again.
-                Some(_) => {
+                Some(source) => {
                     recovery.lacking.remove(&held);
+                    unheard(recovery, source, held.1);
                 }
             }
         }
@@ -1041,7 +1073,7 @@ impl Coordinator {
                         version: decision.version,
                     }),
                     range: *stretch,
-                    timeout_ms: allowed.as_millis() as u64,
+                    timeout_ms: u64::try_from(allowed.as_millis()).unwrap_or(u64::MAX),
                 };
                 recovery.latest.insert(held, call.id);
                 recovery.verifying.insert(
@@ -1180,7 +1212,16 @@ fn give(recovery: &mut Recovery, held: Held, copy: bool, longer: Duration) {
         false => (&mut recovery.patience, VERIFY_TIMEOUT),
     };
     let patience = patience.entry(held).or_insert(first);
-    *patience = (*patience).max(longer);
+    *patience = (*patience).max(longer).min(ALLOWANCE_MAX);
+}
+
+// A copy ended without the node that copied saying how its source
+// fared: it ran out of time, failed some other way, or was never heard
+// of again. The source may have told it of damage all the same, in an
+// answer that came too late to be passed on. The source is asked anew
+// before it counts.
+fn unheard(recovery: &mut Recovery, source: Incarnation, stretch: OffsetRange) {
+    distrust(recovery, (source, stretch));
 }
 
 // Remembers a call that is given up on, by its number.
@@ -1858,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_uses_up_its_time_is_given_twice_as_long_from_the_same_source() {
+    fn a_copy_that_uses_up_its_time_is_given_twice_as_long() {
         let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
@@ -1868,29 +1909,27 @@ mod tests {
         coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
         out.clear();
         coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
-        let copy = |out: &[Output]| {
-            let [
-                Output::Send {
-                    request: Request::Repair(copy),
-                    ..
-                },
-            ] = out
-            else {
-                panic!("expected a copy, got {out:?}");
-            };
-            *copy
+        let [first] = repairs(&out)[..] else {
+            panic!("expected a copy, got {out:?}");
         };
-        let first = copy(&out);
         assert_eq!(first.call.timeout_ms, 60_000);
         // The third member reads for a minute to find what it lacks and
         // has no time left to fetch it. With a minute again it would
-        // get as far and no further.
+        // get as far and no further. Its source was not heard on the
+        // matter and is asked anew; the next copy is made from the
+        // other member that holds the stretch.
         out.clear();
         coordinator.on_reply(at(60_003), out_of_time(first.call), &mut out);
+        let [source] = verifications(&out)[..] else {
+            panic!("expected the source to be asked anew, got {out:?}");
+        };
+        assert_eq!(source.to, first.source);
         coordinator.on_timeout(at(60_503), &mut out);
-        let second = copy(&out);
+        let [second] = repairs(&out)[..] else {
+            panic!("expected the copy again, got {out:?}");
+        };
         assert_eq!(second.call.timeout_ms, 120_000);
-        assert_eq!(second.source, first.source);
+        assert_eq!(second.source, calls[1].to);
     }
 
     #[test]
@@ -1975,6 +2014,113 @@ mod tests {
         let forgotten = RangeCall { id: 900, ..lower };
         coordinator.on_reply(at(2), wide(forgotten), &mut out);
         assert!(asked_anew(&out, upper), "{out:?}");
+    }
+
+    #[test]
+    fn successes_nobody_remembers_earn_nothing_while_no_call_has_run_out() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[1], 23), &mut out);
+        coordinator.on_reply(at(1), verified(calls[2], 23), &mut out);
+        // Sixty answers from an earlier turn of this node come in, one
+        // between each call that does not leave and the next. None of
+        // these calls was given its time and ran out: nothing is earned,
+        // however many calls were made.
+        let (mut now, mut call) = (1, calls[0]);
+        for old in 0..60 {
+            coordinator.on_unsent(at(now), &Request::Verify(call));
+            let forgotten = RangeCall {
+                id: 900 + old,
+                ..calls[0]
+            };
+            coordinator.on_reply(at(now + 1), verified(forgotten, 23), &mut out);
+            now += 500;
+            out.clear();
+            coordinator.on_timeout(at(now), &mut out);
+            let [again] = verifications(&out)[..] else {
+                panic!("expected the first member to be asked, got {out:?}");
+            };
+            call = again;
+        }
+        assert_eq!(call.timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn the_time_a_holder_can_earn_has_an_end() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[1], 23), &mut out);
+        coordinator.on_reply(at(1), verified(calls[2], 23), &mut out);
+        // The first member says of eighty calls in a row that its time
+        // ran out, at once each time. Twice as long each time would
+        // soon be more than the clock or the wire can hold.
+        let (mut now, mut call) = (1, calls[0]);
+        for _ in 0..80 {
+            out.clear();
+            coordinator.on_reply(at(now), out_of_time(call), &mut out);
+            now += 500;
+            coordinator.on_timeout(at(now), &mut out);
+            let [again] = verifications(&out)[..] else {
+                panic!("expected the first member to be asked, got {out:?}");
+            };
+            assert!(again.timeout_ms >= call.timeout_ms, "{again:?}");
+            call = again;
+        }
+        assert_eq!(call.timeout_ms, 7 * 24 * 60 * 60 * 1_000);
+    }
+
+    #[test]
+    fn after_a_copy_the_holder_is_looked_at_again_where_else_it_was_counted() {
+        // Offsets 20 to 29 are lost: two stretches are left, and every
+        // member is asked about each. The sequencer of the epoch is
+        // known to have stopped, so nothing else is owed.
+        let hole = LossRange::bounded(OffsetRange::new(offset(20), offset(29)).expect("range"));
+        let view = handoff(3, Phase::Decided, 23, |epoch| {
+            decided(40, vec![hole], 10)(epoch);
+            epoch.stopped = true;
+        });
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        assert_eq!(calls.len(), 6, "{out:?}");
+        // All hold both, but for the third member, which lacks the lower
+        // stretch and is told to copy it.
+        out.clear();
+        for call in &calls {
+            let lower = call.range.to_string() == "11:19";
+            let answer = match (call.to.node.0, lower) {
+                (3, true) => lacks(*call),
+                _ => verified(*call, 23),
+            };
+            coordinator.on_reply(at(1), answer, &mut out);
+        }
+        let [copy] = repairs(&out)[..] else {
+            panic!("expected one copy, got {out:?}");
+        };
+        // The copy ends well. On its way it read the block that holds
+        // both ends, and if that was unreadable its receipt for the
+        // lower stretch does not say so. The upper one is looked at
+        // again before the member counts for it.
+        out.clear();
+        coordinator.on_reply(at(2), verified(copy.call, 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let [upper] = verifications(&out)[..] else {
+            panic!("expected the third member to be asked again, got {out:?}");
+        };
+        assert_eq!(
+            (upper.to, upper.range.to_string()),
+            (copy.call.to, "30:40".to_owned())
+        );
+        coordinator.on_reply(at(3), verified(upper, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
     }
 
     #[test]
@@ -2118,14 +2264,16 @@ mod tests {
             panic!("expected a copy, got {out:?}");
         };
         coordinator.on_sent(copy, 9);
-        coordinator.on_link_down(at(1_103), 9);
         out.clear();
+        coordinator.on_link_down(at(1_103), 9);
         coordinator.on_timeout(at(1_603), &mut out);
         assert!(copies(&out).is_empty(), "{out:?}");
-        let [third] = verifications(&out)[..] else {
-            panic!("expected the third member to be asked, got {out:?}");
-        };
-        coordinator.on_reply(at(1_604), verified(third, 23), &mut out);
+        // Its source is asked anew as well: what it told the third
+        // member, if anything, went down with the link.
+        let asked = asked_of(&out);
+        assert_eq!(asked.keys().copied().collect::<Vec<_>>(), [1, 3], "{out:?}");
+        coordinator.on_reply(at(1_604), verified(asked[&1], 23), &mut out);
+        coordinator.on_reply(at(1_605), verified(asked[&3], 23), &mut out);
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(matches!(&commands[..], [Command::Recovered { .. }]));
     }
@@ -2204,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_success_from_a_call_nobody_remembers_earns_time_once_for_each_call_made() {
+    fn a_success_from_a_call_nobody_remembers_earns_time_once_for_each_call_that_ran_out() {
         let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
@@ -2310,6 +2458,19 @@ mod tests {
             call,
             result: Err(RangeError::Corrupt(call.range)),
         }))
+    }
+
+    // The copies asked for, as they were sent.
+    fn repairs(out: &[Output]) -> Vec<Repair> {
+        out.iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    request: Request::Repair(repair),
+                    ..
+                } => Some(*repair),
+                _ => None,
+            })
+            .collect()
     }
 
     // The copies asked for: who is to copy, and from whom.
@@ -2574,8 +2735,16 @@ mod tests {
         );
     }
 
+    // The members asked in `out`, by node.
+    fn asked_of(out: &[Output]) -> BTreeMap<u64, RangeCall> {
+        verifications(out)
+            .into_iter()
+            .map(|call| (call.to.node.0, call))
+            .collect()
+    }
+
     #[test]
-    fn a_copy_given_up_on_can_still_say_its_source_was_bad() {
+    fn a_copy_given_up_on_puts_its_source_in_doubt_and_can_still_say_it_was_bad() {
         let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
@@ -2586,11 +2755,7 @@ mod tests {
         out.clear();
         coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
         coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
-        let lacks = Reply::Range(Box::new(RangeReply {
-            call: calls[2],
-            result: Err(RangeError::Unavailable(calls[2].range)),
-        }));
-        coordinator.on_reply(at(3), lacks, &mut out);
+        coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
         let Some(Output::Send {
             request: Request::Repair(copy),
             ..
@@ -2601,31 +2766,29 @@ mod tests {
         let copy = *copy;
         assert_eq!(copy.source, calls[0].to);
         // The copy is given a minute and is not answered in it. The
-        // third member is asked what it holds, and still lacks the
-        // stretch.
+        // third member is asked what it holds. Its source may have told
+        // it of damage in an answer that came too late to pass on: the
+        // source is asked anew as well.
         out.clear();
         coordinator.on_timeout(at(60_503), &mut out);
-        let [again] = verifications(&out)[..] else {
-            panic!("expected the third member to be asked, got {out:?}");
-        };
+        let asked = asked_of(&out);
+        assert_eq!(asked.keys().copied().collect::<Vec<_>>(), [1, 3], "{out:?}");
         // Only now the answer to the copy arrives: its source did not
-        // have the stretch intact. Nobody waits for that answer any
-        // more, and the first member's word is taken back all the same.
+        // have the stretch intact. The call that is out to the source
+        // was made before this was known, and proves nothing.
         out.clear();
         coordinator.on_reply(at(60_600), damaged(copy.call), &mut out);
-        let rechecks = verifications(&out);
+        coordinator.on_reply(at(60_700), verified(asked[&1], 23), &mut out);
+        let after = asked_of(&out);
         assert!(
-            rechecks.iter().any(|call| call.to == calls[0].to),
+            after.contains_key(&1),
             "the source is not asked again: {out:?}"
         );
         // The third member copies from the second and holds the stretch.
-        // That does not make three: the first has to verify afresh.
-        let still_lacks = Reply::Range(Box::new(RangeReply {
-            call: again,
-            result: Err(RangeError::Unavailable(again.range)),
-        }));
+        // That does not make three: the first has to answer the call
+        // made after the report.
         out.clear();
-        coordinator.on_reply(at(60_700), still_lacks, &mut out);
+        coordinator.on_reply(at(60_800), lacks(asked[&3]), &mut out);
         let Some(Output::Send {
             request: Request::Repair(second_copy),
             ..
@@ -2644,8 +2807,11 @@ mod tests {
         assert_eq!(second_copy.source, calls[1].to);
         let second_copy = second_copy.call;
         out.clear();
-        coordinator.on_reply(at(60_800), verified(second_copy, 23), &mut out);
+        coordinator.on_reply(at(60_900), verified(second_copy, 23), &mut out);
         assert!(proposals(&out).is_empty(), "{out:?}");
+        coordinator.on_reply(at(61_000), verified(after[&1], 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
     }
 
     #[test]
@@ -2748,9 +2914,14 @@ mod tests {
             panic!("expected one copy, got {out:?}");
         };
         assert_eq!(first.source, calls[0].to);
-        // It cannot reach that holder. The next attempt names the other.
+        // It cannot reach that holder, which is asked anew for what it
+        // might have said. The next attempt names the other.
         out.clear();
         coordinator.on_reply(at(4), fails(first.call, RangeError::Busy), &mut out);
+        let [first_again] = verifications(&out)[..] else {
+            panic!("expected the first source to be asked anew, got {out:?}");
+        };
+        coordinator.on_reply(at(5), verified(first_again, 23), &mut out);
         coordinator.on_timeout(at(504), &mut out);
         let [second] = copies(&out)[..] else {
             panic!("expected the copy again, got {out:?}");
@@ -2991,28 +3162,25 @@ mod tests {
         coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
         coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
         // The third member lacks the stretch and never answers a copy.
-        // Each time one is given up on it says again that it lacks it.
+        // Each time one is given up on it says again that it lacks it,
+        // and the source of that copy, asked anew, that it holds it.
         let mut now = 3;
         let mut asked = calls[2];
         let mut given_up = Vec::new();
         for _ in 0..RETIRED + 6 {
             out.clear();
             coordinator.on_reply(at(now), lacks(asked), &mut out);
-            let Some(Output::Send {
-                request: Request::Repair(copy),
-                ..
-            }) = out.last()
-            else {
+            let [copy] = repairs(&out)[..] else {
                 panic!("expected a copy, got {out:?}");
             };
-            given_up.push(*copy);
+            given_up.push(copy);
             now = coordinator.next_deadline().expect("the copy").as_nanos() / 1_000_000;
             out.clear();
             coordinator.on_timeout(at(now), &mut out);
-            let [again] = verifications(&out)[..] else {
-                panic!("expected the third member to be asked, got {out:?}");
-            };
-            asked = again;
+            let again = asked_of(&out);
+            assert_eq!(again.len(), 2, "{out:?}");
+            asked = again[&3];
+            coordinator.on_reply(at(now), verified(again[&copy.source.node.0], 23), &mut out);
         }
         assert_eq!(coordinator.recoveries[&key].retired.len(), RETIRED);
         // The oldest is forgotten. When it reports a bad source, nobody
@@ -3134,7 +3302,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_fails_is_asked_for_again_as_a_copy() {
+    fn a_copy_that_fails_is_asked_for_again_once_its_source_has_answered() {
         let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
@@ -3142,39 +3310,36 @@ mod tests {
         let calls = verifications(&out);
         out.clear();
         coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
-        let unavailable = Reply::Range(Box::new(RangeReply {
-            call: calls[2],
-            result: Err(RangeError::Unavailable(calls[2].range)),
-        }));
-        coordinator.on_reply(at(2), unavailable, &mut out);
-        let copies = |out: &[Output]| -> Vec<Repair> {
-            out.iter()
-                .filter_map(|output| match output {
-                    Output::Send {
-                        request: Request::Repair(repair),
-                        ..
-                    } => Some(*repair),
-                    _ => None,
-                })
-                .collect()
-        };
-        let [first] = copies(&out)[..] else {
+        coordinator.on_reply(at(2), lacks(calls[2]), &mut out);
+        let [first] = repairs(&out)[..] else {
             panic!("expected one copy, got {out:?}");
         };
-        // The source went away in the middle.
+        // The third member could not get an answer from its source in
+        // time. What the source would have said nobody knows: it is
+        // asked anew, and no copy is asked of anybody meanwhile.
         let failed = Reply::Range(Box::new(RangeReply {
             call: first.call,
             result: Err(RangeError::Busy),
         }));
         out.clear();
         coordinator.on_reply(at(3), failed, &mut out);
-        assert!(out.is_empty());
+        let [source] = verifications(&out)[..] else {
+            panic!("expected the source to be asked anew, got {out:?}");
+        };
+        assert_eq!(source.to, first.source);
+        out.clear();
         coordinator.on_timeout(at(503), &mut out);
-        let [again] = copies(&out)[..] else {
+        assert!(repairs(&out).is_empty(), "{out:?}");
+        // The source holds the stretch, and the copy is asked for again.
+        coordinator.on_reply(at(504), verified(source, 23), &mut out);
+        let [again] = repairs(&out)[..] else {
             panic!("expected the copy again, got {out:?}");
         };
         assert_ne!(again.call.id, first.call.id);
-        assert_eq!(again.call.range, first.call.range);
+        assert_eq!(
+            (again.call.range, again.source),
+            (first.call.range, first.source)
+        );
     }
 
     #[test]
