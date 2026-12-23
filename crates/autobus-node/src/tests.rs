@@ -54,6 +54,8 @@ struct Durable {
     answer_next: Option<Answer>,
     // The registry halts instead of applying anything further.
     halt: bool,
+    // Proposals of somebody else, which the handle only sees applied.
+    foreign: VecDeque<Vec<Command>>,
 }
 
 // A registry handle that applies each submission when it is next polled,
@@ -125,6 +127,28 @@ impl RegistryClient for Handle {
             self.durable.borrow_mut().halt = false;
             self.pending.clear();
             return Some(RegistryEvent::Halted(HaltReason::Storage));
+        }
+        loop {
+            let Some(commands) = self.durable.borrow_mut().foreign.pop_front() else {
+                break;
+            };
+            let proposal = Proposal {
+                version: SCHEMA_VERSION,
+                from: None,
+                commands,
+            };
+            let mut durable = self.durable.borrow_mut();
+            let slot = durable.registry.next_slot();
+            let entry = durable.registry.apply(slot, &proposal).expect("in order");
+            assert!(
+                entry.outcomes.iter().all(Result::is_ok),
+                "{:?}",
+                entry.outcomes
+            );
+            self.events.push_back(RegistryEvent::Applied {
+                view: durable.registry.view().expect("bootstrapped"),
+                changed: entry.changed,
+            });
         }
         if !self.durable.borrow().hold {
             while let Some((request, commands)) = self.pending.pop_front() {
@@ -982,4 +1006,30 @@ fn a_stop_answers_unfinished_reads_as_unavailable() {
         ),
         "{reads:?}"
     );
+}
+
+#[test]
+fn another_boot_of_the_node_halts_this_process() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    let mine = machine.core().boot().expect("booted");
+    // Another process boots as this node, as it would after taking the
+    // store over. This one only sees the result applied.
+    let boot = Command::Boot {
+        generation: GENERATION,
+        node: NODE,
+        expected_prev: Some(mine.boot_slot),
+        nonce: [0xee; 16],
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    };
+    machine.durable.borrow_mut().foreign.push_back(vec![boot]);
+    machine.poll();
+    let status = machine.core().status();
+    assert!(
+        matches!(status, Status::Halted(HaltReason::Superseded { by }) if by > mine.boot_slot),
+        "{status:?}"
+    );
+    machine.submit(2, "orders", None);
+    assert_eq!(machine.acks(), [(2, Err(PublishError::ShardUnavailable))]);
 }
