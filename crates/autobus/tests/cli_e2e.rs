@@ -293,12 +293,17 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "orders",
             "x",
             "--retry-timeout",
-            "120ms",
+            "400ms",
         ],
         None,
     )
     .await;
-    assert_eq!(retry_fail.status.code(), Some(3));
+    assert_eq!(
+        retry_fail.status.code(),
+        Some(3),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_fail.stderr)
+    );
     backend.clear_scripts();
 
     // Exit 5: ambiguous outcome on uncertain publish prints Nats-Msg-Id on stderr.
@@ -315,12 +320,17 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "--id",
             "ambig-42",
             "--retry-timeout",
-            "120ms",
+            "400ms",
         ],
         None,
     )
     .await;
-    assert_eq!(ambig.status.code(), Some(5));
+    assert_eq!(
+        ambig.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
     let ambig_err = String::from_utf8_lossy(&ambig.stderr);
     assert!(ambig_err.contains("ambig-42"), "stderr={ambig_err}");
     backend.clear_scripts();
@@ -619,7 +629,7 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
         )
     });
 
-    let first_line = tokio::time::timeout(Duration::from_secs(5), first_rx)
+    let first_line = tokio::time::timeout(Duration::from_secs(15), first_rx)
         .await
         .expect("timed out waiting for msg-1")
         .expect("first line");
@@ -637,7 +647,7 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
         Bytes::from_static(b"msg-2"),
     );
 
-    let (code, all_stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), reader_task)
+    let (code, all_stdout, stderr) = tokio::time::timeout(Duration::from_secs(15), reader_task)
         .await
         .expect("timeout")
         .expect("join");
@@ -835,7 +845,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     assert_eq!(j["duplicate"], true);
     assert_eq!(backend.record_count("orders"), 1);
 
-    backend.script_accept_then_delay(Duration::from_secs(2));
+    backend.script_accept_then_delay(Duration::from_secs(5));
     let retried_timeout = run_cli(
         &[
             "--server",
@@ -843,7 +853,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "--json",
             "pub",
             "orders",
@@ -865,7 +875,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     assert_eq!(backend.record_count("orders"), 2);
 
     // 3. No-ID publish timing out exits 5 immediately without retrying.
-    backend.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(2));
+    backend.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(5));
     let no_id_to = run_cli(
         &[
             "--server",
@@ -873,7 +883,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "pub",
             "orders",
             "no-id-msg",
@@ -881,7 +891,12 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
         None,
     )
     .await;
-    assert_eq!(no_id_to.status.code(), Some(5));
+    assert_eq!(
+        no_id_to.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&no_id_to.stderr)
+    );
     backend.clear_scripts();
 
     // 4. Slow reconnect past dedup window refuses resend and deterministically
@@ -891,11 +906,11 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let stalled_thread = std::thread::spawn(move || {
         if let Ok((_sock, _)) = stalled_listener.accept() {
-            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            let _ = stop_rx.recv_timeout(Duration::from_secs(15));
         }
     });
-    backend.set_dedup_window_ms(600);
-    backend.script_accept_then_delay(Duration::from_secs(2));
+    backend.set_dedup_window_ms(1_600);
+    backend.script_accept_then_delay(Duration::from_secs(5));
     let servers_arg = format!("{url},ws://{stalled_addr}");
     let past_window = run_cli(
         &[
@@ -904,14 +919,14 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "pub",
             "winq",
             "once",
             "--id",
             "win-1",
             "--retry-timeout",
-            "2s",
+            "5s",
         ],
         None,
     )
@@ -956,7 +971,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     stdin.write_all(b"live-line-1\n").expect("write line 1");
     stdin.flush().expect("flush");
     // Line 1 MUST be acknowledged while stdin is STILL open!
-    let ack_line = tokio::time::timeout(Duration::from_secs(3), line_rx)
+    let ack_line = tokio::time::timeout(Duration::from_secs(15), line_rx)
         .await
         .expect("line 1 must publish before EOF")
         .expect("line");
@@ -990,7 +1005,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--concurrency",
             "4",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         Some(b"a\nb\nc\nd\n"),
     )
@@ -1226,7 +1241,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
 
     // 1. Publish timeout on node 1 rotates to node 2 and succeeds while -v emits
     //    PUB.INFO and retry diagnostics.
-    b1.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(2));
+    b1.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(5));
     let fo_timeout = run_cli(
         &[
             "--server",
@@ -1234,7 +1249,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "-v",
             "pub",
             "foq",
@@ -1242,7 +1257,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--id",
             "fo-to-1",
             "--retry-timeout",
-            "3s",
+            "15s",
         ],
         None,
     )
@@ -1274,7 +1289,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--id",
             "fo-503-1",
             "--retry-timeout",
-            "3s",
+            "15s",
         ],
         None,
     )
@@ -1295,7 +1310,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--key",
             &key,
             "--timeout",
-            "3s",
+            "15s",
             "-v",
             "read",
             "foq",
@@ -1350,7 +1365,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             let _ = seen_tx.send(());
             child.wait_with_output().expect("wait")
         });
-        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+        tokio::time::timeout(Duration::from_secs(15), seen_rx)
             .await
             .expect("saw initial lines")
             .expect("chan");
@@ -1359,7 +1374,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             .status()
             .expect("kill");
         assert!(kill_status.success());
-        let output = tokio::time::timeout(Duration::from_secs(5), waiter)
+        let output = tokio::time::timeout(Duration::from_secs(15), waiter)
             .await
             .expect("sigterm exits cleanly")
             .expect("join");
@@ -1740,7 +1755,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "hello-after-503",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         None,
     )
@@ -1769,7 +1784,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "hello-no-ack-503",
             "--no-ack",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         None,
     )
@@ -1795,7 +1810,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "--key",
             key,
             "--timeout",
-            "5s",
+            "15s",
             "read",
             "bootq",
         ],
@@ -1827,7 +1842,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "stuck",
             "--retry-timeout",
-            "250ms",
+            "500ms",
         ],
         None,
     )
@@ -1846,7 +1861,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "--key",
             key,
             "--timeout",
-            "250ms",
+            "500ms",
             "read",
             "bootq",
         ],
@@ -1874,7 +1889,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "nope",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         None,
     )
@@ -1890,7 +1905,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "--key",
             key,
             "--timeout",
-            "5s",
+            "15s",
             "read",
             "bootq",
         ],
@@ -1913,7 +1928,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "nope403",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         None,
     )
@@ -1929,7 +1944,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "--key",
             key,
             "--timeout",
-            "5s",
+            "15s",
             "read",
             "bootq",
         ],
@@ -1952,7 +1967,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "nope500",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         None,
     )

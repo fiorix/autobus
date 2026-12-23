@@ -105,27 +105,31 @@ impl SharedClient {
         config: ClientConfig,
         retry_timeout: Duration,
         verbose: bool,
-    ) -> Result<Self, ClientError> {
-        let start = Instant::now();
-        let deadline = if retry_timeout.is_zero() {
-            None
-        } else {
-            Some(TokioInstant::now() + retry_timeout)
-        };
+    ) -> Result<(Self, Duration), ClientError> {
+        let mut retry_start: Option<Instant> = None;
+        let mut deadline: Option<TokioInstant> = None;
         let mut attempt: u32 = 0;
         let mut last_503: Option<String> = None;
 
         loop {
             match Client::connect_with_deadline(config.clone(), deadline).await {
                 Ok(client) => {
-                    return Ok(Self {
-                        config,
-                        current: StdMutex::new(Arc::new(client)),
-                        reconnect_lock: AsyncMutex::new(()),
-                    });
+                    let retry_spent = retry_start.map_or(Duration::ZERO, |t| t.elapsed());
+                    return Ok((
+                        Self {
+                            config,
+                            current: StdMutex::new(Arc::new(client)),
+                            reconnect_lock: AsyncMutex::new(()),
+                        },
+                        retry_spent,
+                    ));
                 }
                 Err(ClientError::ServiceUnavailable(msg)) => {
                     last_503 = Some(msg.clone());
+                    let start = *retry_start.get_or_insert_with(Instant::now);
+                    if deadline.is_none() && !retry_timeout.is_zero() {
+                        deadline = Some(TokioInstant::now() + retry_timeout);
+                    }
                     let rem = retry_timeout.saturating_sub(start.elapsed());
                     if rem.is_zero() {
                         return Err(ClientError::ServiceUnavailable(msg));
@@ -274,15 +278,14 @@ pub async fn run(global: &GlobalOpts, args: PubArgs) -> u8 {
         }
     };
 
-    let connect_start = Instant::now();
-    let shared_client =
+    let (shared_client, connect_retry_spent) =
         match SharedClient::connect_with_503_retry(client_config, retry_timeout, global.verbose)
             .await
         {
-            Ok(c) => Arc::new(c),
+            Ok((c, spent)) => (Arc::new(c), spent),
             Err(err) => return report_connect_error("pub", err),
         };
-    let remaining_single_timeout = retry_timeout.saturating_sub(connect_start.elapsed());
+    let remaining_single_timeout = retry_timeout.saturating_sub(connect_retry_spent);
 
     if streaming {
         run_streaming(
