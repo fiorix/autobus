@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
@@ -227,8 +228,9 @@ pub(crate) struct Handle {
     /// its proposals.
     process: [u8; 16],
     /// Counts its proposals and nothing else, because the registry tells by
-    /// the count which of them are too old to apply.
-    next_proposal: u64,
+    /// the count which of them are too old to apply. The engine takes
+    /// numbers for proposals of its own.
+    next_proposal: Arc<AtomicU64>,
     incarnation: Option<Incarnation>,
 }
 
@@ -276,7 +278,7 @@ pub(crate) fn connect<F: Files>(
         #[cfg(any(test, feature = "testing"))]
         probed: 0,
         process: [0; 16],
-        next_proposal: 0,
+        next_proposal: engine.next_proposal(),
         incarnation: None,
     };
     let worker = Worker {
@@ -335,18 +337,17 @@ impl Handle {
         id
     }
 
-    /// Hands `request` to the thread, or says why not.
-    fn send(&self, request: Request) -> Result<(), SubmitError> {
-        self.shared.admit(request.id())?;
+    /// Hands an admitted `request` to the thread.
+    fn send(&self, request: Request) {
         // The worker stops receiving only after it has answered every
         // admitted request, this one included.
         let _ = self.inputs.send(Input::Request(request));
-        Ok(())
     }
 
-    /// Encodes `commands` within the limits, so that nothing oversized
+    /// Hands over `commands` within the limits, so that nothing oversized
     /// waits in memory for its refusal.
-    fn encode(&self, id: RequestId, commands: Vec<Command>) -> Result<Request, SubmitError> {
+    fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
+        self.shared.check()?;
         // Without a boot nothing in a proposal says who it is from. A boot
         // says it itself, so it stands alone and is the node's own.
         let boots = |command: &Command| matches!(command, Command::Boot { .. });
@@ -355,32 +356,30 @@ impl Handle {
         if !boots_alone && (self.incarnation.is_none() || commands.iter().any(boots)) {
             return Err(SubmitError::NotBooted);
         }
-        let proposal = Proposal {
+        let mut proposal = Proposal {
             version: self.view().cluster.cluster_version,
             id: ProposalId {
                 process: self.process,
-                seq: self.next_proposal,
+                seq: 0,
             },
             from: self.incarnation.filter(|_| !boots_alone),
             commands,
         };
-        let payload = Bytes::from(proposal.to_bytes());
-        if payload.len() > self.max_payload as usize {
+        // Its number does not change its size. Whatever is refused gets
+        // none, because each one brings earlier ones closer to being too
+        // old.
+        if proposal.to_bytes().len() > self.max_payload as usize {
             let limit = self.max_payload;
             return Err(SubmitError::TooLarge { limit });
         }
-        Ok(Request::Submit {
+        self.shared.admit(id)?;
+        proposal.id.seq = self.next_proposal.fetch_add(1, Ordering::Relaxed);
+        self.send(Request::Submit {
             id,
             proposal: proposal.id,
-            payload,
+            payload: Bytes::from(proposal.to_bytes()),
             boots: boots_alone,
-        })
-    }
-
-    fn try_submit(&mut self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
-        self.shared.check()?;
-        self.send(self.encode(id, commands)?)?;
-        self.next_proposal += 1;
+        });
         Ok(())
     }
 
@@ -413,7 +412,11 @@ impl RegistryClient for Handle {
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         let id = self.next_id();
-        self.report(id, self.send(Request::Barrier { id, started: now }));
+        let admitted = self.shared.admit(id);
+        if admitted.is_ok() {
+            self.send(Request::Barrier { id, started: now });
+        }
+        self.report(id, admitted);
         id
     }
 

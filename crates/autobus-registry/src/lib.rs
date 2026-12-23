@@ -18,6 +18,7 @@ mod consensus;
 mod engine;
 mod events;
 mod files;
+mod liveness;
 mod log;
 mod machine;
 mod peer;

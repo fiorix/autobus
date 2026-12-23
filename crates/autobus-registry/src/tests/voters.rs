@@ -1,23 +1,25 @@
 //! Changes of the voters, from the request of an admin to the slot that new
 //! voters decide.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use autobus_core::peer::Origin;
+use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryEvent, VoterChange};
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{Health, RegistryMessage};
 
 use super::admission::{admit, admit_until, decide, second, token};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
+use super::network::Sent;
 use super::*;
-use crate::engine::Engine;
+use crate::engine::{Engine, Seat};
 use crate::machine::ApplyError;
 use crate::testing::disk::{Memory, aftermaths};
 use crate::voters::{Change, Decided, LEAD_TIME};
-use crate::{Admitted, Weather};
+use crate::{Admitted, OpenError, Weather};
 
 const SECOND: Duration = Duration::from_secs(1);
 const FIRST: NodeId = NodeId(1);
@@ -635,6 +637,9 @@ fn refused_and_late(behind: bool, restored: bool) {
         if behind && to == second && !matches!(message, RegistryMessage::Relay { .. }) {
             return true;
         }
+        if matches!(message, RegistryMessage::Relay { .. }) && origin.peer.node != asks {
+            return false;
+        }
         let mut kept = kept.lock().expect("copies");
         let (first, late) = &mut *kept;
         let RegistryMessage::Relay { .. } = message else {
@@ -677,10 +682,10 @@ fn refused_and_late(behind: bool, restored: bool) {
         for voter in knows.clone() {
             network.catch_up(voter);
         }
-        for voter in knows {
+        for (voter, nonce) in knows.zip(200..) {
             network.crash(voter);
             network.restart(voter).expect("opens");
-            network.catch_up(voter);
+            network.boot(voter, nonce);
         }
     }
     assert_eq!(network.state(second).applied() < Some(refused), behind);
@@ -824,24 +829,107 @@ fn lone_voter() -> (Memory, Rig) {
     (memory, rig)
 }
 
-/// Lets time pass for `engine`, to which nobody talks. Returns whether its
-/// disk is still good.
-fn alone_for(engine: &mut Engine<Memory>, time: Duration) -> bool {
-    let end = engine.now() + time;
-    for _ in 0..10_000 {
-        if engine.run(engine.now(), &mut Vec::new()).is_err() {
-            return false;
-        }
-        let due = engine.deadline().map(|at| at.max(engine.now()));
-        let next = due.filter(|at| *at <= end);
-        if next.is_none() && engine.now() == end {
-            return true;
-        }
-        if engine.run(next.unwrap_or(end), &mut Vec::new()).is_err() {
-            return false;
-        }
+/// The engine of the only voter, in the midst of nodes that are well.
+struct Lone {
+    engine: Engine<Memory>,
+    sent: Sent,
+}
+
+impl Lone {
+    fn open(memory: Memory, seed: u8) -> Result<Self, OpenError> {
+        let sent = Sent::default();
+        let seat = Seat {
+            outbox: Box::new(sent.clone()),
+            ..seat(seed)
+        };
+        let mut engine = Engine::open(memory, seat)?;
+        engine.resume();
+        Ok(Self { engine, sent })
     }
-    panic!("it never rests");
+
+    /// Lets the other nodes answer whatever they were asked.
+    fn answer(&mut self) {
+        let view = self.engine.registry().view().expect("a cluster");
+        for (id, node) in view.nodes.iter() {
+            let boot_slot = node.boot.filter(|_| !node.stopped);
+            let Some(boot_slot) = boot_slot.filter(|_| *id != FIRST) else {
+                continue;
+            };
+            for message in self.sent.of(*id) {
+                let RegistryMessage::Probe(probe) = message else {
+                    continue;
+                };
+                let from = Incarnation {
+                    generation: GENERATION,
+                    node: *id,
+                    boot_slot,
+                };
+                let health = Health {
+                    from,
+                    digests: Vec::new(),
+                    ..probe
+                };
+                for (dialed, message) in [
+                    (false, RegistryMessage::Heartbeat(health.clone())),
+                    (true, RegistryMessage::ProbeSeen(health)),
+                ] {
+                    let peer = PeerId {
+                        node: *id,
+                        boot: Some(boot_slot),
+                    };
+                    let origin = Origin {
+                        peer,
+                        class: LinkClass::Control,
+                        dialed,
+                        link: 0,
+                    };
+                    self.engine.deliver(self.engine.now(), origin, message);
+                }
+            }
+        }
+        self.sent.clear();
+    }
+
+    /// Takes a turn in which no time passes.
+    fn go_on(&mut self) -> Result<(), HaltReason> {
+        let now = self.engine.now();
+        self.engine.run(now, &mut Vec::new())
+    }
+
+    /// Lets time pass. Returns whether the disk is still good.
+    fn pass(&mut self, time: Duration) -> bool {
+        let end = self.engine.now() + time;
+        for _ in 0..10_000 {
+            self.answer();
+            if self.go_on().is_err() {
+                return false;
+            }
+            let due = self.engine.deadline().map(|at| at.max(self.engine.now()));
+            let next = due.filter(|at| *at <= end);
+            if next.is_none() && self.engine.now() == end {
+                return true;
+            }
+            let next = next.unwrap_or(end);
+            if self.engine.run(next, &mut Vec::new()).is_err() {
+                return false;
+            }
+        }
+        panic!("it never rests");
+    }
+}
+
+impl Deref for Lone {
+    type Target = Engine<Memory>;
+
+    fn deref(&self) -> &Engine<Memory> {
+        &self.engine
+    }
+}
+
+impl DerefMut for Lone {
+    fn deref_mut(&mut self) -> &mut Engine<Memory> {
+        &mut self.engine
+    }
 }
 
 fn change_in(engine: &Engine<Memory>) -> Option<VoterChange> {
@@ -851,7 +939,7 @@ fn change_in(engine: &Engine<Memory>) -> Option<VoterChange> {
 #[test]
 fn a_change_waits_for_a_node_that_went_down() {
     let (memory, rig) = lone_voter();
-    let mut engine = Engine::open(memory, seat(2)).expect("opens");
+    let mut engine = Lone::open(memory, 2).expect("opens");
     let proposal = |seq, from, command| Proposal {
         version: 1,
         id: ProposalId { seq, ..ID },
@@ -875,7 +963,7 @@ fn a_change_waits_for_a_node_that_went_down() {
         (recorded.voters, recorded.effective),
         (ids(&[1, 2, 3]), None)
     );
-    assert!(alone_for(&mut engine, 60 * SECOND));
+    assert!(engine.pass(60 * SECOND));
     assert_eq!(change_in(&engine).expect("recorded").effective, None);
 
     let boot = Command::Boot {
@@ -888,7 +976,7 @@ fn a_change_waits_for_a_node_that_went_down() {
     };
     decide_later(&mut engine, &proposal(22, None, boot));
     let decided = engine.registry().next_slot();
-    assert!(alone_for(&mut engine, 60 * SECOND));
+    assert!(engine.pass(60 * SECOND));
     let change = change_in(&engine).expect("still to come");
     let from = change.effective.expect("decided");
     assert!(from > decided);
@@ -898,10 +986,10 @@ fn a_change_waits_for_a_node_that_went_down() {
 #[test]
 fn a_change_that_consensus_can_never_make_is_not_tried_again() {
     let (memory, _) = lone_voter();
-    let mut engine = Engine::open(memory, seat(2)).expect("opens");
-    assert!(alone_for(&mut engine, SECOND));
+    let mut engine = Lone::open(memory, 2).expect("opens");
+    assert!(engine.pass(SECOND));
     let applied = engine.registry().applied().expect("a slot");
-    let record = |engine: &mut Engine<Memory>, requested, voters: &[u32]| {
+    let record = |engine: &mut Lone, requested, voters: &[u32]| {
         engine.edit(|state| {
             state.cluster.change = Some(Change {
                 requested,
@@ -909,15 +997,19 @@ fn a_change_that_consensus_can_never_make_is_not_tried_again() {
                 effective: None,
             });
         });
-        engine.run(engine.now(), &mut Vec::new()).expect("goes on");
-        engine.deadline()
+        engine.go_on().expect("goes on");
     };
+    // Between two rounds, so that they do not hide another attempt.
+    assert!(engine.pass(SECOND / 2));
     // No command and no snapshot leads to such a state.
-    let due = record(&mut engine, Slot(applied.0 - 1), &[1, 2, 2]);
-    assert_eq!(due, None, "there is nothing to wait for");
+    record(&mut engine, Slot(applied.0 - 1), &[1, 2, 2]);
+    let round = engine.deadline().expect("a round");
+    let pause = round.saturating_since(engine.now());
+    assert!(pause > SECOND / 4 && engine.pass(pause));
+    assert_eq!(engine.deadline(), Some(round + SECOND));
     assert_eq!(change_in(&engine).expect("recorded").effective, None);
     record(&mut engine, applied, &[1, 2, 3]);
-    assert!(alone_for(&mut engine, SECOND));
+    assert!(engine.pass(SECOND));
     let change = change_in(&engine).expect("still to come");
     assert!(change.effective.is_some(), "another one is tried");
 }
@@ -925,10 +1017,10 @@ fn a_change_that_consensus_can_never_make_is_not_tried_again() {
 #[test]
 fn nobody_goes_on_with_other_voters_than_consensus() {
     let (memory, _) = lone_voter();
-    let mut engine = Engine::open(memory.clone(), seat(2)).expect("opens");
+    let mut engine = Lone::open(memory.clone(), 2).expect("opens");
     let slot = engine.registry().next_slot();
     engine.edit(|state| state.cluster.voters = ids(&[2]));
-    let ran = engine.run(engine.now(), &mut Vec::new());
+    let ran = engine.go_on();
     assert_eq!(ran, Err(HaltReason::Corrupt { slot }));
     drop(engine);
     // Nothing of it was written.
@@ -1079,7 +1171,7 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
 #[test]
 fn a_node_can_join_right_before_new_voters_count() {
     let (memory, rig) = lone_voter();
-    let mut engine = Engine::open(memory, seat(2)).expect("opens");
+    let mut engine = Lone::open(memory, 2).expect("opens");
     let commands = [admit_until(60_000, 4, Roles::ALL), promote(&[1], &[2, 3])];
     for (seq, command) in (20..).zip(commands) {
         let proposal = Proposal {
@@ -1090,7 +1182,7 @@ fn a_node_can_join_right_before_new_voters_count() {
         };
         decide_later(&mut engine, &proposal);
     }
-    assert!(alone_for(&mut engine, SECOND));
+    assert!(engine.pass(3 * SECOND));
     let change = change_in(&engine).expect("still to come");
     let next = engine.registry().next_slot();
     assert_eq!(change.effective, Some(next));
@@ -1126,12 +1218,12 @@ fn a_change_survives_a_power_cut_at_every_moment() {
         commands: vec![promote(&[1], &[2, 3])],
     };
     let run = |memory: &Memory| -> bool {
-        let Ok(mut engine) = Engine::open(memory.clone(), seat(2)) else {
+        let Ok(mut engine) = Lone::open(memory.clone(), 2) else {
             return false;
         };
         let now = engine.now();
         engine.request(now, submit(30, &proposal), &mut Vec::new());
-        alone_for(&mut engine, SECOND)
+        engine.pass(3 * SECOND)
     };
     let whole = Memory::new(start.clone());
     assert!(run(&whole));
@@ -1143,7 +1235,7 @@ fn a_change_survives_a_power_cut_at_every_moment() {
         assert!(!run(&memory), "operation {fail_at} did not matter");
         for (what, disk) in aftermaths(&memory.disk()) {
             // This must not wait for the voters to come.
-            let opened = Engine::open(Memory::new(disk), seat(3));
+            let opened = Lone::open(Memory::new(disk), 3);
             let mut engine =
                 opened.unwrap_or_else(|error| panic!("operation {fail_at}, {what}: {error}"));
             match change_in(&engine) {
@@ -1152,7 +1244,7 @@ fn a_change_survives_a_power_cut_at_every_moment() {
                 None => {}
             }
             let voted = change_in(&engine).is_some();
-            assert!(alone_for(&mut engine, 30 * SECOND));
+            assert!(engine.pass(30 * SECOND));
             let change = change_in(&engine);
             assert_eq!(change.is_some(), voted, "operation {fail_at}, {what}");
             if let Some(change) = change {

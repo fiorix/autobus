@@ -11,7 +11,7 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 use bytes::Bytes;
 
-use super::cluster::{Cluster, LONG, cluster, order};
+use super::cluster::{Cluster, LONG, cluster, cluster_of, order};
 use super::durable::create;
 use super::*;
 use crate::consensus::max_payload;
@@ -160,6 +160,17 @@ impl Sent {
         let sent = std::mem::take(&mut *self.0.lock().expect("sent"));
         let sent = sent.into_iter().filter(|(to, _)| *to == node);
         sent.map(|(_, message)| message).collect()
+    }
+
+    /// The same, but nothing is forgotten.
+    pub fn of(&self, node: NodeId) -> Vec<RegistryMessage> {
+        let sent = self.0.lock().expect("sent");
+        let sent = sent.iter().filter(|(to, _)| *to == node);
+        sent.map(|(_, message)| message.clone()).collect()
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().expect("sent").clear();
     }
 }
 
@@ -649,7 +660,12 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
         snapshots,
     } = kind;
     let mut random = Random(seed);
-    let mut network = cluster(voters, others, 4, seed);
+    // Quick enough for nodes to go down and come back while it lasts.
+    let mut quick = bootstrap(3, 4);
+    quick.settings.liveness_interval_ms = 100;
+    quick.settings.node_timeout_ms = 1_000;
+    quick.settings.store_timeout_ms = 500;
+    let mut network = cluster_of(quick, voters, others, seed);
     network.compact_after(snapshots.0, snapshots.1);
     let nodes = network.nodes().collect::<Vec<_>>();
     let first = nodes[0];
@@ -743,24 +759,17 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
     for (node, nonce) in nodes.into_iter().zip(1_000..) {
         network.crash(node);
         network.restart(node).expect("opens");
-        network.catch_up(node);
-        // If a snapshot hides what became of it, the same boot again returns
-        // what the first one did.
-        let boot = network.boot_command(node, nonce);
-        let outcome = (0..3).find_map(|_| {
-            let request = network.send(node, boot.clone());
-            match network.answer(node, request) {
-                Some(RegistryEvent::Completed { outcomes, .. }) => Some(outcomes),
-                Some(RegistryEvent::Unknown { .. }) => None,
-                other => panic!("seed {seed}: {node}: {other:?}"),
-            }
-        });
+        network.boot(node, nonce);
+    }
+    network.pass(LONG);
+    network.level();
+    let view = network.view(first);
+    for (id, node) in view.nodes.iter() {
         assert!(
-            matches!(outcome.as_deref(), Some([Ok(Applied::Boot { .. })])),
-            "seed {seed}: {node}: {outcome:?}"
+            node.up && node.suspected_by.is_empty(),
+            "seed {seed}: {id} is well, and {node:?}"
         );
     }
-    network.level();
     damage
         .installed
         .fetch_add(history.installed, Ordering::Relaxed);

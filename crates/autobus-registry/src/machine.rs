@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
-use autobus_core::id::Slot;
+use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::registry::{
     Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId, RegistryView,
 };
@@ -348,6 +348,14 @@ impl Registry {
             change(state);
             self.view = Some(ViewCache::build(applied, state));
         }
+    }
+
+    /// The current boot of `node`, if the process that calls itself
+    /// `process` is the one that runs it.
+    pub(crate) fn boot_of(&self, node: NodeId, process: [u8; 16]) -> Option<Incarnation> {
+        let state = self.state.as_ref()?;
+        let boot = state.nodes.get(&node)?.boot.as_ref()?;
+        state.incarnation(node).filter(|_| boot.nonce == process)
     }
 
     #[cfg(test)]

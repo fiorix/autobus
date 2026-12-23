@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{NodeId, ReplicaId, Slot};
@@ -32,7 +34,9 @@ use crate::relay::{Carried, Errands, Name};
 use crate::testing::Trail;
 use crate::transfer::{Offer, Snapshot, SnapshotPull};
 use crate::voters::Decided;
+use health::Contact;
 
+mod health;
 mod peers;
 
 /// How often a snapshot replaces the log.
@@ -87,14 +91,6 @@ pub(crate) enum Request {
         id: RequestId,
         started: MonoTime,
     },
-}
-
-impl Request {
-    pub fn id(&self) -> RequestId {
-        match self {
-            Self::Submit { id, .. } | Self::Barrier { id, .. } => *id,
-        }
-    }
 }
 
 /// Which replica an engine runs, and how it reaches the others.
@@ -214,7 +210,8 @@ struct Open {
 }
 
 struct Barrier {
-    request: RequestId,
+    /// Nobody waits for one that this node asks for itself.
+    request: Option<RequestId>,
     /// By the clock of the client.
     started: MonoTime,
     until: MonoTime,
@@ -285,6 +282,7 @@ pub(crate) struct Engine<F> {
     drive_from: MonoTime,
     /// The slot that recorded a change which consensus can never accept.
     impossible: Option<Slot>,
+    contact: Contact,
     #[cfg(test)]
     trail: Trail,
 }
@@ -533,9 +531,20 @@ impl<F: Files> Engine<F> {
             driving: None,
             drive_from: MonoTime::ZERO,
             impossible: None,
+            contact: Contact::default(),
             #[cfg(test)]
             trail: seat.trail,
         }
+    }
+
+    /// Goes on as the process that booted last, although it ended.
+    #[cfg(test)]
+    pub fn resume(&mut self) {
+        let boot = self.registry.state().and_then(|state| {
+            let node = state.nodes.get(&self.node()?)?;
+            node.boot.as_ref().map(|boot| boot.nonce)
+        });
+        self.contact.process = boot;
     }
 
     /// Changes the state behind the back of the log.
@@ -551,6 +560,11 @@ impl<F: Files> Engine<F> {
     /// The node that it belongs to, if the registry knows it.
     pub fn node(&self) -> Option<NodeId> {
         self.node_of(self.replica.id())
+    }
+
+    /// Numbers the proposals of this process.
+    pub fn next_proposal(&self) -> Arc<AtomicU64> {
+        self.contact.next_proposal.clone()
     }
 
     /// The largest payload it takes, in bytes.
@@ -578,6 +592,7 @@ impl<F: Files> Engine<F> {
             pull,
             self.leads_from().filter(|at| *at > self.now),
             self.new_voters().map(|_| self.drive_from),
+            self.contact.liveness.deadline(),
         ];
         all.into_iter().flatten().min()
     }
@@ -605,6 +620,9 @@ impl<F: Files> Engine<F> {
                 // The voter that a boot goes through may wait as long for
                 // the process that it replaces.
                 let patience = self.patience() * if boots { 2 } else { 1 };
+                if boots {
+                    self.contact.process = Some(proposal.process);
+                }
                 let open = Open {
                     request: id,
                     until: self.now + patience,
@@ -622,7 +640,7 @@ impl<F: Files> Engine<F> {
                 match self.call(|replica, now| replica.read_barrier(now)) {
                     Ok(barrier) => {
                         let open = Barrier {
-                            request: id,
+                            request: Some(id),
                             started,
                             until,
                         };
@@ -683,7 +701,7 @@ impl<F: Files> Engine<F> {
             let barriers = std::mem::take(&mut self.barriers).into_values();
             let requests = open
                 .map(|open| open.request)
-                .chain(barriers.map(|barrier| barrier.request));
+                .chain(barriers.filter_map(|barrier| barrier.request));
             events.extend(requests.map(|request| RegistryEvent::Unknown { request }));
             failure.halts()
         })
@@ -699,10 +717,12 @@ impl<F: Files> Engine<F> {
         // Only what is asked of the disk waits, for what follows to share
         // it.
         self.carry_out_all(events)?;
+        self.observe();
         self.read_letters(events)?;
         for name in self.carried.overdue(self.now) {
             self.release(&name);
         }
+        self.look_after_others();
         self.propose(events);
         self.drive_change();
         self.send_due();
@@ -711,6 +731,8 @@ impl<F: Files> Engine<F> {
             self.install(snapshot, events)?;
             self.advance(events)?;
         }
+        self.tell_health();
+        self.observe();
         let leads = self.leads_from().is_some_and(|at| at <= self.now);
         if leads != self.leads {
             self.leads = leads;
@@ -774,10 +796,8 @@ impl<F: Files> Engine<F> {
         }
         self.barriers.retain(|_, barrier| {
             let waits = barrier.until > now;
-            if !waits {
-                events.push(RegistryEvent::Unknown {
-                    request: barrier.request,
-                });
+            if !waits && let Some(request) = barrier.request {
+                events.push(RegistryEvent::Unknown { request });
             }
             waits
         });
@@ -849,7 +869,7 @@ impl<F: Files> Engine<F> {
             .call(|replica, now| replica.read_barrier(now))
             .map_err(refused)?;
         let nobody = Barrier {
-            request: RequestId(0),
+            request: None,
             started: self.now,
             until: self.now,
         };
@@ -968,15 +988,21 @@ impl<F: Files> Engine<F> {
             }
             Action::Send(message) => self.send(message),
             Action::Commit { slot, entries } => self.commit(Slot(slot.0), &entries, events)?,
-            Action::ReadReady { id, slot } => {
-                if let Some(barrier) = self.barriers.remove(&id) {
-                    events.push(RegistryEvent::Barrier {
-                        request: barrier.request,
-                        started: barrier.started,
-                        slot: Slot(slot.0),
-                    });
+            Action::ReadReady { id, slot } => match self.barriers.remove(&id) {
+                Some(Barrier {
+                    request: Some(request),
+                    started,
+                    ..
+                }) => events.push(RegistryEvent::Barrier {
+                    request,
+                    started,
+                    slot: Slot(slot.0),
+                }),
+                Some(barrier) => {
+                    self.contact.liveness.proved(self.now, barrier.started);
                 }
-            }
+                None => {}
+            },
             Action::Committed { id, .. } if self.driving == Some(id) => self.driving = None,
             // The slot that holds a proposal tells its fate and comes before
             // this. If it did not come, a snapshot took its place.
