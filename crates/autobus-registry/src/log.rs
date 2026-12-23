@@ -49,7 +49,7 @@ const BOUNDARY: &str = "boundary";
 const BOUNDARY_TMP: &str = "boundary.tmp";
 
 /// Version of the files and of the state in them.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 7;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.
@@ -75,6 +75,10 @@ pub enum OpenError {
     /// A synced part of the registry does not verify or does not fit the
     /// rest. The directory is left as it was.
     Corrupt(&'static str),
+    /// What a seed sent is nothing that this node can start from, and why.
+    /// Nothing was written, so it can be asked for again, there or
+    /// elsewhere.
+    Unfit(&'static str),
     /// The registry was written by a binary with a newer schema.
     Unsupported {
         /// The cluster version the binary would need.
@@ -91,6 +95,7 @@ impl fmt::Display for OpenError {
             Self::Missing => f.write_str("the directory holds no registry"),
             Self::Rejected(reason) => write!(f, "bootstrap rejected: {reason:?}"),
             Self::Corrupt(what) => write!(f, "corrupt registry: {what}"),
+            Self::Unfit(what) => write!(f, "unfit registry snapshot: {what}"),
             Self::Unsupported { needed } => {
                 write!(f, "registry needs a binary that supports version {needed}")
             }

@@ -90,6 +90,8 @@ pub struct GlobalOpts {
 enum Commands {
     /// Create a new cluster of one node in an empty data directory.
     Init(cmd_node::InitArgs),
+    /// Make a node of an existing cluster in an empty data directory.
+    Join(cmd_node::JoinArgs),
     /// Run an initialised node until it is told to stop.
     Run(cmd_node::RunArgs),
     /// Publish one record or stream delimited records to a queue.
@@ -187,6 +189,7 @@ fn main() -> ExitCode {
     let code = rt.block_on(async move {
         match cli.command {
             Commands::Init(args) => cmd_node::init(&args),
+            Commands::Join(args) => cmd_node::join(args).await,
             Commands::Run(args) => cmd_node::run(args).await,
             Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
             Commands::Read(args) => cmd_read::run(&cli.global, args).await,

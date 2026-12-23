@@ -8,8 +8,9 @@
 mod core;
 pub mod daemon;
 pub mod host;
+mod peers;
 
-pub use crate::core::{Clock, Config, Core, Outbound, ReadId, Status};
+pub use crate::core::{Answer, AskId, Clock, Config, Core, Outbound, Probe, ReadId, Status};
 
 #[cfg(test)]
 mod tests;

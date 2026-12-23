@@ -2,11 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use autobus_core::id::{ClientKey, ClusterId, NodeId, NodeKey, ReplicaId, Roles, TokenId};
-use autobus_core::registry::{Applied, NodeState, Outcome, Rejected};
+use autobus_core::id::{ClientKey, ClusterId, NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
+use autobus_core::registry::{Applied, Genesis, NodeState, Outcome, Rejected};
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, describes_node};
+use crate::record::Record;
 use crate::state::{Node, State, Token};
 
 /// The hash under which the registry knows the secret of a join token, as
@@ -24,12 +25,33 @@ pub fn token_hash(cluster: ClusterId, token: TokenId, secret: &[u8; 32]) -> [u8;
         .into()
 }
 
+/// Who a node is, once a seed has admitted it.
+///
+/// The first two come from the node itself. If the seed could supply them,
+/// they would prove nothing about what it sends next.
+#[derive(Clone, Debug)]
+pub struct Admitted {
+    /// The cluster that the token of the node names.
+    pub cluster: ClusterId,
+    /// The public key of the node.
+    pub key: NodeKey,
+    /// Its identity, as the seed answered.
+    pub node: NodeId,
+    /// Its consensus member id, as the seed answered.
+    pub replica: ReplicaId,
+    /// The consensus configuration that the seed answered with.
+    pub genesis: Genesis,
+    /// The slot that the seed answered with. It had applied that slot, and
+    /// the node was admitted by then.
+    pub through: Slot,
+}
+
 /// What an admin asks of a new token.
 #[derive(Clone, Copy)]
 pub(crate) struct TokenRequest {
     pub by: ClientKey,
     pub secret_sha256: [u8; 32],
-    pub ttl_ms: u64,
+    pub expires_ms: u64,
     pub uses: u32,
     pub roles: Roles,
 }
@@ -59,17 +81,20 @@ impl State {
                 Err(Rejected::Invalid)
             };
         }
-        if request.ttl_ms == 0 || request.uses == 0 {
+        if request.uses == 0 {
             return Err(Rejected::Invalid);
         }
-        let expires_ms = self.clock.time_ms.checked_add(request.ttl_ms);
+        // An expired token leaves nothing behind that would tell a late copy
+        // of its creation from a new one.
+        if request.expires_ms <= self.clock.time_ms {
+            return Err(Rejected::TokenRefused);
+        }
         let token = Token {
             by: request.by,
             secret_sha256: request.secret_sha256,
-            ttl_ms: request.ttl_ms,
             uses: request.uses,
             roles: request.roles,
-            expires_ms: expires_ms.ok_or(Rejected::Invalid)?,
+            expires_ms: request.expires_ms,
             uses_left: request.uses,
         };
         self.tokens.insert(id, token);
@@ -80,6 +105,7 @@ impl State {
     pub(crate) fn admit(
         &mut self,
         token: TokenId,
+        secret_sha256: &[u8; 32],
         candidate: Candidate<'_>,
         changes: &mut Changes,
     ) -> Outcome {
@@ -100,7 +126,9 @@ impl State {
             return Err(Rejected::Invalid);
         }
         let token = self.tokens.get_mut(&token).ok_or(Rejected::TokenRefused)?;
-        if token.uses_left == 0 || !token.roles.contains(candidate.roles) {
+        // The seed can have checked an earlier token of the same name.
+        let is_checked = token.secret_sha256 == *secret_sha256;
+        if !is_checked || token.uses_left == 0 || !token.roles.contains(candidate.roles) {
             return Err(Rejected::TokenRefused);
         }
         let (node, replica) = (self.next_node, self.next_replica);
@@ -123,6 +151,7 @@ impl State {
             up: false,
             boot: None,
             used_nonces: BTreeSet::new(),
+            record: Record::default(),
         };
         self.nodes.insert(node, admitted);
         changes.tokens = true;
@@ -144,7 +173,7 @@ impl Token {
     fn answers(&self, request: &TokenRequest) -> bool {
         self.by == request.by
             && self.secret_sha256 == request.secret_sha256
-            && self.ttl_ms == request.ttl_ms
+            && self.expires_ms == request.expires_ms
             && self.uses == request.uses
             && self.roles == request.roles
     }

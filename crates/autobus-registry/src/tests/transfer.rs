@@ -7,8 +7,10 @@ use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::consensus::Checkpoint;
 use crate::relay::{Carried, Errands, Known, Verdict};
 use crate::transfer::{Offer, PullError, Snapshot, SnapshotPull, Wanted};
 
@@ -153,6 +155,56 @@ fn a_reader_takes_nothing_that_was_not_announced() {
 }
 
 #[test]
+fn a_snapshot_with_anything_else_in_it_is_damaged() {
+    for records in [Vec::new(), vec![Bytes::from_static(b"record")]] {
+        let is_damaged = !records.is_empty();
+        let whole = Checkpoint {
+            state: Bytes::from_static(b"state"),
+            core: Bytes::from_static(b"core"),
+            records,
+        };
+        let bytes = Bytes::from(whole.to_bytes());
+        let mut pull = SnapshotPull::new(at(0), 5, Slot(7));
+        let part = RegistryMessage::SnapshotPart {
+            read: 5,
+            through: Slot(7),
+            total: bytes.len() as u64,
+            sha256: Sha256::digest(&bytes).into(),
+            offset: 0,
+            bytes,
+        };
+        let result = pull.receive(at(0), part);
+        assert_eq!(result.is_err(), is_damaged, "{result:?}");
+    }
+}
+
+#[test]
+fn a_slow_source_is_kept_and_a_silent_one_is_not() {
+    let mut offer = Offer::default();
+    let mut pull = SnapshotPull::new(at(0), 5, Slot(7));
+    // Every answer needs longer than it takes to ask again.
+    let mut now = at(0);
+    for _ in 0..3 {
+        let first = request(&mut pull, now);
+        now = now + Duration::from_secs(1);
+        request(&mut pull, now);
+        assert!(!pull.falters());
+        let part = answer(&mut offer, now, first);
+        let half = now + Duration::from_millis(500);
+        assert!(pull.receive(half, part).expect("goes on").is_none());
+        assert!(!pull.falters());
+        now = half;
+    }
+    for _ in 0..2 {
+        request(&mut pull, now);
+        assert!(!pull.falters());
+        now = now + Duration::from_secs(1);
+    }
+    request(&mut pull, now);
+    assert!(pull.falters());
+}
+
+#[test]
 fn a_reader_asks_again_and_gives_up_in_the_end() {
     let mut pull = SnapshotPull::new(at(0), 5, Slot(7));
     let first = request(&mut pull, at(0));
@@ -193,26 +245,33 @@ fn a_snapshot_is_offered_as_long_as_somebody_reads_it() {
         gone
     );
 
-    // A reader that needs a later one gets it, and the earlier is gone.
+    // A reader that needs a later one gets it, and the first one reads on.
+    // With another one yet, the snapshot that was read last stays.
     let later = || Some(snapshot(8, 2 * PART));
     let part = offer.answer(at(2), &read(None, 5, 0, u32::MAX), later);
     assert_eq!(size(part), (Slot(8), PART));
-    assert_eq!(
-        offer.answer(at(2), &read(Some(Slot(4)), 3, 0, 9), none),
-        gone
-    );
-    let too_late = offer.answer(at(2), &read(None, 9, 0, 9), later);
+    let part = offer.answer(at(3), &read(Some(Slot(4)), 3, 0, 9), none);
+    assert_eq!(size(part), (Slot(4), 9));
+    let part = offer.answer(at(4), &read(None, 9, 0, 9), || Some(snapshot(9, 10)));
+    assert_eq!(size(part), (Slot(9), 9));
+    let part = offer.answer(at(4), &read(Some(Slot(4)), 3, 9, 9), none);
+    assert_eq!(size(part), (Slot(4), 9));
+    let evicted = offer.answer(at(4), &read(Some(Slot(8)), 5, 9, 9), none);
+    assert_eq!(evicted, gone);
+    // Who does not care gets the later one.
+    let part = offer.answer(at(5), &read(None, 3, 0, 9), none);
+    assert_eq!(size(part), (Slot(9), 9));
+    let too_late = offer.answer(at(5), &read(None, 10, 0, 9), later);
     assert_eq!(too_late, gone);
 
-    assert_eq!(offer.deadline(), Some(at(32)));
-    offer.expire(at(31));
-    assert!(offer.deadline().is_some());
-    offer.expire(at(32));
+    // Each of them stays for as long as somebody may come back for it.
+    assert_eq!(offer.deadline(), Some(at(34)));
+    offer.expire(at(34));
+    let old = read(Some(Slot(4)), 3, 0, 9);
+    assert_eq!(offer.answer(at(34), &old, none), gone);
+    assert_eq!(offer.deadline(), Some(at(35)));
+    offer.expire(at(35));
     assert_eq!(offer.deadline(), None);
-    assert_eq!(
-        offer.answer(at(32), &read(Some(Slot(8)), 3, 0, 9), none),
-        gone
-    );
 }
 
 fn name(seq: u64) -> ProposalId {
@@ -282,13 +341,14 @@ fn a_boot_is_called_refused_only_if_nobody_can_have_proposed_it() {
     let verdict = errands.answered(at(0), NodeId(1), &name(1), running);
     assert_eq!(verdict, refused);
 
-    // The first one refused in time, or said nothing.
+    // One that refused before can be sent the same copy again by a link.
+    // Another one said nothing.
     let mut errands = asked(1);
     let busy = Err(RelayRefusal::Busy);
     assert_eq!(errands.answered(at(0), NodeId(1), &name(1), busy), None);
     errands.run(at(0), &voters, |_, _, _| true);
     let verdict = errands.answered(at(0), NodeId(2), &name(1), running);
-    assert_eq!(verdict, refused);
+    assert_eq!(verdict, Some(Verdict::Unclear));
     let verdict = asked(2).answered(at(1), NodeId(2), &name(1), running);
     assert_eq!(verdict, Some(Verdict::Unclear));
     // Nor is one that was asked twice sure to remember the first time.
@@ -304,16 +364,18 @@ fn a_boot_is_called_refused_only_if_nobody_can_have_proposed_it() {
 }
 
 #[test]
-fn a_voter_carries_only_so_many_and_forgets_the_oldest_answers() {
-    let origin = |link| Origin {
+fn a_voter_carries_only_so_many_and_each_for_its_sender() {
+    let from = |node, link| Origin {
         peer: PeerId {
-            node: NodeId(2),
+            node: NodeId(node),
             boot: None,
         },
         class: LinkClass::Control,
         dialed: false,
         link,
     };
+    let origin = |link| from(2, link);
+    let own = |seq| (NodeId(2), name(seq));
     let payload = Bytes::from_static(b"p");
     let mut carried = Carried::default();
     for seq in 0..256 {
@@ -326,26 +388,60 @@ fn a_voter_carries_only_so_many_and_forgets_the_oldest_answers() {
     // The answer goes to whoever asked last.
     assert_eq!(look_up(&mut carried, 0), Known::Pending);
     let other = Bytes::from_static(b"other");
-    assert_eq!(carried.decide(&name(0), &other, Slot(6)), None);
+    assert_eq!(carried.settle(&own(0), &other), None);
     assert_eq!(
         carried.look_up(origin(1), &name(0), &other),
         Known::Conflict
     );
-    assert_eq!(carried.decide(&name(0), &payload, Slot(7)), Some(origin(2)));
-    assert_eq!(carried.decide(&name(0), &payload, Slot(8)), None);
-    assert_eq!(look_up(&mut carried, 0), Known::Decided(Slot(7)));
-    assert_eq!(look_up(&mut carried, 256), Known::No);
+    // Somebody else who uses the same name does not get the answer.
+    let known = carried.look_up(from(3, 3), &name(0), &payload);
+    assert_eq!(known, Known::Full);
+    assert_eq!(carried.settle(&(NodeId(3), name(0)), &payload), None);
+    assert_eq!(carried.settle(&own(0), &payload), Some(origin(2)));
+    assert_eq!(carried.settle(&own(0), &payload), None);
+    let known = carried.look_up(from(3, 3), &name(1), &payload);
+    assert_eq!(known, Known::No);
+    assert_eq!(look_up(&mut carried, 0), Known::No);
 
     carried.expire(at(4));
     assert_eq!(look_up(&mut carried, 1), Known::Pending);
     carried.expire(at(5));
     assert_eq!(look_up(&mut carried, 1), Known::No);
-    assert_eq!(look_up(&mut carried, 0), Known::Decided(Slot(7)));
     assert_eq!(carried.deadline(), None);
-    for seq in 1..=256 {
-        carried.propose(origin(1), name(seq), &payload, at(9));
-        carried.decide(&name(seq), &payload, Slot(seq));
+}
+
+#[test]
+fn a_refusal_lasts_as_long_as_the_boot_that_it_is_for() {
+    let mut carried = Carried::default();
+    let (old, new) = (Slot(5), Slot(9));
+    let nobody = |_: NodeId| -> Option<Slot> { panic!("there is room") };
+    let process = |node, nonce: u16, seq| {
+        let mut process = [0; 16];
+        process[..2].copy_from_slice(&nonce.to_le_bytes());
+        (NodeId(node), ProposalId { process, seq })
+    };
+    assert!(carried.refuse(&process(2, 0, 4), old, nobody));
+    assert!(carried.refuse(&process(2, 0, 3), old, nobody));
+    for seq in 0..=4 {
+        assert!(carried.is_refused(&process(2, 0, seq), old), "{seq}");
     }
-    assert_eq!(look_up(&mut carried, 0), Known::No, "the oldest");
-    assert_eq!(look_up(&mut carried, 1), Known::Decided(Slot(1)));
+    assert!(!carried.is_refused(&process(2, 0, 5), old), "asked again");
+    assert!(!carried.is_refused(&process(2, 0, 4), new));
+    assert!(!carried.is_refused(&process(2, 1, 4), old));
+    assert!(!carried.is_refused(&process(3, 0, 4), old));
+
+    // It says so when it cannot promise that, instead of forgetting others.
+    for nonce in 1..256 {
+        assert!(carried.refuse(&process(2, nonce, 0), old, nobody));
+    }
+    let runs = |_: NodeId| Some(old);
+    assert!(!carried.refuse(&process(3, 0, 0), old, runs));
+    assert!(!carried.is_refused(&process(3, 0, 0), old));
+    assert!(carried.refuse(&process(2, 0, 6), old, runs));
+    assert!(carried.is_refused(&process(2, 0, 6), old));
+    // The second node runs as somebody else by now.
+    let runs = |node: NodeId| Some(if node == NodeId(2) { new } else { old });
+    assert!(carried.refuse(&process(3, 0, 0), old, runs));
+    assert!(!carried.is_refused(&process(2, 1, 0), old));
+    assert!(carried.is_refused(&process(3, 0, 0), old));
 }

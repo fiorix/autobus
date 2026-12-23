@@ -19,6 +19,8 @@ const PART: usize = 512 << 10;
 const RETRY: Duration = Duration::from_secs(1);
 /// How often a part is asked for before the other node counts as gone.
 const ATTEMPTS: u32 = 10;
+/// How many of these a slow node has before another is asked instead.
+const PATIENT: u32 = 2;
 /// How long a snapshot is kept for a reader that may still come back.
 const KEPT: Duration = Duration::from_secs(30);
 
@@ -93,10 +95,11 @@ impl SnapshotPull {
         self.due
     }
 
-    /// Whether the last request was not answered in time. The other node may
-    /// still come back.
+    /// Whether the other node has not answered for so long that anybody else
+    /// is a better choice. Going there loses what has arrived, and an answer
+    /// may only be slow.
     pub(crate) fn falters(&self) -> bool {
-        self.attempts > 1
+        self.attempts > PATIENT
     }
 
     /// The request to send, if one is due.
@@ -167,6 +170,10 @@ impl SnapshotPull {
             return Err(PullError::Damaged);
         }
         let checkpoint = Checkpoint::from_bytes(&whole).map_err(|_| PullError::Damaged)?;
+        // Nobody sends any, and what they say would be lost here.
+        if !checkpoint.records.is_empty() {
+            return Err(PullError::Damaged);
+        }
         Ok(Some(Snapshot {
             through: part.through,
             state: checkpoint.state,
@@ -175,9 +182,13 @@ impl SnapshotPull {
     }
 }
 
-/// The snapshot that other nodes are reading.
+/// The snapshots that other nodes are reading.
 #[derive(Default)]
-pub(crate) struct Offer(Option<Offered>);
+pub(crate) struct Offer(Vec<Offered>);
+
+/// How many are kept. With two, a reader that needs a later one does not
+/// take away what another is in the middle of.
+const OFFERED: usize = 2;
 
 struct Offered {
     of: Announced,
@@ -209,15 +220,21 @@ impl Offer {
             Some(through) => offered.of.through == through,
             None => offered.of.through >= wanted.at_least,
         };
-        if !self.0.as_ref().is_some_and(covers) && wanted.through.is_none() {
+        if !self.0.iter().any(covers) && wanted.through.is_none() {
             match latest() {
                 Some(latest) if latest.through >= wanted.at_least => {
-                    self.0 = Some(Offered::new(latest, now));
+                    if self.0.len() == OFFERED {
+                        // The one that nobody has read for the longest time.
+                        self.0.sort_by_key(|offered| offered.until);
+                        self.0.remove(0);
+                    }
+                    self.0.push(Offered::new(latest, now));
                 }
                 _ => return gone,
             }
         }
-        let Some(offered) = self.0.as_mut().filter(|offered| covers(offered)) else {
+        let offers = self.0.iter_mut().filter(|offered| covers(offered));
+        let Some(offered) = offers.max_by_key(|offered| offered.of.through) else {
             return gone;
         };
         offered.until = now + KEPT;
@@ -233,18 +250,20 @@ impl Offer {
             total: offered.of.total,
             sha256: offered.of.sha256,
             offset: wanted.offset,
-            bytes: offered.bytes.slice(start..end),
+            // A slice would keep the whole snapshot while it waits to be
+            // sent.
+            bytes: Bytes::copy_from_slice(&offered.bytes[start..end]),
         }
     }
 
     /// When [`expire`](Self::expire) has something to do.
     pub fn deadline(&self) -> Option<MonoTime> {
-        self.0.as_ref().map(|offered| offered.until)
+        self.0.iter().map(|offered| offered.until).min()
     }
 
-    /// Frees a snapshot that nobody reads any more.
+    /// Frees what nobody reads any more.
     pub fn expire(&mut self, now: MonoTime) {
-        self.0.take_if(|offered| offered.until <= now);
+        self.0.retain(|offered| offered.until > now);
     }
 }
 

@@ -38,6 +38,13 @@ struct Log {
     applied: Vec<(Command, Outcome)>,
     // How often a node asked for a barrier.
     barriers: u64,
+    // Questions the registry puts to whichever node looks next, and the
+    // answers it got.
+    probes: VecDeque<RegistryEvent>,
+    probed: Vec<(u64, Option<PeerId>)>,
+    // What the node that is told of a probe's answer then proposes, as a
+    // registry does that acts on the answer.
+    on_probed: VecDeque<Vec<Command>>,
 }
 
 // One node's handle on the shared log.
@@ -73,9 +80,24 @@ impl RegistryClient for Voice {
         request
     }
 
+    fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
+        let follows = {
+            let mut log = self.log.borrow_mut();
+            log.probed.push((probe, answer));
+            log.on_probed.pop_front()
+        };
+        if let Some(commands) = follows {
+            self.requests += 1;
+            self.pending.push_back((RequestId(self.requests), commands));
+        }
+    }
+
     fn poll(&mut self) -> Option<RegistryEvent> {
         if let Some(event) = self.events.pop_front() {
             return Some(event);
+        }
+        if let Some(question) = self.log.borrow_mut().probes.pop_front() {
+            return Some(question);
         }
         if let Some((request, commands)) = self.pending.pop_front() {
             let booting = matches!(commands[..], [Command::Boot { .. }]);
@@ -192,6 +214,9 @@ impl Cluster {
                 registry,
                 applied: Vec::new(),
                 barriers: 0,
+                probes: VecDeque::new(),
+                probed: Vec::new(),
+                on_probed: VecDeque::new(),
             })),
             clock: TestClock::default(),
             members: (0..3)
@@ -905,6 +930,50 @@ fn a_commit_that_a_full_queue_refused_is_sent_again() {
 }
 
 #[test]
+fn a_publish_is_charged_the_time_it_waits_to_leave_for_the_sequencer() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    let handed = |cluster: &mut Cluster, token: u64| {
+        let publish = Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"waits"),
+            expected_generation: None,
+            min_dedup_ms: None,
+        };
+        cluster.core(ingress).publish_within(token, publish, 50);
+    };
+    let left = |outbound: &[Outbound]| {
+        outbound.iter().find_map(|outbound| match outbound {
+            Outbound::To {
+                to,
+                message: PeerMessage::Forward(forward),
+                ..
+            } => Some((to.0, forward.budget_ms)),
+            _ => None,
+        })
+    };
+    // It had 50 ms and waited 10 before it left: the sequencer is told
+    // 40.
+    handed(&mut cluster, 71);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 10);
+    let said = cluster.core(ingress).take_outbound();
+    assert_eq!(left(&said), Some((sequencer, 40)));
+    // One that waited longer than it had never leaves, and its
+    // publisher is told at once that nothing came of it.
+    handed(&mut cluster, 72);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 60);
+    let said = cluster.core(ingress).take_outbound();
+    assert_eq!(left(&said), None);
+    let acks = cluster.core(ingress).take_acks();
+    assert!(
+        acks.contains(&(72, Err(PublishError::CapacityExhausted))),
+        "{acks:?}"
+    );
+}
+
+#[test]
 fn a_publish_that_used_up_its_time_in_this_nodes_queue_is_refused() {
     let mut cluster = Cluster::new();
     let (sequencer, ingress, _) = others(&cluster, "orders");
@@ -956,6 +1025,18 @@ fn a_publish_that_used_up_its_time_in_this_nodes_queue_is_refused() {
             }
         )),
         "{said:?}"
+    );
+    // A wait is charged in whole milliseconds, rounded up: nine tenths
+    // of one use up a publish that had one left.
+    cluster.core(sequencer).peer_after(
+        origin,
+        handed(903, 1),
+        std::time::Duration::from_micros(900),
+    );
+    let said = cluster.core(sequencer).take_outbound();
+    assert_eq!(
+        outcome(&said, 903),
+        Some(Err(PublishError::CapacityExhausted))
     );
     // One that waited less than it had left is sequenced.
     cluster.core(sequencer).peer_after(
@@ -1692,11 +1773,13 @@ mod hosts {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use autobus_core::id::NodeId;
-    use autobus_core::ingress::{Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo};
+    use autobus_core::id::{ClientKey, NodeId};
+    use autobus_core::ingress::{
+        AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
+    };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
     use autobus_core::registry::RegistryView;
-    use autobus_core::wire::RegistryMessage;
+    use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;
 
@@ -1860,6 +1943,14 @@ mod hosts {
     fn solo(
         advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
     ) -> (Host<Stepped, Voice>, Handle) {
+        let (host, handle, _) = solo_on_log(advertise);
+        (host, handle)
+    }
+
+    // The same, with the log its registry stands on.
+    fn solo_on_log(
+        advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
+    ) -> (Host<Stepped, Voice>, Handle, Rc<RefCell<Log>>) {
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
             generation: GENERATION,
@@ -1884,7 +1975,11 @@ mod hosts {
             registry,
             applied: Vec::new(),
             barriers: 0,
+            probes: VecDeque::new(),
+            probed: Vec::new(),
+            on_probed: VecDeque::new(),
         }));
+        let shared = Rc::clone(&log);
         let voice = Voice {
             log,
             pending: VecDeque::new(),
@@ -1915,7 +2010,8 @@ mod hosts {
             max_payload: 1 << 20,
             connect_urls: Vec::new(),
         };
-        Host::new(core, Wakeup::default(), clock, info, advertise)
+        let (host, handle) = Host::new(core, Wakeup::default(), clock, info, advertise);
+        (host, handle, shared)
     }
 
     // Links that take nothing.
@@ -1931,6 +2027,243 @@ mod hosts {
         fn update(&self, _: Arc<RegistryView>, _: PeerId) {}
 
         fn registry(&self, _: Origin, _: RegistryMessage) {}
+    }
+
+    // Links that take a probe and answer it with whoever they were told.
+    struct Asking(mpsc::Sender<LinkEvent>, PeerId);
+
+    impl Links for Asking {
+        fn send(&self, _: NodeId, _: LinkClass, _: PeerMessage) -> Option<Origin> {
+            None
+        }
+
+        fn reply(&self, _: Origin, _: PeerMessage) {}
+
+        fn update(&self, _: Arc<RegistryView>, _: PeerId) {}
+
+        fn registry(&self, _: Origin, _: RegistryMessage) {}
+
+        fn probe(&self, probe: crate::Probe) -> bool {
+            self.0
+                .try_send(LinkEvent::Probed(probe.probe, Some(self.1)))
+                .is_ok()
+        }
+    }
+
+    async fn ready(handle: &Handle) {
+        while !handle.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn token(by: ClientKey) -> Command {
+        Command::TokenCreate {
+            by,
+            token: autobus_core::id::TokenId([7; 16]),
+            secret_sha256: [3; 32],
+            expires_ms: u64::MAX,
+            uses: 1,
+            roles: Roles::STORAGE,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_edge_reads_a_fresh_view_and_proposes_through_the_loop() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            // An admin's command for its author, and for nobody else.
+            let other = ClientKey([8; 32]);
+            assert_eq!(
+                handle.admin(other, token(ADMIN)).await,
+                Err(AdminError::NotAdmin)
+            );
+            assert_eq!(
+                handle.admin(ADMIN, token(ADMIN)).await,
+                Ok(Ok(Applied::TokenCreate))
+            );
+            // The view the edge is given holds what it just saw succeed.
+            let view = handle.registry().await.expect("a view");
+            assert!(
+                view.tokens
+                    .contains_key(&autobus_core::id::TokenId([7; 16]))
+            );
+            // The node's own proposal is an admission, and needs no
+            // author: with the token just made, a new key is admitted.
+            let asks = JoinRequest {
+                cluster: ClusterId([0xc1; 16]),
+                token: autobus_core::id::TokenId([7; 16]),
+                secret: [0; 32],
+                url: "wss://node-2.test".to_owned(),
+                zone: None,
+                roles: Roles::STORAGE,
+            };
+            assert!(matches!(
+                handle.admit(NodeKey([2; 32]), asks, [3; 32], 1).await,
+                Ok(Ok(Applied::Admit { .. }))
+            ));
+            // A node that was told to stop answers neither.
+            handle.stop();
+            assert!(handle.registry().await.is_err());
+            assert!(handle.admin(ADMIN, token(ADMIN)).await.is_err());
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
+    }
+
+    // Links that note what they are told and what they are given to send.
+    struct Noting(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Links for Noting {
+        fn send(&self, _: NodeId, _: LinkClass, _: PeerMessage) -> Option<Origin> {
+            None
+        }
+
+        fn reply(&self, _: Origin, _: PeerMessage) {
+            self.0.lock().expect("notes").push("reply");
+        }
+
+        fn update(&self, view: Arc<RegistryView>, _: PeerId) {
+            let token = autobus_core::id::TokenId([7; 16]);
+            let what = if view.tokens.contains_key(&token) {
+                "view with the token"
+            } else {
+                "view"
+            };
+            self.0.lock().expect("notes").push(what);
+        }
+
+        fn registry(&self, _: Origin, _: RegistryMessage) {}
+    }
+
+    #[tokio::test]
+    async fn the_links_hear_of_a_new_view_before_anything_is_sent_under_it() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle, log) = solo_on_log(|_| Vec::new());
+            let (control, control_events) = mpsc::channel(8);
+            let (_data, data_events) = mpsc::channel(1);
+            let (_bulk, bulk_events) = mpsc::channel(1);
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            let host = host.with_links(
+                Box::new(Noting(Arc::clone(&notes))),
+                LinkEvents {
+                    control: control_events,
+                    data: data_events,
+                    bulk: bulk_events,
+                },
+            );
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            // Two events are taken by the loop in one turn. The first makes the
+            // registry apply something, so the view changes within the
+            // loop's turn. The second is a publish from another node with
+            // no time left, which is refused on the spot: an answer goes
+            // out in the same turn.
+            log.borrow_mut().on_probed.push_back(vec![token(ADMIN)]);
+            let origin = Origin {
+                peer: PeerId {
+                    node: NodeId(2),
+                    boot: Some(Slot(9)),
+                },
+                class: LinkClass::Data,
+                dialed: false,
+                link: 77,
+            };
+            let late = PeerMessage::Forward(Forward {
+                id: 5,
+                publish: message("late"),
+                budget_ms: 0,
+            });
+            // An event that changes nothing goes first: the loop wakes
+            // for it alone, and finds the other two together when it
+            // comes round.
+            control
+                .try_send(LinkEvent::Up(origin))
+                .expect("room for the one that wakes the loop");
+            control
+                .try_send(LinkEvent::Probed(1, None))
+                .expect("room for the first");
+            control
+                .try_send(LinkEvent::Message(origin, late, MonoTime::ZERO))
+                .expect("room for the second");
+            while !notes.lock().expect("notes").contains(&"reply") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The links were told of the view that holds the token before
+            // they were given the answer.
+            let notes = notes.lock().expect("notes").clone();
+            let sent = notes
+                .iter()
+                .position(|note| *note == "reply")
+                .expect("an answer");
+            assert!(notes[..sent].contains(&"view with the token"), "{notes:?}");
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_answered_by_the_links_or_at_once_without_them() {
+        let question = |probe| RegistryEvent::ProbeNode {
+            probe,
+            node: NodeId(2),
+            url: "https://node-2.test".to_owned(),
+            key: NodeKey([2; 32]),
+        };
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            // Without links nobody can be asked, and the registry is told
+            // so at once.
+            let (host, handle, log) = solo_on_log(|_| Vec::new());
+            log.borrow_mut().probes.push_back(question(5));
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            assert_eq!(log.borrow().probed, [(5, None)]);
+            handle.stop();
+
+            // With links the answer is theirs, whenever it comes.
+            let (host, handle, log) = solo_on_log(|_| Vec::new());
+            let (control, control_events) = mpsc::channel(8);
+            let (_data, data_events) = mpsc::channel(1);
+            let (_bulk, bulk_events) = mpsc::channel(1);
+            let answering = PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(9)),
+            };
+            let host = host.with_links(
+                Box::new(Asking(control, answering)),
+                LinkEvents {
+                    control: control_events,
+                    data: data_events,
+                    bulk: bulk_events,
+                },
+            );
+            log.borrow_mut().probes.push_back(question(6));
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            while log.borrow().probed.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(log.borrow().probed, [(6, Some(answering))]);
+            handle.stop();
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the probes are answered");
     }
 
     #[tokio::test]

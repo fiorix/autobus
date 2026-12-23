@@ -174,6 +174,76 @@ fn an_init_that_was_interrupted_is_finished_by_the_next_one() {
 }
 
 #[test]
+fn what_no_key_accounts_for_is_refused_and_left_alone() {
+    let dir = scratch("unaccounted");
+    let key = dir.join("admin.nk");
+    // A registry directory and nothing that says whose it is.
+    let orphan = dir.join("orphan");
+    fs::create_dir_all(orphan.join("registry")).expect("a directory");
+    fs::write(orphan.join("registry").join("log"), "kept").expect("a file");
+    // A node key that names no purpose, as a file put there by hand.
+    let foreign = dir.join("foreign");
+    fs::create_dir_all(&foreign).expect("a directory");
+    fs::write(
+        foreign.join("node.key"),
+        "SNAGHDEYOQTYX2JSDWI5GH2X2CQF6KA6VZ7ZIMP2NUUZKWQRX6FVVCZPE4\n",
+    )
+    .expect("a file");
+    // A key that says the directory was being made into a node of some
+    // cluster by a join that did not finish.
+    let joining = dir.join("joining");
+    fs::create_dir_all(&joining).expect("a directory");
+    let line = format!(
+        "# autobus node key, made to join cluster {}\nSNAGHDEYOQTYX2JSDWI5GH2X2CQF6KA6VZ7ZIMP2NUUZKWQRX6FVVCZPE4\n",
+        "ab".repeat(16)
+    );
+    fs::write(joining.join("node.key"), &line).expect("a file");
+    fs::create_dir_all(joining.join("registry")).expect("a directory");
+
+    for (what, data, word) in [
+        (
+            "a registry without a key",
+            &orphan,
+            "nothing says what it belongs to",
+        ),
+        (
+            "a key without a purpose",
+            &foreign,
+            "nothing says what it belongs to",
+        ),
+        ("an unfinished join", &joining, "unfinished join"),
+    ] {
+        let before = listing(data);
+        let out = init(data, &key, &[]);
+        assert_eq!(out.status.code(), Some(2), "{what}: {}", stderr(&out));
+        assert!(stderr(&out).contains(word), "{what}: {}", stderr(&out));
+        // The store's own lock file aside, nothing was added, changed or
+        // removed, and no admin key was written.
+        assert_eq!(listing(data), before, "{what}");
+        assert!(!key.exists(), "{what} wrote a key");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Every file below `dir` with its content, except the store's lock.
+fn listing(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).expect("readable") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.file_name().is_some_and(|name| name != "lock") {
+                found.push((path.clone(), fs::read(&path).expect("readable")));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
 fn run_leaves_a_directory_that_was_never_initialised_alone() {
     let dir = scratch("uninitialised");
     let data = dir.join("data");

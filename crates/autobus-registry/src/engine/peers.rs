@@ -1,8 +1,9 @@
 //! What an engine does for the registries of other nodes, and they for it.
 
+use std::cmp::Ordering;
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
     Changed, Command, HaltReason, NodeView, Proposal, ProposalId, RegistryEvent, RegistryView,
@@ -12,12 +13,16 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 use bytes::Bytes;
 
-use super::{Engine, Failure, Submission, refused};
+use super::{Engine, Failure, Open, Submission, refused};
 use crate::consensus::{member, mono_time};
 use crate::files::Files;
 use crate::machine::{Registry, SnapshotError, decode_proposal};
-use crate::relay::{Known, Verdict, check_sender};
+use crate::record::{Fate, Settled};
+use crate::relay::{Known, Name, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
+
+/// How long a change of the voters that could not be proposed waits.
+const DRIVE_AGAIN: Duration = Duration::from_secs(1);
 
 impl<F: Files> Engine<F> {
     /// Answers what other nodes sent. Every slot handed out so far has to be
@@ -27,6 +32,9 @@ impl<F: Files> Engine<F> {
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         for (origin, message) in std::mem::take(&mut self.letters) {
+            if !belongs(&origin, &message) {
+                continue;
+            }
             match message {
                 RegistryMessage::Relay { id, proposal } => {
                     if let Err(refusal) = self.carry(origin, id, proposal, events) {
@@ -78,16 +86,6 @@ impl<F: Files> Engine<F> {
         if !self.replica.is_member() {
             return Err(RelayRefusal::NotVoter);
         }
-        match self.carried.look_up(origin, &id, &payload) {
-            Known::No => {}
-            Known::Pending => return Ok(()),
-            Known::Decided(slot) => {
-                self.answer(origin, id, Ok(slot));
-                return Ok(());
-            }
-            Known::Conflict => return Err(RelayRefusal::WrongSender),
-            Known::Full => return Err(RelayRefusal::Busy),
-        }
         // Once decided, it would stop every voter that cannot decode it.
         let (Ok(proposal), Some(view)) = (
             decode_proposal(self.registry.next_slot(), &payload),
@@ -95,50 +93,80 @@ impl<F: Files> Engine<F> {
         ) else {
             return Err(RelayRefusal::Unknown);
         };
+        // What this node knows of a proposal is for its sender alone.
         check_sender(origin.peer, id, &proposal, &view)?;
-        if let Some((node, state)) = booting(&proposal, &view)? {
+        // If this voter has not read of the boot yet, it knows nothing of
+        // what that process proposed either.
+        let boot = view.nodes.get(&origin.peer.node).and_then(|n| n.boot);
+        if proposal.from.is_some() && boot == origin.peer.boot {
+            match self.registry.fate(&proposal) {
+                Fate::Open => {}
+                Fate::Settled(settled) => {
+                    self.answer(origin, id, Ok(settled.slot));
+                    return Ok(());
+                }
+                Fate::Lost => return Err(RelayRefusal::Unknown),
+            }
+        }
+        match self.carried.look_up(origin, &id, &payload) {
+            Known::No => {}
+            Known::Pending => return Ok(()),
+            Known::Conflict => return Err(RelayRefusal::Unknown),
+            Known::Full => return Err(RelayRefusal::Busy),
+        }
+        let until = self.now + self.patience();
+        if let Some((node, boot)) = replaced(&proposal, &view)? {
+            let name = (origin.peer.node, id);
+            if self.carried.is_refused(&name, boot) {
+                return Err(RelayRefusal::Running { boot });
+            }
             let probe = self.next_probe;
             self.next_probe += 1;
             events.push(RegistryEvent::ProbeNode {
                 probe,
-                node,
-                url: state.url.clone(),
-                key: state.key,
+                node: origin.peer.node,
+                url: node.url.clone(),
+                key: node.key,
             });
-            let until = self.now + self.patience();
-            self.carried.hold(origin, id, payload, probe, until);
+            self.carried.hold(origin, id, payload, (probe, boot), until);
             return Ok(());
         }
-        let until = self.now + self.patience();
         self.carried.propose(origin, id, &payload, until);
-        self.submitted.push(Submission::carried(id, payload));
+        self.submitted
+            .push(Submission::carried(origin.peer.node, id, payload));
         Ok(())
     }
 
-    /// Takes the answer to a `ProbeNode`. Only a process that shows the
-    /// boot on record is proof that it still runs.
+    /// Takes the answer to a `ProbeNode`. Only the process that was looked
+    /// for is proof that it still runs. If another one has taken its place,
+    /// the boot that expects it is rejected wherever it applies.
     pub fn probed(&mut self, now: MonoTime, probe: u64, answer: Option<PeerId>) {
         self.now = self.now.max(now);
-        let Some((id, node)) = self.carried.held(probe) else {
+        let Some((name, boot)) = self.carried.held(probe) else {
             return;
         };
+        let runs = answer.is_some_and(|peer| peer.node == name.0 && peer.boot == Some(boot));
+        if !runs {
+            return self.release(&name);
+        }
         let view = self.registry.view();
-        let current = view.and_then(|view| view.nodes.get(&node)?.boot);
-        match (answer, current) {
-            (Some(peer), Some(boot)) if peer.node == node && peer.boot == Some(boot) => {
-                if let Some(origin) = self.carried.forget(&id) {
-                    self.answer(origin, id, Err(RelayRefusal::Running { boot }));
-                }
-            }
-            _ => self.release(&id),
+        let current = |node| view.as_ref()?.nodes.get(&node)?.boot;
+        let refusal = if self.carried.refuse(&name, boot, current) {
+            RelayRefusal::Running { boot }
+        } else {
+            RelayRefusal::Unknown
+        };
+        if let Some(origin) = self.carried.forget(&name) {
+            self.answer(origin, name.1, Err(refusal));
         }
     }
 
     /// Lets a boot go on after the process that it replaces was looked for.
-    pub(super) fn release(&mut self, id: &ProposalId) {
+    pub(super) fn release(&mut self, name: &Name) {
         let until = self.now + self.patience();
-        if let Some(payload) = self.carried.release(id, until) {
-            self.submitted.push(Submission::carried(*id, payload));
+        if let Some(payload) = self.carried.release(name, until) {
+            self.submitted
+                .push(Submission::carried(name.0, name.1, payload));
         }
     }
 
@@ -172,13 +200,47 @@ impl<F: Files> Engine<F> {
                     reason: SubmitError::Running { boot },
                 }));
             }
-            Some(Verdict::Unclear) => self.give_up(id, events),
+            Some(Verdict::Unclear) => self.conclude(id, None, events),
             Some(Verdict::TooOld { need }) => {
                 return Err(HaltReason::UnsupportedVersion { needed: need });
             }
             None => {}
         }
         Ok(())
+    }
+
+    /// The voters after the change that this voter has to put to consensus,
+    /// if there is one. It waits until every new one is up: without them it
+    /// could not be undone.
+    pub(super) fn new_voters(&self) -> Option<Vec<quepaxa::NodeId>> {
+        let view = self.registry.view()?;
+        let change = view.cluster.change.as_ref()?;
+        let leads = self.leads_from().is_some_and(|at| at <= self.now);
+        if !leads || self.driving.is_some() || change.effective.is_some() {
+            return None;
+        }
+        let is_ready = |voter: &ReplicaId| {
+            view.cluster.voters.contains(voter)
+                || view.nodes.values().any(|n| n.replica == *voter && n.up)
+        };
+        let ready = change.voters.iter().all(is_ready);
+        ready.then(|| change.voters.iter().copied().map(member).collect())
+    }
+
+    /// Puts the recorded change of the voters to consensus. If something
+    /// else is decided first, it is dropped there and comes again.
+    pub(super) fn drive_change(&mut self) {
+        if self.drive_from > self.now {
+            return;
+        }
+        let Some(voters) = self.new_voters() else {
+            return;
+        };
+        let order = voters.clone();
+        match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
+            Ok(id) => self.driving = Some(id),
+            Err(_) => self.drive_from = self.now + DRIVE_AGAIN,
+        }
     }
 
     /// Sends whatever is due to other nodes.
@@ -214,7 +276,7 @@ impl<F: Files> Engine<F> {
         let stays = |(source, pull): &(NodeId, SnapshotPull)| *source == node || !pull.falters();
         if !self.pull.as_ref().is_some_and(stays) {
             let pull = SnapshotPull::new(self.now, self.next_read, through);
-            self.next_read += 1;
+            self.next_read = self.next_read.wrapping_add(1);
             self.pull = Some((node, pull));
         }
     }
@@ -252,11 +314,11 @@ impl<F: Files> Engine<F> {
             return Ok(());
         }
         let registry = match Registry::from_snapshot(&snapshot.state) {
-            Ok(registry) if registry.applied() == Some(snapshot.through) => registry,
+            Ok(registry) if self.can_follow(&registry, snapshot.through) => registry,
             Err(SnapshotError::Unsupported { needed }) => {
                 return Err(HaltReason::UnsupportedVersion { needed }.into());
             }
-            // The other node is damaged. This one is not.
+            // The other node is damaged, or of another cluster.
             _ => return Ok(()),
         };
         self.registry = registry;
@@ -267,11 +329,14 @@ impl<F: Files> Engine<F> {
             ..Changed::default()
         };
         self.announce(changed, events);
-        // Any of the slots that were skipped may hold one of these. A second
-        // copy could still be decided, and its outcome would not be the
-        // first.
-        for id in self.errands.take() {
-            self.give_up(&id, events);
+        // Any of the slots that were skipped may hold one of these. If the
+        // state knows of none, a copy that comes later is the first.
+        for (id, payload) in self.errands.all() {
+            match self.fate(&payload) {
+                Fate::Open => {}
+                Fate::Settled(settled) => self.conclude(&id, Some(settled), events),
+                Fate::Lost => self.conclude(&id, None, events),
+            }
         }
         // An older snapshot of this node has nothing left to replace.
         self.snapshot = None;
@@ -288,12 +353,40 @@ impl<F: Files> Engine<F> {
         }
     }
 
-    /// Ends a proposal of this node whose fate it cannot find out.
-    pub(super) fn give_up(&mut self, id: &ProposalId, events: &mut Vec<RegistryEvent>) {
+    /// Whether `other`, which is to end at `through`, is a later state of
+    /// this registry.
+    fn can_follow(&self, other: &Registry, through: Slot) -> bool {
+        let (Some(own), Some(view)) = (self.registry.view(), other.view()) else {
+            return false;
+        };
+        other.applied() == Some(through)
+            && view.cluster.cluster_id == own.cluster.cluster_id
+            && view.active_generation() == own.active_generation()
+    }
+
+    /// What the state tells of a proposal whose slot this node did not see.
+    pub(super) fn fate(&self, payload: &Bytes) -> Fate {
+        let proposal = decode_proposal(self.registry.next_slot(), payload);
+        proposal.map_or(Fate::Lost, |proposal| self.registry.fate(&proposal))
+    }
+
+    /// Ends a proposal of this node with what became of it, or with `None`
+    /// if that cannot be found out.
+    pub(super) fn conclude(
+        &mut self,
+        id: &ProposalId,
+        settled: Option<Settled>,
+        events: &mut Vec<RegistryEvent>,
+    ) {
         self.errands.remove(id);
-        if let Some(open) = self.open.remove(id) {
-            events.push(RegistryEvent::Unknown {
-                request: open.request,
+        if let Some(Open { request, .. }) = self.open.remove(id) {
+            events.push(match settled {
+                Some(Settled { slot, outcomes }) => RegistryEvent::Completed {
+                    request,
+                    slot,
+                    outcomes,
+                },
+                None => RegistryEvent::Unknown { request },
             });
         }
     }
@@ -333,18 +426,54 @@ impl<F: Files> Engine<F> {
     }
 }
 
-/// The node whose boot `proposal` asks for, if an earlier process of it may
-/// still run.
-fn booting<'a>(
+/// The node that `proposal` boots and the boot that it replaces, if the
+/// process of that may still run.
+fn replaced<'a>(
     proposal: &Proposal,
     view: &'a RegistryView,
-) -> Result<Option<(NodeId, &'a NodeView)>, RelayRefusal> {
-    let [Command::Boot { node, .. }] = proposal.commands.as_slice() else {
+) -> Result<Option<(&'a NodeView, Slot)>, RelayRefusal> {
+    let [
+        Command::Boot {
+            node,
+            expected_prev,
+            ..
+        },
+    ] = proposal.commands.as_slice()
+    else {
         return Ok(None);
     };
     // A node that was admitted just now can be unknown here for a moment.
-    let state = view.nodes.get(node).ok_or(RelayRefusal::Busy)?;
-    Ok(state.boot.map(|_| (*node, state)))
+    let node = view.nodes.get(node).ok_or(RelayRefusal::Busy)?;
+    match node.boot.cmp(expected_prev) {
+        // The sender has read more of the log. Until this voter has, it
+        // does not know whom to look for.
+        Ordering::Less => Err(RelayRefusal::Busy),
+        Ordering::Equal => Ok(node.boot.map(|boot| (node, boot))),
+        // It replaces nobody any more: it is a copy of the current boot or
+        // is rejected.
+        Ordering::Greater => Ok(None),
+    }
+}
+
+/// Whether `message` may arrive on the link of `origin`. A node sends what
+/// it asks for and reports on links that it dialed, and an answer comes back
+/// on the same one.
+fn belongs(origin: &Origin, message: &RegistryMessage) -> bool {
+    let (class, dialed) = match message {
+        RegistryMessage::Relay { .. }
+        | RegistryMessage::Heartbeat(_)
+        | RegistryMessage::Probe(_) => (LinkClass::Control, false),
+        RegistryMessage::Relayed { .. }
+        | RegistryMessage::HeartbeatSeen(_)
+        | RegistryMessage::ProbeSeen(_) => (LinkClass::Control, true),
+        RegistryMessage::SnapshotRead { .. } => (LinkClass::Bulk, false),
+        RegistryMessage::SnapshotPart { .. } | RegistryMessage::SnapshotGone { .. } => {
+            (LinkClass::Bulk, true)
+        }
+        // Its class depends on what is inside.
+        RegistryMessage::Consensus(_) => (origin.class, false),
+    };
+    (origin.class, origin.dialed) == (class, dialed)
 }
 
 pub(super) fn latest(registry: &Registry, replica: &quepaxa::Replica) -> Option<Snapshot> {

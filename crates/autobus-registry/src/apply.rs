@@ -14,11 +14,12 @@ use autobus_core::id::{
 };
 use autobus_core::registry::{
     Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, NodeState, Outcome, Phase,
-    Rejected, Settings,
+    Proposal, Rejected, Settings,
 };
 
 use crate::admission::{Candidate, TokenRequest};
 use crate::placement::{Vacancy, can_place, place};
+use crate::record::{Fate, Record, Settled};
 use crate::state::{
     Boot, Chain, Clock, Cluster, EpochState, MAX_WEIGHT, MemberState, Node, Shard, State,
 };
@@ -53,20 +54,52 @@ pub(crate) struct Changes {
     pub ticked: bool,
 }
 
-/// Applies one command of a proposal encoded at `version` and sent by
-/// `from`.
-pub(crate) fn apply(
+/// Applies `proposal`, unless that has happened before. Returns `None` if
+/// its name can no longer be used, and then it does nothing.
+pub(crate) fn settle(
     state: &mut Option<State>,
     slot: Slot,
-    version: u32,
-    from: Option<Incarnation>,
+    proposal: &Proposal,
+    changes: &mut Changes,
+) -> Option<Settled> {
+    // Only the current boot of a node has a record. The proposals of any
+    // other are rejected whenever they come.
+    let sender = |state: &State| Some(state.booted(proposal.from?)?.record.fate(proposal));
+    let fate = state.as_ref().and_then(sender);
+    match fate {
+        Some(Fate::Settled(settled)) => return Some(settled),
+        Some(Fate::Lost) => return None,
+        Some(Fate::Open) | None => {}
+    }
+    let commands = proposal.commands.iter();
+    let settled = Settled {
+        slot,
+        outcomes: commands
+            .map(|command| apply(state, slot, proposal, command, changes))
+            .collect(),
+    };
+    if fate.is_some()
+        && let (Some(state), Some(from)) = (state, proposal.from)
+        && let Some(node) = state.nodes.get_mut(&from.node)
+    {
+        node.record.settle(proposal, settled.clone());
+    }
+    Some(settled)
+}
+
+/// Applies one command of `proposal`.
+fn apply(
+    state: &mut Option<State>,
+    slot: Slot,
+    proposal: &Proposal,
     command: &Command,
     changes: &mut Changes,
 ) -> Outcome {
+    let from = proposal.from;
     let state = match (state, command) {
         (Some(_), Command::Bootstrap(_)) => return Err(Rejected::AlreadyBootstrapped),
         (empty @ None, Command::Bootstrap(request)) => {
-            let created = bootstrap(version, request)?;
+            let created = bootstrap(proposal.version, request)?;
             changes.cluster = true;
             changes.keys = true;
             changes.nodes.extend(created.nodes.keys());
@@ -87,7 +120,8 @@ pub(crate) fn apply(
         state.require_current(from)?;
     }
     // A booting process has no incarnation yet. Its request is checked
-    // against the boot the registry holds instead.
+    // against the boot the registry holds instead. It stands alone, because
+    // whether the old process still runs is asked for one boot at a time.
     if let Command::Boot {
         generation,
         node,
@@ -97,6 +131,9 @@ pub(crate) fn apply(
         max_cluster_version,
     } = command
     {
+        if from.is_some() || proposal.commands.len() > 1 {
+            return Err(Rejected::NotPermitted);
+        }
         if *generation != state.generation() {
             return Err(Rejected::Invalid);
         }
@@ -170,14 +207,14 @@ pub(crate) fn apply(
             by,
             token,
             secret_sha256,
-            ttl_ms,
+            expires_ms,
             uses,
             roles,
         } => {
             let request = TokenRequest {
                 by: *by,
                 secret_sha256: *secret_sha256,
-                ttl_ms: *ttl_ms,
+                expires_ms: *expires_ms,
                 uses: *uses,
                 roles: *roles,
             };
@@ -185,12 +222,18 @@ pub(crate) fn apply(
         }
         Command::Admit {
             token,
+            secret_sha256,
             key,
             url,
             zone,
             roles,
             weight,
         } => {
+            // Its refusal must not be taken for one of the candidate.
+            let seed = state.nodes.get(&from.node);
+            if !seed.is_some_and(Node::is_ready) {
+                return Err(Rejected::NotReady { node: from.node });
+            }
             let candidate = Candidate {
                 key: *key,
                 url,
@@ -198,12 +241,11 @@ pub(crate) fn apply(
                 roles: *roles,
                 weight: *weight,
             };
-            state.admit(*token, candidate, changes)
+            state.admit(*token, secret_sha256, candidate, changes)
         }
         // The schema has these and this binary has no rules for them.
-        Command::Suspect { .. } | Command::Unsuspect { .. } | Command::Promote { .. } => {
-            Err(Rejected::Invalid)
-        }
+        Command::Suspect { .. } | Command::Unsuspect { .. } => Err(Rejected::Invalid),
+        Command::Promote { by, expect, nodes } => state.promote(slot, by, expect, nodes, changes),
     }
 }
 
@@ -265,6 +307,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
         up: false,
         boot: None,
         used_nonces: BTreeSet::new(),
+        record: Record::default(),
     };
     Ok(State {
         cluster: Cluster {
@@ -276,6 +319,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
             max_dedup_window_ms: request.max_dedup_window_ms,
             settings: request.settings.clone(),
             voters: vec![FIRST_REPLICA],
+            change: None,
         },
         clock: Clock::default(),
         nodes: BTreeMap::from([(FIRST_NODE, node)]),
@@ -415,6 +459,7 @@ impl State {
         }
         let replaced = node.boot.replace(boot);
         node.used_nonces.extend(replaced.map(|boot| boot.nonce));
+        node.record = Record::default();
         node.up = true;
         changes.nodes.insert(id);
         self.supersede_node(slot, id, changes);

@@ -22,6 +22,7 @@ mod log;
 mod machine;
 mod peer;
 mod placement;
+mod record;
 mod recovery;
 mod relay;
 mod state;
@@ -32,8 +33,9 @@ mod tests;
 mod tick;
 mod transfer;
 mod view;
+mod voters;
 
-pub use admission::token_hash;
+pub use admission::{Admitted, token_hash};
 pub use client::LocalRegistry;
 pub use consensus::genesis;
 pub use log::OpenError;
@@ -41,6 +43,7 @@ pub use machine::{
     ApplyError, Entry, Registry, SlotEntries, SnapshotError, StateDigest, decode_proposal,
 };
 pub use peer::{Inbox, Outbox};
+pub use record::Settled;
 pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{Network, TestNode, Weather};
