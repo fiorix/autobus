@@ -1944,7 +1944,11 @@ where
                                         "message not allowed before peer boot".into(),
                                     );
                                 }
-                                pending_event = Some(PeerEvent::Message { origin, message });
+                                pending_event = Some(PeerEvent::Message {
+                                    origin,
+                                    message,
+                                    arrived: std::time::Instant::now(),
+                                });
                             }
                             Ok(DecodedFrame::Partial) => {}
                             Ok(DecodedFrame::Ping(seq)) => {

@@ -171,7 +171,10 @@ async fn wait_for_message(
 ) -> (Origin, PeerMessage) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
-            if let PeerEvent::Message { origin, message } = ev {
+            if let PeerEvent::Message {
+                origin, message, ..
+            } = ev
+            {
                 return (origin, message);
             }
         }

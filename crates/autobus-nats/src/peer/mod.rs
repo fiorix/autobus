@@ -288,6 +288,9 @@ pub enum PeerEvent {
         origin: Origin,
         /// The decoded core peer message.
         message: PeerMessage,
+        /// Monotonic arrival time captured right after the message's final
+        /// frame was decoded, before waiting for space in the receiver queue.
+        arrived: std::time::Instant,
     },
     /// An unadmitted node proved ownership of `key` on `/_autobus/peer` and
     /// asked to join the cluster. Delivered on [`PeerReceivers::control`];

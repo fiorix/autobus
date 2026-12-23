@@ -177,7 +177,10 @@ async fn wait_for_message(
 ) -> (Origin, PeerMessage) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
-            if let PeerEvent::Message { origin, message } = ev {
+            if let PeerEvent::Message {
+                origin, message, ..
+            } = ev
+            {
                 return (origin, message);
             }
         }
@@ -1681,4 +1684,148 @@ async fn limits_wire_abuse_byte_bound_keepalive_backpressure_and_server_shutdown
         stalled_acceptor.await.expect("acceptor stopped");
         n1.stop().await;
     }
+}
+
+/// A message held back by a full event queue reports an `arrived` timestamp
+/// captured when its final frame was decoded, older than the moment the
+/// consumer takes it from the receiver.
+#[tokio::test]
+async fn peer_message_arrived_timestamp_precedes_take_when_held_by_full_event_queue() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("b1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("b2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("a1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("a2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(6))),
+    );
+    let view = build_view(Slot(10), nodes);
+
+    let n1 = spawn_node(
+        l1,
+        PeerConfig::new(
+            s1,
+            Arc::clone(&view),
+            PeerId {
+                node: NodeId(1),
+                boot: Some(Slot(5)),
+            },
+        ),
+    )
+    .await;
+    let mut cfg2 = PeerConfig::new(
+        s2,
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        },
+    );
+    cfg2.limits.event_channel_capacity = 1;
+    let mut n2 = spawn_node(l2, cfg2).await;
+
+    // Wait for both Data links to report Up on node 2 so no late Up event can
+    // occupy node 2's 1-slot data receiver while m1/m2 are in flight.
+    let mut n1_rx_data = n1.rx.data;
+    let _ = wait_for_up(&mut n1_rx_data, NodeId(2), true).await;
+    let mut saw_n2_dialed = false;
+    let mut saw_n2_accepted = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_n2_dialed || !saw_n2_accepted {
+            if let Some(PeerEvent::Up { origin }) = n2.rx.data.recv().await
+                && origin.peer.node == NodeId(1)
+            {
+                if origin.dialed {
+                    saw_n2_dialed = true;
+                } else {
+                    saw_n2_accepted = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("both data links up on n2");
+
+    // Send m1 (fills the 1-slot channel) and m2 (chunked >1 MiB message decoded
+    // and then held back in pending_event waiting for room in rx.data).
+    let m1 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 });
+    let m2 = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![
+        0x5a;
+        1_100_000
+    ])));
+    n1.peers
+        .try_send(NodeId(2), LinkClass::Data, m1.clone())
+        .expect("send m1");
+    n1.peers
+        .try_send(NodeId(2), LinkClass::Data, m2.clone())
+        .expect("send m2");
+
+    // Hold the consumer back so m2 waits in the link task after decoding its
+    // final chunk.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let before_take = std::time::Instant::now();
+
+    let (got1, arrived1) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = n2.rx.data.recv().await {
+            if let PeerEvent::Message {
+                message, arrived, ..
+            } = ev
+            {
+                return (message, arrived);
+            }
+        }
+        panic!("rx closed before m1");
+    })
+    .await
+    .expect("m1");
+    assert_eq!(got1, m1);
+
+    let (got2, arrived2) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = n2.rx.data.recv().await {
+            if let PeerEvent::Message {
+                message, arrived, ..
+            } = ev
+            {
+                return (message, arrived);
+            }
+        }
+        panic!("rx closed before m2");
+    })
+    .await
+    .expect("m2");
+    assert_eq!(got2, m2);
+
+    assert!(
+        arrived1 <= arrived2,
+        "arrival timestamps must be monotonic across ordered messages"
+    );
+    assert!(
+        arrived2 < before_take,
+        "held-back message must carry an arrival timestamp older than when it was taken"
+    );
+    assert!(
+        before_take.duration_since(arrived2) >= Duration::from_millis(40),
+        "held-back arrival age {:?} should reflect queue wait",
+        before_take.duration_since(arrived2)
+    );
+
+    n1.peers.shutdown();
+    n1.ingress.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), n1.peer_task)
+        .await
+        .expect("n1 peer stop")
+        .expect("n1 peer clean");
+    tokio::time::timeout(Duration::from_secs(3), n1.server_task)
+        .await
+        .expect("n1 srv stop")
+        .expect("n1 srv clean");
+    n2.stop().await;
 }
