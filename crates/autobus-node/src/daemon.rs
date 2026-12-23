@@ -1279,6 +1279,7 @@ pub async fn run(
     };
     let (core, edge) = match ended {
         Ended::Asked => {
+            notify(Notice::Stopping);
             // When the voters that stay up are no majority, nothing can
             // be decided until enough of them run again. Without a view
             // nothing is known of that, and nothing is said.
@@ -1393,6 +1394,9 @@ async fn closed_within(wait: Duration, close: impl FnOnce() + Send + 'static) ->
 pub enum Notice {
     /// The client edge is bound to this address.
     Listening(SocketAddr),
+    /// A stop was asked for. The node lets its clients go, hands over
+    /// what it leads and then ends.
+    Stopping,
     /// A stop was asked for, and without this node the voters that are
     /// up are no majority.
     StoppingMajority,

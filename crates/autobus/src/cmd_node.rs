@@ -320,6 +320,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
     };
     let notify = |notice| match notice {
         Notice::Listening(addr) => eprintln!("autobus: listening on {addr}"),
+        Notice::Stopping => eprintln!("autobus: stopping"),
         Notice::StoppingMajority => eprintln!(
             "autobus: this stop leaves the registry without a majority of its voters: \
              nothing can be decided until enough of them run again"
@@ -350,7 +351,10 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
     };
     match daemon::run(options, signals.received(), notify).await {
-        Ok(()) => EXIT_OK,
+        Ok(()) => {
+            eprintln!("autobus: stopped");
+            EXIT_OK
+        }
         // Nothing was opened: the request itself was at fault.
         Err(error) if error.is_usage() => {
             eprintln!("autobus: run: {error}");
