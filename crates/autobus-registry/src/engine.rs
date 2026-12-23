@@ -13,7 +13,7 @@ use autobus_core::time::MonoTime;
 use crate::consensus::{Action, Consensus, Entry, SingleVoter};
 use crate::files::Files;
 use crate::log::{Log, OpenError};
-use crate::machine::{ApplyError, Registry, SnapshotError, decode_proposal};
+use crate::machine::{Registry, SnapshotError, decode_proposal};
 
 /// What a client asks of the engine.
 #[derive(Debug)]
@@ -49,44 +49,46 @@ impl<F: Files> Engine<SingleVoter, F> {
         let mut registry = Registry::new();
         let entry = registry
             .apply(Slot(0), &proposal)
-            .map_err(|error| match error {
-                ApplyError::Unsupported { needed } => OpenError::Unsupported { needed },
-                _ => OpenError::Corrupt("slot 0 does not apply"),
-            })?;
+            .map_err(|error| refusal(error.halts(Slot(0))))?;
         if let Some(Err(rejected)) = entry.outcomes.into_iter().next() {
             return Err(OpenError::Rejected(rejected));
         }
         let record = SingleVoter::first_record(proposal.to_bytes());
-        let log = Log::create(files, &record)?;
-        Ok(Self::new(registry, log))
+        let mut engine = Self::new(registry, Log::create(files, &record)?);
+        // With a snapshot next to it, a log that goes missing later can be
+        // told from one that was never finished.
+        engine.compact()?;
+        Ok(engine)
     }
 
     /// Opens a registry and applies what its log holds.
     pub fn open(files: F) -> Result<Self, OpenError> {
         let (log, contents) = Log::open(files)?;
-        let registry = match &contents.snapshot {
+        let mut registry = match &contents.snapshot {
             Some(snapshot) => Registry::from_snapshot(snapshot).map_err(|error| match error {
                 SnapshotError::Unsupported { needed } => OpenError::Unsupported { needed },
                 _ => OpenError::Corrupt("the snapshot does not decode"),
             })?,
             None => Registry::new(),
         };
-        if registry.applied() < contents.after {
-            return Err(OpenError::Corrupt("the snapshot is older than the log"));
+        let mut consensus =
+            SingleVoter::restore(contents.after, registry.next_slot(), &contents.records)
+                .ok_or(OpenError::Corrupt("the log does not continue the snapshot"))?;
+        let commits = std::iter::from_fn(|| consensus.poll()).filter_map(|action| match action {
+            Action::Commit { slot, entries } => {
+                let proposals = entries.iter().map(|e| decode_proposal(slot, &e.payload));
+                Some(proposals.collect::<Result<_, _>>().map(|p| (slot, p)))
+            }
+            _ => None,
+        });
+        registry.replay(commits).map_err(refusal)?;
+        if registry.view().is_none() {
+            return Err(OpenError::Corrupt("the log has no cluster"));
         }
-        let consensus = SingleVoter::restore(registry.next_slot(), &contents.records)
-            .ok_or(OpenError::Corrupt("the log does not continue the snapshot"))?;
         let mut engine = Self {
             consensus,
             ..Self::new(registry, log)
         };
-        engine.run(&mut Vec::new()).map_err(|halt| match halt {
-            HaltReason::UnsupportedVersion { needed } => OpenError::Unsupported { needed },
-            _ => OpenError::Corrupt("a log entry does not decode"),
-        })?;
-        if engine.registry.view().is_none() {
-            return Err(OpenError::Corrupt("the log has no cluster"));
-        }
         engine.compact()?;
         Ok(engine)
     }
@@ -130,13 +132,13 @@ impl<C: Consensus, F: Files> Engine<C, F> {
     }
 
     /// Carries out everything queued. After an error the engine must not be
-    /// used again, and `events` says what became of every open request.
+    /// used again. `events` then names every request that may have been
+    /// decided. All others that got no answer never will be.
     pub fn run(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), HaltReason> {
         let result = self.advance(events);
-        if let Err(reason) = result {
+        if result.is_err() {
             self.consensus.storage_failed();
             self.give_up(events);
-            events.push(RegistryEvent::Halted(reason));
         }
         result
     }
@@ -166,7 +168,7 @@ impl<C: Consensus, F: Files> Engine<C, F> {
                         });
                     }
                 }
-                Action::Dropped { .. } => {}
+                Action::Dropped { id, may_commit } => events.push(dropped(id, may_commit)),
             }
         }
         Ok(())
@@ -216,15 +218,10 @@ impl<C: Consensus, F: Files> Engine<C, F> {
         Ok(())
     }
 
-    /// Reports the fate of every request that will not complete.
     fn give_up(&mut self, events: &mut Vec<RegistryEvent>) {
         while let Some(action) = self.consensus.poll() {
             match action {
-                Action::Dropped {
-                    id,
-                    may_commit: false,
-                } => events.push(refused(id)),
-                Action::Dropped { id, .. } => events.push(RegistryEvent::Unknown { request: id }),
+                Action::Dropped { id, may_commit } => events.push(dropped(id, may_commit)),
                 Action::Commit { entries, .. } => {
                     let open = entries.into_iter().filter_map(|entry| entry.id);
                     events.extend(open.map(|request| RegistryEvent::Unknown { request }));
@@ -232,8 +229,6 @@ impl<C: Consensus, F: Files> Engine<C, F> {
                 Action::Persist(_) | Action::ReadReady { .. } => {}
             }
         }
-        let barriers = std::mem::take(&mut self.barriers);
-        events.extend(barriers.into_keys().map(refused));
     }
 
     fn compact(&mut self) -> std::io::Result<()> {
@@ -244,10 +239,21 @@ impl<C: Consensus, F: Files> Engine<C, F> {
     }
 }
 
-/// The answer to a request that a halted registry did not start.
-pub(crate) fn refused(request: RequestId) -> RegistryEvent {
-    RegistryEvent::Refused {
-        request,
-        reason: SubmitError::Halted,
+fn dropped(request: RequestId, may_commit: bool) -> RegistryEvent {
+    if may_commit {
+        RegistryEvent::Unknown { request }
+    } else {
+        RegistryEvent::Refused {
+            request,
+            reason: SubmitError::Halted,
+        }
+    }
+}
+
+/// Why a registry that would halt at once does not open.
+fn refusal(halt: HaltReason) -> OpenError {
+    match halt {
+        HaltReason::UnsupportedVersion { needed } => OpenError::Unsupported { needed },
+        _ => OpenError::Corrupt("a log entry does not decode"),
     }
 }

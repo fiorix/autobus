@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use autobus_core::codec::Encode;
@@ -10,7 +10,7 @@ use autobus_core::registry::{HaltReason, RegistryEvent, RequestId};
 
 use super::*;
 use crate::OpenError;
-use crate::consensus::SingleVoter;
+use crate::consensus::{Action, Consensus, SingleVoter};
 use crate::engine::{Engine, Request};
 use crate::files::Files;
 
@@ -23,7 +23,7 @@ enum Unsynced {
     Kept,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Inode {
     live: Vec<u8>,
     durable: Vec<u8>,
@@ -32,7 +32,7 @@ struct Inode {
     poisoned: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Disk {
     inodes: Vec<Inode>,
     names: BTreeMap<&'static str, usize>,
@@ -56,17 +56,39 @@ impl Disk {
     }
 
     fn after_power_cut(&self, unsynced: Unsynced, names_survive: bool) -> Self {
-        let inodes = self.inodes.iter().map(|inode| {
-            let mut content = inode.durable.clone();
-            if inode.live.starts_with(&content) {
-                let rest = &inode.live[content.len()..];
-                match unsynced {
-                    Unsynced::Lost => {}
-                    Unsynced::Half => content.extend_from_slice(&rest[..rest.len() / 2]),
-                    Unsynced::Zeroed => content.extend(rest.iter().map(|_| 0)),
-                    Unsynced::Kept => content.extend_from_slice(rest),
-                }
+        let disk = self.clone().without_orphans();
+        let inodes = disk.inodes.iter().map(|inode| {
+            let (old, new) = (&inode.durable, &inode.live);
+            if old == new {
+                return Inode {
+                    poisoned: false,
+                    ..inode.clone()
+                };
             }
+            let changed = |at: &usize| old.get(*at) != Some(&new[*at]);
+            let changed: Vec<usize> = (0..new.len()).filter(changed).collect();
+            let content = match unsynced {
+                Unsynced::Lost => old.clone(),
+                Unsynced::Kept => new.clone(),
+                Unsynced::Zeroed => {
+                    let mut content = new.clone();
+                    for at in changed {
+                        content[at] = 0;
+                    }
+                    content
+                }
+                Unsynced::Half => {
+                    let mut content = old.clone();
+                    for at in &changed[..changed.len() / 2] {
+                        if let Some(byte) = content.get_mut(*at) {
+                            *byte = new[*at];
+                        } else {
+                            content.push(new[*at]);
+                        }
+                    }
+                    content
+                }
+            };
             Inode {
                 live: content.clone(),
                 durable: content,
@@ -74,17 +96,43 @@ impl Disk {
             }
         });
         let names = if names_survive {
-            self.names.clone()
+            disk.names.clone()
         } else {
-            self.durable_names.clone()
+            disk.durable_names.clone()
         };
-        Self {
+        let disk = Self {
             inodes: inodes.collect(),
             durable_names: names.clone(),
             names,
             operations: 0,
             fail_at: None,
+        };
+        disk.without_orphans()
+    }
+
+    /// Drops the content no name leads to, so that disks that look the same
+    /// are equal.
+    fn without_orphans(self) -> Self {
+        let mut disk = Self {
+            inodes: Vec::new(),
+            names: BTreeMap::new(),
+            durable_names: BTreeMap::new(),
+            ..self
+        };
+        let mut moved = BTreeMap::new();
+        for (old, new) in [
+            (&self.names, &mut disk.names),
+            (&self.durable_names, &mut disk.durable_names),
+        ] {
+            for (name, index) in old {
+                let to = *moved.entry(*index).or_insert_with(|| {
+                    disk.inodes.push(self.inodes[*index].clone());
+                    disk.inodes.len() - 1
+                });
+                new.insert(*name, to);
+            }
         }
+        disk
     }
 
     fn after_restart(&self) -> Self {
@@ -93,12 +141,14 @@ impl Disk {
             fail_at: None,
             ..self.clone()
         }
+        .without_orphans()
     }
 
     fn file(&self, name: &str) -> &[u8] {
         &self.inodes[self.names[name]].live
     }
 
+    /// `self`, all of it synced, with other content in one file.
     fn with_file(&self, name: &str, content: &[u8]) -> Self {
         let mut disk = self.after_power_cut(Unsynced::Kept, true);
         let index = disk.names[name];
@@ -110,7 +160,38 @@ impl Disk {
 
 /// A disk that outlives the registry on it. While paused, a sync blocks.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Memory(Arc<(Mutex<Disk>, Mutex<bool>, Condvar)>);
+pub(super) struct Memory(Arc<(Mutex<Disk>, Gate, AtomicBool)>);
+
+#[derive(Debug, Default)]
+struct Gate {
+    /// Whether it is closed, and how many wait at it.
+    state: Mutex<(bool, usize)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn close(&self, closed: bool) {
+        self.state.lock().expect("gate").0 = closed;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().expect("gate");
+        state.1 += 1;
+        self.changed.notify_all();
+        while state.0 {
+            state = self.changed.wait(state).expect("gate");
+        }
+        state.1 -= 1;
+    }
+
+    fn wait_for_someone(&self) {
+        let mut state = self.state.lock().expect("gate");
+        while state.1 == 0 {
+            state = self.changed.wait(state).expect("gate");
+        }
+    }
+}
 
 impl Memory {
     fn new(disk: Disk) -> Self {
@@ -124,8 +205,17 @@ impl Memory {
     }
 
     pub fn pause(&self, paused: bool) {
-        *self.0.1.lock().expect("gate") = paused;
-        self.0.2.notify_all();
+        self.0.1.close(paused);
+    }
+
+    /// Returns once a sync waits for the pause to end.
+    pub fn wait_until_hanging(&self) {
+        self.0.1.wait_for_someone();
+    }
+
+    /// Makes every later sync panic.
+    pub fn panic_on_sync(&self) {
+        self.0.2.store(true, Ordering::SeqCst);
     }
 
     pub fn fail_next(&self) {
@@ -149,7 +239,8 @@ impl Files for Memory {
         Ok(self.disk().inode(name).ok().map(|inode| inode.live.clone()))
     }
 
-    fn create(&mut self, name: &'static str, bytes: &[u8]) -> io::Result<()> {
+    fn create(&mut self, name: &'static str, parts: &[&[u8]]) -> io::Result<()> {
+        let bytes = parts.concat();
         let mut disk = self.disk();
         let fails = disk.fails();
         let written = if fails { bytes.len() / 2 } else { bytes.len() };
@@ -170,12 +261,18 @@ impl Files for Memory {
         if fails { Err(failure()) } else { Ok(()) }
     }
 
+    fn write_at(&mut self, name: &'static str, at: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut disk = self.disk();
+        let fails = disk.fails();
+        let written = if fails { bytes.len() / 2 } else { bytes.len() };
+        let live = &mut disk.inode(name)?.live;
+        live[at as usize..][..written].copy_from_slice(&bytes[..written]);
+        if fails { Err(failure()) } else { Ok(()) }
+    }
+
     fn sync(&mut self, name: &'static str) -> io::Result<()> {
-        let mut paused = self.0.1.lock().expect("gate");
-        while *paused {
-            paused = self.0.2.wait(paused).expect("gate");
-        }
-        drop(paused);
+        self.0.1.wait();
+        assert!(!self.0.2.load(Ordering::SeqCst), "injected panic");
         let mut disk = self.disk();
         let fails = disk.fails();
         let inode = disk.inode(name)?;
@@ -277,10 +374,6 @@ fn continue_run(engine: &mut MemoryEngine, payloads: &[Vec<u8>]) -> (Option<u64>
         }
         if result.is_err() {
             assert_eq!(result, Err(HaltReason::Storage));
-            assert!(matches!(
-                events.last(),
-                Some(RegistryEvent::Halted(HaltReason::Storage))
-            ));
             let unknown = events
                 .iter()
                 .any(|event| matches!(event, RegistryEvent::Unknown { .. }));
@@ -289,7 +382,8 @@ fn continue_run(engine: &mut MemoryEngine, payloads: &[Vec<u8>]) -> (Option<u64>
     }
 }
 
-/// Every disk that can be found after the registry on `disk` stopped.
+/// Every distinct disk that can be found after the registry on `disk`
+/// stopped.
 fn aftermaths(disk: &Disk) -> Vec<(String, Disk)> {
     let mut all = vec![("process restart".to_owned(), disk.after_restart())];
     for unsynced in [
@@ -299,10 +393,10 @@ fn aftermaths(disk: &Disk) -> Vec<(String, Disk)> {
         Unsynced::Kept,
     ] {
         for names in [false, true] {
-            all.push((
-                format!("{unsynced:?}, names {names}"),
-                disk.after_power_cut(unsynced, names),
-            ));
+            let disk = disk.after_power_cut(unsynced, names);
+            if all.iter().all(|(_, other)| *other != disk) {
+                all.push((format!("{unsynced:?}, names {names}"), disk));
+            }
         }
     }
     all
@@ -335,8 +429,8 @@ fn no_failed_operation_loses_an_acknowledged_slot() {
     let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
     assert_eq!(continue_run(&mut engine, &payloads), (Some(last), false));
     let operations = memory.disk().operations;
-    // Create, eleven appends, and two compactions.
-    assert_eq!(operations, 4 + 11 * 2 + 2 * 8);
+    // Create, eleven slots, and two compactions.
+    assert_eq!(operations, 20 + 11 * 4 + 2 * 12);
 
     // Each operation is a run of its own, so spread them over threads.
     let next = AtomicUsize::new(0);
@@ -352,7 +446,11 @@ fn no_failed_operation_loses_an_acknowledged_slot() {
         let joined = workers.into_iter().map(|worker| worker.join());
         joined.map(|fates| fates.expect("no worker failed")).sum()
     });
-    assert_eq!(unknown_fates, 11 * 2, "every append and its sync");
+    assert_eq!(
+        unknown_fates,
+        11 * 4,
+        "whatever fails before the boundary is synced"
+    );
 }
 
 /// Fails one operation of the run and checks every way to come back from
@@ -390,7 +488,7 @@ fn fail_one(fail_at: usize, payloads: &[Vec<u8>], snapshots: &[Vec<u8>]) -> bool
         assert!(engine.registry().snapshot() == snapshots[payloads.len()]);
 
         // Opening writes too, and may fail at any point itself.
-        for fail_at in 0..8 {
+        for fail_at in 0..12 {
             let memory = Memory::new(disk.clone());
             memory.disk().fail_at = Some(fail_at);
             assert!(matches!(
@@ -406,20 +504,37 @@ fn fail_one(fail_at: usize, payloads: &[Vec<u8>], snapshots: &[Vec<u8>]) -> bool
     unknown
 }
 
-/// A disk with a snapshot and a log of three records, and the snapshots of
-/// the slots they reach.
+/// A disk with a snapshot and a log of three acknowledged records, and the
+/// snapshots of the slots they reach.
 fn three_records() -> (Disk, Vec<Vec<u8>>) {
     let payloads = payloads();
     let snapshots = snapshots(&payloads);
     let memory = Memory::default();
     let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
-    // Slot 0 is written with the log itself, so the log is replaced after
-    // slots 4 and 8.
-    continue_run(&mut engine, &payloads);
-    let disk = memory.disk().clone();
+    // The log is replaced after slots 4 and 8.
+    assert_eq!(continue_run(&mut engine, &payloads), (Some(11), false));
+    let disk = memory.disk().after_power_cut(Unsynced::Lost, false);
     (disk, snapshots[8..].to_vec())
 }
 
+/// The same, but the boundary never moved behind the last record, so that
+/// one was not acknowledged.
+fn three_records_two_acknowledged() -> (Disk, Vec<Vec<u8>>) {
+    let payloads = payloads();
+    let snapshots = snapshots(&payloads);
+    let memory = Memory::default();
+    let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
+    continue_run(&mut engine, &payloads[..10]);
+    {
+        let mut disk = memory.disk();
+        disk.fail_at = Some(disk.operations + 2);
+    }
+    assert_eq!(continue_run(&mut engine, &payloads), (None, true));
+    let disk = memory.disk().after_power_cut(Unsynced::Lost, true);
+    (disk, snapshots[8..].to_vec())
+}
+
+/// Where each frame of `log` ends.
 fn frame_ends(log: &[u8]) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut at = 0;
@@ -431,96 +546,218 @@ fn frame_ends(log: &[u8]) -> Vec<usize> {
     ends
 }
 
+fn refused(disk: Disk, what: &str) {
+    let memory = Memory::new(disk);
+    let opened = Engine::open(memory.clone());
+    assert!(matches!(opened, Err(OpenError::Corrupt(_))), "{what}");
+    assert_eq!(memory.disk().operations, 0, "{what}: something was written");
+}
+
+fn opens(disk: Disk, snapshot: &[u8], what: &str) {
+    let engine = Engine::open(Memory::new(disk)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(engine.registry().snapshot() == snapshot, "{what}");
+}
+
 #[test]
-fn a_log_cut_at_any_byte_opens_at_the_last_whole_record() {
+fn damage_to_any_acknowledged_record_is_refused() {
     let (disk, snapshots) = three_records();
+    opens(disk.after_restart(), &snapshots[3], "undamaged");
     let log = disk.file("log").to_vec();
+    for index in 0..log.len() {
+        refused(disk.with_file("log", &log[..index]), "a cut");
+        for flip in [0x01, 0x80, 0xff] {
+            let mut damaged = log.clone();
+            damaged[index] ^= flip;
+            refused(disk.with_file("log", &damaged), "a flipped bit");
+        }
+    }
+    // Every frame below is whole, but not in its place.
     let ends = frame_ends(&log);
     assert_eq!(ends.len(), 4, "a header and three records");
-    for cut in 0..log.len() {
-        let opened = Engine::open(Memory::new(disk.with_file("log", &log[..cut])));
-        if cut < ends[0] {
-            assert!(matches!(opened, Err(OpenError::Corrupt(_))), "cut at {cut}");
-            continue;
+    let frames = [
+        &log[..ends[0]],
+        &log[ends[0]..ends[1]],
+        &log[ends[1]..ends[2]],
+    ];
+    let [header, first, second] = frames;
+    for (what, frames) in [
+        ("a missing record", vec![header, second]),
+        ("a repeated record", vec![header, first, second, second]),
+        ("swapped records", vec![header, second, first]),
+    ] {
+        refused(disk.with_file("log", &frames.concat()), what);
+    }
+    let mut longer = log;
+    longer.push(0);
+    opens(
+        disk.with_file("log", &longer),
+        &snapshots[3],
+        "a torn append",
+    );
+    longer.resize(longer.len() + (1 << 20) + 12, 0);
+    refused(disk.with_file("log", &longer), "more than one append");
+}
+
+#[test]
+fn an_interrupted_append_is_discarded() {
+    let (disk, snapshots) = three_records_two_acknowledged();
+    let log = disk.file("log").to_vec();
+    let ends = frame_ends(&log);
+    opens(
+        disk.after_restart(),
+        &snapshots[3],
+        "whole, though not acknowledged",
+    );
+    for index in 0..log.len() {
+        let cut = disk.with_file("log", &log[..index]);
+        let mut damaged = log.clone();
+        damaged[index] ^= 0x10;
+        let damaged = disk.with_file("log", &damaged);
+        if index < ends[2] {
+            refused(cut, "a cut");
+            refused(damaged, "a flipped bit");
+        } else {
+            opens(cut, &snapshots[2], "a cut");
+            opens(damaged, &snapshots[2], "a flipped bit");
         }
-        let records = ends.iter().filter(|end| **end <= cut).count() - 1;
-        let engine = opened.unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
-        assert!(engine.registry().snapshot() == snapshots[records]);
     }
 }
 
 #[test]
-fn only_damage_to_the_last_record_is_taken_for_an_interrupted_write() {
+fn damage_to_the_boundary_never_hides_a_lost_record() {
     let (disk, snapshots) = three_records();
     let log = disk.file("log").to_vec();
-    let ends = frame_ends(&log);
-    for index in 0..log.len() {
-        for flip in [0x01, 0x80, 0xff] {
-            let mut damaged = log.clone();
-            damaged[index] ^= flip;
-            let opened = Engine::open(Memory::new(disk.with_file("log", &damaged)));
-            if index < ends[2] {
-                assert!(
-                    matches!(opened, Err(OpenError::Corrupt(_))),
-                    "byte {index} of a synced record"
-                );
-            } else {
-                let engine = opened.unwrap_or_else(|e| panic!("byte {index}: {e}"));
-                assert!(engine.registry().snapshot() == snapshots[2]);
+    let last = frame_ends(&log)[2];
+    let boundary = disk.file("boundary").to_vec();
+    assert_eq!(boundary.len(), 2 * 4_096);
+    // What follows a mark in its block means nothing.
+    let marks = (0..36).chain(4_096..4_132);
+    let mut refusals = 0;
+    for index in marks {
+        let mut damaged = boundary.clone();
+        damaged[index] ^= 0x04;
+        for damaged in [&damaged, &boundary[..index]] {
+            let disk = disk.with_file("boundary", damaged);
+            match Engine::open(Memory::new(disk.clone())) {
+                Ok(engine) => assert!(engine.registry().snapshot() == snapshots[3]),
+                Err(OpenError::Corrupt(_)) => refusals += 1,
+                Err(error) => panic!("byte {index}: {error}"),
             }
+            // The last record is gone as well, in part or without a trace.
+            refused(disk.with_file("log", &log[..last]), "a missing record");
+            refused(disk.with_file("log", &log[..last + 5]), "a cut record");
         }
     }
-    // More than one interrupted append could have written.
-    let mut long = log;
-    long.resize(long.len() + (1 << 20) + 13, 0);
-    assert!(matches!(
-        Engine::open(Memory::new(disk.with_file("log", &long))),
-        Err(OpenError::Corrupt(_))
-    ));
+    assert!(refusals > 0);
+    let mut without = disk.after_restart();
+    without.names.remove("boundary");
+    refused(without, "no boundary");
 }
 
 #[test]
 fn a_damaged_or_mismatched_snapshot_is_refused() {
     let (disk, _) = three_records();
     let snapshot = disk.file("snapshot").to_vec();
-    let refused = |disk: Disk, what: &str| {
-        let opened = Engine::open(Memory::new(disk));
-        assert!(matches!(opened, Err(OpenError::Corrupt(_))), "{what}");
-    };
     for index in 0..snapshot.len() {
         let mut damaged = snapshot.clone();
         damaged[index] ^= 1;
         refused(disk.with_file("snapshot", &damaged), "a flipped bit");
         refused(disk.with_file("snapshot", &snapshot[..index]), "a cut");
     }
-    let mut without_log = disk.after_restart();
-    without_log.names.remove("log");
-    refused(without_log, "no log");
-    let mut without_snapshot = disk.after_restart();
-    without_snapshot.names.remove("snapshot");
-    refused(without_snapshot, "no snapshot");
-
-    // Every frame verifies, but a whole record is gone.
-    let log = disk.file("log").to_vec();
-    let ends = frame_ends(&log);
-    for gone in [ends[0]..ends[1], ends[1]..ends[2]] {
-        let mut gap = log.clone();
-        gap.drain(gone);
-        refused(disk.with_file("log", &gap), "a missing record");
+    for name in ["log", "snapshot"] {
+        let mut without = disk.after_restart();
+        without.names.remove(name);
+        refused(without, name);
     }
 
-    // An older snapshot of the same registry verifies by itself. The log
-    // that follows it knows better, even while it is empty.
-    let payloads = payloads();
-    let memory = Memory::default();
-    let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
-    continue_run(&mut engine, &payloads[..4]);
-    let older = memory.disk().file("snapshot").to_vec();
-    refused(disk.with_file("snapshot", &older), "an old snapshot");
-    let rolled_back = disk
-        .with_file("log", &log[..ends[0]])
-        .with_file("snapshot", &older);
-    refused(rolled_back, "an old snapshot and an empty log");
+    // An older snapshot of the same registry verifies by itself, and so
+    // does one through the same slot of another registry.
+    let stopped_at = |bootstrap, slots: usize| {
+        let memory = Memory::default();
+        let mut engine = Engine::create(memory.clone(), bootstrap).expect("created");
+        continue_run(&mut engine, &payloads()[..slots]);
+        memory.disk().clone()
+    };
+    let older = stopped_at(bootstrap(1, 2), 4);
+    let mut other = bootstrap(1, 2);
+    other.max_payload += 1;
+    let other = stopped_at(other, 11);
+    let log = disk.file("log").to_vec();
+    let empty = &log[..frame_ends(&log)[0]];
+    for (what, from) in [("an older registry", older), ("another registry", other)] {
+        let mixed = disk.with_file("snapshot", from.file("snapshot"));
+        refused(mixed.clone(), what);
+        refused(mixed.with_file("log", empty), what);
+        refused(disk.with_file("boundary", from.file("boundary")), what);
+        refused(disk.with_file("log", from.file("log")), what);
+        // Opening it once more gives its snapshot the number that would
+        // come next here.
+        let memory = Memory::new(from);
+        Engine::open(memory.clone()).expect("undamaged");
+        let next = memory.disk().file("snapshot").to_vec();
+        refused(disk.with_file("snapshot", &next), what);
+    }
+
+    // The new boundary is in place, so the new snapshot has to be.
+    let memory = Memory::new(disk.after_restart());
+    memory.disk().fail_at = Some(8);
+    assert!(matches!(
+        Engine::open(memory.clone()),
+        Err(OpenError::Io(_))
+    ));
+    let halfway = memory.disk().after_restart();
+    assert_ne!(halfway.file("boundary"), disk.file("boundary"));
+    assert_eq!(halfway.file("log"), disk.file("log"));
+    refused(
+        halfway.with_file("snapshot", &snapshot),
+        "the snapshot before",
+    );
+    Engine::open(Memory::new(halfway)).expect("only interrupted");
+}
+
+#[test]
+fn slots_have_to_follow_each_other_whatever_the_state_covers() {
+    let record = |slot: u64| {
+        let mut record = slot.to_bytes();
+        vec![Vec::<u8>::new()].encode(&mut record);
+        record
+    };
+    let restore = |after, next, slots: &[u64]| {
+        let records: Vec<_> = slots.iter().copied().map(record).collect();
+        let mut voter = SingleVoter::restore(after, Slot(next), &records)?;
+        let actions = std::iter::from_fn(|| voter.poll());
+        Some(
+            actions
+                .filter(|a| matches!(a, Action::Commit { .. }))
+                .count(),
+        )
+    };
+    let after = Some(Slot(8));
+    assert_eq!(restore(after, 9, &[9, 10, 11]), Some(3));
+    assert_eq!(
+        restore(after, 12, &[9, 10, 11]),
+        Some(0),
+        "a newer snapshot"
+    );
+    assert_eq!(restore(None, 0, &[0, 1]), Some(2));
+    for slots in [&[9, 10, 10][..], &[9, 11], &[10], &[8, 9], &[9, 10, 9]] {
+        assert_eq!(restore(after, 9, slots), None, "{slots:?}");
+        assert_eq!(restore(after, 12, slots), None, "{slots:?}");
+    }
+    assert_eq!(restore(after, 8, &[9]), None, "an older snapshot");
+}
+
+#[test]
+fn nothing_is_written_once_the_slots_are_used_up() {
+    let mut voter = SingleVoter::new(Slot(u64::MAX));
+    let id = RequestId(1);
+    voter.propose(id, vec![1]).expect("queued");
+    let dropped = Action::Dropped {
+        id,
+        may_commit: false,
+    };
+    assert_eq!(voter.poll(), Some(dropped));
+    assert_eq!(voter.poll(), None);
 }
 
 #[test]
@@ -569,7 +806,8 @@ fn a_newer_entry_is_named_when_the_log_is_read() {
     engine.request(Request::Barrier { id, started }, &mut events);
     // The barrier covers what was decided before, and the entries are
     // decided although this binary cannot apply them.
-    assert!(engine.run(&mut events).is_err());
+    let halt = HaltReason::UnsupportedVersion { needed: 3 };
+    assert_eq!(engine.run(&mut events), Err(halt));
     let described: Vec<String> = events.iter().map(|event| format!("{event:?}")).collect();
     assert_eq!(
         described,
@@ -577,7 +815,6 @@ fn a_newer_entry_is_named_when_the_log_is_read() {
             "Barrier { request: RequestId(3), started: MonoTime(0), slot: Slot(0) }",
             "Unknown { request: RequestId(1) }",
             "Unknown { request: RequestId(2) }",
-            "Halted(UnsupportedVersion { needed: 3 })",
         ]
     );
     assert!(matches!(

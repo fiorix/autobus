@@ -1,6 +1,6 @@
 //! The durable registry of a cluster with one voter.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,13 +15,14 @@ use autobus_core::registry::{
 };
 use autobus_core::time::MonoTime;
 
-use crate::consensus::Consensus;
-use crate::engine::{Engine, Request, refused};
+use crate::consensus::{Consensus, MAX_PAYLOAD, TOO_LARGE};
+use crate::engine::{Engine, Request};
 use crate::files::{Directory, Files};
 use crate::log::OpenError;
 
-/// Requests that may be open at once. Each can hold a payload of up to half
-/// a mebibyte while the disk is slow.
+/// Requests that may be open or answered and not yet polled. Each can hold
+/// a payload of up to half a mebibyte while the disk is slow, and each
+/// answer can hold a view while the host is.
 pub(crate) const MAX_OPEN: usize = 256;
 
 /// A registry kept in a local directory, for a cluster whose only voter is
@@ -34,6 +35,9 @@ pub(crate) const MAX_OPEN: usize = 256;
 /// Submissions carry the incarnation of the boot this handle submitted
 /// last, from the moment `poll` returned its completion. Before that only
 /// `Boot` is accepted.
+///
+/// A request counts as open until its answer has been polled. With 256 open
+/// requests the next one is refused as busy.
 ///
 /// Dropping the handle finishes what was submitted, then waits for the
 /// thread, so that the directory is no longer in use afterwards.
@@ -57,7 +61,11 @@ struct Shared {
 struct Published {
     view: Arc<RegistryView>,
     events: VecDeque<RegistryEvent>,
-    open: usize,
+    /// Admitted and not answered.
+    pending: BTreeSet<RequestId>,
+    /// Admitted, answered and not polled.
+    unread: usize,
+    halted: bool,
 }
 
 impl LocalRegistry {
@@ -95,7 +103,9 @@ impl LocalRegistry {
             published: Mutex::new(Published {
                 view,
                 events: VecDeque::new(),
-                open: 0,
+                pending: BTreeSet::new(),
+                unread: 0,
+                halted: false,
             }),
             waker,
         });
@@ -119,24 +129,49 @@ impl LocalRegistry {
         id
     }
 
-    /// Hands `request` to the thread, unless too many are open.
-    fn send(&self, request: Request) {
-        let id = request.id();
-        if !self.shared.admit() {
-            self.refuse(id, SubmitError::Busy);
-        } else if let Some(requests) = &self.requests
-            && requests.send(request).is_err()
-        {
-            self.shared.publish(None, vec![refused(id)]);
+    /// Hands `request` to the thread, or says why not.
+    fn send(&self, request: Request) -> Result<(), SubmitError> {
+        self.shared.admit(request.id())?;
+        if let Some(requests) = &self.requests {
+            // The thread stops receiving only after it has answered every
+            // admitted request, this one included.
+            let _ = requests.send(request);
         }
+        Ok(())
     }
 
-    fn refuse(&self, request: RequestId, reason: SubmitError) {
-        self.shared
-            .lock()
-            .events
-            .push_back(RegistryEvent::Refused { request, reason });
-        self.shared.waker.wake_by_ref();
+    /// Encodes `commands` within the limits, so that nothing oversized
+    /// waits in memory for its refusal.
+    fn encode(&self, commands: Vec<Command>) -> Result<Vec<u8>, SubmitError> {
+        let precedes_boot = |c: &Command| matches!(c, Command::Boot { .. } | Command::Bootstrap(_));
+        if self.incarnation.is_none() && !commands.iter().all(precedes_boot) {
+            return Err(SubmitError::NotBooted);
+        }
+        let proposal = Proposal {
+            version: self.view().cluster.cluster_version,
+            from: self.incarnation,
+            commands,
+        };
+        let payload = proposal.to_bytes();
+        if payload.len() > MAX_PAYLOAD {
+            return Err(TOO_LARGE);
+        }
+        Ok(payload)
+    }
+
+    fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
+        self.shared.check()?;
+        let payload = self.encode(commands)?;
+        self.send(Request::Submit { id, payload })
+    }
+
+    /// Reports a request that was not admitted.
+    fn report(&self, request: RequestId, admitted: Result<(), SubmitError>) {
+        if let Err(reason) = admitted {
+            let refused = RegistryEvent::Refused { request, reason };
+            self.shared.lock().events.push_back(refused);
+            self.shared.waker.wake_by_ref();
+        }
     }
 }
 
@@ -147,31 +182,23 @@ impl RegistryClient for LocalRegistry {
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
         let id = self.next_id();
-        let precedes_boot = |c: &Command| matches!(c, Command::Boot { .. } | Command::Bootstrap(_));
-        if self.incarnation.is_none() && !commands.iter().all(precedes_boot) {
-            self.refuse(id, SubmitError::NotBooted);
-            return id;
-        }
-        let proposal = Proposal {
-            version: self.view().cluster.cluster_version,
-            from: self.incarnation,
-            commands,
-        };
-        self.send(Request::Submit {
-            id,
-            payload: proposal.to_bytes(),
-        });
+        self.report(id, self.try_submit(id, commands));
         id
     }
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         let id = self.next_id();
-        self.send(Request::Barrier { id, started: now });
+        self.report(id, self.send(Request::Barrier { id, started: now }));
         id
     }
 
     fn poll(&mut self) -> Option<RegistryEvent> {
-        let event = self.shared.lock().events.pop_front()?;
+        let event = {
+            let mut published = self.shared.lock();
+            let event = published.events.pop_front()?;
+            published.unread -= usize::from(is_answer(&event));
+            event
+        };
         if let RegistryEvent::Completed { outcomes, .. } = &event {
             for outcome in outcomes {
                 if let Ok(Applied::Boot { incarnation }) = outcome {
@@ -202,36 +229,89 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts one more open request, if there is room for it.
-    fn admit(&self) -> bool {
-        let mut published = self.lock();
-        let room = published.open < MAX_OPEN;
-        published.open += usize::from(room);
-        room
+    /// Refuses everything once the registry has halted.
+    fn check(&self) -> Result<(), SubmitError> {
+        self.lock().check()
     }
 
-    /// Publishes the events of requests that were handed to the thread.
+    /// Makes `id` a request that is owed an answer.
+    fn admit(&self, id: RequestId) -> Result<(), SubmitError> {
+        let mut published = self.lock();
+        published.check()?;
+        if published.pending.len() + published.unread >= MAX_OPEN {
+            return Err(SubmitError::Busy);
+        }
+        published.pending.insert(id);
+        Ok(())
+    }
+
     fn publish(&self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
         if events.is_empty() {
             return;
         }
         let mut published = self.lock();
-        if let Some(view) = view {
-            published.view = view;
-        }
-        for event in events {
-            match event {
-                RegistryEvent::Applied { .. } | RegistryEvent::Halted(_) => {}
-                RegistryEvent::Completed { .. }
-                | RegistryEvent::Barrier { .. }
-                | RegistryEvent::Unknown { .. }
-                | RegistryEvent::Refused { .. } => published.open -= 1,
-            }
-            published.events.push_back(event);
-        }
+        published.push(view, events);
         drop(published);
         self.waker.wake_by_ref();
     }
+
+    /// Publishes `events`, answers every other admitted request with `rest`
+    /// and announces the halt after them. Nothing is admitted from then on.
+    fn halt(
+        &self,
+        reason: HaltReason,
+        view: Option<Arc<RegistryView>>,
+        events: Vec<RegistryEvent>,
+        rest: impl Fn(RequestId) -> RegistryEvent,
+    ) {
+        let mut published = self.lock();
+        published.push(view, events);
+        let open = std::mem::take(&mut published.pending);
+        published.push(None, open.into_iter().map(rest).collect());
+        published.halted = true;
+        published.events.push_back(RegistryEvent::Halted(reason));
+        drop(published);
+        self.waker.wake_by_ref();
+    }
+}
+
+impl Published {
+    fn check(&self) -> Result<(), SubmitError> {
+        if self.halted {
+            Err(SubmitError::Halted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn push(&mut self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
+        if let Some(view) = view {
+            self.view = view;
+        }
+        for event in events {
+            if let RegistryEvent::Completed { request, .. }
+            | RegistryEvent::Barrier { request, .. }
+            | RegistryEvent::Unknown { request }
+            | RegistryEvent::Refused { request, .. } = &event
+            {
+                self.pending.remove(request);
+            }
+            self.unread += usize::from(is_answer(&event));
+            self.events.push_back(event);
+        }
+    }
+}
+
+/// Whether `event` answers a request that was admitted. A refusal does not
+/// count: it holds nothing, and it has to get through when no more requests
+/// are admitted.
+fn is_answer(event: &RegistryEvent) -> bool {
+    matches!(
+        event,
+        RegistryEvent::Completed { .. }
+            | RegistryEvent::Barrier { .. }
+            | RegistryEvent::Unknown { .. }
+    )
 }
 
 fn serve<C: Consensus, F: Files>(
@@ -248,14 +328,17 @@ fn serve<C: Consensus, F: Files>(
             engine.request(request, &mut events);
         }
         let result = engine.run(&mut events);
-        shared.publish(engine.registry().view(), events);
-        if result.is_err() {
-            break;
+        let view = engine.registry().view();
+        if let Err(reason) = result {
+            // The engine named what may have been decided. The others never
+            // reached the log.
+            shared.halt(reason, view, events, |request| RegistryEvent::Refused {
+                request,
+                reason: SubmitError::Halted,
+            });
+            return;
         }
-    }
-    // Requests can still arrive until the client has seen the halt.
-    for request in inbox {
-        shared.publish(None, vec![refused(request.id())]);
+        shared.publish(view, events);
     }
 }
 
@@ -266,8 +349,11 @@ struct HaltOnPanic<'a>(&'a Shared);
 impl Drop for HaltOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            let halted = RegistryEvent::Halted(HaltReason::Storage);
-            self.0.publish(None, vec![halted]);
+            // Any of the requests may have reached the log.
+            self.0
+                .halt(HaltReason::Storage, None, Vec::new(), |request| {
+                    RegistryEvent::Unknown { request }
+                });
         }
     }
 }

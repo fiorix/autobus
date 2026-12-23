@@ -7,10 +7,15 @@ use autobus_core::codec_struct;
 use autobus_core::id::Slot;
 use autobus_core::registry::{RequestId, SubmitError};
 
+use crate::machine::LAST_SLOT;
+
 /// Largest payload of one slot, in bytes. It leaves room for two of them
 /// and their framing in a 1 MiB peer message, which a consensus group needs
 /// to pass a slot on, so a cluster can grow without its limit shrinking.
 pub(crate) const MAX_PAYLOAD: usize = 523_776;
+pub(crate) const TOO_LARGE: SubmitError = SubmitError::TooLarge {
+    limit: MAX_PAYLOAD as u32,
+};
 
 /// Orders payloads into slots. It does no IO: it asks for what it needs
 /// with [`Action`]s, and the caller performs them in the order given.
@@ -85,14 +90,19 @@ impl SingleVoter {
         .to_bytes()
     }
 
-    /// Continues from `records`, of which the state already covers every
-    /// slot before `next`. The rest are committed again. Returns `None` if a
-    /// record is malformed or a slot is missing.
-    pub fn restore(next: Slot, records: &[Vec<u8>]) -> Option<Self> {
+    /// Continues from the `records` of a log that starts after slot `after`.
+    /// The state already covers every slot before `next`, and the rest are
+    /// committed again. Returns `None` if a record is malformed or not the
+    /// one that has to come next.
+    pub fn restore(after: Option<Slot>, next: Slot, records: &[Vec<u8>]) -> Option<Self> {
         let mut voter = Self::new(next);
-        for record in records {
+        let first = after.map_or(Some(0), |slot| slot.0.checked_add(1))?;
+        if next.0 < first {
+            return None;
+        }
+        for (expected, record) in (first..).zip(records) {
             let Record { slot, payloads } = Record::from_slice(record).ok()?;
-            if slot > voter.next {
+            if slot != Slot(expected) || slot == LAST_SLOT {
                 return None;
             }
             if slot == voter.next {
@@ -107,6 +117,15 @@ impl SingleVoter {
         let slot = self.next;
         self.next = Slot(slot.0 + 1);
         self.actions.push_back(Action::Commit { slot, entries });
+    }
+
+    fn drop_queued(&mut self) {
+        for (id, _) in self.queued.drain(..) {
+            self.actions.push_back(Action::Dropped {
+                id,
+                may_commit: false,
+            });
+        }
     }
 
     fn next_batch(&mut self) -> Vec<Entry> {
@@ -130,9 +149,7 @@ impl SingleVoter {
 impl Consensus for SingleVoter {
     fn propose(&mut self, id: RequestId, payload: Vec<u8>) -> Result<(), SubmitError> {
         if payload.len() > MAX_PAYLOAD {
-            return Err(SubmitError::TooLarge {
-                limit: MAX_PAYLOAD as u32,
-            });
+            return Err(TOO_LARGE);
         }
         self.queued.push_back((id, payload));
         Ok(())
@@ -159,15 +176,13 @@ impl Consensus for SingleVoter {
                 may_commit: true,
             });
         }
-        for (id, _) in self.queued.drain(..) {
-            self.actions.push_back(Action::Dropped {
-                id,
-                may_commit: false,
-            });
-        }
+        self.drop_queued();
     }
 
     fn poll(&mut self) -> Option<Action> {
+        if self.next == LAST_SLOT {
+            self.drop_queued();
+        }
         if self.actions.is_empty() && self.writing.is_none() {
             let entries = self.next_batch();
             if !entries.is_empty() {

@@ -17,7 +17,7 @@ use crate::view::ViewCache;
 /// A digest is taken after every slot that completes this many.
 const DIGEST_INTERVAL: u64 = 1_024;
 /// Never decided, so that every applied slot has a successor.
-const LAST_SLOT: Slot = Slot(u64::MAX);
+pub(crate) const LAST_SLOT: Slot = Slot(u64::MAX);
 /// How many digests are kept for comparison with peers.
 const DIGESTS_KEPT: usize = 4;
 
@@ -203,6 +203,24 @@ impl Registry {
             outcomes,
             changed: changes.into(),
         })
+    }
+
+    /// Applies slots that nobody follows and builds the view once, after
+    /// the last. A view per slot would cost a pointer per shard each time.
+    pub(crate) fn replay(
+        &mut self,
+        slots: impl Iterator<Item = Result<(Slot, Vec<Proposal>), HaltReason>>,
+    ) -> Result<(), HaltReason> {
+        for entry in slots {
+            let (slot, proposals) = entry?;
+            self.advance(slot, &proposals)
+                .map_err(|error| error.halts(slot))?;
+        }
+        self.view = self
+            .applied
+            .zip(self.state.as_ref())
+            .map(|(applied, state)| ViewCache::build(applied, state));
+        Ok(())
     }
 
     /// Applies a slot to everything but the view.
