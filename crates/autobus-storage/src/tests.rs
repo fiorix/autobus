@@ -747,6 +747,180 @@ mod ext4 {
     }
 
     #[test]
+    fn a_join_locks_both_directories_before_admission_and_keeps_the_pair_on_retry() {
+        let dir = Scratch::new();
+        let data = dir.0.join("data");
+        let meta = dir.0.join("metadata");
+        let other = dir.0.join("other");
+        let held = ProvisionLock::acquire(&data, Some(&meta), false).unwrap();
+        assert_eq!(held.meta_dir(), meta.canonicalize().unwrap());
+        assert!(!data.join("store.id").exists());
+        assert!(!meta.join("meta.journal").exists());
+        fs::write(held.meta_dir().join("node.key"), b"same key").unwrap();
+        assert!(ProvisionLock::acquire(&data, None, false).is_err());
+        assert!(ProvisionLock::acquire(&other, Some(&meta), false).is_err());
+        assert!(StoreLock::create(&data, None, NodeId(9), false).is_err());
+        drop(held);
+        assert!(ProvisionLock::acquire(&data, Some(&other), false).is_err());
+        let retry = ProvisionLock::acquire(&data, None, false).unwrap();
+        assert_eq!(
+            fs::read(retry.meta_dir().join("node.key")).unwrap(),
+            b"same key"
+        );
+        let store = retry.create(NodeId(7)).unwrap();
+        let id = store.store_id();
+        assert_eq!(store.node_id(), NodeId(7));
+        assert!(ProvisionLock::acquire(&data, None, false).is_err());
+        assert!(ProvisionLock::acquire(&other, Some(&meta), false).is_err());
+        assert!(StoreLock::open(&data, None, false).is_err());
+        fs::write(meta.join("node.json"), b"published").unwrap();
+        drop(store);
+        assert!(ProvisionLock::acquire(&data, None, false).is_err());
+        let store = StoreLock::open(&data, None, false).unwrap();
+        assert_eq!(store.store_id(), id);
+        assert_eq!(store.node_id(), NodeId(7));
+    }
+
+    #[test]
+    fn interrupted_init_replaces_only_empty_store_files_and_preserves_the_key() {
+        for split in [true, false] {
+            let dir = Scratch::new();
+            let data = dir.0.join("data");
+            let separate = dir.0.join("meta");
+            let meta = split.then_some(separate.as_path());
+            let old = StoreLock::create(&data, meta, NodeId(9), false).unwrap();
+            let first = old.store_id();
+            let root = old.meta_dir().to_owned();
+            fs::write(root.join("node.key"), b"preserve").unwrap();
+            fs::create_dir(root.join("registry")).unwrap();
+            fs::write(root.join("registry/snapshot"), b"snapshot").unwrap();
+            drop(old);
+            assert!(StoreLock::create(&data, meta, NodeId(1), false).is_err());
+            let id = data.join("store.id");
+            let journal = root.join("meta.journal");
+            let initial = fs::read(&journal).unwrap();
+            for len in [None, Some(0), Some(5), Some(29)] {
+                if let Some(len) = len {
+                    fs::write(&id, &fs::read(&id).unwrap()[..len]).unwrap();
+                    fs::write(&journal, &initial[..len]).unwrap();
+                }
+                let retry = ProvisionLock::acquire(&data, None, false).unwrap();
+                let lock = retry.create(NodeId(1)).unwrap();
+                assert_ne!(lock.store_id(), first);
+                assert_eq!(fs::read(&journal).unwrap(), initial);
+                assert_eq!(fs::read(root.join("node.key")).unwrap(), b"preserve");
+                assert_eq!(
+                    fs::read(root.join("registry/snapshot")).unwrap(),
+                    b"snapshot"
+                );
+            }
+            let lock = StoreLock::open(&data, meta, false).unwrap();
+            let mut store = lock
+                .start(NodeId(1), lock.store_id(), config(), waker())
+                .unwrap();
+            assert!(store.startup().last_boot.is_none());
+            wait(&mut store, StoreOp::BeginBoot(boot(1)));
+            drop(store);
+            drop(lock);
+            let before = fs::read(&journal).unwrap();
+            assert!(ProvisionLock::acquire(&data, meta, false).is_err());
+            assert_eq!(fs::read(&journal).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn refuses_publication_after_acquire_and_occupied_or_ambiguous_layouts() {
+        use std::os::unix::fs::symlink;
+        let dir = Scratch::new();
+        let data = &dir.0;
+        let provision = ProvisionLock::acquire(data, None, false).unwrap();
+        fs::write(data.join("node.json"), b"").unwrap();
+        assert!(provision.create(NodeId(1)).is_err());
+        assert!(!data.join("store.id").exists());
+        fs::remove_file(data.join("node.json")).unwrap();
+        for name in ["node.json", "store.id", "log", "meta.journal"] {
+            let path = data.join(name);
+            symlink(data.join("absent"), &path).unwrap();
+            assert!(ProvisionLock::acquire(data, None, false).is_err());
+            fs::remove_file(path).unwrap();
+        }
+        for name in [
+            "foreign",
+            "store.id",
+            "meta.journal",
+            "meta.checkpoint",
+            "meta.head",
+        ] {
+            let path = data.join(name);
+            fs::write(&path, b"foreign content").unwrap();
+            assert!(ProvisionLock::acquire(data, None, false).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"foreign content");
+            fs::remove_file(path).unwrap();
+        }
+        fs::create_dir(data.join("log")).unwrap();
+        fs::write(data.join(FILE), b"payload").unwrap();
+        assert!(ProvisionLock::acquire(data, None, false).is_err());
+        assert_eq!(fs::read(data.join(FILE)).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn a_conflicting_identity_or_aliased_file_stops_recreation_before_any_unlink() {
+        let dir = Scratch::new();
+        let data = &dir.0;
+        let id = data.join("store.id");
+        let journal = data.join("meta.journal");
+        let lock = StoreLock::create(data, None, NodeId(1), false).unwrap();
+        drop(lock);
+        let bytes = fs::read(&id).unwrap();
+        let initial = fs::read(&journal).unwrap();
+        for len in [33, 36] {
+            let mut damaged = bytes[..len].to_vec();
+            damaged[32] ^= 1;
+            fs::write(&id, &damaged).unwrap();
+            assert!(ProvisionLock::acquire(data, None, false).is_err());
+            assert_eq!(fs::read(&id).unwrap(), damaged);
+            assert_eq!(fs::read(&journal).unwrap(), initial);
+        }
+        fs::write(&id, &bytes).unwrap();
+        let held = ProvisionLock::acquire(data, None, false).unwrap();
+        fs::hard_link(&journal, data.join("node.key")).unwrap();
+        assert!(held.create(NodeId(2)).is_err());
+        assert_eq!(fs::read(&id).unwrap(), bytes);
+        assert_eq!(fs::read(&journal).unwrap(), initial);
+        assert_eq!(fs::read(data.join("node.key")).unwrap(), initial);
+    }
+
+    #[test]
+    fn interrupted_pairing_needs_the_right_explicit_metadata_path() {
+        use std::os::unix::ffi::OsStrExt;
+        for name in ["meta.ref", "meta.ref.tmp"] {
+            let dir = Scratch::new();
+            let data = dir.0.join("data");
+            let meta = dir.0.join("metadata");
+            let other = dir.0.join("another");
+            fs::create_dir(&data).unwrap();
+            fs::create_dir(&meta).unwrap();
+            fs::create_dir(&other).unwrap();
+            let canonical = meta.canonicalize().unwrap();
+            let bytes = canonical.as_os_str().as_bytes();
+            fs::write(data.join(name), &bytes[..bytes.len() - 1]).unwrap();
+            assert!(ProvisionLock::acquire(&data, None, false).is_err());
+            assert!(ProvisionLock::acquire(&data, Some(&other), false).is_err());
+            let lock = ProvisionLock::acquire(&data, Some(&meta), false).unwrap();
+            assert_eq!(lock.meta_dir(), canonical);
+            assert_eq!(fs::read(data.join("meta.ref")).unwrap(), bytes);
+            assert!(!data.join("meta.ref.tmp").exists());
+            drop(lock);
+            assert_eq!(
+                ProvisionLock::acquire(&data, None, false)
+                    .unwrap()
+                    .meta_dir(),
+                canonical
+            );
+        }
+    }
+
+    #[test]
     fn separate_metadata_and_duplicate_owners() {
         let dir = Scratch::new();
         let data = dir.0.join("data");
