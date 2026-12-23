@@ -14,9 +14,9 @@ use autobus_core::{codec_enum, codec_struct};
 use bytes::Bytes;
 
 /// Minimum wire protocol version supported by this build.
-pub const WIRE_VERSION_MIN: u16 = 1;
+pub const WIRE_VERSION_MIN: u16 = 2;
 /// Maximum wire protocol version supported by this build.
-pub const WIRE_VERSION_MAX: u16 = 1;
+pub const WIRE_VERSION_MAX: u16 = 2;
 /// Local capability flags advertised during peer handshakes.
 pub const LOCAL_CAPABILITIES: u64 = 0;
 
@@ -899,6 +899,11 @@ mod tests {
 
     #[test]
     fn version_negotiation_supports_n_and_n_plus_1() {
+        assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (2, 2));
+        assert_eq!(
+            negotiate_version(WIRE_VERSION_MIN, WIRE_VERSION_MAX, 1, 1),
+            None
+        );
         assert_eq!(negotiate_version(1, 2, 1, 1), Some(1));
         assert_eq!(negotiate_version(1, 2, 2, 3), Some(2));
         assert_eq!(negotiate_version(1, 1, 2, 3), None);

@@ -1,4 +1,5 @@
 use super::*;
+use autobus_core::store::Install;
 use autobus_core::wire::{RangeReply, Repair};
 
 fn update(source: &mut Host, target: &mut Host) {
@@ -172,7 +173,7 @@ fn a_lost_pull_switches_to_the_waiting_source_and_answers_its_caller() {
     assert_ne!(lost.call.id, fetch.call.id);
     assert_eq!(fetch.call.timeout_ms, alternate.call.timeout_ms);
     assert_eq!(fetch.call.required_slot, alternate.call.required_slot);
-    assert_eq!(target.receive(x, first.call), Err(RangeError::Busy));
+    assert_eq!(target.receive(x, first.call), Err(RangeError::OutOfTime));
     target.out.clear();
     let reply = serve(&mut source, &target, fetch);
     let from = link(source.replica.boot, true);
@@ -302,7 +303,7 @@ fn an_alternate_needs_the_same_decision_and_a_current_boot_at_promotion() {
         target.replica.on_timeout(target.now, &mut target.out);
         assert_eq!(
             answer(&mut target, origin(LinkClass::Control, 77), first),
-            Err(RangeError::Busy)
+            Err(RangeError::OutOfTime)
         );
         assert_eq!(answer(&mut target, y, second), Err(RangeError::Stale));
         if change_decision {
@@ -343,7 +344,7 @@ fn a_source_that_reboots_during_install_leaves_the_next_caller_to_verify() {
     assert!(target.out.is_empty());
     target.now = target.replica.next_deadline().unwrap();
     target.replica.on_timeout(target.now, &mut target.out);
-    assert_eq!(answer(&mut target, y, second), Err(RangeError::Busy));
+    assert_eq!(answer(&mut target, y, second), Err(RangeError::OutOfTime));
 }
 
 #[test]
@@ -562,12 +563,112 @@ fn wrong_route_call_or_boot_cannot_displace_a_pull_and_silence_expires() {
     target.replica.on_timeout(deadline, &mut target.out);
     assert_eq!(
         target.receive(origin(LinkClass::Control, 77), repair.call),
-        Err(RangeError::Busy)
+        Err(RangeError::OutOfTime)
     );
     assert_eq!(target.replica.next_deadline(), None);
     target.out.clear();
     deliver(&mut target, good, reply);
     assert!(target.out.is_empty());
+}
+
+#[test]
+fn a_page_at_the_deadline_leaves_no_time_to_install() {
+    let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+    let repair = request(&source, &target);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, fetch);
+    target.now = target.replica.next_deadline().unwrap();
+    deliver(&mut target, link(repair.source, true), reply);
+    assert_eq!(
+        target.receive(origin(LinkClass::Control, 77), repair.call),
+        Err(RangeError::OutOfTime)
+    );
+    assert_eq!(target.replica.next_deadline(), None);
+}
+
+#[test]
+fn a_source_refusal_leaves_the_copy_unfinished() {
+    let (source, mut target) = pair(&Memory::default(), &Memory::default());
+    let mut repair = request(&source, &target);
+    for error in [
+        RangeError::Busy,
+        RangeError::Behind { applied: Slot(9) },
+        RangeError::RepairBusy,
+        RangeError::OutOfTime,
+        RangeError::Stale,
+    ] {
+        repair.call.id += 1;
+        start(&mut target, repair);
+        let fetch = take_fetch(&mut target);
+        let reply = Reply::Range(Box::new(RangeReply {
+            call: fetch.call,
+            result: Err(error),
+        }));
+        deliver(&mut target, link(repair.source, true), reply);
+        assert_eq!(
+            target.receive(origin(LinkClass::Control, 77), repair.call),
+            Err(RangeError::Unfinished)
+        );
+        assert_eq!(target.replica.next_deadline(), None);
+    }
+}
+
+#[test]
+fn a_busy_installer_leaves_the_copy_unfinished() {
+    let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+    let repair = request(&source, &target);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, fetch);
+    // Occupy the installer until the target submits the fetched page.
+    let Request::Store(one) = append(1) else {
+        unreachable!()
+    };
+    let install = StoreOp::Install(Install {
+        key: repair.call.key,
+        decided_at: repair.call.decision.unwrap().decided_at,
+        required_slot: repair.call.required_slot,
+        original: None,
+        range: span(1, 1),
+        records: one.records,
+    });
+    assert!(matches!(
+        target.store.submit(install, target.now),
+        Ok(Started::Pending(_))
+    ));
+    deliver(&mut target, link(repair.source, true), reply);
+    assert_eq!(
+        target.receive(origin(LinkClass::Control, 77), repair.call),
+        Err(RangeError::Unfinished)
+    );
+}
+
+#[test]
+fn a_spare_without_a_free_reader_turns_away_a_check_as_busy() {
+    let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+    let mut repair = request(&source, &target);
+    repair.call.range = span(1, 2);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, fetch);
+    deliver(&mut target, link(repair.source, true), reply);
+    done(&mut target, repair);
+    target.out.clear();
+    let caller = origin(LinkClass::Control, 77);
+    let other = RangeCall {
+        id: 2,
+        range: span(1, 1),
+        ..repair.call
+    };
+    target.send(caller, Request::Verify(repair.call));
+    assert_eq!(target.replica.range_count, 1);
+    target.send(caller, Request::Verify(other));
+    assert!(
+        matches!(target.out.pop(), Some(Output::Reply { reply: Reply::Range(r), .. })
+        if r.call == other && r.result == Err(RangeError::Busy))
+    );
+    done(&mut target, repair);
 }
 
 #[test]
@@ -595,7 +696,11 @@ fn a_source_error_at_the_deadline_survives_until_the_pull_expires() {
             }
             // Once the timer answered the caller, the late reply has no
             // pull left to match. Neither order produces a second answer.
-            let expected = if tick_first { RangeError::Busy } else { error };
+            let expected = if tick_first {
+                RangeError::OutOfTime
+            } else {
+                error
+            };
             assert_eq!(
                 answer(&mut target, origin(LinkClass::Control, 77), repair),
                 Err(expected)

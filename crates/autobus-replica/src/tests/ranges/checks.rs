@@ -552,6 +552,29 @@ fn wrong_links_and_expired_fences_start_no_further_work() {
 }
 
 #[test]
+fn a_store_short_of_room_after_accepting_the_first_operation_cannot_answer_busy() {
+    let (mut replica, mut store) = recorder();
+    let mut out = Vec::new();
+    let mut call = decided_call(span(1, 2));
+    let link = origin(LinkClass::Control, 1);
+    let deadline = MonoTime::from_millis(call.timeout_ms);
+    for (now, error, expected) in [
+        (NOW, StoreError::Busy, RangeError::Unfinished),
+        (NOW, StoreError::Full, RangeError::Unfinished),
+        (deadline, StoreError::Busy, RangeError::OutOfTime),
+    ] {
+        call.id += 1;
+        replica.on_request(&mut store, NOW, link, Request::Verify(call), &mut out);
+        let ticket = store.ops.len() as u64;
+        store.complete(&mut replica, now, ticket, Err(error), &mut out);
+        assert!(
+            matches!(out.pop(), Some(Output::Reply { reply: Reply::Range(r), .. })
+            if r.call == call && r.result == Err(expected))
+        );
+    }
+}
+
+#[test]
 fn a_slow_flush_leaves_time_to_verify_on_the_longer_retry() {
     let (mut replica, mut store) = recorder();
     let mut out = Vec::new();
