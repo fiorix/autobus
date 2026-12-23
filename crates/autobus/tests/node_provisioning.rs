@@ -221,7 +221,25 @@ fn what_no_key_accounts_for_is_refused_and_left_alone() {
     )
     .expect("a file");
 
+    // A key with a purpose and two seeds: nobody can say which is the
+    // node's.
+    let doubled = dir.join("doubled");
+    fs::create_dir_all(doubled.join("registry")).expect("a directory");
+    fs::write(
+        doubled.join("node.key"),
+        format!(
+            "# autobus node key, made to create cluster {}\n{seed}\n{seed}\n",
+            "ef".repeat(16)
+        ),
+    )
+    .expect("a file");
+
     for (what, data, word) in [
+        (
+            "a key with two seeds",
+            &doubled,
+            "nothing says what it belongs to",
+        ),
         (
             "a registry without a key",
             &orphan,
@@ -248,6 +266,36 @@ fn what_no_key_accounts_for_is_refused_and_left_alone() {
         assert_eq!(listing(data), before, "{what}");
         assert!(!key.exists(), "{what} wrote a key");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_init_retried_without_its_metadata_directory_still_keeps_the_admin_key_out_of_it() {
+    let dir = scratch("paired");
+    let data = dir.join("data");
+    let meta = dir.join("meta");
+    let key = dir.join("admin.nk");
+    let meta_arg = meta.to_str().expect("a path").to_owned();
+    let out = init(&data, &key, &["--meta-dir", &meta_arg]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // The run is cut short before its node file, and the data directory
+    // remembers which metadata directory it was paired with.
+    fs::remove_file(meta.join("node.json")).expect("removed");
+    fs::remove_file(&key).expect("removed");
+    let before = listing(&meta);
+    // The retry names no metadata directory, and asks for its admin key
+    // inside the one the first run used.
+    let inside = meta.join("admin.nk");
+    let out = init(&data, &inside, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("overlap"), "{}", stderr(&out));
+    assert!(!inside.exists());
+    assert_eq!(listing(&meta), before);
+    // With the key outside, the retry finishes the node in the paired
+    // directory.
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(meta.join("node.json").is_file());
     let _ = fs::remove_dir_all(&dir);
 }
 
