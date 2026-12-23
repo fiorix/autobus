@@ -335,8 +335,7 @@ impl<F: Files> Engine<F> {
         let node = node.ok_or(OpenError::Corrupt("the snapshot does not hold this node"))?;
         // What it promised to others or was granted by them would be
         // forgotten here.
-        let votes = |voters: &[ReplicaId]| voters.contains(&seat.replica);
-        if node.boot.is_some() || votes(&view.cluster.voters) || votes(&seat.genesis.voters) {
+        if node.boot.is_some() || view.cluster.voters.contains(&seat.replica) {
             return Err(OpenError::Corrupt("this node has a registry elsewhere"));
         }
         Self::adopt(files, seat, snapshot.state, snapshot.core)

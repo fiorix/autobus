@@ -367,7 +367,8 @@ fn only_a_node_that_never_ran_can_join() {
         );
         assert!(memory.disk().names.is_empty(), "{what}");
     };
-    refused(seat(2), snapshot.clone(), "a voter");
+    let founded = create(&Memory::default(), bootstrap(1, 2)).expect("created");
+    refused(seat(2), founded.export(), "a voter that never booted");
     let unknown = Seat {
         replica: ReplicaId(3),
         ..seat(2)
