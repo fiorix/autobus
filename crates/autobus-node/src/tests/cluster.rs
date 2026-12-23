@@ -14,9 +14,13 @@ use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{ClusterId, Incarnation, Member, NodeId, NodeKey, Roles, Slot};
-use autobus_core::ingress::{Publish, PublishError, ReadRequest, ReadStart};
+use autobus_core::ingress::{
+    Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
+};
 use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
+use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
+use autobus_core::record::Record;
 use autobus_core::registry::{
     Applied, Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId,
     RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
@@ -517,7 +521,9 @@ impl Cluster {
 
     // What `node` serves of a queue: each record's position with its
     // payload, and each gap.
-    fn read_whole(&mut self, node: u64, name: &str) -> Vec<(String, String)> {
+    // The whole of a queue as `node` serves it: records, gaps and the
+    // cursor to go on from.
+    fn read_whole(&mut self, node: u64, name: &str) -> ReadBatch {
         self.core(node).read(
             1,
             ReadRequest {
@@ -531,20 +537,7 @@ impl Cluster {
         self.settle();
         let mut reads = self.core(node).take_reads();
         let (_, result) = reads.pop().expect("a batch");
-        let batch = result.expect("readable");
-        delivered(&batch)
-            .into_iter()
-            .zip(&batch.items)
-            .map(|(place, item)| {
-                let payload = match item {
-                    autobus_core::ingress::ReadItem::Record(record) => {
-                        String::from_utf8_lossy(record.payload()).into_owned()
-                    }
-                    autobus_core::ingress::ReadItem::Gap(_) => String::new(),
-                };
-                (place, payload)
-            })
-            .collect()
+        result.expect("readable")
     }
 
     fn read(&mut self, node: u64, name: &str) -> Vec<String> {
@@ -1568,7 +1561,8 @@ impl Dice {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Seen {
     Waiting(u64),
-    Acked(u32, u64, bool),
+    // What its publisher was told, and when on the cluster's clock.
+    Acked(PublishAck, u64),
     Refused(PublishError),
     // Its node went away with the answer.
     Gone,
@@ -1581,20 +1575,19 @@ impl Cluster {
 
     // Takes whatever outcomes the running nodes have.
     fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
+        let now = self.clock.0.0.get();
         for node in self.running_nodes() {
             for (token, result) in self.core(node).take_acks() {
                 let outcome = match result {
-                    Ok(ack) => Seen::Acked(
-                        ack.position.epoch().get(),
-                        ack.position.offset().get(),
-                        ack.duplicate,
-                    ),
+                    Ok(ack) => Seen::Acked(ack, now),
                     Err(error) => Seen::Refused(error),
                 };
                 let before = seen.insert(token, outcome);
-                assert!(
-                    matches!(before, Some(Seen::Waiting(_))),
-                    "publish {token} got a second outcome after {before:?}"
+                // One outcome, from the node that was asked.
+                assert_eq!(
+                    before,
+                    Some(Seen::Waiting(node)),
+                    "publish {token} got an outcome on node {node}"
                 );
             }
         }
@@ -1676,13 +1669,221 @@ struct Covered {
     gaps: u64,
 }
 
+// Where a record sits in its shard: epoch and offset.
+type Place = (u32, u64);
+
+// What a schedule asked for with one publish.
+#[derive(Clone)]
+struct Sent {
+    id: Option<String>,
+    // The cluster's clock when its node was handed it.
+    at: u64,
+}
+
+// What one schedule left behind.
+#[derive(Clone)]
+struct History {
+    // What the registry holds at rest.
+    view: Arc<RegistryView>,
+    sent: BTreeMap<u64, Sent>,
+    // What every publisher was told.
+    seen: BTreeMap<u64, Seen>,
+    // The publish made at rest, which nothing excuses from being served.
+    last: u64,
+    // The queue as every node serves it at rest.
+    batch: ReadBatch,
+}
+
+// Holds what the cluster serves at rest against what every publisher was
+// told and what the registry recorded.
+fn check_served(seed: u64, history: &History) {
+    let History {
+        view,
+        sent,
+        seen,
+        last,
+        batch,
+    } = history;
+    let name = queue("orders");
+    let shard = shard_of(&name, SHARDS);
+    let place = |position: Position| (position.epoch().get(), position.offset().get());
+    // Positions only go up, and the schedule trims nothing: whatever is
+    // missing is reported as a loss.
+    let mut records: BTreeMap<(u32, u64), &Record> = BTreeMap::new();
+    for item in &batch.items {
+        match item {
+            ReadItem::Record(record) => {
+                let at = place(record.position());
+                assert_eq!(record.position().generation(), GENERATION, "seed {seed}");
+                assert!(
+                    records
+                        .last_key_value()
+                        .is_none_or(|(before, _)| *before < at),
+                    "seed {seed}: {at:?} is not served in order: {:?}",
+                    delivered(batch)
+                );
+                records.insert(at, record);
+            }
+            ReadItem::Gap(gap) => assert_eq!(gap.kind, GapKind::Loss, "seed {seed}: {gap:?}"),
+        }
+    }
+    // Whether the registry recorded the loss of what `ack` names.
+    let recorded_lost = |ack: &PublishAck| {
+        view.epoch(ack.position.epoch_key(ack.shard))
+            .and_then(|epoch| epoch.decision.as_ref())
+            .is_some_and(|decision| {
+                decision
+                    .losses
+                    .iter()
+                    .any(|loss| loss.contains(ack.position.offset()))
+            })
+    };
+    // Whether a reader is told of a loss where `at` would have been
+    // served: between the records on either side of it.
+    let gap_where = |at: (u32, u64)| {
+        let mut gap = false;
+        for item in &batch.items {
+            match item {
+                ReadItem::Record(record) if place(record.position()) > at => return gap,
+                ReadItem::Record(_) => gap = false,
+                ReadItem::Gap(_) => gap = true,
+            }
+        }
+        gap
+    };
+    // Every record served is one that was published, as it was
+    // published, and it is served once.
+    let mut places: BTreeMap<u64, (u32, u64)> = BTreeMap::new();
+    for (at, record) in &records {
+        let payload = String::from_utf8_lossy(record.payload()).into_owned();
+        let token: u64 = payload
+            .strip_prefix("payload-")
+            .and_then(|token| token.parse().ok())
+            .unwrap_or_else(|| panic!("seed {seed}: {at:?} holds {payload:?}"));
+        let asked = sent
+            .get(&token)
+            .unwrap_or_else(|| panic!("seed {seed}: {at:?} holds {payload:?}, never sent"));
+        assert_eq!(record.queue(), &name, "seed {seed}: {at:?}");
+        assert!(record.headers().is_empty(), "seed {seed}: {at:?}");
+        assert_eq!(
+            record.msg_id().map(|id| &id[..]),
+            asked.id.as_deref().map(str::as_bytes),
+            "seed {seed}: {at:?} does not carry the message ID of publish {token}"
+        );
+        assert!(
+            places.insert(token, *at).is_none(),
+            "seed {seed}: publish {token} is served twice: {:?}",
+            delivered(batch)
+        );
+        match seen.get(&token) {
+            // It sits where its publisher was told it sits.
+            Some(Seen::Acked(ack, _)) if !ack.duplicate => assert_eq!(
+                place(ack.position),
+                *at,
+                "seed {seed}: publish {token} is served away from where it was acknowledged"
+            ),
+            // A publish that was refused outright left nothing behind.
+            Some(Seen::Refused(error)) => assert_eq!(
+                *error,
+                PublishError::UnknownOutcome,
+                "seed {seed}: publish {token} was refused and is served at {at:?}"
+            ),
+            _ => {}
+        }
+    }
+    let mut taken_at = BTreeSet::new();
+    let mut taken: BTreeMap<&str, Vec<(Place, u64)>> = BTreeMap::new();
+    for (token, outcome) in seen {
+        let Seen::Acked(ack, _) = outcome else {
+            continue;
+        };
+        let at = place(ack.position);
+        let asked = &sent[token];
+        assert_eq!(ack.shard, shard, "seed {seed}: publish {token}");
+        assert_eq!(ack.position.generation(), GENERATION, "seed {seed}");
+        let served = records.get(&at);
+        if ack.duplicate {
+            // Only a message ID makes a duplicate, and only of a record
+            // that carries the same one.
+            let id = asked.id.as_deref().unwrap_or_else(|| {
+                panic!("seed {seed}: publish {token} had no message ID and is a duplicate")
+            });
+            if let Some(record) = served {
+                assert_eq!(
+                    record.msg_id().map(|id| &id[..]),
+                    Some(id.as_bytes()),
+                    "seed {seed}: publish {token} is called a duplicate of {at:?}"
+                );
+            }
+        } else {
+            // Two publishes never share a position, and each holds what
+            // its publisher sent.
+            assert!(
+                taken_at.insert(at),
+                "seed {seed}: publish {token} shares {at:?}"
+            );
+            if let Some(id) = asked.id.as_deref() {
+                taken.entry(id).or_default().push((at, *token));
+            }
+            if let Some(record) = served {
+                assert_eq!(
+                    &record.payload()[..],
+                    format!("payload-{token}").as_bytes(),
+                    "seed {seed}: {at:?} holds another publish's payload"
+                );
+            }
+        }
+        if served.is_none() {
+            // What was acknowledged and is not served was lost, and
+            // nothing is lost in silence: the registry recorded it, for
+            // that epoch and offset, and a reader is told in its place.
+            assert!(
+                token != last,
+                "seed {seed}: the publish made at rest is not served: {:?}",
+                delivered(batch)
+            );
+            assert!(
+                recorded_lost(ack),
+                "seed {seed}: publish {token} was acknowledged at {at:?}, is not served, and the registry records no loss there: {:?}",
+                delivered(batch)
+            );
+            assert!(
+                gap_where(at),
+                "seed {seed}: publish {token} was lost at {at:?} and no gap is served in its place: {:?}",
+                delivered(batch)
+            );
+        }
+    }
+    // A message ID is taken once in its window. Of two publishes that
+    // were both taken, the earlier was appended no sooner than it was
+    // sent and the later no later than its publisher was told.
+    for (id, mut publishes) in taken {
+        publishes.sort_unstable();
+        for pair in publishes.windows(2) {
+            let (first, second) = (pair[0].1, pair[1].1);
+            let Some(Seen::Acked(ack, told)) = seen.get(&second) else {
+                unreachable!("taken publishes were acknowledged");
+            };
+            let window = view
+                .epoch(ack.position.epoch_key(ack.shard))
+                .expect("a retained epoch")
+                .dedup_window_ms;
+            assert!(
+                told - sent[&first].at >= window,
+                "seed {seed}: message ID {id} was taken twice in one window, for publishes {first} and {second}"
+            );
+        }
+    }
+}
+
 // One schedule of publishes, pauses, stops, crashes and cut links, then
 // rest, then the checks every schedule must pass.
-fn run_schedule(seed: u64) -> Covered {
+fn run_schedule(seed: u64) -> (Covered, History) {
     let mut covered = Covered::default();
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut cluster = Cluster::new();
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
+    let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
     for _ in 0..40 {
         let running = cluster.running_nodes();
@@ -1694,6 +1895,8 @@ fn run_schedule(seed: u64) -> Covered {
                     format!("id-{}", ids - dice.roll(2).min(ids - 1))
                 });
                 let token = cluster.submit(node, "orders", id.as_deref());
+                let at = cluster.clock.0.0.get();
+                sent.insert(token, Sent { id, at });
                 seen.insert(token, Seen::Waiting(node));
                 cluster.settle();
             }
@@ -1759,87 +1962,34 @@ fn run_schedule(seed: u64) -> Covered {
         assert_eq!(cluster.core(node).status(), Status::Running, "seed {seed}");
     }
     let last = cluster.submit(1, "orders", None);
+    let at = cluster.clock.0.0.get();
+    sent.insert(last, Sent { id: None, at });
     seen.insert(last, Seen::Waiting(1));
     cluster.settle();
     // And a moment for its commit to reach the members that serve it.
     cluster.pass(100);
     cluster.collect(&mut seen);
     assert!(
-        matches!(seen.get(&last), Some(Seen::Acked(_, _, false))),
+        matches!(seen.get(&last), Some(Seen::Acked(ack, _)) if !ack.duplicate),
         "seed {seed}: at rest a publish ends as {:?}",
         seen.get(&last)
     );
-    // Every node serves the same queue, record for record.
-    let reads: Vec<Vec<(String, String)>> = (1..=3)
+    // Every node serves the same queue: every record with all it
+    // carries, every gap, and the same cursor to go on from.
+    let mut batches: Vec<ReadBatch> = (1..=3)
         .map(|node| cluster.read_whole(node, "orders"))
         .collect();
-    assert_eq!(reads[0], reads[1], "seed {seed}");
-    assert_eq!(reads[0], reads[2], "seed {seed}");
-    let read = &reads[0];
-    // Nothing is served twice, and positions only go up.
-    let places: Vec<&String> = read
-        .iter()
-        .map(|(place, _)| place)
-        .filter(|place| !place.starts_with("gap"))
-        .collect();
-    let order = |place: &str| -> (u32, u64) {
-        let (epoch, offset) = place.split_once(':').expect("epoch:offset");
-        (
-            epoch.parse().expect("an epoch"),
-            offset.parse().expect("an offset"),
-        )
+    assert_eq!(batches[0], batches[1], "seed {seed}");
+    assert_eq!(batches[0], batches[2], "seed {seed}");
+    let history = History {
+        view: cluster.view(),
+        sent,
+        seen,
+        last,
+        batch: batches.swap_remove(0),
     };
-    assert!(
-        places
-            .windows(2)
-            .all(|pair| order(pair[0]) < order(pair[1])),
-        "seed {seed}: {places:?}"
-    );
-    // Two publishes never share a position. What was acknowledged is
-    // served with the payload its publisher sent, or lies in an epoch
-    // where a gap says something was lost.
-    let mut positions = BTreeSet::new();
-    for (token, outcome) in &seen {
-        let Seen::Acked(epoch, offset, duplicate) = outcome else {
-            continue;
-        };
-        let place = format!("{epoch}:{offset}");
-        if !duplicate {
-            assert!(
-                positions.insert((*epoch, *offset)),
-                "seed {seed}: publish {token} shares {place}"
-            );
-        }
-        match read.iter().find(|(served, _)| *served == place) {
-            Some((_, payload)) if !duplicate => assert_eq!(
-                payload,
-                &format!("payload-{token}"),
-                "seed {seed}: {place} holds another publish's payload"
-            ),
-            Some(_) => {}
-            None => {
-                let lost_there = read
-                    .iter()
-                    .any(|(served, _)| served.starts_with(&format!("gap>{epoch}:")));
-                assert!(
-                    lost_there,
-                    "seed {seed}: publish {token} was acknowledged at {place} and is neither served nor in an epoch with a loss: {read:?}"
-                );
-            }
-        }
-    }
-    // A publish that was refused outright left nothing behind.
-    for (token, outcome) in &seen {
-        if let Seen::Refused(error) = outcome
-            && *error != PublishError::UnknownOutcome
-        {
-            let payload = format!("payload-{token}");
-            assert!(
-                !read.iter().any(|(_, served)| *served == payload),
-                "seed {seed}: publish {token} was refused with {error:?} and is served"
-            );
-        }
-    }
+    check_served(seed, &history);
+    let History { seen, batch, .. } = &history;
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
     for node in 1..=3 {
@@ -1851,8 +2001,8 @@ fn run_schedule(seed: u64) -> Covered {
     }
     for outcome in seen.values() {
         match outcome {
-            Seen::Acked(_, _, false) => covered.acked += 1,
-            Seen::Acked(_, _, true) => covered.duplicates += 1,
+            Seen::Acked(ack, _) if !ack.duplicate => covered.acked += 1,
+            Seen::Acked(..) => covered.duplicates += 1,
             Seen::Refused(_) => covered.refused += 1,
             Seen::Gone | Seen::Waiting(_) => covered.gone += 1,
         }
@@ -1867,11 +2017,146 @@ fn run_schedule(seed: u64) -> Covered {
         .iter()
         .filter(|name| **name == "Decided")
         .count() as u64;
-    covered.gaps = read
+    covered.gaps = batch
+        .items
         .iter()
-        .filter(|(place, _)| place.starts_with("gap"))
+        .filter(|item| matches!(item, ReadItem::Gap(_)))
         .count() as u64;
-    covered
+    (covered, history)
+}
+
+// The checks of a schedule are worth what they refuse. Each history here
+// is one that passed, with one thing changed.
+#[test]
+fn the_checks_of_a_schedule_refuse_a_history_that_is_wrong() {
+    let served = |history: &History, ack: &PublishAck| {
+        history.batch.items.iter().any(
+            |item| matches!(item, ReadItem::Record(record) if record.position() == ack.position),
+        )
+    };
+    // A schedule that lost nothing, in which a publish was a duplicate of
+    // a record that is served.
+    let duplicate_in = |history: &History| {
+        history
+            .seen
+            .iter()
+            .find_map(|(token, outcome)| match outcome {
+                Seen::Acked(ack, _) if ack.duplicate && served(history, ack) => Some(*token),
+                _ => None,
+            })
+    };
+    let history = (1..=100)
+        .map(|seed| run_schedule(seed).1)
+        .find(|history| {
+            let whole = history
+                .batch
+                .items
+                .iter()
+                .all(|item| matches!(item, ReadItem::Record(_)));
+            whole && duplicate_in(history).is_some()
+        })
+        .expect("a schedule with a duplicate");
+    let duplicate = duplicate_in(&history).expect("found above");
+    // Two more publishes of it: both acknowledged as new and served.
+    let taken: Vec<u64> = history
+        .seen
+        .iter()
+        .filter(|(token, outcome)| {
+            **token != history.last
+                && matches!(outcome, Seen::Acked(ack, _) if !ack.duplicate && served(&history, ack))
+        })
+        .map(|(token, _)| *token)
+        .take(2)
+        .collect();
+    let [one, other] = taken[..] else {
+        panic!("expected two acknowledged publishes, got {taken:?}");
+    };
+    let ack_of = |history: &History, token: u64| match history.seen[&token] {
+        Seen::Acked(ack, _) => ack,
+        ref outcome => panic!("publish {token} ended as {outcome:?}"),
+    };
+    let told = |history: &mut History, token: u64, change: &dyn Fn(&mut PublishAck)| {
+        let Some(Seen::Acked(ack, _)) = history.seen.get_mut(&token) else {
+            panic!("publish {token} was not acknowledged");
+        };
+        change(ack);
+    };
+    let at = |history: &History, token: u64| {
+        let position = ack_of(history, token).position;
+        history
+            .batch
+            .items
+            .iter()
+            .position(
+                |item| matches!(item, ReadItem::Record(record) if record.position() == position),
+            )
+            .expect("served")
+    };
+    let refuses = |what: &str, change: &dyn Fn(&mut History)| {
+        let mut wrong = history.clone();
+        change(&mut wrong);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_served(0, &wrong);
+        }));
+        assert!(caught.is_err(), "the checks accept {what}");
+    };
+    check_served(0, &history);
+    refuses("a duplicate of a publish without a message ID", &|wrong| {
+        let last = wrong.last;
+        told(wrong, last, &|ack| ack.duplicate = true);
+    });
+    refuses(
+        "a duplicate of a record with another message ID",
+        &|wrong| {
+            let elsewhere = ack_of(wrong, wrong.last).position;
+            told(wrong, duplicate, &|ack| ack.position = elsewhere);
+        },
+    );
+    refuses("an acknowledged publish that is not served", &|wrong| {
+        let gone = at(wrong, one);
+        wrong.batch.items.remove(gone);
+    });
+    refuses(
+        "a gap in place of a publish the registry did not lose",
+        &|wrong| {
+            let gone = at(wrong, one);
+            wrong.batch.items[gone] = ReadItem::Gap(Gap {
+                kind: GapKind::Loss,
+                next_after: ack_of(wrong, one).position.cursor(),
+                reason: None,
+            });
+        },
+    );
+    refuses("the publish made at rest not being served", &|wrong| {
+        let gone = at(wrong, wrong.last);
+        wrong.batch.items.remove(gone);
+    });
+    refuses("a record served twice", &|wrong| {
+        let again = wrong.batch.items[at(wrong, one)].clone();
+        wrong.batch.items.push(again);
+    });
+    refuses("a trim nobody asked for", &|wrong| {
+        wrong.batch.items.push(ReadItem::Gap(Gap {
+            kind: GapKind::Trimmed,
+            next_after: wrong.batch.next_after,
+            reason: None,
+        }));
+    });
+    refuses("a refused publish that is served", &|wrong| {
+        wrong
+            .seen
+            .insert(one, Seen::Refused(PublishError::ShardUnavailable));
+    });
+    refuses("a record away from where it was acknowledged", &|wrong| {
+        let elsewhere = ack_of(wrong, other).position;
+        told(wrong, one, &|ack| ack.position = elsewhere);
+    });
+    refuses("an acknowledgement for another shard", &|wrong| {
+        told(wrong, one, &|ack| ack.shard.0 ^= 1);
+    });
+    refuses("a record nobody sent", &|wrong| {
+        wrong.sent.remove(&one);
+    });
 }
 
 #[test]
@@ -1882,7 +2167,7 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         .unwrap_or(40);
     let mut total = Covered::default();
     for seed in 1..=runs {
-        let covered = run_schedule(seed);
+        let (covered, _) = run_schedule(seed);
         total.acked += covered.acked;
         total.duplicates += covered.duplicates;
         total.refused += covered.refused;
