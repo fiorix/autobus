@@ -18,3 +18,5 @@ mod closed_loop;
 mod harness;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod oracle;
