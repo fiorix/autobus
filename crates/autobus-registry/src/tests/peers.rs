@@ -941,7 +941,8 @@ fn the_next_voter_leads_when_the_first_is_silent() {
     network.restart(first).expect("opens");
     network.boot(first, 9);
     network.pass(SECOND);
-    assert_eq!(leads(&mut network, first), None);
+    // It was down until it booted.
+    assert_eq!(leads(&mut network, first), Some(true));
     assert_eq!(leads(&mut network, second), Some(false));
 }
 

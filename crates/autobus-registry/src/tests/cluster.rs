@@ -54,14 +54,13 @@ impl DerefMut for Cluster {
 
 /// A cluster of nodes 1, 2 and so on, of which the first `voters` vote.
 pub(super) fn cluster(voters: usize, others: usize, shards: u32, seed: u64) -> Cluster {
-    let nodes = |count| (0..count).map(|_| plain_node()).collect();
     let replication = if voters + others < 3 { 1 } else { 3 };
-    let network = Network::new(
-        bootstrap(replication, shards),
-        nodes(voters - 1),
-        nodes(others),
-        seed,
-    );
+    cluster_of(bootstrap(replication, shards), voters, others, seed)
+}
+
+pub(super) fn cluster_of(bootstrap: Bootstrap, voters: usize, others: usize, seed: u64) -> Cluster {
+    let nodes = |count| (0..count).map(|_| plain_node()).collect();
+    let network = Network::new(bootstrap, nodes(voters - 1), nodes(others), seed);
     Cluster {
         network: network.expect("valid"),
         heard: BTreeMap::new(),
@@ -216,8 +215,18 @@ impl Cluster {
     pub fn boot(&mut self, node: NodeId, nonce: u64) -> Incarnation {
         self.catch_up(node);
         let command = self.boot_command(node, nonce);
-        match self.submit(node, command) {
-            Ok(Applied::Boot { incarnation }) => incarnation,
+        // If a snapshot hides what became of it, the same boot again returns
+        // what the first one did.
+        let outcomes = (0..3).find_map(|_| {
+            let request = self.send(node, command.clone());
+            match self.answer(node, request) {
+                Some(RegistryEvent::Completed { outcomes, .. }) => Some(outcomes),
+                Some(RegistryEvent::Unknown { .. }) => None,
+                other => panic!("boot of {node}: {other:?}"),
+            }
+        });
+        match outcomes.as_deref() {
+            Some([Ok(Applied::Boot { incarnation })]) => *incarnation,
             other => panic!("boot of {node}: {other:?}"),
         }
     }

@@ -65,11 +65,11 @@ impl<F: Files> Engine<F> {
                 RegistryMessage::SnapshotPart { .. } | RegistryMessage::SnapshotGone { .. } => {
                     self.fetched(origin.peer.node, message);
                 }
-                RegistryMessage::Consensus(_)
-                | RegistryMessage::Heartbeat(_)
+                RegistryMessage::Heartbeat(_)
                 | RegistryMessage::HeartbeatSeen(_)
                 | RegistryMessage::Probe(_)
-                | RegistryMessage::ProbeSeen(_) => {}
+                | RegistryMessage::ProbeSeen(_) => self.hear(origin, &message, events)?,
+                RegistryMessage::Consensus(_) => {}
             }
         }
         Ok(())
@@ -210,8 +210,8 @@ impl<F: Files> Engine<F> {
     }
 
     /// The change of the voters that this voter has to put to consensus, if
-    /// there is one. It waits until every new one is up: without them it
-    /// could not be undone.
+    /// there is one. It waits until every new one is up, was heard here and
+    /// has caught up: without them it could not be undone.
     pub(super) fn new_voters(&self) -> Option<VoterChange> {
         let view = self.registry.view()?;
         let change = view.cluster.change.as_ref()?;
@@ -223,9 +223,14 @@ impl<F: Files> Engine<F> {
         if !leads || !is_open || self.driving.is_some() || !self.is_level() {
             return None;
         }
+        let liveness = &self.contact.liveness;
         let is_ready = |voter: &ReplicaId| {
             view.cluster.voters.contains(voter)
-                || view.nodes.values().any(|n| n.replica == *voter && n.up)
+                || view.nodes.iter().any(|(id, node)| {
+                    node.replica == *voter
+                        && node.up
+                        && liveness.has_caught_up(self.now, *id, change.requested)
+                })
         };
         let ready = change.voters.iter().all(is_ready);
         ready.then(|| change.clone())
@@ -414,14 +419,26 @@ impl<F: Files> Engine<F> {
     }
 
     /// From when on this voter leads if none of those before it says
-    /// anything until then. `None` if it is no voter.
+    /// anything until then. `None` if it is no voter. One that is not up
+    /// comes after all that are: most voters cannot reach it, so whatever it
+    /// led would wait.
     pub(super) fn leads_from(&self) -> Option<MonoTime> {
         if !self.replica.is_member() {
             return None;
         }
         let patience = self.patience();
+        let view = self.registry.view()?;
+        let is_down = |id| {
+            let mut nodes = view.nodes.values();
+            !nodes.any(|node| node.up && member(node.replica) == id)
+        };
         let members = self.replica.members();
-        let before = members.iter().take_while(|m| m.id != self.replica.id());
+        let own = members.iter().position(|m| m.id == self.replica.id());
+        let own = (is_down(self.replica.id()), own);
+        let ranked = members.iter().enumerate();
+        let before = ranked
+            .filter(|(at, m)| (is_down(m.id), Some(*at)) < own)
+            .map(|(_, member)| member);
         let silent = before.map(|m| m.last_heard.map_or(MonoTime::ZERO, mono_time) + patience);
         Some(silent.max().unwrap_or(MonoTime::ZERO))
     }

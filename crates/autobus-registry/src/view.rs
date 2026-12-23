@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use autobus_core::id::{NodeId, ShardId, Slot, TokenId};
+use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Changed, ClusterView, Decision, EpochView, IdHold, Location, NodeView, RegistryView, ShardView,
-    TokenView, VoterChange, WriteCap,
+    Suspicion, TokenView, VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
+use crate::reports::Report;
 use crate::state::{Copies, EpochState, Node, Shard, State, Token};
 
 /// The latest view and the epochs it was built from. An epoch that is still
@@ -123,14 +124,27 @@ fn token_views(state: &State) -> BTreeMap<TokenId, TokenView> {
 }
 
 fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {
-    state
-        .nodes
-        .iter()
-        .map(|(id, node)| (*id, node_view(node)))
+    let generation = state.generation();
+    let nodes = state.nodes.iter();
+    nodes
+        .map(|(id, node)| (*id, node_view(generation, node)))
         .collect()
 }
 
-fn node_view(node: &Node) -> NodeView {
+fn node_view(generation: GenerationId, node: &Node) -> NodeView {
+    let standing = node.reports.iter().filter(|(_, report)| report.stands());
+    let suspicion = |(reporter, report): (&NodeId, &Report)| {
+        let suspicion = Suspicion {
+            reporter: Incarnation {
+                generation,
+                node: *reporter,
+                boot_slot: report.boot,
+            },
+            seq: report.seq,
+            failed: report.failed,
+        };
+        (*reporter, suspicion)
+    };
     NodeView {
         replica: node.replica,
         key: node.key,
@@ -141,8 +155,8 @@ fn node_view(node: &Node) -> NodeView {
         state: node.state,
         up: node.up,
         boot: node.boot_slot(),
-        stopped: false,
-        suspected_by: BTreeMap::new(),
+        stopped: node.stopped,
+        suspected_by: standing.map(suspicion).collect(),
     }
 }
 

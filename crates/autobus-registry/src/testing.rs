@@ -1,18 +1,16 @@
 //! Clusters for deterministic tests.
 
 #[cfg(test)]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(test)]
 use autobus_core::hash::xxh64;
 use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
-use autobus_core::registry::{Bootstrap, NodeState, Rejected};
+use autobus_core::registry::{Bootstrap, Rejected};
 
 use crate::machine::{Registry, founding};
-use crate::record::Record;
 use crate::state::Node;
 
 pub(crate) mod disk;
@@ -67,19 +65,14 @@ impl Registry {
                 }
                 state.nodes.insert(
                     NodeId(u64::from(id)),
-                    Node {
-                        replica: ReplicaId(u32::from(id)),
-                        key: NodeKey([id; 32]),
-                        url: format!("https://node-{id}.test"),
-                        zone: node.zone,
-                        roles: node.roles,
-                        weight: node.weight,
-                        state: NodeState::Active,
-                        up: false,
-                        boot: None,
-                        used_nonces: BTreeSet::new(),
-                        record: Record::default(),
-                    },
+                    Node::new(
+                        ReplicaId(u32::from(id)),
+                        NodeKey([id; 32]),
+                        format!("https://node-{id}.test"),
+                        node.zone,
+                        node.roles,
+                        node.weight,
+                    ),
                 );
                 state.next_node = NodeId(u64::from(id) + 1);
                 state.next_replica = ReplicaId(u32::from(id) + 1);

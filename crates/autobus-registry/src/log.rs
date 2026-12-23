@@ -49,7 +49,7 @@ const BOUNDARY: &str = "boundary";
 const BOUNDARY_TMP: &str = "boundary.tmp";
 
 /// Version of the files and of the state in them.
-const FORMAT: u32 = 8;
+const FORMAT: u32 = 9;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.

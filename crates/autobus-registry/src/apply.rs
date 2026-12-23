@@ -249,8 +249,12 @@ fn apply(
             };
             state.admit(checked, candidate, changes)
         }
-        // The schema has these and this binary has no rules for them.
-        Command::Suspect { .. } | Command::Unsuspect { .. } => Err(Rejected::Invalid),
+        Command::Suspect {
+            target,
+            seq,
+            failed,
+        } => state.suspect(slot, from, (*target, *seq), *failed, changes),
+        Command::Unsuspect { target, seq } => state.unsuspect(slot, from, (*target, *seq), changes),
         Command::Promote { by, expect, nodes } => state.promote(slot, by, expect, nodes, changes),
     }
 }
@@ -288,6 +292,8 @@ fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
     matches!(settings.replication, 1 | 3)
         && intervals.iter().all(|interval| *interval > 0)
         && settings.store_timeout_ms < settings.node_timeout_ms
+        // One heartbeat that is lost is no silence.
+        && settings.liveness_interval_ms <= settings.node_timeout_ms / 2
         && (MIN_DEDUP_WINDOW_MS..=max_dedup_window_ms).contains(&settings.dedup_window_ms)
         && settings.retention_ms > max_dedup_window_ms
 }
@@ -302,19 +308,14 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
     if !valid {
         return Err(Rejected::Invalid);
     }
-    let node = Node {
-        replica: FIRST_REPLICA,
-        key: request.node_key,
-        url: request.url.clone(),
-        zone: request.zone.clone(),
-        roles: request.roles,
-        weight: request.weight,
-        state: NodeState::Active,
-        up: false,
-        boot: None,
-        used_nonces: BTreeSet::new(),
-        record: Record::default(),
-    };
+    let node = Node::new(
+        FIRST_REPLICA,
+        request.node_key,
+        request.url.clone(),
+        request.zone.clone(),
+        request.roles,
+        request.weight,
+    );
     Ok(State {
         cluster: Cluster {
             id: request.cluster_id,
@@ -369,7 +370,7 @@ impl State {
         }
     }
 
-    fn is_voter(&self, node: NodeId) -> bool {
+    pub(crate) fn is_voter(&self, node: NodeId) -> bool {
         let replica = self.nodes.get(&node).map(|n| n.replica);
         replica.is_some_and(|replica| self.cluster.voters.contains(&replica))
     }
@@ -458,16 +459,14 @@ impl State {
             return Err(Rejected::NonceConflict);
         }
 
-        // Without any assignment the first nodes back would take every
-        // shard, so placement waits for the others.
-        if self.cold_since_ms.is_none() && self.shards.iter().all(|s| s.open().is_none()) {
-            self.cold_since_ms = Some(self.clock.time_ms);
-        }
         let replaced = node.boot.replace(boot);
         node.used_nonces.extend(replaced.map(|boot| boot.nonce));
         node.record = Record::default();
+        node.stopped = false;
+        node.reports.clear();
         node.up = true;
         changes.nodes.insert(id);
+        self.start_cold();
         self.supersede_node(slot, id, changes);
         self.fill_unassigned(slot, changes);
         accepted(slot)
@@ -488,7 +487,8 @@ impl State {
             .nodes
             .get_mut(&incarnation.node)
             .ok_or(Rejected::UnknownNode)?;
-        if node.up {
+        if !node.stopped {
+            node.stopped = true;
             node.up = false;
             changes.nodes.insert(incarnation.node);
         }
@@ -551,7 +551,7 @@ impl State {
 
     /// Supersedes every assignment that names `id` and replaces each where
     /// placement allows. Returns how many there were.
-    fn supersede_node(&mut self, slot: Slot, id: NodeId, changes: &mut Changes) -> u32 {
+    pub(crate) fn supersede_node(&mut self, slot: Slot, id: NodeId, changes: &mut Changes) -> u32 {
         let mut superseded = 0;
         for shard in (0..self.cluster.shard_count).map(ShardId) {
             let named = self.shards[shard.0 as usize]
@@ -647,7 +647,7 @@ impl State {
 
     /// Places every shard without an assignment, unless a cold start still
     /// waits for more nodes.
-    fn fill_unassigned(&mut self, slot: Slot, changes: &mut Changes) {
+    pub(crate) fn fill_unassigned(&mut self, slot: Slot, changes: &mut Changes) {
         // Eligibility does not depend on the shard, so one check spares a
         // cluster that is short of nodes from scoring every shard per tick.
         if self.placement_is_held() || !can_place(&self.nodes, self.cluster.settings.replication) {
@@ -659,6 +659,14 @@ impl State {
             {
                 changes.shards.insert(shard);
             }
+        }
+    }
+
+    /// Has placement wait if there is no assignment left. The first nodes
+    /// back would take every shard.
+    pub(crate) fn start_cold(&mut self) {
+        if self.cold_since_ms.is_none() && self.shards.iter().all(|s| s.open().is_none()) {
+            self.cold_since_ms = Some(self.clock.time_ms);
         }
     }
 
