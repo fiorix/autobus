@@ -1624,6 +1624,135 @@ mod hosts {
         }
     }
 
+    // One node on its own, at R = 1: its host, not yet running.
+    fn solo(
+        advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
+    ) -> (Host<Stepped, Voice>, Handle) {
+        let bootstrap = Bootstrap {
+            cluster_id: ClusterId([0xc1; 16]),
+            generation: GENERATION,
+            cluster_version: 1,
+            shard_count: SHARDS,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings {
+                replication: 1,
+                ..Settings::default()
+            },
+            node_key: NodeKey([1; 32]),
+            url: "https://node-1.test".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            admin_key: ADMIN,
+        };
+        let registry = Registry::with_nodes(bootstrap, Vec::new()).expect("a cluster");
+        let seen = registry.view().expect("bootstrapped").applied;
+        let log = Rc::new(RefCell::new(Log {
+            registry,
+            applied: Vec::new(),
+            barriers: 0,
+        }));
+        let voice = Voice {
+            log,
+            pending: VecDeque::new(),
+            barriers: VecDeque::new(),
+            events: VecDeque::new(),
+            requests: 0,
+            process: [1; 16],
+            boot: None,
+            seen,
+        };
+        let config = Config {
+            node: NodeId(1),
+            nonce: [1; 16],
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+            limits: Limits::default(),
+            admission_budget_ms: 100,
+            shutdown_seal_grace_ms: 5_000,
+        };
+        let store = Stepped::new(Memory::default().open(storage_config()).expect("opens"));
+        let clock = SystemClock::start();
+        let core = Core::new(config, store, voice, clock);
+        let info = ServerInfo {
+            server_id: "node-1".to_owned(),
+            server_name: "node-1".to_owned(),
+            version: "0.1.0".to_owned(),
+            cluster_id: ClusterId([0xc1; 16]),
+            max_payload: 1 << 20,
+            connect_urls: Vec::new(),
+        };
+        Host::new(core, Wakeup::default(), clock, info, advertise)
+    }
+
+    #[tokio::test]
+    async fn a_call_taken_from_the_queue_after_a_stop_is_refused() {
+        use std::sync::OnceLock;
+
+        type Outcome =
+            tokio::sync::oneshot::Receiver<Result<autobus_core::ingress::PublishAck, PublishError>>;
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let handle: Arc<OnceLock<Handle>> = Arc::new(OnceLock::new());
+            let outcome: Arc<Mutex<Option<Outcome>>> = Arc::new(Mutex::new(None));
+            let (seen_handle, seen_outcome) = (Arc::clone(&handle), Arc::clone(&outcome));
+            // The loop shows every view to this function between its look
+            // at the stop flag and its wait for calls. Once the shard is
+            // writable it puts a publish in the queue and then asks for a
+            // stop, without waking the loop: the loop finds the publish
+            // first and the stop already asked for.
+            let (host, made) = solo(move |view| {
+                let writable = view
+                    .shard(shard_of(&queue("orders"), SHARDS))
+                    .is_some_and(|shard| shard.current().is_some());
+                let mut outcome = seen_outcome.lock().expect("the outcome");
+                if let (true, None, Some(handle)) = (writable, outcome.as_ref(), seen_handle.get())
+                {
+                    *outcome = handle.enqueue(message("late"));
+                    handle.stop_quietly();
+                }
+                Vec::new()
+            });
+            let _ = handle.set(made);
+            let ended = tokio::task::spawn_local(host.run());
+            let core = ended.await.expect("the loop ends");
+            assert_eq!(core.status(), Status::Stopped);
+            let outcome = outcome
+                .lock()
+                .expect("the outcome")
+                .take()
+                .expect("the publish was queued");
+            // It was not served by a node that had been told to stop.
+            assert_eq!(outcome.await, Ok(Err(PublishError::ShardUnavailable)));
+        });
+        tokio::time::timeout(Duration::from_secs(30), done)
+            .await
+            .expect("the node stops in time");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_waits_for_room_in_the_queue_no_longer_than_for_admission() {
+        // The loop does not run: nothing leaves the queue.
+        let (host, handle) = solo(|_| Vec::new());
+        let mut queued = Vec::new();
+        while let Some(outcome) = handle.enqueue(message("filler")) {
+            queued.push(outcome);
+        }
+        assert!(!queued.is_empty());
+        // Time is virtual here. The wait for room ends when the time a
+        // publish may wait for admission is up, and the publish never
+        // entered the queue: it is refused as one that may be retried.
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            handle.publish(message("one more")).await,
+            Err(PublishError::CapacityExhausted)
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert!(handle.enqueue(message("still full")).is_none());
+        drop(host);
+    }
+
     #[tokio::test]
     async fn three_hosts_carry_publishes_and_reads_over_their_links() {
         let local = tokio::task::LocalSet::new();
