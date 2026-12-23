@@ -844,6 +844,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         {
             forward.link = Some(origin.link);
         }
+        // An answer to what this node asks to close an epoch comes back
+        // on the connection the call left on. The coordinator notes
+        // which, so that it knows when none can come any more.
+        if let Outbound::To {
+            message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
+            ..
+        } = message
+            && let Some(process) = &mut self.process
+        {
+            process.coordinator.on_sent(request, origin.link);
+        }
     }
 
     /// A link is up. What its predecessor may have lost and nothing else
@@ -890,15 +901,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
         self.taken.retain(|_, (from, _)| from.link != origin.link);
-        // What this node asked of the other end to close an epoch is
-        // answered on the connection it went out on, so not any more.
-        // The coordinator asks again soon instead of waiting out the
-        // time it had given.
-        if origin.dialed
-            && origin.class == LinkClass::Control
-            && let Some(process) = &mut self.process
-        {
-            process.coordinator.on_link_down(self.now, origin.peer.node);
+        // What this node asked over that connection to close an epoch
+        // is answered there or not at all, so not any more. The
+        // coordinator asks again soon instead of waiting out the time it
+        // had given.
+        if let Some(process) = &mut self.process {
+            process.coordinator.on_link_down(self.now, origin.link);
         }
     }
 
