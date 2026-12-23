@@ -1,0 +1,1407 @@
+//! Three nodes on one applied log.
+//!
+//! Every node has its own store and its own process, and they share one
+//! registry state machine: what one of them submits applies at once and
+//! the others see it at their next look. That is consensus at its best,
+//! which is all these tests need of it. They are about what the nodes say
+//! to each other, so the links are the rig's: it carries each message to
+//! its node, in order, and a test can cut one.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use autobus_core::hash::shard_of;
+use autobus_core::id::{ClusterId, Incarnation, Member, NodeId, NodeKey, Roles, Slot};
+use autobus_core::ingress::{Publish, PublishError, ReadRequest, ReadStart};
+use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
+use autobus_core::queue::QueueName;
+use autobus_core::registry::{
+    Applied, Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId,
+    RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
+};
+use autobus_core::store::StoreEvent;
+use autobus_core::time::MonoTime;
+use autobus_core::wire::{Request, Seal};
+use autobus_registry::{Registry, SCHEMA_VERSION, TestNode};
+use autobus_shard::sequencer::Limits;
+use autobus_storage::Memory;
+use bytes::Bytes;
+
+use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
+use crate::{Config, Core, Outbound, Status};
+
+// The one applied log and everything that was applied to it.
+struct Log {
+    registry: Registry,
+    applied: Vec<(Command, Outcome)>,
+    // How often a node asked for a barrier.
+    barriers: u64,
+}
+
+// One node's handle on the shared log.
+struct Voice {
+    log: Rc<RefCell<Log>>,
+    pending: VecDeque<(RequestId, Vec<Command>)>,
+    barriers: VecDeque<(RequestId, MonoTime)>,
+    events: VecDeque<RegistryEvent>,
+    requests: u64,
+    process: [u8; 16],
+    boot: Option<Incarnation>,
+    // The last slot this node was shown.
+    seen: Slot,
+}
+
+impl RegistryClient for Voice {
+    fn view(&self) -> Arc<RegistryView> {
+        self.log.borrow().registry.view().expect("bootstrapped")
+    }
+
+    fn submit(&mut self, commands: Vec<Command>) -> RequestId {
+        self.requests += 1;
+        let request = RequestId(self.requests);
+        self.pending.push_back((request, commands));
+        request
+    }
+
+    fn read_barrier(&mut self, now: MonoTime) -> RequestId {
+        self.requests += 1;
+        let request = RequestId(self.requests);
+        self.barriers.push_back((request, now));
+        self.log.borrow_mut().barriers += 1;
+        request
+    }
+
+    fn poll(&mut self) -> Option<RegistryEvent> {
+        if let Some(event) = self.events.pop_front() {
+            return Some(event);
+        }
+        if let Some((request, commands)) = self.pending.pop_front() {
+            let booting = matches!(commands[..], [Command::Boot { .. }]);
+            let proposal = Proposal {
+                version: SCHEMA_VERSION,
+                id: ProposalId {
+                    process: self.process,
+                    seq: request.0,
+                },
+                from: if booting { None } else { self.boot },
+                commands: commands.clone(),
+            };
+            let mut log = self.log.borrow_mut();
+            let slot = log.registry.next_slot();
+            let entry = log.registry.apply(slot, &proposal).expect("in order");
+            if let [Ok(Applied::Boot { incarnation })] = entry.outcomes[..] {
+                self.boot = Some(incarnation);
+            }
+            log.applied
+                .extend(commands.into_iter().zip(entry.outcomes.iter().cloned()));
+            self.seen = slot;
+            // The view also holds what others applied since this node
+            // last looked.
+            self.events.push_back(RegistryEvent::Applied {
+                view: log.registry.view().expect("bootstrapped"),
+                changed: Changed {
+                    all: true,
+                    ..Changed::default()
+                },
+            });
+            self.events.push_back(RegistryEvent::Completed {
+                request,
+                slot,
+                outcomes: entry.outcomes,
+            });
+            return self.events.pop_front();
+        }
+        let view = self.view();
+        if view.applied > self.seen {
+            self.seen = view.applied;
+            return Some(RegistryEvent::Applied {
+                view,
+                changed: Changed {
+                    all: true,
+                    ..Changed::default()
+                },
+            });
+        }
+        let (request, started) = self.barriers.pop_front()?;
+        Some(RegistryEvent::Barrier {
+            request,
+            started,
+            slot: self.seen,
+        })
+    }
+}
+
+struct Process {
+    disk: Memory,
+    core: Option<Core<Stepped, Voice, TestClock>>,
+    starts: u8,
+}
+
+struct Cluster {
+    log: Rc<RefCell<Log>>,
+    clock: TestClock,
+    // Node `n` is `members[n - 1]`.
+    members: Vec<Process>,
+    // The connection each node has dialed to each other node, by class.
+    links: BTreeMap<(u64, u64, LinkClass), u64>,
+    link_seq: u64,
+    // Pairs that cannot reach each other.
+    cut: BTreeSet<(u64, u64)>,
+    token: u64,
+    // The kind of every request carried between two nodes, in order.
+    carried: Vec<&'static str>,
+}
+
+type Acked = Result<(u32, u64, bool), PublishError>;
+
+impl Cluster {
+    // Three nodes, all of them voters, storage and sequencer, at R = 3,
+    // started and settled.
+    fn new() -> Self {
+        let bootstrap = Bootstrap {
+            cluster_id: ClusterId([0xc1; 16]),
+            generation: GENERATION,
+            cluster_version: 1,
+            shard_count: SHARDS,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings {
+                replication: 3,
+                ..Settings::default()
+            },
+            node_key: NodeKey([1; 32]),
+            url: "https://node-1.test".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            admin_key: ADMIN,
+        };
+        let other = TestNode {
+            roles: Roles::ALL,
+            weight: 1,
+            zone: None,
+        };
+        let registry =
+            Registry::with_nodes(bootstrap, vec![other.clone(), other]).expect("a cluster");
+        let mut cluster = Self {
+            log: Rc::new(RefCell::new(Log {
+                registry,
+                applied: Vec::new(),
+                barriers: 0,
+            })),
+            clock: TestClock::default(),
+            members: (0..3)
+                .map(|_| Process {
+                    disk: Memory::default(),
+                    core: None,
+                    starts: 0,
+                })
+                .collect(),
+            links: BTreeMap::new(),
+            link_seq: 0,
+            cut: BTreeSet::new(),
+            token: 0,
+            carried: Vec::new(),
+        };
+        for node in 1..=3 {
+            cluster.start(node);
+        }
+        cluster
+    }
+
+    fn start(&mut self, node: u64) {
+        let seen = self.view().applied;
+        let member = &mut self.members[node as usize - 1];
+        assert!(member.core.is_none(), "one process at a time");
+        member.starts += 1;
+        let nonce = [node as u8 * 16 + member.starts; 16];
+        let store = Stepped::new(member.disk.open(storage_config()).expect("opens"));
+        let voice = Voice {
+            log: Rc::clone(&self.log),
+            pending: VecDeque::new(),
+            barriers: VecDeque::new(),
+            events: VecDeque::new(),
+            requests: 0,
+            process: nonce,
+            boot: None,
+            seen,
+        };
+        let config = Config {
+            node: NodeId(node),
+            nonce,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+            limits: Limits::default(),
+            admission_budget_ms: 100,
+            shutdown_seal_grace_ms: 5_000,
+        };
+        member.core = Some(Core::new(config, store, voice, self.clock.clone()));
+        self.settle();
+    }
+
+    fn view(&self) -> Arc<RegistryView> {
+        self.log.borrow().registry.view().expect("bootstrapped")
+    }
+
+    fn core(&mut self, node: u64) -> &mut Core<Stepped, Voice, TestClock> {
+        self.members[node as usize - 1]
+            .core
+            .as_mut()
+            .expect("a running process")
+    }
+
+    fn running(&self, node: u64) -> bool {
+        self.members[node as usize - 1].core.is_some()
+    }
+
+    fn peer_id(&self, node: u64) -> PeerId {
+        PeerId {
+            node: NodeId(node),
+            boot: self.members[node as usize - 1]
+                .core
+                .as_ref()
+                .and_then(Core::boot)
+                .map(|boot| boot.boot_slot),
+        }
+    }
+
+    // Carries one message of `from` to where it goes. What cannot be
+    // carried is handed back, as a transport does.
+    fn carry(&mut self, from: u64, outbound: Outbound) {
+        match outbound {
+            Outbound::To { to, class, .. } => {
+                let to = to.0;
+                if self.cut.contains(&(from, to)) || !self.running(to) {
+                    self.core(from).send_failed(outbound);
+                    return;
+                }
+                let link = match self.links.get(&(from, to, class)) {
+                    Some(link) => *link,
+                    None => {
+                        self.link_seq += 1;
+                        self.links.insert((from, to, class), self.link_seq);
+                        self.link_seq
+                    }
+                };
+                let taken = Origin {
+                    peer: self.peer_id(to),
+                    class,
+                    dialed: true,
+                    link,
+                };
+                self.core(from).sent(&outbound, taken);
+                let origin = Origin {
+                    peer: self.peer_id(from),
+                    class,
+                    dialed: false,
+                    link,
+                };
+                let Outbound::To { message, .. } = outbound else {
+                    return;
+                };
+                if let PeerMessage::Request(request) = &message {
+                    self.carried.push(match request {
+                        Request::Store(_) => "Store",
+                        Request::Commit(_) => "Commit",
+                        Request::Seal(_) => "Seal",
+                        Request::Stop(_) => "Stop",
+                        Request::Verify(_) => "Verify",
+                        Request::Fetch(_) => "Fetch",
+                        Request::Repair(_) => "Repair",
+                    });
+                }
+                self.core(to).peer(origin, message);
+            }
+            Outbound::Reply { origin, message } => {
+                let to = origin.peer.node.0;
+                // An answer goes out on the connection its request came
+                // on, or not at all.
+                let live = self.links.get(&(to, from, origin.class)) == Some(&origin.link);
+                if !live || self.cut.contains(&(from, to)) || !self.running(to) {
+                    return;
+                }
+                let back = Origin {
+                    peer: self.peer_id(from),
+                    class: origin.class,
+                    dialed: true,
+                    link: origin.link,
+                };
+                self.core(to).peer(back, message);
+            }
+        }
+    }
+
+    // One round: every node looks at the registry and its store, and what
+    // it then has to say is carried. Returns whether anything moved.
+    fn round(&mut self) -> bool {
+        let before = self.view().applied;
+        let mut moved = false;
+        for node in 1..=3 {
+            if !self.running(node) {
+                continue;
+            }
+            self.core(node).poll();
+            for outbound in self.core(node).take_outbound() {
+                moved = true;
+                self.carry(node, outbound);
+            }
+        }
+        moved || self.view().applied != before
+    }
+
+    // Rounds until two in a row move nothing.
+    fn settle(&mut self) {
+        let mut quiet = 0;
+        for _ in 0..10_000 {
+            quiet = if self.round() { 0 } else { quiet + 1 };
+            if quiet == 2 {
+                return;
+            }
+        }
+        panic!("the cluster does not come to rest");
+    }
+
+    fn pass(&mut self, ms: u64) {
+        self.clock.0.0.set(self.clock.0.0.get() + ms);
+        self.settle();
+    }
+
+    // Both directions between two nodes stop carrying, and each end is
+    // told about every connection it had there.
+    fn cut(&mut self, a: u64, b: u64) {
+        self.cut.insert((a, b));
+        self.cut.insert((b, a));
+        let gone: Vec<(u64, u64, LinkClass)> = self
+            .links
+            .keys()
+            .filter(|(from, to, _)| (*from, *to) == (a, b) || (*from, *to) == (b, a))
+            .copied()
+            .collect();
+        for (from, to, class) in gone {
+            let link = self.links.remove(&(from, to, class)).expect("listed");
+            for (at, other, dialed) in [(from, to, true), (to, from, false)] {
+                if self.running(at) {
+                    let origin = Origin {
+                        peer: self.peer_id(other),
+                        class,
+                        dialed,
+                        link,
+                    };
+                    self.core(at).peer_down(origin);
+                }
+            }
+        }
+    }
+
+    fn heal(&mut self, a: u64, b: u64) {
+        self.cut.remove(&(a, b));
+        self.cut.remove(&(b, a));
+    }
+
+    // The node that sequences the current epoch of the queue's shard.
+    fn sequencer(&self, name: &str) -> Option<u64> {
+        let view = self.view();
+        let shard = shard_of(&queue(name), SHARDS);
+        view.shard(shard)?
+            .current()
+            .map(|epoch| epoch.sequencer.node.0)
+    }
+
+    fn submit(&mut self, node: u64, name: &str, msg_id: Option<&str>) -> u64 {
+        self.token += 1;
+        let token = self.token;
+        self.core(node).publish(
+            token,
+            Publish {
+                queue: queue(name),
+                msg_id: msg_id.map(|id| Bytes::copy_from_slice(id.as_bytes())),
+                headers: Bytes::new(),
+                payload: Bytes::from(format!("payload-{token}")),
+                expected_generation: None,
+                min_dedup_ms: None,
+            },
+        );
+        token
+    }
+
+    fn acked(&mut self, node: u64, token: u64) -> Option<Acked> {
+        self.core(node)
+            .take_acks()
+            .into_iter()
+            .find(|(acked, _)| *acked == token)
+            .map(|(_, result)| {
+                result.map(|ack| {
+                    (
+                        ack.position.epoch().get(),
+                        ack.position.offset().get(),
+                        ack.duplicate,
+                    )
+                })
+            })
+    }
+
+    // A publish through `node`, to its end.
+    fn publish(&mut self, node: u64, name: &str, msg_id: Option<&str>) -> Acked {
+        let token = self.submit(node, name, msg_id);
+        self.settle();
+        self.acked(node, token).expect("an outcome")
+    }
+
+    fn read(&mut self, node: u64, name: &str) -> Vec<String> {
+        self.core(node).read(
+            1,
+            ReadRequest {
+                queue: QueueName::new(name).expect("valid"),
+                start: ReadStart::Oldest,
+                max_items: 1_000,
+                max_bytes: 1 << 20,
+                wait_ms: 0,
+            },
+        );
+        self.settle();
+        let mut reads = self.core(node).take_reads();
+        let (_, result) = reads.pop().expect("a batch");
+        delivered(&result.expect("readable"))
+    }
+
+    // A graceful stop of one node, to the end, with the others answering.
+    fn stop(&mut self, node: u64) {
+        self.core(node).stop();
+        self.settle();
+        assert_eq!(self.core(node).status(), Status::Stopped);
+        let member = &mut self.members[node as usize - 1];
+        drop(member.core.take().expect("running").into_store());
+        // Its connections end with it.
+        let gone: Vec<(u64, u64, LinkClass)> = self
+            .links
+            .keys()
+            .filter(|(from, to, _)| *from == node || *to == node)
+            .copied()
+            .collect();
+        for (from, to, class) in gone {
+            let link = self.links.remove(&(from, to, class)).expect("listed");
+            let (at, dialed) = if from == node {
+                (to, false)
+            } else {
+                (from, true)
+            };
+            let origin = Origin {
+                peer: PeerId {
+                    node: NodeId(node),
+                    boot: None,
+                },
+                class,
+                dialed,
+                link,
+            };
+            self.core(at).peer_down(origin);
+        }
+        self.settle();
+    }
+
+    // The process of one node dies and its disk loses what was not synced.
+    // Nobody is told: the others find out by what stops coming back.
+    fn crash(&mut self, node: u64) {
+        let member = &mut self.members[node as usize - 1];
+        drop(member.core.take().expect("running").into_store());
+        member.disk.crash();
+        let gone: Vec<(u64, u64, LinkClass)> = self
+            .links
+            .keys()
+            .filter(|(from, to, _)| *from == node || *to == node)
+            .copied()
+            .collect();
+        for (from, to, class) in gone {
+            let link = self.links.remove(&(from, to, class)).expect("listed");
+            let (at, dialed) = if from == node {
+                (to, false)
+            } else {
+                (from, true)
+            };
+            let origin = Origin {
+                peer: PeerId {
+                    node: NodeId(node),
+                    boot: None,
+                },
+                class,
+                dialed,
+                link,
+            };
+            self.core(at).peer_down(origin);
+        }
+    }
+
+    fn proposed(&self) -> Vec<&'static str> {
+        self.log
+            .borrow()
+            .applied
+            .iter()
+            .filter(|(_, outcome)| outcome.is_ok())
+            .map(|(command, _)| match command {
+                Command::Boot { .. } => "Boot",
+                Command::Down { .. } => "Down",
+                Command::Fenced { .. } => "Fenced",
+                Command::SealClean { .. } => "SealClean",
+                Command::Decided { .. } => "Decided",
+                Command::Recovered { .. } => "Recovered",
+                Command::Reseat { .. } => "Reseat",
+                _ => "other",
+            })
+            .filter(|name| *name != "other")
+            .collect()
+    }
+}
+
+#[test]
+fn any_node_takes_a_publish_and_any_node_serves_the_read() {
+    let mut cluster = Cluster::new();
+    let sequencer = cluster.sequencer("orders").expect("an epoch at R = 3");
+    // Through the node that sequences and through the two that hand the
+    // publish to it: one order, three positions.
+    let mut order = vec![sequencer];
+    order.extend((1..=3).filter(|node| *node != sequencer));
+    for (at, node) in order.iter().enumerate() {
+        assert_eq!(
+            cluster.publish(*node, "orders", None),
+            Ok((1, at as u64 + 1, false)),
+            "through node {node}"
+        );
+    }
+    // Every node is a member and holds every record. A member that does
+    // not sequence learns the commit from the sequencer, a moment later.
+    cluster.pass(50);
+    for node in 1..=3 {
+        assert_eq!(
+            cluster.read(node, "orders"),
+            ["1:1", "1:2", "1:3"],
+            "from node {node}"
+        );
+    }
+}
+
+#[test]
+fn a_publish_whose_link_drops_is_unknown_and_a_retry_settles_it() {
+    let mut cluster = Cluster::new();
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    let ingress = (1..=3).find(|node| *node != sequencer).expect("another");
+    let token = cluster.submit(ingress, "orders", Some("m"));
+    // The publish leaves for the sequencer, and the link drops before
+    // anything comes back.
+    for outbound in cluster.core(ingress).take_outbound() {
+        cluster.carry(ingress, outbound);
+    }
+    cluster.cut(ingress, sequencer);
+    // It was dispatched: nobody at the ingress can say what became of it.
+    assert_eq!(
+        cluster.acked(ingress, token),
+        Some(Err(PublishError::UnknownOutcome))
+    );
+    cluster.heal(ingress, sequencer);
+    cluster.settle();
+    // It was in fact appended. The retry with the same message ID finds
+    // it and appends nothing.
+    assert_eq!(
+        cluster.publish(ingress, "orders", Some("m")),
+        Ok((1, 1, true))
+    );
+    cluster.pass(50);
+    assert_eq!(cluster.read(ingress, "orders"), ["1:1"]);
+}
+
+#[test]
+fn a_publish_that_cannot_leave_is_refused_and_may_be_retried() {
+    let mut cluster = Cluster::new();
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    let ingress = (1..=3).find(|node| *node != sequencer).expect("another");
+    cluster.cut(ingress, sequencer);
+    // Nothing was dispatched, so nothing can have been appended.
+    assert_eq!(
+        cluster.publish(ingress, "orders", Some("m")),
+        Err(PublishError::ShardUnavailable)
+    );
+    cluster.heal(ingress, sequencer);
+    assert_eq!(
+        cluster.publish(ingress, "orders", Some("m")),
+        Ok((1, 1, false))
+    );
+}
+
+#[test]
+fn a_node_stops_cleanly_and_the_shard_goes_on_when_it_is_back() {
+    let mut cluster = Cluster::new();
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    let other = (1..=3).find(|node| *node != sequencer).expect("another");
+    cluster
+        .publish(other, "orders", None)
+        .expect("acknowledged");
+    cluster
+        .publish(other, "orders", None)
+        .expect("acknowledged");
+    // The sequencer leaves in order. Its epoch is sealed by all three
+    // members and ends clean, with nothing to repair.
+    cluster.stop(sequencer);
+    let proposed = cluster.proposed();
+    assert!(proposed.contains(&"SealClean"), "{proposed:?}");
+    assert!(!proposed.contains(&"Decided"), "{proposed:?}");
+    // With two nodes there is no third member for a new epoch.
+    assert_eq!(cluster.sequencer("orders"), None);
+    assert_eq!(
+        cluster.publish(other, "orders", None),
+        Err(PublishError::ShardUnavailable)
+    );
+    // What was acknowledged is read from the nodes that stayed.
+    assert_eq!(cluster.read(other, "orders"), ["1:1", "1:2"]);
+    // The node returns, the shard gets its next epoch, and all three
+    // serve the whole queue.
+    cluster.start(sequencer);
+    cluster.pass(1_000);
+    assert_eq!(cluster.publish(other, "orders", None), Ok((2, 1, false)));
+    cluster.pass(50);
+    for node in 1..=3 {
+        assert_eq!(
+            cluster.read(node, "orders"),
+            ["1:1", "1:2", "2:1"],
+            "from node {node}"
+        );
+    }
+}
+
+// The link `at` has to `other`, as `at` sees it.
+fn link_of(cluster: &Cluster, at: u64, other: u64, class: LinkClass, dialed: bool) -> Origin {
+    let key = if dialed {
+        (at, other, class)
+    } else {
+        (other, at, class)
+    };
+    Origin {
+        peer: cluster.peer_id(other),
+        class,
+        dialed,
+        link: *cluster.links.get(&key).expect("a link"),
+    }
+}
+
+fn others(cluster: &Cluster, name: &str) -> (u64, u64, u64) {
+    let sequencer = cluster.sequencer(name).expect("an epoch");
+    let mut rest = (1..=3).filter(|node| *node != sequencer);
+    (
+        sequencer,
+        rest.next().expect("a second node"),
+        rest.next().expect("a third node"),
+    )
+}
+
+#[test]
+fn only_the_connection_a_publish_left_on_settles_it() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, third) = others(&cluster, "orders");
+    // Links exist from an earlier publish.
+    cluster
+        .publish(ingress, "orders", None)
+        .expect("acknowledged");
+    cluster
+        .publish(third, "orders", None)
+        .expect("acknowledged");
+    let token = cluster.submit(ingress, "orders", None);
+    let mut id = 0;
+    for outbound in cluster.core(ingress).take_outbound() {
+        if let Outbound::To {
+            message: PeerMessage::Forward(forward),
+            ..
+        } = &outbound
+        {
+            id = forward.id;
+        }
+        cluster.carry(ingress, outbound);
+    }
+    assert_ne!(id, 0, "the publish was handed on");
+    let forged = PeerMessage::Forwarded(Forwarded {
+        id,
+        result: Err(PublishError::IdNotReady),
+    });
+    // Another node names the publish, on a link the ingress has to it.
+    let stranger = Origin {
+        peer: cluster.peer_id(third),
+        class: LinkClass::Data,
+        dialed: true,
+        link: 5_000,
+    };
+    cluster.core(ingress).peer(stranger, forged.clone());
+    // The sequencer's node names it on another connection than the one it
+    // left on, and on that one in the wrong direction.
+    let right = link_of(&cluster, ingress, sequencer, LinkClass::Data, true);
+    for origin in [
+        Origin {
+            link: right.link + 1_000,
+            ..right
+        },
+        Origin {
+            dialed: false,
+            ..right
+        },
+        Origin {
+            class: LinkClass::Control,
+            ..right
+        },
+    ] {
+        cluster.core(ingress).peer(origin, forged.clone());
+    }
+    assert_eq!(cluster.acked(ingress, token), None);
+    cluster.settle();
+    assert_eq!(cluster.acked(ingress, token), Some(Ok((1, 3, false))));
+}
+
+#[test]
+fn the_late_end_of_an_old_connection_does_not_touch_a_new_one() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    cluster
+        .publish(ingress, "orders", None)
+        .expect("acknowledged");
+    let old = link_of(&cluster, ingress, sequencer, LinkClass::Data, true);
+    cluster.cut(ingress, sequencer);
+    cluster.heal(ingress, sequencer);
+    let token = cluster.submit(ingress, "orders", None);
+    for outbound in cluster.core(ingress).take_outbound() {
+        cluster.carry(ingress, outbound);
+    }
+    // The publish left on a new connection. The end of the old one is
+    // reported once more, late.
+    cluster.core(ingress).peer_down(old);
+    assert_eq!(cluster.acked(ingress, token), None);
+    cluster.settle();
+    assert_eq!(cluster.acked(ingress, token), Some(Ok((1, 2, false))));
+}
+
+#[test]
+fn a_publish_that_waited_out_its_time_unsent_never_leaves() {
+    let mut cluster = Cluster::new();
+    let (_, ingress, _) = others(&cluster, "orders");
+    let token = cluster.submit(ingress, "orders", Some("m"));
+    // Nobody takes what the node has to send, for longer than it waits
+    // for an outcome.
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 5_001);
+    cluster.core(ingress).poll();
+    // The publish never left, so its client may simply retry.
+    assert_eq!(
+        cluster.acked(ingress, token),
+        Some(Err(PublishError::ShardUnavailable))
+    );
+    // And it does not leave now, behind the back of the client that was
+    // just told so.
+    let late = cluster.core(ingress).take_outbound();
+    assert!(
+        !late.iter().any(|outbound| matches!(
+            outbound,
+            Outbound::To {
+                message: PeerMessage::Forward(_),
+                ..
+            }
+        )),
+        "{late:?}"
+    );
+    cluster.settle();
+    assert_eq!(
+        cluster.publish(ingress, "orders", Some("m")),
+        Ok((1, 1, false))
+    );
+}
+
+#[test]
+fn a_node_that_halts_says_nothing_more_to_the_others() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    let token = cluster.submit(sequencer, "orders", None);
+    for outbound in cluster.core(sequencer).take_outbound() {
+        cluster.carry(sequencer, outbound);
+    }
+    // The member took the record into memory and its answer waits to be
+    // sent. Then its store halts: what it held is gone.
+    cluster.core(member).store_mut().inject = Some(StoreEvent::Halted);
+    cluster.core(member).poll();
+    assert_eq!(
+        cluster.core(member).status(),
+        Status::Halted(HaltReason::Storage)
+    );
+    assert_eq!(cluster.core(member).take_outbound(), []);
+    // Nor does it take anything further: a publish handed to it now gets
+    // no answer at all, not even a refusal it would have to make up.
+    let origin = link_of(&cluster, member, sequencer, LinkClass::Data, false);
+    let late = PeerMessage::Forward(Forward {
+        id: 77,
+        publish: Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"late"),
+            expected_generation: None,
+            min_dedup_ms: None,
+        },
+        budget_ms: 100,
+    });
+    cluster.core(member).peer(origin, late);
+    assert_eq!(cluster.core(member).take_outbound(), []);
+    // The record was never held by all three, and is not acknowledged.
+    cluster.members[member as usize - 1].core = None;
+    cluster.settle();
+    assert_eq!(cluster.acked(sequencer, token), None);
+}
+
+#[test]
+fn a_read_waiting_on_a_member_wakes_when_the_commit_arrives() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster.core(member).read(
+        7,
+        ReadRequest {
+            queue: queue("orders"),
+            start: ReadStart::Oldest,
+            max_items: 10,
+            max_bytes: 1 << 20,
+            wait_ms: 10_000,
+        },
+    );
+    cluster.settle();
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // The member holds the record and does not know it committed.
+    assert!(cluster.core(member).take_reads().is_empty());
+    // The sequencer says so a moment later, with no other publish, tick
+    // or registry change to carry the news.
+    cluster.pass(30);
+    let reads = cluster.core(member).take_reads();
+    let [(7, Ok(batch))] = &reads[..] else {
+        panic!("the read did not end: {reads:?}");
+    };
+    assert_eq!(delivered(batch), ["1:1"]);
+}
+
+#[test]
+fn a_peer_naming_far_slots_costs_one_barrier_at_a_time() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    let view = cluster.view();
+    let epoch = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current())
+        .expect("an epoch")
+        .clone();
+    let me = epoch.replica(NodeId(member)).expect("a member");
+    let seal = PeerMessage::Request(Request::Seal(Seal {
+        member: Member {
+            key: epoch.key,
+            sequencer: epoch.sequencer,
+            replica: me,
+        },
+        // No registry is anywhere near this slot.
+        required_slot: Slot(1 << 40),
+    }));
+    let origin = Origin {
+        class: LinkClass::Control,
+        link: 9_000,
+        ..link_of(&cluster, member, sequencer, LinkClass::Data, false)
+    };
+    let before = cluster.log.borrow().barriers;
+    for _ in 0..5 {
+        cluster.core(member).peer(origin, seal.clone());
+    }
+    // The first makes the node ask the registry. That proves the slot is
+    // not decided yet, and for a while the others only repeat it.
+    assert_eq!(cluster.log.borrow().barriers - before, 1);
+    cluster.pass(100);
+    assert_eq!(cluster.log.borrow().barriers - before, 2);
+    // Nobody names the slot any more, and the node stops asking.
+    cluster.pass(1_000);
+    assert_eq!(cluster.log.borrow().barriers - before, 2);
+}
+
+#[test]
+fn evidence_counts_only_from_the_node_it_is_about() {
+    use crate::core::speaks_for;
+    use autobus_core::id::{Epoch, EpochKey, Offset, ShardId};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{FenceReceipt, RepairReceipt, SealAnswer};
+    use autobus_core::wire::{RangeCall, RangeDone, RangeError, RangeReply, Reply, StoreAnswer};
+
+    let boot = |node: u64, slot: u64| Incarnation {
+        generation: GENERATION,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    // A member, a later boot of its node, and another node.
+    let (first, later, stranger) = (boot(2, 6), boot(2, 40), boot(3, 7));
+    let key = EpochKey {
+        generation: GENERATION,
+        shard: ShardId(0),
+        epoch: Epoch::new(1).expect("an epoch"),
+    };
+    let member = |replica| Member {
+        key,
+        sequencer: boot(1, 5),
+        replica,
+    };
+    let fence = |member, answered_by| FenceReceipt {
+        key,
+        member,
+        answered_by,
+        applied: Slot(41),
+    };
+    let sealed = |member, answered_by| {
+        Reply::Sealed(SealAnswer {
+            fence: fence(member, answered_by),
+            tail: None,
+        })
+    };
+    let range = |to, result| {
+        Reply::Range(Box::new(RangeReply {
+            call: RangeCall {
+                id: 1,
+                to,
+                key,
+                required_slot: Slot(44),
+                decision: None,
+                range: OffsetRange::new(
+                    Offset::new(1).expect("an offset"),
+                    Offset::new(2).expect("an offset"),
+                )
+                .expect("a range"),
+                timeout_ms: 1_000,
+            },
+            result,
+        }))
+    };
+    let held = || {
+        Ok(RangeDone::Verified(RepairReceipt {
+            key,
+            decided_at: Slot(44),
+            holder: first,
+            ranges: Vec::new(),
+        }))
+    };
+    let cases: Vec<(&str, Incarnation, Reply, bool)> = vec![
+        // A fence the member's node made before it restarted, sent by
+        // the boot that holds the store now.
+        (
+            "an earlier receipt",
+            later,
+            Reply::Fenced(fence(first, first)),
+            true,
+        ),
+        (
+            "its own receipt",
+            later,
+            Reply::Fenced(fence(first, later)),
+            true,
+        ),
+        ("a seal the same way", later, sealed(first, first), true),
+        (
+            "a receipt from the future",
+            first,
+            Reply::Fenced(fence(first, later)),
+            false,
+        ),
+        (
+            "a member assigned after the receipt",
+            later,
+            Reply::Fenced(fence(later, first)),
+            false,
+        ),
+        (
+            "another node's member",
+            stranger,
+            Reply::Fenced(fence(first, stranger)),
+            false,
+        ),
+        ("another node's seal", stranger, sealed(first, first), false),
+        (
+            "behind, from a later boot",
+            later,
+            Reply::SealBehind {
+                member: member(first),
+                applied: Slot(3),
+            },
+            true,
+        ),
+        (
+            "behind, from an earlier boot than the member",
+            first,
+            Reply::SealBehind {
+                member: member(later),
+                applied: Slot(3),
+            },
+            false,
+        ),
+        (
+            "an exit attested by a later boot",
+            later,
+            Reply::Exited {
+                key,
+                sequencer: first,
+                attested_by: later,
+            },
+            true,
+        ),
+        (
+            "an exit attested by the same boot",
+            later,
+            Reply::Exited {
+                key,
+                sequencer: later,
+                attested_by: later,
+            },
+            false,
+        ),
+        (
+            "an exit attested by another node",
+            stranger,
+            Reply::Exited {
+                key,
+                sequencer: first,
+                attested_by: stranger,
+            },
+            false,
+        ),
+        (
+            "a store answered by a later boot",
+            later,
+            Reply::Store {
+                member: member(first),
+                responder: first,
+                answer: StoreAnswer::Stored {
+                    tail: Offset::new(1).expect("an offset"),
+                },
+            },
+            false,
+        ),
+        (
+            "a stretch held by the boot asked",
+            first,
+            range(first, held()),
+            true,
+        ),
+        (
+            "a stretch held, said by another boot",
+            later,
+            range(first, held()),
+            false,
+        ),
+        (
+            "nothing done, said by a later boot",
+            later,
+            range(first, Err(RangeError::Stale)),
+            true,
+        ),
+        (
+            "nothing done, said by another node",
+            stranger,
+            range(first, Err(RangeError::Stale)),
+            false,
+        ),
+    ];
+    for (what, sender, reply, expected) in cases {
+        assert_eq!(speaks_for(sender, &reply), expected, "{what}");
+    }
+}
+
+#[test]
+fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, third) = others(&cluster, "orders");
+    for _ in 0..3 {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+    }
+    // Acknowledged from memory on all three. One member dies before any
+    // of it reaches its disk.
+    cluster.crash(member);
+    let carried_before = cluster.carried.len();
+    // The sequencer notices when a store gets no answer, and asks for a
+    // new epoch.
+    let token = cluster.submit(sequencer, "orders", None);
+    cluster.pass(3_001);
+    assert!(
+        cluster.proposed().contains(&"Reseat"),
+        "{:?}",
+        cluster.proposed()
+    );
+    let _ = cluster.acked(sequencer, token);
+    // The dead member has not answered its seal, so the old epoch has no
+    // end yet.
+    cluster.pass(1_000);
+    assert!(!cluster.proposed().contains(&"Recovered"));
+    // It comes back with a shorter tail than was acknowledged. The end is
+    // fixed from what all three report, the two that hold everything
+    // verify it, and the one that returned copies what it lacks.
+    cluster.start(member);
+    for _ in 0..20 {
+        cluster.pass(500);
+    }
+    let proposed = cluster.proposed();
+    assert!(proposed.contains(&"Decided"), "{proposed:?}");
+    assert!(proposed.contains(&"Recovered"), "{proposed:?}");
+    // The copy went the way it is meant to: the member was told to make
+    // itself a holder, and pulled the stretch from one.
+    let after_crash = &cluster.carried[carried_before..];
+    assert!(after_crash.contains(&"Repair"), "{after_crash:?}");
+    assert!(after_crash.contains(&"Fetch"), "{after_crash:?}");
+    // Nothing that was acknowledged is missing, on any node, the one that
+    // lost it included.
+    for node in [sequencer, member, third] {
+        let read = cluster.read(node, "orders");
+        assert!(
+            read.starts_with(&["1:1".to_owned(), "1:2".to_owned(), "1:3".to_owned()]),
+            "node {node} reads {read:?}"
+        );
+        assert!(!read.iter().any(|item| item.starts_with("gap")), "{read:?}");
+    }
+}
+
+// The same three nodes, each in its own host loop, with links that are
+// queues between the loops. What the rig above carries by hand here goes
+// the way it goes in a process: out of the core, through the loop, onto a
+// link, into the other loop and its core, and back.
+mod hosts {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use autobus_core::id::NodeId;
+    use autobus_core::ingress::{Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo};
+    use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
+    use autobus_core::registry::RegistryView;
+    use autobus_core::wire::RegistryMessage;
+    use bytes::Bytes;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::host::{Handle, Host, LinkEvent, LinkEvents, Links, SystemClock, Wakeup};
+
+    #[derive(Default)]
+    struct Wire {
+        queues: BTreeMap<(u64, LinkClass), mpsc::Sender<LinkEvent>>,
+        // What each node last said of itself.
+        peers: BTreeMap<u64, PeerId>,
+        links: BTreeMap<(u64, u64, LinkClass), u64>,
+        link_seq: u64,
+    }
+
+    struct End {
+        me: u64,
+        wire: Arc<Mutex<Wire>>,
+    }
+
+    impl Links for End {
+        fn send(&self, to: NodeId, class: LinkClass, message: PeerMessage) -> Option<Origin> {
+            let mut wire = self.wire.lock().expect("the wire");
+            let (me, other) = (*wire.peers.get(&self.me)?, *wire.peers.get(&to.0)?);
+            let link = match wire.links.get(&(self.me, to.0, class)) {
+                Some(link) => *link,
+                None => {
+                    wire.link_seq += 1;
+                    let link = wire.link_seq;
+                    wire.links.insert((self.me, to.0, class), link);
+                    link
+                }
+            };
+            let arrives = Origin {
+                peer: me,
+                class,
+                dialed: false,
+                link,
+            };
+            wire.queues
+                .get(&(to.0, class))?
+                .try_send(LinkEvent::Message(arrives, message))
+                .ok()?;
+            Some(Origin {
+                peer: other,
+                class,
+                dialed: true,
+                link,
+            })
+        }
+
+        fn reply(&self, origin: Origin, message: PeerMessage) {
+            let wire = self.wire.lock().expect("the wire");
+            let to = origin.peer.node.0;
+            // On the connection the request came on, or not at all.
+            if wire.links.get(&(to, self.me, origin.class)) != Some(&origin.link) {
+                return;
+            }
+            let (Some(me), Some(queue)) = (
+                wire.peers.get(&self.me),
+                wire.queues.get(&(to, origin.class)),
+            ) else {
+                return;
+            };
+            let arrives = Origin {
+                peer: *me,
+                class: origin.class,
+                dialed: true,
+                link: origin.link,
+            };
+            let _ = queue.try_send(LinkEvent::Message(arrives, message));
+        }
+
+        fn update(&self, _: Arc<RegistryView>, local: PeerId) {
+            self.wire
+                .lock()
+                .expect("the wire")
+                .peers
+                .insert(self.me, local);
+        }
+
+        fn registry(&self, _: Origin, _: RegistryMessage) {}
+    }
+
+    fn start(cluster: &Cluster, wire: &Arc<Mutex<Wire>>, node: u64) -> Handle {
+        let store = Stepped::new(Memory::default().open(storage_config()).expect("opens"));
+        let nonce = [node as u8; 16];
+        let voice = Voice {
+            log: Rc::clone(&cluster.log),
+            pending: VecDeque::new(),
+            barriers: VecDeque::new(),
+            events: VecDeque::new(),
+            requests: 0,
+            process: nonce,
+            boot: None,
+            seen: cluster.view().applied,
+        };
+        let config = Config {
+            node: NodeId(node),
+            nonce,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+            limits: Limits::default(),
+            admission_budget_ms: 1_000,
+            shutdown_seal_grace_ms: 5_000,
+        };
+        let clock = SystemClock::start();
+        let core = Core::new(config, store, voice, clock);
+        let info = ServerInfo {
+            server_id: format!("node-{node}"),
+            server_name: format!("node-{node}"),
+            version: "0.1.0".to_owned(),
+            cluster_id: cluster.view().cluster.cluster_id,
+            max_payload: 1 << 20,
+            connect_urls: Vec::new(),
+        };
+        let (host, handle) = Host::new(core, Wakeup::default(), clock, info, |_| Vec::new());
+        let mut queues = Vec::new();
+        for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+            let (sender, receiver) = mpsc::channel(1_024);
+            wire.lock()
+                .expect("the wire")
+                .queues
+                .insert((node, class), sender);
+            queues.push(receiver);
+        }
+        let bulk = queues.pop().expect("three queues");
+        let data = queues.pop().expect("three queues");
+        let control = queues.pop().expect("three queues");
+        let host = host.with_links(
+            Box::new(End {
+                me: node,
+                wire: Arc::clone(wire),
+            }),
+            LinkEvents {
+                control,
+                data,
+                bulk,
+            },
+        );
+        tokio::task::spawn_local(async move {
+            let _ = host.run().await;
+        });
+        handle
+    }
+
+    fn message(payload: &str) -> Publish {
+        Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::copy_from_slice(payload.as_bytes()),
+            expected_generation: None,
+            min_dedup_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn three_hosts_carry_publishes_and_reads_over_their_links() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            // The registry state of the rig above, with none of its
+            // cores: every node runs in a loop of its own here.
+            let mut cluster = Cluster::new();
+            for node in 1..=3 {
+                cluster.stop(node);
+            }
+            let wire = Arc::new(Mutex::new(Wire::default()));
+            let handles: Vec<Handle> = (1..=3).map(|node| start(&cluster, &wire, node)).collect();
+            // One publish through each node, as soon as the shard has an
+            // epoch on the three of them.
+            for (at, handle) in handles.iter().enumerate() {
+                let payload = format!("through-{}", at + 1);
+                loop {
+                    match handle.publish(message(&payload)).await {
+                        Ok(ack) => {
+                            assert!(!ack.duplicate);
+                            break;
+                        }
+                        Err(error) => {
+                            assert!(error.is_retryable(), "{error:?}");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+            }
+            // Every node serves all three from its own copy, once the
+            // commit has reached it.
+            for handle in &handles {
+                loop {
+                    let batch = handle
+                        .read(ReadRequest {
+                            queue: queue("orders"),
+                            start: ReadStart::Oldest,
+                            max_items: 10,
+                            max_bytes: 1 << 20,
+                            wait_ms: 200,
+                        })
+                        .await
+                        .expect("readable");
+                    let payloads: Vec<String> = batch
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            ReadItem::Record(record) => {
+                                Some(String::from_utf8_lossy(record.payload()).into_owned())
+                            }
+                            ReadItem::Gap(_) => None,
+                        })
+                        .collect();
+                    if payloads.len() == 3 {
+                        assert_eq!(payloads, ["through-1", "through-2", "through-3"]);
+                        break;
+                    }
+                }
+            }
+            for handle in &handles {
+                handle.stop();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), done)
+            .await
+            .expect("three hosts settle in time");
+    }
+}

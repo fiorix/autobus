@@ -90,6 +90,14 @@ pub(crate) enum Entry {
     Fence(Member, FenceReceipt),
     Sealed(Member, TailReport),
     Verified(RepairReceipt),
+    CopyScan(Slot),
+    // A mixed or copy-only receipt cannot raise an original member's
+    // tail or turn a missing original record into a durable one.
+    Installed {
+        receipt: RepairReceipt,
+        required_slot: Slot,
+        ends: Vec<(u64, u64)>,
+    },
     Clean(Incarnation, Vec<(Member, Offset)>),
     Rescanned {
         tails: Vec<(Member, Offset, Offset)>,
@@ -101,6 +109,7 @@ codec_enum!(Entry {
     3=>Quiesced(member,commit),4=>Fence(member,receipt),5=>Sealed(member,report),
     6=>Verified(receipt),7=>Clean(boot,commits),
     8=>Rescanned {tails,ends},
+    9=>Installed {receipt,required_slot,ends},10=>CopyScan(slot),
 });
 
 impl State {
@@ -184,7 +193,20 @@ impl State {
                 e.tail = e.tail.max(report.tail);
                 e.status = Status::Sealed(report);
             }
+            Entry::CopyScan(high) => self.high = self.high.max(high),
+            Entry::Installed {
+                receipt,
+                required_slot,
+                ends,
+            } => {
+                if receipt.decided_at > required_slot || receipt.ranges.is_empty() {
+                    return Err(invalid("meta.journal: invalid copy completion"));
+                }
+                self.high = self.high.max(required_slot);
+                self.confirmed.extend(ends);
+            }
             Entry::Verified(receipt) => {
+                self.high = self.high.max(receipt.decided_at);
                 let e = self
                     .epochs
                     .get_mut(&receipt.key)
@@ -260,6 +282,13 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    // Provisioning may repeat a torn first write. Even one byte of a
+    // later entry is evidence that somebody started using this store.
+    #[cfg(target_os = "linux")]
+    pub fn initial_prefix(bytes: &[u8]) -> bool {
+        frame(0, &[]).starts_with(bytes)
+    }
+
     pub fn init(d: &Device) -> io::Result<()> {
         d.write_meta(LOG, &frame(0, &[]), false)?;
         d.sync_data(LOG)?;

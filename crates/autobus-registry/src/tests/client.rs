@@ -1,22 +1,31 @@
 //! The client handle, on a real directory and on one that misbehaves.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
-    Applied, Command, HaltReason, RegistryClient, RegistryEvent, Rejected, RequestId, SubmitError,
+    Applied, Command, HaltReason, NodeView, RegistryClient, RegistryEvent, Rejected, RequestId,
+    SubmitError,
 };
 use autobus_core::time::MonoTime;
+use autobus_core::wire::RegistryMessage;
 
-use super::durable::Memory;
+use super::durable::create;
 use super::*;
 use crate::client::MAX_OPEN;
-use crate::engine::Engine;
-use crate::{LocalRegistry, OpenError};
+use crate::engine::Seat;
+use crate::testing::disk::Memory;
+use crate::testing::network::Group;
+use crate::{Inbox, LocalRegistry, OpenError, Outbox};
+
+/// Half of what one peer message holds, less what the consensus crate adds.
+const MAX_PAYLOAD: u32 = 523_232;
 
 struct Unpark(Thread);
 
@@ -109,14 +118,21 @@ impl Drop for Scratch {
     }
 }
 
+fn create_in(dir: &Scratch) -> Result<LocalRegistry, OpenError> {
+    let genesis = crate::genesis(GENERATION, ReplicaId(1));
+    LocalRegistry::create(&dir.0, genesis, bootstrap(1, 4), Box::new(()), waker())
+}
+
+fn open_in(dir: &Scratch) -> Result<LocalRegistry, OpenError> {
+    let genesis = crate::genesis(GENERATION, ReplicaId(1));
+    LocalRegistry::open(&dir.0, genesis, ReplicaId(1), Box::new(()), waker())
+}
+
 #[test]
 fn a_registry_survives_restarts_on_a_real_directory() {
     let dir = Scratch::new("restart");
-    assert!(matches!(
-        LocalRegistry::open(&dir.0, waker()),
-        Err(OpenError::Missing)
-    ));
-    let mut registry = LocalRegistry::create(&dir.0, bootstrap(1, 4), waker()).expect("created");
+    assert!(matches!(open_in(&dir), Err(OpenError::Missing)));
+    let mut registry = create_in(&dir).expect("created");
     assert_eq!(registry.view().applied, Slot(0));
     let first = booted(&mut registry, 1);
 
@@ -153,11 +169,8 @@ fn a_registry_survives_restarts_on_a_real_directory() {
     // Submitted and never polled: dropping finishes it.
     registry.submit(vec![tick(&registry)]);
     drop(registry);
-    assert!(matches!(
-        LocalRegistry::create(&dir.0, bootstrap(1, 4), waker()),
-        Err(OpenError::Exists)
-    ));
-    let mut registry = LocalRegistry::open(&dir.0, waker()).expect("opened");
+    assert!(matches!(create_in(&dir), Err(OpenError::Exists)));
+    let mut registry = open_in(&dir).expect("opened");
     let view = registry.view();
     assert_eq!((view.time_ms, view.applied), (20, Slot(3)));
     assert_eq!(view.nodes[&NodeId(1)].boot, Some(first.boot_slot));
@@ -183,7 +196,7 @@ fn a_registry_survives_restarts_on_a_real_directory() {
 #[test]
 fn requests_that_wait_for_a_sync_share_the_next_slot() {
     let memory = Memory::default();
-    let engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");
+    let engine = create(&memory, bootstrap(1, 1)).expect("created");
     let mut registry = LocalRegistry::start(engine, waker()).expect("started");
     booted(&mut registry, 1);
 
@@ -217,17 +230,37 @@ fn requests_that_wait_for_a_sync_share_the_next_slot() {
 }
 
 #[test]
+fn a_proposal_is_named_by_the_boot_that_submits_it() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    let named = |nonce: u8, request: RequestId| {
+        let id = ProposalId {
+            process: [nonce; 16],
+            seq: request.0,
+        };
+        let (log, id) = (memory.content("log"), id.to_bytes());
+        log.windows(id.len()).any(|bytes| bytes == id)
+    };
+    let boot = registry.submit(vec![boot(None, 7)]);
+    answer(&mut registry, boot);
+    let tick = registry.submit(vec![tick(&registry)]);
+    answer(&mut registry, tick);
+    assert!(named(7, boot) && named(7, tick));
+    assert!(!named(7, RequestId(tick.0 + 1)));
+}
+
+#[test]
 fn no_slot_exceeds_the_payload_limit() {
     let memory = Memory::default();
-    let engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");
+    let engine = create(&memory, bootstrap(1, 1)).expect("created");
     let mut registry = LocalRegistry::start(engine, waker()).expect("started");
     booted(&mut registry, 1);
-    let commands = vec![tick(&registry); 523_776 / 17 + 1];
+    let commands = vec![tick(&registry); MAX_PAYLOAD as usize / 17 + 1];
     let request = registry.submit(commands);
     let RegistryEvent::Refused { reason, .. } = answer(&mut registry, request) else {
         panic!("refused");
     };
-    assert_eq!(reason, SubmitError::TooLarge { limit: 523_776 });
+    assert_eq!(reason, SubmitError::TooLarge { limit: MAX_PAYLOAD });
     // The limit holds for a slot too, however much waits for one.
     memory.pause(true);
     let commands = vec![tick(&registry); 523_000 / 17];
@@ -246,7 +279,7 @@ fn no_slot_exceeds_the_payload_limit() {
 fn a_failed_disk_halts_the_registry_and_answers_everyone() {
     for sync in [false, true] {
         let memory = Memory::default();
-        let engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");
+        let engine = create(&memory, bootstrap(1, 1)).expect("created");
         let mut registry = LocalRegistry::start(engine, waker()).expect("started");
         booted(&mut registry, 1);
         let before = registry.view();
@@ -279,7 +312,7 @@ fn a_failed_disk_halts_the_registry_and_answers_everyone() {
 }
 
 fn started(memory: &Memory) -> LocalRegistry {
-    let engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");
+    let engine = create(memory, bootstrap(1, 1)).expect("created");
     LocalRegistry::start(engine, waker()).expect("started")
 }
 
@@ -363,7 +396,7 @@ fn oversized_submissions_never_wait_for_the_disk() {
     booted(&mut registry, 1);
     let first = tick(&registry);
     hang(&memory, &mut registry, first);
-    let oversized = vec![tick(&registry); 523_776 / 17 + 1];
+    let oversized = vec![tick(&registry); MAX_PAYLOAD as usize / 17 + 1];
     for _ in 0..MAX_OPEN {
         let request = registry.submit(oversized.clone());
         // The disk still hangs, and no room is used up.
@@ -431,7 +464,7 @@ impl Wake for Count {
 
 #[test]
 fn a_refusal_wakes_the_host_like_any_other_event() {
-    let engine = Engine::create(Memory::default(), bootstrap(1, 1)).expect("created");
+    let engine = create(&Memory::default(), bootstrap(1, 1)).expect("created");
     let wakes = Arc::new(Count(AtomicUsize::new(0)));
     let mut registry = LocalRegistry::start(engine, wakes.clone().into()).expect("started");
     assert!(registry.poll().is_none());
@@ -441,4 +474,127 @@ fn a_refusal_wakes_the_host_like_any_other_event() {
         registry.poll(),
         Some(RegistryEvent::Refused { .. })
     ));
+}
+
+/// Leads to the inboxes of the other nodes, once they are there.
+#[derive(Clone, Default)]
+struct Post(Arc<Mutex<BTreeMap<NodeId, Inbox>>>);
+
+struct Sender {
+    from: NodeId,
+    post: Post,
+}
+
+impl Outbox for Sender {
+    fn send(&self, to: NodeId, class: LinkClass, message: RegistryMessage) -> bool {
+        let origin = Origin {
+            peer: PeerId {
+                node: self.from,
+                boot: None,
+            },
+            class,
+            dialed: false,
+            link: self.from.0,
+        };
+        let inboxes = self.post.0.lock().expect("inboxes");
+        let inbox = inboxes.get(&to);
+        inbox.is_some_and(|inbox| {
+            inbox.deliver(origin, message);
+            true
+        })
+    }
+
+    fn reply(&self, _: Origin, _: RegistryMessage) -> bool {
+        false
+    }
+}
+
+/// A handle on a thread of its own for each of three voters.
+fn three_threads(post: &Post) -> Vec<(Memory, LocalRegistry)> {
+    let others = vec![plain_node(), plain_node()];
+    let (group, view) = Group::found(bootstrap(3, 1), others).expect("valid");
+    let start = |(node, state): (&NodeId, &NodeView)| {
+        let seat = Seat {
+            genesis: group.genesis.clone(),
+            replica: state.replica,
+            seed: [node.0 as u8; 32],
+            outbox: Box::new(Sender {
+                from: *node,
+                post: post.clone(),
+            }),
+        };
+        let memory = Memory::default();
+        let engine = group.join(memory.clone(), seat).expect("joined");
+        let registry = LocalRegistry::start(engine, waker()).expect("started");
+        let mut inboxes = post.0.lock().expect("inboxes");
+        inboxes.insert(*node, registry.inbox());
+        (memory, registry)
+    };
+    view.nodes.iter().map(start).collect()
+}
+
+#[test]
+fn three_handles_agree_on_threads_of_their_own() {
+    let post = Post::default();
+    let mut nodes = three_threads(&post);
+    for (index, (_, registry)) in nodes.iter_mut().enumerate() {
+        let barrier = registry.read_barrier(MonoTime::ZERO);
+        assert!(matches!(
+            answer(registry, barrier),
+            RegistryEvent::Barrier { .. }
+        ));
+        let node = NodeId(index as u64 + 1);
+        let command = Command::Boot {
+            generation: GENERATION,
+            node,
+            expected_prev: None,
+            nonce: [index as u8 + 1; 16],
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+        };
+        let request = registry.submit(vec![command]);
+        assert!(matches!(
+            answer(registry, request),
+            RegistryEvent::Completed { outcomes, .. } if outcomes[0].is_ok()
+        ));
+    }
+    // One of them goes away, and its inbox stays behind.
+    drop(nodes.pop());
+    let (_, first) = &mut nodes[0];
+    let request = first.submit(vec![tick(first)]);
+    let RegistryEvent::Completed { slot, .. } = answer(first, request) else {
+        panic!("two are enough");
+    };
+    let (_, second) = &mut nodes[1];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while second.view().applied < slot {
+        assert!(Instant::now() < deadline, "never told");
+        thread::park_timeout(Duration::from_millis(1));
+    }
+    assert_eq!(second.view().time_ms, 10);
+}
+
+#[test]
+fn messages_do_not_pile_up_behind_a_disk_that_hangs() {
+    let post = Post::default();
+    let nodes = three_threads(&post);
+    let (memory, registry) = &nodes[0];
+    memory.pause(true);
+    // Whatever it does next hangs in a sync.
+    let sender = Sender {
+        from: NodeId(9),
+        post: post.clone(),
+    };
+    let message = || RegistryMessage::Consensus(vec![0; 1 << 20].into());
+    let inbox = registry.inbox();
+    for _ in 0..100 {
+        assert!(sender.send(NodeId(1), LinkClass::Control, message()));
+    }
+    assert!(inbox.waiting_bytes() < 34 << 20);
+    memory.pause(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while inbox.waiting_bytes() > 0 {
+        assert!(Instant::now() < deadline, "never taken in");
+        thread::park_timeout(Duration::from_millis(1));
+    }
 }

@@ -17,9 +17,11 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
 };
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, RegistryView, Settings,
+    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, ProposalId, RegistryView,
+    Settings,
 };
 use autobus_core::store::{LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -175,11 +177,6 @@ enum Work {
     Request(Request),
     ToSequencer(Reply),
     ToCoordinator(Reply),
-    Verify(
-        autobus_core::id::EpochKey,
-        autobus_core::id::Slot,
-        autobus_core::range::OffsetRange,
-    ),
 }
 
 impl Rig {
@@ -234,6 +231,10 @@ impl Rig {
     fn apply(&mut self, from: Option<Incarnation>, commands: Vec<Command>) -> Vec<Outcome> {
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: self.log.len() as u64,
+            },
             from,
             commands: commands.clone(),
         };
@@ -324,24 +325,6 @@ impl Rig {
                     };
                     let mut out = Vec::new();
                     process.coordinator.on_reply(now, reply, &mut out);
-                    self.route_coordinator(out);
-                }
-                Work::Verify(key, decided_at, range) => {
-                    let now = self.now;
-                    let result = self.call(StoreOp::Verify {
-                        key,
-                        decided_at,
-                        range,
-                    });
-                    let mut out = Vec::new();
-                    if let Some(process) = &mut self.process {
-                        match result {
-                            Ok(StoreReply::Verified(receipt)) => {
-                                process.coordinator.on_verified(now, receipt, &mut out);
-                            }
-                            _ => process.coordinator.on_verify_failed(now, key, range),
-                        }
-                    }
                     self.route_coordinator(out);
                 }
             }
@@ -455,11 +438,6 @@ impl Rig {
             self.work.push_back(match output {
                 coordinator::Output::Send { request, .. } => Work::Request(request),
                 coordinator::Output::Propose(commands) => Work::Propose(commands),
-                coordinator::Output::Verify {
-                    key,
-                    decided_at,
-                    range,
-                } => Work::Verify(key, decided_at, range),
             });
         }
     }
@@ -487,10 +465,20 @@ impl Rig {
             self.route_sequencer(out);
             return;
         }
+        // The node asks itself, as a link to itself would carry it.
+        let origin = Origin {
+            peer: PeerId {
+                node: NODE,
+                boot: Some(process.boot.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: 0,
+        };
         let mut out = Vec::new();
         process
             .replica
-            .on_request(self.store.local(), now, NODE, request, &mut out);
+            .on_request(self.store.local(), now, origin, request, &mut out);
         self.pump(out);
     }
 
@@ -512,7 +500,9 @@ impl Rig {
             }
         }
         for output in out {
-            if let replica::Output::Send { reply, .. } = output {
+            if let replica::Output::Reply { reply, .. } | replica::Output::Report { reply, .. } =
+                output
+            {
                 self.work.push_back(match reply {
                     Reply::Store { .. } | Reply::Durable { .. } => Work::ToSequencer(reply),
                     other => Work::ToCoordinator(other),
@@ -803,6 +793,11 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
             Command::StopSequencer { .. } => "StopSequencer",
             Command::Recovered { .. } => "Recovered",
             Command::ForceEnd { .. } => "ForceEnd",
+            Command::TokenCreate { .. } => "TokenCreate",
+            Command::Admit { .. } => "Admit",
+            Command::Suspect { .. } => "Suspect",
+            Command::Unsuspect { .. } => "Unsuspect",
+            Command::Promote { .. } => "Promote",
         })
         .collect()
 }

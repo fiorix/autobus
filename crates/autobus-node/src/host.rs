@@ -9,6 +9,12 @@
 //! The core is given the machine's clocks and reads them itself whenever
 //! it dates something. The loop reads them too, for how long to sleep and
 //! for when a publish arrived.
+//!
+//! What the core has to say to other nodes the loop hands to the links,
+//! and what the links bring it hands to the core, or to the node's
+//! registry when it is for that. The loop tells the core at once whether
+//! a message was taken for sending, so the core never waits for an
+//! answer to something that did not leave.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -17,18 +23,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use autobus_core::id::{ClientKey, Permissions};
+use autobus_core::id::{ClientKey, NodeId, Permissions, Slot};
 use autobus_core::ingress::{
     Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
     ReadRequest, ServerInfo,
 };
+use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{RegistryClient, RegistryView};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::core::{Clock, Core, Status};
+use autobus_core::wire::RegistryMessage;
+
+use crate::core::{Clock, Core, Outbound, Status};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -226,6 +235,62 @@ impl Clock for SystemClock {
     }
 }
 
+/// The links to other nodes, as the loop uses them. No call may block.
+pub trait Links: Send {
+    /// Queues `message` on the link this node dialed to `to`, and says
+    /// which connection took it. `None` when none did: no link is up, or
+    /// its queue is full.
+    fn send(&self, to: NodeId, class: LinkClass, message: PeerMessage) -> Option<Origin>;
+
+    /// Queues an answer on the connection its request arrived on. It is
+    /// dropped when that connection is gone.
+    fn reply(&self, origin: Origin, message: PeerMessage);
+
+    /// Whom to dial and to admit, and what this node says of itself.
+    fn update(&self, view: Arc<RegistryView>, local: PeerId);
+
+    /// Hands a message between registry handles to this node's registry.
+    fn registry(&self, origin: Origin, message: RegistryMessage);
+}
+
+/// What the links report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LinkEvent {
+    /// A link is up.
+    Up(Origin),
+    /// A link is gone. What was sent on it and not answered will not be
+    /// answered there.
+    Down(Origin),
+    /// A message arrived.
+    Message(Origin, PeerMessage),
+}
+
+/// The events of the links, one queue per class, so that a flood on one
+/// class cannot hold up another and control is taken first.
+pub struct LinkEvents {
+    /// Control links.
+    pub control: mpsc::Receiver<LinkEvent>,
+    /// Data links.
+    pub data: mpsc::Receiver<LinkEvent>,
+    /// Bulk links.
+    pub bulk: mpsc::Receiver<LinkEvent>,
+}
+
+// A node on its own: nothing can be sent and nothing arrives.
+struct NoLinks;
+
+impl Links for NoLinks {
+    fn send(&self, _: NodeId, _: LinkClass, _: PeerMessage) -> Option<Origin> {
+        None
+    }
+
+    fn reply(&self, _: Origin, _: PeerMessage) {}
+
+    fn update(&self, _: Arc<RegistryView>, _: PeerId) {}
+
+    fn registry(&self, _: Origin, _: RegistryMessage) {}
+}
+
 /// The host loop of one node.
 pub struct Host<S, R> {
     core: Core<S, R, SystemClock>,
@@ -235,6 +300,15 @@ pub struct Host<S, R> {
     clock: SystemClock,
     info: ServerInfo,
     advertise: ConnectUrls,
+    links: Box<dyn Links>,
+    // The events of the links by class, each absent for a node without
+    // links or once its queue has closed.
+    control: Option<mpsc::Receiver<LinkEvent>>,
+    data: Option<mpsc::Receiver<LinkEvent>>,
+    bulk: Option<mpsc::Receiver<LinkEvent>>,
+    // What the links were last told: the applied slot and this node's
+    // boot.
+    told: Option<(Slot, PeerId)>,
 }
 
 impl<S: LocalStore, R: RegistryClient> Host<S, R> {
@@ -270,8 +344,24 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             clock,
             info,
             advertise: Box::new(connect_urls),
+            links: Box::new(NoLinks),
+            control: None,
+            data: None,
+            bulk: None,
+            told: None,
         };
         (host, handle)
+    }
+
+    /// Gives the node its links to other nodes and the events they
+    /// report. Without them it is a cluster of one.
+    #[must_use]
+    pub fn with_links(mut self, links: Box<dyn Links>, events: LinkEvents) -> Self {
+        self.links = links;
+        self.control = Some(events.control);
+        self.data = Some(events.data);
+        self.bulk = Some(events.bulk);
+        self
     }
 
     /// Runs until the node has stopped or halted, and gives the core back
@@ -290,6 +380,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 self.core.stop();
             }
             self.core.poll();
+            self.carry();
             for (token, result) in self.core.take_acks() {
                 if let Some(reply) = publishes.remove(&token) {
                     // The publisher may have gone away. The record stays.
@@ -311,7 +402,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .next_deadline()
                 .map_or(IDLE_TICK, |at| at.saturating_since(now).min(IDLE_TICK));
             tokio::select! {
+                // Control before data before bulk: what keeps the cluster
+                // together is never behind what it carries.
+                biased;
+                event = next_event(&mut self.control) => self.on_link(LinkClass::Control, event),
                 () = self.wakeup.0.notified() => {}
+                event = next_event(&mut self.data) => self.on_link(LinkClass::Data, event),
+                event = next_event(&mut self.bulk) => self.on_link(LinkClass::Bulk, event),
                 () = tokio::time::sleep(sleep) => {}
                 call = self.calls.recv(), if calls_open => {
                     // A stop may have been asked for while this call was on
@@ -334,12 +431,18 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             // it was told is refused before a position is
                             // assigned. Once assigned it runs to its end.
                             let waited = self.clock.now().saturating_since(arrived);
-                            if waited > self.core.admission_budget() {
+                            let budget = self.core.admission_budget();
+                            if waited > budget {
                                 let _ = reply.send(Err(PublishError::CapacityExhausted));
                             } else {
+                                // What the queue did not use up is what
+                                // the publish has left, here or at the
+                                // node it is handed to.
+                                let left = budget.saturating_sub(waited);
+                                let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                                 next_id += 1;
                                 publishes.insert(next_id, reply);
-                                self.core.publish(next_id, publish);
+                                self.core.publish_within(next_id, publish, left_ms);
                             }
                         }
                         Some(Call::Read(request, reply)) => {
@@ -363,9 +466,64 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         }
     }
 
-    // Makes the latest view and readiness visible to the edge.
+    // Hands the links what the core has to say, and tells the core at
+    // once which connection took each message, or that none did. A core
+    // that is over says nothing more, also of what it queued before.
+    fn carry(&mut self) {
+        loop {
+            let batch = self.core.take_outbound();
+            if batch.is_empty() {
+                return;
+            }
+            for outbound in batch {
+                if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+                    return;
+                }
+                match &outbound {
+                    Outbound::To { to, class, message } => {
+                        match self.links.send(*to, *class, message.clone()) {
+                            Some(origin) => self.core.sent(&outbound, origin),
+                            None => self.core.send_failed(outbound),
+                        }
+                    }
+                    Outbound::Reply { origin, message } => {
+                        self.links.reply(*origin, message.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_link(&mut self, class: LinkClass, event: Option<LinkEvent>) {
+        match event {
+            Some(LinkEvent::Message(origin, PeerMessage::Registry(message))) => {
+                self.links.registry(origin, message);
+            }
+            Some(LinkEvent::Message(origin, message)) => self.core.peer(origin, message),
+            Some(LinkEvent::Down(origin)) => self.core.peer_down(origin),
+            Some(LinkEvent::Up(_)) => {}
+            // That queue is closed for good: the links are gone. The
+            // node goes on without them.
+            None => match class {
+                LinkClass::Control => self.control = None,
+                LinkClass::Data => self.data = None,
+                LinkClass::Bulk => self.bulk = None,
+            },
+        }
+    }
+
+    // Makes the latest view and readiness visible to the edge, and to the
+    // links whenever the view or this node's boot moved.
     fn publish_state(&mut self) {
         let view = Arc::clone(self.core.view());
+        let local = PeerId {
+            node: self.core.node(),
+            boot: self.core.boot().map(|boot| boot.boot_slot),
+        };
+        if self.told != Some((view.applied, local)) {
+            self.told = Some((view.applied, local));
+            self.links.update(Arc::clone(&view), local);
+        }
         self.shared
             .ready
             .store(self.core.is_ready(), Ordering::Release);
@@ -384,5 +542,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             .view
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(view);
+    }
+}
+
+// The next event of one queue, or never when the node has none.
+async fn next_event(queue: &mut Option<mpsc::Receiver<LinkEvent>>) -> Option<LinkEvent> {
+    match queue {
+        Some(queue) => queue.recv().await,
+        None => std::future::pending().await,
     }
 }

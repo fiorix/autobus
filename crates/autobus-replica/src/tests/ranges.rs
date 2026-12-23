@@ -1,0 +1,475 @@
+use super::*;
+use autobus_core::range::{LossRange, OffsetRange};
+use autobus_core::registry::{Decision, Location};
+use autobus_core::store::{ReadItems, ReadPage, Select};
+use autobus_core::wire::{DecisionRef, Fetch, RangeCall, RangeDone, RangeError};
+use autobus_storage::Fault;
+
+fn span(first: u64, last: u64) -> OffsetRange {
+    OffsetRange::new(offset(first), offset(last)).unwrap()
+}
+
+fn call(range: OffsetRange) -> RangeCall {
+    RangeCall {
+        id: 314,
+        to: member().replica,
+        key: member().key,
+        required_slot: Slot(8),
+        decision: None,
+        range,
+        timeout_ms: 100,
+    }
+}
+
+fn decided_call(range: OffsetRange) -> RangeCall {
+    RangeCall {
+        required_slot: Slot(11),
+        decision: Some(DecisionRef {
+            decided_at: Slot(10),
+            version: 1,
+        }),
+        ..call(range)
+    }
+}
+
+fn fetch(call: RangeCall) -> Fetch {
+    Fetch {
+        call,
+        select: Select::Queue(QueueName::new("orders").unwrap()),
+        start_ms: None,
+        max_items: 100,
+        max_bytes: 50_000,
+    }
+}
+
+fn decided() -> EpochView {
+    EpochView {
+        superseded: Some(Slot(9)),
+        phase: Phase::Decided,
+        committed_prefix: offset(3),
+        decision: Some(Decision {
+            decided_at: Slot(10),
+            version: 1,
+            end: offset(3),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: 0,
+        }),
+        ..epoch()
+    }
+}
+
+fn recovered() -> EpochView {
+    EpochView {
+        phase: Phase::Recovered,
+        recovered: Some(Slot(11)),
+        locations: vec![Location {
+            node: member().replica.node,
+            range: span(1, 3),
+        }],
+        ..decided()
+    }
+}
+
+impl Host {
+    fn write(&mut self, count: u64) {
+        for i in 1..=count {
+            self.send(origin(LinkClass::Data, 1), append(i));
+            self.drive();
+            assert!(matches!(
+                self.out.pop(),
+                Some(Output::Reply {
+                    reply: Reply::Store {
+                        answer: StoreAnswer::Stored { .. },
+                        ..
+                    },
+                    ..
+                })
+            ));
+        }
+    }
+
+    fn flush(&mut self) {
+        self.store.submit(StoreOp::Flush, self.now).unwrap();
+        self.drive();
+    }
+
+    fn receive(&mut self, expected: Origin, call: RangeCall) -> Result<RangeDone, RangeError> {
+        self.drive();
+        let replies: Vec<_> = self
+            .out
+            .iter()
+            .filter_map(|output| match output {
+                Output::Reply { origin, reply } => {
+                    assert_eq!(*origin, expected);
+                    let Reply::Range(answer) = reply else {
+                        panic!("unexpected reply {reply:?}")
+                    };
+                    assert_eq!(answer.call, call);
+                    Some(answer.result.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(self.replica.pending.is_empty());
+        assert_eq!(self.replica.range_count, 0);
+        assert_eq!(replies.len(), 1);
+        replies.into_iter().next().unwrap()
+    }
+
+    fn query(&mut self, request: Request) -> Result<RangeDone, RangeError> {
+        let call = match &request {
+            Request::Verify(call) => *call,
+            Request::Fetch(fetch) => fetch.call,
+            _ => unreachable!(),
+        };
+        let link = origin(request.class(), 90);
+        self.out.clear();
+        self.send(link, request);
+        self.receive(link, call)
+    }
+
+    fn page(&mut self, request: Fetch) -> Result<ReadPage, RangeError> {
+        let RangeDone::Page(page) = self.query(Request::Fetch(request))? else {
+            panic!("expected a page");
+        };
+        Ok(page)
+    }
+}
+
+#[test]
+fn no_read_beyond_commit_even_when_flushed_and_no_commit_regression() {
+    let mut host = Host::new();
+    host.write(1);
+    let Request::Store(mut more) = append(2) else {
+        unreachable!()
+    };
+    more.committed = offset(1);
+    host.send(origin(LinkClass::Data, 1), Request::Store(more));
+    host.drive();
+    host.flush();
+    let mut request = fetch(call(span(1, 2)));
+    assert_eq!(host.replica.open_committed(request.call.key), offset(1));
+    assert_eq!(
+        host.page(request.clone()),
+        Err(RangeError::Unavailable(span(2, 2)))
+    );
+    host.send(origin(LinkClass::Data, 1), commit(2));
+    host.send(origin(LinkClass::Data, 1), commit(1));
+    assert_eq!(host.replica.open_committed(request.call.key), offset(2));
+    request.max_items = 1;
+    let page = host.page(request.clone()).unwrap();
+    assert_eq!(page.scanned_through, offset(1));
+    let ReadItems::Records(records) = page.items else {
+        panic!()
+    };
+    assert_eq!(records.len(), 1);
+    let required = records[0].encoded_len() as u64;
+    request.max_bytes = required - 1;
+    assert_eq!(
+        host.page(request.clone()),
+        Err(RangeError::TooLarge { required })
+    );
+    request.max_bytes = required;
+    request.start_ms = Some(20);
+    let page = host.page(request.clone()).unwrap();
+    assert_eq!(page.scanned_through, offset(2));
+    assert!(
+        matches!(page.items, ReadItems::Records(r) if r.len() == 1 && r[0].position().offset() == offset(2))
+    );
+    request.start_ms = Some(21);
+    let page = host.page(request).unwrap();
+    assert_eq!(page.scanned_through, offset(2));
+    assert_eq!(page.items, ReadItems::Records(Vec::new()));
+}
+
+#[test]
+fn checks_boot_lag_decision_version_end_and_authority_before_io() {
+    let mut host = Host::new();
+    let good = decided_call(span(1, 2));
+    let mut request = good;
+    request.to = boot(2, 77);
+    assert_eq!(host.query(Request::Verify(request)), Err(RangeError::Stale));
+    assert_eq!(
+        host.query(Request::Verify(good)),
+        Err(RangeError::Behind { applied: Slot(8) })
+    );
+    assert!(host.out.contains(&Output::CatchUp { through: Slot(11) }));
+    assert_eq!(
+        host.query(Request::Verify(call(good.range))),
+        Err(RangeError::Invalid)
+    );
+    host.replica.on_view(view(decided(), 11));
+    for decision in [
+        None,
+        Some(DecisionRef {
+            decided_at: Slot(9),
+            version: 1,
+        }),
+        Some(DecisionRef {
+            decided_at: Slot(10),
+            version: 0,
+        }),
+    ] {
+        let stale = RangeCall { decision, ..good };
+        assert_eq!(host.query(Request::Verify(stale)), Err(RangeError::Stale));
+        assert_eq!(host.page(fetch(stale)), Err(RangeError::Stale));
+    }
+    assert_eq!(
+        host.query(Request::Verify(decided_call(span(3, 4)))),
+        Err(RangeError::Unavailable(span(4, 4)))
+    );
+    let mut other = decided();
+    other.replicas.remove(1);
+    host.replica.on_view(view(other, 12));
+    assert_eq!(
+        host.query(Request::Verify(good)),
+        Err(RangeError::Unavailable(good.range))
+    );
+    assert!(host.replica.pending.is_empty());
+}
+
+#[test]
+fn a_late_member_fences_flushes_verifies_and_replies_only_after_sync() {
+    let image = Memory::default();
+    let mut host = Host::open(&image, member().replica);
+    host.write(3);
+    host.replica.on_view(view(decided(), 11));
+    let call = decided_call(span(1, 3));
+    let link = origin(LinkClass::Control, 51);
+    host.send(link, Request::Verify(call));
+    assert!(host.out.is_empty());
+    let RangeDone::Verified(receipt) = host.receive(link, call).unwrap() else {
+        panic!()
+    };
+    assert_eq!(receipt.holder, host.replica.boot);
+    assert_eq!(receipt.decided_at, Slot(10));
+    assert_eq!(receipt.ranges, vec![call.range]);
+    assert!(host.out.contains(&Output::Report {
+        to: member().sequencer.node,
+        reply: Reply::Durable {
+            member: member(),
+            through: offset(3)
+        },
+    }));
+    // The next verification has a persisted fence and seal. Its only
+    // journal write is the completion, which must precede the receipt.
+    image.inject(Fault::MetaSync);
+    assert_eq!(host.query(Request::Verify(call)), Err(RangeError::Io));
+}
+
+#[test]
+fn loss_hides_the_unrecovered_suffix_and_ids_require_complete_location_coverage() {
+    let mut host = Host::new();
+    host.write(3);
+    let mut epoch = decided();
+    epoch.decision.as_mut().unwrap().losses = vec![LossRange::bounded(span(2, 2))];
+    host.replica.on_view(view(epoch, 11));
+    assert!(host.page(fetch(decided_call(span(1, 1)))).is_ok());
+    for range in [span(2, 2), span(3, 3)] {
+        assert_eq!(
+            host.page(fetch(decided_call(range))),
+            Err(RangeError::Unavailable(range))
+        );
+    }
+    assert_eq!(
+        host.query(Request::Verify(decided_call(span(1, 3)))),
+        Err(RangeError::Unavailable(span(2, 2)))
+    );
+    let mut ids = fetch(decided_call(span(1, 3)));
+    ids.select = Select::Ids;
+    let mut epoch = recovered();
+    epoch.locations[0].range = span(1, 1);
+    epoch.locations.push(Location {
+        node: NodeId(3),
+        range: span(2, 3),
+    });
+    host.replica.on_view(view(epoch.clone(), 12));
+    assert_eq!(
+        host.page(ids.clone()),
+        Err(RangeError::Unavailable(span(2, 3)))
+    );
+    epoch.locations.insert(
+        0,
+        Location {
+            node: NodeId(2),
+            range: span(2, 3),
+        },
+    );
+    host.replica.on_view(view(epoch, 13));
+    ids.start_ms = Some(0);
+    assert_eq!(host.page(ids.clone()), Err(RangeError::Invalid));
+    ids.start_ms = None;
+    ids.max_items = 2;
+    let page = host.page(ids).unwrap();
+    assert_eq!(page.scanned_through, offset(2));
+    assert!(
+        matches!(page.items, ReadItems::Ids(hits) if hits.len() == 2 && hits[1].msg_id == vec![2])
+    );
+}
+
+#[test]
+fn a_dirty_restart_caps_reads_but_can_verify_the_whole_surviving_range() {
+    let image = Memory::default();
+    let mut host = Host::open(&image, member().replica);
+    host.write(3);
+    host.send(origin(LinkClass::Data, 1), commit(1));
+    host.flush();
+    drop(host);
+    image.crash();
+    let mut host = Host::open(&image, boot(2, 12));
+    let saved = &host.store.startup().epochs[0];
+    assert!(!saved.clean);
+    assert_eq!(saved.saved_commit, offset(1));
+    host.replica
+        .on_view(with_boot(view(decided(), 12), host.replica.boot));
+    let mut call = decided_call(span(1, 1));
+    call.to = host.replica.boot;
+    assert!(host.page(fetch(call)).is_ok());
+    call.range = span(1, 3);
+    assert_eq!(
+        host.page(fetch(call)),
+        Err(RangeError::Unavailable(span(2, 3)))
+    );
+    assert!(
+        matches!(host.query(Request::Verify(call)), Ok(RangeDone::Verified(r)) if r.holder == host.replica.boot)
+    );
+    host.replica
+        .on_view(with_boot(view(recovered(), 13), host.replica.boot));
+    assert!(host.page(fetch(call)).is_ok());
+}
+
+#[test]
+fn rechecks_version_trim_and_deadline_before_returning_a_cold_page() {
+    let mut host = Host::new();
+    host.write(3);
+    host.flush();
+    let call = decided_call(span(1, 3));
+    let link = origin(LinkClass::Bulk, 18);
+    host.replica.on_view(view(recovered(), 11));
+    host.out.clear();
+    host.send(link, Request::Fetch(fetch(call)));
+    assert!(host.out.is_empty());
+    host.now = MonoTime::from_millis(call.timeout_ms);
+    assert!(matches!(host.receive(link, call), Ok(RangeDone::Page(_))));
+    host.out.clear();
+    host.send(link, Request::Fetch(fetch(call)));
+    let mut trimmed = view(recovered(), 12);
+    Arc::make_mut(&mut Arc::make_mut(&mut trimmed).shards[0]).trim =
+        Position::new(GENERATION, Epoch::FIRST, offset(1));
+    host.replica.on_view(trimmed);
+    assert_eq!(
+        host.receive(link, call),
+        Err(RangeError::Trimmed { floor: offset(1) })
+    );
+    let call = decided_call(span(2, 3));
+    host.out.clear();
+    host.send(link, Request::Fetch(fetch(call)));
+    let mut updated = recovered();
+    updated.decision.as_mut().unwrap().version += 1;
+    host.replica.on_view(view(updated, 13));
+    assert_eq!(host.receive(link, call), Err(RangeError::Stale));
+}
+
+#[test]
+fn a_loss_applied_during_verification_withholds_the_old_receipt() {
+    let mut host = Host::new();
+    host.write(3);
+    host.replica.on_view(view(decided(), 11));
+    let call = decided_call(span(1, 3));
+    host.query(Request::Verify(call)).unwrap();
+    host.out.clear();
+    let link = origin(LinkClass::Control, 64);
+    host.send(link, Request::Verify(call));
+    while host.store.step(Worker::Cold(0)) {}
+    assert!(host.out.is_empty());
+    let mut newer = decided();
+    let d = newer.decision.as_mut().unwrap();
+    d.version += 1;
+    d.losses.push(LossRange::bounded(span(2, 2)));
+    host.replica.on_view(view(newer, 12));
+    assert_eq!(host.receive(link, call), Err(RangeError::Stale));
+}
+
+#[test]
+fn a_hole_is_reported_exactly_and_a_damaged_seal_does_not_hide_an_intact_range() {
+    let image = Memory::default();
+    let mut host = Host::open(&image, member().replica);
+    host.write(1);
+    host.flush();
+    host.send(origin(LinkClass::Data, 1), append(2));
+    host.drive();
+    host.replica.on_view(view(decided(), 11));
+    let request = |first, last| Request::Verify(decided_call(span(first, last)));
+    assert_eq!(
+        host.query(request(1, 3)),
+        Err(RangeError::Unavailable(span(3, 3)))
+    );
+    image.corrupt("log/p-00000001.data", 0, 1).unwrap();
+    assert_eq!(
+        host.query(request(1, 1)),
+        Err(RangeError::Corrupt(span(1, 1)))
+    );
+    assert!(
+        matches!(host.query(request(2, 2)), Ok(RangeDone::Verified(r)) if r.ranges == [span(2, 2)])
+    );
+}
+
+#[test]
+fn an_unresolved_predecessor_keeps_later_committed_bytes_hidden() {
+    let mut host = Host::new();
+    host.write(1);
+    host.send(origin(LinkClass::Data, 1), commit(1));
+    let mut view = view(epoch(), 11);
+    let mut before = decided();
+    before.key.generation = GenerationId([9; 16]);
+    let v = Arc::make_mut(&mut view);
+    Arc::make_mut(&mut v.cluster)
+        .generations
+        .insert(0, before.key.generation);
+    Arc::make_mut(&mut v.shards[0])
+        .epochs
+        .insert(0, Arc::new(before));
+    host.replica.on_view(view);
+    assert_eq!(
+        host.page(fetch(call(span(1, 1)))),
+        Err(RangeError::Unavailable(span(1, 1)))
+    );
+}
+
+#[test]
+fn a_page_charges_the_actual_encoded_wrapper_and_bounds_empty_scans() {
+    use autobus_core::codec::Encode;
+    use autobus_core::peer::{MAX_CHUNKED, PeerMessage};
+    use autobus_core::wire::RangeReply;
+
+    for call in [call(span(7, 100_000)), decided_call(span(7, 100_000))] {
+        let mut req = fetch(call);
+        req.max_bytes = u64::MAX;
+        let op = crate::range::page_request(req, NOW);
+        assert_eq!(op.after, offset(6));
+        assert_eq!(op.through, offset(6 + 4096));
+        let record = |len| {
+            Record::new(RecordFields {
+                position: Position::new(GENERATION, Epoch::FIRST, offset(7)).unwrap(),
+                queue: QueueName::new("orders").unwrap(),
+                timestamp_ms: 12,
+                headers: Default::default(),
+                payload: vec![0; len].into(),
+                msg_id: None,
+            })
+        };
+        let bytes = op.max_bytes as usize - record(0).encoded_len();
+        let msg = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
+            call,
+            result: Ok(RangeDone::Page(ReadPage {
+                items: ReadItems::Records(vec![record(bytes)]),
+                scanned_through: offset(7),
+            })),
+        })));
+        assert_eq!(msg.to_bytes().len(), MAX_CHUNKED);
+    }
+}
+
+mod checks;
+mod repair;

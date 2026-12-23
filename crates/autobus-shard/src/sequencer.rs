@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
-use autobus_core::ingress::{Publish, PublishAck, PublishError};
+use autobus_core::ingress::{InvalidPublish, MAX_MSG_ID_BYTES, Publish, PublishAck, PublishError};
+use autobus_core::peer::{MAX_CHUNKED, STORE_ENVELOPE};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
@@ -426,6 +427,20 @@ impl Sequencer {
         if self.state != State::Active {
             return Err(Err(PublishError::ShardUnavailable));
         }
+        // The edge that took the publish has checked its size. It may be
+        // another node's edge, and what is stored here has to fit a link
+        // whoever let it in.
+        let payload = publish.headers.len() + publish.payload.len();
+        if payload > self.view.cluster.max_payload as usize {
+            return Err(Err(PublishError::Invalid(InvalidPublish::TooLarge)));
+        }
+        if publish
+            .msg_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > MAX_MSG_ID_BYTES)
+        {
+            return Err(Err(PublishError::Invalid(InvalidPublish::MsgId)));
+        }
         if let Some(expected) = publish.expected_generation
             && expected != self.key.generation
         {
@@ -824,6 +839,11 @@ impl Sequencer {
         // store it is blocked on. A record it has never been sent would
         // only make the reservation larger and keep it failing.
         let blocked = progress.blocked;
+        // One store is one message of a link, which has a largest size.
+        // A member that has fallen behind by more than that is sent what
+        // fits, and the rest when it has taken this. The first record
+        // always goes: a single record fits by the cluster's own limit.
+        let mut bytes = STORE_ENVELOPE;
         let records: Vec<Record> = self
             .pending
             .iter()
@@ -832,11 +852,19 @@ impl Sequencer {
             .take_while(|record| {
                 blocked.is_none_or(|through| record.position().offset() <= through)
             })
+            .take_while(|record| {
+                let first = bytes == STORE_ENVELOPE;
+                bytes += record.encoded_len();
+                first || bytes <= MAX_CHUNKED
+            })
             .collect();
         let Some(last) = records.last() else {
             return;
         };
-        progress.sent = progress.sent.max(last.position().offset());
+        // What the member is sent now is what it can hold. After a resend
+        // from further back that is less than it was sent before, and the
+        // next stretch follows once it reports this one.
+        progress.sent = last.position().offset();
         progress.commit_sent = committed;
         // A superseded sequencer cannot ask for a reseat, so it keeps no
         // failure timers.
@@ -1263,6 +1291,37 @@ mod tests {
             &mut out,
         );
         assert_eq!(stores(&out), [(1, vec![3], 2)]);
+    }
+
+    #[test]
+    fn a_publish_too_large_for_the_cluster_is_refused_whoever_let_it_in() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        // One byte more than the cluster's largest message, headers and
+        // payload together.
+        let mut large = message("orders", None);
+        large.headers = Bytes::from_static(b"K: v\r\n");
+        large.payload = Bytes::from(vec![0; (1 << 20) - 5]);
+        seq.publish(at(0), WALL, 1, large.clone(), &mut out);
+        assert_eq!(
+            acks(&out),
+            [(1, Err(PublishError::Invalid(InvalidPublish::TooLarge)))]
+        );
+        assert!(stores(&out).is_empty());
+        // Exactly the largest is taken.
+        out.clear();
+        large.payload = Bytes::from(vec![0; (1 << 20) - 6]);
+        seq.publish(at(0), WALL, 2, large, &mut out);
+        assert_eq!(stores(&out).len(), 1);
+        // A message ID is neither empty nor longer than the seam allows.
+        for id in [String::new(), "i".repeat(MAX_MSG_ID_BYTES + 1)] {
+            out.clear();
+            seq.publish(at(0), WALL, 3, message("orders", Some(&id)), &mut out);
+            assert_eq!(
+                acks(&out),
+                [(3, Err(PublishError::Invalid(InvalidPublish::MsgId)))]
+            );
+        }
     }
 
     #[test]
@@ -2226,6 +2285,49 @@ mod tests {
         assert!(seq.is_active());
         stored(&mut seq, at(1), 1, 1, &mut out);
         assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+    }
+
+    #[test]
+    fn a_member_far_behind_is_sent_what_one_message_holds_and_then_the_rest() {
+        use autobus_core::codec::Encode;
+        use autobus_core::peer::PeerMessage;
+
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        // Four records of the largest size a client may send.
+        for token in 1..=4 {
+            let mut publish = message("orders", None);
+            publish.payload = Bytes::from(vec![token as u8; 1 << 20]);
+            seq.publish(at(0), WALL, token, publish, &mut out);
+        }
+        // Two members take them as they come. The third lost its link and
+        // holds nothing.
+        for node in [1, 2] {
+            stored(&mut seq, at(1), node, 4, &mut out);
+        }
+        out.clear();
+        let nothing = StoreAnswer::Refused(Refusal::Hole {
+            expected: Offset::new(1).expect("an offset"),
+        });
+        answer(&mut seq, at(2), 3, nothing, &mut out);
+        // All four again would be more than a link carries in one message.
+        assert_eq!(stores(&out), [(3, vec![1, 2, 3], 0)]);
+        for output in &out {
+            if let Output::Send { request, .. } = output {
+                let wrapped = PeerMessage::Request(request.clone()).to_bytes().len();
+                assert!(wrapped <= MAX_CHUNKED, "{wrapped}");
+            }
+        }
+        // A late answer from before the link dropped does not count for
+        // more than the member was sent again.
+        out.clear();
+        stored(&mut seq, at(3), 3, 4, &mut out);
+        assert!(acks(&out).iter().all(|(token, _)| *token <= 3));
+        // The rest follows what it took, and then everything commits.
+        assert_eq!(stores(&out), [(3, vec![4], 3)]);
+        out.clear();
+        stored(&mut seq, at(4), 3, 4, &mut out);
+        assert_eq!(acks(&out).last().map(|(token, _)| *token), Some(4));
     }
 
     #[test]

@@ -134,6 +134,7 @@ impl ModelStore {
                 highest_slot: Slot(0),
                 full: false,
                 epochs: Vec::new(),
+                copies: Vec::new(),
             },
             draining: false,
             full: false,
@@ -198,6 +199,7 @@ impl ModelStore {
             highest_slot: self.highest_slot,
             full: self.full,
             epochs: survivors,
+            copies: Vec::new(),
         };
         self.boot = None;
     }
@@ -438,6 +440,7 @@ impl ModelStore {
                     ),
                     None => (false, 0),
                 },
+                Select::Copy => (true, record.encoded_len() as u64),
             };
             if matches {
                 let count = (records.len() + ids.len()) as u32;
@@ -452,7 +455,7 @@ impl ModelStore {
                 bytes += cost;
                 delivered = offset(at);
                 match &op.select {
-                    Select::Queue(_) => records.push(record.clone()),
+                    Select::Queue(_) | Select::Copy => records.push(record.clone()),
                     Select::Ids => ids.push(IdHit {
                         offset: offset(at),
                         queue: record.queue().clone(),
@@ -463,7 +466,7 @@ impl ModelStore {
             scanned = offset(at);
         }
         let items = match op.select {
-            Select::Queue(_) => ReadItems::Records(records),
+            Select::Queue(_) | Select::Copy => ReadItems::Records(records),
             Select::Ids => ReadItems::Ids(ids),
         };
         Ok(Started::Ready(StoreReply::Page(ReadPage {
@@ -567,6 +570,8 @@ impl LocalStore for ModelStore {
                 range,
             }),
             StoreOp::Read(op) => self.read(&op),
+            // The model holds originals only.
+            StoreOp::Install(_) => Err(StoreError::Invalid),
             StoreOp::Drain => {
                 self.draining = true;
                 Ok(Started::Ready(StoreReply::Done))
@@ -658,6 +663,30 @@ pub(crate) fn epoch_view(
     }
 }
 
+/// `view` with `node` in it, up and on the boot of slot `boot`.
+pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<RegistryView> {
+    let mut edited = view.clone();
+    let mut nodes = (*edited.nodes).clone();
+    nodes.insert(
+        NodeId(node),
+        autobus_core::registry::NodeView {
+            replica: ReplicaId(node as u32),
+            key: autobus_core::id::NodeKey([0; 32]),
+            url: String::new(),
+            zone: None,
+            roles: autobus_core::id::Roles::ALL,
+            weight: 1,
+            state: autobus_core::registry::NodeState::Active,
+            up: true,
+            boot: Some(Slot(boot)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+        },
+    );
+    edited.nodes = Arc::new(nodes);
+    Arc::new(edited)
+}
+
 /// A view of a one-shard cluster holding `epochs`, applied through
 /// `applied`. The last epoch is current when it is open.
 pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
@@ -703,9 +732,11 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
             voters: vec![ReplicaId(1)],
+            change: None,
         }),
         nodes: Arc::new(BTreeMap::new()),
         keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
         shards: vec![Arc::new(shard)],
     })
 }

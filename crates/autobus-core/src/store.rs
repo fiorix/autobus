@@ -104,11 +104,41 @@ pub enum StoreOp {
     },
     /// Reads one stretch of an epoch. Replies [`StoreReply::Page`].
     Read(ReadOp),
+    /// Writes one page of a copy of a decided epoch, reads it back, checks
+    /// it and syncs a completion record bound to the decision. Replies
+    /// [`StoreReply::Verified`] for exactly the page. An exact repeat
+    /// writes nothing and replies the same.
+    Install(Install),
     /// Stops accepting appends while fences and seals still run.
     Drain,
     /// Flushes, syncs the clean marker of this boot and releases the store.
     /// Replies [`StoreReply::Done`]. Nothing may follow it.
     Shutdown,
+}
+
+/// One page of a copy of a decided epoch, for a store that lacks it.
+///
+/// A copy is never an original: it reports no tail, no progress and no
+/// durability of a member, and a store that holds only a copy of a
+/// stretch proves nothing about the offsets before it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Install {
+    /// The decided epoch.
+    pub key: EpochKey,
+    /// The slot that fixed its end.
+    pub decided_at: Slot,
+    /// The registry slot the node has applied, which covers the
+    /// decision. The store keeps it with its other markers.
+    pub required_slot: Slot,
+    /// The member whose own stretch the page completes, which must be
+    /// fenced here, or `None` for a store that was no member.
+    pub original: Option<Member>,
+    /// The offsets of the page, without a hole.
+    pub range: OffsetRange,
+    /// The records, one per offset of the range, as the source holds
+    /// them: positions, timestamps, message IDs, headers and checksums
+    /// unchanged.
+    pub records: Vec<Record>,
 }
 
 /// Records to append for one member.
@@ -272,11 +302,16 @@ pub enum Select {
     /// The message IDs of every queue, for rebuilding the deduplication
     /// table.
     Ids,
+    /// Every record of the stretch, read back from the device and
+    /// checked: what a copy of it consists of. No time filter applies,
+    /// and the page ends where the next offset is not held.
+    Copy,
 }
 
 codec_enum!(Select {
     0 => Queue(queue),
     1 => Ids,
+    2 => Copy,
 });
 
 /// A message ID found in an epoch.
@@ -350,6 +385,20 @@ pub struct Startup {
     pub full: bool,
     /// Every epoch with retained data or markers.
     pub epochs: Vec<Survivor>,
+    /// The copies the store holds: stretches installed and verified under
+    /// a decision. They are no evidence of an original member.
+    pub copies: Vec<CopyRange>,
+}
+
+/// A stretch of a decided epoch that a store holds as a verified copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CopyRange {
+    /// The decided epoch.
+    pub key: EpochKey,
+    /// The slot that fixed its end.
+    pub decided_at: Slot,
+    /// The stretch.
+    pub range: OffsetRange,
 }
 
 /// The last durable marker of an epoch.

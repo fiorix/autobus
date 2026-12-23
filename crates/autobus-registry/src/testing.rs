@@ -3,10 +3,15 @@
 use std::collections::BTreeSet;
 
 use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
-use autobus_core::registry::{Bootstrap, Command, NodeState, Proposal, Rejected};
+use autobus_core::registry::{Bootstrap, NodeState, Rejected};
 
-use crate::machine::Registry;
+use crate::machine::{Registry, founding};
 use crate::state::Node;
+
+pub(crate) mod disk;
+pub(crate) mod network;
+
+pub use network::{Network, Weather};
 
 /// A further node of a test cluster.
 #[derive(Clone, Debug)]
@@ -28,13 +33,8 @@ impl Registry {
     /// log alone. Restore it from a snapshot, not by replay.
     pub fn with_nodes(bootstrap: Bootstrap, nodes: Vec<TestNode>) -> Result<Self, Rejected> {
         let mut registry = Self::new();
-        let proposal = Proposal {
-            version: bootstrap.cluster_version,
-            from: None,
-            commands: vec![Command::Bootstrap(Box::new(bootstrap))],
-        };
         let entry = registry
-            .apply(Slot(0), &proposal)
+            .apply(Slot(0), &founding(bootstrap))
             .map_err(|_| Rejected::Invalid)?;
         entry.outcomes.into_iter().collect::<Result<Vec<_>, _>>()?;
         registry.edit(|state| {
@@ -58,5 +58,23 @@ impl Registry {
             }
         });
         Ok(registry)
+    }
+}
+
+/// SplitMix64.
+pub(crate) struct Random(pub u64);
+
+impl Random {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// A number below `bound`, which is not 0.
+    pub fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::hash::shard_of;
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
@@ -14,7 +14,7 @@ use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
 use crate::partition::{self, Batch, Block, Flush};
 use crate::read::{self, Purpose, Scan};
-use crate::worker::{Driver, Job, Manual, Output, Writer};
+use crate::worker::{Driver, Installation, Job, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -89,6 +89,7 @@ type Change = (Entry, Option<Ticket>);
 enum Active {
     Journal(Vec<Change>),
     Flush(Arc<Batch>, Vec<Barrier>),
+    Install(Ticket, RepairReceipt),
     Capacity,
 }
 
@@ -110,6 +111,8 @@ pub struct Store {
     events: VecDeque<StoreEvent>,
     epochs: BTreeMap<EpochKey, Epoch>,
     changes: Vec<Change>,
+    installing: Option<(Ticket, Box<Installation>)>,
+    copies: BTreeMap<EpochKey, Slot>,
     active: Option<Active>,
     barriers: Vec<Barrier>,
     reads: BTreeMap<Ticket, AfterRead>,
@@ -194,6 +197,13 @@ impl Store {
             cfg,
             d,
             driver,
+            copies: recovery
+                .startup
+                .copies
+                .iter()
+                .map(|c| (c.key, c.decided_at))
+                .collect(),
+            installing: None,
             startup: recovery.startup,
             expected_node,
             boot: None,
@@ -260,6 +270,16 @@ impl Store {
             return Err(StoreError::Stale);
         }
         let e = self.epochs.get(&m.key);
+        if e.is_none()
+            && (self.copies.contains_key(&m.key)
+                || self
+                    .installing
+                    .as_ref()
+                    .is_some_and(|(_, job)| job.request.key == m.key)
+                || matches!(&self.active, Some(Active::Install(_, r)) if r.key == m.key))
+        {
+            return Err(StoreError::Stale);
+        }
         if e.is_some_and(|e| e.member != m) {
             return Err(StoreError::Stale);
         }
@@ -385,7 +405,15 @@ impl Store {
     }
 
     fn scan(&self, key: EpochKey, range: OffsetRange, purpose: Purpose) -> Scan {
-        let hot = if matches!(purpose, Purpose::Verify) {
+        let disk_only = matches!(
+            purpose,
+            Purpose::Verify
+                | Purpose::Page(ReadOp {
+                    select: Select::Copy,
+                    ..
+                })
+        ) || self.copies.contains_key(&key);
+        let hot = if disk_only {
             read::Hot::default()
         } else {
             let inflight = match &self.active {
@@ -418,14 +446,17 @@ impl Store {
         Scan {
             key,
             range,
-            blocks,
+            blocks: read::plan(key, blocks),
             hot,
             purpose,
         }
     }
 
     fn read(&mut self, op: ReadOp, ticket: Ticket) -> Result<Started> {
-        if op.max_items == 0 || op.through < op.after {
+        if op.max_items == 0
+            || op.through < op.after
+            || (op.select == Select::Copy && op.start_ms.is_some())
+        {
             return Err(StoreError::Invalid);
         }
         if op.deadline < self.now {
@@ -436,7 +467,8 @@ impl Store {
         };
         let deadline = op.deadline;
         let key = op.key;
-        if let Some(bad) = self.epochs.get(&key).and_then(|e| e.damage)
+        if !self.copies.contains_key(&key)
+            && let Some(bad) = self.epochs.get(&key).and_then(|e| e.damage)
             && bad.last() >= range.first()
             && bad.first() <= range.last()
         {
@@ -482,7 +514,16 @@ impl Store {
                 }
             }
             (Ok(None), AfterRead::Verify(receipt)) => {
-                self.changes.push((Entry::Verified(receipt), Some(ticket)));
+                let entry = if self.copies.contains_key(&receipt.key) {
+                    Entry::Installed {
+                        required_slot: receipt.decided_at,
+                        receipt,
+                        ends: vec![],
+                    }
+                } else {
+                    Entry::Verified(receipt)
+                };
+                self.changes.push((entry, Some(ticket)));
                 return;
             }
             (Ok(None), AfterRead::Compare(a, tail)) => {
@@ -545,6 +586,9 @@ impl Store {
                 changes.iter().map(|(entry, _)| entry.clone()).collect(),
             ));
             self.active = Some(Active::Journal(changes));
+        } else if let Some((ticket, job)) = self.installing.take() {
+            self.active = Some(Active::Install(ticket, job.receipt.clone()));
+            self.driver.write(Job::Install(job));
         } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
             self.swap = false;
             let spare = self.spare.take().expect("no flush in progress");
@@ -556,6 +600,7 @@ impl Store {
                 .collect();
             self.driver.write(Job::Flush(Flush {
                 batch: batch.clone(),
+                copy: None,
                 commits,
                 now: self.now,
                 estimate: self.estimate,
@@ -602,7 +647,10 @@ impl Store {
                         Some(report.clone());
                     StoreReply::Sealed(report)
                 }
-                Entry::Verified(receipt) => StoreReply::Verified(receipt),
+                Entry::Verified(receipt) | Entry::Installed { receipt, .. } => {
+                    StoreReply::Verified(receipt)
+                }
+                Entry::CopyScan(_) => StoreReply::Done,
                 Entry::Clean(..)
                 | Entry::Quiesced(..)
                 | Entry::Progress { .. }
@@ -639,7 +687,11 @@ impl Store {
         match self.active.take() {
             Some(Active::Journal(changes)) => self.changes.extend(changes),
             Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
+            Some(Active::Install(ticket, _)) => self.complete(ticket, Err(error)),
             Some(Active::Capacity) | None => {}
+        }
+        if let Some((ticket, _)) = self.installing.take() {
+            self.complete(ticket, Err(error));
         }
         let mut affected = std::collections::BTreeSet::new();
         for (entry, ticket) in std::mem::take(&mut self.changes) {
@@ -748,8 +800,97 @@ impl Store {
                 }
                 self.barrier_done(waiters, err);
             }
+            Active::Install(ticket, receipt) => {
+                if let Some(error) = err {
+                    self.complete(ticket, Err(error));
+                } else {
+                    let blocks = result.expect("successful install");
+                    if !blocks.is_empty() {
+                        self.copies.insert(receipt.key, receipt.decided_at);
+                        self.blocks.extend(blocks);
+                    }
+                    self.complete(ticket, Ok(StoreReply::Verified(receipt)));
+                }
+            }
             Active::Capacity => unreachable!("capacity returns a separate output"),
         }
+    }
+
+    fn install(&mut self, request: Install, boot: Incarnation, ticket: Ticket) -> Result<Started> {
+        let key = request.key;
+        if request.required_slot < request.decided_at
+            || key.shard.0 >= self.cfg.shards
+            || request.records.len() as u64 != request.range.len()
+            || request.records.iter().any(|r| {
+                r.position().epoch_key(key.shard) != key
+                    || shard_of(r.queue(), self.cfg.shards) != key.shard
+                    || r.headers().len() + r.payload().len() > self.cfg.max_payload as usize
+                    || r.msg_id()
+                        .is_some_and(|id| id.len() > self.cfg.max_payload as usize)
+            })
+            || request.records.iter().enumerate().any(|(i, r)| {
+                r.position().offset().get() != request.range.first().get() + i as u64
+                    || (i > 0 && r.timestamp_ms() < request.records[i - 1].timestamp_ms())
+            })
+            || request
+                .records
+                .iter()
+                .map(|r| r.encoded_len())
+                .sum::<usize>()
+                > autobus_core::peer::MAX_CHUNKED
+        {
+            return Err(StoreError::Invalid);
+        }
+        if self
+            .copies
+            .get(&key)
+            .is_some_and(|slot| *slot != request.decided_at)
+        {
+            return Err(StoreError::Stale);
+        }
+        match (request.original, self.epochs.get(&key)) {
+            (Some(m), Some(e)) if m == e.member && e.fence.is_some() => {
+                if self.buffer.records.iter().any(|(k, _)| *k == key)
+                    || matches!(&self.active,
+                    Some(Active::Flush(b, _)) if b.records.iter().any(|(k,_)| *k == key))
+                {
+                    return Err(StoreError::Busy);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(StoreError::Invalid),
+        }
+        if self.draining {
+            return Err(StoreError::Stale);
+        }
+        if self.installing.is_some() || matches!(self.active, Some(Active::Install(..))) {
+            return Err(StoreError::Busy);
+        }
+        let existing = self
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.ranges.get(&key).is_some_and(|range| {
+                    range.first() <= request.range.last() && request.range.first() <= range.last()
+                })
+            })
+            .cloned()
+            .collect();
+        let receipt = RepairReceipt {
+            key,
+            decided_at: request.decided_at,
+            holder: boot,
+            ranges: vec![request.range],
+        };
+        let job = Installation {
+            request,
+            receipt,
+            existing,
+            now: self.now,
+            estimate: self.estimate,
+        };
+        self.installing = Some((ticket, Box::new(job)));
+        Ok(Started::Pending(ticket))
     }
 
     fn start(&mut self, op: StoreOp, t: Ticket) -> Result<Started> {
@@ -833,12 +974,19 @@ impl Store {
                 decided_at,
                 range,
             } => {
-                let e = self
-                    .epochs
+                if let Some(e) = self.epochs.get(&key) {
+                    if e.fence.is_none() {
+                        return Err(StoreError::Invalid);
+                    }
+                } else if !self.copies.contains_key(&key) {
+                    return Err(StoreError::Unavailable(range));
+                }
+                if self
+                    .copies
                     .get(&key)
-                    .ok_or(StoreError::Unavailable(range))?;
-                if e.fence.is_none() {
-                    return Err(StoreError::Invalid);
+                    .is_some_and(|slot| *slot != decided_at)
+                {
+                    return Err(StoreError::Stale);
                 }
                 let scan = self.scan(key, range, Purpose::Verify);
                 return self.cold(
@@ -853,12 +1001,16 @@ impl Store {
                 );
             }
             StoreOp::Read(op) => return self.read(op, t),
+            StoreOp::Install(request) => return self.install(request, boot, t),
             StoreOp::Drain => {
                 self.draining = true;
                 return Ok(Started::Ready(StoreReply::Done));
             }
             StoreOp::Shutdown => {
-                if !self.reads.is_empty() {
+                if !self.reads.is_empty()
+                    || self.installing.is_some()
+                    || matches!(self.active, Some(Active::Install(..)))
+                {
                     return Err(StoreError::Busy);
                 }
                 self.shutdown = true;
@@ -897,6 +1049,12 @@ impl LocalStore for Store {
                 Output::Written(result, full) => {
                     self.capacity(full);
                     self.on_write(result);
+                }
+                Output::Rejected(error) => {
+                    let Some(Active::Install(ticket, _)) = self.active.take() else {
+                        unreachable!("only comparison of an install can reject a write");
+                    };
+                    self.complete(ticket, Err(error));
                 }
                 Output::Read(t, result) => self.after_read(t, result),
                 Output::Capacity(full) => {

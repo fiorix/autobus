@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use autobus_core::id::{Incarnation, NodeId, Offset, ShardId, Slot};
 use autobus_core::ingress::{Publish, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart};
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{Command, Decision, EpochView, Phase, RegistryView, StopEvidence};
-use autobus_core::store::{LocalStore, Started, StoreEvent, StoreOp, StoreReply};
+use autobus_core::store::{LocalStore, Started, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Reply, Request};
 use bytes::Bytes;
 
 use crate::coordinator::{self, Coordinator};
-use crate::model::{ModelStore, epoch_view, incarnation, key, offset, queue, view};
+use crate::model::{ModelStore, epoch_view, incarnation, key, offset, queue, view, with_node};
 use crate::oracle::{Oracle, hold};
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
@@ -176,36 +177,6 @@ impl World {
                     self.deliver(self.home.node, to, request)
                 }
                 coordinator::Output::Propose(commands) => self.proposals.push(commands),
-                coordinator::Output::Verify {
-                    key,
-                    decided_at,
-                    range,
-                } => {
-                    let home = self.home.node.0;
-                    let store = &mut self.nodes.get_mut(&home).expect("home node").store;
-                    store
-                        .submit(
-                            StoreOp::Verify {
-                                key,
-                                decided_at,
-                                range,
-                            },
-                            self.now,
-                        )
-                        .expect("verify accepted");
-                    store.settle();
-                    let mut out = Vec::new();
-                    while let Some(event) = store.poll() {
-                        if let StoreEvent::Complete {
-                            result: Ok(StoreReply::Verified(receipt)),
-                            ..
-                        } = event
-                        {
-                            self.coordinator.on_verified(self.now, receipt, &mut out);
-                        }
-                    }
-                    self.route_coordinator(out);
-                }
             }
         }
     }
@@ -232,9 +203,20 @@ impl World {
         let Some(node) = self.nodes.get_mut(&to.0) else {
             return;
         };
+        // Every request of these scenarios comes from the one process
+        // that sequences and coordinates.
+        let origin = Origin {
+            peer: PeerId {
+                node: from,
+                boot: Some(self.home.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: 1,
+        };
         let mut out = Vec::new();
         node.replica
-            .on_request(&mut node.store, self.now, from, request, &mut out);
+            .on_request(&mut node.store, self.now, origin, request, &mut out);
         loop {
             node.store.settle();
             let mut progressed = false;
@@ -248,7 +230,9 @@ impl World {
             }
         }
         for output in out {
-            if let replica::Output::Send { reply, .. } = output {
+            if let replica::Output::Reply { reply, .. } | replica::Output::Report { reply, .. } =
+                output
+            {
                 match reply {
                     Reply::Store { .. } | Reply::Durable { .. } => {
                         let mut out = Vec::new();
@@ -476,6 +460,9 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
     let decided = superseded(Phase::Decided, 22, &|old| {
         decide(old, 2, vec![loss], 0, 22);
     });
+    // The registry knows the node by the boot that holds its store now:
+    // that boot is the one asked to verify.
+    let decided = with_node(&decided, second.node.0, second.boot_slot.0);
     world.proposals.clear();
     world.apply(&decided);
     // The stretch above the proven commit was verified, the earlier boot's

@@ -217,6 +217,11 @@ codec_struct!(DecisionRef {
 });
 
 /// One page of a stretch of an epoch, read from a node that holds it.
+///
+/// A page says what a holder has, never what may be released: neither an
+/// empty page nor a durable tail shows that a record was committed. The
+/// asker releases only what it knows committed from the registry or from
+/// the epoch's sequencer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Fetch {
     /// The stretch and what it is bound to. The page covers the offsets
@@ -242,6 +247,19 @@ codec_struct!(Fetch {
     max_items,
     max_bytes
 });
+
+/// Asks a node to make itself a holder of a stretch of a decided epoch:
+/// to read it page by page from `source`, write and check each page, and
+/// answer with a statement that it holds the stretch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Repair {
+    /// The stretch, the decision and the boot that is asked.
+    pub call: RangeCall,
+    /// A holder the coordinator has verified for the stretch.
+    pub source: Incarnation,
+}
+
+codec_struct!(Repair { call, source });
 
 /// Why a node did not carry out a [`RangeCall`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -342,6 +360,10 @@ pub enum Request {
     /// Reader, coordinator or sequencer to a holder: one page of a
     /// stretch.
     Fetch(Fetch),
+    /// Coordinator to a node that lacks a stretch: copy it from a holder.
+    /// The answer is a [`RangeDone::Verified`] for what the node then
+    /// holds, as for a [`Request::Verify`].
+    Repair(Repair),
 }
 
 codec_enum!(Request {
@@ -351,6 +373,7 @@ codec_enum!(Request {
     3 => Stop(stop),
     4 => Verify(call),
     5 => Fetch(fetch),
+    6 => Repair(repair),
 });
 
 impl Request {
@@ -359,7 +382,7 @@ impl Request {
         use crate::peer::LinkClass;
         match self {
             Self::Store(_) | Self::Commit(_) => LinkClass::Data,
-            Self::Seal(_) | Self::Stop(_) | Self::Verify(_) => LinkClass::Control,
+            Self::Seal(_) | Self::Stop(_) | Self::Verify(_) | Self::Repair(_) => LinkClass::Control,
             Self::Fetch(_) => LinkClass::Bulk,
         }
     }
@@ -453,6 +476,10 @@ codec_enum!(Reply {
 pub struct Health {
     /// The boot that speaks.
     pub from: Incarnation,
+    /// Numbers the heartbeats or probes of one sender on one link. The
+    /// answer repeats it, so that an answer to an earlier round is not
+    /// taken for an answer to this one.
+    pub round: u64,
     /// The registry slot it has applied.
     pub applied: Slot,
     /// Its latest state digests.
@@ -461,6 +488,7 @@ pub struct Health {
 
 codec_struct!(Health {
     from,
+    round,
     applied,
     digests
 });
@@ -548,8 +576,11 @@ pub enum RegistryMessage {
     Probe(Health),
     /// The node's answer, on the same link.
     ProbeSeen(Health),
-    /// Asks for part of a snapshot of the registry.
+    /// Asks for part of a snapshot of the registry. One part is asked for
+    /// at a time.
     SnapshotRead {
+        /// Names the transfer. Its answers repeat it.
+        read: u64,
         /// The snapshot a read already in progress is of, or `None` for
         /// the latest.
         through: Option<Slot>,
@@ -557,9 +588,14 @@ pub enum RegistryMessage {
         at_least: Slot,
         /// Where the part starts.
         offset: u64,
+        /// The most bytes of the snapshot the answer may carry: the room
+        /// the asker has for it.
+        max_bytes: u32,
     },
     /// Part of a snapshot.
     SnapshotPart {
+        /// The transfer.
+        read: u64,
         /// The slot the snapshot covers.
         through: Slot,
         /// The size of the whole snapshot.
@@ -573,7 +609,10 @@ pub enum RegistryMessage {
     },
     /// The node has no such snapshot any more, or none that recent. Ask
     /// another node, or start over.
-    SnapshotGone,
+    SnapshotGone {
+        /// The transfer.
+        read: u64,
+    },
 }
 
 codec_enum!(RegistryMessage {
@@ -584,9 +623,9 @@ codec_enum!(RegistryMessage {
     4 => HeartbeatSeen(health),
     5 => Probe(health),
     6 => ProbeSeen(health),
-    7 => SnapshotRead { through, at_least, offset },
-    8 => SnapshotPart { through, total, sha256, offset, bytes },
-    9 => SnapshotGone,
+    7 => SnapshotRead { read, through, at_least, offset, max_bytes },
+    8 => SnapshotPart { read, through, total, sha256, offset, bytes },
+    9 => SnapshotGone { read },
 });
 
 /// What a new node sends the seed it joins through, on a link that proved
@@ -633,9 +672,12 @@ impl std::fmt::Debug for JoinRequest {
 /// The seed's answer to a [`JoinRequest`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JoinAnswer {
-    /// The node is admitted. From here on the link is the link of that
-    /// node before its first boot, and the node reads a registry snapshot
-    /// over it that covers `through`.
+    /// The node is admitted, now or by an earlier attempt whose answer
+    /// was lost: a key that is pinned to a node which never booted gets
+    /// that node's identity again, with no token and no further use,
+    /// because the link has proved the key. From here on the link is the
+    /// link of that node before its first boot, and the node reads a
+    /// registry snapshot over it that covers `through`.
     Admitted {
         /// Its permanent identity.
         node: NodeId,
@@ -643,7 +685,8 @@ pub enum JoinAnswer {
         replica: ReplicaId,
         /// The consensus configuration of the active generation.
         genesis: Genesis,
-        /// The slot that admitted it.
+        /// A slot the seed has applied, at or after the one that admitted
+        /// the node.
         through: Slot,
     },
     /// The node is not admitted.
@@ -673,6 +716,9 @@ pub enum JoinRefusal {
     /// The seed cannot reach the registry now. Ask again, here or at
     /// another node.
     Retry,
+    /// The key belongs to a node that has booted before. Such a node has
+    /// its registry already and does not join again.
+    Joined,
 }
 
 codec_enum!(JoinRefusal {
@@ -681,6 +727,7 @@ codec_enum!(JoinRefusal {
     2 => NotReachable { url },
     3 => Blocked,
     4 => Retry,
+    5 => Joined,
 });
 
 #[cfg(test)]
@@ -797,6 +844,10 @@ mod tests {
             Request::Fetch(fetch(Select::Queue(
                 QueueName::new("orders").expect("valid"),
             ))),
+            Request::Repair(Repair {
+                call: call(9),
+                source: incarnation(3, 7),
+            }),
         ];
         let classes: Vec<LinkClass> = requests.iter().map(Request::class).collect();
         assert_eq!(
@@ -807,7 +858,8 @@ mod tests {
                 LinkClass::Control,
                 LinkClass::Control,
                 LinkClass::Control,
-                LinkClass::Bulk
+                LinkClass::Bulk,
+                LinkClass::Control
             ]
         );
         for (tag, request) in requests.into_iter().enumerate() {
@@ -815,8 +867,10 @@ mod tests {
             assert_eq!(usize::from(encoded[0]), tag);
             assert_eq!(Request::from_slice(&encoded), Ok(request));
         }
-        let ids = Request::Fetch(fetch(Select::Ids));
-        assert_eq!(Request::from_slice(&ids.to_bytes()), Ok(ids));
+        for select in [Select::Ids, Select::Copy] {
+            let request = Request::Fetch(fetch(select));
+            assert_eq!(Request::from_slice(&request.to_bytes()), Ok(request));
+        }
     }
 
     #[test]
@@ -878,6 +932,7 @@ mod tests {
         };
         let health = Health {
             from: incarnation(2, 6),
+            round: 12,
             applied: Slot(2_048),
             digests: vec![Digest {
                 generation: generation(),
@@ -901,18 +956,21 @@ mod tests {
             RegistryMessage::Probe(health.clone()),
             RegistryMessage::ProbeSeen(health),
             RegistryMessage::SnapshotRead {
+                read: 4,
                 through: None,
                 at_least: Slot(70),
                 offset: 0,
+                max_bytes: 524_288,
             },
             RegistryMessage::SnapshotPart {
+                read: 4,
                 through: Slot(77),
                 total: 9,
                 sha256: [0xbb; 32],
                 offset: 4,
                 bytes: Bytes::from_static(b"part"),
             },
-            RegistryMessage::SnapshotGone,
+            RegistryMessage::SnapshotGone { read: 4 },
         ];
         for (tag, message) in messages.into_iter().enumerate() {
             let encoded = message.to_bytes();
@@ -976,6 +1034,7 @@ mod tests {
             }),
             JoinAnswer::Refused(JoinRefusal::Blocked),
             JoinAnswer::Refused(JoinRefusal::Retry),
+            JoinAnswer::Refused(JoinRefusal::Joined),
         ];
         for answer in answers {
             assert_eq!(JoinAnswer::from_slice(&answer.to_bytes()), Ok(answer));

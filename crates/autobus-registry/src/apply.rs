@@ -164,6 +164,12 @@ pub(crate) fn apply(
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
+        // The schema has these and this binary has no rules for them.
+        Command::TokenCreate { .. }
+        | Command::Admit { .. }
+        | Command::Suspect { .. }
+        | Command::Unsuspect { .. }
+        | Command::Promote { .. } => Err(Rejected::Invalid),
     }
 }
 

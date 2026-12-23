@@ -3,7 +3,9 @@
 //! monotonic time. See [`Memory`] for deterministic scheduling and crash
 //! injection.
 //!
-//! On Linux acquire `StoreLock` before opening the registry. Match the
+//! On Linux acquire `ProvisionLock` before creating a key or joining,
+//! then turn that guard into a `StoreLock` once the node ID is known.
+//! On restart acquire `StoreLock` before opening the registry. Match the
 //! guard's node and store IDs against node.json, recover the registry,
 //! and call `start` with those expected IDs and the event loop's waker.
 //! Apply the registry through the startup report's highest slot before
@@ -13,6 +15,13 @@
 //! when idle. Drain closes admission. Shutdown needs outstanding reads
 //! to finish, then flushes and records the clean marker. Drop the store
 //! to join the workers and release their references to the locks.
+//!
+//! A copied block records the decision and the required registry slot.
+//! An install compares overlaps, writes missing offsets, syncs and reads
+//! them back before journaling completion. Startup verifies both block
+//! formats. Only original blocks contribute to a member's tail. Apply
+//! the registry through the reported highest slot before using copies,
+//! and obtain new receipts on the current boot.
 //!
 //! A live checksum error withdraws the affected seal. A repeated Seal
 //! returns Corrupt until a restart has checked the whole prefix and
@@ -161,4 +170,4 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod threaded;
 #[cfg(target_os = "linux")]
-pub use linux::StoreLock;
+pub use linux::{ProvisionLock, StoreLock};

@@ -294,6 +294,7 @@ fn a_forced_end_is_the_same_request_in_any_order() {
         let apply = |registry: &mut Registry, command: &Command| {
             let proposal = Proposal {
                 version: 1,
+                id: ID,
                 from,
                 commands: vec![command.clone()],
             };
@@ -378,6 +379,7 @@ fn digests_follow_every_1024_slots_and_four_are_kept() {
     let mut registry = Registry::new();
     let create = Proposal {
         version: 1,
+        id: ID,
         from: None,
         commands: vec![Command::Bootstrap(Box::new(bootstrap(1, 1)))],
     };
