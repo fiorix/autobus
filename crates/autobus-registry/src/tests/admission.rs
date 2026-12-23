@@ -596,7 +596,7 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
     };
     join_second(&Memory::default(), &state_of(|_| {})).expect("joins");
     type Edit = fn(&mut crate::state::State);
-    let edits: [(&str, Edit); 7] = [
+    let edits: [(&str, Edit); 8] = [
         ("another cluster", |s| s.cluster.id.0[0] ^= 1),
         ("another generation", |s| {
             s.cluster.generations.push(GenerationId([0x22; 16]));
@@ -606,6 +606,13 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
         }),
         ("the node votes", |s| {
             s.cluster.voters = vec![ReplicaId(2)];
+        }),
+        ("the node votes", |s| {
+            s.cluster.change = Some(crate::voters::Change {
+                requested: Slot(3),
+                voters: [1, 2, 3].map(ReplicaId).to_vec(),
+                effective: None,
+            });
         }),
         ("may not take part", |s| {
             second_in(s).state = NodeState::Blocked;
