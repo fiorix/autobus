@@ -301,11 +301,13 @@ pub enum RangeError {
     /// The device failed.
     Io,
     /// The node is already making a copy for this epoch, so this copy
-    /// was not started. It keeps the source this call names and turns
-    /// to it if the running copy fails. Ask again for the same source
-    /// after a pause: a source that was never tried is no reason to
-    /// try another. A copy that was started and ran out of time is
-    /// [`Busy`](Self::Busy).
+    /// was not started. Ask again for the same source after a pause: a
+    /// source that was never tried is no reason to try another. The node
+    /// may keep a few other sources it was asked for and turn to them
+    /// when the running copy fails, and it promises none of that to the
+    /// asker. A copy that was started and ran out of time is
+    /// [`Busy`](Self::Busy), and so is a node short of room for any
+    /// copy.
     RepairBusy,
 }
 
