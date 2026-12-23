@@ -57,16 +57,21 @@ pub struct RetryPolicy {
     pub base_backoff_ms: u64,
     /// Maximum backoff delay per retry in milliseconds.
     pub max_backoff_ms: u64,
+    /// Safety margin in milliseconds reserved for wire transit when resending
+    /// an uncertain ID-bearing publish inside `min_dedup_ms`.
+    pub transit_margin_ms: u64,
 }
 
 impl RetryPolicy {
-    /// Default backoff settings (`base = 50 ms`, `max = 2_000 ms`).
+    /// Default backoff settings (`base = 50 ms`, `max = 2_000 ms`) with a
+    /// transit margin up to 250 ms (capped at one quarter of `min_dedup_ms`).
     pub fn new(
         retry_timeout_ms: u64,
         min_dedup_ms: Option<u64>,
         has_msg_id: bool,
         allow_dedup_refresh: bool,
     ) -> Self {
+        let transit_margin_ms = min_dedup_ms.map_or(0, |w| (w / 4).min(250));
         Self {
             retry_timeout_ms,
             min_dedup_ms,
@@ -74,6 +79,7 @@ impl RetryPolicy {
             allow_dedup_refresh,
             base_backoff_ms: 50,
             max_backoff_ms: 2_000,
+            transit_margin_ms,
         }
     }
 }
@@ -105,6 +111,45 @@ impl PublishRetryState {
     /// unsent record.
     pub fn update_min_dedup_ms(&mut self, min_dedup_ms: u64) {
         self.policy.min_dedup_ms = Some(min_dedup_ms);
+        self.policy.transit_margin_ms = (min_dedup_ms / 4).min(250);
+    }
+
+    /// Remaining monotonic budget in milliseconds before resending becomes
+    /// unsafe or exceeds `retry_timeout_ms`.
+    pub fn remaining_budget_ms(&self, elapsed_ms: u64) -> u64 {
+        let deadline = if self.uncertain {
+            let dedup_limit = self
+                .policy
+                .min_dedup_ms
+                .unwrap_or(0)
+                .saturating_sub(self.policy.transit_margin_ms);
+            self.policy.retry_timeout_ms.min(dedup_limit)
+        } else {
+            self.policy.retry_timeout_ms
+        };
+        deadline.saturating_sub(elapsed_ms)
+    }
+
+    /// Re-validates the deadline right before sending a retry (after sleep,
+    /// lock wait and reconnect). Returns `Err(RetryAction::Ambiguous)` if an
+    /// uncertain publish can no longer safely resend inside its deduplication
+    /// window, or `Err(RetryAction::ExhaustedTransient)` if an explicit retry
+    /// ran out of `retry_timeout_ms`.
+    pub fn check_before_resend(&self, elapsed_ms: u64) -> Result<(), RetryAction> {
+        if self.attempts == 0 {
+            return Ok(());
+        }
+        if self.uncertain {
+            if !self.policy.has_msg_id || self.policy.min_dedup_ms.is_none() {
+                return Err(RetryAction::Ambiguous);
+            }
+            if self.remaining_budget_ms(elapsed_ms) == 0 {
+                return Err(RetryAction::Ambiguous);
+            }
+        } else if elapsed_ms >= self.policy.retry_timeout_ms {
+            return Err(RetryAction::ExhaustedTransient);
+        }
+        Ok(())
     }
 
     /// Computes the next [`RetryAction`] given elapsed monotonic milliseconds
@@ -197,9 +242,10 @@ impl PublishRetryState {
         let Some(min_dedup_ms) = self.policy.min_dedup_ms else {
             return RetryAction::Ambiguous;
         };
-        // Require the retry to fire strictly inside both the dedup window and
-        // the user's retry timeout.
-        let safe_deadline = self.policy.retry_timeout_ms.min(min_dedup_ms);
+        // Require the retry to fire strictly inside both the dedup window
+        // (minus transit margin) and the user's retry timeout.
+        let dedup_limit = min_dedup_ms.saturating_sub(self.policy.transit_margin_ms);
+        let safe_deadline = self.policy.retry_timeout_ms.min(dedup_limit);
         if elapsed_ms >= safe_deadline {
             return RetryAction::Ambiguous;
         }
@@ -299,5 +345,25 @@ mod tests {
             },
         ));
         assert_eq!(sent.on_failure(&gen_err, 250, 500), RetryAction::Ambiguous);
+    }
+
+    #[test]
+    fn reconnect_delay_past_safe_window_blocks_resend_as_ambiguous() {
+        let mut state = PublishRetryState::new(RetryPolicy::new(30_000, Some(10_000), true, false));
+        assert!(matches!(
+            state.on_failure(&AttemptOutcome::TransportUncertain, 1_000, 500),
+            RetryAction::RetryAfterMs(_)
+        ));
+        // Still inside safe window before reconnect.
+        assert_eq!(state.check_before_resend(2_000), Ok(()));
+        // Slow reconnect pushed elapsed past dedup_window - transit_margin: must refuse resend.
+        assert_eq!(
+            state.check_before_resend(9_800),
+            Err(RetryAction::Ambiguous)
+        );
+        assert_eq!(
+            state.check_before_resend(11_000),
+            Err(RetryAction::Ambiguous)
+        );
     }
 }

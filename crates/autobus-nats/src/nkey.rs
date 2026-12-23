@@ -136,8 +136,21 @@ impl NKeySeed {
         })
     }
 
-    /// Loads a user NKey seed from `path`.
+    /// Loads a user NKey seed from `path`. On Unix, warns on stderr if the
+    /// file permissions expose the seed to group or other users.
     pub fn from_file(path: &Path) -> Result<Self, NKeyError> {
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "autobus: warning: NKey seed file {} has mode {:04o}; recommend 0600",
+                    path.display(),
+                    mode
+                );
+            }
+        }
         let content = fs::read_to_string(path)
             .map_err(|e| NKeyError::Io(format!("{}: {e}", path.display())))?;
         Self::parse(&content)

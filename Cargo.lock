@@ -68,11 +68,9 @@ dependencies = [
  "bytes",
  "clap",
  "getrandom 0.4.4",
- "nkeys",
  "serde",
  "serde_json",
  "tempfile",
- "time",
  "tokio",
 ]
 

@@ -1,10 +1,11 @@
 //! Async NATS-over-WebSocket client used by the CLI.
 //!
 //! Supports `ws://` and `wss://` (rustls with the `ring` provider), NKey nonce
-//! login, `INFO.connect_urls` discovery and failover, multiplexed publishes and
-//! fresh-inbox verified read batches.
+//! login, `INFO.connect_urls` discovery (`host:port` only, preserving the
+//! configured scheme) and failover, multiplexed publishes and fresh-inbox
+//! verified read batches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Cursor as IoCursor;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use rustls::RootCertStore;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
@@ -33,6 +35,8 @@ use crate::proto::{
 
 const DEFAULT_CONTROL_LINE_LIMIT: usize = 64 * 1024;
 const EXTRA_READ_FRAME_HEADROOM: usize = 256 * 1024;
+const MAX_KNOWN_SERVERS: usize = 64;
+const CLIENT_MAX_WS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Configuration for [`Client`].
 #[derive(Clone, Debug)]
@@ -43,7 +47,7 @@ pub struct ClientConfig {
     pub seed: NKeySeed,
     /// Optional custom PEM CA bundle for outgoing `wss://` connections.
     pub ca_pem: Option<Vec<u8>>,
-    /// Per-request timeout (also used for connect/auth handshake).
+    /// Per-request timeout (also used as upper bound per dial/auth step).
     pub request_timeout: Duration,
     /// Emit connection and failover diagnostics via `eprintln!` when true.
     pub verbose: bool,
@@ -75,6 +79,9 @@ pub enum ClientError {
     Auth(String),
     /// The server returned a JetStream-shaped JSON error envelope.
     Server(ErrorEnvelope),
+    /// The server sent a fatal NATS `-ERR` protocol error (such as
+    /// `Maximum Payload Violation`).
+    ServerErr(String),
     /// A read batch failed verification (dropped item, bad count, disorder or
     /// missing EOB) and was discarded.
     BatchVerify(BatchVerifyError),
@@ -96,6 +103,7 @@ impl fmt::Display for ClientError {
                 "server error {} ({}): {}",
                 env.error.code, env.error.reason, env.error.description
             ),
+            Self::ServerErr(msg) => write!(f, "server protocol error: {msg}"),
             Self::BatchVerify(err) => err.fmt(f),
             Self::Timeout => f.write_str("request timed out"),
             Self::Disconnected(msg) => write!(f, "disconnected: {msg}"),
@@ -158,6 +166,15 @@ impl Client {
     /// Connects to the first reachable server in `config.servers` and
     /// completes NKey authentication.
     pub async fn connect(config: ClientConfig) -> Result<Self, ClientError> {
+        Self::connect_with_deadline(config, None).await
+    }
+
+    /// Connects to the first reachable server in `config.servers` before
+    /// `deadline` (if provided).
+    pub async fn connect_with_deadline(
+        config: ClientConfig,
+        deadline: Option<Instant>,
+    ) -> Result<Self, ClientError> {
         if config.servers.is_empty() {
             return Err(ClientError::Config(
                 "at least one server URL is required".into(),
@@ -172,37 +189,70 @@ impl Client {
             next_server_idx: 0,
             conn: None,
         };
-        client.reconnect().await?;
+        client.reconnect_with_deadline(deadline).await?;
         Ok(client)
     }
 
     /// Closes any existing connection and dials the next reachable endpoint
     /// across configured servers and discovered `INFO.connect_urls`.
     pub async fn reconnect(&mut self) -> Result<(), ClientError> {
+        self.reconnect_with_deadline(None).await
+    }
+
+    /// Closes any existing connection and dials the next reachable endpoint
+    /// before `deadline` (if provided). Also tries peers learned from `INFO`
+    /// even if the first server closes during authentication.
+    pub async fn reconnect_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(), ClientError> {
         if let Some(old) = self.conn.take() {
             old.close().await;
         }
-        let servers = self
-            .known_servers
-            .lock()
-            .expect("known_servers lock poisoned")
-            .clone();
-        if servers.is_empty() {
-            return Err(ClientError::Config("no server URLs available".into()));
-        }
-
+        let mut tried: HashSet<String> = HashSet::new();
         let mut last_err = ClientError::Disconnected("no servers tried".into());
-        for offset in 0..servers.len() {
-            let idx = (self.next_server_idx + offset) % servers.len();
-            let url = &servers[idx];
+
+        loop {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(ClientError::Timeout);
+            }
+
+            let next_target = {
+                let servers = self
+                    .known_servers
+                    .lock()
+                    .expect("known_servers lock poisoned");
+                if servers.is_empty() {
+                    return Err(ClientError::Config("no server URLs available".into()));
+                }
+                let len = servers.len();
+                let mut picked = None;
+                for offset in 0..len {
+                    let idx = (self.next_server_idx + offset) % len;
+                    if !tried.contains(&servers[idx]) {
+                        picked = Some((idx, servers[idx].clone()));
+                        break;
+                    }
+                }
+                picked
+            };
+
+            let Some((idx, url)) = next_target else {
+                return Err(last_err);
+            };
+            tried.insert(url.clone());
+
             if self.config.verbose {
                 eprintln!("autobus: connecting to {url}");
             }
             match dial_and_auth(
-                url,
+                &url,
                 &self.config,
                 Arc::clone(&self.tls_config),
                 Arc::clone(&self.known_servers),
+                deadline,
             )
             .await
             {
@@ -225,7 +275,6 @@ impl Client {
                 }
             }
         }
-        Err(last_err)
     }
 
     /// Gracefully closes the underlying connection and stops its background I/O
@@ -265,14 +314,30 @@ impl Client {
     ) -> Result<PublishInfoResponse, ClientError> {
         let subject = format!("$AB.API.PUB.INFO.{queue}");
         let payload = self
-            .request_single(&subject, Bytes::new(), Bytes::new())
+            .request_single(
+                &subject,
+                Bytes::new(),
+                Bytes::new(),
+                self.config.request_timeout,
+            )
             .await?;
         parse_json_or_error::<PublishInfoResponse>(&payload)
     }
 
     /// Publishes one record with a reply inbox and awaits the JetStream-shaped
-    /// acknowledgement or error envelope.
+    /// acknowledgement or error envelope using the configured request timeout.
     pub async fn publish(&self, req: &ClientPublish) -> Result<PublishReply, ClientError> {
+        self.publish_with_timeout(req, self.config.request_timeout)
+            .await
+    }
+
+    /// Publishes one record with a reply inbox and awaits the response up to
+    /// `timeout`.
+    pub async fn publish_with_timeout(
+        &self,
+        req: &ClientPublish,
+        timeout: Duration,
+    ) -> Result<PublishReply, ClientError> {
         let headers = encode_publish_headers(
             req.msg_id.as_deref(),
             req.expected_generation,
@@ -280,7 +345,7 @@ impl Client {
             &req.headers,
         );
         let payload = self
-            .request_single(req.queue.as_str(), headers, req.payload.clone())
+            .request_single(req.queue.as_str(), headers, req.payload.clone(), timeout)
             .await?;
         parse_json_or_error::<PublishReply>(&payload)
     }
@@ -307,9 +372,7 @@ impl Client {
             .map_err(|_| ClientError::Disconnected("connection closed".into()))
     }
 
-    /// Flushes prior fire-and-forget commands by executing a `PING`/`PONG`
-    /// round-trip through a lightweight subscription or waiting briefly on the
-    /// outbound queue.
+    /// Flushes prior commands by executing a `PING`/`PONG` round-trip.
     pub async fn flush(&self) -> Result<(), ClientError> {
         let conn = self
             .conn
@@ -330,6 +393,7 @@ impl Client {
             .map_err(|_| ClientError::Disconnected("connection closed".into()))?;
         match tokio::time::timeout(self.config.request_timeout, rx.recv()).await {
             Ok(Some(ServerOp::Pong)) => Ok(()),
+            Ok(Some(ServerOp::Err(msg))) => Err(ClientError::ServerErr(msg)),
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err(ClientError::Disconnected("connection closed".into())),
             Err(_) => Err(ClientError::Timeout),
@@ -376,14 +440,15 @@ impl Client {
         let mut verifier =
             BatchVerifier::new(inbox, queue.clone(), input_cursor, max_items, max_bytes);
         let wait = Duration::from_millis(request.wait_ms.unwrap_or(0));
-        let deadline = tokio::time::Instant::now() + self.config.request_timeout + wait;
+        let deadline = Instant::now() + self.config.request_timeout + wait;
 
         let result = loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break Err(ClientError::Timeout);
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ServerOp::Err(msg))) => break Err(ClientError::ServerErr(msg)),
                 Ok(Some(op)) => match verifier.push(op) {
                     Ok(Some(batch)) => break Ok(batch),
                     Ok(None) => continue,
@@ -406,6 +471,7 @@ impl Client {
         subject: &str,
         headers: Bytes,
         payload: Bytes,
+        timeout: Duration,
     ) -> Result<Bytes, ClientError> {
         let conn = self
             .conn
@@ -431,10 +497,10 @@ impl Client {
             .send(frame)
             .map_err(|_| ClientError::Disconnected("connection closed".into()))?;
 
-        match tokio::time::timeout(self.config.request_timeout, rx.recv()).await {
+        match tokio::time::timeout(timeout, rx.recv()).await {
             Ok(Some(ServerOp::Msg { payload, .. })) => Ok(payload),
             Ok(Some(ServerOp::Hmsg { payload, .. })) => Ok(payload),
-            Ok(Some(ServerOp::Err(msg))) => Err(ClientError::Protocol(msg)),
+            Ok(Some(ServerOp::Err(msg))) => Err(ClientError::ServerErr(msg)),
             Ok(Some(_)) => Err(ClientError::Protocol("unexpected reply operation".into())),
             Ok(None) => Err(ClientError::Disconnected("connection closed".into())),
             Err(_) => Err(ClientError::Timeout),
@@ -492,11 +558,23 @@ fn build_tls_config(ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>, 
     Ok(Arc::new(cfg))
 }
 
+fn step_timeout(default: Duration, deadline: Option<Instant>) -> Result<Duration, ClientError> {
+    let Some(dl) = deadline else {
+        return Ok(default);
+    };
+    let rem = dl.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(ClientError::Timeout);
+    }
+    Ok(default.min(rem))
+}
+
 async fn dial_and_auth(
     url: &str,
     config: &ClientConfig,
     tls_config: Arc<rustls::ClientConfig>,
     known_servers: Arc<Mutex<Vec<String>>>,
+    deadline: Option<Instant>,
 ) -> Result<ActiveConnection, ClientError> {
     let scheme = if url.starts_with("wss://") {
         "wss"
@@ -508,9 +586,13 @@ async fn dial_and_auth(
         )));
     };
 
-    let ws_cfg = WebSocketConfig::default();
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(CLIENT_MAX_WS_BYTES);
+    ws_cfg.max_frame_size = Some(CLIENT_MAX_WS_BYTES);
+
+    let dial_budget = step_timeout(config.request_timeout, deadline)?;
     let (ws, _) = tokio::time::timeout(
-        config.request_timeout,
+        dial_budget,
         connect_async_tls_with_config(
             url,
             Some(ws_cfg),
@@ -526,7 +608,8 @@ async fn dial_and_auth(
     let mut parser = ServerParser::new(DEFAULT_CONTROL_LINE_LIMIT, 8 * 1024 * 1024);
 
     // Wait for initial INFO.
-    let info = tokio::time::timeout(config.request_timeout, async {
+    let info_budget = step_timeout(config.request_timeout, deadline)?;
+    let info = tokio::time::timeout(info_budget, async {
         loop {
             while let Some(op) = parser
                 .next_op()
@@ -554,6 +637,8 @@ async fn dial_and_auth(
     .await
     .map_err(|_| ClientError::Timeout)??;
 
+    // Merge host:port connect_urls strictly under the configured scheme so a
+    // node closing during authentication still lets the client fail over.
     merge_connect_urls(&known_servers, scheme, &info.connect_urls);
     let max_frame = (info.max_payload as usize).saturating_add(EXTRA_READ_FRAME_HEADROOM);
     parser.set_max_frame_bytes(max_frame.max(4 * 1024 * 1024));
@@ -601,7 +686,8 @@ async fn dial_and_auth(
         .map_err(|e| ClientError::Disconnected(e.to_string()))?;
 
     // Wait for PONG confirming authentication succeeded.
-    tokio::time::timeout(config.request_timeout, async {
+    let auth_budget = step_timeout(config.request_timeout, deadline)?;
+    tokio::time::timeout(auth_budget, async {
         loop {
             while let Some(op) = parser
                 .next_op()
@@ -619,7 +705,7 @@ async fn dial_and_auth(
                         if msg.contains("Authorization") {
                             return Err(ClientError::Auth(msg));
                         }
-                        return Err(ClientError::Protocol(msg));
+                        return Err(ClientError::ServerErr(msg));
                     }
                     ServerOp::Info(updated) => {
                         merge_connect_urls(&known_servers, scheme, &updated.connect_urls);
@@ -658,6 +744,7 @@ async fn dial_and_auth(
     let verbose = config.verbose;
 
     let io_task = tokio::spawn(async move {
+        let mut fatal_err: Option<String> = None;
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -684,7 +771,8 @@ async fn dial_and_auth(
                                 let op = match parser.next_op() {
                                     Ok(Some(op)) => op,
                                     Ok(None) => break,
-                                    Err(_) => {
+                                    Err(err) => {
+                                        fatal_err = Some(err.to_string());
                                         fatal = true;
                                         break;
                                     }
@@ -715,6 +803,7 @@ async fn dial_and_auth(
                                                 eprintln!("autobus: server notice: {msg}");
                                             }
                                         } else {
+                                            fatal_err = Some(msg);
                                             fatal = true;
                                             break;
                                         }
@@ -747,9 +836,16 @@ async fn dial_and_auth(
                 }
             }
         }
-        // Wake all pending waiters on disconnect.
+        // Deliver any fatal -ERR text to pending waiters before dropping them
+        // so clients distinguish protocol rejections from transport loss.
         if let Ok(mut map) = io_pending.lock() {
-            map.clear();
+            if let Some(err_text) = fatal_err {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(ServerOp::Err(err_text.clone()));
+                }
+            } else {
+                map.clear();
+            }
         }
     });
 
@@ -765,16 +861,87 @@ async fn dial_and_auth(
     })
 }
 
+/// Validates a `connect_urls` entry as bare `host:port` (or `[ipv6]:port`)
+/// without any scheme, path, query, fragment or userinfo.
+pub(crate) fn is_valid_host_port(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.contains("://")
+        || addr.bytes().any(|b| !b.is_ascii_graphic())
+        || addr.contains(['/', '?', '#', '@'])
+    {
+        return false;
+    }
+    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once("]:") else {
+            return false;
+        };
+        if ipv6.is_empty() || ipv6.contains(['[', ']']) {
+            return false;
+        }
+        (ipv6, after)
+    } else {
+        let Some((h, p)) = addr.rsplit_once(':') else {
+            return false;
+        };
+        if h.is_empty() || h.contains(':') {
+            return false;
+        }
+        (h, p)
+    };
+    if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+}
+
 fn merge_connect_urls(known: &Arc<Mutex<Vec<String>>>, scheme: &str, advertised: &[String]) {
     let mut list = known.lock().expect("known_servers lock poisoned");
     for addr in advertised {
-        let normalized = if addr.starts_with("ws://") || addr.starts_with("wss://") {
-            addr.clone()
-        } else {
-            format!("{scheme}://{addr}")
-        };
+        if list.len() >= MAX_KNOWN_SERVERS {
+            break;
+        }
+        if !is_valid_host_port(addr) {
+            continue;
+        }
+        let normalized = format!("{scheme}://{addr}");
         if !list.contains(&normalized) {
             list.push(normalized);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_urls_accepts_only_host_port_preserves_scheme_and_caps_list() {
+        let known = Arc::new(Mutex::new(vec!["wss://seed.example.com:443".into()]));
+        let advertised = vec![
+            "ws://10.0.0.5:7422".into(),
+            "wss://evil.example.com:443".into(),
+            "n2.example.com:443/path".into(),
+            "user@n2.example.com:443".into(),
+            "n2.example.com:0".into(),
+            "n2.example.com".into(),
+            "n2.example.com:443".into(),
+            "[::1]:7422".into(),
+            "127.0.0.1:7422".into(),
+        ];
+        merge_connect_urls(&known, "wss", &advertised);
+        let list = known.lock().expect("lock").clone();
+        assert_eq!(
+            list,
+            vec![
+                "wss://seed.example.com:443",
+                "wss://n2.example.com:443",
+                "wss://[::1]:7422",
+                "wss://127.0.0.1:7422",
+            ]
+        );
+
+        let flood: Vec<String> = (1..200).map(|i| format!("10.0.0.1:{}", 1000 + i)).collect();
+        merge_connect_urls(&known, "wss", &flood);
+        assert_eq!(known.lock().expect("lock").len(), MAX_KNOWN_SERVERS);
     }
 }

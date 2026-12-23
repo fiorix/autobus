@@ -40,6 +40,11 @@ async fn spawn_server(
 fn write_seed_file(dir: &Path, name: &str, seed: &NKeySeed) -> std::path::PathBuf {
     let path = dir.join(name);
     fs::write(&path, format!("{}\n", seed.seed_string())).expect("write seed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
     path
 }
 
@@ -588,20 +593,42 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
         Bytes::from_static(b"msg-1"),
     );
 
-    let reader_task = tokio::spawn(async move {
-        run_cli(
-            &[
-                "--server", &url1, "--key", &key, "read", "live", "--follow", "--wait", "200ms",
-                "--limit", "2",
-            ],
-            None,
+    // Spawn reader with piped stdout and wait deterministically for "msg-1\n"
+    // before shutting down node 1, avoiding fixed sleeps.
+    let mut child = Command::new(BIN)
+        .args([
+            "--server", &url1, "--key", &key, "read", "live", "--follow", "--wait", "200ms",
+            "--limit", "2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn reader");
+    let stdout = child.stdout.take().expect("stdout");
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<String>();
+    let reader_task = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(stdout);
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).expect("read line 1");
+        let _ = first_tx.send(line1.clone());
+        let mut rest = String::new();
+        let _ = std::io::Read::read_to_string(&mut reader, &mut rest);
+        let output = child.wait_with_output().expect("wait");
+        (
+            output.status.code(),
+            format!("{line1}{rest}"),
+            output.stderr,
         )
-        .await
     });
 
-    // Wait briefly for msg-1 to be read from node 1, then kill node 1 and
-    // publish msg-2 on node 2 so follow mode fails over transparently.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let first_line = tokio::time::timeout(Duration::from_secs(5), first_rx)
+        .await
+        .expect("timed out waiting for msg-1")
+        .expect("first line");
+    assert_eq!(first_line, "msg-1\n");
+
     handle1.shutdown();
     task1.await.expect("node 1 stopped");
 
@@ -614,17 +641,12 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
         Bytes::from_static(b"msg-2"),
     );
 
-    let out = tokio::time::timeout(Duration::from_secs(5), reader_task)
+    let (code, all_stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), reader_task)
         .await
         .expect("timeout")
         .expect("join");
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "msg-1\nmsg-2\n");
+    assert_eq!(code, Some(0), "stderr={}", String::from_utf8_lossy(&stderr));
+    assert_eq!(all_stdout, "msg-1\nmsg-2\n");
 
     handle2.shutdown();
     task2.await.expect("node 2 stopped");
@@ -775,4 +797,579 @@ async fn cli_since_delimiter_no_newline_env_and_second_gap_after_skip() {
 
     handle.shutdown();
     task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency_drain() {
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "99999999999999999999999999999999".parse().expect("g");
+    let backend = StubBackend::new(ClusterId([0x99; 16]), gen_id);
+    backend.set_max_payload(256);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "k.nk", &seed);
+    let key = key_path.to_str().expect("utf8").to_owned();
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Oversize publish fails locally with exit 2 (not ambiguous exit 5).
+    let big = "x".repeat(300);
+    let over = run_cli(
+        &["--server", &url, "--key", &key, "pub", "orders", &big],
+        None,
+    )
+    .await;
+    assert_eq!(over.status.code(), Some(2));
+    assert_eq!(backend.record_count("orders"), 0);
+
+    // 2. Publish accepted on server then reply lost (both UnknownOutcome and
+    //    client timeout), retried with same --id -> returns duplicate ack and
+    //    stores exactly ONE record each.
+    backend.script_accept_then_err(PublishError::UnknownOutcome);
+    let retried = run_cli(
+        &[
+            "--server", &url, "--key", &key, "--json", "pub", "orders", "once", "--id", "dedup-1",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(retried.status.code(), Some(0));
+    let j: serde_json::Value = serde_json::from_slice(&retried.stdout).expect("json");
+    assert_eq!(j["duplicate"], true);
+    assert_eq!(backend.record_count("orders"), 1);
+
+    backend.script_accept_then_delay(Duration::from_millis(350));
+    let retried_timeout = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "--timeout",
+            "100ms",
+            "--json",
+            "pub",
+            "orders",
+            "once-timeout",
+            "--id",
+            "dedup-2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        retried_timeout.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&retried_timeout.stderr)
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&retried_timeout.stdout).expect("json");
+    assert_eq!(j2["duplicate"], true);
+    assert_eq!(backend.record_count("orders"), 2);
+
+    // 3. No-ID publish timing out exits 5 immediately without retrying.
+    backend.script_publish_delayed(
+        Err(PublishError::ShardUnavailable),
+        Duration::from_millis(400),
+    );
+    let no_id_to = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "--timeout",
+            "100ms",
+            "pub",
+            "orders",
+            "no-id-msg",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_id_to.status.code(), Some(5));
+    backend.clear_scripts();
+
+    // 4. Slow reconnect past dedup window refuses resend and deterministically
+    //    exits 5 with the message ID on stderr and only 1 record stored.
+    let stalled_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalled");
+    let stalled_addr = stalled_listener.local_addr().expect("stalled addr");
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let stalled_thread = std::thread::spawn(move || {
+        if let Ok((_sock, _)) = stalled_listener.accept() {
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+    backend.set_dedup_window_ms(250);
+    backend.script_accept_then_delay(Duration::from_millis(400));
+    let servers_arg = format!("{url},ws://{stalled_addr}");
+    let past_window = run_cli(
+        &[
+            "--server",
+            &servers_arg,
+            "--key",
+            &key,
+            "--timeout",
+            "100ms",
+            "pub",
+            "winq",
+            "once",
+            "--id",
+            "win-1",
+            "--retry-timeout",
+            "2s",
+        ],
+        None,
+    )
+    .await;
+    let _ = stop_tx.send(());
+    let _ = stalled_thread.join();
+    assert_eq!(
+        past_window.status.code(),
+        Some(5),
+        "slow reconnect past dedup safe window must exit 5; stderr={}",
+        String::from_utf8_lossy(&past_window.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&past_window.stderr).contains("win-1"),
+        "stderr must report ambiguous message id"
+    );
+    assert_eq!(backend.record_count("winq"), 1);
+    backend.set_dedup_window_ms(120_000);
+    backend.clear_scripts();
+
+    // 5. Incremental streaming pub publishes line 1 while stdin is still open.
+    let mut child = Command::new(BIN)
+        .args(["--server", &url, "--key", &key, "pub", "incq", "--lines"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let (line_tx, line_rx) = tokio::sync::oneshot::channel::<String>();
+    let out_reader = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        let mut r = BufReader::new(stdout);
+        let mut line = String::new();
+        r.read_line(&mut line).expect("line 1");
+        let _ = line_tx.send(line);
+        let mut rest = String::new();
+        let _ = std::io::Read::read_to_string(&mut r, &mut rest);
+        rest
+    });
+    stdin.write_all(b"live-line-1\n").expect("write line 1");
+    stdin.flush().expect("flush");
+    // Line 1 MUST be acknowledged while stdin is STILL open!
+    let ack_line = tokio::time::timeout(Duration::from_secs(3), line_rx)
+        .await
+        .expect("line 1 must publish before EOF")
+        .expect("line");
+    assert!(ack_line.contains(&gen_id.to_string()));
+    drop(stdin);
+    let _ = out_reader.await;
+    let status = child.wait().expect("wait");
+    assert_eq!(status.code(), Some(0));
+
+    // 6. --concurrency > 1 preserves completed sibling acks when one line fails.
+    backend.script_publish_delayed(Err(PublishError::UnknownOutcome), Duration::from_millis(5));
+    let conc_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "pub",
+            "concq",
+            "--lines",
+            "--concurrency",
+            "4",
+            "--retry-timeout",
+            "40ms",
+        ],
+        Some(b"a\nb\nc\nd\n"),
+    )
+    .await;
+    // Every successful sibling ack must be printed before returning exit 5.
+    assert_eq!(conc_out.status.code(), Some(5));
+    assert!(
+        String::from_utf8_lossy(&conc_out.stderr).contains("Nats-Msg-Id="),
+        "stderr={}",
+        String::from_utf8_lossy(&conc_out.stderr)
+    );
+    let printed = String::from_utf8_lossy(&conc_out.stdout).lines().count();
+    assert!(
+        printed >= 3,
+        "expected >=3 sibling acks printed, got {printed}"
+    );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn read_cursor_scope_protected_with_selector_empty_watermark_advance_tail_items_and_follow_gap()
+ {
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().expect("g");
+    let backend = StubBackend::new(ClusterId([0xbb; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "k.nk", &seed);
+    let key = key_path.to_str().expect("utf8").to_owned();
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Existing cursor file for "orders" must NOT be overwritten when reading
+    //    "payments" with --after.
+    let cursor_path = dir.path().join("orders.cursor");
+    let cursor_str = cursor_path.to_str().expect("utf8");
+    let q_orders = QueueName::new("orders").expect("q");
+    backend.push_record_explicit(
+        q_orders,
+        Position::new(gen_id, Epoch::FIRST, Offset::new(1).expect("o")).expect("p"),
+        1_700_000_000_001,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"o1"),
+    );
+    let r1 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "read",
+            "orders",
+            "--cursor-file",
+            cursor_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r1.status.code(), Some(0));
+    let before = fs::read_to_string(&cursor_path).expect("cursor");
+
+    let wrong = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "read",
+            "payments",
+            "--after",
+            &format!("{gen_id}:0:0"),
+            "--cursor-file",
+            cursor_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&cursor_path).expect("unchanged"), before);
+
+    // 2. Non-follow read continues past an empty batch that advanced the
+    //    watermark.
+    let q_scan = QueueName::new("scanq").expect("q");
+    let mid_cursor = Cursor::At {
+        generation: gen_id,
+        epoch: Epoch::FIRST,
+        offset: Offset::new(50).expect("o"),
+    };
+    backend.script_read(Ok(autobus_core::ingress::ReadBatch {
+        items: Vec::new(),
+        next_after: mid_cursor,
+    }));
+    backend.push_record_explicit(
+        q_scan,
+        Position::new(gen_id, Epoch::FIRST, Offset::new(51).expect("o")).expect("p"),
+        1_700_000_000_051,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"after-scan"),
+    );
+    let scan_out = run_cli(&["--server", &url, "--key", &key, "read", "scanq"], None).await;
+    assert_eq!(scan_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&scan_out.stdout), "after-scan\n");
+
+    // 3. --tail emits records if the tail read raced a commit.
+    let q_tail = QueueName::new("tailq").expect("q");
+    let tail_rec = autobus_core::record::Record::new(autobus_core::record::RecordFields {
+        position: Position::new(gen_id, Epoch::FIRST, Offset::new(9).expect("o")).expect("p"),
+        queue: q_tail,
+        timestamp_ms: 1_700_000_000_009,
+        msg_id: None,
+        headers: Bytes::new(),
+        payload: Bytes::from_static(b"raced-tail"),
+    });
+    backend.script_read(Ok(autobus_core::ingress::ReadBatch {
+        items: vec![autobus_core::ingress::ReadItem::Record(tail_rec.clone())],
+        next_after: tail_rec.position().cursor(),
+    }));
+    let tail_out = run_cli(
+        &["--server", &url, "--key", &key, "read", "tailq", "--tail"],
+        None,
+    )
+    .await;
+    assert_eq!(tail_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&tail_out.stdout), "raced-tail\n");
+
+    // 4. --fail-on-gap --skip-gap --follow disarms after an empty batch and
+    //    exits 6 when a later gap arrives.
+    let q_fg = QueueName::new("followgap").expect("q");
+    let backend_bg = Arc::clone(&backend);
+    let q_fg_bg = q_fg.clone();
+    let gap_pusher = tokio::spawn(async move {
+        // Wait until the 2nd follow read is parked, proving the 1st empty batch
+        // already returned to the CLI and disarmed --skip-gap.
+        backend_bg.wait_for_read_waits(2).await;
+        backend_bg.push_gap(
+            Some(q_fg_bg),
+            Gap {
+                kind: GapKind::Loss,
+                next_after: Cursor::At {
+                    generation: gen_id,
+                    epoch: Epoch::FIRST,
+                    offset: Offset::new(100).expect("o"),
+                },
+                reason: None,
+            },
+        );
+    });
+    let fg_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            &key,
+            "read",
+            "followgap",
+            "--follow",
+            "--wait",
+            "60ms",
+            "--fail-on-gap",
+            "--skip-gap",
+        ],
+        None,
+    )
+    .await;
+    gap_pusher.await.expect("pusher");
+    assert_eq!(fg_out.status.code(), Some(6));
+
+    // 5. Missing/unreadable and malformed --key files exit 2.
+    let bad_key = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            "/nonexistent/autobus-test.nk",
+            "read",
+            "orders",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_key.status.code(), Some(2));
+
+    let corrupt_key_path = dir.path().join("corrupt.nk");
+    fs::write(&corrupt_key_path, "not-an-nkey-seed\n").expect("write");
+    let corrupt_key = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            corrupt_key_path.to_str().expect("utf8"),
+            "read",
+            "orders",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(corrupt_key.status.code(), Some(2));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x77; 16]);
+    let gen_id: GenerationId = "77777777777777777777777777777777".parse().expect("gen");
+    let seed = NKeySeed::generate_user();
+    let key_path = write_seed_file(dir.path(), "fo.nk", &seed);
+    let key = key_path.to_str().expect("utf8").to_owned();
+
+    let b1 = StubBackend::new(cluster, gen_id);
+    b1.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr1, handle1, task1) = spawn_server(Arc::clone(&b1)).await;
+
+    let b2 = StubBackend::new(cluster, gen_id);
+    b2.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr2, handle2, task2) = spawn_server(Arc::clone(&b2)).await;
+
+    let servers = format!("ws://{addr1},ws://{addr2}");
+
+    // 1. Publish timeout on node 1 rotates to node 2 and succeeds while -v emits
+    //    PUB.INFO and retry diagnostics.
+    b1.script_publish_delayed(
+        Err(PublishError::ShardUnavailable),
+        Duration::from_millis(500),
+    );
+    let fo_timeout = run_cli(
+        &[
+            "--server",
+            &servers,
+            "--key",
+            &key,
+            "--timeout",
+            "120ms",
+            "-v",
+            "pub",
+            "foq",
+            "via-timeout",
+            "--id",
+            "fo-to-1",
+            "--retry-timeout",
+            "3s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        fo_timeout.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&fo_timeout.stderr)
+    );
+    assert_eq!(b2.record_count("foq"), 1);
+    let fo_err = String::from_utf8_lossy(&fo_timeout.stderr);
+    assert!(fo_err.contains("PUB.INFO"), "stderr={fo_err}");
+    assert!(fo_err.contains("retry in"), "stderr={fo_err}");
+
+    // 2. Persistent retryable 503 on node 1 rotates to node 2 for both pub
+    //    and read.
+    b1.clear_scripts();
+    for _ in 0..6 {
+        b1.script_publish(Err(PublishError::ShardUnavailable));
+    }
+    let fo_pub_503 = run_cli(
+        &[
+            "--server",
+            &servers,
+            "--key",
+            &key,
+            "pub",
+            "foq",
+            "via-503",
+            "--id",
+            "fo-503-1",
+            "--retry-timeout",
+            "3s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        fo_pub_503.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&fo_pub_503.stderr)
+    );
+    assert_eq!(b2.record_count("foq"), 2);
+
+    for _ in 0..6 {
+        b1.script_read(Err(ReadError::Unavailable));
+    }
+    let fo_read_503 = run_cli(
+        &[
+            "--server",
+            &servers,
+            "--key",
+            &key,
+            "--timeout",
+            "3s",
+            "-v",
+            "read",
+            "foq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        fo_read_503.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&fo_read_503.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fo_read_503.stdout),
+        "via-timeout\nvia-503\n"
+    );
+    let read_err = String::from_utf8_lossy(&fo_read_503.stderr);
+    assert!(read_err.contains("retrying in"), "stderr={read_err}");
+    assert!(read_err.contains("batch items="), "stderr={read_err}");
+
+    // 3. SIGTERM in follow mode exits 0 cleanly via persistent signal stream.
+    #[cfg(unix)]
+    {
+        let mut child = Command::new(BIN)
+            .args([
+                "--server",
+                &format!("ws://{addr2}"),
+                "--key",
+                &key,
+                "read",
+                "foq",
+                "--follow",
+                "--wait",
+                "1s",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn follow");
+        let pid = child.id();
+        let stdout = child.stdout.take().expect("stdout");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, BufReader};
+            let mut r = BufReader::new(stdout);
+            let mut l1 = String::new();
+            r.read_line(&mut l1).expect("line 1");
+            let mut l2 = String::new();
+            r.read_line(&mut l2).expect("line 2");
+            let _ = seen_tx.send(());
+            child.wait_with_output().expect("wait")
+        });
+        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("saw initial lines")
+            .expect("chan");
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("kill");
+        assert!(kill_status.success());
+        let output = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("sigterm exits cleanly")
+            .expect("join");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    handle1.shutdown();
+    task1.await.expect("node 1 stopped");
+    handle2.shutdown();
+    task2.await.expect("node 2 stopped");
 }

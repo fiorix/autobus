@@ -365,7 +365,10 @@ async fn publish_read_follow_gaps_errors_and_high_epoch_round_trip() {
         panic!("expected too_large");
     };
     assert_eq!(env.error.err_code, ERR_CODE_TOO_LARGE);
-    assert_eq!(env.error.required_bytes, Some(8192));
+    assert_eq!(
+        env.error.required_bytes,
+        Some(8192 + autobus_nats::MAX_RECORD_DELIVERY_OVERHEAD)
+    );
 
     let bad_req = ReadRequestPayload {
         after: Some("not-a-cursor".into()),
@@ -431,13 +434,13 @@ async fn publish_read_follow_gaps_errors_and_high_epoch_round_trip() {
     assert!(matches!(&full.items[3], VerifiedItem::Record(r) if r.payload == b"second-gen"[..]));
 
     // Follow wait ignores traffic on another queue and wakes when target queue
-    // receives a record.
+    // receives a record. Wait on an observable hook instead of fixed sleep.
     let after_full = full.next_after;
     let other_q = QueueName::new("other").expect("valid");
     let backend_bg = Arc::clone(&backend);
     let target_q = queue.clone();
     let writer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        backend_bg.wait_for_read_waiting().await;
         backend_bg.push_record_explicit(
             other_q,
             Position::new(
@@ -451,7 +454,7 @@ async fn publish_read_follow_gaps_errors_and_high_epoch_round_trip() {
             Bytes::new(),
             Bytes::from_static(b"noise"),
         );
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        backend_bg.wait_for_read_waiting().await;
         backend_bg.push_record_explicit(
             target_q,
             Position::new(
@@ -991,4 +994,698 @@ async fn client_connects_over_wss_with_custom_ca_and_rejects_untrusted() {
     handle.shutdown();
     server_task.await.expect("server stopped");
     let _ = proxy_thread.join();
+}
+
+async fn spawn_server_with_limits(
+    backend: Arc<StubBackend>,
+    limits: autobus_nats::EdgeLimits,
+) -> (SocketAddr, IngressHandle, tokio::task::JoinHandle<()>) {
+    let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+    let config = ServerConfig {
+        limits,
+        health_check: None,
+    };
+    let (server, handle) = Server::bind(addr, backend, config).await.expect("bind");
+    let bound = handle.local_addr();
+    let task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    (bound, handle, task)
+}
+
+#[tokio::test]
+async fn wire_auth_rejects_bad_sig_wrong_nonce_missing_sig_non_user_early_op_and_timeout() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    let seed = NKeySeed::generate_user();
+    let other_seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+
+    let limits = autobus_nats::EdgeLimits {
+        auth_timeout: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits).await;
+    let url = format!("ws://{addr}");
+
+    let open_and_read_info = |url: String| async move {
+        let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+        let mut parser = ServerParser::new(64 * 1024, 4 * 1024 * 1024);
+        let info = loop {
+            let frame = ws.next().await.expect("info").expect("ok");
+            if let Message::Binary(data) = frame {
+                parser.feed(&data);
+                if let Some(ServerOp::Info(info)) = parser.next_op().expect("parse") {
+                    break info;
+                }
+            }
+        };
+        (ws, parser, info.nonce.expect("nonce"))
+    };
+
+    // 1. Wrong signature (signed by another user key for this granted pubkey).
+    let (mut ws, mut parser, nonce) = open_and_read_info(url.clone()).await;
+    let bad_sig = other_seed.sign_nonce(&nonce).expect("sign");
+    ws.send(Message::Binary(encode_connect(&ConnectInfo {
+        nkey: Some(seed.public_key()),
+        sig: Some(bad_sig),
+        ..Default::default()
+    })))
+    .await
+    .expect("send");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err("Authorization Violation".into()))
+    );
+    assert_eq!(next_server_op(&mut ws, &mut parser).await, None);
+
+    // 2. Signature over a different nonce.
+    let (mut ws, mut parser, _nonce) = open_and_read_info(url.clone()).await;
+    let stale_sig = seed.sign_nonce("some-other-nonce").expect("sign");
+    ws.send(Message::Binary(encode_connect(&ConnectInfo {
+        nkey: Some(seed.public_key()),
+        sig: Some(stale_sig),
+        ..Default::default()
+    })))
+    .await
+    .expect("send");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err("Authorization Violation".into()))
+    );
+
+    // 3. Missing sig.
+    let (mut ws, mut parser, _nonce) = open_and_read_info(url.clone()).await;
+    ws.send(Message::Binary(encode_connect(&ConnectInfo {
+        nkey: Some(seed.public_key()),
+        sig: None,
+        ..Default::default()
+    })))
+    .await
+    .expect("send");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err("Authorization Violation".into()))
+    );
+
+    // 4. Non-user NKey (account key A...).
+    let (mut ws, mut parser, nonce) = open_and_read_info(url.clone()).await;
+    let acct = nkeys::KeyPair::new_account();
+    let acct_sig = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        acct.sign(nonce.as_bytes()).expect("sign"),
+    );
+    ws.send(Message::Binary(encode_connect(&ConnectInfo {
+        nkey: Some(acct.public_key()),
+        sig: Some(acct_sig),
+        ..Default::default()
+    })))
+    .await
+    .expect("send");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err("Authorization Violation".into()))
+    );
+
+    // 5. Op before CONNECT.
+    let (mut ws, mut parser, _nonce) = open_and_read_info(url.clone()).await;
+    ws.send(Message::Binary(encode_pub("orders", None, b"early")))
+        .await
+        .expect("send");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err("Authorization Violation".into()))
+    );
+
+    // 6. Auth timeout when peer stays silent after INFO.
+    let (mut ws, mut parser, _nonce) = open_and_read_info(url).await;
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err("Authorization Timeout".into()))
+    );
+    assert_eq!(next_server_op(&mut ws, &mut parser).await, None);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn pipelined_300_noreply_publishes_backpressure_without_dropping_any() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    backend.set_publish_delay(Duration::from_millis(2));
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+
+    // Connect with verbose=true so we also verify exact +OK count matches 300.
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("ws");
+    let mut parser = ServerParser::new(64 * 1024, 4 * 1024 * 1024);
+    let nonce = loop {
+        let Message::Binary(data) = ws.next().await.expect("info").expect("ok") else {
+            continue;
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Info(info)) = parser.next_op().expect("parse") {
+            break info.nonce.expect("nonce");
+        }
+    };
+    let sig = seed.sign_nonce(&nonce).expect("sign");
+    let mut init = Vec::new();
+    init.extend_from_slice(&encode_connect(&ConnectInfo {
+        verbose: true,
+        nkey: Some(seed.public_key()),
+        sig: Some(sig),
+        headers: true,
+        ..Default::default()
+    }));
+    init.extend_from_slice(&encode_ping());
+    ws.send(Message::Binary(Bytes::from(init)))
+        .await
+        .expect("send init");
+    // Drain CONNECT +OK and PONG.
+    loop {
+        if let Some(ServerOp::Pong) = next_server_op(&mut ws, &mut parser).await {
+            break;
+        }
+    }
+
+    // Coalesce 300 no-reply PUB commands (> 256 max_inflight_msgs_per_conn)
+    // into a single binary WebSocket frame, followed by PING.
+    let mut burst = Vec::new();
+    for _ in 0..300 {
+        burst.extend_from_slice(b"PUB orders 1\r\nx\r\n");
+    }
+    burst.extend_from_slice(&encode_ping());
+    ws.send(Message::Binary(Bytes::from(burst)))
+        .await
+        .expect("send burst");
+
+    let mut oks = 0usize;
+    loop {
+        match next_server_op(&mut ws, &mut parser).await.expect("op") {
+            ServerOp::Ok => oks += 1,
+            ServerOp::Pong => break,
+            other => panic!("unexpected op {other:?}"),
+        }
+    }
+    assert_eq!(oks, 300);
+
+    // Close client socket; server must still drain in-flight no-reply publishes.
+    let _ = ws.close(None).await;
+    handle.shutdown();
+    task.await.expect("server stopped");
+    assert_eq!(backend.record_count("orders"), 300);
+}
+
+#[tokio::test]
+async fn stalled_unreading_peer_does_not_block_bounded_server_shutdown() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    let limits = autobus_nats::EdgeLimits {
+        auth_timeout: Duration::from_millis(150),
+        write_timeout: Duration::from_millis(150),
+        shutdown_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits).await;
+
+    // Complete WS upgrade, never read from socket, and blast PINGs to fill
+    // server outbound buffers.
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("ws");
+    let pings = Bytes::from("PING\r\n".repeat(4000));
+    for _ in 0..8 {
+        if ws.send(Message::Binary(pings.clone())).await.is_err() {
+            break;
+        }
+    }
+
+    let start = tokio::time::Instant::now();
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("server.run must return within bounded shutdown")
+        .expect("join");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(ws);
+}
+
+#[tokio::test]
+async fn edge_cuts_read_tail_to_wire_budget_and_adds_overhead_to_too_large() {
+    let gen_id: GenerationId = "7d91aa3f8e6d4920b65a741ac5500cef".parse().expect("gen");
+    let backend = StubBackend::new(ClusterId([0x44; 16]), gen_id);
+    backend.set_budget_by_encoded_len(true);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+
+    let queue = QueueName::new("budgetq").expect("q");
+    // 10 records of 1,000 bytes each: canonical encoded_len is ~1,056 bytes,
+    // while wire size with delivery headers is ~1,165 bytes.
+    for off in 1u64..=10 {
+        backend.push_record_explicit(
+            queue.clone(),
+            Position::new(gen_id, Epoch::FIRST, Offset::new(off).expect("o")).expect("p"),
+            1_700_000_000_000 + off,
+            None,
+            Bytes::new(),
+            Bytes::from(vec![b'x'; 1_000]),
+        );
+    }
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+
+    // Pick max_bytes = 3,300: backend (counting encoded_len ~1,056) returns 3
+    // records (~3,168 encoded), whose wire bytes (~3,495) exceed 3,300.
+    // The edge must cut the 3rd record and set next_after to offset 2 so the
+    // client verifier succeeds and the next read picks up offset 3.
+    let req1 = ReadRequestPayload {
+        batch: Some(10),
+        max_bytes: Some(3_300),
+        ..Default::default()
+    };
+    let b1 = client
+        .read_batch(&queue, &req1, None, 10, 3_300)
+        .await
+        .expect("wire-trimmed batch must verify");
+    assert_eq!(b1.items.len(), 2);
+    assert_eq!(b1.next_after.to_string(), format!("{gen_id}:1:2"));
+
+    let req2 = ReadRequestPayload {
+        after: Some(b1.next_after.to_string()),
+        batch: Some(10),
+        max_bytes: Some(3_300),
+        ..Default::default()
+    };
+    let b2 = client
+        .read_batch(&queue, &req2, Some(b1.next_after), 10, 3_300)
+        .await
+        .expect("next batch");
+    assert_eq!(b2.items.len(), 2);
+    assert_eq!(b2.next_after.to_string(), format!("{gen_id}:1:4"));
+
+    // A limit smaller than the first record on the wire returns TooLarge with
+    // exact required_bytes that succeeds when retried.
+    let tiny_req = ReadRequestPayload {
+        batch: Some(10),
+        max_bytes: Some(500),
+        ..Default::default()
+    };
+    let Err(ClientError::Server(env)) = client.read_batch(&queue, &tiny_req, None, 10, 500).await
+    else {
+        panic!("expected too_large");
+    };
+    let required = env.error.required_bytes.expect("required_bytes");
+    let retry_req = ReadRequestPayload {
+        batch: Some(10),
+        max_bytes: Some(required),
+        ..Default::default()
+    };
+    let fit = client
+        .read_batch(&queue, &retry_req, None, 10, required)
+        .await
+        .expect("retry with reported required_bytes must succeed");
+    assert_eq!(fit.items.len(), 1);
+
+    client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn closing_connection_refuses_new_reply_ops_with_503_and_noreply_drains_on_close() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Delayed no-reply publish is not aborted when the client closes immediately.
+    backend.set_publish_delay(Duration::from_millis(80));
+    {
+        let (mut ws, _parser) = raw_ws_connect_and_auth(&url, &seed).await;
+        ws.send(Message::Binary(encode_pub("noreplyq", None, b"keep-me")))
+            .await
+            .expect("send");
+        let _ = ws.close(None).await;
+    }
+    backend
+        .wait_for_record_count("noreplyq", 1, Duration::from_secs(2))
+        .await;
+    assert_eq!(backend.record_count("noreplyq"), 1);
+
+    // 2. Reply-bearing publish arriving after ingress loses readiness gets an
+    //    explicit 503 ingress_not_ready instead of silent drop or immediate EOF.
+    backend.set_publish_delay(Duration::ZERO);
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    ws.send(Message::Binary(encode_sub("_INBOX.close.*", "1")))
+        .await
+        .expect("sub");
+    ws.send(Message::Binary(encode_ping())).await.expect("ping");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Pong)
+    );
+
+    backend.set_ready(false);
+    ws.send(Message::Binary(encode_pub(
+        "orders",
+        Some("_INBOX.close.1"),
+        b"late",
+    )))
+    .await
+    .expect("send late pub");
+    let Some(ServerOp::Msg { payload, .. }) = next_server_op(&mut ws, &mut parser).await else {
+        panic!("expected 503 ingress_not_ready reply before close");
+    };
+    let env: autobus_nats::ErrorEnvelope = serde_json::from_slice(&payload).expect("json");
+    assert_eq!(env.error.code, 503);
+    assert_eq!(env.error.reason, "ingress_not_ready");
+    assert!(env.error.retryable);
+    assert_eq!(next_server_op(&mut ws, &mut parser).await, None);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn ws_limits_header_timeout_conn_cap_pong_accounting_and_read_budget_backpressure() {
+    use tokio::io::AsyncReadExt;
+
+    let gen_id: GenerationId = "dddddddddddddddddddddddddddddddd".parse().expect("gen");
+    let backend = StubBackend::new(ClusterId([0xdd; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let queue = QueueName::new("rbudget").expect("q");
+    backend.push_record_explicit(
+        queue,
+        Position::new(gen_id, Epoch::FIRST, Offset::new(1).expect("o")).expect("p"),
+        1_700_000_000_001,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"hello-read"),
+    );
+
+    // 1. Pre-auth oversized binary frame rejected immediately, read byte budget
+    //    backpressured, and WS Ping frames accounted against outbound limit.
+    let limits = autobus_nats::EdgeLimits {
+        max_control_line: 1024,
+        max_connections: 16,
+        max_inflight_bytes_per_conn: 4096,
+        max_outbound_bytes_per_conn: 2048,
+        write_timeout: Duration::from_millis(150),
+        shutdown_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits).await;
+    let url = format!("ws://{addr}");
+
+    {
+        let (mut ws, _) = connect_async(&url).await.expect("ws");
+        let mut parser = ServerParser::new(64 * 1024, 4 * 1024 * 1024);
+        let _ = next_server_op(&mut ws, &mut parser).await;
+        // > max_control_line (1024) + 4096 triggers immediate control-line error.
+        let big = Bytes::from(vec![b'A'; 8192]);
+        let _ = ws.send(Message::Binary(big)).await;
+        assert_eq!(
+            next_server_op(&mut ws, &mut parser).await,
+            Some(ServerOp::Err("Maximum Control Line Exceeded".into()))
+        );
+    }
+
+    // 2. Idle TCP connection sending no HTTP headers times out,
+    //    and a 2nd concurrent connection is rejected while max_connections=1.
+    let cap_limits = autobus_nats::EdgeLimits {
+        http_header_timeout: Duration::from_millis(120),
+        max_connections: 1,
+        shutdown_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let (cap_addr, cap_handle, cap_task) =
+        spawn_server_with_limits(Arc::clone(&backend), cap_limits).await;
+    let mut idle = tokio::net::TcpStream::connect(cap_addr)
+        .await
+        .expect("tcp1");
+    let mut second = tokio::net::TcpStream::connect(cap_addr)
+        .await
+        .expect("tcp2");
+    let mut buf2 = [0u8; 16];
+    let n2 = tokio::time::timeout(Duration::from_secs(1), second.read(&mut buf2))
+        .await
+        .expect("2nd conn rejected quickly")
+        .expect("read2");
+    assert_eq!(n2, 0, "2nd connection must be dropped while at cap");
+
+    let mut buf1 = [0u8; 16];
+    let n1 = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut buf1))
+        .await
+        .expect("idle HTTP conn must hit header timeout")
+        .expect("read1");
+    assert_eq!(n1, 0);
+    drop(idle);
+    drop(second);
+    cap_handle.shutdown();
+    cap_task.await.expect("cap server stopped");
+
+    // 3. Read requests charged by max_bytes backpressure cleanly instead of
+    //    running unbounded concurrently.
+    {
+        let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+        ws.send(Message::Binary(encode_sub("_INBOX.rb.*", "1")))
+            .await
+            .expect("sub");
+        let mut two_reads = Vec::new();
+        two_reads.extend_from_slice(&encode_pub(
+            "$AB.API.READ.rbudget",
+            Some("_INBOX.rb.1"),
+            br#"{"batch":10,"max_bytes":4096}"#,
+        ));
+        two_reads.extend_from_slice(&encode_pub(
+            "$AB.API.READ.rbudget",
+            Some("_INBOX.rb.2"),
+            br#"{"batch":10,"max_bytes":4096}"#,
+        ));
+        ws.send(Message::Binary(Bytes::from(two_reads)))
+            .await
+            .expect("send two reads");
+        let mut eob_count = 0usize;
+        while eob_count < 2 {
+            match next_server_op(&mut ws, &mut parser).await.expect("op") {
+                ServerOp::Hmsg { headers, .. } if headers.starts_with(b"NATS/1.0 204 EOB") => {
+                    eob_count += 1;
+                }
+                ServerOp::Hmsg { .. } | ServerOp::Ping => {}
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        assert_eq!(eob_count, 2);
+    }
+
+    // 4. WebSocket Ping frames are accounted against max_outbound_bytes_per_conn
+    //    so an unreading peer flooding WS Ping does not grow the queue unbounded.
+    let (mut ws_pong, _) = connect_async(&url).await.expect("ws_pong");
+    for _ in 0..128 {
+        if ws_pong
+            .send(Message::Ping(Bytes::from(vec![b'p'; 64])))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("server must shut down bounded after WS Ping flood")
+        .expect("stopped");
+    drop(ws_pong);
+}
+
+#[tokio::test]
+async fn max_subs_stale_connection_max_payload_and_reserved_hpub_without_reply() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    backend.set_max_payload(64);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let limits = autobus_nats::EdgeLimits {
+        max_subs_per_conn: 2,
+        ping_interval: Duration::from_millis(60),
+        max_pings_out: 1,
+        ..Default::default()
+    };
+    let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Reserved header on HPUB without reply produces non-fatal -ERR and
+    //    keeps connection open.
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    ws.send(Message::Binary(encode_hpub(
+        "orders",
+        None,
+        b"NATS/1.0\r\nNats-Subject: bad\r\n\r\n",
+        b"x",
+    )))
+    .await
+    .expect("send");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Err(
+            "Permissions Violation for Publish to \"orders\"".into()
+        ))
+    );
+    ws.send(Message::Binary(encode_ping())).await.expect("ping");
+    assert_eq!(
+        next_server_op(&mut ws, &mut parser).await,
+        Some(ServerOp::Pong)
+    );
+
+    // 2. Exceeding max_subs_per_conn returns fatal error.
+    ws.send(Message::Binary(encode_sub("_INBOX.s1", "1")))
+        .await
+        .expect("s1");
+    ws.send(Message::Binary(encode_sub("_INBOX.s2", "2")))
+        .await
+        .expect("s2");
+    ws.send(Message::Binary(encode_sub("_INBOX.s3", "3")))
+        .await
+        .expect("s3");
+    let sub_err = loop {
+        match next_server_op(&mut ws, &mut parser).await {
+            Some(ServerOp::Ping) => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(
+        sub_err,
+        Some(ServerOp::Err("Maximum Subscriptions Exceeded".into()))
+    );
+
+    // 3. Oversized payload over wire returns Maximum Payload Violation, and
+    //    Client::publish surfaces it as ClientError::ServerErr (not Disconnected).
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    ws.send(Message::Binary(encode_pub("orders", None, &[b'a'; 100])))
+        .await
+        .expect("oversize");
+    let payload_err = loop {
+        match next_server_op(&mut ws, &mut parser).await {
+            Some(ServerOp::Ping) => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(
+        payload_err,
+        Some(ServerOp::Err("Maximum Payload Violation".into()))
+    );
+    let oversized_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+    let pub_err = oversized_client
+        .publish(&ClientPublish {
+            queue: QueueName::new("orders").expect("q"),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: Bytes::from(vec![b'a'; 100]),
+        })
+        .await
+        .expect_err("oversized publish must fail");
+    assert!(
+        matches!(pub_err, ClientError::ServerErr(ref m) if m.contains("Maximum Payload")),
+        "expected ServerErr(Maximum Payload), got {pub_err:?}"
+    );
+    oversized_client.close().await;
+
+    // 4. Stale connection when client ignores server PINGs.
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    let mut saw_stale = false;
+    while let Some(op) = next_server_op(&mut ws, &mut parser).await {
+        if op == ServerOp::Err("Stale Connection".into()) {
+            saw_stale = true;
+            break;
+        }
+    }
+    assert!(saw_stale, "expected Stale Connection");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn client_fails_over_after_close_during_auth_when_info_advertised_peer() {
+    use autobus_nats::proto::{WireServerInfo, encode_info};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    let cluster = ClusterId([0xcc; 16]);
+    let gen_id: GenerationId = "cccccccccccccccccccccccccccccccc".parse().expect("gen");
+    let seed = NKeySeed::generate_user();
+
+    let b2 = StubBackend::new(cluster, gen_id);
+    b2.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr2, handle2, task2) = spawn_server(Arc::clone(&b2)).await;
+
+    // Node 1 sends INFO advertising node 2 as host:port, then closes during auth.
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr1 = listener1.local_addr().expect("addr1");
+    let mock1 = tokio::spawn(async move {
+        let (stream, _) = listener1.accept().await.expect("accept");
+        let mut ws = accept_async(stream).await.expect("ws");
+        let info = WireServerInfo {
+            server_id: "dying-1".into(),
+            server_name: "dying-1".into(),
+            version: "0.1.0".into(),
+            proto: 1,
+            max_payload: 1024 * 1024,
+            headers: true,
+            auth_required: true,
+            nonce: Some("authclosenonce".into()),
+            connect_urls: vec![addr2.to_string()],
+            cluster: Some(cluster.to_string()),
+        };
+        let _ = ws.send(Message::Binary(encode_info(&info))).await;
+        // Read CONNECT, then close immediately before sending PONG.
+        let _ = ws.next().await;
+        let _ = ws.close(None).await;
+    });
+
+    let client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr1}")],
+        seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("must fail over to peer learned from INFO before auth close");
+
+    let ack = client
+        .publish(&ClientPublish {
+            queue: QueueName::new("orders").expect("q"),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"survived-auth-close"),
+        })
+        .await
+        .expect("pub on node 2");
+    assert_eq!(ack.cursor, format!("{gen_id}:1:1"));
+
+    client.close().await;
+    mock1.await.expect("mock1");
+    handle2.shutdown();
+    task2.await.expect("node 2 stopped");
 }

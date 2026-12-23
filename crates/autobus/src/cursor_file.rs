@@ -40,12 +40,17 @@ impl fmt::Display for CursorFileError {
 impl std::error::Error for CursorFileError {}
 
 /// Loads a cursor file if it exists, checking that its schema version,
-/// `cluster_id` (when known) and `queue` match.
+/// `cluster_id` and `queue` match strictly.
 pub fn load_cursor_file(
     path: &Path,
-    expected_cluster_id: Option<&str>,
+    expected_cluster_id: &str,
     expected_queue: &QueueName,
 ) -> Result<Option<Cursor>, CursorFileError> {
+    if expected_cluster_id.is_empty() {
+        return Err(CursorFileError::Invalid(
+            "cannot validate cursor file without a cluster_id".into(),
+        ));
+    }
     let raw = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -69,15 +74,12 @@ pub fn load_cursor_file(
             expected_queue.as_str()
         )));
     }
-    if let Some(expected_cluster) = expected_cluster_id
-        && !data.cluster_id.is_empty()
-        && data.cluster_id != expected_cluster
-    {
+    if data.cluster_id.is_empty() || data.cluster_id != expected_cluster_id {
         return Err(CursorFileError::Invalid(format!(
             "cursor file {} belongs to cluster {:?}, not {:?}",
             path.display(),
             data.cluster_id,
-            expected_cluster
+            expected_cluster_id
         )));
     }
     let cursor: Cursor = data.cursor.parse().map_err(|_| {
@@ -91,13 +93,19 @@ pub fn load_cursor_file(
 }
 
 /// Atomically replaces `path` with a synced temporary file, rename and parent
-/// directory sync.
+/// directory sync. Refuses to write without a non-empty `cluster_id`.
 pub fn save_cursor_file(
     path: &Path,
     cluster_id: &str,
     queue: &QueueName,
     cursor: Cursor,
 ) -> io::Result<()> {
+    if cluster_id.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot save cursor file without a cluster_id",
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -168,30 +176,33 @@ mod tests {
         };
 
         assert_eq!(
-            load_cursor_file(&path, Some("c1"), &queue).expect("missing"),
+            load_cursor_file(&path, "c1", &queue).expect("missing"),
             None
         );
 
+        // Empty cluster_id is refused.
+        assert!(save_cursor_file(&path, "", &queue, c1).is_err());
+
         save_cursor_file(&path, "c1", &queue, c1).expect("save c1");
         assert_eq!(
-            load_cursor_file(&path, Some("c1"), &queue).expect("load"),
+            load_cursor_file(&path, "c1", &queue).expect("load"),
             Some(c1)
         );
 
         save_cursor_file(&path, "c1", &queue, c2).expect("replace c2");
         assert_eq!(
-            load_cursor_file(&path, Some("c1"), &queue).expect("load"),
+            load_cursor_file(&path, "c1", &queue).expect("load"),
             Some(c2)
         );
 
         // Wrong queue or cluster must fail validation.
         let other_q = QueueName::new("payments").expect("valid");
         assert!(matches!(
-            load_cursor_file(&path, Some("c1"), &other_q),
+            load_cursor_file(&path, "c1", &other_q),
             Err(CursorFileError::Invalid(_))
         ));
         assert!(matches!(
-            load_cursor_file(&path, Some("c2"), &queue),
+            load_cursor_file(&path, "c2", &queue),
             Err(CursorFileError::Invalid(_))
         ));
 

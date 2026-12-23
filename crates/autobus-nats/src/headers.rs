@@ -4,7 +4,9 @@
 use std::fmt;
 
 use autobus_core::id::GenerationId;
-use autobus_core::ingress::{Gap, GapKind, GapReason, InvalidPublish, MAX_MSG_ID_BYTES, ReadItem};
+use autobus_core::ingress::{
+    Gap, GapKind, GapReason, InvalidPublish, MAX_MSG_ID_BYTES, ReadBatch, ReadItem,
+};
 use autobus_core::position::Cursor;
 use autobus_core::record::Record;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -245,6 +247,81 @@ pub fn encode_eob_headers(next_after: Cursor, count: usize) -> Bytes {
     put_header(&mut out, HDR_BATCH_COUNT, &count.to_string());
     out.put_slice(b"\r\n");
     out.freeze()
+}
+
+/// Maximum wire bytes that delivery headers can add over a record's canonical
+/// [`Record::encoded_len`].
+///
+/// A record's canonical encoding reserves 49 fixed bytes plus optional 4-byte
+/// message-ID count, whereas NATS delivery headers (`NATS/1.0`,
+/// `Nats-Subject`, `Nats-Sequence`, `Nats-Time-Stamp`, `Autobus-Cursor`,
+/// optional `Nats-Msg-Id` and terminating CRLF) occupy at most 196 fixed bytes
+/// (net +147 bytes). Using 160 keeps a small margin for future date widths.
+pub const MAX_RECORD_DELIVERY_OVERHEAD: u64 = 160;
+
+/// One encoded `HMSG` item produced from a backend [`ReadBatch`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FramedItem {
+    /// Encoded NATS `HMSG` header block.
+    pub headers: Bytes,
+    /// Record payload (empty for gaps).
+    pub payload: Bytes,
+}
+
+/// Wire-bounded read batch framed by the edge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FramedReadBatch {
+    /// Encoded record and gap `HMSG` items fitting within the client's
+    /// `max_bytes`.
+    pub items: Vec<FramedItem>,
+    /// End-of-batch `Autobus-Next-After` watermark: the backend's watermark
+    /// when all items fit, or the cursor of the last kept item when the tail
+    /// was cut.
+    pub next_after: Cursor,
+}
+
+/// Encodes `batch` for wire delivery while enforcing the client's wire
+/// `max_bytes` limit.
+///
+/// Cuts any trailing items that would push total wire bytes (`headers +
+/// payload`) past `max_bytes`, rolling `next_after` back to the last kept
+/// item's cursor. If the very first item exceeds `max_bytes`, returns
+/// `Err(required_wire_bytes)`.
+pub fn frame_read_batch(batch: ReadBatch, max_bytes: u64) -> Result<FramedReadBatch, u64> {
+    let mut items = Vec::with_capacity(batch.items.len());
+    let mut used_bytes: u64 = 0;
+    let mut last_kept_cursor: Option<Cursor> = None;
+    let mut truncated = false;
+
+    for item in batch.items {
+        let (headers, payload, cursor) = match item {
+            ReadItem::Record(record) => {
+                let cursor = record.position().cursor();
+                let headers = encode_record_headers(&record);
+                let payload = record.payload().clone();
+                (headers, payload, cursor)
+            }
+            ReadItem::Gap(gap) => (encode_gap_headers(&gap), Bytes::new(), gap.next_after),
+        };
+        let wire_bytes = (headers.len() + payload.len()) as u64;
+        if items.is_empty() && wire_bytes > max_bytes {
+            return Err(wire_bytes);
+        }
+        if used_bytes.saturating_add(wire_bytes) > max_bytes {
+            truncated = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(wire_bytes);
+        last_kept_cursor = Some(cursor);
+        items.push(FramedItem { headers, payload });
+    }
+
+    let next_after = if truncated {
+        last_kept_cursor.expect("kept list is non-empty when batch is truncated")
+    } else {
+        batch.next_after
+    };
+    Ok(FramedReadBatch { items, next_after })
 }
 
 /// Exact wire byte size (delivery header block plus payload) of one
@@ -566,5 +643,61 @@ mod tests {
             format_rfc3339_ms(1_700_000_000_123),
             "2023-11-14T22:13:20.123Z"
         );
+    }
+
+    #[test]
+    fn frame_read_batch_cuts_tail_updates_watermark_and_bounds_overhead() {
+        let gen_id: GenerationId = "7d91aa3f8e6d4920b65a741ac5500cef".parse().expect("valid");
+        let max_record = Record::new(RecordFields {
+            position: Position::new(gen_id, Epoch::MAX, Offset::MAX).expect("pos"),
+            queue: QueueName::new(&"q".repeat(QueueName::MAX_BYTES)).expect("q"),
+            timestamp_ms: 4_102_444_800_999,
+            msg_id: Some(Bytes::from(vec![b'm'; MAX_MSG_ID_BYTES])),
+            headers: Bytes::from_static(b"X-K: v\r\n"),
+            payload: Bytes::from_static(b"hello"),
+        });
+        let wire_len = read_item_wire_bytes(&ReadItem::Record(max_record.clone()));
+        assert!(
+            wire_len <= max_record.encoded_len() as u64 + MAX_RECORD_DELIVERY_OVERHEAD,
+            "wire={wire_len}, encoded={}",
+            max_record.encoded_len()
+        );
+
+        let make_rec = |off: u64| {
+            Record::new(RecordFields {
+                position: Position::new(gen_id, Epoch::FIRST, Offset::new(off).expect("o"))
+                    .expect("p"),
+                queue: QueueName::new("orders").expect("q"),
+                timestamp_ms: 1_700_000_000_000 + off,
+                msg_id: None,
+                headers: Bytes::new(),
+                payload: Bytes::from(vec![b'a'; 100]),
+            })
+        };
+        let r1 = make_rec(1);
+        let r2 = make_rec(2);
+        let r3 = make_rec(3);
+        let one_wire = read_item_wire_bytes(&ReadItem::Record(r1.clone()));
+
+        let too_small = frame_read_batch(
+            ReadBatch {
+                items: vec![ReadItem::Record(r1.clone())],
+                next_after: r1.position().cursor(),
+            },
+            one_wire - 1,
+        );
+        assert_eq!(too_small, Err(one_wire));
+
+        let batch = ReadBatch {
+            items: vec![
+                ReadItem::Record(r1),
+                ReadItem::Record(r2.clone()),
+                ReadItem::Record(r3.clone()),
+            ],
+            next_after: r3.position().cursor(),
+        };
+        let framed = frame_read_batch(batch, one_wire * 2 + 10).expect("cut to 2");
+        assert_eq!(framed.items.len(), 2);
+        assert_eq!(framed.next_after, r2.position().cursor());
     }
 }
