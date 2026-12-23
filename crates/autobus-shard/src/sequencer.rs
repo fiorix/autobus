@@ -279,6 +279,12 @@ impl Sequencer {
         self.state == State::Active
     }
 
+    /// Whether the table holds every message ID still inside its window:
+    /// nothing came before this epoch, or what came before was loaded.
+    pub fn ids_complete(&self) -> bool {
+        self.ids_complete
+    }
+
     /// Encoded bytes of every record this epoch admitted, committed or not.
     pub fn admitted_bytes(&self) -> u64 {
         self.admitted_bytes
