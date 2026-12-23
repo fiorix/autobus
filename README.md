@@ -2,19 +2,19 @@
 
 Autobus is a persistent, replicated, ordered message queue designed to ship as a single static binary. Clients connect over WebSocket using a NATS-compatible protocol, any node can accept publishes and reads, HTTPS reverse proxies own TLS, and consensus stays strictly off the data path.
 
-Status: frozen v8 design specification ([design.md](design.md)) and deterministic protocol simulator ([sim/README.md](sim/README.md)). The daemon implementation has not started yet.
+Status: [v8 specification](design.md) with a [loss recovery amendment](design.md#sequencer-stop-before-loss) and deterministic protocol simulator ([sim/README.md](sim/README.md)). The daemon implementation has not started yet.
 
 ## Why Autobus
 
 - **One binary, every role:** `autobus` runs the node daemon, bootstraps or joins clusters, publishes and reads queues, administers nodes/keys/tokens and performs offline disaster recovery.
 - **No consensus per record:** a small voter quorum (1, 3 or 5 nodes using QuePaxa) replicates only cluster metadata (nodes, keys, tokens, shard epochs and recovery decisions). Queue data replicates directly from a shard's sequencer to its R storage nodes (R is 1 or 3).
 - **Predictable writes under read storms:** storage uses one sequential append-only direct-IO write stream per node with fixed, preallocated memory pools (no embedded LSM/RocksDB and no background compaction). Under load, cold disk reads shed before hot writes degrade.
-- **Explicit durability and loss semantics:** publishes acknowledge once all R replicas hold the record in memory and flush asynchronously in the background. Unflushed data lost in a correlated crash is never silently skipped; readers receive an explicit `loss` gap, and expired data produces a `trimmed` gap.
+- **Explicit durability and loss semantics:** the sequencer acknowledges a publish after every replica reports storing it in memory. Replicas flush asynchronously. Unflushed data lost in a correlated crash is never silently skipped; readers receive an explicit `loss` gap, and expired data produces a `trimmed` gap.
 - **WAN and proxy friendly:** nodes speak binary WebSocket behind standard HTTPS proxies (such as Caddy) and authenticate peers with pinned Ed25519 keys.
 
 ## Single-node cluster (R = 1)
 
-A single node runs the full stack in one process: a 1-voter registry, client ingress, shard sequencers and local append-only storage. This setup is useful for development, edge workloads or single-host durable queues (with R = 1, an unclean crash can lose up to one flush interval, surfaced as an explicit loss gap on restart).
+A single node runs the full stack in one process: a 1-voter registry, client ingress, shard sequencers and local append-only storage. This setup is useful for development, edge workloads or single-host queues. An unclean crash can lose acknowledged writes that have not reached disk. The flush interval schedules IO. Disk latency and backlog can extend the exposure. Recovery reports an explicit loss gap.
 
 ### Block view
 
@@ -85,7 +85,7 @@ autobus read orders --follow --cursor-file ./orders.cursor
 
 In a 3-node cluster spread across three failure zones, all three nodes act as QuePaxa voters (tolerating 1 lost voter) and serve client ingress, sequencing and storage. Every pair of nodes maintains three WebSocket link classes (`control`, `data`, `bulk`) so heavy read backfills cannot stall consensus or live writes.
 
-Note on failover capacity: 3 storage nodes give you 3 replicas per write (`R = 3`) and 3-voter quorum, while losing a storage node stalls new writes until it returns. Adding a 4th storage node gives every shard a spare so a failed node reseats automatically without stopping writes.
+Note on failover capacity: 3 storage nodes give you 3 replicas per write (`R = 3`) and 3-voter quorum, while losing a storage node stalls new writes until it returns. A fourth eligible storage node provides a spare. Affected shards pause writes until all predecessor ends are fixed. Writes with IDs also wait for recovery and ID readiness.
 
 ### Cluster topology
 
@@ -216,7 +216,7 @@ flowchart TB
 
 ### Shard epoch handoff lifecycle
 
-Because every shard is independent, failover is a deterministic per-shard state machine ordered by the registry. Successor stores wait until every predecessor has an immutable end (`Decided`), preventing stale-writer ordering inversions, while graceful handoffs (`Drain`, rolling upgrades, `Rebalance`) collapse into a single `SealClean` round.
+Because every shard is independent, failover is a deterministic per-shard state machine ordered by the registry. Successor stores wait until every predecessor has an immutable end (`Decided`), preventing stale-writer ordering inversions, while graceful handoffs (`Drain`, rolling upgrades, `Rebalance`) collapse into a single `SealClean` round when all R members answer clean. Releasing a loss gap also requires proof that the old sequencer can no longer advance commit.
 
 ```mermaid
 stateDiagram-v2
@@ -227,13 +227,13 @@ stateDiagram-v2
     Closing --> Recovered: AbandonEpoch (break-glass if all R destroyed)
     Fenced --> Recovered: SealClean (all R clean before Decided)
     Fenced --> Decided: First clean tail, all dirty, or ForceEnd
-    Decided --> Recovered: Repair uncertain tail and dirty gaps to R durable copies
+    Decided --> Recovered: Verify R copies of required data and prove sequencer stop for loss
     Recovered --> [*]: Release crosses boundary and IDs rebuild
 ```
 
 ## Protocol simulator
 
-Before building the daemon and storage engine, the repository includes a zero-dependency deterministic simulator in [sim/](sim/) that validates the v8 epoch, fencing, repair, deduplication, release-checkpoint and disaster-recovery rules across exhaustive handoff interleavings and seeded fault runs.
+Before building the daemon and storage engine, the repository includes a zero-dependency deterministic simulator in [sim/](sim/) that checks epoch, fencing, repair, deduplication, release-checkpoint and disaster-recovery rules across a bounded set of handoff interleavings and seeded fault runs.
 
 ```sh
 cd sim

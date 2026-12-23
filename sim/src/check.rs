@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::model::{Entry, Event, Model, Outcome, Phase, Position, Record, WINDOW};
+use crate::model::{Entry, Epoch, Event, Model, Outcome, Phase, Position, Record, WINDOW};
 use crate::registry::Node;
 
 #[derive(Default)]
@@ -12,6 +12,10 @@ struct History {
     acks: BTreeMap<Position, u64>,
     accepted: BTreeMap<Position, u64>,
     ends: BTreeMap<(usize, usize), usize>,
+    recovered: BTreeSet<(usize, usize)>,
+    losses: BTreeMap<Position, Option<usize>>,
+    pending_loss: bool,
+    id_blocked_until: u64,
     order_floor: BTreeMap<Position, Position>,
     succeeded_floor: Option<Position>,
     first_released: BTreeMap<Position, u64>,
@@ -47,6 +51,48 @@ impl History {
         Ok(())
     }
 
+    fn check_losses(&mut self, m: &Model, epoch: &Epoch, releasing: bool) -> Result<(), String> {
+        for (&start, &last) in &epoch.losses {
+            let first = epoch.pos(start);
+            if let Some(prior) = self.losses.get(&first) {
+                ensure!(*prior == last, "changed loss at {first:?}");
+                continue;
+            }
+            ensure!(
+                epoch.stopped,
+                "loss released before sequencer stop at {first:?}"
+            );
+            if let Some(end) = last {
+                ensure!(
+                    start <= end && end <= epoch.limit(),
+                    "invalid gap at {first:?}"
+                );
+                if !releasing {
+                    for i in start..=end {
+                        ensure!(
+                            !epoch.stores.iter().enumerate().any(|(n, s)| {
+                                m.up[n]
+                                    && (i <= epoch.repair_from() || epoch.receipts[n] >= i)
+                                    && s.durable(i).is_some()
+                            }),
+                            "loss hides surviving data at {:?}",
+                            epoch.pos(i)
+                        );
+                    }
+                }
+            } else {
+                ensure!(
+                    start == epoch.limit() + 1,
+                    "invalid unknown tail at {first:?}"
+                );
+            }
+            self.losses.insert(first, last);
+            self.pending_loss = true;
+            self.id_blocked_until = m.clock.now + WINDOW;
+        }
+        Ok(())
+    }
+
     fn observe(
         &mut self,
         m: &Model,
@@ -75,7 +121,7 @@ impl History {
                 }
                 if let Some(key) = id {
                     ensure!(
-                        now >= m.hold_until
+                        now >= self.id_blocked_until
                             && m.epochs[..m.active()]
                                 .iter()
                                 .all(|e| e.phase == Phase::Recovered || e.forgotten),
@@ -92,6 +138,10 @@ impl History {
             }
             (Event::Reply(e, ..), Outcome::AckThrough(p)) => {
                 let epoch = &m.epochs[e];
+                ensure!(
+                    !epoch.stopped && epoch.generation == m.epochs[m.active()].generation,
+                    "ack from retired sequencer at {p:?}"
+                );
                 for i in 1..=p.offset {
                     let pos = epoch.pos(i);
                     ensure!(
@@ -112,7 +162,7 @@ impl History {
                 ensure!(
                     self.accepted.contains_key(&p)
                         && self.issued[&p].id == Some(id)
-                        && now >= m.hold_until
+                        && now >= self.id_blocked_until
                         && m.epochs[..m.active()]
                             .iter()
                             .all(|e| e.phase == Phase::Recovered || e.forgotten),
@@ -122,9 +172,15 @@ impl History {
             }
             (Event::Publish(_, Some(id)), Outcome::Joined(p)) => {
                 ensure!(
-                    self.issued[&p].id == Some(id) && !self.accepted.contains_key(&p),
+                    self.issued[&p].id == Some(id)
+                        && !self.accepted.contains_key(&p)
+                        && now >= self.id_blocked_until,
                     "joined wrong pending request: {p:?}"
                 );
+            }
+            (Event::Disaster { .. }, Outcome::Applied) => {
+                self.pending_loss = false;
+                self.id_blocked_until = now + WINDOW;
             }
             _ => {}
         }
@@ -133,12 +189,16 @@ impl History {
             if epoch.forgotten {
                 continue;
             }
+            let key = (epoch.generation, epoch.number);
             if let Some(end) = epoch.end {
-                let key = (epoch.generation, epoch.number);
                 ensure!(
                     *self.ends.entry(key).or_insert(end) == end,
                     "end changed: {key:?}"
                 );
+            }
+            let releasing = epoch.phase == Phase::Recovered && self.recovered.insert(key);
+            if epoch.phase == Phase::Recovered {
+                self.check_losses(m, epoch, releasing)?;
             }
             for (offset, record) in epoch.log.iter().enumerate() {
                 let pos = epoch.pos(offset + 1);
@@ -157,9 +217,9 @@ impl History {
                 if epoch.phase != Phase::Recovered {
                     continue;
                 }
-                if pos.offset > epoch.retained() {
+                if pos.offset > epoch.limit() || epoch.lost(pos.offset) {
                     ensure!(
-                        !self.acks.contains_key(&pos) || epoch.loss_from.is_some(),
+                        !self.acks.contains_key(&pos) || epoch.lost(pos.offset),
                         "silently discarded ack: {pos:?}"
                     );
                     continue;
@@ -174,7 +234,8 @@ impl History {
                         .iter()
                         .enumerate()
                         .filter(|(i, s)| {
-                            epoch.receipts[*i] >= pos.offset
+                            (!releasing || m.up[*i])
+                                && epoch.receipts[*i] >= pos.offset
                                 && s.durable(pos.offset) == Some(*record)
                         })
                         .count();
@@ -186,6 +247,19 @@ impl History {
                 self.accept(pos, now)?;
             }
         }
+        if self.pending_loss
+            && m.epochs[..m.active()]
+                .iter()
+                .all(|p| p.forgotten || self.recovered.contains(&(p.generation, p.number)))
+        {
+            self.id_blocked_until = now + WINDOW;
+            self.pending_loss = false;
+        }
+        ensure!(
+            m.hold_until >= self.id_blocked_until,
+            "loss hold ends before {}",
+            self.id_blocked_until
+        );
         self.check_reads(m)
     }
 
@@ -193,7 +267,7 @@ impl History {
         let (entries, complete) = m.read();
         let mut expected = Vec::new();
         let mut generation = 1;
-        for e in &m.epochs {
+        'epochs: for e in &m.epochs {
             if generation != e.generation {
                 generation = e.generation;
                 expected.push(Entry::Boundary(generation));
@@ -203,12 +277,21 @@ impl History {
             }
             let limit = match e.phase {
                 Phase::Writing => e.committed,
-                Phase::Recovered => e.retained(),
-                _ => e.proven.min(e.retained()),
+                Phase::Recovered => e.limit(),
+                _ => e.proven.min(e.limit()),
             };
             let repair_from = e.repair_from();
             for i in 1..=limit {
                 let p = e.pos(i);
+                if let Some(&last) = self.losses.get(&p) {
+                    expected.push(Entry::Loss(p, last));
+                }
+                if e.lost(i) {
+                    if e.phase != Phase::Recovered {
+                        break 'epochs;
+                    }
+                    continue;
+                }
                 let rec = self.issued[&p];
                 expected.push(Entry::Data(p, rec));
                 for (node_idx, store) in e.stores.iter().enumerate() {
@@ -250,21 +333,16 @@ impl History {
             if e.phase != Phase::Recovered {
                 break;
             }
-            if let Some(offset) = e.loss_from {
-                expected.push(Entry::Loss(e.pos(offset)));
+            if let Some(&last) = self.losses.get(&e.pos(limit + 1)) {
+                expected.push(Entry::Loss(e.pos(limit + 1), last));
             }
         }
         ensure!(
             expected.starts_with(&entries),
             "read passed an unresolved end or skipped data: {entries:?}"
         );
-        for entry in &entries {
-            match *entry {
-                Entry::Data(p, _) | Entry::Loss(p) => {
-                    self.first_released.entry(p).or_insert(m.clock.now);
-                }
-                Entry::Boundary(_) => {}
-            }
+        for p in entries.iter().filter_map(Entry::watermark) {
+            self.first_released.entry(p).or_insert(m.clock.now);
         }
         if let Some((cp_pos, cp_reg)) = m.checkpoint {
             let released_at = self
@@ -287,10 +365,11 @@ impl History {
                 ensure!(
                     entries.iter().any(|entry| match entry {
                         Entry::Data(q, _) => q == p,
-                        Entry::Loss(q) =>
+                        Entry::Loss(q, last) =>
                             q.generation == p.generation
                                 && q.epoch == p.epoch
-                                && q.offset <= p.offset,
+                                && q.offset <= p.offset
+                                && last.is_none_or(|end| p.offset <= end),
                         Entry::Boundary(g) => *g > p.generation,
                     }),
                     "complete read skipped ack: {p:?}"

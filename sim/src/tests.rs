@@ -84,8 +84,11 @@ fn clean_tail_is_not_a_commit_or_a_repair_receipt_from_other_stores() {
     apply(&mut run, &[ForceEnd(0)]);
     assert_eq!(run.model.epochs[0].end, Some(2));
     seal(&mut run, 0, &[B, C]);
-    apply(&mut run, &[Recover(0), Restart(A), Rebuild]);
-    assert_eq!(run.model.read().0.last(), Some(&Entry::Loss(pos)));
+    apply(
+        &mut run,
+        &[StopSequencer(0), Recover(0), Restart(A), Rebuild],
+    );
+    assert_eq!(run.model.read().0.last(), Some(&Entry::Loss(pos, Some(2))));
     assert_eq!(send(&mut run, Publish(1, Some(7))), Refused);
     apply(&mut run, &[Wait(WINDOW), StartBarrier, FinishBarrier]);
     publish(&mut run, Some(7), true);
@@ -269,13 +272,20 @@ fn all_dirty_preserves_longest_verified_prefix_and_records_gap() {
     seal(&mut run, 0, &ABC);
     apply(
         &mut run,
-        &[Decide(0), Repair(0, B), Repair(0, D), Recover(0), Rebuild],
+        &[
+            Decide(0),
+            Repair(0, B),
+            Repair(0, D),
+            StopSequencer(0),
+            Recover(0),
+            Rebuild,
+        ],
     );
     let e = &run.model.epochs[0];
     assert_eq!(e.end, Some(1));
     assert_eq!(
         run.model.read().0,
-        vec![Entry::Data(e.pos(1), e.log[0]), Entry::Loss(e.pos(2))]
+        vec![Entry::Data(e.pos(1), e.log[0]), Entry::Loss(e.pos(2), None)]
     );
     assert_eq!(send(&mut run, Publish(1, Some(2))), Refused);
 }
@@ -407,7 +417,7 @@ fn abandonment_needs_external_evidence_and_bans_the_old_owners() {
     );
     assert_eq!(
         run.model.read().0,
-        vec![Entry::Loss(run.model.epochs[0].pos(1))]
+        vec![Entry::Loss(run.model.epochs[0].pos(1), None)]
     );
     assert_eq!(send(&mut run, Restart(B)), Refused);
     assert_eq!(send(&mut run, Publish(1, Some(9))), Refused);
@@ -510,7 +520,7 @@ fn out_of_order_loss_recovery_preserves_earlier_surviving_ids_and_hold() {
     );
     // Epoch 1 recovers FIRST with loss at t = 3_000.
     seal(&mut run, 1, &ABC);
-    apply(&mut run, &[Decide(1), Recover(1)]);
+    apply(&mut run, &[Decide(1), StopSequencer(1), Recover(1)]);
     assert_eq!(run.model.hold_until, 3_000 + WINDOW);
     // Wait 50s, then epoch 0 recovers SECOND cleanly at t = 53_000 (accepting ID 7).
     apply(&mut run, &[Wait(50_000), StartBarrier, FinishBarrier]);
@@ -543,23 +553,40 @@ fn normal_flush_io_error_marks_epoch_dirty() {
 fn post_recovery_force_end_adds_loss_range_and_fresh_id_hold() {
     let mut run = start();
     publish(&mut run, Some(5), true);
+    publish(&mut run, None, true);
     apply(&mut run, &[Rotate([D, A, B], 1)]);
     seal(&mut run, 0, &ABC);
     apply(&mut run, &[SealClean(0), Rebuild]);
     let pos = run.model.epochs[0].pos(1);
-    assert_eq!(run.model.read().0.len(), 1);
+    assert_eq!(run.model.read().0.len(), 2);
     // All copies of recovered epoch 0 go down permanently; ForceEnd adds loss.
     for n in ABC {
         apply(&mut run, &[Crash(n)]);
     }
-    apply(&mut run, &[ForceEnd(0)]);
-    assert_eq!(run.model.epochs[0].end, Some(1));
-    assert_eq!(run.model.epochs[0].loss_from, Some(1));
+    assert_eq!(send(&mut run, ForceEnd(0)), Refused);
+    apply(&mut run, &[StopSequencer(0), ForceEnd(0)]);
+    assert_eq!(run.model.epochs[0].end, Some(2));
+    assert_eq!(run.model.epochs[0].losses.get(&1), Some(&Some(2)));
     // Even if nodes restart later, a late copy cannot fill the declared gap.
     for n in ABC {
         apply(&mut run, &[Restart(n)]);
     }
-    assert_eq!(run.model.read().0, vec![Entry::Loss(pos)]);
+    assert_eq!(run.model.read().0, vec![Entry::Loss(pos, Some(2))]);
+    apply(
+        &mut run,
+        &[
+            SampleRelease,
+            StartBarrier,
+            FinishBarrier,
+            Wait(1_000),
+            ProposeTick(false),
+            ApplyTick(0),
+        ],
+    );
+    assert_eq!(
+        run.model.checkpoint,
+        Some((run.model.epochs[0].pos(2), 1_000))
+    );
     assert_eq!(send(&mut run, Publish(1, Some(5))), Refused);
     apply(&mut run, &[Wait(WINDOW), StartBarrier, FinishBarrier]);
     publish(&mut run, Some(5), true);
@@ -592,4 +619,195 @@ fn disaster_preserves_resolved_prefix_before_generation_boundary() {
             Entry::Data(run.model.epochs[2].pos(1), run.model.epochs[2].log[0]),
         ]
     );
+}
+
+#[test]
+fn lossy_handoff_waits_for_old_sequencer_before_starting_id_hold() {
+    for reply_first in [false, true] {
+        let mut run = start();
+        publish(&mut run, Some(7), false);
+        assert_eq!(send(&mut run, StopSequencer(0)), Refused);
+        apply(
+            &mut run,
+            &[Reply(0, A, 1), Reply(0, B, 1), Rotate([B, C, D], 3)],
+        );
+        for n in ABC {
+            apply(&mut run, &[Fence(0, n), Seal(0, n, true)]);
+        }
+        apply(&mut run, &[Decide(0), Wait(1_000)]);
+        assert_eq!(send(&mut run, Recover(0)), Refused);
+        if reply_first {
+            let p = run.model.epochs[0].pos(1);
+            assert_eq!(send(&mut run, Reply(0, C, 1)), AckThrough(p));
+        }
+        apply(
+            &mut run,
+            &[
+                StopSequencer(0),
+                Recover(0),
+                Rebuild,
+                Wait(WINDOW - 1_000),
+                StartBarrier,
+                FinishBarrier,
+            ],
+        );
+        assert_eq!(send(&mut run, Publish(1, Some(7))), Refused);
+        apply(&mut run, &[Wait(1_000)]);
+        assert_eq!(send(&mut run, Reply(0, C, 1)), Refused);
+        publish(&mut run, Some(7), true);
+    }
+}
+
+#[test]
+fn disaster_preserves_sealed_data_but_retires_its_sequencer() {
+    let mut run = start();
+    publish(&mut run, Some(7), false);
+    apply(&mut run, &[Reply(0, A, 1), Reply(0, B, 1), Rotate(ABC, 3)]);
+    seal(&mut run, 0, &ABC);
+    apply(&mut run, &[SealClean(0), Disaster { forgotten_from: 1 }]);
+    assert_eq!(send(&mut run, Reply(0, C, 1)), Refused);
+    assert_eq!(run.model.epochs[0].committed, 0);
+    assert!(matches!(
+        run.model.read().0.as_slice(),
+        [Entry::Data(..), Entry::Boundary(2)]
+    ));
+}
+
+#[test]
+fn force_end_preserves_repaired_suffix_and_its_ids() {
+    let mut run = start();
+    publish(&mut run, Some(7), true);
+    for n in ABC {
+        apply(
+            &mut run,
+            &[Commit(0, n), Flush(0, n, false), ReportSync(0, n)],
+        );
+    }
+    publish(&mut run, Some(8), true);
+    apply(&mut run, &[Rotate([D, B, C], 1)]);
+    seal(&mut run, 0, &[A, B]);
+    apply(
+        &mut run,
+        &[
+            Decide(0),
+            Repair(0, D),
+            Recover(0),
+            StopSequencer(0),
+            Crash(A),
+            Crash(B),
+            Crash(C),
+        ],
+    );
+    assert!(!run.model.read().1);
+    apply(&mut run, &[ForceEnd(0)]);
+    assert_eq!(send(&mut run, ForceEnd(0)), Refused);
+    let e = &run.model.epochs[0];
+    let second = e.pos(2);
+    let expected = vec![
+        Entry::Loss(e.pos(1), Some(1)),
+        Entry::Data(second, e.log[1]),
+    ];
+    assert_eq!(run.model.read(), (expected, true));
+    apply(
+        &mut run,
+        &[Wait(WINDOW), StartBarrier, FinishBarrier, Rebuild],
+    );
+    assert_eq!(send(&mut run, Publish(1, Some(8))), Duplicate(second));
+    publish(&mut run, Some(7), true);
+}
+
+#[test]
+fn post_recovery_loss_while_an_earlier_epoch_is_unresolved() {
+    let mut run = Run::new(Model::new(Rule::Decided, vec![C]));
+    publish(&mut run, Some(7), false);
+    apply(
+        &mut run,
+        &[Rotate(ABC, 1), Fence(0, C), Seal(0, C, false), Decide(0)],
+    );
+    publish(&mut run, None, true);
+    apply(
+        &mut run,
+        &[
+            Rotate([D, A, B], 1),
+            Fence(1, A),
+            Seal(1, A, false),
+            SealClean(1),
+            Crash(A),
+            StopSequencer(1),
+            ForceEnd(1),
+            Wait(WINDOW - 1_000),
+            Recover(0),
+            Rebuild,
+            Wait(1_000),
+            StartBarrier,
+            FinishBarrier,
+        ],
+    );
+    assert_eq!(send(&mut run, Publish(2, Some(8))), Refused);
+    apply(
+        &mut run,
+        &[Wait(WINDOW - 1_000), StartBarrier, FinishBarrier],
+    );
+    publish(&mut run, Some(8), true);
+}
+
+#[test]
+fn incomplete_history_allows_id_writes_after_a_full_window() {
+    let mut run = Run::new(Model::new(Rule::Decided, vec![A]));
+    publish(&mut run, Some(7), true);
+    apply(
+        &mut run,
+        &[
+            Rotate([D, A, B], 1),
+            Fence(0, A),
+            Seal(0, A, false),
+            SealClean(0),
+            Crash(A),
+            Wait(WINDOW - 1),
+            StartBarrier,
+            FinishBarrier,
+        ],
+    );
+    assert_eq!(send(&mut run, Rebuild), Refused);
+    publish(&mut run, None, true);
+    apply(&mut run, &[Wait(1), Rebuild]);
+    publish(&mut run, Some(7), true);
+    assert!(!run.model.read().1);
+    apply(&mut run, &[Restart(A)]);
+    assert_eq!(run.model.read().0.len(), 3);
+}
+
+#[test]
+fn missing_members_seal_cannot_substitute_for_a_current_receipt() {
+    for before_decision in [false, true] {
+        let mut run = start();
+        publish(&mut run, Some(7), false);
+        apply(&mut run, &[Flush(0, A, false), ReportSync(0, A)]);
+        assert!(matches!(send(&mut run, Publish(0, None)), Assigned(_)));
+        assert!(matches!(send(&mut run, Store(0, A)), Stored(_)));
+        apply(
+            &mut run,
+            &[Rotate([B, C, D], 3), Fence(0, A), Seal(0, A, true)],
+        );
+        if before_decision {
+            apply(&mut run, &[Crash(A)]);
+        }
+        seal(&mut run, 0, &[B, C]);
+        apply(&mut run, &[Decide(0)]);
+        if !before_decision {
+            apply(&mut run, &[Crash(A)]);
+        }
+        assert_eq!(run.model.epochs[0].repair_from(), 0);
+        assert_eq!(send(&mut run, Recover(0)), Refused);
+        apply(&mut run, &[Repair(0, D), Recover(0)]);
+    }
+}
+
+#[test]
+fn fault_schedules_retry_previously_used_ids() {
+    for seed in [
+        839, 259477, 268979, 274331, 347795, 514667, 516433, 539488, 573671, 587738, 620295, 836319,
+    ] {
+        schedule::fault_run(seed).unwrap_or_else(|err| panic!("seed {seed}\n{err}"));
+    }
 }

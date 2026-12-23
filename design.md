@@ -1,6 +1,6 @@
 # Autobus design
 
-Frozen v8 prototype specification for a persistent, replicated message log. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Report counterexamples against this version and record proposed changes separately. See [References](#references) for source revisions and implementation constraints.
+V8 prototype specification for a persistent, replicated message log. The [sequencer stop rule](#sequencer-stop-before-loss) amends the frozen v8 loss protocol. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Report counterexamples against this version and record proposed changes separately. See [References](#references) for source revisions and implementation constraints.
 
 ## Goals
 
@@ -117,7 +117,7 @@ Memory acknowledgements expose unflushed data to loss if every copy disappears. 
 | reconfig | pending voter reconfiguration and effective activation slot |
 | planned moves | ordered queue of move intents with independent active and stalled sets |
 | shard | epoch high-water mark per generation, current assignment, trim position, recovery boundaries, unreleased byte usage and start time, reseat backoff and retained history |
-| epoch | generation, sequencer and replica incarnations, R, dedup window, closure state, `committed_prefix`, each member's verified durable progress, range locations and repair receipts |
+| epoch | generation, sequencer and replica incarnations, R, dedup window, closure state, `committed_prefix`, each member's verified durable progress, range locations, repair receipts and sequencer stop evidence |
 
 Snapshots preserve the format and cluster versions, generation order and discontinuities, unresolved epochs, decisions, loss and trim information, banned incarnations, verified locations and outstanding dedup waits. Keep enough history to interpret old cursors after data expires. Epoch high-water marks survive pruning.
 
@@ -134,6 +134,7 @@ Snapshots preserve the format and cluster versions, generation order and discont
 | `Block`, `Unblock`, `Drain`, `Undrain`, `Remove`, `SetRoles`, `NodeUpdate` | admin | update membership, placement eligibility and mutable node metadata (`URL`, `zone`, `weight`) |
 | `Reseat` | current sequencer | request a new epoch, naming timed-out members, commit progress, available durability reports and unreleased byte usage |
 | `Fenced` | recovery coordinator | record a durable refusal of further writes by an original replica |
+| `StopSequencer` | recovery coordinator or admin | record proof that the superseded sequencer can no longer advance commit for this epoch |
 | `Decided` | recovery coordinator | fix the end, commit evidence, per-member durable evidence, sources, retained byte size and any loss boundary |
 | `AdvanceProven` | recovery coordinator | merge additional commit and durability reports independently for the same decision |
 | `Recovered` | recovery coordinator | validate required copy counts and publish the verified locations and gaps |
@@ -234,7 +235,7 @@ Within a generation a later `Boot` supersedes the prior slot. A process that app
 - `NodeUpdate` updates a node's `URL`, `zone` or `weight` in the registry without requiring a drain and rejoin. Any `URL` change must be verified by dial-back from the handling voter/seed confirming the same `NodeId` and key answer at the new URL before committing. Peers redial the updated URL on apply. Placement applies new weights or zones on subsequent epoch changes or rebalance.
 - A banned key stays banned until `Unblock`. A new join token cannot readmit it. Incarnations banned by `AbandonEpoch` stay rejected permanently.
 - `Drain` prevents new assignments and starts paced moves. Serve existing assignments until superseded and keep serving peer recovery and historical reads. `Undrain` restores active status, removes only queued drain reasons and rechecks eligibility. It never reverses an applied epoch, cancels an in-flight move or unblocks a banned node. `Remove` waits for retirement from voting and expiry or replacement of required data and recovery references.
-- `Drain`, `Block`, `Demote`, `Remove`, `SetRoles` and `NodeUpdate` (weight = 0 or zone collapse) run preflight checks in the registry. Reject actions that would drop eligible storage nodes below R, drop live voters below majority or overlap a pending voter reconfiguration unless `--force` is explicitly provided. Warn (and require `--force` on `Block`/`Remove`) when the target node holds the sole surviving durable copy of any retained shard range.
+- `Drain`, `Block`, `Demote`, `Remove`, `SetRoles` and `NodeUpdate` (weight = 0 or zone collapse) run preflight checks in the registry. Reject actions that would drop eligible storage nodes below R or drop live voters below majority unless `--force` is explicitly provided. Never overlap a pending voter reconfiguration, even with `--force`. Warn (and require `--force` on `Block`/`Remove`) when the target node holds the sole surviving durable copy of any retained shard range.
 - `KeyRevoke` always refuses to revoke the last active admin key, even with `--force`. If every admin key file is lost, an operator on a stopped voter runs `autobus local add-admin-key`. The tool stores a grant with a unique `grant_id`, signed by the node key, in the metadata directory. On its next start the voter proposes `NodeGrant`. Apply requires an active voter at that slot, rejects any already-consumed `(NodeId, grant_id)`, records the granting `NodeId` and `grant_id` with the new admin key, and the voter unlinks the local grant file on apply so a crash or restart can never re-add a key revoked later.
 - Key revocation closes client connections as nodes apply the change. Heartbeats advertise the latest registry slot. `follow_interval` is a polling interval. Partitions and backlog can delay enforcement.
 
@@ -340,7 +341,7 @@ The latest sequencer coordinates recovery of unresolved predecessors. The leader
 | closing | assignment superseded | old committed reads, no new successor appends |
 | `Fenced` | one original member durably refuses further stores | collect tail reports, no successor stores |
 | `Decided` | immutable canonical end, separate commit and durable progress, loss ranges | non-ID successor writes within both budgets once every earlier end is fixed, repair the tail |
-| `Recovered` | required durable receipts, range locations and gaps | release across this boundary after earlier ones recover, reset the logical cap only when none remain unresolved |
+| `Recovered` | required durable receipts, range locations, gaps and sequencer stop evidence for loss | release across this boundary after earlier ones recover, reset the logical cap only when none remain unresolved |
 
 Every node enforces the gates from applied state. The sequencer and storage replicas reject successor stores until **every** predecessor is `Decided` or `Recovered`. A coordinator with the required evidence can atomically apply a fence and decision in one command. `SealClean` and authorized `AbandonEpoch` resolve the boundary directly. Cross-boundary reads require recovery. ID-bearing publishes also require [deduplication readiness](#deduplication).
 
@@ -359,7 +360,7 @@ Consider A fenced at 100 while B can still hear the previous sequencer. If the s
 3. If all R original members report clean, propose `SealClean` with all receipts, the lowest tail, its retained byte size and independent commit evidence. Every offset through that minimum is durable on all R. Hide and exclude any excess from reads and ID reconstruction. The epoch goes directly to `Recovered`. Preserve the difference between the last proven commit and the chosen end for [deduplication](#deduplication).
 4. Wait at most `seal_clean_wait` after the first receipt to collect all clean answers before proposing `Fenced`. Skip that wait if any reply is dirty or a member is down by suspicion. A graceful `Down` can still answer during shutdown. Registry commit latency is additional. `SealClean` remains valid from `Fenced` until `Decided` wins. Repeated requests return persisted evidence.
 
-An isolated sequencer can still finish writes accepted by all members before the first fence. Delayed replies may arrive later. Neither suspicion nor elapsed time authorizes cutover. With no fence, ordinary handoff waits. With a fence and no end, new stores still wait.
+An isolated sequencer can still finish writes accepted by all members before the first fence. Delayed storage replies can advance commit until the sequencer stops. A [lossy handoff](#sequencer-stop-before-loss) must account for this even when the end is already fixed. Neither suspicion nor elapsed time authorizes cutover. With no fence, ordinary handoff waits. With a fence and no end, new stores still wait.
 
 ### Decide the end
 
@@ -376,7 +377,7 @@ Define `repair_from = min(committed_prefix, durable_prefix)`. Require R verified
 
 1. Pin and verify the sources for each required range. Use position, continuity and chunk checksums. Reuse verified matching stretches, including those already synced on clean members.
 2. Restore short members or use eligible spares if a member is unavailable. A replacement can hold just the repaired stretch. Preserve original positions and bind every repair to its decision. Repair cannot reopen the epoch for `STORE`.
-3. Each target syncs the data, required metadata and a completion record naming the decision, range and store. Obtain receipts from distinct verified stores for the required range. A missing member's earlier report can establish historical progress but cannot stand in for a current repair receipt. Resume interrupted transfers from verified ranges.
+3. Each target syncs the data, required metadata and a completion record naming the decision, range and store. Obtain receipts from distinct verified stores for the required range. Revalidate earlier seal reports against the selected decision and the reachable store before counting the matching bytes. A missing member's earlier report can establish historical progress but cannot stand in for a current repair receipt. Resume interrupted transfers from verified ranges.
 4. Registry apply checks coverage per disjoint range against the original epoch's R. Wait if there are too few targets, even when the successor uses a lower R. An empty repair range needs no transfer. Record only verified locations, including any surviving copies of earlier history. Restoring redundancy of previously committed and fully synced history remains deferred.
 5. Apply `Recovered` before crossing the boundary. Until then serve at most the known committed prefix of the old epoch and withhold later epochs. Release the repaired log in order, including gaps. Rebuild IDs before admitting ID-bearing writes.
 
@@ -395,13 +396,22 @@ This separation of recovery and release follows the [LogDevice recovery model](h
 - A dirty member can provide a verified on-disk prefix. It cannot assert that its tail includes every acknowledged record. Before recovery it serves at most the smaller of its verified tail and saved commit position, subject to the shard release rule.
 - After `Recovered`, only verified durable ranges covered by the decision become authoritative on each node. Any later-arriving copy must conform to the decision and its gaps.
 
+### Sequencer stop before loss
+
+A storage fence prevents new write-all operations. An old sequencer can still receive the last outstanding `STORED` for an earlier operation. For example, all three replicas store ID X, then fail to flush. Recovery chooses an empty prefix at 0 s. The final reply lets the isolated sequencer commit X at 1 s. Starting a 120 s hold at 0 s would allow another X only 119 s after that commit.
+
+- Require `StopSequencer` evidence before applying `Recovered` with any loss or adding loss to a recovered epoch. A decision and repair may proceed while waiting. Retain the ordinary delayed-reply path for lossless recovery.
+- Scope the evidence to generation, shard, epoch and sequencer incarnation. After applying supersession, serialize stop with assignment and commit advancement. Close admission, freeze the last committed offset and ignore subsequent storage replies before returning the stop receipt. Include the final commit evidence. Repeated stops are idempotent. A restarted process cannot resume the old epoch.
+- The coordinator submits the authenticated receipt. If the original process cannot answer, accept proof from the exclusive continuous store that the previous process exited, or an explicit operator confirmation of external fencing or destruction. Record the evidence and operator. Suspicion, a new boot slot, a storage fence and an expired ingress proof alone are insufficient. A partition can delay lossy recovery indefinitely.
+- `AbandonEpoch` and offline recovery must cover the sequencer as well as all storage owners, even when it has no storage role. Offline recovery retires all earlier sequencers, including those whose records survive the rewrite. Delayed delivery of an already committed client result never restarts its ID window.
+
 ### Loss, forced recovery and break-glass abandonment
 
 - With no clean reply and some original members missing, wait. When all R answer dirty, choose the longest verified durable prefix and mark the unknown remainder as possible loss. Apply the normal repair rule to every retained range.
 - A loss gap covers the unknown remainder through the epoch boundary, even when the exact number of lost records is unknowable. A reader already beyond the surviving tail still receives the boundary gap. Empty queues can receive conservative shard-wide gaps.
 - `ForceEnd` is a destructive admin operation. Require an applied fence, the exact shard, generation, epoch, expected recovery state and explicit acceptance of loss. With missing members it can select a verified surviving prefix and declare the remainder lost. Without a fence it fails. For multiple losses the CLI can generate a bounded plan scoped to a destroyed node incarnation. Include only unresolved epochs naming that member, with a fence and no ordinary path to completion. List generation, shard, epoch, expected decision version, surviving ranges and proposed loss per entry. Require review of this fixed list and explicit acceptance. Send one conditional `ForceEnd` per entry, skip changed or recovered items and report individual outcomes. Retries cannot expand the list or imply `AbandonEpoch`.
-- If the last source disappears after `Decided`, keep the decided end. An explicit `ForceEnd` can mark the unavailable suffix as lost within that decision. Preserve the operator identity, evidence and loss range. Complete normal recovery for what remains. A late copy cannot fill a declared gap.
-- After recovery, temporary unavailability of every copy of a historical range returns an error. For permanent loss, `ForceEnd` on a recovered epoch can only add an explicit loss range. It preserves the end and all other ranges. Loss declarations invalidate affected dedup history. Never infer permanent loss from a timeout.
+- If the last source disappears after `Decided`, keep the decided end. An explicit `ForceEnd` can mark only the reviewed unavailable ranges as lost within that decision. Preserve the operator identity, evidence and loss range. Complete normal recovery for what remains. A late copy cannot fill a declared gap.
+- After recovery, temporary unavailability of every copy of a historical range returns an error. For permanent loss, `ForceEnd` on a recovered epoch can only add an explicit loss range. Bind the request to the exact decision version and inclusive offset range. It preserves the end and all other ranges, including verified suffixes held on replacement stores. Loss declarations invalidate affected dedup history. Never infer permanent loss from a timeout.
 - Use `AbandonEpoch` only when every original member is permanently unavailable and cannot return a fence. Require external confirmation that all original owners are dead or fenced, the exact generation, shard, epoch and member incarnations, and an explicit waiver of stale-writer linearizability and acceptance of total loss. Apply permanently bans those incarnations, marks the epoch `Recovered` with a loss gap covering its untrimmed extent, records the operator and evidence, and triggers the full ID wait. A registry ban alone cannot stop isolated writers.
 
 ## Deduplication
@@ -413,6 +423,7 @@ Use `(queue, Nats-Msg-Id)` as the key. A sequencer reserves an entry before assi
 - During handoff hold ID-bearing publishes until all predecessors are recovered. Rebuild from retained summaries, verified repair ranges and any live buffers. Exclude records above the canonical end, below or at the trim position or inside a loss range, but never discard surviving IDs reconstructed from healthy ranges in other epochs just because one epoch had a loss. Keep the latest surviving position per key.
 - On recovery, inspect the entire previously uncertain suffix through the selected end, even on `SealClean` and even when its blocks are older than the window. For later handoffs and entries in the committed prefix, skip an ID only with positive evidence that the window elapsed after commit. A [release checkpoint](#release-checkpoints) old enough for the applicable window suffices. Aged blocks without expiry evidence still require examination.
 - Restart included entries' timers conservatively. If coverage is incomplete, rebuilding exceeds budget or any predecessor epoch in the unresolved chain had a loss making history uncertain, withhold ID-bearing publishes for a full applicable window from the later of full predecessor recovery (when all predecessors of the active epoch are `Recovered` and the shard becomes ID-rebuild eligible) and any later post-recovery loss declaration. After `AbandonEpoch` apply the same rule. After offline cluster recovery wait the immutable cluster maximum window because the missing history can include a configuration change. Restart waits after a sequencer change unless elapsed time is proved.
+- A loss added to a recovered epoch while another predecessor is unresolved extends the hold through a full window after the last predecessor recovers. After the wait, incomplete historical coverage no longer blocks ID admission. Keep current live and pending IDs. Historical reads still stall at missing data.
 - Window changes apply to new epochs. Honor older windows, use the longest applicable one for a wait and reject settings above the maximum fixed at init or incompatible with retention. Preserve the current epoch's live and pending entries. On exhaustion reject new IDs with a retryable error.
 - For example, all members flush X at time 0 and the sequencer dies before commit. `SealClean` selects X at 180 seconds. With a 120-second window a retry at 181 seconds must return X's original position or wait. Its summary is three minutes old.
 
@@ -431,7 +442,7 @@ Follow mode (`wait_ms > 0`) waits for a matching record, a gap or the deadline. 
 
 The watermark lets a reader step over records for other queues. It cannot skip an undelivered matching record, an unreported gap or an unresolved boundary. A lagging replica cannot move a watermark backwards. If no progress is possible return the input cursor unchanged or a retryable error. If the next record alone exceeds the byte limit, report the required size.
 
-A `trimmed` gap advances to the trim position. A `loss` gap advances over a declared range. For an unknown tail use the special cursor `generation:epoch:end`, valid only after that lossy epoch is recovered. It resumes after the gap even when no successor exists. A cursor inside a gap receives the remainder even if no records follow. A generation discontinuity is a loss gap with reason `cluster_recovery` and cursor `new_generation:0:0`. The boundary stays readable after ordinary data trimming.
+A `trimmed` gap advances to the trim position within a generation. A bounded `loss` gap advances to its last lost offset. An exclusive `after` at that offset resumes with the next position. For an unknown tail use the special cursor `generation:epoch:end`, valid only after that lossy epoch is recovered. It resumes after the gap even when no successor exists. A cursor inside a gap receives the remainder even if no records follow. A generation discontinuity is a loss gap with reason `cluster_recovery` and cursor `new_generation:0:0`. The boundary stays readable after ordinary data trimming. Split trim gaps at every generation boundary. If a trim crosses generations, report the trimmed old prefix, the recovery boundary and any trimmed new prefix in that order, even across single-message batches. Retain the old terminal cursor for this purpose.
 
 For a time cursor (`start_time`), search retained epoch and partition time ranges in position order. If `start_time` precedes the oldest retained record of a trimmed shard, deliver a `trimmed` gap first so time-seeking consumers have gap visibility. If `start_time` is newer than every released record, return an empty batch with the watermark at the current released tip (or wait in follow mode for records at or after `start_time`). Otherwise start at the first released record of the queue with a timestamp at or after the requested time, then follow position order. Do not assume timestamps increase across epochs.
 
@@ -524,8 +535,8 @@ The objective is a measured bound on write degradation under a specified workloa
 3. Recover the registry log, `meta.checkpoint` and `meta.journal`. Restore fences, banned incarnations and checkpoints before handling stores. Treat interrupted `Open` epochs as dirty. Verify the journal evidence for clean or quiesced epochs against the data before trusting their tails.
 4. Validate block identity, sequence, offsets, lengths, header, payload CRCs and ID summary coverage before rebuilding indexes or reporting a tail. On a torn, unconfirmed final write discard the incomplete block and all its ID entries together. If a verified payload survives a damaged summary, reconstruct IDs from its records. Never use IDs for failed chunks. A synced checkpoint or receipt extending beyond verified data requires an unavailable range and recovery, never a shorter clean tail. Isolate older chunk damage without silently truncating later records.
 5. Load closed partition indexes and restore durable ranges and repair receipts. A suffix-only repair cannot establish a contiguous prefix starting at offset 1.
-6. Catch up to the registry, request `Boot` with supported versions and wait for apply. The handling voter probes the registered address and declines a duplicate while the original answers. A normal restart presents no live incarnation during boot. Only an original continuous store can report historical evidence. Accept new stores exclusively for assignments under the new incarnation.
-7. Resume outstanding recovery work and obtain fresh quorum proof before advertising client readiness on `/_autobus/ready` (and peer liveness on `/_autobus/health`). Complete the ID rebuild or the conservative wait before accepting IDs.
+6. Once the process can serve authenticated peer traffic, return 200 on `/_autobus/health` so the proxy can route quorum traffic during simultaneous restarts. Permit peer catch-up and boot operations while keeping client readiness at 503. Catch up to the registry, request `Boot` with supported versions and wait for apply. The handling voter probes the registered address and declines a duplicate while the original answers. A normal restart presents no live incarnation during boot. Only an original continuous store can report historical evidence. Accept new stores exclusively for assignments under the new incarnation.
+7. Resume outstanding recovery work and obtain fresh quorum proof before advertising client readiness on `/_autobus/ready`. Complete the ID rebuild or the conservative wait before accepting IDs.
 
 #### Graceful shutdown on `SIGTERM` or `SIGINT`
 
@@ -646,8 +657,8 @@ Requests use JSON bodies and a reply subject. Mutations accept `request_id` for 
 | `$AB.API.NODE.{UPDATE,BLOCK,UNBLOCK,DRAIN,UNDRAIN,REMOVE,PROMOTE,DEMOTE,ROLES}` | admin | node lifecycle and dial-back-verified metadata updates |
 | `$AB.API.TOKEN.{CREATE,LIST,REVOKE}` | admin | join tokens (`CREATE` takes client-computed secret hash + `token_id`) |
 | `$AB.API.KEY.{ADD,LIST,REVOKE}` | admin | client keys (`REVOKE` refuses the last active admin key) |
-| `$AB.API.SHARD.{LIST,INFO}` | read | assignments, generation boundaries, commit and durable prefixes, per-member evidence, repair range, `blocked_on`, logical usage, pinned bytes, ID readiness and gaps |
-| `$AB.API.SHARD.{FORCE_END,ABANDON_EPOCH,REBALANCE}` | admin | explicit loss declaration, break-glass abandonment or paced placement change |
+| `$AB.API.SHARD.{LIST,INFO}` | read | assignments, generation boundaries, decision version, sequencer stop evidence, commit and durable prefixes, per-member evidence, repair range, `blocked_on`, logical usage, pinned bytes, ID readiness and gaps |
+| `$AB.API.SHARD.{CONFIRM_STOP,FORCE_END,ABANDON_EPOCH,REBALANCE}` | admin | external sequencer fencing confirmation, explicit loss declaration, break-glass abandonment or paced placement change |
 | `$AB.API.QUEUE.LIST` | read | paginated queues from the retained ranges of every shard |
 | `$AB.API.QUEUE.INFO.<queue>` | read | first and last released positions, record count after a cursor |
 
@@ -788,12 +799,16 @@ autobus shard force-end --destroyed-node GEN:NODE:SLOT --dry-run --plan-out FILE
 autobus shard force-end --plan FILE --accept-loss [--reason TEXT]
 autobus shard info SHARD [--json]
 autobus shard rebalance [--dry-run]
-autobus shard force-end SHARD --generation G --epoch E --expected-state STATE --accept-loss [--reason TEXT]
-autobus shard abandon-epoch SHARD --generation G --epoch E \
+autobus shard confirm-stop SHARD --generation G --epoch E --sequencer GEN:NODE:SLOT --confirm-fenced --reason TEXT
+autobus shard force-end SHARD --generation G --epoch E --expected-state STATE --accept-loss [--reason TEXT] \
+  [--decision-version V --loss-range FIRST:LAST]
+autobus shard abandon-epoch SHARD --generation G --epoch E --sequencer GEN:NODE:SLOT \
   --confirm-destroyed-incarnations GEN:NODE:SLOT,... --waive-linearizability --accept-loss [--reason TEXT]
 autobus queue list [--json]
 autobus queue info QUEUE [--after CURSOR] [--json]
 ```
+
+For `force-end` against a decided or recovered epoch, supply both the decision version and the exact range. Obtain them from `shard info`. Reject a changed decision, a range containing a surviving authoritative copy or an overlapping declaration. `confirm-stop` records operator evidence only after external fencing. It cannot itself stop a process.
 
 ### Offline local diagnostics and recovery
 
@@ -885,7 +900,7 @@ A single node can run with `--replication 1` and one voter. For a fault-tolerant
 | predecessor decided, repair incomplete | allow capped non-ID writes | hold crossing reads and ID-bearing writes until recovery and ID readiness |
 | stalled writes pin interleaved files | physical allocation can dwarf logical usage | stop additional capped writes at the node budget and keep recovery resources available |
 | dirty or missing members last durable at 50, commit 100 | offsets 51 through 100 lack all-member durability evidence | obtain R durable copies before `Recovered`, regardless of response order |
-| all replicas dirty | unflushed acknowledged records may be lost | choose longest verified prefix, repair, declare loss gap and wait out ID window |
+| all replicas dirty | unflushed acknowledged records may be lost | choose longest verified prefix, repair, confirm sequencer stop before releasing loss and wait out ID window |
 | repair source missing | no release of affected suffix | find another verified source or run `ForceEnd` |
 | entire replica set permanently destroyed (unfencable) | shard cannot fence or advance | after out-of-band confirmation, admin runs `AbandonEpoch` to ban incarnations and resume with full-epoch loss gap |
 | copied or rolled-back store | identity continuity is lost, even if the original is unreachable | isolate the copy and provision a fresh identity, never accept it as the original's fence |
@@ -967,6 +982,10 @@ Start with one shard, four storage nodes, R = 3 and a deterministic registry. Ad
 | out-of-order recovery where a later epoch recovers with loss before an earlier epoch recovers a pending ID | surviving ID from the earlier healthy epoch is retained in rebuild and the loss hold covers completion of all predecessors |
 | post-recovery `ForceEnd` after permanent loss of all copies of a recovered range | adds an explicit loss range without changing the decided end and starts a fresh dedup window hold |
 | disaster recovery preserving a resolved prefix (`forgotten_from > 0`) | surviving prefix stays readable before the generation boundary while forgotten epochs emit the recovery discontinuity |
+| last old storage reply races a loss decision | wait for positive sequencer stop before releasing loss, reject replies after stop, retry the same ID at the hold deadline |
+| earlier member seal followed by disappearance before decision | historical sync evidence survives, current repair receipts require revalidation |
+| all original copies of offset 1 lost, spare holds repaired offset 2 | report loss of 1, retain 2 and its ID |
+| incomplete ID rebuild after a clean handoff | resume IDs after the window even while historical reads stall |
 | release checkpoint oracle across all fault seeds | `registry_time - checkpoint_reg_time <= monotonic_now - first_released_at(pos)` never ages faster than elapsed time since release |
 | coordinator partitioned while two takeover timers expire | duplicate proposals converge to one decision and repair plan |
 | all dirty, different disk tails, reader cursor beyond surviving data | verified ranges become readable, reader sees loss boundary, IDs wait a full window |
@@ -1017,7 +1036,7 @@ Exercise `autobus init`, `join` (interrupted resume and immediate post-token joi
 
 ### Cluster integration
 
-Use the verified QuePaxa adapter in place of the deterministic registry. Exercise join retry, snapshots, voter replacement, storage-node rebind, positive duplicate probes, external fencing of a relocated original, asymmetric faults, expired certificates, admin revocation, idempotent relay, partitions, zone failures, disk stalls and Caddy reloads. Compare traces against simulation. Measure time to resume ordinary writes, released reads and ID-bearing publishes separately.
+Use the verified QuePaxa adapter in place of the deterministic registry. Exercise join retry, snapshots, voter replacement, storage-node rebind, positive duplicate probes, external fencing of a relocated original, asymmetric faults, expired certificates, admin revocation, idempotent relay, partitions, zone failures, disk stalls and Caddy reloads. Compare traces against simulation. Measure time to resume ordinary writes, released reads and ID-bearing publishes separately. Restart every node behind proxies that have marked all backends unhealthy. Verify peer catch-up before client readiness. Isolate the old sequencer during lossy recovery and delay its final storage reply across the stop handshake.
 
 Once ordinary recovery passes, exercise majority destruction with an observer ahead of a surviving voter, repeat installation after an interrupted bundle install, and bring back an offline node on both compatible and divergent histories. Test rolling upgrades including `UpgradeFinalize` (with and without a blocked dead node) and refusal by an old binary, plus `NodeGrant` crash-before-unlink replay protection after `KeyRevoke`.
 

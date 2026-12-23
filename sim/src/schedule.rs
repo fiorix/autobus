@@ -144,18 +144,21 @@ fn refresh(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
-fn deliver(run: &mut Run, e: usize, id: Option<u8>) -> Result<(), String> {
-    if let Outcome::Assigned(p) = run.step(Publish(e, id))? {
-        for node in run.model.epochs[e].members.clone() {
-            while run.model.epochs[e].stores[node as usize].highest_stored < p.offset {
-                if run.step(Store(e, node))? == Outcome::Refused {
-                    break;
-                }
+fn deliver(run: &mut Run, e: usize, id: Option<u8>) -> Result<bool, String> {
+    let p = match run.step(Publish(e, id))? {
+        Outcome::Assigned(p) => p,
+        Outcome::Duplicate(_) => return Ok(true),
+        _ => return Ok(false),
+    };
+    for node in run.model.epochs[e].members.clone() {
+        while run.model.epochs[e].stores[node as usize].highest_stored < p.offset {
+            if run.step(Store(e, node))? == Outcome::Refused {
+                break;
             }
-            run.step(Reply(e, node, p.offset))?;
         }
+        run.step(Reply(e, node, p.offset))?;
     }
-    Ok(())
+    Ok(run.model.epochs[e].committed >= p.offset)
 }
 
 // Stop injecting faults. Restore links, replay outstanding requests and
@@ -182,6 +185,7 @@ fn converge(run: &mut Run) -> Result<(), String> {
         }
         run.step(SealClean(e))?;
         if run.model.epochs[e].phase != Phase::Recovered {
+            run.step(StopSequencer(e))?;
             if run.model.epochs[e].phase == Phase::Closing {
                 run.step(Abandon {
                     epoch: e,
@@ -209,6 +213,7 @@ fn converge(run: &mut Run) -> Result<(), String> {
     if !run.model.read().1 {
         for e in 0..run.model.active() {
             if !run.model.epochs[e].forgotten && run.model.epochs[e].phase == Phase::Recovered {
+                run.step(StopSequencer(e))?;
                 run.step(ForceEnd(e))?;
             }
         }
@@ -225,6 +230,12 @@ fn converge(run: &mut Run) -> Result<(), String> {
     deliver(run, active, Some(99))?;
     if !run.model.read().1 || run.model.epochs[active].committed != 2 || !run.model.ids_ready {
         return Err(format!("no progress after healing\n{}", run.trace()));
+    }
+    // Exercise the same keys that may have been lost during the handoff.
+    for key in 0..3 {
+        if !deliver(run, active, Some(key))? {
+            return Err(format!("ID {key} stalled after healing\n{}", run.trace()));
+        }
     }
     Ok(())
 }
@@ -282,6 +293,16 @@ pub(crate) fn fault_run(seed: u64) -> Result<Run, String> {
                     continue;
                 }
             };
+            if let ForceEnd(e) = event
+                && run.model.epochs[e].phase == Phase::Recovered
+            {
+                run.step(StopSequencer(e))?;
+            }
+            if let Recover(e) = event
+                && !run.model.epochs[e].losses.is_empty()
+            {
+                run.step(StopSequencer(e))?;
+            }
             let outcome = run.step(event)?;
             if outcome == Outcome::Applied {
                 match event {

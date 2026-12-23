@@ -26,8 +26,19 @@ pub(crate) struct Record {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Entry {
     Data(Position, Record),
-    Loss(Position),
+    // Inclusive last offset, or None for an unknown tail.
+    Loss(Position, Option<usize>),
     Boundary(usize),
+}
+
+impl Entry {
+    pub fn watermark(&self) -> Option<Position> {
+        match *self {
+            Self::Data(p, _) | Self::Loss(p, None) => Some(p),
+            Self::Loss(p, Some(offset)) => Some(Position { offset, ..p }),
+            Self::Boundary(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +65,7 @@ pub(crate) enum Event {
     Crash(Node),
     Restart(Node),
     Rotate([Node; 3], usize),
+    StopSequencer(EpochId),
     Fence(EpochId, Node),
     Seal(EpochId, Node, bool),
     SealClean(EpochId),
@@ -110,7 +122,8 @@ pub(crate) struct Epoch {
     pub proven: usize,
     pub sync_reports: [usize; 4],
     pub end: Option<usize>,
-    pub loss_from: Option<usize>,
+    pub losses: BTreeMap<usize, Option<usize>>,
+    pub stopped: bool,
     pub forgotten: bool,
     pub recovered_at: Option<u64>,
     pub receipts: [usize; 4],
@@ -134,7 +147,8 @@ impl Epoch {
             proven: 0,
             sync_reports: [0; 4],
             end: None,
-            loss_from: None,
+            losses: BTreeMap::new(),
+            stopped: false,
             forgotten: false,
             recovered_at: None,
             receipts: [0; 4],
@@ -149,22 +163,41 @@ impl Epoch {
         }
     }
 
-    pub fn retained(&self) -> usize {
-        self.loss_from
-            .map_or_else(|| self.end.unwrap_or(self.log.len()), |offset| offset - 1)
+    pub fn limit(&self) -> usize {
+        self.end.unwrap_or(self.log.len())
+    }
+
+    pub fn lost(&self, offset: usize) -> bool {
+        self.losses
+            .range(..=offset)
+            .next_back()
+            .is_some_and(|(_, last)| last.is_none_or(|end| offset <= end))
+    }
+
+    fn retained(&self) -> usize {
+        let lost: usize = self
+            .losses
+            .iter()
+            .filter_map(|(first, last)| last.map(|end| end + 1 - first))
+            .sum();
+        self.limit() - lost
     }
 
     pub fn repair_from(&self) -> usize {
         self.members
             .iter()
-            .fold(self.proven.min(self.retained()), |min, n| {
+            .fold(self.proven.min(self.limit()), |min, n| {
                 min.min(self.sync_reports[*n as usize])
             })
     }
 
     fn reply(&mut self, node: Node, offset: usize) -> Outcome {
         let i = node as usize;
-        if !self.members.contains(&node) || offset > self.stores[i].highest_stored || offset == 0 {
+        if self.stopped
+            || !self.members.contains(&node)
+            || offset > self.stores[i].highest_stored
+            || offset == 0
+        {
             return Outcome::Refused;
         }
         self.replies[i] = self.replies[i].max(offset);
@@ -181,7 +214,7 @@ impl Epoch {
         Outcome::AckThrough(self.pos(prefix))
     }
 
-    fn decide(&mut self, fast: bool, force: bool) -> bool {
+    fn decide(&mut self, fast: bool, force: bool, up: [bool; 4]) -> bool {
         if self.phase != Phase::Fenced {
             return false;
         }
@@ -193,7 +226,10 @@ impl Epoch {
         let all = reports.len() == self.members.len();
         let clean = reports.iter().find(|r| r.clean);
         let end = if fast {
-            if !all || reports.iter().any(|r| !r.clean) {
+            if !all
+                || reports.iter().any(|r| !r.clean)
+                || self.members.iter().any(|n| !up[*n as usize])
+            {
                 return false;
             }
             reports.iter().fold(usize::MAX, |min, r| min.min(r.tail))
@@ -204,16 +240,30 @@ impl Epoch {
                 return false;
             }
             let tail = reports.iter().map(|r| r.tail).max().unwrap_or(0);
-            self.loss_from = Some(tail + 1);
+            self.losses.insert(tail + 1, None);
             tail
         };
         self.phase = Phase::Decided;
         self.end = Some(end);
         self.proven = self.proven.min(end);
-        for i in 0..4 {
+        for (i, available) in up.into_iter().enumerate() {
             self.sync_reports[i] = self.sync_reports[i].min(end);
+            if available {
+                self.verify_seal(i);
+            }
         }
         true
+    }
+
+    // A pre-decision seal can supply bytes for a new receipt only while
+    // the original store can revalidate them against this decision.
+    fn verify_seal(&mut self, i: usize) {
+        if let (Some(end), Some(report)) = (self.end, self.stores[i].report) {
+            let tail = report.tail.min(end);
+            if (1..=tail).all(|offset| self.stores[i].durable(offset).is_some()) {
+                self.receipts[i] = self.receipts[i].max(tail);
+            }
+        }
     }
 
     fn repair(&mut self, target: Node, up: [bool; 4]) -> bool {
@@ -224,7 +274,10 @@ impl Epoch {
         {
             return false;
         }
-        for offset in self.repair_from() + 1..=self.retained() {
+        for offset in self.repair_from() + 1..=self.limit() {
+            if self.lost(offset) {
+                continue;
+            }
             let record = self
                 .stores
                 .iter()
@@ -236,19 +289,47 @@ impl Epoch {
             };
             self.stores[i].repair(offset, record);
         }
-        self.receipts[i] = self.retained();
+        self.receipts[i] = self.limit();
         true
     }
 
-    fn covered(&self) -> bool {
-        // Every completed copy spans the whole suffix still required.
-        self.repair_from() == self.retained()
-            || self
-                .receipts
-                .iter()
-                .filter(|&&tail| tail >= self.retained())
-                .count()
-                >= self.members.len()
+    fn covered(&self, up: [bool; 4]) -> bool {
+        (self.repair_from() + 1..=self.limit()).all(|offset| {
+            self.lost(offset)
+                || self
+                    .receipts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, tail)| {
+                        up[*i] && **tail >= offset && self.stores[*i].durable(offset).is_some()
+                    })
+                    .count()
+                    >= self.members.len()
+        })
+    }
+
+    fn declare_missing(&mut self, up: [bool; 4]) -> bool {
+        let floor = self.repair_from();
+        let mut first = None;
+        let mut changed = false;
+        for offset in 1..=self.limit() + 1 {
+            let missing = offset <= self.limit()
+                && !self.lost(offset)
+                && !self.stores.iter().enumerate().any(|(i, store)| {
+                    up[i]
+                        && (self.phase != Phase::Recovered
+                            || offset <= floor
+                            || self.receipts[i] >= offset)
+                        && store.durable(offset).is_some()
+                });
+            if missing {
+                first.get_or_insert(offset);
+            } else if let Some(start) = first.take() {
+                self.losses.insert(start, Some(offset - 1));
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -273,6 +354,7 @@ pub(crate) struct Model {
     ids: BTreeMap<u8, IdEntry>,
     pub ids_ready: bool,
     pub hold_until: u64,
+    rebuild_after: u64,
     pending_loss_hold: bool,
 }
 
@@ -295,6 +377,7 @@ impl Model {
             ids: BTreeMap::new(),
             ids_ready: true,
             hold_until: 0,
+            rebuild_after: 0,
             pending_loss_hold: false,
         }
     }
@@ -330,6 +413,7 @@ impl Model {
                 Phase::Writing | Phase::Closing | Phase::Fenced
             )
             || self.epochs[e].forgotten
+            || self.epochs[e].stopped
         {
             return Outcome::Refused;
         }
@@ -383,22 +467,30 @@ impl Model {
         true
     }
 
+    fn note_loss(&mut self) {
+        self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+        self.pending_loss_hold = self.cap_origin.is_some();
+    }
+
     fn finish(&mut self, e: EpochId) -> bool {
         let epoch = &mut self.epochs[e];
-        if epoch.phase != Phase::Decided || !epoch.covered() {
+        if epoch.phase != Phase::Decided
+            || (!epoch.losses.is_empty() && !epoch.stopped)
+            || !epoch.covered(self.up)
+        {
             return false;
         }
         epoch.phase = Phase::Recovered;
         epoch.recovered_at = Some(self.clock.now);
-        if epoch.loss_from.is_some() {
-            self.pending_loss_hold = true;
-            self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+        if !epoch.losses.is_empty() {
+            self.note_loss();
         }
         if self.epochs[..self.active()]
             .iter()
             .all(|p| p.forgotten || p.phase == Phase::Recovered)
         {
             self.cap_origin = None;
+            self.rebuild_after = self.clock.now + WINDOW;
             if self.pending_loss_hold {
                 self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
                 self.pending_loss_hold = false;
@@ -419,8 +511,9 @@ impl Model {
         {
             return false;
         }
-        for epoch in &mut self.epochs[from..] {
-            epoch.forgotten = true;
+        for (i, epoch) in self.epochs.iter_mut().enumerate() {
+            epoch.stopped = true;
+            epoch.forgotten |= i >= from;
         }
         let members = self.epochs[self.active()].members.clone();
         self.up = [true; 4];
@@ -428,6 +521,7 @@ impl Model {
         self.ids.clear();
         self.ids_ready = false;
         self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+        self.rebuild_after = self.hold_until;
         self.pending_loss_hold = false;
         self.cap_origin = None;
         self.barrier = None;
@@ -454,10 +548,19 @@ impl Model {
             }
             let limit = match epoch.phase {
                 Phase::Writing => epoch.committed,
-                Phase::Recovered => epoch.retained(),
-                _ => epoch.proven.min(epoch.retained()),
+                Phase::Recovered => epoch.limit(),
+                _ => epoch.proven.min(epoch.limit()),
             };
             for offset in 1..=limit {
+                if epoch.lost(offset) {
+                    if epoch.phase != Phase::Recovered {
+                        return (out, false);
+                    }
+                    if let Some(&last) = epoch.losses.get(&offset) {
+                        out.push(Entry::Loss(epoch.pos(offset), last));
+                    }
+                    continue;
+                }
                 let record = epoch
                     .stores
                     .iter()
@@ -483,8 +586,8 @@ impl Model {
                 out.push(Entry::Data(epoch.pos(offset), record));
             }
             if epoch.phase == Phase::Recovered {
-                if let Some(first) = epoch.loss_from {
-                    out.push(Entry::Loss(epoch.pos(first)));
+                if epoch.losses.contains_key(&(limit + 1)) {
+                    out.push(Entry::Loss(epoch.pos(limit + 1), None));
                 }
             } else if epoch.phase != Phase::Writing {
                 return (out, false);
@@ -499,7 +602,14 @@ impl Model {
         }
         let (entries, complete) = self.read();
         if !complete {
-            return false;
+            if self.clock.now < self.rebuild_after.max(self.hold_until) {
+                return false;
+            }
+            // Only predecessors may have expired during this wait.
+            let active = self.epochs[self.active()].pos(0);
+            self.ids.retain(|_, entry| entry.pos >= active);
+            self.ids_ready = true;
+            return true;
         }
         self.ids.clear();
         for entry in entries {
@@ -529,15 +639,7 @@ impl Model {
                 true
             }
             SampleRelease => {
-                self.sampled = self
-                    .read()
-                    .0
-                    .into_iter()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        Entry::Data(p, _) | Entry::Loss(p) => Some(p),
-                        Entry::Boundary(_) => None,
-                    });
+                self.sampled = self.read().0.iter().rev().find_map(Entry::watermark);
                 self.sampled.is_some()
             }
             StartBarrier => {
@@ -590,10 +692,20 @@ impl Model {
                 true
             }
             Rotate(nodes, r) => r <= nodes.len() && self.rotate(nodes[..r].to_vec()),
+            StopSequencer(e) => {
+                let epoch = &mut self.epochs[e];
+                if epoch.phase == Phase::Writing || epoch.stopped {
+                    return Outcome::Refused;
+                }
+                epoch.stopped = true;
+                true
+            }
             Disaster { forgotten_from } => self.disaster(forgotten_from),
             Rebuild => self.rebuild(),
             Store(e, n) => {
-                if !self.allowed(e) {
+                if !self.allowed(e)
+                    || self.epochs[e].generation != self.epochs[self.active()].generation
+                {
                     return Outcome::Refused;
                 }
                 let epoch = &mut self.epochs[e];
@@ -640,7 +752,7 @@ impl Model {
                 }
                 let store = &mut epoch.stores[i];
                 match event {
-                    Commit(..) if !store.retired && !store.fence => {
+                    Commit(..) if !epoch.stopped && !store.retired && !store.fence => {
                         store.commit = store.commit.max(epoch.committed);
                         true
                     }
@@ -662,18 +774,20 @@ impl Model {
                             return Outcome::Refused;
                         };
                         let limit = epoch.end.unwrap_or(usize::MAX);
-                        epoch.receipts[i] = epoch.receipts[i].max(report.tail.min(limit));
                         epoch.sync_reports[i] = report.tail.min(limit);
                         epoch.proven = epoch.proven.max(store.commit.min(limit));
+                        epoch.verify_seal(i);
                         true
                     }
                     _ => false,
                 }
             }
             SealClean(e) => {
-                !self.epochs[e].forgotten && self.epochs[e].decide(true, false) && self.finish(e)
+                !self.epochs[e].forgotten
+                    && self.epochs[e].decide(true, false, self.up)
+                    && self.finish(e)
             }
-            Decide(e) => !self.epochs[e].forgotten && self.epochs[e].decide(false, false),
+            Decide(e) => !self.epochs[e].forgotten && self.epochs[e].decide(false, false, self.up),
             Repair(e, n) => !self.epochs[e].forgotten && self.epochs[e].repair(n, self.up),
             Recover(e) => !self.epochs[e].forgotten && self.finish(e),
             Abandon {
@@ -692,7 +806,8 @@ impl Model {
                     self.banned[*n as usize] = true;
                 }
                 epoch.end = Some(0);
-                epoch.loss_from = Some(1);
+                epoch.losses.insert(1, None);
+                epoch.stopped = true;
                 epoch.phase = Phase::Decided;
                 self.finish(e)
             }
@@ -702,34 +817,23 @@ impl Model {
                     return Outcome::Refused;
                 }
                 if matches!(epoch.phase, Phase::Decided | Phase::Recovered) {
-                    let repair_from = epoch.repair_from();
                     let is_recovered = epoch.phase == Phase::Recovered;
-                    let missing = (1..=epoch.retained()).find(|&offset| {
-                        !epoch.stores.iter().enumerate().any(|(i, s)| {
-                            self.up[i]
-                                && (!is_recovered
-                                    || offset <= repair_from
-                                    || epoch.receipts[i] >= offset)
-                                && s.durable(offset).is_some()
-                        })
-                    });
-                    let Some(offset) = missing else {
+                    if (is_recovered && !epoch.stopped) || !epoch.declare_missing(self.up) {
                         return Outcome::Refused;
-                    };
-                    epoch.loss_from = Some(offset);
+                    }
                     if is_recovered {
                         let generation = epoch.generation;
                         let num = epoch.number;
                         self.ids.retain(|_, entry| {
                             !(entry.pos.generation == generation
                                 && entry.pos.epoch == num
-                                && entry.pos.offset >= offset)
+                                && epoch.lost(entry.pos.offset))
                         });
-                        self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+                        self.note_loss();
                     }
                     true
                 } else {
-                    epoch.decide(false, true)
+                    epoch.decide(false, true, self.up)
                 }
             }
         }
