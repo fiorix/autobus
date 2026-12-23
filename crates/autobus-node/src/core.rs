@@ -21,6 +21,7 @@ use autobus_core::store::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Reply, Request};
+use autobus_registry::TickTimer;
 use autobus_shard::coordinator::{self, Coordinator};
 use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
@@ -107,9 +108,8 @@ pub struct Core<S, R> {
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
-    // The tick sequence last seen, when it was first seen here, and whether
-    // a tick on that base is already proposed.
-    tick: (u64, MonoTime, bool),
+    // Paces registry time by the local clock. The only voter leads.
+    ticks: TickTimer,
     shutdown: Option<Ticket>,
     full: bool,
     // Whether this start is the first the store has seen.
@@ -146,7 +146,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                 max_cluster_version: config.max_cluster_version,
             }])
         });
-        let tick = (view.tick_seq, now, false);
+        let ticks = TickTimer::new(now, &view);
         Self {
             config,
             store,
@@ -161,7 +161,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             reads: BTreeMap::new(),
             acks: Vec::new(),
             finished: Vec::new(),
-            tick,
+            ticks,
             shutdown: None,
             full,
             first_boot,
@@ -221,9 +221,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     /// When [`poll`](Self::poll) next has something to do without news from
     /// the registry or the store.
     pub fn next_deadline(&self) -> Option<MonoTime> {
-        let tick_interval = Duration::from_millis(self.view.cluster.settings.tick_interval_ms);
-        let tick =
-            (self.status == Status::Running && !self.tick.2).then(|| self.tick.1 + tick_interval);
+        let tick = (self.status == Status::Running).then(|| self.ticks.deadline(true));
         let machines = self.process.iter().flat_map(|process| {
             process
                 .sequencers
@@ -380,9 +378,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     fn on_registry(&mut self, event: RegistryEvent) {
         match event {
             RegistryEvent::Applied { view, .. } => {
-                if view.tick_seq != self.tick.0 {
-                    self.tick = (view.tick_seq, self.now, false);
-                }
+                self.ticks.observe(self.now, &view);
                 self.view = view;
                 self.show_view();
             }
@@ -692,16 +688,12 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             self.route_coordinator(recovery);
         }
         // Registry time advances by what passed here since the last tick
-        // applied. One tick per base: the registry accepts no more.
-        let (seq, since, proposed) = self.tick;
-        let elapsed = now.saturating_since(since);
-        let interval = Duration::from_millis(self.view.cluster.settings.tick_interval_ms);
-        if self.status == Status::Running && !proposed && elapsed >= interval {
-            self.tick.2 = true;
-            self.work.push_back(Work::Propose(vec![Command::Tick {
-                base_seq: seq,
-                delta_ms: elapsed.as_millis() as u64,
-            }]));
+        // applied. A tick that was lost is proposed again after a pause,
+        // so the clock cannot stop on one refused submission.
+        if self.status == Status::Running
+            && let Some(tick) = self.ticks.poll(now, true)
+        {
+            self.work.push_back(Work::Propose(vec![tick]));
         }
         let due: Vec<ReadId> = self
             .reads
