@@ -95,7 +95,10 @@ pub enum Output {
 /// What the sequencer knows of message IDs from before its epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdReadiness {
-    /// Nothing came before: the table is complete as it stands.
+    /// Nothing came before: the table is complete as it stands. This is
+    /// honoured only when the shard's history holds no other epoch. With
+    /// any predecessor in it the table counts as incomplete, whatever the
+    /// caller believes.
     Ready,
     /// Earlier epochs may hold IDs still inside their window. Until they
     /// are loaded with [`Sequencer::load_ids`], publishes with a message ID
@@ -154,8 +157,10 @@ struct MemberState {
     lag_since: Option<MonoTime>,
     // When to repeat a store after a lag reply.
     retry_at: Option<MonoTime>,
-    // The member could not reserve space for a capped write.
-    stalled: bool,
+    // The member could not reserve space for a capped write: the highest
+    // offset sent to it when it said so. Nothing past a blocked store is
+    // issued until the member reports holding it.
+    blocked: Option<Offset>,
     // The member said it will not store for this epoch.
     refused: bool,
 }
@@ -189,9 +194,10 @@ pub struct Sequencer {
     // Whether the table holds every ID of earlier epochs that could still
     // be inside its window.
     ids_complete: bool,
-    // When this sequencer first saw every earlier epoch recovered. The wait
-    // for an incomplete table starts here, not when the sequencer started:
-    // a record recovery accepts later would otherwise escape it.
+    // When the wait for an incomplete table started: when this sequencer
+    // first saw every earlier epoch recovered, or a loss declared after
+    // that. It is not when the sequencer started: a record that recovery
+    // accepts later would otherwise escape the wait.
     recovered_at: Option<MonoTime>,
     // The registry hold currently honoured, by the slot that started it,
     // and when it ends on the local clock.
@@ -224,6 +230,12 @@ impl Sequencer {
                 replica: *replica,
             })
             .collect();
+        // The table is complete from the start only if nothing came before.
+        // A predecessor may hold IDs still inside their window, recovered
+        // or not.
+        let alone = view
+            .shard(epoch.key.shard)
+            .is_some_and(|shard| shard.epochs.iter().all(|other| other.key == epoch.key));
         let mut sequencer = Self {
             key: epoch.key,
             me,
@@ -239,7 +251,7 @@ impl Sequencer {
             admitted_bytes: 0,
             last_timestamp_ms: 0,
             ids: BTreeMap::new(),
-            ids_complete: id_readiness == IdReadiness::Ready,
+            ids_complete: alone && id_readiness == IdReadiness::Ready,
             recovered_at: None,
             id_hold: None,
             required_slot: epoch.created,
@@ -291,22 +303,25 @@ impl Sequencer {
             return false;
         }
         let mut loaded: BTreeMap<(QueueName, Bytes), IdEntry> = BTreeMap::new();
+        let mut new = 0;
         for (queue, msg_id, position, window_ms) in ids {
+            let key = (queue, msg_id);
+            // History can hold far more than the table may. Stop at the
+            // first ID that does not fit rather than collect them all.
+            if !self.ids.contains_key(&key) && !loaded.contains_key(&key) {
+                new += 1;
+                if self.ids.len() + new > self.limits.max_ids {
+                    return false;
+                }
+            }
             loaded.insert(
-                (queue, msg_id),
+                key,
                 IdEntry {
                     position,
                     state: IdState::Committed { at: now },
                     window: Duration::from_millis(window_ms),
                 },
             );
-        }
-        let new = loaded
-            .keys()
-            .filter(|key| !self.ids.contains_key(*key))
-            .count();
-        if self.ids.len() + new > self.limits.max_ids {
-            return false;
         }
         for (key, entry) in loaded {
             // What this epoch appended or has in flight is newer than
@@ -346,6 +361,12 @@ impl Sequencer {
         {
             let until = now + Duration::from_millis(hold.window_ms);
             self.id_hold = Some((hold.since, until));
+            // A loss was declared after recovery. What an incomplete table
+            // does not know is uncertain again from here, for the longest
+            // window of the shard and not only for the hold's own.
+            if !self.ids_complete && self.recovered_at.is_some() {
+                self.recovered_at = Some(now);
+            }
         }
     }
 
@@ -462,7 +483,11 @@ impl Sequencer {
         }
         // A member that could not reserve space pauses the whole shard: no
         // position is issued past a blocked store.
-        if self.progress.iter().any(|progress| progress.stalled) {
+        if self
+            .progress
+            .iter()
+            .any(|progress| progress.blocked.is_some())
+        {
             return Err(Err(PublishError::WriteCapReached));
         }
         let Some(offset) = self.next_offset() else {
@@ -578,11 +603,16 @@ impl Sequencer {
                 }
                 progress.tail = tail;
                 progress.lag_since = None;
-                progress.stalled = false;
+                // An earlier store answered late says nothing about the
+                // blocked one: only holding it lifts the pause.
+                if progress.blocked.is_some_and(|through| tail >= through) {
+                    progress.blocked = None;
+                }
                 if progress.resend_from.is_some_and(|from| tail > from) {
                     progress.resend_from = Some(tail);
                 }
-                if tail >= progress.sent {
+                let caught_up = tail >= progress.sent;
+                if caught_up {
                     // Nothing is outstanding: no retry or timeout is owed.
                     progress.resend_from = None;
                     progress.retry_at = None;
@@ -591,6 +621,12 @@ impl Sequencer {
                     progress.awaiting_since = Some(now);
                 }
                 self.advance_commit(now, out);
+                if caught_up {
+                    // Records admitted while a retry was owed were left
+                    // for it to carry. The retry is cancelled, so they go
+                    // now: otherwise nothing would ever send them.
+                    self.send_from(now, index, out);
+                }
             }
             StoreAnswer::Lag(lag) => {
                 let active = self.state == State::Active;
@@ -605,12 +641,15 @@ impl Sequencer {
                     // A paused shard is not a failing member: this spends
                     // no budget and asks for no reseat.
                     Lag::RecoveryStalled => {
-                        progress.stalled = true;
+                        progress.blocked = Some(progress.sent);
                         progress.lag_since = None;
                         STALLED_RETRY
                     }
+                    // The budget runs whether or not the member was paused
+                    // before: a member that only ever answers busy must not
+                    // hide behind an old pause.
                     Lag::Behind { .. } | Lag::Busy => {
-                        if active && !progress.stalled {
+                        if active {
                             progress.lag_since.get_or_insert(now);
                         }
                         LAG_RETRY
@@ -1308,13 +1347,18 @@ mod tests {
         // Members must have applied the decision before they store.
         assert_eq!(store.required_slot, Slot(12));
 
-        // Recovered: IDs are admitted.
+        // Recovered. The caller said nothing came before, and the history
+        // says otherwise: IDs still wait until the table is loaded.
         out.clear();
         seq.on_view(
             at(2),
             successor_view(Phase::Recovered, 13, |_| {}),
             &mut out,
         );
+        seq.publish(at(2), WALL, 5, message("orders", Some("m1")), &mut out);
+        assert_eq!(acks(&out), [(5, Err(PublishError::IdNotReady))]);
+        out.clear();
+        assert!(seq.load_ids(std::iter::empty(), at(2)));
         seq.publish(at(2), WALL, 4, message("orders", Some("m1")), &mut out);
         assert_eq!(stores(&out), [(1, vec![2], 0)]);
     }
@@ -1879,7 +1923,10 @@ mod tests {
         let mut seq = Sequencer::new(&epoch, me(), view, limits, IdReadiness::Incomplete, at(0));
         let position =
             |at: u64| Position::new(generation(), key(0, 1).epoch, offset(at)).expect("position");
-        let ids = (1..=3).map(|n| {
+        // History can be far larger than the table. Loading stops at the
+        // first ID that does not fit and asks for no more.
+        let ids = (1..).map(|n| {
+            assert!(n <= 3, "asked for an ID past the one that did not fit");
             (
                 queue("orders"),
                 Bytes::from(format!("id{n}")),
@@ -1945,15 +1992,35 @@ mod tests {
         let mut out = Vec::new();
         seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
         assert_eq!(required_slots(&out), [12]);
-        // Recovery at slot 13 lifts the hold on message IDs. A record
-        // admitted on that must not be stored by a member still at 12.
+        // Recovery at slot 13 lifts the hold on message IDs, and the table
+        // is loaded with what recovery accepted: "m" was in the uncertain
+        // suffix of epoch 1.
         out.clear();
         seq.on_view(
             at(1),
             successor_view(Phase::Recovered, 13, |_| {}),
             &mut out,
         );
+        let kept = Position::new(generation(), key(0, 1).epoch, offset(3)).expect("position");
+        let history = [(queue("orders"), Bytes::from_static(b"m"), kept, 120_000)];
+        assert!(seq.load_ids(history, at(1)));
+        // A retry of "m" is told where it is and nothing is appended.
         seq.publish(at(2), WALL, 2, message("orders", Some("m")), &mut out);
+        assert_eq!(
+            out,
+            [Output::Ack {
+                token: 2,
+                result: Ok(PublishAck {
+                    shard: key(0, 2).shard,
+                    position: kept,
+                    duplicate: true,
+                }),
+            }]
+        );
+        // A new ID is admitted on that view. Its record must not be stored
+        // by a member still at 12.
+        out.clear();
+        seq.publish(at(2), WALL, 3, message("orders", Some("n")), &mut out);
         assert_eq!(required_slots(&out), [13]);
         // A resend carries the high-water mark too.
         out.clear();
@@ -2145,5 +2212,124 @@ mod tests {
         assert!(seq.is_active());
         stored(&mut seq, at(1), 1, 1, &mut out);
         assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+    }
+
+    #[test]
+    fn records_held_back_for_a_retry_are_sent_when_the_retry_is_cancelled() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        for token in 1..=3 {
+            seq.publish(at(0), WALL, token, message("orders", None), &mut out);
+        }
+        // The member was busy for the second store, took the first, and is
+        // sent the rest again.
+        answer(&mut seq, at(1), 1, StoreAnswer::Lag(Lag::Busy), &mut out);
+        stored(&mut seq, at(2), 1, 1, &mut out);
+        out.clear();
+        seq.on_timeout(at(51), &mut out);
+        assert_eq!(stores(&out), [(1, vec![2, 3], 1)]);
+        // Its busy answer to the third store arrives late and a retry is
+        // owed again. A record admitted now is left for that retry.
+        out.clear();
+        answer(&mut seq, at(52), 1, StoreAnswer::Lag(Lag::Busy), &mut out);
+        seq.publish(at(53), WALL, 4, message("orders", None), &mut out);
+        assert!(stores(&out).is_empty());
+        // The refill is stored, which cancels the retry. The fourth record
+        // goes at once: no later publish and no timer would send it.
+        out.clear();
+        stored(&mut seq, at(54), 1, 3, &mut out);
+        assert_eq!(stores(&out), [(1, vec![4], 3)]);
+        // And it is timed like any other store.
+        assert!(seq.next_deadline().is_some_and(|due| due > at(54)));
+    }
+
+    #[test]
+    fn a_late_reply_to_an_earlier_store_does_not_lift_a_pause() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        seq.publish(at(0), WALL, 2, message("orders", None), &mut out);
+        // The member cannot reserve space for the second record. Its
+        // answer to the first arrives after that.
+        answer(
+            &mut seq,
+            at(1),
+            1,
+            StoreAnswer::Lag(Lag::RecoveryStalled),
+            &mut out,
+        );
+        stored(&mut seq, at(2), 1, 1, &mut out);
+        out.clear();
+        seq.publish(at(3), WALL, 3, message("orders", None), &mut out);
+        assert_eq!(acks(&out), [(3, Err(PublishError::WriteCapReached))]);
+        // Only holding the blocked record lifts the pause.
+        out.clear();
+        seq.on_timeout(at(501), &mut out);
+        stored(&mut seq, at(502), 1, 2, &mut out);
+        out.clear();
+        seq.publish(at(503), WALL, 4, message("orders", None), &mut out);
+        assert_eq!(stores(&out), [(1, vec![3], 2)]);
+    }
+
+    #[test]
+    fn busy_answers_after_a_pause_spend_the_lag_budget() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        stored(&mut seq, at(1), 1, 1, &mut out);
+        stored(&mut seq, at(1), 2, 1, &mut out);
+        answer(
+            &mut seq,
+            at(1),
+            3,
+            StoreAnswer::Lag(Lag::RecoveryStalled),
+            &mut out,
+        );
+        // From here the member only ever answers busy. The pause it once
+        // reported does not shelter it: the budget runs and a reseat is
+        // asked for.
+        let budget = open_view(3).cluster.settings.lag_reply_budget_ms;
+        let mut ms = 501;
+        while ms <= 501 + budget + 100 {
+            seq.on_timeout(at(ms), &mut out);
+            answer(&mut seq, at(ms), 3, StoreAnswer::Lag(Lag::Busy), &mut out);
+            ms += 50;
+        }
+        assert_eq!(reseats(&out).first(), Some(&(vec![3], 0)));
+    }
+
+    #[test]
+    fn a_loss_declared_after_recovery_restarts_the_wait_of_an_incomplete_table() {
+        // Every earlier epoch is recovered when the sequencer starts, and
+        // its table is incomplete: IDs wait 120 s from then.
+        let mut seq = successor(
+            successor_view(Phase::Recovered, 13, |_| {}),
+            IdReadiness::Incomplete,
+        );
+        let mut out = Vec::new();
+        // At 115 s a loss is declared in an epoch with a 10 s window.
+        let hold = |shard: &mut autobus_core::registry::ShardView| {
+            shard.id_hold = Some(IdHold {
+                since: Slot(14),
+                base_ms: None,
+                window_ms: 10_000,
+            });
+        };
+        seq.on_view(
+            at(115_000),
+            successor_view(Phase::Recovered, 14, hold),
+            &mut out,
+        );
+        // Both the first wait and the hold are over at 125 s. What the
+        // table does not know became uncertain again at 115 s, so the
+        // longest window of the shard runs from there.
+        for ms in [126_000, 234_999] {
+            out.clear();
+            seq.publish(at(ms), WALL, 1, message("orders", Some("m")), &mut out);
+            assert_eq!(acks(&out), [(1, Err(PublishError::IdNotReady))], "at {ms}");
+        }
+        out.clear();
+        seq.publish(at(235_000), WALL, 2, message("orders", Some("m")), &mut out);
+        assert_eq!(stores(&out).len(), 1);
     }
 }
