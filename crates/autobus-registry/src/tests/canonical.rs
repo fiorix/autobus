@@ -5,8 +5,10 @@ use std::sync::Arc;
 use autobus_core::id::{ShardId, TokenId};
 use autobus_core::registry::{Applied, Changed, Command, ExpectedState, Phase, StopEvidence};
 
+use sha2::{Digest, Sha256};
+
 use super::*;
-use crate::SnapshotError;
+use crate::{Settled, SnapshotError};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -269,8 +271,7 @@ fn the_order_of_evidence_lists_changes_nothing() {
             _ => {}
         });
         assert_eq!(shuffled, outcomes, "seed {seed}");
-        assert_eq!(other.registry.snapshot(), rig.registry.snapshot());
-        assert_eq!(other.registry.digest(), rig.registry.digest());
+        assert_eq!(effects(&other.registry), effects(&rig.registry));
     }
 }
 
@@ -320,13 +321,13 @@ fn a_forced_end_is_the_same_request_in_any_order() {
         force(&rig, &members[2..], &members[..2]),
     ] {
         let apply = |registry: &mut Registry, command: &Command| {
+            let slot = registry.next_slot();
             let proposal = Proposal {
                 version: 1,
-                id: ID,
+                id: ProposalId { seq: slot.0, ..ID },
                 from,
                 commands: vec![command.clone()],
             };
-            let slot = registry.next_slot();
             registry.apply(slot, &proposal).expect("next").outcomes
         };
         let mut first = rig.registry.clone();
@@ -342,7 +343,7 @@ fn a_forced_end_is_the_same_request_in_any_order() {
             }
             let mut other = rig.registry.clone();
             assert_eq!(apply(&mut other, &shuffled), applied);
-            assert_eq!(other.snapshot(), first.snapshot(), "seed {seed}");
+            assert_eq!(effects(&other), effects(&first), "seed {seed}");
             // And it is recognized as the retry that it is.
             assert_eq!(apply(&mut first.clone(), &shuffled), applied);
         }
@@ -367,14 +368,45 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     000000010000000100000000000000000000000000000000000000000100000001000000000000000100\
     000001010101010101010101010101010101010101010101010101010101010101011300000068747470\
     733a2f2f6e6f64652d312e74657374000301000000000101010000000000000000010000000000000001\
-    0000000000000005000000302e312e30010000000000000002000000000000000200000001000000adad\
-    adadadadadadadadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000100\
-    000001010000000100000011111111111111111111111111111111000000000100000011111111111111\
-    111111111111111111010000000000000001000000000000000100000011111111111111111111111111\
-    1111110100000000000000010000000000000000000000000000000000c0d40100000000000100000000\
+    0000000000000005000000302e312e300100000000000000000000000200000000000000020000000100\
+    0000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad0700000000000000\
+    000001000000010100000001000000111111111111111111111111111111110000000001000000111111\
+    111111111111111111111111110100000000000000010000000000000001000000111111111111111111\
+    111111111111110100000000000000010000000000000000000000000000000000c0d401000000000001\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    0000000000000000";
-const SNAPSHOT_DIGEST: &str = "b13f74c3140edbc72450adade4a6bcab486812e9e6a9afa81788e22e34a585e4";
+    000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "65a12b92480baefee40ab0e2462504d3f800acf10a836295f77843b8e38fee9c";
+
+#[test]
+fn a_fixed_record_has_fixed_bytes() {
+    // As above, the bytes were derived by hand.
+    let mut rig = Rig::new(1, 1, 1);
+    rig.tick(10).expect("ticks");
+    let proposal = Proposal {
+        version: 1,
+        id: ProposalId { seq: 2, ..ID },
+        from: Some(Incarnation {
+            generation: GENERATION,
+            node: NodeId(1),
+            boot_slot: Slot(1),
+        }),
+        commands: vec![Command::Tick {
+            base_seq: 0,
+            delta_ms: 10,
+        }],
+    };
+    let sha256: [u8; 32] = Sha256::digest(proposal.to_bytes()).into();
+    let name = "01000000".to_owned() + "0200000000000000";
+    // One outcome: accepted, a tick, the time and its count.
+    let outcome = "0200000000000000".to_owned()
+        + "01000000"
+        + "00"
+        + "01"
+        + "0a00000000000000"
+        + "0100000000000000";
+    let record = &rig.registry.state().expect("a cluster").nodes[&NodeId(1)].record;
+    assert_eq!(hex(&record.to_bytes()), name + &hex(&sha256) + &outcome);
+}
 
 #[test]
 fn a_fixed_trace_has_a_fixed_digest() {
@@ -389,7 +421,7 @@ fn a_fixed_trace_has_a_fixed_digest() {
 const TRACE_DIGESTS: [&str; 3] = [
     "5bbba4207ea9371855af6cd40c340ebe32f126d0be1ec8c17b9e82d44f620af0",
     "65826cf33a25a34b74f84e908875ffffeca21edd2173aa63ede0085ace639379",
-    "86bc25a6ecfc60b6246cfaf7c265c0fbaafc43b2ff679ad816192ca76084bb68",
+    "dafc797892aeb00881823d864ff99e17ffae9d52e7a26b8247da96b6aa604f54",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -461,6 +493,19 @@ fn boot_of(state: &mut crate::state::State) -> &mut crate::state::Boot {
     node_of(state).boot.as_mut().expect("booted")
 }
 
+/// Lets the first node have proposed something that `slot` holds.
+fn record_in(state: &mut crate::state::State, slot: Slot) {
+    let proposal = Proposal {
+        version: 1,
+        id: ProposalId { seq: 20, ..ID },
+        from: None,
+        commands: Vec::new(),
+    };
+    let outcomes = Vec::new();
+    let settled = Settled { slot, outcomes };
+    node_of(state).record.settle(&proposal, settled);
+}
+
 fn change_of(state: &mut crate::state::State) -> &mut crate::voters::Change {
     state.cluster.change.as_mut().expect("recorded")
 }
@@ -472,7 +517,7 @@ fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 27] = [
+    let edits: [Edit; 30] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
@@ -502,6 +547,9 @@ fn impossible_states_are_refused() {
         // It has begun by now, so nothing is left to wait for.
         |s| change_of(s).effective = Some(Slot(1)),
         |s| change_of(s).voters.clear(),
+        |s| record_in(s, Slot(1_000)),
+        |s| record_in(s, Slot(0)),
+        |s| node_of(s).boot = None,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

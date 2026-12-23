@@ -2,10 +2,13 @@
 //!
 //! A node that has no vote hands its proposals to one that has. A booting
 //! voter does so with its boot, because only somebody else can find out
-//! whether the process that it replaces still runs. The outcome is read from
-//! the log by the node that asked, never from the answer.
+//! whether the process that it replaces still runs. The node that asked reads
+//! the outcome from the log, or from the state after a snapshot, and never
+//! from the answer. A proposal can reach the log through several voters, and
+//! apply sees to it that only the first copy acts.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::Duration;
 
 use autobus_core::id::{NodeId, Slot};
@@ -20,8 +23,8 @@ use sha2::{Digest, Sha256};
 const RETRY: Duration = Duration::from_secs(1);
 /// Proposals of other nodes that may wait here at once.
 const MAX_CARRIED: usize = 256;
-/// Decided proposals that are remembered, in case the answer got lost.
-const DECIDED_KEPT: usize = 256;
+/// Processes that were refused, of nodes that have not booted since.
+const MAX_REFUSED: usize = 256;
 
 /// The proposals of this node that other voters put to consensus for it.
 #[derive(Debug, Default)]
@@ -34,8 +37,8 @@ struct Errand {
     round: VecDeque<NodeId>,
     /// Everyone who was asked and may have proposed it.
     asked: Vec<NodeId>,
-    /// How often it was sent and nobody refused it for that.
-    pending: u32,
+    /// How many copies were sent.
+    copies: u32,
     /// When the next voter is asked, or `None` once one has decided it.
     next: Option<MonoTime>,
 }
@@ -46,9 +49,9 @@ pub(crate) enum Verdict {
     /// It is in the log, which this node has yet to read that far.
     Decided,
     /// The process that the booting one replaces still runs, and nobody
-    /// proposed this.
+    /// proposes this any more.
     Running { boot: Slot },
-    /// The same, but somebody else may have proposed this.
+    /// The same, but somebody else may propose this.
     Unclear,
     /// This binary is too old for the cluster.
     TooOld { need: u32 },
@@ -60,7 +63,7 @@ impl Errands {
             payload,
             round: VecDeque::new(),
             asked: Vec::new(),
-            pending: 0,
+            copies: 0,
             next: Some(now),
         };
         self.0.insert(id, errand);
@@ -82,9 +85,11 @@ impl Errands {
         self.0.remove(id);
     }
 
-    /// Forgets all of them.
-    pub fn take(&mut self) -> impl Iterator<Item = ProposalId> + use<> {
-        std::mem::take(&mut self.0).into_keys()
+    /// All of them, with what they say.
+    pub fn all(&self) -> Vec<(ProposalId, Bytes)> {
+        let all = self.0.iter();
+        all.map(|(id, errand)| (*id, errand.payload.clone()))
+            .collect()
     }
 
     pub fn deadline(&self) -> Option<MonoTime> {
@@ -107,7 +112,7 @@ impl Errands {
             }
             while let Some(voter) = errand.round.pop_front() {
                 if send(voter, *id, errand.payload.clone()) {
-                    errand.pending += 1;
+                    errand.copies += 1;
                     if !errand.asked.contains(&voter) {
                         errand.asked.push(voter);
                     }
@@ -135,7 +140,10 @@ impl Errands {
                 errand.next = None;
                 Some(Verdict::Decided)
             }
-            Err(RelayRefusal::Running { boot }) => Some(if errand.pending == 1 {
+            // The voter that says so has turned it down for good. Any other
+            // one can still propose the copy that it was sent, even if it
+            // refused an earlier one.
+            Err(RelayRefusal::Running { boot }) => Some(if errand.copies == 1 {
                 Verdict::Running { boot }
             } else {
                 Verdict::Unclear
@@ -145,7 +153,6 @@ impl Errands {
             // after the last of them there is a pause.
             Err(RelayRefusal::NotVoter | RelayRefusal::Busy | RelayRefusal::WrongSender) => {
                 errand.asked.retain(|asked| *asked != voter);
-                errand.pending -= 1;
                 if !errand.round.is_empty() {
                     errand.next = Some(now);
                 }
@@ -156,34 +163,47 @@ impl Errands {
     }
 }
 
-/// The proposals of other nodes that this voter puts to consensus.
+/// Who handed a proposal over and what they call it. Two nodes can use the
+/// same name, and neither may get in the way of the other.
+pub(crate) type Name = (NodeId, ProposalId);
+
+/// The proposals of other nodes that this voter puts to consensus. It knows
+/// them only while they are on their way. What came of them is in the state.
 #[derive(Debug, Default)]
 pub(crate) struct Carried {
-    all: BTreeMap<ProposalId, Carry>,
-    /// Those that are decided, oldest first.
-    decided: VecDeque<ProposalId>,
+    all: BTreeMap<Name, Carry>,
+    refused: BTreeMap<(NodeId, [u8; 16]), Refusal>,
 }
 
 #[derive(Debug)]
 struct Carry {
+    /// Where the answer goes: the link that it came on last.
     origin: Origin,
     sha256: [u8; 32],
     stage: Stage,
+    /// When it is not waited for any more.
+    until: MonoTime,
 }
 
 #[derive(Debug)]
 enum Stage {
     /// A boot that waits until somebody has tried to reach the process that
-    /// it replaces.
+    /// it replaces, which is `boot` of the same node.
     Held {
         probe: u64,
+        boot: Slot,
         payload: Bytes,
-        until: MonoTime,
     },
-    Proposed {
-        until: MonoTime,
-    },
-    Decided(Slot),
+    Proposed,
+}
+
+/// A process that was told that nobody proposed its boot, and never will:
+/// `boot` of the same node still ran.
+#[derive(Debug)]
+struct Refusal {
+    boot: Slot,
+    /// This and every earlier submission of the process are refused.
+    seq: u64,
 }
 
 /// What to do with a proposal that another node handed over.
@@ -193,7 +213,6 @@ pub(crate) enum Known {
     No,
     /// It is on its way already.
     Pending,
-    Decided(Slot),
     /// The name belongs to a proposal with other content.
     Conflict,
     /// Too many others wait.
@@ -201,135 +220,149 @@ pub(crate) enum Known {
 }
 
 impl Carried {
-    /// Looks up `payload` by its name. If it is on its way, the answer goes
-    /// to `origin` from now on.
+    /// Looks up what the sender of `origin` calls `id`. If it is on its way,
+    /// the answer goes to `origin` from now on. Only call this for what that
+    /// sender may say.
     pub fn look_up(&mut self, origin: Origin, id: &ProposalId, payload: &Bytes) -> Known {
-        let Some(carry) = self.all.get_mut(id) else {
-            let waiting = self.all.len() - self.decided.len();
-            return if waiting < MAX_CARRIED {
-                Known::No
-            } else {
-                Known::Full
-            };
-        };
-        if carry.sha256 != hash(payload) {
-            return Known::Conflict;
-        }
-        carry.origin = origin;
-        match carry.stage {
-            Stage::Decided(slot) => Known::Decided(slot),
-            _ => Known::Pending,
+        let is_full = self.all.len() >= MAX_CARRIED;
+        match self.all.get_mut(&(origin.peer.node, *id)) {
+            Some(carry) if carry.sha256 != hash(payload) => Known::Conflict,
+            Some(carry) => {
+                carry.origin = origin;
+                Known::Pending
+            }
+            None if is_full => Known::Full,
+            None => Known::No,
         }
     }
 
     /// Notes a proposal that is handed to consensus now.
     pub fn propose(&mut self, origin: Origin, id: ProposalId, payload: &Bytes, until: MonoTime) {
-        let carry = Carry {
-            origin,
-            sha256: hash(payload),
-            stage: Stage::Proposed { until },
-        };
-        self.all.insert(id, carry);
+        self.add(origin, id, payload, Stage::Proposed, until);
     }
 
-    /// Notes a boot that waits for the answer to `probe`.
+    /// Notes a boot that waits for the answer to `probe`, which looks for
+    /// the process of `boot`.
     pub fn hold(
         &mut self,
         origin: Origin,
         id: ProposalId,
         payload: Bytes,
-        probe: u64,
+        (probe, boot): (u64, Slot),
+        until: MonoTime,
+    ) {
+        let stage = Stage::Held {
+            probe,
+            boot,
+            payload: payload.clone(),
+        };
+        self.add(origin, id, &payload, stage, until);
+    }
+
+    fn add(
+        &mut self,
+        origin: Origin,
+        id: ProposalId,
+        payload: &Bytes,
+        stage: Stage,
         until: MonoTime,
     ) {
         let carry = Carry {
             origin,
-            sha256: hash(&payload),
-            stage: Stage::Held {
-                probe,
-                payload,
-                until,
-            },
+            sha256: hash(payload),
+            stage,
+            until,
         };
-        self.all.insert(id, carry);
+        self.all.insert((origin.peer.node, id), carry);
     }
 
-    /// The boot that waits for the answer to `probe`.
-    pub fn held(&self, probe: u64) -> Option<(ProposalId, NodeId)> {
-        let held =
-            |carry: &Carry| matches!(carry.stage, Stage::Held { probe: p, .. } if p == probe);
-        let (id, carry) = self.all.iter().find(|(_, carry)| held(carry))?;
-        Some((*id, carry.origin.peer.node))
+    /// The boot that waits for the answer to `probe`, and the one that it
+    /// replaces.
+    pub fn held(&self, probe: u64) -> Option<(Name, Slot)> {
+        self.all.iter().find_map(|(name, carry)| match carry.stage {
+            Stage::Held { probe: p, boot, .. } if p == probe => Some((*name, boot)),
+            _ => None,
+        })
     }
 
     /// Lets a boot go on to consensus, and returns what to propose.
-    pub fn release(&mut self, id: &ProposalId, until: MonoTime) -> Option<Bytes> {
-        let carry = self.all.get_mut(id)?;
-        let Stage::Held { payload, .. } = &mut carry.stage else {
-            return None;
-        };
-        let payload = std::mem::take(payload);
-        carry.stage = Stage::Proposed { until };
-        Some(payload)
+    pub fn release(&mut self, name: &Name, until: MonoTime) -> Option<Bytes> {
+        let carry = self.all.get_mut(name)?;
+        match std::mem::replace(&mut carry.stage, Stage::Proposed) {
+            Stage::Held { payload, .. } => {
+                carry.until = until;
+                Some(payload)
+            }
+            Stage::Proposed => None,
+        }
     }
 
-    /// Notes that `slot` holds `payload` under the name `id`. The first slot
-    /// counts, whoever proposed it. Returns where the answer goes, if this
-    /// is what another node asked for.
-    pub fn decide(&mut self, id: &ProposalId, payload: &Bytes, slot: Slot) -> Option<Origin> {
-        let carry = self.all.get_mut(id)?;
-        if matches!(carry.stage, Stage::Decided(_)) || carry.sha256 != hash(payload) {
-            return None;
-        }
-        carry.stage = Stage::Decided(slot);
-        let origin = carry.origin;
-        self.decided.push_back(*id);
-        if self.decided.len() > DECIDED_KEPT
-            && let Some(oldest) = self.decided.pop_front()
-        {
-            self.all.remove(&oldest);
-        }
-        Some(origin)
+    /// Notes that `payload` is decided, whoever proposed it. Returns where
+    /// the answer goes, if this is what another node asked for.
+    pub fn settle(&mut self, name: &Name, payload: &Bytes) -> Option<Origin> {
+        let is_it = self.all.get(name)?.sha256 == hash(payload);
+        is_it.then(|| self.forget(name))?
     }
 
-    /// Forgets a proposal that is not decided. Returns where the answer
-    /// goes.
-    pub fn forget(&mut self, id: &ProposalId) -> Option<Origin> {
-        let decided = |carry: &Carry| matches!(carry.stage, Stage::Decided(_));
-        if self.all.get(id).is_none_or(decided) {
-            return None;
+    /// Forgets a proposal. Returns where the answer goes.
+    pub fn forget(&mut self, name: &Name) -> Option<Origin> {
+        self.all.remove(name).map(|carry| carry.origin)
+    }
+
+    /// Turns down a boot because `boot` of the same node still runs, for
+    /// good: a copy that comes later finds this. Returns whether there is
+    /// room to remember it. `current` tells the boot of a node, because once
+    /// `boot` is replaced nothing that expects it can apply.
+    pub fn refuse(
+        &mut self,
+        (node, id): &Name,
+        boot: Slot,
+        current: impl Fn(NodeId) -> Option<Slot>,
+    ) -> bool {
+        let process = (*node, id.process);
+        if self.refused.len() >= MAX_REFUSED && !self.refused.contains_key(&process) {
+            self.refused
+                .retain(|(node, _), refusal| current(*node) == Some(refusal.boot));
         }
-        self.all.remove(id).map(|carry| carry.origin)
+        let has_room = self.refused.len() < MAX_REFUSED;
+        match self.refused.entry(process) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.seq = known.seq.max(id.seq);
+                known.boot = boot;
+                true
+            }
+            Entry::Vacant(free) => {
+                if has_room {
+                    free.insert(Refusal { boot, seq: id.seq });
+                }
+                has_room
+            }
+        }
+    }
+
+    /// Whether a boot that replaces `boot` was turned down for good.
+    pub fn is_refused(&self, (node, id): &Name, boot: Slot) -> bool {
+        let refusal = self.refused.get(&(*node, id.process));
+        refusal.is_some_and(|refusal| refusal.boot == boot && id.seq <= refusal.seq)
     }
 
     pub fn deadline(&self) -> Option<MonoTime> {
-        self.all.values().filter_map(Carry::until).min()
+        self.all.values().map(|carry| carry.until).min()
     }
 
     /// Boots that waited long enough for an answer.
-    pub fn overdue(&self, now: MonoTime) -> Vec<ProposalId> {
-        let overdue = |carry: &Carry| match carry.stage {
-            Stage::Held { until, .. } => until <= now,
-            _ => false,
-        };
+    pub fn overdue(&self, now: MonoTime) -> Vec<Name> {
+        let overdue =
+            |carry: &Carry| carry.until <= now && matches!(carry.stage, Stage::Held { .. });
         let all = self.all.iter().filter(|(_, carry)| overdue(carry));
-        all.map(|(id, _)| *id).collect()
+        all.map(|(name, _)| *name).collect()
     }
 
     /// Forgets what was not decided in time. Nobody waits for it any more.
     pub fn expire(&mut self, now: MonoTime) {
-        self.all.retain(|_, carry| match carry.stage {
-            Stage::Proposed { until } => until > now,
-            _ => true,
-        });
-    }
-}
-
-impl Carry {
-    fn until(&self) -> Option<MonoTime> {
-        match self.stage {
-            Stage::Held { until, .. } | Stage::Proposed { until } => Some(until),
-            Stage::Decided(_) => None,
-        }
+        self.all
+            .retain(|_, carry| carry.until > now || matches!(carry.stage, Stage::Held { .. }));
     }
 }
 
@@ -346,10 +379,11 @@ pub(crate) fn check_sender(
     view: &RegistryView,
 ) -> Result<(), RelayRefusal> {
     let speaks = match (proposal.from, proposal.commands.as_slice()) {
-        (Some(from), _) => {
+        (Some(from), commands) => {
             Some(from.generation) == view.active_generation()
                 && from.node == peer.node
                 && Some(from.boot_slot) == peer.boot
+                && !commands.iter().any(|c| matches!(c, Command::Boot { .. }))
         }
         // A process that has no boot yet may ask for its own and for
         // nothing else.

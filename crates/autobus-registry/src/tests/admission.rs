@@ -100,9 +100,9 @@ fn a_token_is_created_once_by_an_admin() {
     // A retry extends nothing, and gives no use back.
     rig.elapse(300);
     rig.run(admit(2, Roles::STORAGE)).expect("admitted");
-    let before = rig.registry.state().cloned();
+    let before = rig.state_bytes();
     assert_eq!(rig.run(good.clone()), Ok(Applied::TokenCreate));
-    assert_eq!(rig.registry.state().cloned(), before);
+    assert_eq!(rig.state_bytes(), before);
     let mut others = vec![
         token(5_001, 2, Roles::STORAGE),
         token(5_000, 1, Roles::STORAGE),
@@ -186,10 +186,10 @@ fn a_key_that_asks_again_is_the_same_node() {
         *token = TokenId([0; 16]);
         url.clear();
     }
-    let before = rig.registry.state().cloned();
+    let before = rig.state_bytes();
     for command in [admit(2, Roles::ALL), otherwise] {
         assert_eq!(rig.run(command), identity(2));
-        assert_eq!(rig.registry.state().cloned(), before);
+        assert_eq!(rig.state_bytes(), before);
     }
     rig.elapse(5_000);
     assert_eq!(rig.run(admit(2, Roles::ALL)), identity(2), "expired");
@@ -256,11 +256,11 @@ fn an_admission_has_bounds() {
             from: Some(rig.incarnation(1)),
             commands: vec![admit(2, Roles::ALL)],
         };
-        let before = registry.snapshot().split_off(20);
+        let before = effects(&registry);
         let entry = registry.apply(registry.next_slot(), &proposal);
         let outcomes = entry.expect("next").outcomes;
         assert_eq!(outcomes, [Err(Rejected::Exhausted)]);
-        assert_eq!(registry.snapshot().split_off(20), before);
+        assert_eq!(effects(&registry), before);
     }
 }
 

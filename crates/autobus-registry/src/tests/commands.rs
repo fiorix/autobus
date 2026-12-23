@@ -9,7 +9,7 @@ use autobus_core::registry::{
 };
 
 use super::*;
-use crate::{ApplyError, SCHEMA_VERSION, SnapshotError};
+use crate::{ApplyError, SCHEMA_VERSION, SlotEntries, SnapshotError};
 
 fn proposal(from: Option<Incarnation>, command: Command) -> Proposal {
     Proposal {
@@ -24,6 +24,14 @@ fn single(registry: &mut Registry, command: Command) -> Outcome {
     let slot = registry.next_slot();
     let entry = registry.apply(slot, &proposal(None, command));
     entry.expect("next slot").outcomes.remove(0)
+}
+
+/// The outcomes of a slot in which every proposal has one command.
+fn outcomes(entries: SlotEntries) -> Vec<Outcome> {
+    let settled = entries.settled.into_iter();
+    settled
+        .flat_map(|settled| settled.expect("a new name").outcomes)
+        .collect()
 }
 
 #[test]
@@ -201,58 +209,62 @@ fn boot_is_conditional_and_an_exact_replay_changes_nothing() {
 
 #[test]
 fn two_boots_in_one_slot_cannot_both_succeed() {
-    // Neither in one proposal nor in two proposals of one slot, whatever
-    // the second one expects.
-    for separate in [false, true] {
-        for guess_the_slot in [false, true] {
-            let mut rig = Rig::new(1, 1, 1);
-            let slot = rig.registry.next_slot();
-            let first = rig.boot_command(1);
-            let mut second = first.clone();
-            if let Command::Boot {
-                nonce,
-                expected_prev,
-                ..
-            } = &mut second
-            {
-                *nonce = [7; 16];
-                if guess_the_slot {
-                    *expected_prev = Some(slot);
-                }
+    // Whatever the second one expects.
+    for guess_the_slot in [false, true] {
+        let mut rig = Rig::new(1, 1, 1);
+        let slot = rig.registry.next_slot();
+        let first = rig.boot_command(1);
+        let mut second = first.clone();
+        if let Command::Boot {
+            nonce,
+            expected_prev,
+            ..
+        } = &mut second
+        {
+            *nonce = [7; 16];
+            if guess_the_slot {
+                *expected_prev = Some(slot);
             }
-            let proposals = if separate {
-                vec![proposal(None, first.clone()), proposal(None, second)]
-            } else {
-                vec![Proposal {
-                    version: 1,
-                    id: ID,
-                    from: None,
-                    commands: vec![first.clone(), second],
-                }]
-            };
-            let entries = rig.registry.apply_slot(slot, &proposals).expect("next");
-            let outcomes: Vec<Outcome> = entries.outcomes.into_iter().flatten().collect();
-            assert!(outcomes[0].is_ok());
-            assert_eq!(
-                outcomes[1],
-                Err(Rejected::StaleBoot {
-                    current: Some(slot)
-                })
-            );
-            // An exact replay in the same slot is still the same boot.
-            let mut again = Rig::new(1, 1, 1);
-            let slot = again.registry.next_slot();
-            let twice = Proposal {
-                version: 1,
-                id: ID,
-                from: None,
-                commands: vec![first.clone(), first],
-            };
-            let entry = again.registry.apply(slot, &twice).expect("next");
-            assert!(entry.outcomes[0].is_ok());
-            assert_eq!(entry.outcomes[0], entry.outcomes[1]);
         }
+        // An exact replay in the same slot is still the same boot.
+        let proposals = [first.clone(), second, first].map(|boot| proposal(None, boot));
+        let entries = rig.registry.apply_slot(slot, &proposals).expect("next");
+        let outcomes = outcomes(entries);
+        assert!(outcomes[0].is_ok());
+        let current = Some(slot);
+        assert_eq!(outcomes[1], Err(Rejected::StaleBoot { current }));
+        assert_eq!(outcomes[2], outcomes[0]);
     }
+}
+
+#[test]
+fn a_boot_stands_alone_and_speaks_for_nobody_else() {
+    let mut rig = Rig::new(1, 1, 2);
+    let boots = || [rig.boot_command(1), rig.boot_command(2)];
+    let denied = Err(Rejected::NotPermitted);
+    let [own, other] = boots();
+    let (from, tick) = (rig.incarnation(1), rig.view().tick_seq);
+    let tick = Command::Tick {
+        base_seq: tick,
+        delta_ms: 5,
+    };
+    for boot in [&own, &other] {
+        assert_eq!(rig.apply(Some(from), boot.clone()), denied);
+        let both = vec![tick.clone(), boot.clone()];
+        assert_eq!(
+            rig.entry(None, both).outcomes,
+            [denied.clone(), denied.clone()]
+        );
+    }
+    assert_eq!(
+        rig.entry(None, vec![own.clone(), other.clone()]).outcomes,
+        [denied.clone(), denied.clone()]
+    );
+    // The rest of a proposal has its own sender and its own outcome.
+    let entry = rig.entry(Some(from), vec![other.clone(), tick]);
+    assert_eq!(entry.outcomes[0], denied);
+    assert!(entry.outcomes[1].is_ok());
+    assert!(rig.apply(None, other).is_ok());
 }
 
 #[test]
@@ -658,7 +670,7 @@ fn slots_apply_in_order_and_may_be_empty() {
         Err(ApplyError::OutOfOrder { expected: Slot(0) })
     );
     let entries = registry.apply_slot(Slot(0), &[]).expect("first");
-    assert!(entries.outcomes.is_empty());
+    assert!(entries.settled.is_empty());
     assert_eq!(registry.applied(), Some(Slot(0)));
     assert_eq!(
         registry.apply_slot(Slot(0), &[]),
@@ -724,7 +736,83 @@ fn a_replaced_process_cannot_boot_in_its_own_name() {
     });
     let command = rig.boot_command(1);
     assert_eq!(rig.apply(Some(old), command.clone()), stale);
-    assert!(rig.apply(Some(current), command).is_ok());
+    // Nor can the one that runs, which has a boot already.
+    let denied = Err(Rejected::NotPermitted);
+    assert_eq!(rig.apply(Some(current), command), denied);
+}
+
+#[test]
+fn each_name_of_a_process_is_used_once() {
+    let mut rig = Rig::new(1, 1, 2);
+    let from = [1, 2].map(|node| rig.incarnation(node));
+    let tick = |registry: &Registry| Command::Tick {
+        base_seq: registry.view().expect("a cluster").tick_seq,
+        delta_ms: 1,
+    };
+    let named = |seq, from, command| Proposal {
+        id: ProposalId { seq, ..ID },
+        ..proposal(Some(from), command)
+    };
+    // The names of the rig are below these.
+    let registry = &mut rig.registry;
+    let mut run = |proposal: &Proposal| {
+        let before = effects(registry);
+        let slot = registry.next_slot();
+        let entries = registry.apply_slot(slot, std::slice::from_ref(proposal));
+        let settled = entries.expect("next").settled.remove(0);
+        if settled.as_ref().is_none_or(|settled| settled.slot != slot) {
+            assert_eq!(effects(registry), before);
+        }
+        *registry = Registry::from_snapshot(&registry.snapshot()).expect("own snapshot");
+        (settled, slot, tick(registry))
+    };
+    let mut next = Command::Tick {
+        base_seq: 0,
+        delta_ms: 1,
+    };
+    let (mut first, mut all) = (None, Vec::new());
+    for seq in (100..1_123).rev() {
+        let proposal = named(seq, from[0], next);
+        let (settled, slot, after) = run(&proposal);
+        let settled = settled.expect("a new name");
+        assert_eq!(settled.slot, slot);
+        assert!(settled.outcomes[0].is_ok());
+        first.get_or_insert((proposal.clone(), settled.clone()));
+        all.push((proposal, settled));
+        next = after;
+    }
+    for (proposal, settled) in all.iter().step_by(97) {
+        assert_eq!(run(proposal).0.as_ref(), Some(settled));
+    }
+    let (last, _) = first.expect("one at least");
+    assert_eq!(last.id.seq, 1_122);
+    // Another content under a known name is nobody's.
+    let other = named(500, from[0], next.clone());
+    assert_eq!(run(&other).0, None);
+    // Another sender has names of its own.
+    let other = named(500, from[1], next.clone());
+    let (settled, slot, next) = run(&other);
+    assert_eq!(settled.expect("a new name").slot, slot);
+    // An early name is good for as long as few enough came later, and what
+    // drops out is not used again.
+    assert!(run(&named(99, from[0], next.clone())).0.is_some());
+    assert!(run(&named(98, from[0], next.clone())).0.is_none());
+    let (oldest, _) = all.pop().expect("one at least");
+    assert_eq!(oldest.id.seq, 100);
+    let next = run(&named(1_124, from[0], next)).2;
+    assert_eq!(run(&oldest).0, None);
+    assert!(run(&all.pop().expect("another").0).0.is_some());
+    let far = named(u64::MAX, from[0], next.clone());
+    assert!(run(&far).0.is_some());
+    assert_eq!(run(&last).0, None);
+    // The next process of the node starts over.
+    let boot = proposal(None, rig.boot_command(1));
+    let slot = rig.registry.next_slot();
+    let entry = rig.registry.apply(slot, &boot).expect("next");
+    assert!(entry.outcomes[0].is_ok());
+    let first = named(0, rig.incarnation(1), tick(&rig.registry));
+    let entry = rig.registry.apply(rig.registry.next_slot(), &first);
+    assert!(entry.expect("next").outcomes[0].is_ok());
 }
 
 #[test]
@@ -784,12 +872,18 @@ fn one_slot_advances_time_once() {
     assert!(entry.outcomes[0].is_ok());
     assert_eq!(entry.outcomes[1..], [stale.clone(), stale.clone()]);
     // Neither can another proposal of the same slot.
-    let proposals = [1, 2].map(|base| proposal(Some(from), tick(base)));
     let slot = rig.registry.next_slot();
+    let proposals = [1, 2].map(|base| Proposal {
+        id: ProposalId {
+            seq: slot.0 + base,
+            ..ID
+        },
+        ..proposal(Some(from), tick(base))
+    });
     let entries = rig.registry.apply_slot(slot, &proposals).expect("next");
-    assert!(entries.outcomes[0][0].is_ok());
-    let stale = Err(Rejected::StaleTick { seq: 2 });
-    assert_eq!(entries.outcomes[1][0], stale);
+    let outcomes = outcomes(entries);
+    assert!(outcomes[0].is_ok());
+    assert_eq!(outcomes[1], Err(Rejected::StaleTick { seq: 2 }));
     assert_eq!(rig.view().time_ms, 10);
 }
 

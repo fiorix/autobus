@@ -106,7 +106,8 @@ impl Checkpoint {
 
     pub fn from_bytes(bytes: &Bytes) -> Result<Self, DecodeError> {
         let mut reader = Reader::shared(bytes);
-        let core = Bytes::decode(&mut reader)?;
+        // It is small and outlives the rest, which a slice would keep.
+        let core = Bytes::copy_from_slice(&Bytes::decode(&mut reader)?);
         let records = Vec::decode(&mut reader)?;
         let state = bytes.slice(bytes.len() - reader.remaining()..);
         Ok(Self {
