@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use autobus_core::id::JoinToken;
+use autobus_core::peer::LinkClass;
 use autobus_nats::parse_roles;
 use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
@@ -262,6 +263,22 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             "autobus: this stop leaves the registry without a majority of its voters: \
              nothing can be decided until enough of them run again"
         ),
+        Notice::LinkFailed {
+            node,
+            class,
+            dialed,
+            reason,
+        } => {
+            let class = match class {
+                Some(LinkClass::Control) => "control ",
+                Some(LinkClass::Data) => "data ",
+                Some(LinkClass::Bulk) => "bulk ",
+                None => "",
+            };
+            let way = if dialed { "to" } else { "from" };
+            eprintln!("autobus: no {class}link {way} node {node}: {reason}");
+        }
+        Notice::LinkUp(node) => eprintln!("autobus: linked with node {node} again"),
     };
     match daemon::run(options, signals.received(), notify).await {
         Ok(()) => EXIT_OK,

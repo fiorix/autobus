@@ -19,7 +19,7 @@ use autobus_core::ingress::{
     Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
     ReadRequest, ServerInfo,
 };
-use autobus_core::peer::{PeerId, PeerMessage};
+use autobus_core::peer::{LinkClass, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
     Bootstrap, Genesis, MAX_SHARDS, RegistryClient, RegistryView, Settings,
@@ -71,6 +71,9 @@ const FIRST_REPLICA: ReplicaId = ReplicaId(1);
 const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
 /// How often the daemon looks whether the node still admits clients.
 const READY_LOOK: Duration = Duration::from_millis(50);
+/// How many notices about links wait to be said. They are few: one for a
+/// node that cannot be reached, one when it can again.
+const LINK_NOTICES: usize = 64;
 /// How long the client edge is given to end after it is told to.
 const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 /// How long a failed node waits for its store and registry to close.
@@ -1199,15 +1202,9 @@ pub async fn run(
     }));
     let (dialer, peer, receivers, acceptor) = peer_transport(links);
     wire.bind(peer.clone());
-    let (links, events) = peers::fit(
-        peer.clone(),
-        receivers,
-        inbox,
-        handle.clone(),
-        clock,
-        cluster_id,
-        consensus,
-    );
+    let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
+    let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
+    let (links, events) = peers::fit(peer.clone(), receivers, inbox, desk, clock, link_notices);
     let host = host.with_links(Box::new(links), events);
     let edge = ServerConfig {
         peer: Some(acceptor),
@@ -1241,10 +1238,13 @@ pub async fn run(
     // The node runs until it is asked to stop, stops by itself, or loses
     // its client edge. Whatever is still up is then brought down in order.
     tokio::pin!(shutdown);
-    let ended = tokio::select! {
-        () = &mut shutdown => Ended::Asked,
-        core = &mut running => Ended::Core(core),
-        edge = &mut serving => Ended::Edge(edge),
+    let ended = loop {
+        tokio::select! {
+            () = &mut shutdown => break Ended::Asked,
+            core = &mut running => break Ended::Core(core),
+            edge = &mut serving => break Ended::Edge(edge),
+            Some(notice) = link_noticed.recv() => notify(notice),
+        }
     };
     let (core, edge) = match ended {
         Ended::Asked => {
@@ -1358,13 +1358,29 @@ async fn closed_within(wait: Duration, close: impl FnOnce() + Send + 'static) ->
 }
 
 /// What a running node tells whoever started it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Notice {
     /// The client edge is bound to this address.
     Listening(SocketAddr),
     /// A stop was asked for, and without this node the voters that are
     /// up are no majority.
     StoppingMajority,
+    /// A link could not be made with another node of the cluster. The
+    /// node keeps trying, on every class. It says so once for the other
+    /// node, and again when the reason changes.
+    LinkFailed {
+        /// The other node.
+        node: NodeId,
+        /// The class of the link, where it is known.
+        class: Option<LinkClass>,
+        /// Whether this node dialed, or was dialed.
+        dialed: bool,
+        /// What went wrong.
+        reason: String,
+    },
+    /// Every link that failed with a node of which `LinkFailed` was
+    /// said is up.
+    LinkUp(NodeId),
 }
 
 // Whether the registry is left without a majority of its voters once the

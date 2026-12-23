@@ -90,6 +90,15 @@ start() {
     fail "node $1 did not start serving"
 }
 
+# Waits until node $1 has said $3 in its log, after the first $2 lines.
+says() {
+    for _ in $(seq 1 100); do
+        tail -n "+$(($2 + 1))" "$DIR/run$1.log" | grep -q "$3" && return 0
+        sleep 0.1
+    done
+    fail "node $1 did not say: $3"
+}
+
 # Sends node $1 the signal $2, waits for it and checks that it ended
 # with $3.
 stop() {
@@ -245,8 +254,13 @@ done
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 "
 
 echo "== a node is killed and comes back"
+before=$(wc -l < "$DIR/run1.log")
 stop 3 KILL 137
+# The registry takes the node for up until it boots again. Whoever runs
+# the other nodes is told by them that it cannot be reached.
+says 1 "$before" "link to node 3: "
 start 3
+says 1 "$before" "linked with node 3 again"
 shards_open 1
 # Every record was acknowledged by three nodes and two of them never
 # stopped, so nothing is lost and no gap is reported.
