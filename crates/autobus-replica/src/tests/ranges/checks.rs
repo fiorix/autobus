@@ -1,7 +1,8 @@
 use super::*;
 use autobus_core::codec::Encode;
-use autobus_core::peer::{MAX_CHUNKED, PeerMessage};
-use autobus_core::registry::RepairReceipt;
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
+use autobus_core::peer::{MAX_CHUNKED, MAX_RECORD_BYTES, PeerMessage};
+use autobus_core::registry::{MAX_PAYLOAD, RepairReceipt};
 use autobus_core::store::Startup;
 use autobus_core::wire::RangeReply;
 
@@ -438,41 +439,104 @@ fn page_budgets_saturate_at_the_last_offset_and_the_largest_deadline() {
     assert!(replica.pending.is_empty());
 }
 
+fn page_source(max_payload: u32, records: Vec<Record>) -> Host {
+    let boot = member().replica;
+    let mut initial = view(epoch(), 8);
+    Arc::make_mut(&mut Arc::make_mut(&mut initial).cluster).max_payload = max_payload;
+    let mut host = Host {
+        replica: Replica::new(boot, initial),
+        store: Memory::default()
+            .open(Config {
+                shards: 1,
+                max_payload,
+                buffer_bytes: 16 << 20,
+                tail_bytes: 0,
+                segment_bytes: 16 << 20,
+                partition_bytes: 16 << 20,
+                index_bytes: 64 << 20,
+                allocation_step: 4096,
+                cold_slots: 1,
+                ..Config::default()
+            })
+            .unwrap(),
+        out: Vec::new(),
+        now: NOW,
+    };
+    host.store.submit(StoreOp::BeginBoot(boot), NOW).unwrap();
+    host.drive();
+    let last = records.len() as u64;
+    for record in records {
+        host.send(
+            origin(LinkClass::Data, 1),
+            Request::Store(Store {
+                member: member(),
+                required_slot: Slot(8),
+                committed: Offset::ZERO,
+                records: vec![record],
+            }),
+        );
+        host.drive();
+    }
+    host.flush();
+    let mut epoch = recovered();
+    epoch.decision.as_mut().unwrap().end = offset(last);
+    epoch.committed_prefix = offset(last);
+    epoch.locations[0].range = span(1, last);
+    let mut updated = view(epoch, 11);
+    Arc::make_mut(&mut Arc::make_mut(&mut updated).cluster).max_payload = max_payload;
+    host.replica.on_view(updated);
+    host
+}
+
+#[test]
+fn a_maximum_record_fills_a_queue_or_copy_page_alone() {
+    let queue = QueueName::new(&"q".repeat(QueueName::MAX_BYTES)).unwrap();
+    let record = |n, size| {
+        Record::new(RecordFields {
+            position: Position::new(GENERATION, Epoch::FIRST, offset(n)).unwrap(),
+            queue: queue.clone(),
+            headers: Default::default(),
+            timestamp_ms: n,
+            msg_id: Some(vec![n as u8; MAX_MSG_ID_BYTES].into()),
+            payload: vec![9; size].into(),
+        })
+    };
+    let first = record(1, MAX_PAYLOAD as usize);
+    assert_eq!(first.encoded_len(), MAX_RECORD_BYTES);
+    let next = record(2, 1);
+    let mut host = page_source(MAX_PAYLOAD, vec![first.clone(), next.clone()]);
+    for select in [Select::Queue(queue), Select::Copy] {
+        let call = decided_call(span(1, 2));
+        let mut req = fetch(call);
+        req.select = select;
+        req.max_bytes = u64::MAX;
+        let page = host.page(req.clone()).unwrap();
+        assert_eq!(page.scanned_through, offset(1));
+        assert_eq!(page.items, ReadItems::Records(vec![first.clone()]));
+        let reply = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
+            call,
+            result: Ok(RangeDone::Page(page)),
+        })));
+        assert_eq!(reply.to_bytes().len(), MAX_CHUNKED);
+        req.call.range = span(2, 2);
+        assert_eq!(
+            host.page(req).unwrap().items,
+            ReadItems::Records(vec![next.clone()])
+        );
+    }
+}
+
 #[test]
 fn full_record_and_id_pages_fit_in_one_chunked_reply() {
     const P: u32 = 1 << 20;
     for ids in [false, true] {
-        let boot = member().replica;
-        let mut initial = view(epoch(), 8);
-        Arc::make_mut(&mut Arc::make_mut(&mut initial).cluster).max_payload = P;
-        let mut host = Host {
-            replica: Replica::new(boot, initial),
-            store: Memory::default()
-                .open(Config {
-                    shards: 1,
-                    max_payload: P,
-                    buffer_bytes: 16 << 20,
-                    tail_bytes: 0,
-                    segment_bytes: 4 << 20,
-                    partition_bytes: 16 << 20,
-                    index_bytes: 32 << 20,
-                    allocation_step: 4096,
-                    cold_slots: 1,
-                    ..Config::default()
-                })
-                .unwrap(),
-            out: Vec::new(),
-            now: NOW,
-        };
-        host.store.submit(StoreOp::BeginBoot(boot), NOW).unwrap();
-        host.drive();
         let call = decided_call(span(1, 4));
         let mut request = fetch(call);
         if ids {
             request.select = Select::Ids;
         }
         request.max_bytes = u64::MAX;
-        let room = MAX_CHUNKED - 126;
+        let room = MAX_RECORD_BYTES;
         let records = (0..4)
             .map(|i| {
                 // Charge the six-byte queue and fixed fields of each item.
@@ -488,23 +552,7 @@ fn full_record_and_id_pages_fit_in_one_chunked_reply() {
                 })
             })
             .collect();
-        host.send(
-            origin(LinkClass::Data, 1),
-            Request::Store(Store {
-                member: member(),
-                required_slot: Slot(8),
-                committed: Offset::ZERO,
-                records,
-            }),
-        );
-        host.drive();
-        host.flush();
-        let mut epoch = recovered();
-        epoch.decision.as_mut().unwrap().end = offset(4);
-        epoch.locations[0].range = call.range;
-        let mut updated = view(epoch, 11);
-        Arc::make_mut(&mut Arc::make_mut(&mut updated).cluster).max_payload = P;
-        host.replica.on_view(updated);
+        let mut host = page_source(P, records);
         let page = host.page(request).unwrap();
         assert_eq!(page.scanned_through, call.range.last());
         let answer = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {

@@ -1000,8 +1000,18 @@ mod ext4 {
         let meta = data.join(FILE).metadata().unwrap();
         assert_eq!(meta.len(), 4096);
         assert!(meta.blocks() * 512 >= 8192);
+        s.set_pins(Slot(12), vec![member().key], vec![]).unwrap();
+        let allocation = || {
+            [FILE.to_string(), index::path(1)]
+                .iter()
+                .map(|name| data.join(name).metadata().unwrap().blocks() * 512)
+                .sum::<u64>()
+        };
+        assert_eq!(s.pin_usage().pinned_partition_bytes, allocation());
         let expected = wait(&mut s, StoreOp::Read(read(3)));
         wait(&mut s, StoreOp::Shutdown);
+        assert_eq!(s.pin_usage().reserved_bytes, 0);
+        assert_eq!(s.pin_usage().pinned_partition_bytes, allocation());
         let meta = data.join(FILE).metadata().unwrap();
         assert_eq!(meta.blocks() * 512, meta.len());
         drop(s);
@@ -2110,3 +2120,4 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
 }
 
 mod install;
+mod pins;
