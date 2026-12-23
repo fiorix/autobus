@@ -937,7 +937,7 @@ impl Sequencer {
             .zip(&self.progress)
             .filter_map(|(member, progress)| {
                 Some(DurableReport {
-                    member: member.replica,
+                    member: *member,
                     through: progress.durable?,
                 })
             })
@@ -1571,7 +1571,11 @@ mod tests {
         assert_eq!(
             durable,
             [DurableReport {
-                member: incarnation(2, 6),
+                member: Member {
+                    key: reseat_key,
+                    sequencer: me(),
+                    replica: incarnation(2, 6),
+                },
                 through: offset(1)
             }]
         );
