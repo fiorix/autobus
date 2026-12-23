@@ -16,9 +16,11 @@
 //!
 //! A live checksum error withdraws the affected seal. A repeated Seal
 //! returns Corrupt until a restart has checked the whole prefix and
-//! reconstructed the unavailable ranges. After polling, check
-//! [`Store::is_halted`] for fatal writer errors. Keep meta.head with
-//! meta.journal and meta.checkpoint. It names the confirmed sequence.
+//! reconstructed the unavailable ranges. Stop serving on
+//! [`autobus_core::store::StoreEvent::Halted`]. This is the last event,
+//! even when reads are in flight. [`Store::is_halted`] stays true.
+//! Keep meta.head with meta.journal and meta.checkpoint. It names the
+//! confirmed sequence.
 
 #![warn(missing_docs)]
 

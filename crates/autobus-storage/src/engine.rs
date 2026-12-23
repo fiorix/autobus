@@ -224,8 +224,7 @@ impl Store {
     }
 
     /// Whether a fatal writer or journal error stopped all submissions.
-    /// Check after draining events. A failed marker with no pending
-    /// operation may have no ticket or dirty epoch to report.
+    /// The event stream reports this once as its final event.
     pub fn is_halted(&self) -> bool {
         self.halted
     }
@@ -482,11 +481,11 @@ impl Store {
                     Ok(StoreReply::Page(page))
                 }
             }
-            (Ok(None), AfterRead::Verify(receipt)) if !self.halted => {
+            (Ok(None), AfterRead::Verify(receipt)) => {
                 self.changes.push((Entry::Verified(receipt), Some(ticket)));
                 return;
             }
-            (Ok(None), AfterRead::Compare(a, tail)) if !self.halted => {
+            (Ok(None), AfterRead::Compare(a, tail)) => {
                 if self.epochs[&a.member.key].tail != tail {
                     Err(StoreError::Busy)
                 } else {
@@ -633,7 +632,8 @@ impl Store {
     }
 
     // No acknowledgement may rely on a journal whose last sync
-    // was ambiguous. Outstanding reads still own their tickets.
+    // was ambiguous. Fail every ticket before the terminal event,
+    // including reads that may still be running on other threads.
     fn halt(&mut self, error: StoreError) {
         self.halted = true;
         match self.active.take() {
@@ -643,7 +643,7 @@ impl Store {
         }
         let mut affected = std::collections::BTreeSet::new();
         for (entry, ticket) in std::mem::take(&mut self.changes) {
-            if let Entry::Open(m, _) | Entry::Quiesced(m, _) = entry {
+            if let Entry::Open(m, _) = entry {
                 affected.insert(m.key);
             }
             if let Some(t) = ticket {
@@ -654,6 +654,9 @@ impl Store {
             let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) = barrier;
             self.complete(t, Err(error));
         }
+        for t in std::mem::take(&mut self.reads).into_keys() {
+            self.complete(t, Err(error));
+        }
         affected.extend(
             self.epochs
                 .iter()
@@ -662,6 +665,7 @@ impl Store {
         for key in affected {
             self.fault(key, error);
         }
+        self.events.push_back(StoreEvent::Halted);
     }
 
     fn on_write(&mut self, result: io::Result<Vec<Arc<Block>>>) {
@@ -878,7 +882,7 @@ impl LocalStore for Store {
         Ok(started)
     }
     fn poll(&mut self) -> Option<StoreEvent> {
-        while self.events.is_empty() {
+        while self.events.is_empty() && !self.halted {
             let output = self.driver.next()?;
             match output {
                 Output::Fatal(e) => {
