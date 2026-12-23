@@ -16,7 +16,7 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError, ReadRequest,
 };
-use autobus_core::peer::{Origin, PeerId};
+use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
@@ -71,6 +71,39 @@ const BOOT_RETRY: Duration = Duration::from_secs(1);
 
 /// Names the node's link to itself, which no connection ever has.
 const LOCAL_LINK: u64 = 0;
+
+/// Marks the token of a publish that another node handed over. The host
+/// counts its own tokens up from one and never reaches it.
+const TAKEN: Token = 1 << 63;
+
+/// Something the node sends another node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Outbound {
+    /// A request or a report, on a link this node dialed.
+    To {
+        /// The node it is for.
+        to: NodeId,
+        /// The class of link it travels on.
+        class: LinkClass,
+        /// The message.
+        message: PeerMessage,
+    },
+    /// An answer, on the link its request arrived on and on no other.
+    Reply {
+        /// That link.
+        origin: Origin,
+        /// The message.
+        message: PeerMessage,
+    },
+}
+
+// A publish handed to the node that sequences its shard.
+struct Forwarding {
+    token: Token,
+    to: NodeId,
+    // When the wait for its outcome ends.
+    until: MonoTime,
+}
 
 /// How long a node whose store reported a failed flush waits for the store
 /// to save what it still holds before the node ends anyway.
@@ -152,6 +185,21 @@ pub struct Core<S, R, C> {
     opening: Option<(Ticket, Incarnation)>,
     process: Option<Process>,
     work: VecDeque<Work>,
+    // What other nodes are to be sent, in order.
+    outbound: Vec<Outbound>,
+    // Publishes handed to another node, by the name they were sent under.
+    forwards: BTreeMap<u64, Forwarding>,
+    forward_seq: u64,
+    // Publishes another node handed to this one, by the token they run
+    // under here: where the outcome goes back to.
+    taken: BTreeMap<Token, (Origin, u64)>,
+    taken_seq: u64,
+    // The link the latest stop of each epoch arrived on, for the answer
+    // that follows once the sequencer has caught up.
+    stops: BTreeMap<EpochKey, Origin>,
+    // A barrier asked for because a peer named a slot this node has not
+    // applied.
+    catching_up: Option<RequestId>,
     verifying: BTreeMap<Ticket, (EpochKey, OffsetRange)>,
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
@@ -220,6 +268,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             opening: None,
             process: None,
             work: VecDeque::new(),
+            outbound: Vec::new(),
+            forwards: BTreeMap::new(),
+            forward_seq: 0,
+            taken: BTreeMap::new(),
+            taken_seq: 0,
+            stops: BTreeMap::new(),
+            catching_up: None,
             verifying: BTreeMap::new(),
             reads: BTreeMap::new(),
             acks: Vec::new(),
@@ -311,8 +366,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .filter(|read| read.waiting.is_none())
             .map(|read| Some(read.deadline));
         let grace = self.down.as_ref().and_then(|down| down.until);
+        let forwards = self.forwards.values().map(|forward| Some(forward.until));
         machines
             .chain(reads)
+            .chain(forwards)
             .chain([tick, self.boot_retry_at, grace, self.failing])
             .flatten()
             .min()
@@ -322,32 +379,209 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// [`take_acks`](Self::take_acks).
     pub fn publish(&mut self, token: Token, publish: Publish) {
         self.tick();
+        self.admit(token, publish, true);
+        self.settle();
+    }
+
+    // Hands a publish to the sequencer of its shard: the one in this
+    // process, or the one another node runs. A publish that was already
+    // handed over once is not passed on again: two nodes that each think
+    // the other sequences would send it round for ever.
+    fn admit(&mut self, token: Token, publish: Publish, may_forward: bool) {
         if self.status != Status::Running {
-            self.acks.push((token, Err(PublishError::ShardUnavailable)));
+            self.ack(token, Err(PublishError::ShardUnavailable));
             return;
         }
         if self.full {
-            self.acks
-                .push((token, Err(PublishError::CapacityExhausted)));
+            self.ack(token, Err(PublishError::CapacityExhausted));
             return;
         }
         let shard = shard_of(&publish.queue, self.view.cluster.shard_count);
-        let current = self.view.shard(shard).and_then(|shard| shard.current);
+        let current = self.view.shard(shard).and_then(|shard| shard.current());
         let (now, wall_ms) = (self.now, self.wall_ms);
-        let mut out = Vec::new();
-        let sequencer = self
+        let me = self.config.node;
+        let local = self
             .process
             .as_mut()
             .zip(current)
-            .and_then(|(process, key)| process.sequencers.get_mut(&key));
-        match sequencer {
-            Some(sequencer) => sequencer.publish(now, wall_ms, token, publish, &mut out),
-            // No sequencer for the current epoch runs here. With one node
-            // there is nowhere to forward to.
-            None => self.acks.push((token, Err(PublishError::ShardUnavailable))),
+            .and_then(|(process, epoch)| process.sequencers.get_mut(&epoch.key));
+        if let Some(sequencer) = local {
+            let mut out = Vec::new();
+            sequencer.publish(now, wall_ms, token, publish, &mut out);
+            self.route_sequencer(out);
+            return;
         }
-        self.route_sequencer(out);
+        // No sequencer for the current epoch runs here.
+        let elsewhere = current
+            .map(|epoch| epoch.sequencer.node)
+            .filter(|node| may_forward && *node != me);
+        let Some(to) = elsewhere else {
+            self.ack(token, Err(PublishError::ShardUnavailable));
+            return;
+        };
+        self.forward_seq += 1;
+        let id = self.forward_seq;
+        // Past this wait the outcome is unknown. It covers a store
+        // timeout at the sequencer and the way there and back.
+        let wait = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
+        self.forwards.insert(
+            id,
+            Forwarding {
+                token,
+                to,
+                until: now + wait,
+            },
+        );
+        self.outbound.push(Outbound::To {
+            to,
+            class: LinkClass::Data,
+            message: PeerMessage::Forward(Forward {
+                id,
+                publish,
+                budget_ms: self.config.admission_budget_ms,
+            }),
+        });
+    }
+
+    // Records the outcome of a publish for whoever asked: the host, or
+    // the node that handed the publish over.
+    fn ack(&mut self, token: Token, result: Result<PublishAck, PublishError>) {
+        match self.taken.remove(&token) {
+            Some((origin, id)) => self.outbound.push(Outbound::Reply {
+                origin,
+                message: PeerMessage::Forwarded(Forwarded { id, result }),
+            }),
+            None if token & TAKEN == 0 => self.acks.push((token, result)),
+            // Its link went away, and with it whoever waited.
+            None => {}
+        }
+    }
+
+    /// Takes one message from another node. `origin` is the link it
+    /// arrived on, which the transport has authenticated. Messages
+    /// between registry handles are not for the core and are ignored
+    /// here.
+    pub fn peer(&mut self, origin: Origin, message: PeerMessage) {
+        self.tick();
+        let now = self.now;
+        let generation = self.view.active_generation();
+        // A peer whose boot is not applied is no incarnation. It speaks
+        // for no assignment and is asked for none.
+        let Some(sender) = generation.and_then(|generation| origin.peer.incarnation(generation))
+        else {
+            return;
+        };
+        match message {
+            PeerMessage::Request(Request::Stop(stop)) => {
+                let Some(process) = &mut self.process else {
+                    return;
+                };
+                let mut out = Vec::new();
+                match process.sequencers.get_mut(&stop.key) {
+                    Some(sequencer) => {
+                        self.stops.insert(stop.key, origin);
+                        sequencer.on_stop(origin.peer.node, stop, &mut out);
+                    }
+                    // The sequencer ran in an earlier boot of this node.
+                    // This process holds the store that boot held until
+                    // it died.
+                    None => {
+                        if let Some(reply) = coordinator::exited(process.boot, &stop) {
+                            self.outbound.push(Outbound::Reply {
+                                origin,
+                                message: PeerMessage::Reply(reply),
+                            });
+                        }
+                    }
+                }
+                self.route_sequencer(out);
+            }
+            PeerMessage::Request(request) => {
+                let Some(process) = &mut self.process else {
+                    return;
+                };
+                let mut out = Vec::new();
+                process
+                    .replica
+                    .on_request(&mut self.store, now, origin, request, &mut out);
+                self.route_replica(out);
+            }
+            // An answer counts only from the boot it speaks of.
+            PeerMessage::Reply(reply) => {
+                if !speaks_for(sender, &reply) {
+                    return;
+                }
+                self.work.push_back(match reply {
+                    Reply::Store { .. } | Reply::Durable { .. } => Work::ToSequencer(reply),
+                    other => Work::ToCoordinator(other),
+                });
+            }
+            PeerMessage::Forward(forward) => {
+                self.taken_seq += 1;
+                let token = TAKEN | self.taken_seq;
+                self.taken.insert(token, (origin, forward.id));
+                self.admit(token, forward.publish, false);
+            }
+            PeerMessage::Forwarded(Forwarded { id, result }) => {
+                // Only the node the publish went to can settle it.
+                if self
+                    .forwards
+                    .get(&id)
+                    .is_some_and(|forward| forward.to == origin.peer.node)
+                    && let Some(forward) = self.forwards.remove(&id)
+                {
+                    self.ack(forward.token, result);
+                }
+            }
+            PeerMessage::Registry(_) => {}
+        }
         self.settle();
+    }
+
+    /// A link is gone. What was sent on it and not answered will not be
+    /// answered there.
+    pub fn peer_down(&mut self, origin: Origin) {
+        self.tick();
+        // A publish handed over on that link was dispatched and may have
+        // been appended. Nobody can say now.
+        if origin.dialed && origin.class == LinkClass::Data {
+            let lost: Vec<u64> = self
+                .forwards
+                .iter()
+                .filter(|(_, forward)| forward.to == origin.peer.node)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in lost {
+                if let Some(forward) = self.forwards.remove(&id) {
+                    self.ack(forward.token, Err(PublishError::UnknownOutcome));
+                }
+            }
+        }
+        // A publish taken over that link has nobody waiting any more. It
+        // runs to its end here all the same.
+        self.taken.retain(|_, (from, _)| from.link != origin.link);
+        self.stops.retain(|_, from| from.link != origin.link);
+    }
+
+    /// The transport could not take `message`: its queue was full, or the
+    /// link was down. The machines repeat what matters on their own
+    /// timers. A publish that never left is refused, which its client may
+    /// simply retry.
+    pub fn send_failed(&mut self, message: Outbound) {
+        self.tick();
+        if let Outbound::To {
+            message: PeerMessage::Forward(Forward { id, .. }),
+            ..
+        } = message
+            && let Some(forward) = self.forwards.remove(&id)
+        {
+            self.ack(forward.token, Err(PublishError::ShardUnavailable));
+        }
+    }
+
+    /// What is to be sent to other nodes since the last call, in order.
+    pub fn take_outbound(&mut self) -> Vec<Outbound> {
+        std::mem::take(&mut self.outbound)
     }
 
     /// Outcomes of publishes since the last call.
@@ -512,6 +746,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.work.clear();
         self.verifying.clear();
         self.down = None;
+        // A publish that went to another node may have been appended
+        // there. One that came from another node ends with this process.
+        for (_, forward) in std::mem::take(&mut self.forwards) {
+            self.acks
+                .push((forward.token, Err(PublishError::UnknownOutcome)));
+        }
+        self.taken.clear();
+        self.stops.clear();
+        self.outbound.retain(|outbound| {
+            !matches!(
+                outbound,
+                Outbound::Reply {
+                    message: PeerMessage::Forwarded(Forwarded { result: Ok(_), .. }),
+                    ..
+                }
+            )
+        });
         self.acks.retain(|(_, result)| result.is_err());
         for (_, result) in &mut self.finished {
             if result.is_ok() {
@@ -573,13 +824,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     // The commit this node knows for the current epoch of `shard`.
+    // The commit of the shard's current epoch as this node knows it: from
+    // the sequencer when it runs here, and otherwise from what the
+    // sequencer told this node's replica.
     fn committed(&self, shard: ShardId) -> Offset {
         let current = self.view.shard(shard).and_then(|s| s.current);
-        self.process
-            .as_ref()
-            .zip(current)
-            .and_then(|(process, key)| process.sequencers.get(&key))
-            .map_or(Offset::ZERO, Sequencer::committed)
+        let Some((process, key)) = self.process.as_ref().zip(current) else {
+            return Offset::ZERO;
+        };
+        match process.sequencers.get(&key) {
+            Some(sequencer) => sequencer.committed(),
+            None => process.replica.open_committed(key),
+        }
     }
 
     // Runs until neither the registry, the store nor the machines have
@@ -711,10 +967,26 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::ProbeNode { probe, .. } => self.registry.probed(probe, None),
             // A proposal is conditional at the registry. Its outcome shows
             // in the next view, and the machines make it again if not.
+            RegistryEvent::Barrier { request, .. }
+            | RegistryEvent::Unknown { request, .. }
+            | RegistryEvent::Refused { request, .. }
+                if Some(request) == self.catching_up =>
+            {
+                self.catching_up = None;
+            }
             RegistryEvent::Completed { .. }
             | RegistryEvent::Barrier { .. }
             | RegistryEvent::Unknown { .. }
             | RegistryEvent::Refused { .. } => {}
+        }
+    }
+
+    // A peer named a registry slot this node has not applied. It asks the
+    // registry for everything decided so far, once at a time, instead of
+    // waiting for its next look.
+    fn catch_up(&mut self, through: Slot) {
+        if self.view.applied < through && self.catching_up.is_none() {
+            self.catching_up = Some(self.registry.read_barrier(self.now));
         }
     }
 
@@ -962,16 +1234,32 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 sequencer::Output::Send { to, request } if to == self.config.node => {
                     self.work.push_back(Work::Request(request));
                 }
-                // Another node: there is no link to carry it yet.
-                sequencer::Output::Send { .. } => {}
-                sequencer::Output::Ack { token, result } => self.acks.push((token, result)),
+                sequencer::Output::Send { to, request } => self.outbound.push(Outbound::To {
+                    to,
+                    class: request.class(),
+                    message: PeerMessage::Request(request),
+                }),
+                sequencer::Output::Ack { token, result } => self.ack(token, result),
                 sequencer::Output::Propose(command) => {
                     self.work.push_back(Work::Propose(vec![command]));
                 }
-                sequencer::Output::Reply { reply, .. } => {
+                sequencer::Output::Reply { to, reply } if to == self.config.node => {
                     self.work.push_back(Work::ToCoordinator(reply));
                 }
-                sequencer::Output::CatchUp { .. } => {}
+                // The answer to a stop goes back the way the stop came.
+                sequencer::Output::Reply { reply, .. } => {
+                    let key = match &reply {
+                        Reply::StopBehind { key, .. } | Reply::Stopped { key, .. } => Some(*key),
+                        _ => None,
+                    };
+                    if let Some(origin) = key.and_then(|key| self.stops.get(&key).copied()) {
+                        self.outbound.push(Outbound::Reply {
+                            origin,
+                            message: PeerMessage::Reply(reply),
+                        });
+                    }
+                }
+                sequencer::Output::CatchUp { through } => self.catch_up(through),
             }
         }
     }
@@ -982,7 +1270,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 coordinator::Output::Send { to, request } if to == self.config.node => {
                     self.work.push_back(Work::Request(request));
                 }
-                coordinator::Output::Send { .. } => {}
+                coordinator::Output::Send { to, request } => self.outbound.push(Outbound::To {
+                    to,
+                    class: request.class(),
+                    message: PeerMessage::Request(request),
+                }),
                 coordinator::Output::Propose(commands) => {
                     self.work.push_back(Work::Propose(commands));
                 }
@@ -1004,12 +1296,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         other => Work::ToCoordinator(other),
                     });
                 }
+                replica::Output::Reply { origin, reply } => self.outbound.push(Outbound::Reply {
+                    origin,
+                    message: PeerMessage::Reply(reply),
+                }),
                 replica::Output::Report { to, reply } if to == self.config.node => {
                     self.work.push_back(Work::ToSequencer(reply));
                 }
-                replica::Output::Reply { .. }
-                | replica::Output::Report { .. }
-                | replica::Output::CatchUp { .. } => {}
+                // A report is no answer: it travels on a link of this
+                // node's own, with the stores and commits it follows.
+                replica::Output::Report { to, reply } => self.outbound.push(Outbound::To {
+                    to,
+                    class: LinkClass::Data,
+                    message: PeerMessage::Reply(reply),
+                }),
+                replica::Output::CatchUp { through } => self.catch_up(through),
             }
         }
     }
@@ -1029,6 +1330,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.coordinator.on_timeout(now, &mut recovery);
             self.route_sequencer(out);
             self.route_coordinator(recovery);
+        }
+        // A publish that went to another node and was never answered.
+        let overdue: Vec<u64> = self
+            .forwards
+            .iter()
+            .filter(|(_, forward)| now >= forward.until)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in overdue {
+            if let Some(forward) = self.forwards.remove(&id) {
+                self.ack(forward.token, Err(PublishError::UnknownOutcome));
+            }
         }
         // A boot the registry refused or lost is asked again as it was.
         if self.status == Status::Booting
@@ -1184,5 +1497,25 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             Err(StoreError::Busy) => {}
             Ok(Started::Ready(_)) | Err(_) => self.halt(HaltReason::Storage),
         }
+    }
+}
+
+// Whether `reply` is what `sender` may say: an answer or a report counts
+// only from the boot it speaks of. A link proves who is at its other end;
+// this ties what arrives on it to that.
+fn speaks_for(sender: Incarnation, reply: &Reply) -> bool {
+    match reply {
+        Reply::Store { responder, .. } => *responder == sender,
+        Reply::Durable { member, .. } => member.replica == sender,
+        // A later boot of a member's node answers for the member it holds
+        // the store of.
+        Reply::SealBehind { member, .. } => member.replica.node == sender.node,
+        Reply::Fenced(receipt) => receipt.answered_by == sender,
+        Reply::Sealed(answer) => answer.fence.answered_by == sender,
+        Reply::StopBehind { sequencer, .. } | Reply::Stopped { sequencer, .. } => {
+            *sequencer == sender
+        }
+        Reply::Exited { attested_by, .. } => *attested_by == sender,
+        Reply::Range(reply) => reply.call.to == sender,
     }
 }
