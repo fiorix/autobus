@@ -44,6 +44,8 @@ name = "autobus-storage"
 version = "0.1.0"
 dependencies = [
  "autobus-core",
+ "bytes",
+ "crc32c",
 ]
 
 [[package]]
