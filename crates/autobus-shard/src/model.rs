@@ -703,9 +703,11 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
             voters: vec![ReplicaId(1)],
+            change: None,
         }),
         nodes: Arc::new(BTreeMap::new()),
         keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
         shards: vec![Arc::new(shard)],
     })
 }

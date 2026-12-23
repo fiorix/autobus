@@ -19,7 +19,7 @@ use autobus_core::ingress::{
 };
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, RegistryClient,
+    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, ProposalId, RegistryClient,
     RegistryEvent, RegistryView, RequestId, Settings, SubmitError,
 };
 use autobus_core::store::{LocalStore, Started, Startup, StoreError, StoreEvent, StoreOp, Ticket};
@@ -91,6 +91,10 @@ impl Handle {
         let booting = matches!(commands[..], [Command::Boot { .. }]);
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: request.0,
+            },
             from: if booting { None } else { self.boot },
             commands: commands.clone(),
         };
@@ -152,6 +156,10 @@ impl RegistryClient for Handle {
             };
             let proposal = Proposal {
                 version: SCHEMA_VERSION,
+                id: ProposalId {
+                    process: [1; 16],
+                    seq: 0,
+                },
                 from: None,
                 commands,
             };
@@ -331,6 +339,10 @@ impl Machine {
         };
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: 0,
+            },
             from: None,
             commands: vec![Command::Bootstrap(Box::new(bootstrap))],
         };

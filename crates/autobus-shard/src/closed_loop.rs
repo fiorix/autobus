@@ -19,7 +19,8 @@ use autobus_core::ingress::{
 };
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, RegistryView, Settings,
+    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, ProposalId, RegistryView,
+    Settings,
 };
 use autobus_core::store::{LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -234,6 +235,10 @@ impl Rig {
     fn apply(&mut self, from: Option<Incarnation>, commands: Vec<Command>) -> Vec<Outcome> {
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: self.log.len() as u64,
+            },
             from,
             commands: commands.clone(),
         };
@@ -803,6 +808,11 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
             Command::StopSequencer { .. } => "StopSequencer",
             Command::Recovered { .. } => "Recovered",
             Command::ForceEnd { .. } => "ForceEnd",
+            Command::TokenCreate { .. } => "TokenCreate",
+            Command::Admit { .. } => "Admit",
+            Command::Suspect { .. } => "Suspect",
+            Command::Unsuspect { .. } => "Unsuspect",
+            Command::Promote { .. } => "Promote",
         })
         .collect()
 }

@@ -152,7 +152,7 @@ pub struct Core<S, R, C> {
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
-    // Paces registry time by the local clock. The only voter leads.
+    // Paces registry time by the local clock, while this node leads.
     ticks: TickTimer,
     // A stop asked for before the boot was through.
     stop_requested: bool,
@@ -161,6 +161,9 @@ pub struct Core<S, R, C> {
     // The store failed a flush. The node is closing its store to save what
     // it still holds, until this time at the latest, and then halts.
     failing: Option<MonoTime>,
+    // Whether this node's voter is the one that proposes for all. A
+    // registry with one voter never says: that voter leads.
+    leads: bool,
     full: bool,
     // Whether this start is the first the store has seen.
     first_boot: bool,
@@ -222,6 +225,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             down: None,
             shutdown: None,
             failing: None,
+            leads: true,
             full,
             first_boot,
             saved_commits,
@@ -286,7 +290,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if self.is_over() {
             return None;
         }
-        let tick = (self.status == Status::Running).then(|| self.ticks.deadline(true));
+        let tick = (self.status == Status::Running).then(|| self.ticks.deadline(self.leads));
         let machines = self.process.iter().flat_map(|process| {
             process
                 .sequencers
@@ -692,6 +696,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.halt(reason);
                 self.process = None;
             }
+            RegistryEvent::Leads(leads) => {
+                self.leads = leads;
+                if let Some(process) = &mut self.process {
+                    process.coordinator.set_leads(leads);
+                }
+            }
+            // No link to another node exists here, so nobody can be asked.
+            // That proves nothing about the node, and says so.
+            RegistryEvent::ProbeNode { probe, .. } => self.registry.probed(probe, None),
             // A proposal is conditional at the registry. Its outcome shows
             // in the next view, and the machines make it again if not.
             RegistryEvent::Completed { .. }
@@ -715,7 +728,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let mut coordinator = Coordinator::new(boot, Arc::clone(&self.view));
         // Every voter may act for a shard with no current epoch. With one
         // voter that is this node.
-        coordinator.set_leads(true);
+        coordinator.set_leads(self.leads);
         self.process = Some(Process {
             boot,
             replica: Replica::new(boot, Arc::clone(&self.view)),
@@ -1013,7 +1026,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // applied. A tick that was lost is proposed again after a pause,
         // so the clock cannot stop on one refused submission.
         if self.status == Status::Running
-            && let Some(tick) = self.ticks.poll(now, true)
+            && let Some(tick) = self.ticks.poll(now, self.leads)
         {
             self.work.push_back(Work::Propose(vec![tick]));
         }
