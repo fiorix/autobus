@@ -512,7 +512,7 @@ impl Outbox for Sender {
 /// A handle on a thread of its own for each of three voters.
 fn three_threads(post: &Post) -> Vec<(Memory, LocalRegistry)> {
     let others = vec![plain_node(), plain_node()];
-    let (group, view) = Group::found(bootstrap(3, 1), others).expect("valid");
+    let (group, view) = Group::found(bootstrap(3, 1), others, Vec::new()).expect("valid");
     let start = |(node, state): (&NodeId, &NodeView)| {
         let seat = Seat {
             genesis: group.genesis.clone(),

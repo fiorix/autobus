@@ -32,14 +32,32 @@ impl Registry {
     /// This stands in for admission, so the state is not reachable from the
     /// log alone. Restore it from a snapshot, not by replay.
     pub fn with_nodes(bootstrap: Bootstrap, nodes: Vec<TestNode>) -> Result<Self, Rejected> {
+        Self::with_voters_and_others(bootstrap, nodes, Vec::new())
+    }
+
+    /// As [`with_nodes`](Self::with_nodes), with nodes after those that have
+    /// no vote.
+    pub(crate) fn with_voters_and_others(
+        bootstrap: Bootstrap,
+        voters: Vec<TestNode>,
+        others: Vec<TestNode>,
+    ) -> Result<Self, Rejected> {
+        let vote = voters
+            .iter()
+            .map(|_| true)
+            .chain(others.iter().map(|_| false));
+        let votes = vote.collect::<Vec<_>>();
+        let nodes = voters.into_iter().chain(others).zip(votes);
         let mut registry = Self::new();
         let entry = registry
             .apply(Slot(0), &founding(bootstrap))
             .map_err(|_| Rejected::Invalid)?;
         entry.outcomes.into_iter().collect::<Result<Vec<_>, _>>()?;
         registry.edit(|state| {
-            for (node, id) in nodes.into_iter().zip(2_u8..) {
-                state.cluster.voters.push(ReplicaId(u32::from(id)));
+            for ((node, votes), id) in nodes.zip(2_u8..) {
+                if votes {
+                    state.cluster.voters.push(ReplicaId(u32::from(id)));
+                }
                 state.nodes.insert(
                     NodeId(u64::from(id)),
                     Node {

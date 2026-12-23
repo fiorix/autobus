@@ -1,0 +1,271 @@
+//! Snapshots on their way from one node to another.
+//!
+//! The node that needs one asks for it part by part, one part at a time, so
+//! the sender keeps no state for a reader that went away.
+
+use std::time::Duration;
+
+use autobus_core::codec::{Decode, Encode};
+use autobus_core::id::Slot;
+use autobus_core::time::MonoTime;
+use autobus_core::wire::RegistryMessage;
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+
+use crate::consensus::Checkpoint;
+
+/// The most bytes of a snapshot in one message.
+const PART: usize = 512 << 10;
+/// How long a part may take before it is asked for again.
+const RETRY: Duration = Duration::from_secs(1);
+/// How often a part is asked for before the other node counts as gone.
+const ATTEMPTS: u32 = 10;
+/// How long a snapshot is kept for a reader that may still come back.
+const KEPT: Duration = Duration::from_secs(30);
+
+/// A registry at one slot, as another node sent it, whole and checked
+/// against its hash.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub(crate) through: Slot,
+    pub(crate) state: Bytes,
+    pub(crate) core: Bytes,
+}
+
+impl Snapshot {
+    /// The last slot it covers.
+    pub fn through(&self) -> Slot {
+        self.through
+    }
+}
+
+/// Why a transfer ended without a snapshot. Another node may have one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PullError {
+    /// The other node does not answer.
+    Silent,
+    /// The other node has no snapshot that recent, or no longer the one that
+    /// this transfer began with.
+    Gone,
+    /// What arrived is not what was announced.
+    Damaged,
+}
+
+/// Reads a snapshot of the registry from one other node.
+///
+/// It does no IO, so a process can use it before it has a registry: send
+/// what [`poll`](Self::poll) returns to that node on a bulk link, hand every
+/// answer to [`receive`](Self::receive), and call `poll` again after each
+/// and at the [`deadline`](Self::deadline).
+#[derive(Debug)]
+pub struct SnapshotPull {
+    read: u64,
+    at_least: Slot,
+    /// What the first part announced.
+    of: Option<Announced>,
+    have: Vec<u8>,
+    due: MonoTime,
+    attempts: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Announced {
+    through: Slot,
+    total: u64,
+    sha256: [u8; 32],
+}
+
+impl SnapshotPull {
+    /// Starts to read a snapshot that covers `at_least`. `read` tells its
+    /// answers from those of any other transfer on the same link.
+    pub fn new(now: MonoTime, read: u64, at_least: Slot) -> Self {
+        Self {
+            read,
+            at_least,
+            of: None,
+            have: Vec::new(),
+            due: now,
+            attempts: 0,
+        }
+    }
+
+    /// When [`poll`](Self::poll) has something to do.
+    pub fn deadline(&self) -> MonoTime {
+        self.due
+    }
+
+    /// Whether the last request was not answered in time. The other node may
+    /// still come back.
+    pub(crate) fn falters(&self) -> bool {
+        self.attempts > 1
+    }
+
+    /// The request to send, if one is due.
+    pub fn poll(&mut self, now: MonoTime) -> Result<Option<RegistryMessage>, PullError> {
+        if now < self.due {
+            return Ok(None);
+        }
+        if self.attempts == ATTEMPTS {
+            return Err(PullError::Silent);
+        }
+        self.attempts += 1;
+        self.due = now + RETRY;
+        Ok(Some(RegistryMessage::SnapshotRead {
+            read: self.read,
+            through: self.of.map(|of| of.through),
+            at_least: self.at_least,
+            offset: self.have.len() as u64,
+            max_bytes: PART as u32,
+        }))
+    }
+
+    /// Takes an answer from the node that was asked, and returns the
+    /// snapshot with its last part. Answers of another transfer and parts
+    /// that arrive again change nothing.
+    pub fn receive(
+        &mut self,
+        now: MonoTime,
+        message: RegistryMessage,
+    ) -> Result<Option<Snapshot>, PullError> {
+        let (part, offset, bytes) = match message {
+            RegistryMessage::SnapshotGone { read } if read == self.read => {
+                return Err(PullError::Gone);
+            }
+            RegistryMessage::SnapshotPart {
+                read,
+                through,
+                total,
+                sha256,
+                offset,
+                bytes,
+            } if read == self.read => {
+                let part = Announced {
+                    through,
+                    total,
+                    sha256,
+                };
+                (part, offset, bytes)
+            }
+            _ => return Ok(None),
+        };
+        if offset != self.have.len() as u64 {
+            return Ok(None);
+        }
+        let expected = *self.of.get_or_insert(part);
+        let end = offset + bytes.len() as u64;
+        let fits = !bytes.is_empty() && bytes.len() <= PART && end <= part.total;
+        if part != expected || part.through < self.at_least || !fits {
+            return Err(PullError::Damaged);
+        }
+        self.have.extend_from_slice(&bytes);
+        self.attempts = 0;
+        self.due = now;
+        if end < part.total {
+            return Ok(None);
+        }
+        let whole = Bytes::from(std::mem::take(&mut self.have));
+        if <[u8; 32]>::from(Sha256::digest(&whole)) != part.sha256 {
+            return Err(PullError::Damaged);
+        }
+        let checkpoint = Checkpoint::from_slice(&whole).map_err(|_| PullError::Damaged)?;
+        Ok(Some(Snapshot {
+            through: part.through,
+            state: checkpoint.state,
+            core: checkpoint.core,
+        }))
+    }
+}
+
+/// The snapshot that other nodes are reading.
+#[derive(Default)]
+pub(crate) struct Offer(Option<Offered>);
+
+struct Offered {
+    of: Announced,
+    bytes: Bytes,
+    until: MonoTime,
+}
+
+/// What a `SnapshotRead` asks for.
+pub(crate) struct Wanted {
+    pub read: u64,
+    pub through: Option<Slot>,
+    pub at_least: Slot,
+    pub offset: u64,
+    pub max_bytes: u32,
+}
+
+impl Offer {
+    /// Answers a reader. `latest` makes a snapshot of the last slot applied.
+    /// It is only asked for one when the snapshot at hand does not cover
+    /// what the reader needs, because that costs a pass over everything.
+    pub fn answer(
+        &mut self,
+        now: MonoTime,
+        wanted: &Wanted,
+        latest: impl FnOnce() -> Option<Snapshot>,
+    ) -> RegistryMessage {
+        let gone = RegistryMessage::SnapshotGone { read: wanted.read };
+        let covers = |offered: &Offered| match wanted.through {
+            Some(through) => offered.of.through == through,
+            None => offered.of.through >= wanted.at_least,
+        };
+        if !self.0.as_ref().is_some_and(covers) && wanted.through.is_none() {
+            match latest() {
+                Some(latest) if latest.through >= wanted.at_least => {
+                    self.0 = Some(Offered::new(latest, now));
+                }
+                _ => return gone,
+            }
+        }
+        let Some(offered) = self.0.as_mut().filter(|offered| covers(offered)) else {
+            return gone;
+        };
+        offered.until = now + KEPT;
+        let start = usize::try_from(wanted.offset).unwrap_or(usize::MAX);
+        let room = (wanted.max_bytes as usize).min(PART);
+        let end = start.saturating_add(room).min(offered.bytes.len());
+        if start >= end {
+            return gone;
+        }
+        RegistryMessage::SnapshotPart {
+            read: wanted.read,
+            through: offered.of.through,
+            total: offered.of.total,
+            sha256: offered.of.sha256,
+            offset: wanted.offset,
+            bytes: offered.bytes.slice(start..end),
+        }
+    }
+
+    /// When [`expire`](Self::expire) has something to do.
+    pub fn deadline(&self) -> Option<MonoTime> {
+        self.0.as_ref().map(|offered| offered.until)
+    }
+
+    /// Frees a snapshot that nobody reads any more.
+    pub fn expire(&mut self, now: MonoTime) {
+        self.0.take_if(|offered| offered.until <= now);
+    }
+}
+
+impl Offered {
+    fn new(snapshot: Snapshot, now: MonoTime) -> Self {
+        let through = snapshot.through;
+        let whole = Checkpoint {
+            state: snapshot.state,
+            core: snapshot.core,
+            records: Vec::new(),
+        };
+        let bytes = Bytes::from(whole.to_bytes());
+        Self {
+            of: Announced {
+                through,
+                total: bytes.len() as u64,
+                sha256: Sha256::digest(&bytes).into(),
+            },
+            bytes,
+            until: now + KEPT,
+        }
+    }
+}

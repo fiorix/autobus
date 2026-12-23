@@ -6,6 +6,8 @@ use std::task::Waker;
 use std::time::Duration;
 
 use autobus_core::codec::Encode;
+#[cfg(test)]
+use autobus_core::id::Slot;
 use autobus_core::id::{NodeId, ReplicaId};
 use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Bootstrap, Genesis, RegistryClient, RegistryView, Rejected};
@@ -83,7 +85,7 @@ struct Process {
     outbox: Tray,
     /// Something arrived that it did not take in yet.
     waiting: bool,
-    /// The requests it has taken in.
+    /// The requests and answers it has taken in.
     asked: u64,
     halted: bool,
 }
@@ -126,10 +128,16 @@ impl Outbox for Tray {
 }
 
 impl Network {
-    /// The cluster that `bootstrap` creates, with `others` as nodes 2, 3
-    /// and so on. All of them vote, all run, and none has booted.
-    pub fn new(bootstrap: Bootstrap, others: Vec<TestNode>, seed: u64) -> Result<Self, Rejected> {
-        let (group, state) = Group::found(bootstrap, others)?;
+    /// The cluster that `bootstrap` creates, with `voters` as nodes 2, 3
+    /// and so on, and after them `others`, which do not vote. All of them
+    /// run, and none has booted.
+    pub fn new(
+        bootstrap: Bootstrap,
+        voters: Vec<TestNode>,
+        others: Vec<TestNode>,
+        seed: u64,
+    ) -> Result<Self, Rejected> {
+        let (group, state) = Group::found(bootstrap, voters, others)?;
         let mut network = Self {
             now: MonoTime::ZERO,
             random: Random(seed),
@@ -424,10 +432,21 @@ impl Network {
         host.disk = Memory::new(disk);
     }
 
-    /// Whether the running process of `node` has seen its own boot.
-    pub(crate) fn has_booted(&self, node: NodeId) -> bool {
-        let process = self.nodes[&node].process.as_ref().expect("running");
-        process.handle.boot().is_some()
+    /// The boot that the running process of `node` has seen applied.
+    pub(crate) fn boot_of(&self, node: NodeId) -> Option<Slot> {
+        self.nodes[&node].process.as_ref()?.handle.boot()
+    }
+
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.keys().copied()
+    }
+
+    /// Who has part of a snapshot on its way to somebody.
+    pub(crate) fn snapshot_from(&self) -> Option<NodeId> {
+        let mut flights = self.flights.values();
+        let is_part = |message: &_| matches!(message, RegistryMessage::SnapshotPart { .. });
+        let part = flights.find(|flight| is_part(&flight.message))?;
+        Some(part.origin.peer.node)
     }
 
     pub(crate) fn state(&self, node: NodeId) -> &Registry {
@@ -444,13 +463,15 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// The cluster that `bootstrap` creates, in which `others` vote as well.
+    /// The cluster that `bootstrap` creates, in which `voters` vote as well
+    /// and `others` do not.
     pub fn found(
         bootstrap: Bootstrap,
+        voters: Vec<TestNode>,
         others: Vec<TestNode>,
     ) -> Result<(Self, Arc<RegistryView>), Rejected> {
         let mut genesis = genesis(bootstrap.generation, ReplicaId(1));
-        let registry = Registry::with_nodes(bootstrap.clone(), others)?;
+        let registry = Registry::with_voters_and_others(bootstrap.clone(), voters, others)?;
         let view = registry.view().ok_or(Rejected::Invalid)?;
         genesis.voters.clone_from(&view.cluster.voters);
         genesis.leader_order.clone_from(&view.cluster.voters);
@@ -477,7 +498,7 @@ fn decide_first(genesis: &Genesis, payload: Bytes) -> Option<Bytes> {
     let mut now = MonoTime::ZERO;
     let mut replicas = BTreeMap::new();
     for id in genesis.voters.iter().copied().chain([OUTSIDER]) {
-        let config = config(genesis, id, [id.0 as u8; 32]);
+        let config = config(genesis, id, [id.0 as u8; 32], 1_000);
         replicas.insert(member(id), Replica::bootstrap(config, timestamp(now)).ok()?);
     }
     let mut actions = Vec::new();

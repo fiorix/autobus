@@ -1,0 +1,243 @@
+//! A network whose nodes all have somebody that listens to them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
+use std::time::Duration;
+
+use autobus_core::peer::PeerId;
+use autobus_core::registry::{RegistryClient, RegistryEvent, RequestId};
+
+use super::*;
+use crate::Network;
+
+/// More than any request here needs when a majority is there.
+pub(super) const LONG: Duration = Duration::from_secs(20);
+
+pub(super) struct Cluster {
+    network: Network,
+    /// What each running node reported and no test has looked at.
+    heard: BTreeMap<NodeId, Vec<RegistryEvent>>,
+    /// Nodes of which an older process seems to run elsewhere.
+    pub twins: BTreeSet<NodeId>,
+    /// Whether nobody ever says what came of looking for a process.
+    pub mute: bool,
+    /// How often somebody was looked for.
+    pub probes: usize,
+}
+
+impl Deref for Cluster {
+    type Target = Network;
+
+    fn deref(&self) -> &Network {
+        &self.network
+    }
+}
+
+impl DerefMut for Cluster {
+    fn deref_mut(&mut self) -> &mut Network {
+        &mut self.network
+    }
+}
+
+/// A cluster of nodes 1, 2 and so on, of which the first `voters` vote.
+pub(super) fn cluster(voters: usize, others: usize, shards: u32, seed: u64) -> Cluster {
+    let nodes = |count| (0..count).map(|_| plain_node()).collect();
+    let replication = if voters + others < 3 { 1 } else { 3 };
+    let network = Network::new(
+        bootstrap(replication, shards),
+        nodes(voters - 1),
+        nodes(others),
+        seed,
+    );
+    Cluster {
+        network: network.expect("valid"),
+        heard: BTreeMap::new(),
+        twins: BTreeSet::new(),
+        mute: false,
+        probes: 0,
+    }
+}
+
+fn request_of(event: &RegistryEvent) -> Option<RequestId> {
+    match event {
+        RegistryEvent::Completed { request, .. }
+        | RegistryEvent::Barrier { request, .. }
+        | RegistryEvent::Unknown { request }
+        | RegistryEvent::Refused { request, .. } => Some(*request),
+        _ => None,
+    }
+}
+
+impl Cluster {
+    pub fn up(&self) -> Vec<NodeId> {
+        let nodes = self.network.nodes();
+        nodes.filter(|node| self.network.is_up(*node)).collect()
+    }
+
+    /// Takes what every node reports and answers their questions about each
+    /// other.
+    fn listen(&mut self) {
+        for node in self.network.nodes().collect::<Vec<_>>() {
+            while let Some(event) = self.network.registry(node).and_then(|r| r.poll()) {
+                if let RegistryEvent::ProbeNode {
+                    probe, node: whom, ..
+                } = event
+                {
+                    self.probes += 1;
+                    if self.mute {
+                        continue;
+                    }
+                    let boot = if self.twins.contains(&whom) {
+                        self.view(node).nodes[&whom].boot
+                    } else {
+                        self.network.boot_of(whom)
+                    };
+                    let there = self.twins.contains(&whom) || self.network.is_up(whom);
+                    let answer = there.then_some(PeerId { node: whom, boot });
+                    let registry = self.network.registry(node).expect("it asked");
+                    registry.probed(probe, answer);
+                } else {
+                    self.heard.entry(node).or_default().push(event);
+                }
+            }
+        }
+    }
+
+    /// What `node` reported since the last time.
+    pub fn events(&mut self, node: NodeId) -> Vec<RegistryEvent> {
+        self.listen();
+        self.heard.remove(&node).unwrap_or_default()
+    }
+
+    /// Lets time pass, with everybody listening, until `done` or `limit`.
+    pub fn wait(&mut self, limit: Duration, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        let end = self.now() + limit;
+        loop {
+            self.listen();
+            if done(self) {
+                return true;
+            }
+            match self.deadline() {
+                Some(at) if at <= end => self.network.run(at),
+                _ if self.now() < end => self.network.run(end),
+                _ => return false,
+            }
+        }
+    }
+
+    pub fn pass(&mut self, time: Duration) {
+        self.wait(time, |_| false);
+    }
+
+    pub fn view(&mut self, node: NodeId) -> Arc<RegistryView> {
+        self.network.registry(node).expect("running").view()
+    }
+
+    pub fn crash(&mut self, node: NodeId) {
+        self.network.crash(node);
+        // The next process counts its requests from the start again.
+        self.heard.remove(&node);
+    }
+
+    pub fn send(&mut self, node: NodeId, command: Command) -> RequestId {
+        let registry = self.network.registry(node).expect("running");
+        registry.submit(vec![command])
+    }
+
+    /// The answer to `request`, once it is there.
+    pub fn answer(&mut self, node: NodeId, request: RequestId) -> Option<RegistryEvent> {
+        let mut answer = None;
+        self.wait(LONG, |cluster| {
+            let heard = cluster.heard.entry(node).or_default();
+            if let Some(RegistryEvent::Halted(reason)) =
+                heard.iter().find(|e| matches!(e, RegistryEvent::Halted(_)))
+            {
+                panic!("{node}: {reason:?}");
+            }
+            let found = heard.iter().position(|e| request_of(e) == Some(request));
+            answer = found.map(|at| heard.remove(at));
+            answer.is_some()
+        });
+        answer
+    }
+
+    pub fn submit(&mut self, node: NodeId, command: Command) -> Outcome {
+        let request = self.send(node, command);
+        match self.answer(node, request) {
+            Some(RegistryEvent::Completed { outcomes, .. }) => outcomes[0].clone(),
+            other => panic!("{node}: {other:?}"),
+        }
+    }
+
+    pub fn boot_command(&mut self, node: NodeId, nonce: u64) -> Command {
+        let mut bytes = [0xb0; 16];
+        bytes[..8].copy_from_slice(&nonce.to_le_bytes());
+        Command::Boot {
+            generation: GENERATION,
+            node,
+            expected_prev: self.view(node).nodes[&node].boot,
+            nonce: bytes,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+        }
+    }
+
+    /// Has `node` apply everything that is decided by now.
+    pub fn catch_up(&mut self, node: NodeId) {
+        let now = self.now();
+        let registry = self.network.registry(node).expect("running");
+        let barrier = registry.read_barrier(now);
+        let caught_up = self.answer(node, barrier);
+        assert!(
+            matches!(caught_up, Some(RegistryEvent::Barrier { started, .. }) if started == now),
+            "{node}: {caught_up:?}"
+        );
+    }
+
+    /// Catches up with the others and boots, as a process does that starts.
+    pub fn boot(&mut self, node: NodeId, nonce: u64) -> Incarnation {
+        self.catch_up(node);
+        let command = self.boot_command(node, nonce);
+        match self.submit(node, command) {
+            Ok(Applied::Boot { incarnation }) => incarnation,
+            other => panic!("boot of {node}: {other:?}"),
+        }
+    }
+
+    pub fn boot_all(&mut self) {
+        for (node, nonce) in self.up().into_iter().zip(1..) {
+            self.boot(node, nonce);
+        }
+        self.level();
+    }
+
+    pub fn tick(&mut self, node: NodeId) -> Command {
+        Command::Tick {
+            base_seq: self.view(node).tick_seq,
+            delta_ms: 10,
+        }
+    }
+
+    /// Lets every running node apply the same slots and compares their
+    /// states.
+    pub fn level(&mut self) {
+        let up = self.up();
+        let applied = |cluster: &Self| {
+            let applied = up.iter().map(|node| cluster.state(*node).applied());
+            applied.collect::<Vec<_>>()
+        };
+        let level = self.wait(LONG, |cluster| {
+            applied(cluster).windows(2).all(|pair| pair[0] == pair[1])
+        });
+        assert!(level, "{up:?} stay at {:?}", applied(self));
+        let digests = up.iter().map(|node| self.state(*node).digest());
+        let mut digests = digests.collect::<Vec<_>>();
+        digests.dedup();
+        assert_eq!(
+            digests.len(),
+            1,
+            "{:?} hold different states",
+            applied(self)
+        );
+    }
+}

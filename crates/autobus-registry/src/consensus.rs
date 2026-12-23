@@ -1,6 +1,8 @@
 //! How the registry uses its consensus crate: limits, configuration and
 //! what is stored for it.
 
+use std::time::Duration;
+
 use autobus_core::codec_struct;
 use autobus_core::id::{GenerationId, ReplicaId};
 use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME};
@@ -35,8 +37,9 @@ pub(crate) fn max_payload(genesis: &Genesis) -> u32 {
     genesis.max_entry_bytes.saturating_sub(ENTRY_FRAMING)
 }
 
-/// `seed` has to be fresh and unpredictable at every start.
-pub(crate) fn config(genesis: &Genesis, replica: ReplicaId, seed: [u8; 32]) -> Config {
+/// `seed` has to be fresh and unpredictable at every start. A replica that
+/// does not vote asks a voter for news every `follow` milliseconds.
+pub(crate) fn config(genesis: &Genesis, replica: ReplicaId, seed: [u8; 32], follow: u64) -> Config {
     let members = |ids: &[ReplicaId]| ids.iter().copied().map(member).collect();
     let mut config = Config::new(
         genesis.generation.0,
@@ -47,6 +50,7 @@ pub(crate) fn config(genesis: &Genesis, replica: ReplicaId, seed: [u8; 32]) -> C
     config.leader_order = members(&genesis.leader_order);
     config.max_batch_bytes = genesis.max_entry_bytes;
     config.max_message_bytes = genesis.max_message_bytes;
+    config.follow_interval = Some(Duration::from_millis(follow));
     // The handle bounds what is open, so the crate has to take all of it.
     config.max_outstanding_bytes = Some(genesis.max_entry_bytes.saturating_mul(MAX_OPEN as u32));
     config

@@ -110,6 +110,7 @@ fn submit(request: u64, proposal: &Proposal) -> Request {
         id: RequestId(request),
         proposal: proposal.id,
         payload: proposal.to_bytes().into(),
+        boots: false,
     }
 }
 

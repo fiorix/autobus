@@ -1,0 +1,543 @@
+//! What nodes do for each other: proposals, boots, snapshots and the lead.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use autobus_core::peer::{LinkClass, Origin, PeerId};
+use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent};
+use autobus_core::time::MonoTime;
+use autobus_core::wire::{RegistryMessage, RelayRefusal};
+
+use super::cluster::{Cluster, LONG, cluster};
+use super::network::{Sent, engines};
+use super::*;
+use crate::Weather;
+use crate::engine::Engine;
+use crate::testing::disk::{Memory, aftermaths};
+
+const SECOND: Duration = Duration::from_secs(1);
+/// The first node without a vote behind three voters.
+const OTHER: NodeId = NodeId(4);
+/// Enough for a snapshot of more than two full parts.
+const SHARDS: u32 = 4_608;
+
+fn cut_off(network: &mut Cluster, node: NodeId) {
+    for other in network.nodes().collect::<Vec<_>>() {
+        network.cut(other, node);
+    }
+}
+
+/// Whether `node` went on from a snapshot since the last time.
+fn has_installed(network: &mut Cluster, node: NodeId) -> bool {
+    let events = network.events(node);
+    let mut events = events.iter();
+    events.any(|event| matches!(event, RegistryEvent::Applied { changed, .. } if changed.all))
+}
+
+#[test]
+fn nodes_without_a_vote_take_part_like_any_other() {
+    for (voters, others) in [(1, 1), (1, 2), (3, 2)] {
+        let mut network = cluster(voters, others, 4, 1);
+        network.boot_all();
+        let nodes = network.up();
+        for node in nodes.iter().copied() {
+            let incarnation = Incarnation {
+                generation: GENERATION,
+                node,
+                boot_slot: network.view(node).nodes[&node].boot.expect("booted"),
+            };
+            let asked = network.now();
+            let outcome = network.submit(node, Command::Down { incarnation });
+            assert!(outcome.is_ok(), "{node} of {voters}+{others}: {outcome:?}");
+            // It does not wait until it would ask for news anyway.
+            let took = network.now().saturating_since(asked);
+            assert!(took < SECOND / 20, "{node} of {voters}+{others}: {took:?}");
+            assert!(!network.view(node).nodes[&node].up);
+            network.catch_up(*nodes.last().expect("a node"));
+            network.level();
+        }
+        // The first boot of a node replaces nobody.
+        assert_eq!(network.probes, 0);
+    }
+}
+
+/// One voter and two nodes without a vote, by themselves.
+struct Desk {
+    voter: Engine<Memory>,
+    other: Engine<Memory>,
+    sent: Sent,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let sent = Sent::default();
+        let nodes = vec![plain_node(), plain_node()];
+        let [voter, other, _] = engines(&sent, Vec::new(), nodes).map(|(_, engine)| engine);
+        Self { voter, other, sent }
+    }
+
+    /// Hands `payload` over and returns what comes back at once.
+    fn relay(
+        engine: &mut Engine<Memory>,
+        sent: &Sent,
+        peer: PeerId,
+        id: ProposalId,
+        payload: Vec<u8>,
+    ) -> Option<Result<Slot, RelayRefusal>> {
+        let origin = Origin {
+            peer,
+            class: LinkClass::Control,
+            dialed: false,
+            link: 7,
+        };
+        let proposal = payload.into();
+        engine.deliver(
+            MonoTime::ZERO,
+            origin,
+            RegistryMessage::Relay { id, proposal },
+        );
+        let mut events = Vec::new();
+        engine.run(MonoTime::ZERO, &mut events).expect("goes on");
+        sent.take(peer.node)
+            .into_iter()
+            .find_map(|message| match message {
+                RegistryMessage::Relayed { id: of, result } if of == id => Some(result),
+                _ => None,
+            })
+    }
+}
+
+fn proposal(seq: u64, from: Option<Incarnation>, commands: Vec<Command>) -> Proposal {
+    Proposal {
+        version: 1,
+        id: ProposalId { seq, ..ID },
+        from,
+        commands,
+    }
+}
+
+fn first_boot(node: u64) -> Command {
+    Command::Boot {
+        generation: GENERATION,
+        node: NodeId(node),
+        expected_prev: None,
+        nonce: [node as u8; 16],
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    }
+}
+
+#[test]
+fn a_voter_proposes_only_what_the_sender_may_say() {
+    let mut desk = Desk::new();
+    let peer = |node, boot| PeerId {
+        node: NodeId(node),
+        boot,
+    };
+    let mut relay = |peer, id, payload| Desk::relay(&mut desk.voter, &desk.sent, peer, id, payload);
+    let tick = || Command::Tick {
+        base_seq: 0,
+        delta_ms: 10,
+    };
+
+    let refused = Some(Err(RelayRefusal::WrongSender));
+    let bootless = [
+        (
+            "the boot of another node",
+            proposal(1, None, vec![first_boot(3)]),
+        ),
+        ("a tick of nobody", proposal(2, None, vec![tick()])),
+        (
+            "more than a boot",
+            proposal(3, None, vec![first_boot(2), tick()]),
+        ),
+        ("nothing", proposal(4, None, Vec::new())),
+    ];
+    for (what, proposal) in bootless {
+        let answer = relay(peer(2, None), proposal.id, proposal.to_bytes());
+        assert_eq!(answer, refused, "{what}");
+    }
+    let boot = proposal(5, None, vec![first_boot(2)]);
+    let booted = Some(Slot(1));
+    assert_eq!(relay(peer(2, booted), boot.id, boot.to_bytes()), refused);
+    assert_eq!(relay(peer(3, None), boot.id, boot.to_bytes()), refused);
+    let answer = relay(peer(2, None), boot.id, boot.to_bytes());
+    assert_eq!(answer, Some(Ok(Slot(1))));
+
+    let sender = Incarnation {
+        generation: GENERATION,
+        node: NodeId(2),
+        boot_slot: Slot(1),
+    };
+    let elsewhere = Incarnation {
+        generation: GenerationId([0xee; 16]),
+        ..sender
+    };
+    for (what, from, peer) in [
+        ("another node", sender, peer(3, booted)),
+        ("a process without a boot", sender, peer(2, None)),
+        ("another boot", sender, peer(2, Some(Slot(9)))),
+        ("another generation", elsewhere, peer(2, booted)),
+    ] {
+        let tick = proposal(6, Some(from), vec![tick()]);
+        assert_eq!(relay(peer, tick.id, tick.to_bytes()), refused, "{what}");
+    }
+    let ticks = proposal(7, Some(sender), vec![tick()]);
+    let other_name = ProposalId { seq: 8, ..ID };
+    let peer = peer(2, booted);
+    assert_eq!(relay(peer, other_name, ticks.to_bytes()), refused);
+    assert_eq!(relay(peer, ticks.id, ticks.to_bytes()), Some(Ok(Slot(2))));
+
+    // Asked again it names the same slot, and proposes nothing. The name
+    // stays with what it was given to.
+    assert_eq!(relay(peer, ticks.id, ticks.to_bytes()), Some(Ok(Slot(2))));
+    let changed = proposal(7, Some(sender), vec![tick(), tick()]);
+    assert_eq!(relay(peer, changed.id, changed.to_bytes()), refused);
+    let unknown = Some(Err(RelayRefusal::Unknown));
+    assert_eq!(relay(peer, other_name, vec![1, 2, 3]), unknown);
+    assert_eq!(desk.voter.registry().applied(), Some(Slot(2)));
+}
+
+#[test]
+fn a_voter_refuses_an_old_binary_and_others_refuse_everything() {
+    let mut desk = Desk::new();
+    let peer = PeerId {
+        node: NodeId(3),
+        boot: None,
+    };
+    let mut old = first_boot(3);
+    if let Command::Boot {
+        max_cluster_version,
+        ..
+    } = &mut old
+    {
+        *max_cluster_version = 0;
+    }
+    let old = proposal(1, None, vec![old]);
+    let answer = Desk::relay(&mut desk.voter, &desk.sent, peer, old.id, old.to_bytes());
+    let too_old = RelayRefusal::VersionTooOld { need: 1 };
+    assert_eq!(answer, Some(Err(too_old)));
+    let boot = proposal(2, None, vec![first_boot(3)]);
+    let answer = Desk::relay(&mut desk.other, &desk.sent, peer, boot.id, boot.to_bytes());
+    assert_eq!(answer, Some(Err(RelayRefusal::NotVoter)));
+    assert_eq!(desk.voter.registry().applied(), Some(Slot(0)));
+}
+
+#[test]
+fn a_binary_that_is_too_old_stops_with_the_version_it_needs() {
+    let mut network = cluster(3, 1, 4, 2);
+    let mut command = network.boot_command(OTHER, 1);
+    if let Command::Boot {
+        max_cluster_version,
+        ..
+    } = &mut command
+    {
+        *max_cluster_version = 0;
+    }
+    network.send(OTHER, command);
+    network.wait(LONG, |network| !network.is_up(OTHER));
+    let events = network.events(OTHER);
+    let needs = HaltReason::UnsupportedVersion { needed: 1 };
+    assert!(
+        matches!(events.last(), Some(RegistryEvent::Halted(reason)) if *reason == needs),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_boot_is_refused_while_the_process_it_replaces_still_answers() {
+    // A voter goes through another one, too: it cannot tell by itself.
+    for node in [NodeId(1), NodeId(2), OTHER] {
+        let mut network = cluster(3, 1, 4, 3);
+        network.boot_all();
+        let first = network.view(node).nodes[&node].boot;
+        network.crash(node);
+        network.restart(node).expect("opens");
+        network.twins.insert(node);
+        network.catch_up(node);
+        let command = network.boot_command(node, 9);
+        let (asked, request) = (network.now(), network.send(node, command.clone()));
+        let answer = network.answer(node, request);
+        assert!(
+            matches!(answer, Some(RegistryEvent::Unknown { .. })),
+            "{node}: {answer:?}"
+        );
+        let took = network.now().saturating_since(asked);
+        assert!(
+            took < SECOND,
+            "{node}: only gave up, after {took:?}, {} probes",
+            network.probes
+        );
+        network.pass(LONG);
+        assert_eq!(network.view(node).nodes[&node].boot, first, "{node}");
+
+        // Once it is gone the same request succeeds.
+        network.twins.clear();
+        let outcome = network.submit(node, command);
+        assert!(outcome.is_ok(), "{node}: {outcome:?}");
+        assert_eq!(network.probes, 2, "{node}");
+    }
+}
+
+#[test]
+fn a_boot_goes_on_when_nobody_can_say_whether_the_old_process_runs() {
+    let mut network = cluster(3, 1, 4, 4);
+    network.boot_all();
+    network.mute = true;
+    for node in [NodeId(3), OTHER] {
+        network.crash(node);
+        network.restart(node).expect("opens");
+        let asked = network.now();
+        network.boot(node, 9);
+        let took = network.now().saturating_since(asked);
+        assert!(took >= 5 * SECOND && took < 7 * SECOND, "{node}: {took:?}");
+    }
+}
+
+/// Boots the voters, and leaves the first boot of the last node for later.
+fn boot_voters(network: &mut Cluster) {
+    for node in [1, 2, 3] {
+        network.boot(NodeId(node), node);
+    }
+    network.catch_up(OTHER);
+    network.level();
+}
+
+#[test]
+fn the_first_outcome_counts_when_several_voters_propose_the_same() {
+    let mut network = cluster(3, 1, 4, 5);
+    boot_voters(&mut network);
+    let before = network.state(NodeId(1)).applied().expect("a slot");
+    // It is heard by everyone and hears nobody, so it asks one voter after
+    // the other.
+    cut_off(&mut network, OTHER);
+    let command = network.boot_command(OTHER, 4);
+    let request = network.send(OTHER, command);
+    network.pass(3 * SECOND + SECOND / 2);
+    let after = network.state(NodeId(1)).applied().expect("a slot");
+    assert!(after.0 >= before.0 + 3, "{before} to {after}: no copies");
+    network.heal();
+    match network.answer(OTHER, request) {
+        Some(RegistryEvent::Completed { slot, outcomes, .. }) => {
+            assert_eq!(slot, Slot(before.0 + 1), "the slot of a copy");
+            assert!(
+                matches!(&outcomes[..], [Ok(Applied::Boot { incarnation })] if incarnation.boot_slot == slot),
+                "{outcomes:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    network.level();
+}
+
+#[test]
+fn an_outcome_that_a_snapshot_hides_is_unknown() {
+    for node in [NodeId(3), OTHER] {
+        let mut network = cluster(3, 1, 4, 6);
+        boot_voters(&mut network);
+        network.compact_after(2, 0);
+        cut_off(&mut network, node);
+        let command = if node == OTHER {
+            network.boot_command(OTHER, 4)
+        } else {
+            network.tick(node)
+        };
+        let (asked, request) = (network.now(), network.send(node, command));
+        network.pass(SECOND / 10);
+        for _ in 0..4 {
+            let command = network.tick(NodeId(1));
+            network.submit(NodeId(1), command).expect("applies");
+        }
+        network.heal();
+        let answer = network.answer(node, request);
+        assert!(
+            matches!(answer, Some(RegistryEvent::Unknown { .. })),
+            "{node}: {answer:?}"
+        );
+        assert!(network.now() < asked + 5 * SECOND, "{node}: only gave up");
+        assert!(has_installed(&mut network, node), "{node}");
+        // It was accepted all the same.
+        network.catch_up(node);
+        network.level();
+        let view = network.view(node);
+        if node == OTHER {
+            assert!(view.nodes[&node].up);
+        } else {
+            assert_eq!(view.time_ms, 50);
+        }
+    }
+}
+
+/// Leaves `node` behind by more than the others still have in their logs.
+fn fall_behind(network: &mut Cluster, node: NodeId) {
+    network.crash(node);
+    for _ in 0..8 {
+        let command = network.tick(NodeId(1));
+        network.submit(NodeId(1), command).expect("applies");
+    }
+}
+
+/// Has `node` read a snapshot from a node that goes away meanwhile.
+fn lose_the_source(node: NodeId) {
+    let mut network = cluster(3, 1, SHARDS, 7);
+    network.boot_all();
+    let parts = network.state(node).snapshot().len() / (512 << 10);
+    assert!(parts >= 2, "{parts} full parts");
+    network.compact_after(3, 0);
+    fall_behind(&mut network, node);
+    network.restart(node).expect("opens");
+    network.wait(LONG, |network| network.snapshot_from().is_some());
+    let source = network.snapshot_from().expect("a snapshot on its way");
+    network.crash(source);
+    let applied = network.state(node).applied();
+    network.catch_up(node);
+    assert!(has_installed(&mut network, node));
+    network.level();
+    assert!(network.state(node).applied() > applied);
+    network.restart(source).expect("opens");
+    network.catch_up(source);
+    network.level();
+}
+
+#[test]
+fn a_voter_that_fell_behind_reads_a_snapshot_whoever_goes_away() {
+    lose_the_source(NodeId(3));
+}
+
+#[test]
+fn a_node_without_a_vote_does_so_too() {
+    lose_the_source(OTHER);
+}
+
+#[test]
+fn a_snapshot_arrives_over_a_bad_network() {
+    let mut network = cluster(3, 1, SHARDS, 8);
+    network.boot_all();
+    network.compact_after(3, 0);
+    fall_behind(&mut network, OTHER);
+    network.set_weather(Weather {
+        delay: (Duration::ZERO, Duration::from_millis(300)),
+        lost: 20,
+        repeated: 30,
+    });
+    network.restart(OTHER).expect("opens");
+    let installed = network.wait(3 * LONG, |network| has_installed(network, OTHER));
+    assert!(installed);
+    network.set_weather(Weather::default());
+    network.catch_up(OTHER);
+    network.level();
+}
+
+/// Has `node` install a snapshot with a disk that fails at `operation`.
+fn install_with_failure(node: NodeId, operation: usize) -> Cluster {
+    let mut network = cluster(3, 1, 4, 9);
+    network.boot_all();
+    network.compact_after(3, 0);
+    fall_behind(&mut network, node);
+    network.restart(node).expect("opens");
+    let disk = network.disk(node);
+    {
+        let mut disk = disk.disk();
+        disk.fail_at = Some(disk.operations + operation);
+    }
+    network.wait(LONG, |network| {
+        !network.is_up(node) || has_installed(network, node)
+    });
+    network.pass(SECOND);
+    network
+}
+
+/// Returns whether anything failed.
+fn fail_an_install(node: NodeId, operation: usize) -> bool {
+    let network = install_with_failure(node, operation);
+    if network.is_up(node) {
+        return false;
+    }
+    for (what, disk) in aftermaths(&network.disk(node).disk()) {
+        let mut network = install_with_failure(node, operation);
+        network.crash(node);
+        network.set_disk(node, disk);
+        let context = format!("{node}, operation {operation}, {what}");
+        let restarted = network.restart(node);
+        restarted.unwrap_or_else(|error| panic!("{context}: {error}"));
+        network.catch_up(node);
+        network.level();
+        assert_eq!(network.view(node).time_ms, 80, "{context}");
+    }
+    true
+}
+
+#[test]
+fn no_failed_operation_while_a_snapshot_is_installed_leaves_a_node_behind() {
+    for node in [NodeId(3), OTHER] {
+        let next = AtomicUsize::new(0);
+        let failed: usize = std::thread::scope(|scope| {
+            let work = || {
+                let operations = std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed));
+                operations
+                    .take_while(|operation| fail_an_install(node, *operation))
+                    .count()
+            };
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(work)).collect();
+            let joined = workers.into_iter().map(|worker| worker.join());
+            joined.map(|failed| failed.expect("no worker failed")).sum()
+        });
+        // A new snapshot file, its rename and the log that follows it.
+        assert!(failed >= 6, "{node}: {failed} operations");
+    }
+}
+
+fn leads(network: &mut Cluster, node: NodeId) -> Option<bool> {
+    let events = network.events(node).into_iter();
+    let leads = events.filter_map(|event| match event {
+        RegistryEvent::Leads(leads) => Some(leads),
+        _ => None,
+    });
+    leads.last()
+}
+
+#[test]
+fn the_next_voter_leads_when_the_first_is_silent() {
+    let [first, second, third] = [1, 2, 3].map(NodeId);
+    let mut network = cluster(3, 1, 4, 10);
+    network.boot_all();
+    // What nobody says is that the first one leads.
+    let told = [first, second, third, OTHER].map(|node| leads(&mut network, node));
+    assert_eq!(told, [None, Some(false), Some(false), Some(false)]);
+
+    network.crash(first);
+    let crashed = network.now();
+    let mut took_over = None;
+    for _ in 0..8 {
+        let command = network.tick(second);
+        network.submit(second, command).expect("applies");
+        network.pass(SECOND);
+        if let Some(leads) = leads(&mut network, second) {
+            assert!(leads && took_over.is_none());
+            took_over = Some(network.now().saturating_since(crashed));
+        }
+        assert_eq!(leads(&mut network, third), None);
+        assert_eq!(leads(&mut network, OTHER), None);
+    }
+    let took_over = took_over.expect("nobody leads");
+    assert!(
+        (5 * SECOND..7 * SECOND).contains(&took_over),
+        "{took_over:?}"
+    );
+
+    network.restart(first).expect("opens");
+    network.boot(first, 9);
+    network.pass(SECOND);
+    assert_eq!(leads(&mut network, first), None);
+    assert_eq!(leads(&mut network, second), Some(false));
+}
+
+#[test]
+fn a_voter_that_was_never_asked_says_nothing_about_a_probe() {
+    let mut network = cluster(1, 1, 4, 11);
+    network.boot_all();
+    let registry = network.registry(NodeId(1)).expect("running");
+    registry.probed(77, None);
+    network.pass(SECOND);
+    network.level();
+}

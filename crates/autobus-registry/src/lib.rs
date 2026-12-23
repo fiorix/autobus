@@ -21,12 +21,14 @@ mod machine;
 mod peer;
 mod placement;
 mod recovery;
+mod relay;
 mod state;
 #[cfg(any(test, feature = "testing"))]
 mod testing;
 #[cfg(test)]
 mod tests;
 mod tick;
+mod transfer;
 mod view;
 
 pub use client::LocalRegistry;
@@ -40,3 +42,4 @@ pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{Network, TestNode, Weather};
 pub use tick::TickTimer;
+pub use transfer::{PullError, Snapshot, SnapshotPull};

@@ -11,7 +11,7 @@ use autobus_core::registry::{
     Bootstrap, Genesis, HaltReason, ProposalId, RegistryEvent, Rejected, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{RegistryMessage, RelayRefusal};
 use bytes::Bytes;
 use quepaxa::{Action, Entry, Error, Frame, Input, Outbound, PersistId, Replica, Timestamp};
 
@@ -20,6 +20,10 @@ use crate::files::Files;
 use crate::log::{Log, MAX_RECORD, OpenError};
 use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
 use crate::peer::Outbox;
+use crate::relay::{Carried, Errands};
+use crate::transfer::{Offer, Snapshot, SnapshotPull};
+
+mod peers;
 
 /// How much is applied and written from one snapshot to the next.
 const INTERVAL: Written = Written {
@@ -42,6 +46,8 @@ pub(crate) enum Request {
         /// The name that `payload` carries.
         proposal: ProposalId,
         payload: Bytes,
+        /// Whether it asks for the boot of this node.
+        boots: bool,
     },
     Barrier {
         id: RequestId,
@@ -116,12 +122,38 @@ struct Writes {
     last: Option<PersistId>,
 }
 
-/// The state after one slot.
-struct Snapshot {
-    through: Slot,
-    state: Bytes,
-    /// The state of the replica after that slot.
-    core: Bytes,
+/// A payload that was not handed to the replica yet.
+struct Submission {
+    id: ProposalId,
+    payload: Bytes,
+    boots: bool,
+    /// Whether another node asked for it.
+    carried: bool,
+}
+
+impl Submission {
+    fn carried(id: ProposalId, payload: Bytes) -> Self {
+        Self {
+            id,
+            payload,
+            boots: false,
+            carried: true,
+        }
+    }
+}
+
+/// A proposal of this node that was not found in the log yet.
+struct Open {
+    request: RequestId,
+    /// When its fate counts as unknown.
+    until: MonoTime,
+}
+
+struct Barrier {
+    request: RequestId,
+    /// By the clock of the client.
+    started: MonoTime,
+    until: MonoTime,
 }
 
 /// What was applied and written since the last snapshot.
@@ -154,19 +186,32 @@ pub(crate) struct Engine<F> {
     written: Written,
     interval: Written,
     lag: Written,
-    /// Not handed to the replica yet, so that they can share a slot.
-    submitted: Vec<(RequestId, ProposalId, Bytes)>,
-    /// Handed to the replica and not found in the log.
-    open: BTreeMap<ProposalId, RequestId>,
-    /// When each open barrier was requested.
-    barriers: BTreeMap<quepaxa::ProposalId, (RequestId, MonoTime)>,
+    /// They wait for each other, so that they can share a slot.
+    submitted: Vec<Submission>,
+    open: BTreeMap<ProposalId, Open>,
+    /// What the replica calls the proposals that it was given.
+    names: BTreeMap<quepaxa::ProposalId, ProposalId>,
+    barriers: BTreeMap<quepaxa::ProposalId, Barrier>,
+    /// What other nodes sent, apart from what the replica takes in.
+    letters: Vec<(Origin, RegistryMessage)>,
+    errands: Errands,
+    carried: Carried,
+    next_probe: u64,
+    /// The snapshot that others read here.
+    offer: Offer,
+    /// The snapshot that this node reads elsewhere.
+    pull: Option<(NodeId, SnapshotPull)>,
+    next_read: u64,
+    arrived: Option<Snapshot>,
+    /// Whether the client believes that this voter leads.
+    leads: bool,
 }
 
 impl<F: Files> Engine<F> {
     /// Creates a registry that has applied `bootstrap` at slot 0. The group
     /// has to begin with the voter that this makes.
     pub fn create(files: F, seat: Seat, bootstrap: Bootstrap) -> Result<Self, OpenError> {
-        let proposal = founding(bootstrap);
+        let proposal = founding(bootstrap.clone());
         let mut trial = Registry::new();
         let entry = trial
             .apply(Slot(0), &proposal)
@@ -183,7 +228,8 @@ impl<F: Files> Engine<F> {
             return Err(OpenError::Rejected(Rejected::Invalid));
         }
         let log = Log::create(files)?;
-        let mut engine = Self::start(seat, Registry::new(), log)?;
+        let follow = bootstrap.settings.follow_interval_ms;
+        let mut engine = Self::start(seat, Registry::new(), log, follow)?;
         engine
             .found(proposal.to_bytes().into())
             .map_err(Failure::refuses)?;
@@ -218,7 +264,8 @@ impl<F: Files> Engine<F> {
             .applied()
             .ok_or(OpenError::Corrupt("the snapshot is empty"))?;
         let log = Log::create(files)?;
-        let mut engine = Self::start(seat, registry, log)?;
+        let follow = follow_interval(&registry);
+        let mut engine = Self::start(seat, registry, log, follow)?;
         engine.replacement = Some(Snapshot {
             through: applied,
             state,
@@ -249,7 +296,8 @@ impl<F: Files> Engine<F> {
         let through = registry
             .applied()
             .ok_or(OpenError::Corrupt("the snapshot is empty"))?;
-        let config = config(&seat.genesis, seat.replica, seat.seed);
+        let follow = follow_interval(&registry);
+        let config = config(&seat.genesis, seat.replica, seat.seed, follow);
         let start = timestamp(MonoTime::ZERO);
         let replica = Replica::new(config, records.iter().cloned(), start).map_err(group)?;
 
@@ -279,8 +327,8 @@ impl<F: Files> Engine<F> {
     }
 
     /// An engine whose replica has never run before.
-    fn start(seat: Seat, registry: Registry, log: Log<F>) -> Result<Self, OpenError> {
-        let config = config(&seat.genesis, seat.replica, seat.seed);
+    fn start(seat: Seat, registry: Registry, log: Log<F>, follow: u64) -> Result<Self, OpenError> {
+        let config = config(&seat.genesis, seat.replica, seat.seed, follow);
         let replica = Replica::bootstrap(config, timestamp(MonoTime::ZERO)).map_err(group)?;
         Ok(Self::new(seat, replica, registry, log))
     }
@@ -304,7 +352,17 @@ impl<F: Files> Engine<F> {
             lag: LAG,
             submitted: Vec::new(),
             open: BTreeMap::new(),
+            names: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            letters: Vec::new(),
+            errands: Errands::default(),
+            carried: Carried::default(),
+            next_probe: 0,
+            offer: Offer::default(),
+            pull: None,
+            next_read: 0,
+            arrived: None,
+            leads: true,
         }
     }
 
@@ -324,6 +382,24 @@ impl<F: Files> Engine<F> {
 
     /// When [`run`](Self::run) has to be called again if nothing arrives.
     pub fn deadline(&self) -> Option<MonoTime> {
+        let open = self.open.values().map(|open| open.until).min();
+        let barriers = self.barriers.values().map(|barrier| barrier.until).min();
+        let pull = self.pull.as_ref().map(|(_, pull)| pull.deadline());
+        let all = [
+            self.timer(),
+            open,
+            barriers,
+            self.errands.deadline(),
+            self.carried.deadline(),
+            self.offer.deadline(),
+            pull,
+            self.leads_from().filter(|at| *at > self.now),
+        ];
+        all.into_iter().flatten().min()
+    }
+
+    /// When the replica has something to do.
+    fn timer(&self) -> Option<MonoTime> {
         self.replica.next_deadline().map(mono_time)
     }
 
@@ -343,11 +419,33 @@ impl<F: Files> Engine<F> {
                 id,
                 proposal,
                 payload,
-            } => self.submitted.push((id, proposal, payload)),
+                boots,
+            } => {
+                // The voter that a boot goes through may wait as long for
+                // the process that it replaces.
+                let patience = self.patience() * if boots { 2 } else { 1 };
+                let open = Open {
+                    request: id,
+                    until: self.now + patience,
+                };
+                self.open.insert(proposal, open);
+                self.submitted.push(Submission {
+                    id: proposal,
+                    payload,
+                    boots,
+                    carried: false,
+                });
+            }
             Request::Barrier { id, started } => {
+                let until = self.now + self.patience();
                 match self.call(|replica, now| replica.read_barrier(now)) {
                     Ok(barrier) => {
-                        self.barriers.insert(barrier, (id, started));
+                        let open = Barrier {
+                            request: id,
+                            started,
+                            until,
+                        };
+                        self.barriers.insert(barrier, open);
                     }
                     Err(error) => events.push(self.refusal(id, error)),
                 }
@@ -358,14 +456,16 @@ impl<F: Files> Engine<F> {
     /// Takes in what another node sent. [`run`](Self::run) answers it.
     pub fn deliver(&mut self, now: MonoTime, origin: Origin, message: RegistryMessage) {
         self.now = self.now.max(now);
-        if let RegistryMessage::Consensus(frame) = message {
-            // The crate believes what a frame says about its sender. Only
-            // the link proves it.
-            let sender = quepaxa::peek_header(&frame).map(|header| header.from);
-            if sender.is_some() && sender == self.replica_of(origin.peer.node) {
-                // A fenced replica ignores this, and `run` finds it fenced.
-                let _ = self.call(|replica, now| replica.handle(now, Input::Message(frame)));
-            }
+        let RegistryMessage::Consensus(frame) = message else {
+            self.letters.push((origin, message));
+            return;
+        };
+        // The crate believes what a frame says about its sender. Only the
+        // link proves it.
+        let sender = quepaxa::peek_header(&frame).map(|header| header.from);
+        if sender.is_some() && sender == self.replica_of(origin.peer.node) {
+            // A fenced replica ignores this, and `run` finds it fenced.
+            let _ = self.call(|replica, now| replica.handle(now, Input::Message(frame)));
         }
     }
 
@@ -378,18 +478,43 @@ impl<F: Files> Engine<F> {
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         self.now = self.now.max(now);
-        self.propose(events);
-        if self.deadline().is_some_and(|at| at <= self.now) {
-            let _ = self.call(|replica, now| replica.handle_timeout(now));
-        }
-        self.advance(events).map_err(|failure| {
-            // Whatever reached the replica may be decided without this one.
+        self.take_turn(events).map_err(|failure| {
+            // Whatever left this engine may be decided without it.
             let open = std::mem::take(&mut self.open).into_values();
             let barriers = std::mem::take(&mut self.barriers).into_values();
-            let requests = open.chain(barriers.map(|(request, _)| request));
+            let requests = open
+                .map(|open| open.request)
+                .chain(barriers.map(|barrier| barrier.request));
             events.extend(requests.map(|request| RegistryEvent::Unknown { request }));
             failure.halts()
         })
+    }
+
+    fn take_turn(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
+        if self.timer().is_some_and(|at| at <= self.now) {
+            let _ = self.call(|replica, now| replica.handle_timeout(now));
+        }
+        // Only what is asked of the disk waits, for what follows to share
+        // it.
+        self.carry_out_all(events)?;
+        self.read_letters(events)?;
+        for id in self.carried.overdue(self.now) {
+            self.release(&id);
+        }
+        self.propose(events);
+        self.send_due();
+        self.advance(events)?;
+        if let Some(snapshot) = self.arrived.take() {
+            self.install(snapshot, events)?;
+            self.advance(events)?;
+        }
+        self.expire(events);
+        let leads = self.leads_from().is_some_and(|at| at <= self.now);
+        if leads != self.leads {
+            self.leads = leads;
+            events.push(RegistryEvent::Leads(leads));
+        }
+        Ok(())
     }
 
     /// Hands over everything submitted at once, so that it shares slots.
@@ -397,18 +522,54 @@ impl<F: Files> Engine<F> {
         if self.submitted.is_empty() {
             return;
         }
+        let votes = self.replica.is_member();
+        let alone = self.is_alone();
         let submitted = std::mem::take(&mut self.submitted);
-        let payloads = submitted.iter().map(|(_, _, payload)| payload.clone());
+        let (own, errands) = submitted
+            .into_iter()
+            .partition::<Vec<_>, _>(|s| s.carried || votes && (alone || !s.boots));
+        for errand in errands {
+            self.errands.add(self.now, errand.id, errand.payload);
+        }
+        let payloads = own.iter().map(|submission| submission.payload.clone());
         let results = self.call(|replica, now| replica.propose_batch(now, payloads));
-        let results = results.unwrap_or_else(|error| vec![Err(error); submitted.len()]);
-        for ((request, proposal, _), result) in submitted.into_iter().zip(results) {
+        let results = results.unwrap_or_else(|error| vec![Err(error); own.len()]);
+        for (submission, result) in own.into_iter().zip(results) {
+            let id = submission.id;
             match result {
-                Ok(_) => {
-                    self.open.insert(proposal, request);
+                Ok(name) => {
+                    self.names.insert(name, id);
                 }
-                Err(error) => events.push(self.refusal(request, error)),
+                Err(_) if submission.carried => {
+                    if let Some(origin) = self.carried.forget(&id) {
+                        self.answer(origin, id, Err(RelayRefusal::Busy));
+                    }
+                }
+                Err(error) => {
+                    let open = self.open.remove(&id);
+                    events.extend(open.map(|open| self.refusal(open.request, error)));
+                }
             }
         }
+    }
+
+    /// Gives up on whatever took too long. It may still be decided.
+    fn expire(&mut self, events: &mut Vec<RegistryEvent>) {
+        let now = self.now;
+        let late = self.open.iter().filter(|(_, open)| open.until <= now);
+        for id in late.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.give_up(&id, events);
+        }
+        self.barriers.retain(|_, barrier| {
+            let waits = barrier.until > now;
+            if !waits {
+                events.push(RegistryEvent::Unknown {
+                    request: barrier.request,
+                });
+            }
+            waits
+        });
+        self.carried.expire(now);
     }
 
     fn refusal(&self, request: RequestId, error: Error) -> RegistryEvent {
@@ -459,14 +620,19 @@ impl<F: Files> Engine<F> {
         let barrier = self
             .call(|replica, now| replica.read_barrier(now))
             .map_err(refused)?;
-        self.barriers.insert(barrier, (RequestId(0), self.now));
+        let nobody = Barrier {
+            request: RequestId(0),
+            started: self.now,
+            until: self.now,
+        };
+        self.barriers.insert(barrier, nobody);
         loop {
             self.advance(&mut Vec::new())?;
             if self.barriers.is_empty() {
                 return Ok(());
             }
             // Without a timer nothing would ever happen again.
-            let next = self.deadline().ok_or(HaltReason::Storage)?;
+            let next = self.timer().ok_or(HaltReason::Storage)?;
             self.now = self.now.max(next);
             self.call(|replica, now| replica.handle_timeout(now))
                 .map_err(refused)?;
@@ -479,11 +645,16 @@ impl<F: Files> Engine<F> {
         members.iter().all(|member| member.id == self.replica.id()) && !members.is_empty()
     }
 
+    fn carry_out_all(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
+        while let Some(action) = self.actions.pop_front() {
+            self.carry_out(action, events)?;
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
         loop {
-            while let Some(action) = self.actions.pop_front() {
-                self.carry_out(action, events)?;
-            }
+            self.carry_out_all(events)?;
             if self.replica.is_fenced() {
                 // Nobody reported a failed write to it, so it cannot decode
                 // what was decided.
@@ -538,15 +709,31 @@ impl<F: Files> Engine<F> {
             Action::Send(message) => self.send(message),
             Action::Commit { slot, entries } => self.commit(Slot(slot.0), &entries, events)?,
             Action::ReadReady { id, slot } => {
-                if let Some((request, started)) = self.barriers.remove(&id) {
+                if let Some(barrier) = self.barriers.remove(&id) {
                     events.push(RegistryEvent::Barrier {
-                        request,
-                        started,
+                        request: barrier.request,
+                        started: barrier.started,
                         slot: Slot(slot.0),
                     });
                 }
             }
-            // The fate of a proposal is read from the slot that holds it.
+            // The fate of a proposal is read from the slot that holds it. If
+            // that was applied and the proposal is still open, a snapshot
+            // took the place of the slot, and nobody here saw the outcome.
+            Action::Committed { id, slot } => {
+                if let Some(id) = self.names.remove(&id)
+                    && self.registry.applied() >= Some(Slot(slot.0))
+                {
+                    self.give_up(&id, events);
+                    if let Some(origin) = self.carried.forget(&id) {
+                        self.answer(origin, id, Err(RelayRefusal::Unknown));
+                    }
+                }
+            }
+            Action::Dropped { id, .. } => {
+                self.names.remove(&id);
+            }
+            Action::SnapshotNeeded { peer, through } => self.fetch(peer, Slot(through.0)),
             _ => {}
         }
         Ok(())
@@ -572,9 +759,13 @@ impl<F: Files> Engine<F> {
             });
         }
         for (proposal, outcomes) in proposals.iter().zip(applied.outcomes) {
-            if let Some(request) = self.open.remove(&proposal.id) {
+            self.errands.remove(&proposal.id);
+            if let Some(origin) = self.carried.decide(&proposal.id, slot) {
+                self.answer(origin, proposal.id, Ok(slot));
+            }
+            if let Some(open) = self.open.remove(&proposal.id) {
                 events.push(RegistryEvent::Completed {
-                    request,
+                    request: open.request,
                     slot,
                     outcomes,
                 });
@@ -658,6 +849,14 @@ fn group(error: Error) -> OpenError {
     OpenError::Corrupt(match error {
         Error::InvalidConfig(_) => "the registry belongs to another cluster or generation",
         _ => "a consensus record does not decode",
+    })
+}
+
+fn follow_interval(registry: &Registry) -> u64 {
+    let view = registry.view();
+    // Without a cluster there is nobody to follow.
+    view.map_or(u64::from(u32::MAX), |view| {
+        view.cluster.settings.follow_interval_ms
     })
 }
 
