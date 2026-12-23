@@ -2,6 +2,7 @@
 //! completion queue. The owner never waits for a worker in submit or poll.
 
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
@@ -32,11 +33,17 @@ impl Threaded {
             .name("autobus-flush".into())
             .spawn(move || {
                 for job in rx {
-                    let output = finish(writer.run(job));
+                    // A partially executed write cannot safely be retried.
+                    let output = catch_unwind(AssertUnwindSafe(|| finish(writer.run(job))))
+                        .unwrap_or_else(|_| Output::Fatal(io::Error::other("flusher panicked")));
+                    let fatal = matches!(output, Output::Fatal(_));
                     if send.send((None, output)).is_err() {
                         break;
                     }
                     wake.wake_by_ref();
+                    if fatal {
+                        break;
+                    }
                 }
             })?;
         let mut driver = Self {
@@ -56,8 +63,14 @@ impl Threaded {
                 .spawn(move || {
                     let mut slot_buf = ReadSlot::default();
                     for (ticket, scan) in rx {
-                        let output =
-                            Output::Read(ticket, finish(scan.run_on(&device, &mut slot_buf)));
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            finish(scan.run_on(&device, &mut slot_buf))
+                        }))
+                        .unwrap_or_else(|_| {
+                            slot_buf = ReadSlot::default();
+                            Err(StoreError::Io)
+                        });
+                        let output = Output::Read(ticket, result);
                         if send.send((Some(slot), output)).is_err() {
                             break;
                         }

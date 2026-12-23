@@ -133,7 +133,10 @@ impl Memory {
         let d = Device(Arc::new(self.clone()));
         config.validate(d.alignment())?;
         if self.bytes("meta.journal").is_none() {
-            if !d.partitions()?.is_empty() || self.bytes("meta.checkpoint").is_some() {
+            if !d.partitions()?.is_empty()
+                || self.bytes("meta.checkpoint").is_some()
+                || self.bytes("meta.head").is_some()
+            {
                 return Err(invalid("missing meta.journal"));
             }
             Journal::init(&d)?;
@@ -152,13 +155,13 @@ impl Store {
         start: impl FnOnce(Writer) -> io::Result<Box<dyn Driver>>,
     ) -> io::Result<Self> {
         cfg.validate(d.alignment())?;
-        let journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
+        let mut journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
         if let (Some(node), Some(boot)) = (expected_node, journal.state.boot)
             && node != boot.node
         {
             return Err(invalid("meta.journal boot does not match DATA/store.id"));
         }
-        let recovery = partition::recover(&d, cfg.clone(), &journal.state)?;
+        let recovery = partition::recover(&d, cfg.clone(), &mut journal)?;
         let mut epochs = BTreeMap::new();
         for s in &recovery.startup.epochs {
             let saved = &journal.state.epochs[&s.key];
@@ -220,6 +223,13 @@ impl Store {
         })
     }
 
+    /// Whether a fatal writer or journal error stopped all submissions.
+    /// Check after draining events. A failed marker with no pending
+    /// operation may have no ticket or dirty epoch to report.
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
     /// Gives one simulated worker a turn through at most one IO operation.
     /// Poll to consume the result and schedule dependent work. Returns
     /// false for an idle slot or a threaded store.
@@ -243,7 +253,10 @@ impl Store {
             || m.replica.generation != m.key.generation
             || m.sequencer.generation != m.key.generation
             || m.key.shard.0 >= self.cfg.shards
-            || m.replica.boot_slot > b.boot_slot
+            // Registry slots are comparable only within a generation.
+            // Historical assignments are checked against the stored
+            // member below. Append and Commit require this exact boot.
+            || (m.replica.generation == b.generation && m.replica.boot_slot > b.boot_slot)
         {
             return Err(StoreError::Stale);
         }
@@ -290,7 +303,7 @@ impl Store {
                 expected: tail.next().expect("a larger offset exists"),
             });
         }
-        let mut total = 0usize;
+        let mut new_bytes = 0usize;
         for (i, r) in a.records.iter().enumerate() {
             let key = a.member.key;
             if r.position().epoch_key(key.shard) != key
@@ -303,12 +316,12 @@ impl Store {
             {
                 return Err(StoreError::Invalid);
             }
-            total = total.saturating_add(block::charge(r));
+            if r.position().offset() > tail {
+                new_bytes = new_bytes.saturating_add(block::charge(r));
+            }
         }
-        if total > self.cfg.buffer_bytes {
-            return Err(StoreError::TooLarge {
-                required: total as u64,
-            });
+        if new_bytes > self.cfg.buffer_bytes {
+            return Err(StoreError::Invalid);
         }
         if first <= tail {
             let n = a.records.partition_point(|r| r.position().offset() <= tail);
@@ -591,7 +604,10 @@ impl Store {
                     StoreReply::Sealed(report)
                 }
                 Entry::Verified(receipt) => StoreReply::Verified(receipt),
-                Entry::Clean(..) | Entry::Quiesced(..) | Entry::Progress { .. } => StoreReply::Done,
+                Entry::Clean(..)
+                | Entry::Quiesced(..)
+                | Entry::Progress { .. }
+                | Entry::Rescanned { .. } => StoreReply::Done,
             };
             if let Some(t) = ticket {
                 self.complete(t, Ok(reply));
@@ -625,7 +641,11 @@ impl Store {
             Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
             Some(Active::Capacity) | None => {}
         }
-        for (_, ticket) in std::mem::take(&mut self.changes) {
+        let mut affected = std::collections::BTreeSet::new();
+        for (entry, ticket) in std::mem::take(&mut self.changes) {
+            if let Entry::Open(m, _) | Entry::Quiesced(m, _) = entry {
+                affected.insert(m.key);
+            }
             if let Some(t) = ticket {
                 self.complete(t, Err(error));
             }
@@ -634,7 +654,12 @@ impl Store {
             let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) = barrier;
             self.complete(t, Err(error));
         }
-        for key in self.epochs.keys().copied().collect::<Vec<_>>() {
+        affected.extend(
+            self.epochs
+                .iter()
+                .filter_map(|(&key, e)| (e.tail > e.durable && !e.dirty).then_some(key)),
+        );
+        for key in affected {
             self.fault(key, error);
         }
     }
@@ -865,7 +890,10 @@ impl LocalStore for Store {
                         self.halt(StoreError::Io);
                     }
                 }
-                Output::Written(result) => self.on_write(result),
+                Output::Written(result, full) => {
+                    self.capacity(full);
+                    self.on_write(result);
+                }
                 Output::Read(t, result) => self.after_read(t, result),
                 Output::Capacity(full) => {
                     self.active = None;

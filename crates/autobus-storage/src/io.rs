@@ -36,7 +36,7 @@ impl AlignedBuf {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(Error::other)?;
         bytes.resize(size, 0u8);
-        let start = bytes.as_ptr().align_offset(align);
+        let start = bytes.as_ptr().addr().wrapping_neg() & (align - 1);
         Ok(Self { bytes, start, len })
     }
 }
@@ -59,6 +59,9 @@ pub(crate) trait Backend: Send + Sync {
     fn alignment(&self) -> usize;
     fn partitions(&self) -> io::Result<Vec<u64>>;
     fn len(&self, path: &str) -> io::Result<u64>;
+    fn has_slack(&self, _path: &str) -> io::Result<bool> {
+        Ok(false)
+    }
     fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
     fn read_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer;
     fn write_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer;
@@ -69,6 +72,7 @@ pub(crate) trait Backend: Send + Sync {
     fn sync_data(&self, path: &str) -> io::Result<()>;
     // Only file-backed devices retain writer handles for deferred errors.
     fn discard_handles(&self) {}
+    fn discard_index(&self, _path: &str) {}
     fn sync_dir(&self, log: bool) -> io::Result<()>;
     fn full(&self, growth: u64, recovering: bool) -> io::Result<bool>;
 }
@@ -103,6 +107,31 @@ impl ReadSlot {
 impl Device {
     pub fn read(&self, path: &str, offset: u64, len: usize) -> io::Result<AlignedBuf> {
         self.read_into(path, offset, AlignedBuf::new(len, self.alignment())?)
+    }
+
+    // A bad sector makes just this span unavailable. Configuration,
+    // allocation and access failures must still stop startup.
+    pub fn probe(&self, path: &str, offset: u64, len: usize) -> io::Result<Option<AlignedBuf>> {
+        let buf = AlignedBuf::new(len, self.alignment())?;
+        let (buf, result) = self.read_at(path, offset, buf);
+        match result {
+            Ok(n) if n == len => Ok(Some(buf)),
+            Ok(_) => {
+                eprintln!("short read {path} at {offset}");
+                Ok(None)
+            }
+            #[cfg(target_os = "linux")]
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                eprintln!("read {path} at {offset}: {e}");
+                Ok(None)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                eprintln!("read {path} at {offset}: {e}");
+                Ok(None)
+            }
+            Err(e) => Err(context("read", path, e)),
+        }
     }
 
     fn read_into(&self, path: &str, offset: u64, buf: AlignedBuf) -> io::Result<AlignedBuf> {

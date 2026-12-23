@@ -474,7 +474,7 @@ fn invalid_header_length_and_crc_do_not_truncate_the_next_block() {
 
 #[test]
 fn checkpoint_rotation_survives_each_io_boundary() {
-    for stop in 0..=12 {
+    for stop in 0..=16 {
         let d = Memory::default();
         let mut cfg = config();
         cfg.checkpoint_bytes = 1;
@@ -598,6 +598,117 @@ mod ext4 {
             thread::park_timeout(until.saturating_duration_since(Instant::now()));
         }
     }
+    struct CountWakes(std::sync::mpsc::Sender<()>);
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn threaded_panics_wake_and_complete_their_tickets() {
+        let d = Memory::default();
+        drop(d.open(config()).unwrap());
+        let device = crate::io::Device(Arc::new(d.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = Waker::from(Arc::new(CountWakes(tx)));
+        let mut s = Store::open(device, config(), None, |writer| {
+            Ok(Box::new(crate::threaded::Threaded::new(writer, wake)?))
+        })
+        .unwrap();
+        let signaled = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for op in [StoreOp::BeginBoot(boot(1)), append(1, 1), StoreOp::Flush] {
+            assert!(matches!(s.submit(op, NOW), Ok(Started::Pending(_))));
+            signaled();
+            let events: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, StoreEvent::Complete { result: Ok(_), .. }))
+            );
+        }
+        d.inject(Fault::ReadPanic);
+        let Started::Pending(ticket) = s.submit(StoreOp::Read(read(1)), NOW).unwrap() else {
+            panic!()
+        };
+        signaled();
+        assert_eq!(
+            s.poll(),
+            Some(StoreEvent::Complete {
+                ticket,
+                result: Err(StoreError::Io)
+            })
+        );
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            let Started::Pending(t) = s.submit(StoreOp::Read(read(1)), NOW).unwrap() else {
+                panic!()
+            };
+            tickets.push(t);
+        }
+        for _ in 0..2 {
+            signaled();
+            let Some(StoreEvent::Complete {
+                ticket,
+                result: Ok(StoreReply::Page(_)),
+            }) = s.poll()
+            else {
+                panic!()
+            };
+            tickets.remove(tickets.iter().position(|&t| t == ticket).unwrap());
+        }
+        assert!(tickets.is_empty());
+
+        d.inject(Fault::WritePanic);
+        assert!(matches!(s.submit(append(2, 2), NOW), Ok(Started::Ready(_))));
+        let Started::Pending(ticket) = s.submit(StoreOp::Flush, NOW).unwrap() else {
+            panic!()
+        };
+        signaled();
+        let events: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+        assert!(s.is_halted());
+        assert!(events.contains(&StoreEvent::Complete {
+            ticket,
+            result: Err(StoreError::Io)
+        }));
+        assert!(events.contains(&StoreEvent::Fault {
+            key: member().key,
+            last_durable: off(1),
+            error: StoreError::Io
+        }));
+    }
+
+    #[test]
+    fn drop_joins_pending_reads_and_restart_releases_unused_space() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = Scratch::new();
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let cfg = Config {
+            allocation_step: 8192,
+            ..config()
+        };
+        let mut s = lock
+            .start(NodeId(1), lock.store_id(), cfg.clone(), waker())
+            .unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        wait(&mut s, append(1, 1));
+        wait(&mut s, StoreOp::Flush);
+        for _ in 0..2 {
+            assert!(matches!(
+                s.submit(StoreOp::Read(read(1)), NOW),
+                Ok(Started::Pending(_))
+            ));
+        }
+        drop(s);
+        let s = lock
+            .start(NodeId(1), lock.store_id(), cfg, waker())
+            .unwrap();
+        assert_eq!(s.startup().epochs[0].durable, off(1));
+        let meta = dir.0.join(FILE).metadata().unwrap();
+        assert_eq!(meta.len(), 4096);
+        assert_eq!(meta.blocks() * 512, meta.len());
+    }
+
     #[test]
     fn separate_metadata_and_duplicate_owners() {
         let dir = Scratch::new();
@@ -642,6 +753,8 @@ mod ext4 {
         assert!(meta.blocks() * 512 >= 8192);
         let expected = wait(&mut s, StoreOp::Read(read(3)));
         wait(&mut s, StoreOp::Shutdown);
+        let meta = data.join(FILE).metadata().unwrap();
+        assert_eq!(meta.blocks() * 512, meta.len());
         drop(s);
         drop(lock);
         let lock = StoreLock::open(data, None, false).unwrap();
@@ -810,7 +923,7 @@ fn verified_suffix_survives_lost_progress_as_evidence_of_damage() {
     let r = report(&mut s);
     assert!(!r.clean);
     assert_eq!(r.tail, Offset::ZERO);
-    assert_eq!(r.unavailable, [range(2, 2)]);
+    assert_eq!(r.unavailable, [range(1, 2)]);
 }
 
 #[test]
@@ -1018,4 +1131,640 @@ fn same_block_can_hold_multiple_epochs_and_sorted_queue_runs() {
             scanned_through: off(4),
         }))
     );
+}
+
+#[test]
+fn reserve_stops_admission_but_drains_both_buffers() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    let Started::Pending(_) = s.submit(StoreOp::Flush, NOW).unwrap() else {
+        panic!()
+    };
+    call(&mut s, append(2, 2)).unwrap();
+    d.set_full(true);
+    let events = drive(&mut s);
+    assert!(events.contains(&StoreEvent::Capacity { full: true }));
+    assert!(events.contains(&StoreEvent::Durable {
+        member: member(),
+        through: off(1)
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StoreEvent::Fault { .. }))
+    );
+    assert_eq!(call(&mut s, append(3, 3)), Err(StoreError::Full));
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    let mut s = restart(s, &d);
+    let r = report(&mut s);
+    assert!(r.clean);
+    assert_eq!(r.tail, off(2));
+
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    d.inject(Fault::NoSpace);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Full));
+    assert!(!report(&mut s).clean);
+}
+
+#[test]
+fn index_errors_cannot_fail_a_flush_or_clean_shutdown() {
+    for during_flush in [true, false] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 2)).unwrap();
+        if during_flush {
+            d.inject(Fault::IndexWrite);
+        }
+        call(&mut s, StoreOp::Flush).unwrap();
+        if !during_flush {
+            d.inject(Fault::IndexWrite);
+        }
+        call(&mut s, StoreOp::Shutdown).unwrap();
+        let path = index::path(1);
+        assert_eq!(d.bytes(&path).unwrap().is_empty(), during_flush);
+        let expected = d.bytes(FILE).unwrap();
+        let mut s = restart(s, &d);
+        assert!(s.startup().clean_shutdown);
+        assert!(s.startup().epochs[0].clean);
+        assert_eq!(d.bytes(FILE).unwrap(), expected);
+        assert!(!d.bytes(&path).unwrap().is_empty());
+        assert!(matches!(
+            call(&mut s, StoreOp::Read(read(2))),
+            Ok(StoreReply::Page(_))
+        ));
+    }
+}
+
+#[test]
+fn only_an_unconfirmed_zero_padded_journal_tail_is_torn() {
+    use crate::io::Backend;
+    const LOG: &str = "meta.journal";
+    for at in [0, 4, 20, 27, 35, 60] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        let before = d.bytes(LOG).unwrap();
+        d.inject(Fault::MetaZeros(at));
+        assert_eq!(call(&mut s, append(1, 1)), Err(StoreError::Io));
+        drop(s);
+        d.crash();
+        assert!(d.bytes(LOG).unwrap().len() > before.len() + at);
+        let s = d.open(config()).unwrap();
+        assert!(s.startup().epochs.is_empty());
+        assert_eq!(d.bytes(LOG).unwrap(), before);
+    }
+    let d = Memory::default();
+    let mut s = running(&d);
+    let at = d.bytes(LOG).unwrap().len();
+    call(&mut s, append(1, 1)).unwrap();
+    drop(s);
+    for (i, b) in d.bytes(LOG).unwrap().into_iter().enumerate().skip(at) {
+        d.corrupt(LOG, i, b).unwrap();
+    }
+    d.crash();
+    assert!(d.open(config()).err().unwrap().to_string().contains(LOG));
+
+    let d = Memory::default();
+    drop(running(&d));
+    d.write_meta(LOG, &[0xee; 64], true).unwrap();
+    d.sync_data(LOG).unwrap();
+    d.crash();
+    assert!(d.open(config()).err().unwrap().to_string().contains(LOG));
+}
+
+#[test]
+fn unreadable_probe_and_body_preserve_later_blocks() {
+    for bad in [0, 4096] {
+        let d = Memory::default();
+        let cfg = Config {
+            buffer_bytes: 32768,
+            segment_bytes: 16384,
+            partition_bytes: 32768,
+            index_bytes: 65536,
+            ..config()
+        };
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        call(&mut s, append(1, 35)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        let len = d.bytes(FILE).unwrap().len();
+        assert!(len > 4096);
+        call(&mut s, append(36, 37)).unwrap();
+        call(&mut s, StoreOp::Shutdown).unwrap();
+        drop(s);
+        d.crash();
+        d.inject(Fault::ReadError(bad));
+        let mut s = d.open(cfg).unwrap();
+        let e = &s.startup().epochs[0];
+        assert!(!e.clean);
+        assert_eq!(e.durable, off(0));
+        assert_eq!(e.unavailable, [range(1, 35)]);
+        assert_eq!(e.beyond, [range(36, 37)]);
+        assert_eq!(d.bytes(FILE).unwrap().len(), len + 4096);
+        call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+        let r = report(&mut s);
+        assert_eq!(r.beyond, [range(36, 37)]);
+        let op = ReadOp {
+            after: off(35),
+            ..read(37)
+        };
+        assert!(matches!(
+            call(&mut s, StoreOp::Read(op)),
+            Ok(StoreReply::Page(_))
+        ));
+    }
+}
+
+#[test]
+fn rescanned_prefix_survives_later_damage_without_a_receipt() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 2)).unwrap();
+    d.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    drop(s);
+    d.crash();
+    let s = d.open(config()).unwrap();
+    assert_eq!(s.startup().epochs[0].durable, off(2));
+    let data = d.bytes(FILE).unwrap();
+    d.corrupt(FILE, block::header_len(&data).unwrap() + 6, 1)
+        .unwrap();
+    let s = restart(s, &d);
+    let e = &s.startup().epochs[0];
+    assert!(!e.clean);
+    assert_eq!(e.unavailable, [range(1, 1)]);
+    assert_eq!(e.beyond, [range(2, 2)]);
+    assert_eq!(d.bytes(FILE).unwrap().len(), data.len());
+}
+
+fn verify(first: u64, last: u64) -> StoreOp {
+    StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(first, last),
+    }
+}
+
+#[test]
+fn receipt_alone_proves_the_lost_suffix_beyond_a_gap() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(2, 2)).unwrap();
+    d.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    d.corrupt(FILE, 0, 1).unwrap();
+    let mut s = restart(s, &d);
+    assert_eq!(s.startup().epochs[0].durable, off(0));
+    assert_eq!(s.startup().epochs[0].beyond, [range(2, 2)]);
+    call(&mut s, fence()).unwrap();
+    assert!(matches!(
+        call(&mut s, verify(2, 2)),
+        Ok(StoreReply::Verified(_))
+    ));
+    d.corrupt(FILE, 4096, 1).unwrap();
+    let s = restart(s, &d);
+    assert_eq!(s.startup().epochs[0].unavailable, [range(1, 2)]);
+}
+
+#[test]
+fn full_length_torn_block_discards_even_an_intact_chunk() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 2)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let bytes = d.bytes(FILE).unwrap();
+    let start = block::header_len(&bytes).unwrap();
+    let first_chunk = start + bytes[start..].iter().position(|&b| b != 0).unwrap();
+    for at in [first_chunk, bytes.len() - 1] {
+        assert_ne!(bytes[at], 0);
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 2)).unwrap();
+        d.inject(Fault::DataTear(at));
+        assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+        assert_eq!(d.bytes(FILE).unwrap().len(), bytes.len());
+        let s = restart(s, &d);
+        let e = &s.startup().epochs[0];
+        assert_eq!(e.durable, off(0));
+        assert!(e.beyond.is_empty());
+        assert!(!e.clean);
+        assert!(d.bytes(FILE).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn crash_at_every_flush_seal_and_shutdown_boundary() {
+    for op in [StoreOp::Flush, fence(), StoreOp::Shutdown] {
+        for stop in 0..80 {
+            let d = Memory::default();
+            let cfg = Config {
+                allocation_step: 8192,
+                ..config()
+            };
+            let mut s = d.open(cfg.clone()).unwrap();
+            call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+            call(&mut s, append(1, 2)).unwrap();
+            s.submit(op.clone(), NOW).unwrap();
+            let mut fenced = false;
+            let mut durable = false;
+            let mut done = false;
+            for _ in 0..stop {
+                assert!(s.step(Worker::Flusher));
+                while let Some(event) = s.poll() {
+                    match event {
+                        StoreEvent::Complete {
+                            result: Ok(StoreReply::Fenced(_)),
+                            ..
+                        } => {
+                            fenced = true;
+                            s.submit(seal(), NOW).unwrap();
+                        }
+                        StoreEvent::Durable { through, .. } => {
+                            assert_eq!(through, off(2));
+                            durable = true;
+                        }
+                        StoreEvent::Complete {
+                            result: Ok(StoreReply::Sealed(r)),
+                            ..
+                        } => {
+                            assert!(r.clean && fenced);
+                            assert_eq!(r.tail, off(2));
+                            done = true;
+                        }
+                        StoreEvent::Complete {
+                            result: Ok(StoreReply::Done),
+                            ..
+                        } => done = true,
+                        other => panic!("unexpected event {other:?}"),
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            drop(s);
+            d.crash();
+            // Inspect the persistent prefix before startup can repair it.
+            let device = crate::io::Device(std::sync::Arc::new(d.clone()));
+            let j = journal::Journal::recover(&device, cfg.checkpoint_bytes).unwrap();
+            let saved = &j.state.epochs[&member().key];
+            if durable || done {
+                assert_eq!(saved.tail, off(2));
+                assert_eq!(j.state.confirmed[&1], 4096);
+            }
+            if saved.tail != off(0) {
+                assert_eq!(d.bytes(FILE).unwrap().len(), 4096);
+            }
+            if j.state.clean {
+                assert!(
+                    d.bytes(&index::path(1))
+                        .unwrap()
+                        .windows(8)
+                        .any(|b| b == b"ABFOOT01")
+                );
+            }
+            let s = d.open(cfg).unwrap();
+            let e = &s.startup().epochs[0];
+            assert!(e.unavailable.is_empty());
+            if fenced {
+                assert!(e.fenced);
+            }
+            if e.clean || durable || done {
+                assert_eq!(e.durable, off(2));
+            }
+            match e.marker {
+                Marker::Open => assert!(!e.clean),
+                Marker::Sealed => assert!(e.clean && e.fenced && op == fence()),
+                Marker::Clean { tail } => {
+                    assert!(s.startup().clean_shutdown && e.clean && op == StoreOp::Shutdown);
+                    assert_eq!(tail, off(2));
+                }
+                other => panic!("unexpected marker {other:?}"),
+            }
+            if done {
+                assert_eq!(e.clean, op != StoreOp::Flush);
+                break;
+            }
+            assert!(stop < 79, "operation did not finish");
+        }
+    }
+}
+
+#[test]
+fn verify_waits_for_its_journal_sync_and_halt_spares_sealed_epochs() {
+    for fault in [Fault::MetaSync, Fault::MetaTear(5), Fault::DirectorySync] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 2)).unwrap();
+        assert!(report(&mut s).clean);
+        d.inject(fault);
+        let Started::Pending(ticket) = s.submit(verify(1, 2), NOW).unwrap() else {
+            panic!()
+        };
+        while s.step(Worker::Cold(0)) {}
+        assert_eq!(s.poll(), None);
+        assert!(s.step(Worker::Flusher));
+        assert_eq!(s.poll(), None);
+        if fault != Fault::MetaTear(5) {
+            assert!(s.step(Worker::Flusher));
+            assert_eq!(s.poll(), None);
+        }
+        assert_eq!(
+            drive(&mut s),
+            [StoreEvent::Complete {
+                ticket,
+                result: Err(StoreError::Io)
+            }]
+        );
+        assert!(s.is_halted());
+        let s = restart(s, &d);
+        assert!(s.startup().epochs[0].clean);
+    }
+}
+
+#[test]
+fn verify_refuses_unflushed_missing_and_corrupt_offsets() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(2, 2)).unwrap();
+    call(&mut s, fence()).unwrap();
+    assert_eq!(
+        call(&mut s, verify(1, 2)),
+        Err(StoreError::Unavailable(range(2, 2)))
+    );
+    call(&mut s, StoreOp::Flush).unwrap();
+    assert_eq!(
+        call(&mut s, verify(1, 3)),
+        Err(StoreError::Unavailable(range(3, 3)))
+    );
+    let bytes = d.bytes(FILE).unwrap();
+    d.corrupt(FILE, block::header_len(&bytes).unwrap() + 6, 1)
+        .unwrap();
+    assert_eq!(
+        call(&mut s, verify(1, 2)),
+        Err(StoreError::Corrupt(range(1, 1)))
+    );
+}
+
+#[test]
+fn new_payload_name_must_be_synced_before_progress() {
+    for fail in [false, true] {
+        let d = Memory::default();
+        let cfg = Config {
+            segment_bytes: 8192,
+            ..config()
+        };
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        call(&mut s, append(1, 2)).unwrap();
+        if fail {
+            d.inject(Fault::DirectorySync);
+        }
+        let result = call(&mut s, StoreOp::Flush);
+        assert_eq!(
+            result,
+            if fail {
+                Err(StoreError::Io)
+            } else {
+                Ok(StoreReply::Done)
+            }
+        );
+        drop(s);
+        d.crash();
+        assert_eq!(d.bytes(FILE).is_some(), !fail);
+        let s = d.open(cfg).unwrap();
+        assert_eq!(s.startup().epochs[0].durable, off(if fail { 0 } else { 2 }));
+    }
+}
+
+#[test]
+fn no_quiescence_before_idle_or_after_a_flush_error() {
+    for fail in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 1)).unwrap();
+        if fail {
+            d.inject(Fault::DataSync);
+        }
+        assert_eq!(call(&mut s, StoreOp::Flush).is_err(), fail);
+        s.advance(MonoTime::from_millis(if fail { 31_000 } else { 29_999 }), 0);
+        drive(&mut s);
+        let s = restart(s, &d);
+        assert_eq!(s.startup().epochs[0].marker, Marker::Open);
+        assert!(!s.startup().epochs[0].clean);
+    }
+}
+
+#[test]
+fn read_reports_only_the_missing_interval() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for n in [3, 4] {
+        call(&mut s, if n == 3 { append(1, 3) } else { append(4, 4) }).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                call(&mut s, StoreOp::Read(read(n + 1))),
+                Err(StoreError::Unavailable(range(n + 1, n + 1)))
+            );
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+    }
+    d.corrupt(FILE, 0, 1).unwrap();
+    let mut s = restart(s, &d);
+    assert_eq!(
+        call(&mut s, StoreOp::Read(read(4))),
+        Err(StoreError::Unavailable(range(1, 3)))
+    );
+}
+
+#[test]
+fn append_checks_hot_retries_and_only_charges_new_records() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    assert_eq!(
+        call(&mut s, append(2, 2)),
+        Err(StoreError::Hole { expected: off(1) })
+    );
+    assert_eq!(call(&mut s, append(1, 40)), Err(StoreError::Invalid));
+    call(&mut s, append(1, 18)).unwrap();
+    let StoreOp::Append(mut changed) = append(1, 1) else {
+        panic!()
+    };
+    changed.records[0] = Record::new(RecordFields {
+        position: record(1).position(),
+        queue: record(1).queue().clone(),
+        timestamp_ms: 10,
+        msg_id: None,
+        headers: Bytes::new(),
+        payload: Bytes::new(),
+    });
+    assert_eq!(
+        call(&mut s, StoreOp::Append(changed)),
+        Err(StoreError::Conflict)
+    );
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(19, 30)).unwrap();
+    assert_eq!(
+        call(&mut s, append(1, 31)),
+        Ok(StoreReply::Stored { tail: off(31) })
+    );
+}
+
+#[test]
+fn historical_fences_use_the_member_even_when_boot_slots_restart() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    drop(s);
+    d.crash();
+    let mut s = d.open(config()).unwrap();
+    let new = Incarnation {
+        generation: GenerationId([9; 16]),
+        ..boot(0)
+    };
+    call(&mut s, StoreOp::BeginBoot(new)).unwrap();
+    assert_eq!(call(&mut s, append(2, 2)), Err(StoreError::Stale));
+    assert_eq!(
+        call(
+            &mut s,
+            StoreOp::Commit {
+                member: member(),
+                committed: off(1)
+            }
+        ),
+        Err(StoreError::Stale)
+    );
+    let conflict = Member {
+        sequencer: boot(2),
+        ..member()
+    };
+    assert_eq!(
+        call(
+            &mut s,
+            StoreOp::Fence {
+                member: conflict,
+                applied: Slot(30)
+            }
+        ),
+        Err(StoreError::Stale)
+    );
+    let r = report(&mut s);
+    assert!(r.clean);
+    assert_eq!(r.tail, off(1));
+}
+
+#[test]
+fn unexplained_payload_cannot_certify_an_empty_member() {
+    use crate::io::Backend;
+    let src = Memory::default();
+    let mut s = running(&src);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let data = src.bytes(FILE).unwrap();
+    for fenced in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        if fenced {
+            call(&mut s, fence()).unwrap();
+        }
+        drop(s);
+        let device = crate::io::Device(std::sync::Arc::new(d.clone()));
+        device.write(FILE, 0, &data).unwrap();
+        d.sync_data(FILE).unwrap();
+        d.sync_dir(true).unwrap();
+        d.crash();
+        let result = d.open(config());
+        if fenced {
+            let s = result.unwrap();
+            assert!(!s.startup().epochs[0].clean);
+        } else {
+            assert!(result.err().unwrap().to_string().contains(FILE));
+        }
+    }
+}
+
+#[test]
+fn old_checkpoint_cannot_back_a_newer_journal() {
+    use crate::io::Backend;
+    let d = Memory::default();
+    let cfg = Config {
+        checkpoint_bytes: 1,
+        ..config()
+    };
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let old = d.bytes("meta.checkpoint").unwrap();
+    call(&mut s, append(1, 1)).unwrap();
+    drop(s);
+    d.write_meta("meta.checkpoint", &old, false).unwrap();
+    d.sync_data("meta.checkpoint").unwrap();
+    d.crash();
+    assert!(
+        d.open(cfg)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("meta.checkpoint")
+    );
+}
+
+#[test]
+fn errors_name_the_bad_limit_and_metadata_file() {
+    let cfg = Config {
+        cold_slots: 0,
+        ..config()
+    };
+    assert!(
+        cfg.validate(4096)
+            .unwrap_err()
+            .to_string()
+            .contains("cold_slots")
+    );
+    for name in ["meta.checkpoint", "meta.journal", "meta.head"] {
+        let d = Memory::default();
+        let cfg = Config {
+            checkpoint_bytes: 1,
+            ..config()
+        };
+        let mut s = d.open(cfg.clone()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        drop(s);
+        d.corrupt(name, 0, 1).unwrap();
+        assert!(d.open(cfg).err().unwrap().to_string().contains(name));
+    }
+}
+
+#[test]
+fn aligned_slices_fit_their_allocation() {
+    for align in [4096, 8192, 65536] {
+        let mut buf = crate::io::AlignedBuf::new(2 * align, align).unwrap();
+        assert_eq!(buf.len(), 2 * align);
+        assert!(buf.as_ptr().addr().is_multiple_of(align));
+        buf.fill(9);
+        assert_eq!(buf[2 * align - 1], 9);
+    }
+    assert!(crate::io::AlignedBuf::new(8192, 6144).is_err());
+}
+
+#[test]
+fn rescan_cannot_advertise_a_new_prefix_before_its_sync() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 2)).unwrap();
+    d.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    drop(s);
+    d.crash();
+    d.inject(Fault::MetaSync);
+    assert!(d.open(config()).is_err());
+    d.crash();
+    let s = d.open(config()).unwrap();
+    assert_eq!(s.startup().epochs[0].durable, off(2));
 }

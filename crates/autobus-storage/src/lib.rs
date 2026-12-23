@@ -13,6 +13,12 @@
 //! when idle. Drain closes admission. Shutdown needs outstanding reads
 //! to finish, then flushes and records the clean marker. Drop the store
 //! to join the workers and release their references to the locks.
+//!
+//! A live checksum error withdraws the affected seal. A repeated Seal
+//! returns Corrupt until a restart has checked the whole prefix and
+//! reconstructed the unavailable ranges. After polling, check
+//! [`Store::is_halted`] for fatal writer errors. Keep meta.head with
+//! meta.journal and meta.checkpoint. It names the confirmed sequence.
 
 #![warn(missing_docs)]
 
@@ -99,29 +105,41 @@ impl Config {
         // An ID may occupy almost all the original header budget and
         // occurs independently in the record and in its block summary.
         let max = 3 * self.max_payload as u64 + 1024;
-        if self.shards == 0
-            || self.shards > autobus_core::registry::MAX_SHARDS
-            || self.max_payload == 0
-            || self.segment_bytes > MAX_BLOCK
-            || !(self.segment_bytes).is_multiple_of(align)
-            || (self.segment_bytes as u64) < max
-            || (self.buffer_bytes as u64) < max
-            || self.partition_bytes < self.segment_bytes as u64
-            || self.partition_bytes > i64::MAX as u64
-            || self.index_bytes > i64::MAX as u64
-            || self.index_bytes < 4 * self.segment_bytes as u64
-            || self.allocation_step == 0
-            || !self.allocation_step.is_multiple_of(align as u64)
-            || self.checkpoint_bytes == 0
-            || self.cold_slots == 0
-            || self.cold_slots > 256
-            || self.reserve_pct >= 100
-            || self.flush_interval.is_zero()
-            || self.partition_age.is_zero()
-        {
-            return Err(io::invalid(
-                "invalid storage limits or maximum record does not fit",
-            ));
+        let segment = self.segment_bytes as u64;
+        for (name, invalid) in [
+            (
+                "shards",
+                self.shards == 0 || self.shards > autobus_core::registry::MAX_SHARDS,
+            ),
+            ("max_payload", self.max_payload == 0),
+            (
+                "segment_bytes",
+                self.segment_bytes > MAX_BLOCK
+                    || !self.segment_bytes.is_multiple_of(align)
+                    || segment < max,
+            ),
+            ("buffer_bytes", (self.buffer_bytes as u64) < max),
+            (
+                "partition_bytes",
+                self.partition_bytes < segment || self.partition_bytes > i64::MAX as u64,
+            ),
+            (
+                "index_bytes",
+                self.index_bytes < segment.saturating_mul(4) || self.index_bytes > i64::MAX as u64,
+            ),
+            (
+                "allocation_step",
+                self.allocation_step == 0 || !self.allocation_step.is_multiple_of(align as u64),
+            ),
+            ("checkpoint_bytes", self.checkpoint_bytes == 0),
+            ("cold_slots", self.cold_slots == 0 || self.cold_slots > 256),
+            ("reserve_pct", self.reserve_pct >= 100),
+            ("flush_interval", self.flush_interval.is_zero()),
+            ("partition_age", self.partition_age.is_zero()),
+        ] {
+            if invalid {
+                return Err(io::invalid(format!("invalid storage limit {name}")));
+            }
         }
         Ok(())
     }

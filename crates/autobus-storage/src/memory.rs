@@ -1,6 +1,6 @@
 //! A disk image shared with the deterministic driver.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -11,6 +11,10 @@ use crate::io::{AlignedBuf, Backend, PAGE, Transfer};
 pub enum Fault {
     /// Write and persist only this many bytes of the next payload block.
     Tear(usize),
+    /// Fail one index write, leaving the payload untouched.
+    IndexWrite,
+    /// Fail a payload allocation with an actual out-of-space error.
+    NoSpace,
     /// Write only a prefix of a journal or checkpoint append.
     MetaTear(usize),
     /// Fail the next payload sync.
@@ -19,6 +23,16 @@ pub enum Fault {
     MetaSync,
     /// Fail the next parent directory sync.
     DirectorySync,
+    /// Keep the full length of an append, with zeros after this prefix.
+    MetaZeros(usize),
+    /// Leave a zero byte in an otherwise complete unconfirmed block.
+    DataTear(usize),
+    /// Fail a data read covering this file offset.
+    ReadError(u64),
+    /// Panic in the next payload reader.
+    ReadPanic,
+    /// Panic in the next payload writer.
+    WritePanic,
     /// Return a short positional read.
     ShortRead,
 }
@@ -27,6 +41,7 @@ pub enum Fault {
 struct Image {
     current: BTreeMap<String, Vec<u8>>,
     stable: BTreeMap<String, Vec<u8>>,
+    log_names: BTreeSet<String>,
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
@@ -95,6 +110,9 @@ impl Memory {
     /// Discards unsynced writes and uncommitted checkpoint renames.
     pub fn crash(&self) {
         let mut i = self.image();
+        let names = i.log_names.clone();
+        i.stable
+            .retain(|path, _| !path.starts_with("log/") || names.contains(path));
         i.current = i.stable.clone();
         i.rename = None;
         i.fault = None;
@@ -155,6 +173,25 @@ impl Backend for Memory {
     }
     fn read_at(&self, path: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
         let mut i = self.image();
+        if path.ends_with(".data") {
+            if i.take(Fault::ReadPanic) {
+                drop(i);
+                panic!("injected read panic");
+            }
+            if let Some(Fault::ReadError(at)) = i.fault
+                && (offset..offset + buf.len() as u64).contains(&at)
+            {
+                i.fault = None;
+                #[cfg(target_os = "linux")]
+                let error = Error::from_raw_os_error(libc::EIO);
+                #[cfg(not(target_os = "linux"))]
+                let error = Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unreadable sector {path} at {at}"),
+                );
+                return (buf, Err(error));
+            }
+        }
         let short = i.take(Fault::ShortRead);
         let Some(data) = i.current.get(path) else {
             return (buf, Err(missing(path)));
@@ -169,6 +206,24 @@ impl Backend for Memory {
     }
     fn write_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         let mut i = self.image();
+        if path.ends_with(".data") {
+            if i.take(Fault::WritePanic) {
+                drop(i);
+                panic!("injected write panic");
+            }
+            if let Some(Fault::DataTear(at)) = i.fault {
+                i.fault = None;
+                i.write(path, offset as usize, &buf);
+                if at < buf.len() {
+                    i.write(path, offset as usize + at, &[0]);
+                }
+                i.sync(path).expect("block was written");
+                return (buf, Err(Error::other(format!("torn block {path}"))));
+            }
+        }
+        if path.ends_with(".index") && i.take(Fault::IndexWrite) {
+            return (buf, Err(Error::other(format!("write {path}"))));
+        }
         if path.ends_with(".data")
             && let Some(Fault::Tear(n)) = i.fault.take_if(|v| matches!(v, Fault::Tear(_)))
         {
@@ -182,7 +237,7 @@ impl Backend for Memory {
     }
     fn preallocate(&self, path: &str, _: u64, _: u64) -> io::Result<()> {
         let mut i = self.image();
-        if i.full {
+        if path.ends_with(".data") && i.take(Fault::NoSpace) {
             return Err(Error::new(ErrorKind::StorageFull, path.to_string()));
         }
         i.current.entry(path.into()).or_default();
@@ -197,6 +252,17 @@ impl Backend for Memory {
             i.current.remove(path);
         }
         let at = i.current.get(path).map_or(0, Vec::len);
+        if path == "meta.journal"
+            && append
+            && let Some(Fault::MetaZeros(n)) = i.fault
+        {
+            i.fault = None;
+            let mut data = bytes.to_vec();
+            data[n.min(bytes.len())..].fill(0);
+            i.write(path, at, &data);
+            i.sync(path)?;
+            return Err(Error::other(format!("unwritten tail {path}")));
+        }
         if let Some(Fault::MetaTear(n)) = i.fault.take_if(|v| matches!(v, Fault::MetaTear(_))) {
             i.write(path, at, &bytes[..n.min(bytes.len())]);
             i.sync(path)?;
@@ -225,6 +291,14 @@ impl Backend for Memory {
         let mut i = self.image();
         if i.take(Fault::DirectorySync) {
             return Err(Error::other("directory sync failed"));
+        }
+        if log {
+            i.log_names = i
+                .current
+                .keys()
+                .filter(|p| p.starts_with("log/"))
+                .cloned()
+                .collect();
         }
         if !log && let Some((from, to)) = i.rename.take() {
             let data = i.stable.remove(&from).ok_or_else(|| missing(&from))?;
