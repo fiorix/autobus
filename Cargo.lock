@@ -129,6 +129,9 @@ name = "autobus-registry"
 version = "0.1.0"
 dependencies = [
  "autobus-core",
+ "bytes",
+ "getrandom 0.4.4",
+ "quepaxa",
  "sha2",
 ]
 
@@ -627,6 +630,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quepaxa"
+version = "1.0.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "986a5f36a0c6843b20cb4886f8f641823aff3db1e9485ccd3d38735163d6aa96"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]

@@ -1,36 +1,46 @@
-//! The durable registry of a cluster with one voter.
+//! The client side of a registry, and the thread behind it.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::io;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use autobus_core::codec::Encode;
-use autobus_core::id::Incarnation;
+#[cfg(any(test, feature = "testing"))]
+use autobus_core::id::Slot;
+use autobus_core::id::{Incarnation, ReplicaId};
+use autobus_core::peer::Origin;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Proposal, ProposalId, RegistryClient, RegistryEvent,
-    RegistryView, RequestId, SubmitError,
+    Applied, Bootstrap, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryClient,
+    RegistryEvent, RegistryView, Rejected, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
+use autobus_core::wire::RegistryMessage;
+use bytes::Bytes;
 
-use crate::consensus::{Consensus, MAX_PAYLOAD, TOO_LARGE};
-use crate::engine::{Engine, Request};
+use crate::engine::{Engine, Request, Seat};
 use crate::files::{Directory, Files};
 use crate::log::OpenError;
+use crate::peer::{Inbox, Outbox, Waiting};
 
 /// Requests that may be open or answered and not yet polled. Each can hold
 /// a payload of up to half a mebibyte while the disk is slow, and each
 /// answer can hold a view while the host is.
 pub(crate) const MAX_OPEN: usize = 256;
+/// Inputs taken in before the disk is asked again.
+const MAX_TURN: usize = 1_024;
 
-/// A registry kept in a local directory, for a cluster whose only voter is
-/// this node.
+/// A registry kept in a local directory: one replica of the consensus group
+/// that all nodes of a cluster share.
 ///
-/// A thread owned by the handle writes and syncs the log and applies it.
-/// The calls of [`RegistryClient`] never touch a file. The waker is woken
-/// whenever there is something new to [`poll`](RegistryClient::poll).
+/// A thread owned by the handle talks to the other replicas, writes and
+/// syncs the log and applies it. The calls of [`RegistryClient`] never touch
+/// a file. The waker is woken whenever there is something new to
+/// [`poll`](RegistryClient::poll).
 ///
 /// Submissions carry the incarnation of the boot this handle submitted
 /// last, from the moment `poll` returned its completion. Before that only
@@ -39,19 +49,191 @@ pub(crate) const MAX_OPEN: usize = 256;
 /// A request counts as open until its answer has been polled. With 256 open
 /// requests the next one is refused as busy.
 ///
-/// Dropping the handle finishes what was submitted, then waits for the
-/// thread, so that the directory is no longer in use afterwards.
+/// Dropping the handle finishes what can be finished without another node,
+/// then waits for the thread, so that the directory is no longer in use
+/// afterwards.
 #[derive(Debug)]
 pub struct LocalRegistry {
-    shared: Arc<Shared>,
-    /// Taken on drop, which ends the thread.
-    requests: Option<Sender<Request>>,
+    handle: Handle,
     worker: Option<JoinHandle<()>>,
+}
+
+impl LocalRegistry {
+    /// Creates the registry of a new cluster in `dir` and opens it. `dir`
+    /// must exist and be locked by the caller. If this fails or the process
+    /// dies, `dir` holds either the whole registry or none.
+    ///
+    /// `genesis` has to be [`genesis`](crate::genesis) of the generation
+    /// that `bootstrap` names and of replica 1. The caller keeps it for
+    /// [`open`](Self::open).
+    ///
+    /// Blocks on file operations.
+    pub fn create(
+        dir: &Path,
+        genesis: Genesis,
+        bootstrap: Bootstrap,
+        outbox: Box<dyn Outbox>,
+        waker: Waker,
+    ) -> Result<Self, OpenError> {
+        let first = *genesis
+            .voters
+            .first()
+            .ok_or(OpenError::Rejected(Rejected::Invalid))?;
+        let seat = seat(genesis, first, outbox)?;
+        Self::start(
+            Engine::create(Directory::new(dir.into()), seat, bootstrap)?,
+            waker,
+        )
+    }
+
+    /// Opens the registry in `dir`, which must be locked by the caller, and
+    /// applies its log. An interrupted last write is discarded. Damage to
+    /// anything written before it is refused.
+    ///
+    /// If other voters exist, the registry can be behind what it showed
+    /// before it stopped, until a
+    /// [`read_barrier`](RegistryClient::read_barrier) completes. The only
+    /// voter has caught up when this returns.
+    ///
+    /// Blocks on file operations.
+    pub fn open(
+        dir: &Path,
+        genesis: Genesis,
+        replica: ReplicaId,
+        outbox: Box<dyn Outbox>,
+        waker: Waker,
+    ) -> Result<Self, OpenError> {
+        let seat = seat(genesis, replica, outbox)?;
+        Self::start(Engine::open(Directory::new(dir.into()), seat)?, waker)
+    }
+
+    pub(crate) fn start<F>(engine: Engine<F>, waker: Waker) -> Result<Self, OpenError>
+    where
+        F: Files + Send + 'static,
+    {
+        let (handle, worker) = connect(engine, waker)?;
+        let worker = thread::Builder::new()
+            .name("registry".to_owned())
+            .spawn(move || serve(worker))?;
+        Ok(Self {
+            handle,
+            worker: Some(worker),
+        })
+    }
+
+    /// Where the messages of other registries go.
+    pub fn inbox(&self) -> Inbox {
+        self.handle.inbox()
+    }
+}
+
+fn seat(genesis: Genesis, replica: ReplicaId, outbox: Box<dyn Outbox>) -> Result<Seat, OpenError> {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).map_err(io::Error::other)?;
+    Ok(Seat {
+        genesis,
+        replica,
+        seed,
+        outbox,
+    })
+}
+
+impl RegistryClient for LocalRegistry {
+    fn view(&self) -> Arc<RegistryView> {
+        self.handle.view()
+    }
+
+    fn submit(&mut self, commands: Vec<Command>) -> RequestId {
+        self.handle.submit(commands)
+    }
+
+    fn read_barrier(&mut self, now: MonoTime) -> RequestId {
+        self.handle.read_barrier(now)
+    }
+
+    fn poll(&mut self) -> Option<RegistryEvent> {
+        self.handle.poll()
+    }
+}
+
+impl Drop for LocalRegistry {
+    fn drop(&mut self) {
+        self.handle.stop();
+        if let Some(worker) = self.worker.take() {
+            // A panic there has been reported as a halt already.
+            let _ = worker.join();
+        }
+    }
+}
+
+/// What reaches a [`Worker`].
+#[derive(Debug)]
+pub(crate) enum Input {
+    Request(Request),
+    Peer(Origin, RegistryMessage),
+    /// Nothing that follows counts.
+    Stop,
+}
+
+/// Asks a [`Worker`] and reads its answers.
+#[derive(Debug)]
+pub(crate) struct Handle {
+    shared: Arc<Shared>,
+    inputs: Sender<Input>,
+    waiting: Waiting,
+    max_payload: u32,
     next_request: u64,
     /// The nonce of the last boot submitted, which names this process in
     /// its proposals.
     process: [u8; 16],
     incarnation: Option<Incarnation>,
+}
+
+/// Runs an engine for a [`Handle`], on whatever thread calls it.
+pub(crate) struct Worker<F> {
+    engine: Engine<F>,
+    inputs: Receiver<Input>,
+    waiting: Waiting,
+    shared: Arc<Shared>,
+}
+
+/// Splits `engine` into the side that asks and the side that works.
+pub(crate) fn connect<F: Files>(
+    engine: Engine<F>,
+    waker: Waker,
+) -> Result<(Handle, Worker<F>), OpenError> {
+    let view = engine
+        .registry()
+        .view()
+        .ok_or(OpenError::Corrupt("the log has no cluster"))?;
+    let shared = Arc::new(Shared {
+        published: Mutex::new(Published {
+            view,
+            events: VecDeque::new(),
+            pending: BTreeSet::new(),
+            unread: 0,
+            halted: false,
+        }),
+        waker,
+    });
+    let (sender, inputs) = mpsc::channel();
+    let waiting = Waiting::default();
+    let handle = Handle {
+        shared: shared.clone(),
+        inputs: sender,
+        waiting: waiting.clone(),
+        max_payload: engine.max_payload(),
+        next_request: 0,
+        process: [0; 16],
+        incarnation: None,
+    };
+    let worker = Worker {
+        engine,
+        inputs,
+        waiting,
+        shared,
+    };
+    Ok((handle, worker))
 }
 
 #[derive(Debug)]
@@ -71,60 +253,27 @@ struct Published {
     halted: bool,
 }
 
-impl LocalRegistry {
-    /// Creates the registry of a new cluster in `dir` and opens it. `dir`
-    /// must exist and be locked by the caller. If this fails or the process
-    /// dies, `dir` holds either the whole registry or none.
-    ///
-    /// Blocks on file operations.
-    pub fn create(dir: &Path, bootstrap: Bootstrap, waker: Waker) -> Result<Self, OpenError> {
-        Self::start(
-            Engine::create(Directory::new(dir.into()), bootstrap)?,
-            waker,
-        )
+impl Handle {
+    pub fn inbox(&self) -> Inbox {
+        Inbox::new(self.inputs.clone(), self.waiting.clone())
     }
 
-    /// Opens the registry in `dir`, which must be locked by the caller, and
-    /// applies its log. An interrupted last write is discarded. Damage to
-    /// anything written before it is refused.
-    ///
-    /// Blocks on file operations.
-    pub fn open(dir: &Path, waker: Waker) -> Result<Self, OpenError> {
-        Self::start(Engine::open(Directory::new(dir.into()))?, waker)
+    /// How many requests it has made.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn asked(&self) -> u64 {
+        self.next_request
     }
 
-    pub(crate) fn start<C, F>(engine: Engine<C, F>, waker: Waker) -> Result<Self, OpenError>
-    where
-        C: Consensus + Send + 'static,
-        F: Files + Send + 'static,
-    {
-        let view = engine
-            .registry()
-            .view()
-            .ok_or(OpenError::Corrupt("the log has no cluster"))?;
-        let shared = Arc::new(Shared {
-            published: Mutex::new(Published {
-                view,
-                events: VecDeque::new(),
-                pending: BTreeSet::new(),
-                unread: 0,
-                halted: false,
-            }),
-            waker,
-        });
-        let (requests, inbox) = mpsc::channel();
-        let worker = thread::Builder::new().name("registry".to_owned()).spawn({
-            let shared = shared.clone();
-            move || serve(engine, &inbox, &shared)
-        })?;
-        Ok(Self {
-            shared,
-            requests: Some(requests),
-            worker: Some(worker),
-            next_request: 0,
-            process: [0; 16],
-            incarnation: None,
-        })
+    /// The slot of the boot that this process speaks for.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn boot(&self) -> Option<Slot> {
+        self.incarnation.map(|incarnation| incarnation.boot_slot)
+    }
+
+    /// Lets the worker end after what it was given so far.
+    pub fn stop(&self) {
+        // It is gone already if the registry halted.
+        let _ = self.inputs.send(Input::Stop);
     }
 
     fn next_id(&mut self) -> RequestId {
@@ -136,17 +285,15 @@ impl LocalRegistry {
     /// Hands `request` to the thread, or says why not.
     fn send(&self, request: Request) -> Result<(), SubmitError> {
         self.shared.admit(request.id())?;
-        if let Some(requests) = &self.requests {
-            // The thread stops receiving only after it has answered every
-            // admitted request, this one included.
-            let _ = requests.send(request);
-        }
+        // The worker stops receiving only after it has answered every
+        // admitted request, this one included.
+        let _ = self.inputs.send(Input::Request(request));
         Ok(())
     }
 
     /// Encodes `commands` within the limits, so that nothing oversized
     /// waits in memory for its refusal.
-    fn encode(&self, id: RequestId, commands: Vec<Command>) -> Result<Vec<u8>, SubmitError> {
+    fn encode(&self, id: RequestId, commands: Vec<Command>) -> Result<Request, SubmitError> {
         let precedes_boot = |c: &Command| matches!(c, Command::Boot { .. } | Command::Bootstrap(_));
         if self.incarnation.is_none() && !commands.iter().all(precedes_boot) {
             return Err(SubmitError::NotBooted);
@@ -160,17 +307,21 @@ impl LocalRegistry {
             from: self.incarnation,
             commands,
         };
-        let payload = proposal.to_bytes();
-        if payload.len() > MAX_PAYLOAD {
-            return Err(TOO_LARGE);
+        let payload = Bytes::from(proposal.to_bytes());
+        if payload.len() > self.max_payload as usize {
+            let limit = self.max_payload;
+            return Err(SubmitError::TooLarge { limit });
         }
-        Ok(payload)
+        Ok(Request::Submit {
+            id,
+            proposal: proposal.id,
+            payload,
+        })
     }
 
     fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
         self.shared.check()?;
-        let payload = self.encode(id, commands)?;
-        self.send(Request::Submit { id, payload })
+        self.send(self.encode(id, commands)?)
     }
 
     /// Reports a request that was not admitted.
@@ -183,7 +334,7 @@ impl LocalRegistry {
     }
 }
 
-impl RegistryClient for LocalRegistry {
+impl RegistryClient for Handle {
     fn view(&self) -> Arc<RegistryView> {
         self.shared.lock().view.clone()
     }
@@ -220,16 +371,6 @@ impl RegistryClient for LocalRegistry {
             }
         }
         Some(event)
-    }
-}
-
-impl Drop for LocalRegistry {
-    fn drop(&mut self) {
-        self.requests = None;
-        if let Some(worker) = self.worker.take() {
-            // A panic there has been reported as a halt already.
-            let _ = worker.join();
-        }
     }
 }
 
@@ -327,39 +468,88 @@ fn is_answer(event: &RegistryEvent) -> bool {
     )
 }
 
-fn serve<C: Consensus, F: Files>(
-    mut engine: Engine<C, F>,
-    inbox: &Receiver<Request>,
-    shared: &Shared,
-) {
-    let _guard = HaltOnPanic(shared);
-    while let Ok(request) = inbox.recv() {
+impl<F: Files> Worker<F> {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn compact_after(&mut self, slots: u64, lag: u64) {
+        self.engine.compact_after(slots, lag);
+    }
+
+    #[cfg(test)]
+    pub fn registry(&self) -> &crate::Registry {
+        self.engine.registry()
+    }
+
+    /// When it has to take a turn if nothing arrives.
+    pub fn deadline(&self) -> Option<MonoTime> {
+        self.engine.deadline()
+    }
+
+    /// Takes in `first` and what else waits, carries it out together with
+    /// whatever is due at `now`, and publishes the outcome. Returns whether
+    /// there can be another turn.
+    pub fn turn(&mut self, first: Option<Input>, now: MonoTime) -> bool {
         let mut events = Vec::new();
-        engine.request(request, &mut events);
+        let mut stops = false;
         // Everything that arrived during the last sync shares the next one.
-        for request in inbox.try_iter() {
-            engine.request(request, &mut events);
+        let waiting = first.into_iter().chain(self.inputs.try_iter());
+        for input in waiting.take(MAX_TURN) {
+            match input {
+                Input::Request(request) => self.engine.request(now, request, &mut events),
+                Input::Peer(origin, message) => {
+                    self.waiting.took(&message);
+                    self.engine.deliver(now, origin, message);
+                }
+                Input::Stop => {
+                    stops = true;
+                    break;
+                }
+            }
         }
-        let result = engine.run(&mut events);
-        let view = engine.registry().view();
+        let result = self.engine.run(now, &mut events);
+        let view = self.engine.registry().view();
         if let Err(reason) = result {
-            // The engine named what may have been decided. The others never
+            // The engine answered what it was given. The others never
             // reached the log.
-            shared.halt(reason, view, events, |request| RegistryEvent::Refused {
+            let rest = |request| RegistryEvent::Refused {
                 request,
                 reason: SubmitError::Halted,
-            });
-            return;
+            };
+            self.shared.halt(reason, view, events, rest);
+            return false;
         }
-        shared.publish(view, events);
+        self.shared.publish(view, events);
+        !stops
+    }
+
+    /// Waits for something to take in, or until something is due.
+    fn wait(&self, now: MonoTime) -> Option<Input> {
+        let Some(due) = self.deadline() else {
+            return Some(self.inputs.recv().unwrap_or(Input::Stop));
+        };
+        match self.inputs.recv_timeout(due.saturating_since(now)) {
+            Ok(input) => Some(input),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Input::Stop),
+        }
+    }
+}
+
+fn serve<F: Files>(mut worker: Worker<F>) {
+    let _guard = HaltOnPanic(worker.shared.clone());
+    // Opening can have moved the clock of the engine ahead.
+    let (base, started) = (worker.engine.now(), Instant::now());
+    let now = || base + started.elapsed();
+    let mut input = None;
+    while worker.turn(input.take(), now()) {
+        input = worker.wait(now());
     }
 }
 
 /// Without this a bug in the thread would leave its client waiting for
 /// answers that never come.
-struct HaltOnPanic<'a>(&'a Shared);
+struct HaltOnPanic(Arc<Shared>);
 
-impl Drop for HaltOnPanic<'_> {
+impl Drop for HaltOnPanic {
     fn drop(&mut self) {
         if thread::panicking() {
             // Any of the requests may have reached the log.
