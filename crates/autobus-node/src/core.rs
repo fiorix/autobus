@@ -111,6 +111,9 @@ pub struct Core<S, R> {
     full: bool,
     // Whether this start is the first the store has seen.
     first_boot: bool,
+    // For each epoch the store found dirty when it opened, the commit it
+    // had saved: the most this node serves of it before it is recovered.
+    saved_commits: BTreeMap<EpochKey, Offset>,
     now: MonoTime,
     wall_ms: u64,
 }
@@ -123,6 +126,12 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         let startup = store.startup();
         let first_boot = startup.last_boot.is_none();
         let full = startup.full;
+        let saved_commits = startup
+            .epochs
+            .iter()
+            .filter(|survivor| !survivor.clean)
+            .map(|survivor| (survivor.key, survivor.saved_commit.min(survivor.durable)))
+            .collect();
         let expected_prev = view.nodes.get(&config.node).and_then(|node| node.boot);
         let boot_request = view.active_generation().map(|generation| {
             registry.submit(vec![Command::Boot {
@@ -153,6 +162,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             shutdown: None,
             full,
             first_boot,
+            saved_commits,
             now,
             wall_ms: 0,
         }
@@ -290,6 +300,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         let deadline = self.now + Duration::from_millis(request.wait_ms);
         match Reader::new(request, &self.view, shard, self.committed(shard_id)) {
             Ok(reader) => {
+                let reader = reader.limit_local(self.saved_commits.clone());
                 self.reads.insert(
                     id,
                     Read {
@@ -445,7 +456,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                             Ok(StoreReply::Verified(receipt)) => {
                                 process.coordinator.on_verified(now, receipt, &mut out);
                             }
-                            _ => process.coordinator.on_verify_failed(key, range),
+                            _ => process.coordinator.on_verify_failed(now, key, range),
                         }
                     }
                     self.route_coordinator(out);
@@ -521,7 +532,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                     }
                     _ => {
                         if let Some(process) = &mut self.process {
-                            process.coordinator.on_verify_failed(key, range);
+                            process.coordinator.on_verify_failed(now, key, range);
                         }
                     }
                 }
@@ -591,7 +602,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             let ids = if first_boot {
                 IdReadiness::Ready
             } else {
-                IdReadiness::WaitUntil(now + Duration::from_millis(current.dedup_window_ms))
+                IdReadiness::Incomplete
             };
             let sequencer =
                 Sequencer::new(current, process.boot, Arc::clone(&view), limits, ids, now);

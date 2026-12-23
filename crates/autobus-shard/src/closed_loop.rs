@@ -311,7 +311,7 @@ impl Rig {
                             Ok(StoreReply::Verified(receipt)) => {
                                 process.coordinator.on_verified(now, receipt, &mut out);
                             }
-                            _ => process.coordinator.on_verify_failed(key, range),
+                            _ => process.coordinator.on_verify_failed(now, key, range),
                         }
                     }
                     self.route_coordinator(out);
@@ -362,7 +362,7 @@ impl Rig {
                 let ids = if self.boots == 1 {
                     IdReadiness::Ready
                 } else {
-                    IdReadiness::WaitUntil(now + Duration::from_millis(current.dedup_window_ms))
+                    IdReadiness::Incomplete
                 };
                 let sequencer = Sequencer::new(
                     current,
