@@ -1,0 +1,48 @@
+# Autobus protocol simulator
+
+This Rust program explores [the frozen v7 design](../design-v7.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
+
+## Run
+
+From the repository root with Rust 1.95 or later, run the following commands.
+
+```sh
+cd sim
+cargo test --locked --offline
+cargo run --release --locked --offline -- witness
+cargo run --release --locked --offline -- check 100000
+cargo run --release --locked --offline -- replay 2189
+```
+
+- `witness` runs a single schedule twice. A durably fences the predecessor. The successor tries to publish X. A later publish Y reaches B in the predecessor, and B's clean report determines its end. Under a fence-only gate X succeeds before Y starts, yet recovery puts Y first. V7 refuses X until the decision. The retry succeeds, and recovery releases Y followed by X.
+- `check N` explores every merge of the three event sequences in [schedule.rs](src/schedule.rs), then runs fault seeds `0` through `N - 1`. Use `check 0` for the handoff alone. Running without arguments selects 100 seeds. Any unexpected violation exits unsuccessfully and prints the event trace. A seeded failure also prints its replay command.
+- `replay SEED` prints every event and outcome for a single seed. Keep the source revision with the seed. Changing the generator can change the trace.
+
+The trace shows event number, monotonic milliseconds, event and outcome. Events use zero-based indices into the assignment history. Positions use the generation's index in history and one-based epoch and offset. `Seal(e, node, true)` injects a flush error. `Refused` includes blocked, delayed, redundant and invalid requests. The scheduler deliberately delivers events out of order.
+
+## What a pass means
+
+The handoff explores 7,920 schedules. It preserves order within each of three sequences of 7, 2 and 3 events, respectively. These are X with its stores and replies, Y with its partial store, and B's fence, seal and decision. Each schedule starts after A's fence. The fence-only control must expose an inversion. The V7 run must preserve order and finish the handoff, including a retry if it refused X. The control changes only the successor gate.
+
+Each fault seed starts with a successful publish, injects four rounds of faults and then restores communication and available stores. The final coordinator seals outstanding epochs, repairs any required ranges, rebuilds IDs and attempts another write and read. A stalled run fails this convergence check. The acknowledged count includes positions with a successful write-all reply. The accepted count also includes previously uncertain records retained by recovery. Both counts include positions subsequently covered by loss.
+
+[The checker](src/check.rs) keeps invocation, store, acknowledgement and acceptance history outside the simulated machines. After each event it checks [the six guarantees](../design-v7.md#guarantees) within the model.
+
+| Guarantee | Check |
+|---|---|
+| Order | A newly acknowledged or recovered record follows every append acknowledged before its invocation. |
+| Acknowledgement | Each original member stored the record. A duplicate identifies an accepted record. |
+| Reads | Original and repaired records agree with the assigned contents. Reads stop at the first unavailable range or unresolved boundary. |
+| Loss | Recovery has the required copies of the uncertain suffix. A completed read accounts for each acknowledgement with data or a gap. |
+| Positions | Full positions are unique and a decision's end is immutable. |
+| Deduplication | Distinct accepted positions for one ID are separated by at least the window. Loss and incomplete recovery block ID admission. |
+
+[Directed tests](src/tests.rs) cover cases that random schedules can miss, including a lost sole source, no fence, unequal clean tails, delayed replies, idle journal races, membership changes between R = 1 and R = 3, cumulative write limits, ingress expiry, release checkpoints and a generation boundary. [Registry tests](src/registry.rs) include XXH64 vectors and shuffled placement inputs.
+
+## Model boundaries
+
+- [The state machine](src/model.rs) applies commands in event order. There is one ingress and one logical sequencer per epoch. Delaying or omitting events models failures of communication. A stale predecessor can receive non-ID writes before its decision. A superseding assignment and a delivered fence receipt stand in for failure detection and coordination. QuePaxa, registry replication, boot and rebind, placement pacing, client sockets and actual timers require separate tests.
+- [Storage](src/storage.rs) tracks an in-memory prefix, durable prefix, journal markers, fences and repair copies. A record costs 1 MiB of logical budget. Repair transfers the required suffix as a unit per target. Disk allocation, partial block corruption and real IO are outside the model.
+- Time advances on `Wait`. Barrier completions imply a quorum response and local catch-up. Tick proposals can be delayed, duplicated or superseded. Sampling is explicit. The model records a release checkpoint and its age. It keeps records for the run, without simulating file deletion or trim cursors.
+- The ID window and cluster maximum are both 120 seconds. The offline recovery event assumes an externally fenced cluster and a resolved surviving prefix. It hides the forgotten suffix, changes generation, resets epoch numbering and emits a boundary. It omits bundle preparation and installation. Abandonment assumes the operator provides the external fencing evidence.
+- The bounded schedules and seeded tests exercise a subset of the validation matrix. They provide reproducible counterexamples for the modeled transitions. They cannot prove the distributed protocol or establish performance and interoperability.
