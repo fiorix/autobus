@@ -1,0 +1,831 @@
+//! Implementation of `autobus read`.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use autobus_core::ingress::{Gap, GapKind, GapReason};
+use autobus_core::position::Cursor;
+use autobus_core::queue::QueueName;
+use autobus_nats::envelope::{ERR_CODE_INVALID_CURSOR, ERR_CODE_INVALID_REQUEST};
+use autobus_nats::{
+    Client, ClientError, ReadRequestPayload, VerifiedBatch, VerifiedItem, VerifiedRecord,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use clap::{Args, ValueEnum};
+use serde::Serialize;
+
+use crate::cursor_file::{CursorFileError, load_cursor_file, save_cursor_file};
+use crate::duration::{parse_byte_size, parse_duration, resolve_since};
+use crate::{
+    EXIT_AUTH, EXIT_ERR, EXIT_GAP, EXIT_INVALID_ARG, EXIT_OK, EXIT_RETRYABLE, GlobalOpts,
+    build_client_config,
+};
+
+/// Output format for `autobus read`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum OutputFormat {
+    /// Raw payload bytes on stdout, gap notices on stderr.
+    Raw,
+    /// Streaming JSON lines with exact string cursors and inline gap objects.
+    Jsonl,
+    /// Human-readable cursors, timestamps, headers and payloads.
+    Pretty,
+}
+
+/// Arguments for `autobus read`.
+#[derive(Args, Debug)]
+pub struct ReadArgs {
+    /// Target queue name.
+    pub queue: String,
+
+    /// Resume strictly after this exact cursor.
+    #[arg(long, value_name = "CURSOR", conflicts_with_all = ["since", "tail"])]
+    pub after: Option<String>,
+
+    /// Start at the first released record at or after an RFC 3339 timestamp or
+    /// relative duration (e.g. `5m`).
+    #[arg(long, value_name = "RFC3339_OR_REL", conflicts_with_all = ["after", "tail"])]
+    pub since: Option<String>,
+
+    /// Start at the current released tip.
+    #[arg(long, conflicts_with_all = ["after", "since"])]
+    pub tail: bool,
+
+    /// Maximum items requested per batch.
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub batch: u32,
+
+    /// Maximum bytes requested per batch (headers and gaps included).
+    #[arg(long, default_value = "1MiB", value_name = "SIZE")]
+    pub max_bytes: String,
+
+    /// Follow wait per batch (e.g. `1s`). Defaults to `1s` with `--follow`.
+    #[arg(long, value_name = "DUR")]
+    pub wait: Option<String>,
+
+    /// Keep polling for new records from the last completed watermark.
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+
+    /// Stop after emitting this many records.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u64>,
+
+    /// Path to the crash-safe JSON cursor checkpoint file.
+    #[arg(long, value_name = "PATH")]
+    pub cursor_file: Option<PathBuf>,
+
+    /// Output format (`raw`, `jsonl`, or `pretty`).
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+
+    /// Omit the trailing newline delimiter in `raw` mode.
+    #[arg(long)]
+    pub no_newline: bool,
+
+    /// Display user headers alongside payloads.
+    #[arg(long)]
+    pub show_headers: bool,
+
+    /// Emit only pre-gap records, checkpoint pre-gap progress and exit 6 on a
+    /// gap.
+    #[arg(long)]
+    pub fail_on_gap: bool,
+
+    /// Advance past a gap (when combined with `--fail-on-gap`, crosses only
+    /// leading gap(s) at resume and still exits 6 on any later gap).
+    #[arg(long)]
+    pub skip_gap: bool,
+}
+
+#[derive(Serialize)]
+struct JsonlRecord<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    subject: &'a str,
+    cursor: String,
+    seq: u64,
+    timestamp: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    msg_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    headers: Vec<(&'a str, &'a str)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_base64: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JsonlGap {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    gap: &'static str,
+    next_after: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Persistent signal listeners installed once before entering the follow loop
+/// so signals arriving between reads are buffered rather than lost.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+                sigterm: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            let int_fut = async {
+                if let Some(ref mut s) = self.sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let term_fut = async {
+                if let Some(ref mut s) = self.sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = int_fut => {}
+                _ = term_fut => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// Runs `autobus read` and returns the process exit code.
+pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
+    let queue = match QueueName::new(&args.queue) {
+        Ok(q) => q,
+        Err(err) => {
+            eprintln!("autobus read: invalid queue {:?}: {err}", args.queue);
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let format = match (global.json, args.format) {
+        (true, Some(OutputFormat::Raw | OutputFormat::Pretty)) => {
+            eprintln!("autobus read: --json conflicts with --format raw/pretty");
+            return EXIT_INVALID_ARG;
+        }
+        (true, _) => OutputFormat::Jsonl,
+        (false, Some(f)) => f,
+        (false, None) => OutputFormat::Raw,
+    };
+
+    if args.batch == 0 {
+        eprintln!("autobus read: --batch must be at least 1");
+        return EXIT_INVALID_ARG;
+    }
+
+    let max_bytes = match parse_byte_size(&args.max_bytes) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => {
+            eprintln!("autobus read: --max-bytes must be greater than 0");
+            return EXIT_INVALID_ARG;
+        }
+        Err(err) => {
+            eprintln!("autobus read: invalid --max-bytes: {err}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let wait_duration = match &args.wait {
+        Some(raw) => match parse_duration(raw) {
+            Ok(d) => d,
+            Err(err) => {
+                eprintln!("autobus read: invalid --wait: {err}");
+                return EXIT_INVALID_ARG;
+            }
+        },
+        None => {
+            if args.follow {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        }
+    };
+
+    let explicit_after = match &args.after {
+        Some(raw) => match raw.parse::<Cursor>() {
+            Ok(c) => Some(c),
+            Err(_) => {
+                eprintln!("autobus read: invalid --after cursor {raw:?}");
+                return EXIT_INVALID_ARG;
+            }
+        },
+        None => None,
+    };
+
+    let mut pending_since = match &args.since {
+        Some(raw) => match resolve_since(raw, SystemTime::now()) {
+            Ok(ts) => Some(ts),
+            Err(err) => {
+                eprintln!("autobus read: {err}");
+                return EXIT_INVALID_ARG;
+            }
+        },
+        None => None,
+    };
+
+    if args.limit == Some(0) {
+        return EXIT_OK;
+    }
+
+    let client_config = match build_client_config(global) {
+        Ok(cfg) => cfg,
+        Err((code, msg)) => {
+            eprintln!("autobus read: {msg}");
+            return code;
+        }
+    };
+    let op_timeout = client_config.request_timeout;
+
+    let mut client = match Client::connect(client_config).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("autobus read: {err}");
+            return match err {
+                ClientError::Auth(_) => EXIT_AUTH,
+                ClientError::Config(_) => EXIT_INVALID_ARG,
+                ClientError::Timeout | ClientError::Disconnected(_) => EXIT_RETRYABLE,
+                _ => EXIT_ERR,
+            };
+        }
+    };
+
+    let cluster_id = client.cluster_id().map(str::to_owned);
+
+    // Always validate an existing cursor file's queue and cluster scope before
+    // any write, even when an explicit start selector (--after/--since/--tail)
+    // was supplied.
+    let saved_cursor = if let Some(ref path) = args.cursor_file {
+        let Some(ref cid) = cluster_id else {
+            eprintln!(
+                "autobus read: server INFO omitted cluster_id; refusing to use --cursor-file"
+            );
+            client.close().await;
+            return EXIT_ERR;
+        };
+        match load_cursor_file(path, cid, &queue) {
+            Ok(saved) => {
+                if global.verbose
+                    && let Some(c) = saved
+                {
+                    eprintln!("autobus read: loaded cursor {c} from {}", path.display());
+                }
+                saved
+            }
+            Err(CursorFileError::Invalid(msg)) => {
+                eprintln!("autobus read: {msg}");
+                client.close().await;
+                return EXIT_INVALID_ARG;
+            }
+            Err(CursorFileError::Io(err)) => {
+                eprintln!("autobus read: failed to load cursor file: {err}");
+                client.close().await;
+                return EXIT_ERR;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut pending_tail = args.tail;
+    let mut current_after: Option<Cursor> = if let Some(cursor) = explicit_after {
+        Some(cursor)
+    } else if pending_tail || pending_since.is_some() {
+        None
+    } else {
+        saved_cursor
+    };
+
+    let mut emitted_records: u64 = 0;
+    let mut skip_leading_gaps = args.skip_gap;
+    let raw_single_no_newline = args.no_newline || args.limit == Some(1);
+    let mut signals = if args.follow {
+        Some(ShutdownSignals::install())
+    } else {
+        None
+    };
+
+    loop {
+        if let Some(limit) = args.limit
+            && emitted_records >= limit
+        {
+            break;
+        }
+
+        let remaining_limit = args
+            .limit
+            .map(|limit| limit.saturating_sub(emitted_records));
+        let req_batch = remaining_limit.map_or(args.batch, |rem| {
+            args.batch
+                .min(u32::try_from(rem).unwrap_or(u32::MAX).max(1))
+        });
+        let req_wait_ms = if args.follow && !pending_tail {
+            u64::try_from(wait_duration.as_millis()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+
+        let was_tail = pending_tail;
+        let prev_after = current_after;
+        let request = if let Some(cursor) = current_after {
+            ReadRequestPayload {
+                after: Some(cursor.to_string()),
+                batch: Some(req_batch),
+                max_bytes: Some(max_bytes),
+                wait_ms: Some(req_wait_ms),
+                ..Default::default()
+            }
+        } else if pending_tail {
+            ReadRequestPayload {
+                tail: Some(true),
+                batch: Some(req_batch),
+                max_bytes: Some(max_bytes),
+                wait_ms: Some(0),
+                ..Default::default()
+            }
+        } else if let Some(ref since_ts) = pending_since {
+            ReadRequestPayload {
+                start_time: Some(since_ts.clone()),
+                batch: Some(req_batch),
+                max_bytes: Some(max_bytes),
+                wait_ms: Some(req_wait_ms),
+                ..Default::default()
+            }
+        } else {
+            ReadRequestPayload {
+                batch: Some(req_batch),
+                max_bytes: Some(max_bytes),
+                wait_ms: Some(req_wait_ms),
+                ..Default::default()
+            }
+        };
+
+        let batch_start = Instant::now();
+        let batch = if let Some(ref mut sigs) = signals {
+            tokio::select! {
+                res = read_batch_with_retry(
+                    &mut client,
+                    &queue,
+                    &request,
+                    current_after,
+                    req_batch,
+                    max_bytes,
+                    op_timeout,
+                    args.follow,
+                    global.verbose,
+                ) => match res {
+                    Ok(b) => b,
+                    Err(code) => {
+                        client.close().await;
+                        return code;
+                    }
+                },
+                _ = sigs.wait() => {
+                    break;
+                }
+            }
+        } else {
+            match read_batch_with_retry(
+                &mut client,
+                &queue,
+                &request,
+                current_after,
+                req_batch,
+                max_bytes,
+                op_timeout,
+                args.follow,
+                global.verbose,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(code) => {
+                    client.close().await;
+                    return code;
+                }
+            }
+        };
+
+        if global.verbose {
+            eprintln!(
+                "autobus read: batch items={} next_after={} ({}ms)",
+                batch.items.len(),
+                batch.next_after,
+                batch_start.elapsed().as_millis()
+            );
+        }
+
+        // Determine if --fail-on-gap stops inside this verified batch.
+        let mut fail_gap_at: Option<(usize, Gap)> = None;
+        if args.fail_on_gap {
+            if batch.items.is_empty() {
+                // Disarm --skip-gap once we observe a verified gap-free batch
+                // so a later gap in follow mode is not silently crossed.
+                skip_leading_gaps = false;
+            } else {
+                for (idx, item) in batch.items.iter().enumerate() {
+                    match item {
+                        VerifiedItem::Record(_) => {
+                            skip_leading_gaps = false;
+                        }
+                        VerifiedItem::Gap(gap) => {
+                            if skip_leading_gaps {
+                                continue;
+                            }
+                            fail_gap_at = Some((idx, *gap));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((gap_idx, gap)) = fail_gap_at {
+            let mut last_emitted_cursor: Option<Cursor> = None;
+            {
+                let mut stdout = io::stdout().lock();
+                for item in &batch.items[..gap_idx] {
+                    if let Err(err) = emit_item(
+                        &mut stdout,
+                        item,
+                        format,
+                        raw_single_no_newline,
+                        args.show_headers,
+                    ) {
+                        eprintln!("autobus read: stdout write failed: {err}");
+                        client.close().await;
+                        return EXIT_ERR;
+                    }
+                    match item {
+                        VerifiedItem::Record(rec) => {
+                            last_emitted_cursor = Some(rec.position.cursor());
+                        }
+                        VerifiedItem::Gap(g) => {
+                            last_emitted_cursor = Some(g.next_after);
+                        }
+                    }
+                }
+                if let Err(err) = stdout.flush() {
+                    eprintln!("autobus read: stdout flush failed: {err}");
+                    client.close().await;
+                    return EXIT_ERR;
+                }
+            }
+
+            if let (Some(path), Some(cursor), Some(cid)) =
+                (&args.cursor_file, last_emitted_cursor, &cluster_id)
+                && let Err(err) = save_cursor_file(path, cid, &queue, cursor)
+            {
+                eprintln!("autobus read: failed to write cursor file: {err}");
+                client.close().await;
+                return EXIT_ERR;
+            }
+
+            report_gap_stderr(&gap);
+            client.close().await;
+            return EXIT_GAP;
+        }
+
+        let item_count = batch.items.len();
+        if item_count > 0 {
+            let mut stdout = io::stdout().lock();
+            for item in &batch.items {
+                if let Err(err) = emit_item(
+                    &mut stdout,
+                    item,
+                    format,
+                    raw_single_no_newline,
+                    args.show_headers,
+                ) {
+                    eprintln!("autobus read: stdout write failed: {err}");
+                    client.close().await;
+                    return EXIT_ERR;
+                }
+                if matches!(item, VerifiedItem::Record(_)) {
+                    emitted_records += 1;
+                }
+            }
+            if let Err(err) = stdout.flush() {
+                eprintln!("autobus read: stdout flush failed: {err}");
+                client.close().await;
+                return EXIT_ERR;
+            }
+        }
+
+        pending_since = None;
+        pending_tail = false;
+        current_after = Some(batch.next_after);
+        if let (Some(path), Some(cid)) = (&args.cursor_file, &cluster_id)
+            && let Err(err) = save_cursor_file(path, cid, &queue, batch.next_after)
+        {
+            eprintln!("autobus read: failed to write cursor file: {err}");
+            client.close().await;
+            return EXIT_ERR;
+        }
+
+        if let Some(limit) = args.limit
+            && emitted_records >= limit
+        {
+            break;
+        }
+        // Without --follow, stop only when the batch is empty AND the watermark
+        // did not advance past our input cursor (or a --tail check returned
+        // empty at tip). An empty batch that advanced the watermark scanned
+        // past other queues in the shard and must continue.
+        if !args.follow && item_count == 0 && (was_tail || prev_after == Some(batch.next_after)) {
+            break;
+        }
+    }
+
+    client.close().await;
+    EXIT_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_batch_with_retry(
+    client: &mut Client,
+    queue: &QueueName,
+    request: &ReadRequestPayload,
+    input_cursor: Option<Cursor>,
+    max_items: u32,
+    max_bytes: u64,
+    op_timeout: Duration,
+    follow: bool,
+    verbose: bool,
+) -> Result<VerifiedBatch, u8> {
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let mut consecutive_503: u32 = 0;
+
+    loop {
+        let mut need_reconnect = false;
+        let reason_text: String;
+        match client
+            .read_batch(queue, request, input_cursor, max_items, max_bytes)
+            .await
+        {
+            Ok(batch) => return Ok(batch),
+            Err(ClientError::Auth(msg)) => {
+                eprintln!("autobus read: {msg}");
+                return Err(EXIT_AUTH);
+            }
+            Err(ClientError::Server(env)) => {
+                let err = &env.error;
+                if err.code == 403 {
+                    eprintln!("autobus read: {}", err.description);
+                    return Err(EXIT_AUTH);
+                }
+                if err.err_code == ERR_CODE_INVALID_CURSOR
+                    || err.err_code == ERR_CODE_INVALID_REQUEST
+                    || err.code == 400
+                {
+                    eprintln!("autobus read: {}", err.description);
+                    return Err(EXIT_INVALID_ARG);
+                }
+                if !err.retryable {
+                    if let Some(req_bytes) = err.required_bytes {
+                        eprintln!(
+                            "autobus read: {} (required_bytes={req_bytes})",
+                            err.description
+                        );
+                    } else {
+                        eprintln!("autobus read: {}", err.description);
+                    }
+                    return Err(EXIT_ERR);
+                }
+                consecutive_503 += 1;
+                if consecutive_503 >= 2 {
+                    need_reconnect = true;
+                }
+                reason_text = format!("{} ({})", err.code, err.description);
+                if !follow && start.elapsed() >= op_timeout {
+                    eprintln!("autobus read: retryable error: {}", err.description);
+                    return Err(EXIT_RETRYABLE);
+                }
+            }
+            Err(ClientError::BatchVerify(err)) => {
+                consecutive_503 = 0;
+                need_reconnect = true;
+                reason_text = err.to_string();
+                if !follow && start.elapsed() >= op_timeout {
+                    eprintln!("autobus read: batch verification failed: {err}");
+                    return Err(EXIT_RETRYABLE);
+                }
+            }
+            Err(ClientError::Disconnected(msg)) => {
+                consecutive_503 = 0;
+                need_reconnect = true;
+                reason_text = msg.clone();
+                if !follow && start.elapsed() >= op_timeout {
+                    eprintln!("autobus read: disconnected: {msg}");
+                    return Err(EXIT_RETRYABLE);
+                }
+            }
+            Err(ClientError::Timeout) => {
+                consecutive_503 = 0;
+                need_reconnect = true;
+                reason_text = "timed out".into();
+                if !follow && start.elapsed() >= op_timeout {
+                    eprintln!("autobus read: timed out");
+                    return Err(EXIT_RETRYABLE);
+                }
+            }
+            Err(err) => {
+                eprintln!("autobus read: {err}");
+                return Err(EXIT_ERR);
+            }
+        }
+
+        attempt = attempt.saturating_add(1);
+        let shift = attempt.saturating_sub(1).min(8);
+        let delay = (50u64.saturating_mul(1u64 << shift)).min(2_000);
+        if verbose {
+            eprintln!(
+                "autobus read: retrying in {delay}ms after {reason_text} (elapsed={}ms reconnect={need_reconnect})",
+                start.elapsed().as_millis()
+            );
+        }
+        if need_reconnect {
+            consecutive_503 = 0;
+            if let Err(rec_err) = client.reconnect().await
+                && matches!(rec_err, ClientError::Auth(_))
+            {
+                eprintln!("autobus read: {rec_err}");
+                return Err(EXIT_AUTH);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
+fn emit_item(
+    stdout: &mut impl Write,
+    item: &VerifiedItem,
+    format: OutputFormat,
+    raw_no_newline: bool,
+    show_headers: bool,
+) -> io::Result<()> {
+    match item {
+        VerifiedItem::Record(rec) => emit_record(stdout, rec, format, raw_no_newline, show_headers),
+        VerifiedItem::Gap(gap) => emit_gap(stdout, gap, format),
+    }
+}
+
+fn emit_record(
+    stdout: &mut impl Write,
+    rec: &VerifiedRecord,
+    format: OutputFormat,
+    raw_no_newline: bool,
+    show_headers: bool,
+) -> io::Result<()> {
+    match format {
+        OutputFormat::Raw => {
+            if show_headers {
+                for (k, v) in &rec.headers {
+                    writeln!(stdout, "{k}: {v}")?;
+                }
+            }
+            stdout.write_all(&rec.payload)?;
+            if !raw_no_newline {
+                stdout.write_all(b"\n")?;
+            }
+            Ok(())
+        }
+        OutputFormat::Jsonl => {
+            let (data, data_base64) = match std::str::from_utf8(&rec.payload) {
+                Ok(text) => (Some(text), None),
+                Err(_) => (None, Some(BASE64_STD.encode(&rec.payload))),
+            };
+            let headers = rec
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let obj = JsonlRecord {
+                kind: "record",
+                subject: rec.queue.as_str(),
+                cursor: rec.position.cursor().to_string(),
+                seq: rec.position.seq(),
+                timestamp: &rec.timestamp,
+                msg_id: rec.msg_id.as_deref(),
+                headers,
+                data,
+                data_base64,
+            };
+            serde_json::to_writer(&mut *stdout, &obj)?;
+            stdout.write_all(b"\n")
+        }
+        OutputFormat::Pretty => {
+            writeln!(
+                stdout,
+                "[{}] {} seq={}",
+                rec.position.cursor(),
+                rec.timestamp,
+                rec.position.seq()
+            )?;
+            if let Some(ref id) = rec.msg_id {
+                writeln!(stdout, "  Nats-Msg-Id: {id}")?;
+            }
+            for (k, v) in &rec.headers {
+                writeln!(stdout, "  {k}: {v}")?;
+            }
+            match std::str::from_utf8(&rec.payload) {
+                Ok(text) => writeln!(stdout, "{text}"),
+                Err(_) => writeln!(stdout, "<binary {} bytes>", rec.payload.len()),
+            }
+        }
+    }
+}
+
+fn emit_gap(stdout: &mut impl Write, gap: &Gap, format: OutputFormat) -> io::Result<()> {
+    let kind_str = match gap.kind {
+        GapKind::Loss => "loss",
+        GapKind::Trimmed => "trimmed",
+    };
+    let reason_str = gap.reason.map(|r| match r {
+        GapReason::ClusterRecovery => "cluster_recovery",
+    });
+
+    match format {
+        OutputFormat::Raw => {
+            report_gap_stderr(gap);
+            Ok(())
+        }
+        OutputFormat::Jsonl => {
+            let obj = JsonlGap {
+                kind: "gap",
+                gap: kind_str,
+                next_after: gap.next_after.to_string(),
+                reason: reason_str,
+            };
+            serde_json::to_writer(&mut *stdout, &obj)?;
+            stdout.write_all(b"\n")
+        }
+        OutputFormat::Pretty => {
+            if let Some(reason) = reason_str {
+                writeln!(
+                    stdout,
+                    "[GAP {kind_str} reason={reason}] next_after={}",
+                    gap.next_after
+                )
+            } else {
+                writeln!(stdout, "[GAP {kind_str}] next_after={}", gap.next_after)
+            }
+        }
+    }
+}
+
+fn report_gap_stderr(gap: &Gap) {
+    let kind_str = match gap.kind {
+        GapKind::Loss => "loss",
+        GapKind::Trimmed => "trimmed",
+    };
+    match gap.reason {
+        Some(GapReason::ClusterRecovery) => {
+            eprintln!(
+                "autobus read: gap ({kind_str}, reason=cluster_recovery) next_after={}",
+                gap.next_after
+            );
+        }
+        None => {
+            eprintln!(
+                "autobus read: gap ({kind_str}) next_after={}",
+                gap.next_after
+            );
+        }
+    }
+}

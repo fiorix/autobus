@@ -10,6 +10,25 @@ publish.workspace = true
 
 [dependencies]
 autobus-core = { path = "../autobus-core" }
+base64 = "0.22"
+bytes = "1.12"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+getrandom = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+nkeys = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", default-features = false, features = ["formatting", "parsing", "std"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "rt-multi-thread"] }
 
 [lints]
 workspace = true

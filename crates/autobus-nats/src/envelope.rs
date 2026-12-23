@@ -1,0 +1,439 @@
+//! JSON wire envelopes for publish acknowledgements, `$AB.API.PUB.INFO`,
+//! `$AB.API.READ` requests and JetStream-shaped errors.
+//!
+//! All numeric `err_code` assignments and JSON field names live here so any
+//! specification adjustment is localized to one module.
+
+use autobus_core::id::Epoch;
+use autobus_core::ingress::{
+    InvalidPublish, PublishAck, PublishError, PublishInfo, ReadError, ReadRequest, ReadStart,
+};
+use autobus_core::position::Cursor;
+use autobus_core::queue::QueueName;
+use serde::{Deserialize, Serialize};
+
+use crate::headers::parse_rfc3339_ceil_ms;
+use crate::proto::EdgeLimits;
+
+/// JetStream error code reserved for temporary cluster unavailability.
+pub const ERR_CODE_TEMPORARY_UNAVAILABLE: u32 = 10008;
+/// JetStream error code for an invalid request.
+pub const ERR_CODE_INVALID_REQUEST: u32 = 10003;
+/// Autobus error code for `Autobus-Expected-Generation` mismatch.
+pub const ERR_CODE_GENERATION_CHANGED: u32 = 40001;
+/// Autobus error code for `Autobus-Min-Dedup-Ms` failure.
+pub const ERR_CODE_DEDUP_WINDOW_TOO_SHORT: u32 = 40002;
+/// Autobus error code for an invalid or out-of-range read cursor.
+pub const ERR_CODE_INVALID_CURSOR: u32 = 40003;
+/// Autobus error code for an unknown generation after a fresh registry read.
+pub const ERR_CODE_HISTORY_UNAVAILABLE: u32 = 40004;
+/// Autobus error code when the next read item exceeds `max_bytes`.
+pub const ERR_CODE_TOO_LARGE: u32 = 40005;
+/// Autobus error code for permission denial returned to a reply inbox.
+pub const ERR_CODE_PERMISSION_DENIED: u32 = 40006;
+/// Autobus error code for an ambiguous publish outcome.
+pub const ERR_CODE_UNKNOWN_OUTCOME: u32 = 40007;
+/// Autobus error code for an unsupported API endpoint.
+pub const ERR_CODE_UNSUPPORTED: u32 = 40008;
+/// Autobus error code for an unexpected internal failure.
+pub const ERR_CODE_INTERNAL: u32 = 50000;
+
+/// Successful JetStream-shaped publish acknowledgement.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PublishReply {
+    /// Generation-scoped stream name: `shard-<id>-<generation>`.
+    pub stream: String,
+    /// Packed u64 sequence within the generation (`(epoch << 40) | offset`).
+    pub seq: u64,
+    /// Exact canonical cursor string (`generation:epoch:offset`).
+    pub cursor: String,
+    /// Present and `true` only on a deduplication hit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub duplicate: bool,
+}
+
+impl From<PublishAck> for PublishReply {
+    fn from(ack: PublishAck) -> Self {
+        Self {
+            stream: ack.stream(),
+            seq: ack.seq(),
+            cursor: ack.cursor().to_string(),
+            duplicate: ack.duplicate,
+        }
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Inner error object inside a JetStream-shaped error envelope.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// HTTP-style status code.
+    pub code: u16,
+    /// Machine-readable JetStream/Autobus error code.
+    pub err_code: u32,
+    /// Human-readable description.
+    pub description: String,
+    /// Whether retrying the request unchanged may succeed.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Stable snake_case reason token.
+    #[serde(default)]
+    pub reason: String,
+    /// Present on read size errors to report the required `max_bytes` limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_bytes: Option<u64>,
+}
+
+/// Nested JetStream error envelope (`{"error": {...}}`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ErrorEnvelope {
+    /// Error details.
+    pub error: ErrorBody,
+}
+
+impl ErrorEnvelope {
+    /// Builds an envelope from a backend [`PublishError`].
+    pub fn from_publish_error(err: PublishError) -> Self {
+        let (code, err_code) = match err {
+            PublishError::Invalid(_) => (400, ERR_CODE_INVALID_REQUEST),
+            PublishError::GenerationChanged { .. } => (409, ERR_CODE_GENERATION_CHANGED),
+            PublishError::DedupWindowTooShort { .. } => (409, ERR_CODE_DEDUP_WINDOW_TOO_SHORT),
+            PublishError::ShardUnavailable
+            | PublishError::RecoveryInProgress
+            | PublishError::IdNotReady
+            | PublishError::WriteCapReached
+            | PublishError::CapacityExhausted => (503, ERR_CODE_TEMPORARY_UNAVAILABLE),
+            PublishError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME),
+        };
+        Self {
+            error: ErrorBody {
+                code,
+                err_code,
+                description: err.to_string(),
+                retryable: err.is_retryable(),
+                reason: err.reason().to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds an envelope from a backend [`ReadError`].
+    pub fn from_read_error(err: ReadError) -> Self {
+        let (code, err_code, required_bytes) = match err {
+            ReadError::InvalidRequest => (400, ERR_CODE_INVALID_REQUEST, None),
+            ReadError::InvalidCursor => (400, ERR_CODE_INVALID_CURSOR, None),
+            ReadError::HistoryUnavailable => (410, ERR_CODE_HISTORY_UNAVAILABLE, None),
+            ReadError::Unavailable => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, None),
+            ReadError::TooLarge { required } => (413, ERR_CODE_TOO_LARGE, Some(required)),
+        };
+        Self {
+            error: ErrorBody {
+                code,
+                err_code,
+                description: err.to_string(),
+                retryable: err.is_retryable(),
+                reason: err.reason().to_owned(),
+                required_bytes,
+            },
+        }
+    }
+
+    /// Builds a 403 permission-denied envelope for a refused publish carrying a
+    /// reply subject.
+    pub fn permission_denied(description: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 403,
+                err_code: ERR_CODE_PERMISSION_DENIED,
+                description: description.into(),
+                retryable: false,
+                reason: "permission_denied".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 503 temporary unavailability envelope when ingress is not ready.
+    pub fn ingress_not_ready() -> Self {
+        Self {
+            error: ErrorBody {
+                code: 503,
+                err_code: ERR_CODE_TEMPORARY_UNAVAILABLE,
+                description: "ingress is not ready".to_owned(),
+                retryable: true,
+                reason: "ingress_not_ready".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 501 envelope for unimplemented `$AB.API.*` subjects.
+    pub fn unsupported(description: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 501,
+                err_code: ERR_CODE_UNSUPPORTED,
+                description: description.into(),
+                retryable: false,
+                reason: "unsupported".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 400 invalid-request envelope.
+    pub fn invalid_request(description: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 400,
+                err_code: ERR_CODE_INVALID_REQUEST,
+                description: description.into(),
+                retryable: false,
+                reason: "invalid_request".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 500 internal-error envelope.
+    pub fn internal(description: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 500,
+                err_code: ERR_CODE_INTERNAL,
+                description: description.into(),
+                retryable: false,
+                reason: "internal_error".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Serializes this envelope to JSON bytes.
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("ErrorEnvelope serialization cannot fail")
+    }
+}
+
+/// JSON reply to `$AB.API.PUB.INFO.<queue>`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PublishInfoResponse {
+    /// Active recovery generation (32 lowercase hex chars).
+    pub generation: String,
+    /// Shard assigned to the queue.
+    pub shard: u32,
+    /// Active epoch, or `null` when unassigned.
+    pub epoch: Option<u32>,
+    /// Effective deduplication window in milliseconds.
+    pub dedup_window_ms: u64,
+    /// Whether the shard currently accepts publishes.
+    pub ready: bool,
+    /// Whether the shard currently accepts ID-bearing publishes.
+    pub id_ready: bool,
+    /// Maximum client message size (headers plus payload).
+    pub max_payload: u32,
+    /// Per-admission queuing budget in milliseconds.
+    pub admission_budget_ms: u64,
+}
+
+impl From<PublishInfo> for PublishInfoResponse {
+    fn from(info: PublishInfo) -> Self {
+        Self {
+            generation: info.generation.to_string(),
+            shard: info.shard.0,
+            epoch: info.epoch.map(Epoch::get),
+            dedup_window_ms: info.dedup_window_ms,
+            ready: info.ready,
+            id_ready: info.id_ready,
+            max_payload: info.max_payload,
+            admission_budget_ms: info.admission_budget_ms,
+        }
+    }
+}
+
+/// JSON request payload sent to `$AB.API.READ.<queue>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequestPayload {
+    /// Exclusive starting cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Inclusive starting RFC 3339 timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    /// Start at the released tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<bool>,
+    /// Maximum number of records and gaps to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+    /// Maximum total bytes (including delivery headers and gaps) to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Follow wait in milliseconds (`0` returns immediately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+impl ReadRequestPayload {
+    /// Parses a raw request body (empty body means all defaults) and converts
+    /// it into a validated [`ReadRequest`], applying edge caps.
+    pub fn parse_and_validate(
+        raw: &[u8],
+        queue: QueueName,
+        limits: &EdgeLimits,
+    ) -> Result<ReadRequest, ReadError> {
+        let payload: Self = if raw.is_empty() {
+            Self::default()
+        } else {
+            serde_json::from_slice(raw).map_err(|_| ReadError::InvalidRequest)?
+        };
+        payload.into_read_request(queue, limits)
+    }
+
+    /// Validates selectors and limits and constructs a [`ReadRequest`].
+    pub fn into_read_request(
+        self,
+        queue: QueueName,
+        limits: &EdgeLimits,
+    ) -> Result<ReadRequest, ReadError> {
+        let tail_selected = self.tail == Some(true);
+        let selectors = usize::from(self.after.is_some())
+            + usize::from(self.start_time.is_some())
+            + usize::from(tail_selected);
+        if selectors > 1 {
+            return Err(ReadError::InvalidRequest);
+        }
+
+        let start = if let Some(cursor_str) = self.after {
+            let cursor: Cursor = cursor_str.parse().map_err(|_| ReadError::InvalidCursor)?;
+            ReadStart::After(cursor)
+        } else if let Some(time_str) = self.start_time {
+            let ms = parse_rfc3339_ceil_ms(&time_str).map_err(|_| ReadError::InvalidRequest)?;
+            ReadStart::Time(ms)
+        } else if tail_selected {
+            ReadStart::Tail
+        } else {
+            ReadStart::Oldest
+        };
+
+        let max_items = match self.batch {
+            Some(0) => return Err(ReadError::InvalidRequest),
+            Some(n) => n.min(limits.max_read_batch),
+            None => limits.default_read_batch,
+        };
+        let max_bytes = match self.max_bytes {
+            Some(0) => return Err(ReadError::InvalidRequest),
+            Some(n) => n.min(limits.max_read_bytes),
+            None => limits.default_read_bytes,
+        };
+        let wait_ms = self.wait_ms.unwrap_or(0).min(limits.max_read_wait_ms);
+
+        Ok(ReadRequest {
+            queue,
+            start,
+            max_items,
+            max_bytes,
+            wait_ms,
+        })
+    }
+}
+
+/// Helper to build a publish error envelope for edge-detected invalid publish.
+pub fn invalid_publish_envelope(kind: InvalidPublish) -> ErrorEnvelope {
+    ErrorEnvelope::from_publish_error(PublishError::Invalid(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use autobus_core::id::{GenerationId, Offset, ShardId};
+    use autobus_core::position::Position;
+
+    use super::*;
+
+    #[test]
+    fn publish_reply_omits_duplicate_when_false() {
+        let generation: GenerationId = "7d91aa3f8e6d4920b65a741ac5500cef".parse().expect("valid");
+        let pos = Position::new(
+            generation,
+            Epoch::new(7).expect("epoch"),
+            Offset::new(42).expect("offset"),
+        )
+        .expect("pos");
+        let reply = PublishReply::from(PublishAck {
+            shard: ShardId(17),
+            position: pos,
+            duplicate: false,
+        });
+        let json = serde_json::to_string(&reply).expect("json");
+        assert_eq!(
+            json,
+            r#"{"stream":"shard-17-7d91aa3f8e6d4920b65a741ac5500cef","seq":7696581394474,"cursor":"7d91aa3f8e6d4920b65a741ac5500cef:7:42"}"#
+        );
+
+        let dup = PublishReply::from(PublishAck {
+            shard: ShardId(17),
+            position: pos,
+            duplicate: true,
+        });
+        let dup_json = serde_json::to_string(&dup).expect("json");
+        assert!(dup_json.contains(r#""duplicate":true"#));
+    }
+
+    #[test]
+    fn error_envelopes_preserve_10008_and_required_bytes() {
+        let env = ErrorEnvelope::from_publish_error(PublishError::RecoveryInProgress);
+        assert_eq!(env.error.code, 503);
+        assert_eq!(env.error.err_code, 10008);
+        assert!(env.error.retryable);
+        assert_eq!(env.error.reason, "recovery_in_progress");
+
+        let ambig = ErrorEnvelope::from_publish_error(PublishError::UnknownOutcome);
+        assert_eq!(ambig.error.code, 504);
+        assert!(!ambig.error.retryable);
+        assert_eq!(ambig.error.reason, "unknown_outcome");
+
+        let too_big = ErrorEnvelope::from_read_error(ReadError::TooLarge { required: 4096 });
+        assert_eq!(too_big.error.code, 413);
+        assert_eq!(too_big.error.required_bytes, Some(4096));
+
+        // Minimal JetStream error without an Autobus reason field still parses.
+        let minimal = r#"{"error":{"code":503,"err_code":10008,"description":"recovery in progress","retryable":true}}"#;
+        let parsed: ErrorEnvelope = serde_json::from_str(minimal).expect("minimal envelope");
+        assert_eq!(parsed.error.err_code, 10008);
+        assert!(parsed.error.retryable);
+        assert!(parsed.error.reason.is_empty());
+    }
+
+    #[test]
+    fn read_request_payload_rejects_conflicting_selectors_and_zero_limits() {
+        let queue = QueueName::new("orders").expect("valid");
+        let limits = EdgeLimits::default();
+
+        let empty = ReadRequestPayload::parse_and_validate(b"", queue.clone(), &limits)
+            .expect("empty defaults");
+        assert_eq!(empty.start, ReadStart::Oldest);
+        assert_eq!(empty.max_items, limits.default_read_batch);
+
+        let both = br#"{"tail":true,"start_time":"2026-01-01T00:00:00Z"}"#;
+        assert_eq!(
+            ReadRequestPayload::parse_and_validate(both, queue.clone(), &limits),
+            Err(ReadError::InvalidRequest)
+        );
+
+        let zero_batch = br#"{"batch":0}"#;
+        assert_eq!(
+            ReadRequestPayload::parse_and_validate(zero_batch, queue.clone(), &limits),
+            Err(ReadError::InvalidRequest)
+        );
+
+        let bad_cursor = br#"{"after":"not-a-cursor"}"#;
+        assert_eq!(
+            ReadRequestPayload::parse_and_validate(bad_cursor, queue, &limits),
+            Err(ReadError::InvalidCursor)
+        );
+    }
+}
