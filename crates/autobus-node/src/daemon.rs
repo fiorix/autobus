@@ -1095,6 +1095,11 @@ pub async fn run(
     match (status, edge_failure) {
         (Status::Stopped, None) => Ok(()),
         (Status::Stopped, Some(failure)) => Err(Error::new(failure)),
+        (Status::BootUnresolved, _) => Err(Error::new(
+            "the node was stopped before the registry said what became of its boot: \
+             it never served, and its next start replaces a boot that may be on record"
+                .to_owned(),
+        )),
         (other, _) => Err(Error::new(format!("the node ended as {other:?}"))),
     }
 }

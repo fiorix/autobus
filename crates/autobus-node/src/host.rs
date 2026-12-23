@@ -37,7 +37,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use autobus_core::wire::RegistryMessage;
 
-use crate::core::{Answer, Clock, Core, Outbound, Probe, Status};
+use crate::core::{Answer, Clock, Core, Outbound, Probe};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -524,7 +524,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
             }
             self.publish_state();
-            if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+            if self.core.status().is_over() {
                 return self.core;
             }
             let now = self.clock.now();
@@ -660,7 +660,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 return;
             }
             for outbound in batch {
-                if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+                if self.core.status().is_over() {
                     return;
                 }
                 match &outbound {
