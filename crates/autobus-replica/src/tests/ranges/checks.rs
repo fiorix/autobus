@@ -552,10 +552,15 @@ fn wrong_links_and_expired_fences_start_no_further_work() {
 }
 
 #[test]
-fn a_store_short_of_room_after_accepting_the_first_operation_cannot_answer_busy() {
-    let (mut replica, mut store) = recorder();
+fn a_store_short_of_room_after_accepting_a_read_cannot_answer_busy() {
+    let (_, mut store) = recorder();
+    let to = boot(4, 8);
+    let mut replica = Replica::new(to, view(decided(), 11));
     let mut out = Vec::new();
-    let mut call = decided_call(span(1, 2));
+    let mut call = RangeCall {
+        to,
+        ..decided_call(span(1, 2))
+    };
     let link = origin(LinkClass::Control, 1);
     let deadline = MonoTime::from_millis(call.timeout_ms);
     for (now, error, expected) in [
@@ -572,6 +577,40 @@ fn a_store_short_of_room_after_accepting_the_first_operation_cannot_answer_busy(
             if r.call == call && r.result == Err(expected))
         );
     }
+}
+
+#[test]
+fn a_seal_that_learns_of_damage_while_on_disk_cannot_end_as_busy() {
+    let (mut replica, mut store) = recorder();
+    let mut out = Vec::new();
+    let call = decided_call(span(1, 2));
+    let repair = Repair {
+        call,
+        source: boot(3, 7),
+    };
+    replica.on_request(
+        &mut store,
+        NOW,
+        origin(LinkClass::Control, 1),
+        Request::Repair(repair),
+        &mut out,
+    );
+    let fence = FenceReceipt {
+        key: call.key,
+        member: call.to,
+        answered_by: call.to,
+        applied: Slot(11),
+    };
+    let sealed = Err(StoreError::Corrupt(span(3, 3)));
+    let fenced = Ok(StoreReply::Fenced(fence));
+    store.complete(&mut replica, NOW, 1, fenced, &mut out);
+    store.complete(&mut replica, NOW, 2, sealed, &mut out);
+    assert!(matches!(store.ops.last(), Some(StoreOp::Flush)));
+    store.complete(&mut replica, NOW, 3, Err(StoreError::Busy), &mut out);
+    assert!(
+        matches!(out.as_slice(), [Output::Reply { reply: Reply::Range(r), .. }]
+        if r.call == call && r.result == Err(RangeError::Unfinished))
+    );
 }
 
 #[test]

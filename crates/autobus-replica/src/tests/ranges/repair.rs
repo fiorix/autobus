@@ -474,6 +474,60 @@ fn short_original() -> (Host, Host, Member) {
 }
 
 #[test]
+fn a_sealed_member_with_its_reader_in_use_turns_away_a_copy_as_busy() {
+    let mut target = Host::new();
+    target.write(3);
+    target.replica.on_view(view(decided(), 11));
+    let lower = RangeCall {
+        id: 2,
+        ..decided_call(span(1, 1))
+    };
+    target.query(Request::Verify(lower)).unwrap();
+    target.out.clear();
+
+    let caller = origin(LinkClass::Control, 77);
+    let upper = RangeCall {
+        id: 4,
+        ..decided_call(span(3, 3))
+    };
+    target.send(caller, Request::Verify(upper));
+    assert_eq!(target.replica.range_count, 1);
+    let mut repair = Repair {
+        call: RangeCall { id: 5, ..lower },
+        source: boot(3, 7),
+    };
+    target.send(caller, Request::Repair(repair));
+    assert_eq!(answer(&mut target, caller, repair), Err(RangeError::Busy));
+    assert!(target.out.is_empty());
+    assert!(matches!(
+        target.receive(caller, upper),
+        Ok(RangeDone::Verified(_))
+    ));
+
+    repair.call.id += 2;
+    start(&mut target, repair);
+    done(&mut target, repair);
+}
+
+#[test]
+fn a_gap_and_a_busy_source_leave_the_copy_unfinished() {
+    let (source, mut target, _) = short_original();
+    let repair = request(&source, &target);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    assert_eq!(fetch.call.range, span(2, 3));
+    let reply = Reply::Range(Box::new(RangeReply {
+        call: fetch.call,
+        result: Err(RangeError::Busy),
+    }));
+    deliver(&mut target, link(repair.source, true), reply);
+    assert_eq!(
+        target.receive(origin(LinkClass::Control, 77), repair.call),
+        Err(RangeError::Unfinished)
+    );
+}
+
+#[test]
 fn a_slow_scan_leaves_time_to_fetch_on_the_longer_retry() {
     let (mut source, mut target, _) = short_original();
     let mut repair = request(&source, &target);
