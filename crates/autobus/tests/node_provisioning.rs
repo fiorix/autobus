@@ -273,6 +273,43 @@ fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 #[test]
+fn a_ca_file_that_holds_no_certificate_is_refused_before_anything_opens() {
+    let dir = scratch("ca");
+    let data = dir.join("data");
+    let key = dir.join("admin.nk");
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let before = listing(&data);
+    let empty = dir.join("empty.pem");
+    fs::write(&empty, "not a certificate\n").expect("a file");
+    for (what, file, word) in [
+        (
+            "a file that is not there",
+            dir.join("missing.pem"),
+            "the CA file",
+        ),
+        (
+            "a file without a certificate",
+            empty,
+            "holds no PEM certificate",
+        ),
+    ] {
+        let out = Command::new(BIN)
+            .args(["--ca"])
+            .arg(&file)
+            .args(["run", "--allow-unsafe-fs", "--data"])
+            .arg(&data)
+            .output()
+            .expect("run runs");
+        assert_eq!(out.status.code(), Some(2), "{what}: {}", stderr(&out));
+        assert!(stderr(&out).contains(word), "{what}: {}", stderr(&out));
+        // The node was not started: nothing in its directory moved.
+        assert_eq!(listing(&data), before, "{what}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_leaves_a_directory_that_was_never_initialised_alone() {
     let dir = scratch("uninitialised");
     let data = dir.join("data");

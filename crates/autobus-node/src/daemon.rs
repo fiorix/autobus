@@ -168,6 +168,9 @@ pub struct JoinOptions {
     pub roles: Roles,
     /// Accept a filesystem the store would otherwise refuse.
     pub allow_unsafe_fs: bool,
+    /// A file of PEM certificates to trust for a `wss://` seed, in place
+    /// of the public roots.
+    pub ca: Option<PathBuf>,
 }
 
 /// What `run` needs to serve an initialised node.
@@ -185,6 +188,9 @@ pub struct RunOptions {
     /// Overrides the store's limits. The shard count and payload limit are
     /// always taken from the cluster.
     pub storage: Option<autobus_storage::Config>,
+    /// A file of PEM certificates to trust for `wss://` links to other
+    /// nodes, in place of the public roots.
+    pub ca: Option<PathBuf>,
 }
 
 // The node's local record of who it is. The registry is the authority for
@@ -332,6 +338,27 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
         Some(parent) => sync_dir(parent),
         None => sync_dir(Path::new(".")),
     }
+}
+
+// The certificates to trust for outgoing `wss://` connections, if a
+// file of them was named. The transport parses them when it first
+// dials. A file that cannot hold one is found here, before anything is
+// opened or dialed: a node that started with it would dial for ever
+// and reach nobody.
+fn ca_bundle(path: Option<&Path>) -> Result<Option<Vec<u8>>, Error> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let pem = fs::read(path)
+        .map_err(|error| Error::usage(format!("the CA file {}: {error}", path.display())))?;
+    let marker = b"-----BEGIN CERTIFICATE-----";
+    if !pem.windows(marker.len()).any(|window| window == marker) {
+        return Err(Error::usage(format!(
+            "the CA file {} holds no PEM certificate",
+            path.display()
+        )));
+    }
+    Ok(Some(pem))
 }
 
 // What a directory that holds a key and no node file was being made
@@ -693,6 +720,7 @@ struct Admission {
 /// of the token.
 pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     let data = &options.data;
+    let ca = ca_bundle(options.ca.as_deref())?;
     for (name, url) in [("advertise", &options.advertise), ("seed", &options.seed)] {
         if client_address(url).is_none() || url.len() > MAX_URL {
             return Err(Error::usage(format!(
@@ -781,7 +809,7 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     // The listener ends with the join, also with one that is given up
     // half way: left behind it would hold the port.
     let mut serving = Listening(tokio::spawn(server.run()));
-    let admitted = admission(options, &signer).await;
+    let admitted = admission(options, &signer, ca.as_deref()).await;
     ingress.shutdown();
     let _ = tokio::time::timeout(EDGE_STOP_WAIT, &mut serving.0).await;
     drop(serving);
@@ -828,7 +856,11 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
 }
 
 // Asks the seed for admission and reads the registry from it.
-async fn admission(options: &JoinOptions, signer: &NodeSigner) -> Result<Admission, Error> {
+async fn admission(
+    options: &JoinOptions,
+    signer: &NodeSigner,
+    ca: Option<&[u8]>,
+) -> Result<Admission, Error> {
     let seed = &options.seed;
     let request = JoinRequest {
         cluster: options.token.cluster,
@@ -838,7 +870,7 @@ async fn admission(options: &JoinOptions, signer: &NodeSigner) -> Result<Admissi
         zone: options.zone.clone(),
         roles: options.roles,
     };
-    let outcome = dial_join(seed, signer, request, None, JOIN_WAIT)
+    let outcome = dial_join(seed, signer, request, ca, JOIN_WAIT)
         .await
         .map_err(|error| Error::new(format!("join through {seed}: {error}")))?;
     let (node, replica, genesis, through, link) = match outcome {
@@ -976,6 +1008,7 @@ pub async fn run(
     notify: impl Fn(Notice),
 ) -> Result<(), Error> {
     let data = &options.data;
+    let ca = ca_bundle(options.ca.as_deref())?;
     // Opening the store creates its lock file. A directory that was never
     // initialised is left as it is, so that init can still take it.
     if !data.join(STORE_ID_FILE).is_file() {
@@ -1141,6 +1174,7 @@ pub async fn run(
         boot: None,
     };
     let mut links = PeerConfig::new(signer, Arc::clone(&view), local);
+    links.ca_pem = ca;
     let asking = handle.clone();
     links.catch_up = Some(Arc::new(move |_| {
         let handle = asking.clone();
