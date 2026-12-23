@@ -101,13 +101,59 @@ struct SharedClient {
 }
 
 impl SharedClient {
-    async fn connect(config: ClientConfig) -> Result<Self, ClientError> {
-        let client = Client::connect(config.clone()).await?;
-        Ok(Self {
-            config,
-            current: StdMutex::new(Arc::new(client)),
-            reconnect_lock: AsyncMutex::new(()),
-        })
+    async fn connect_with_503_retry(
+        config: ClientConfig,
+        retry_timeout: Duration,
+        verbose: bool,
+    ) -> Result<Self, ClientError> {
+        let start = Instant::now();
+        let deadline = if retry_timeout.is_zero() {
+            None
+        } else {
+            Some(TokioInstant::now() + retry_timeout)
+        };
+        let mut attempt: u32 = 0;
+        let mut last_503: Option<String> = None;
+
+        loop {
+            match Client::connect_with_deadline(config.clone(), deadline).await {
+                Ok(client) => {
+                    return Ok(Self {
+                        config,
+                        current: StdMutex::new(Arc::new(client)),
+                        reconnect_lock: AsyncMutex::new(()),
+                    });
+                }
+                Err(ClientError::ServiceUnavailable(msg)) => {
+                    last_503 = Some(msg.clone());
+                    let rem = retry_timeout.saturating_sub(start.elapsed());
+                    if rem.is_zero() {
+                        return Err(ClientError::ServiceUnavailable(msg));
+                    }
+                    attempt = attempt.saturating_add(1);
+                    let base = backoff_ms(attempt);
+                    let jittered = (base.saturating_mul(500 + random_permille() / 2) / 1000).max(1);
+                    let sleep_dur = Duration::from_millis(jittered).min(rem);
+                    if verbose {
+                        eprintln!(
+                            "autobus pub: server not ready ({msg}), retrying connect in {}ms",
+                            sleep_dur.as_millis()
+                        );
+                    }
+                    tokio::time::sleep(sleep_dur).await;
+                    if start.elapsed() >= retry_timeout {
+                        return Err(ClientError::ServiceUnavailable(msg));
+                    }
+                }
+                Err(ClientError::Timeout) => {
+                    if let Some(msg) = last_503 {
+                        return Err(ClientError::ServiceUnavailable(msg));
+                    }
+                    return Err(ClientError::Timeout);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn get(&self) -> Arc<Client> {
@@ -228,10 +274,15 @@ pub async fn run(global: &GlobalOpts, args: PubArgs) -> u8 {
         }
     };
 
-    let shared_client = match SharedClient::connect(client_config).await {
-        Ok(c) => Arc::new(c),
-        Err(err) => return report_connect_error("pub", err),
-    };
+    let connect_start = Instant::now();
+    let shared_client =
+        match SharedClient::connect_with_503_retry(client_config, retry_timeout, global.verbose)
+            .await
+        {
+            Ok(c) => Arc::new(c),
+            Err(err) => return report_connect_error("pub", err),
+        };
+    let remaining_single_timeout = retry_timeout.saturating_sub(connect_start.elapsed());
 
     if streaming {
         run_streaming(
@@ -273,7 +324,7 @@ pub async fn run(global: &GlobalOpts, args: PubArgs) -> u8 {
             args.id,
             user_headers,
             args.no_ack,
-            retry_timeout,
+            remaining_single_timeout,
             global.json,
             global.verbose,
         )
@@ -1030,7 +1081,9 @@ fn report_connect_error(cmd: &str, err: ClientError) -> u8 {
     match err {
         ClientError::Auth(_) => EXIT_AUTH,
         ClientError::Config(_) => EXIT_INVALID_ARG,
-        ClientError::Timeout | ClientError::Disconnected(_) => EXIT_RETRYABLE,
+        ClientError::Timeout
+        | ClientError::Disconnected(_)
+        | ClientError::ServiceUnavailable(_) => EXIT_RETRYABLE,
         _ => EXIT_ERR,
     }
 }

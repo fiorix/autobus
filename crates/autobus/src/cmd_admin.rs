@@ -879,7 +879,9 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
                 EXIT_ERR
             }
         }
-        ClientError::Timeout | ClientError::Disconnected(_) => {
+        ClientError::Timeout
+        | ClientError::Disconnected(_)
+        | ClientError::ServiceUnavailable(_) => {
             eprintln!("autobus {cmd}: {err}");
             EXIT_RETRYABLE
         }

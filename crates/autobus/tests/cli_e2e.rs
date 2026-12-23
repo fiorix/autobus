@@ -1643,3 +1643,325 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     handle.shutdown();
     task.await.expect("server stopped");
 }
+
+#[tokio::test]
+async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_final() {
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinSet;
+
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "99999999999999999999999999999999".parse().expect("g");
+    let backend = StubBackend::new(ClusterId([0x99; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "retry503.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let (real_addr, handle, server_task) = spawn_server(Arc::clone(&backend)).await;
+
+    // Front-end proxy listener that answers a configured HTTP status code for
+    // the first `refuse_remaining` connections and forwards subsequent ones to
+    // the real server.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let refuse_remaining = Arc::new(AtomicUsize::new(0));
+    let refuse_status = Arc::new(AtomicU16::new(503));
+    let total_attempts = Arc::new(AtomicUsize::new(0));
+
+    let (proxy_stop_tx, mut proxy_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let rr_bg = Arc::clone(&refuse_remaining);
+    let rs_bg = Arc::clone(&refuse_status);
+    let ta_bg = Arc::clone(&total_attempts);
+    let proxy_task = tokio::spawn(async move {
+        let mut conns: JoinSet<()> = JoinSet::new();
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut proxy_stop_rx => break,
+                res = proxy_listener.accept() => res,
+            };
+            let Ok((mut client, _)) = accepted else {
+                break;
+            };
+            ta_bg.fetch_add(1, Ordering::AcqRel);
+            let prev = rr_bg.load(Ordering::Acquire);
+            if prev > 0
+                && rr_bg
+                    .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let status = rs_bg.load(Ordering::Acquire);
+                let mut req_buf = [0u8; 2048];
+                let _ = client.read(&mut req_buf).await;
+                let line = match status {
+                    503 => {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot ready\n"
+                    }
+                    404 => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot found\n"
+                    }
+                    403 => {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\nConnection: close\r\n\r\nforbidden\n"
+                    }
+                    _ => {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 6\r\nConnection: close\r\n\r\nerror\n"
+                    }
+                };
+                let _ = client.write_all(line.as_bytes()).await;
+                let _ = client.shutdown().await;
+                continue;
+            }
+            conns.spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(real_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    });
+
+    let proxy_url = format!("ws://{proxy_addr}");
+
+    // 1. `autobus pub` WITHOUT --id retries through 3 HTTP 503 upgrade refusals
+    //    and succeeds on the 4th attempt inside --retry-timeout.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(3, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_ok = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "hello-after-503",
+            "--retry-timeout",
+            "5s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pub_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_ok.stderr)
+    );
+    assert_eq!(total_attempts.load(Ordering::Acquire), 4);
+    assert_eq!(backend.record_count("bootq"), 1);
+
+    // 1b. `autobus pub --no-ack` also retries through 503 upgrade refusals.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(2, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_no_ack_ok = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "hello-no-ack-503",
+            "--no-ack",
+            "--retry-timeout",
+            "5s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pub_no_ack_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_no_ack_ok.stderr)
+    );
+    assert_eq!(total_attempts.load(Ordering::Acquire), 3);
+    assert_eq!(backend.record_count("bootq"), 2);
+
+    // 2. `autobus read` retries through 3 HTTP 503 upgrade refusals within
+    //    --timeout and returns the published records.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(3, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let read_ok = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "5s",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        read_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&read_ok.stderr)
+    );
+    assert_eq!(total_attempts.load(Ordering::Acquire), 4);
+    assert_eq!(
+        String::from_utf8_lossy(&read_ok.stdout),
+        "hello-after-503\nhello-no-ack-503\n"
+    );
+
+    // 3. Persistent 503 past the timeout exits 3 (retryable) with HTTP 503 text.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(1_000, Ordering::Release);
+    let pub_503_timeout = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "stuck",
+            "--retry-timeout",
+            "250ms",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_503_timeout.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&pub_503_timeout.stderr).contains("HTTP error: 503"),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_503_timeout.stderr)
+    );
+
+    let read_503_timeout = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "250ms",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_503_timeout.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&read_503_timeout.stderr).contains("HTTP error: 503"),
+        "stderr={}",
+        String::from_utf8_lossy(&read_503_timeout.stderr)
+    );
+
+    // 4. Non-503 HTTP refusals (404, 403) stay final: zero retries (1 attempt each).
+    refuse_status.store(404, Ordering::Release);
+    refuse_remaining.store(100, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_404 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "nope",
+            "--retry-timeout",
+            "5s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_404.status.code(), Some(1));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    total_attempts.store(0, Ordering::Release);
+    let read_404 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "5s",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_404.status.code(), Some(1));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    refuse_status.store(403, Ordering::Release);
+    refuse_remaining.store(100, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_403 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "nope403",
+            "--retry-timeout",
+            "5s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_403.status.code(), Some(4));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    total_attempts.store(0, Ordering::Release);
+    let read_403 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "5s",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_403.status.code(), Some(4));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    refuse_status.store(500, Ordering::Release);
+    refuse_remaining.store(100, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_500 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "nope500",
+            "--retry-timeout",
+            "5s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_500.status.code(), Some(1));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    let _ = proxy_stop_tx.send(());
+    proxy_task.await.expect("proxy stopped");
+    handle.shutdown();
+    server_task.await.expect("server stopped");
+}
