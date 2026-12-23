@@ -30,7 +30,7 @@ use autobus_core::store::{
     StoreOp, StoreReply, Ticket,
 };
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{Reply, Request};
+use autobus_core::wire::{Digest, Reply, Request};
 use autobus_registry::TickTimer;
 use autobus_shard::coordinator::{self, Coordinator};
 use autobus_shard::reader::{Reader, Step};
@@ -192,6 +192,22 @@ pub type AskId = u64;
 /// turned away: an operator's command is never worth a node's memory.
 const MAX_ASKS: usize = 1_024;
 
+/// Something whoever runs the node has to be told, and that the node
+/// goes on in spite of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Alert {
+    /// The registry state of `node` differs from this node's at the
+    /// same slot, and this node was not stopped for it.
+    DigestDiffers {
+        /// The other node.
+        node: NodeId,
+        /// What this node computed.
+        own: Digest,
+        /// What the other one reported.
+        theirs: Digest,
+    },
+}
+
 /// A question the registry has before it lets a boot through: who
 /// answers at a node's address under that node's key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -352,6 +368,7 @@ pub struct Core<S, R, C> {
     answers: Vec<(AskId, Answer)>,
     // What the registry wants to know of other nodes' addresses.
     probes: Vec<Probe>,
+    alerts: Vec<Alert>,
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
@@ -433,6 +450,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             proposed: BTreeMap::new(),
             answers: Vec::new(),
             probes: Vec::new(),
+            alerts: Vec::new(),
             reads: BTreeMap::new(),
             acks: Vec::new(),
             finished: Vec::new(),
@@ -1066,6 +1084,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         std::mem::take(&mut self.answers)
     }
 
+    /// What whoever runs the node has to be told, since the last call.
+    pub fn take_alerts(&mut self) -> Vec<Alert> {
+        std::mem::take(&mut self.alerts)
+    }
+
     /// What the registry wants asked of other nodes' addresses since the
     /// last call. Each is answered with [`probed`](Self::probed), also
     /// when nobody could be asked.
@@ -1524,6 +1547,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::Halted(reason) => {
                 self.halt(reason);
                 self.process = None;
+            }
+            // The registry goes on, and so does the node. Which of the
+            // two states is the wrong one nothing here can tell.
+            RegistryEvent::DigestDiffers { node, own, theirs } => {
+                self.alerts.push(Alert::DigestDiffers { node, own, theirs });
             }
             RegistryEvent::Leads(leads) => {
                 self.leads = leads;
