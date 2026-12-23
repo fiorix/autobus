@@ -300,4 +300,37 @@ fn replies_follow_incoming_links_across_async_work_and_reports_go_to_the_sequenc
     }));
 }
 
+#[test]
+fn a_capped_store_waits_for_the_pin_to_clear_then_retries_the_same_offset() {
+    let mut host = Host::new();
+    let link = origin(LinkClass::Data, 10);
+    host.store
+        .set_pins(Slot(8), vec![], vec![member().key])
+        .unwrap();
+    host.send(link, append(1));
+    host.drive();
+    assert!(matches!(
+        host.out.as_slice(),
+        [Output::Reply {
+            reply: Reply::Store {
+                answer: StoreAnswer::Lag(Lag::RecoveryStalled),
+                ..
+            },
+            ..
+        }]
+    ));
+    host.store.set_pins(Slot(9), vec![], vec![]).unwrap();
+    host.replica.on_view(view(epoch(), 9));
+    host.out.clear();
+    host.send(link, append(1));
+    host.drive();
+    assert!(matches!(
+        host.out.as_slice(),
+        [Output::Reply {
+            reply: Reply::Store { answer: StoreAnswer::Stored { tail }, .. },
+            ..
+        }] if *tail == offset(1)
+    ));
+}
+
 mod ranges;

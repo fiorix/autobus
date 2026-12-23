@@ -59,6 +59,8 @@ pub(crate) trait Backend: Send + Sync {
     fn alignment(&self) -> usize;
     fn partitions(&self) -> io::Result<Vec<u64>>;
     fn len(&self, path: &str) -> io::Result<u64>;
+    /// Physical bytes including allocation past EOF.
+    fn allocated(&self, path: &str) -> io::Result<u64>;
     fn has_slack(&self, _path: &str) -> io::Result<bool> {
         Ok(false)
     }

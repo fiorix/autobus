@@ -395,9 +395,27 @@ impl Cluster {
         }
     }
 
+    // The pair reaches each other again. Each end dials its links anew
+    // and is told when they are up, as a transport does.
     fn heal(&mut self, a: u64, b: u64) {
-        self.cut.remove(&(a, b));
-        self.cut.remove(&(b, a));
+        let was_cut = self.cut.remove(&(a, b)) | self.cut.remove(&(b, a));
+        if !was_cut || !self.running(a) || !self.running(b) {
+            return;
+        }
+        for (from, to) in [(a, b), (b, a)] {
+            for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+                self.link_seq += 1;
+                let link = self.link_seq;
+                self.links.insert((from, to, class), link);
+                let origin = Origin {
+                    peer: self.peer_id(to),
+                    class,
+                    dialed: true,
+                    link,
+                };
+                self.core(from).peer_up(origin);
+            }
+        }
     }
 
     // The node that sequences the current epoch of the queue's shard.
@@ -810,6 +828,25 @@ fn a_publish_that_waited_out_its_time_unsent_never_leaves() {
 }
 
 #[test]
+fn a_commit_lost_with_its_link_is_sent_again_when_the_link_is_back() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // The member holds the record. The link drops before the sequencer
+    // says that it committed, and that word is lost with it.
+    cluster.cut(sequencer, member);
+    cluster.pass(30);
+    assert!(cluster.read(member, "orders").is_empty());
+    // Nothing else is published. The link returns, and the member learns
+    // the commit all the same.
+    cluster.heal(sequencer, member);
+    cluster.settle();
+    assert_eq!(cluster.read(member, "orders"), ["1:1"]);
+}
+
+#[test]
 fn a_node_that_halts_says_nothing_more_to_the_others() {
     let mut cluster = Cluster::new();
     let (sequencer, member, _) = others(&cluster, "orders");
@@ -1166,6 +1203,293 @@ fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
     }
 }
 
+// A small generator, so that a schedule is the same every time its seed is
+// run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+}
+
+// What became of one publish, as its client saw it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Seen {
+    Waiting(u64),
+    Acked(u32, u64, bool),
+    Refused(PublishError),
+    // Its node went away with the answer.
+    Gone,
+}
+
+impl Cluster {
+    fn running_nodes(&self) -> Vec<u64> {
+        (1..=3).filter(|node| self.running(*node)).collect()
+    }
+
+    // Takes whatever outcomes the running nodes have.
+    fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
+        for node in self.running_nodes() {
+            for (token, result) in self.core(node).take_acks() {
+                let outcome = match result {
+                    Ok(ack) => Seen::Acked(
+                        ack.position.epoch().get(),
+                        ack.position.offset().get(),
+                        ack.duplicate,
+                    ),
+                    Err(error) => Seen::Refused(error),
+                };
+                let before = seen.insert(token, outcome);
+                assert!(
+                    matches!(before, Some(Seen::Waiting(_))),
+                    "publish {token} got a second outcome after {before:?}"
+                );
+            }
+        }
+    }
+
+    // A node leaves in order, however long the others take to let it.
+    fn leave(&mut self, node: u64, seen: &mut BTreeMap<u64, Seen>) {
+        self.core(node).stop();
+        for _ in 0..20 {
+            self.pass(500);
+            self.collect(seen);
+            if matches!(
+                self.core(node).status(),
+                Status::Stopped | Status::Halted(_)
+            ) {
+                break;
+            }
+        }
+        assert_eq!(self.core(node).status(), Status::Stopped, "node {node}");
+        self.drop_node(node, false, seen);
+    }
+
+    // Removes a node's process and its connections. `lose` drops what its
+    // disk had not synced.
+    fn drop_node(&mut self, node: u64, lose: bool, seen: &mut BTreeMap<u64, Seen>) {
+        for outcome in seen.values_mut() {
+            if *outcome == Seen::Waiting(node) {
+                *outcome = Seen::Gone;
+            }
+        }
+        if lose {
+            self.crash(node);
+        } else {
+            let member = &mut self.members[node as usize - 1];
+            drop(member.core.take().expect("running").into_store());
+            let gone: Vec<(u64, u64, LinkClass)> = self
+                .links
+                .keys()
+                .filter(|(from, to, _)| *from == node || *to == node)
+                .copied()
+                .collect();
+            for (from, to, class) in gone {
+                let link = self.links.remove(&(from, to, class)).expect("listed");
+                let (at, dialed) = if from == node {
+                    (to, false)
+                } else {
+                    (from, true)
+                };
+                if self.running(at) {
+                    let origin = Origin {
+                        peer: PeerId {
+                            node: NodeId(node),
+                            boot: None,
+                        },
+                        class,
+                        dialed,
+                        link,
+                    };
+                    self.core(at).peer_down(origin);
+                }
+            }
+        }
+    }
+}
+
+// What a schedule went through, so that a run of many can show it went
+// through enough.
+#[derive(Debug, Default)]
+struct Covered {
+    acked: u64,
+    duplicates: u64,
+    refused: u64,
+    gone: u64,
+    crashes: u64,
+    leaves: u64,
+    cuts: u64,
+    copies: u64,
+    decided: u64,
+    gaps: u64,
+}
+
+// One schedule of publishes, pauses, stops, crashes and cut links, then
+// rest, then the checks every schedule must pass.
+fn run_schedule(seed: u64) -> Covered {
+    let mut covered = Covered::default();
+    let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut cluster = Cluster::new();
+    let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
+    let mut ids = 0;
+    for _ in 0..40 {
+        let running = cluster.running_nodes();
+        match dice.roll(100) {
+            0..=54 => {
+                let node = running[dice.roll(running.len() as u64) as usize];
+                let id = (dice.roll(10) < 3).then(|| {
+                    ids += 1;
+                    format!("id-{}", ids - dice.roll(2).min(ids - 1))
+                });
+                let token = cluster.submit(node, "orders", id.as_deref());
+                seen.insert(token, Seen::Waiting(node));
+                cluster.settle();
+            }
+            55..=69 => {
+                let ms = [1, 25, 600, 3_100, 5_100][dice.roll(5) as usize];
+                cluster.pass(ms);
+            }
+            70..=77 if running.len() == 3 => {
+                let node = running[dice.roll(3) as usize];
+                cluster.drop_node(node, true, &mut seen);
+                covered.crashes += 1;
+            }
+            78..=85 if running.len() == 3 => {
+                let node = running[dice.roll(3) as usize];
+                cluster.leave(node, &mut seen);
+                covered.leaves += 1;
+            }
+            86..=93 => {
+                if let Some(node) = (1..=3).find(|node| !cluster.running(*node)) {
+                    cluster.start(node);
+                }
+            }
+            94..=97 => {
+                let a = 1 + dice.roll(3);
+                let b = 1 + (a + dice.roll(2)) % 3;
+                if a != b && cluster.running(a) && cluster.running(b) {
+                    cluster.cut(a, b);
+                    covered.cuts += 1;
+                }
+            }
+            _ => {
+                for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+                    cluster.heal(a, b);
+                }
+            }
+        }
+        cluster.collect(&mut seen);
+    }
+    // Rest: every link is back, every node runs, and time passes for
+    // whatever recovery is owed.
+    for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+        cluster.heal(a, b);
+    }
+    for node in 1..=3 {
+        if !cluster.running(node) {
+            cluster.start(node);
+        }
+    }
+    for _ in 0..60 {
+        cluster.pass(1_000);
+        cluster.collect(&mut seen);
+    }
+    // Every publish has one outcome, unless its node went away with it.
+    for (token, outcome) in &seen {
+        assert!(
+            !matches!(outcome, Seen::Waiting(_)),
+            "seed {seed}: publish {token} never got an outcome"
+        );
+    }
+    // Every node serves the same queue.
+    let reads: Vec<Vec<String>> = (1..=3).map(|node| cluster.read(node, "orders")).collect();
+    assert_eq!(reads[0], reads[1], "seed {seed}");
+    assert_eq!(reads[0], reads[2], "seed {seed}");
+    let read = &reads[0];
+    // Two publishes never share a position, and what was acknowledged is
+    // served, or lies where a gap says something was lost.
+    let mut positions = BTreeSet::new();
+    let lost = read.iter().any(|item| item.starts_with("gap"));
+    for (token, outcome) in &seen {
+        let Seen::Acked(epoch, offset, duplicate) = outcome else {
+            continue;
+        };
+        if !duplicate {
+            assert!(
+                positions.insert((*epoch, *offset)),
+                "seed {seed}: publish {token} shares {epoch}:{offset}"
+            );
+        }
+        assert!(
+            lost || read.contains(&format!("{epoch}:{offset}")),
+            "seed {seed}: publish {token} was acknowledged at {epoch}:{offset} and is not served: {read:?}"
+        );
+    }
+    // Nothing is due in the past once the cluster is at rest.
+    let now = MonoTime::from_millis(cluster.clock.0.0.get());
+    for node in 1..=3 {
+        let due = cluster.core(node).next_deadline();
+        assert!(
+            due.is_none_or(|due| due > now),
+            "seed {seed}: node {node} has {due:?} due at {now:?}"
+        );
+    }
+    for outcome in seen.values() {
+        match outcome {
+            Seen::Acked(_, _, false) => covered.acked += 1,
+            Seen::Acked(_, _, true) => covered.duplicates += 1,
+            Seen::Refused(_) => covered.refused += 1,
+            Seen::Gone | Seen::Waiting(_) => covered.gone += 1,
+        }
+    }
+    covered.copies = cluster
+        .carried
+        .iter()
+        .filter(|kind| **kind == "Repair")
+        .count() as u64;
+    covered.decided = cluster
+        .proposed()
+        .iter()
+        .filter(|name| **name == "Decided")
+        .count() as u64;
+    covered.gaps = read.iter().filter(|item| item.starts_with("gap")).count() as u64;
+    covered
+}
+
+#[test]
+fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
+    let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
+        .ok()
+        .and_then(|runs| runs.parse().ok())
+        .unwrap_or(40);
+    let mut total = Covered::default();
+    for seed in 1..=runs {
+        let covered = run_schedule(seed);
+        total.acked += covered.acked;
+        total.duplicates += covered.duplicates;
+        total.refused += covered.refused;
+        total.gone += covered.gone;
+        total.crashes += covered.crashes;
+        total.leaves += covered.leaves;
+        total.cuts += covered.cuts;
+        total.copies += covered.copies;
+        total.decided += covered.decided;
+        total.gaps += covered.gaps;
+    }
+    println!("{runs} schedules: {total:?}");
+    // A run that never crashed a node, never copied a stretch or never
+    // acknowledged anything proves nothing about any of it.
+    assert!(total.acked >= 5 * runs, "{total:?}");
+    assert!(total.crashes >= runs / 4, "{total:?}");
+    assert!(total.leaves >= runs / 4, "{total:?}");
+    assert!(total.copies >= 1, "{total:?}");
+    assert!(total.decided >= 1, "{total:?}");
+}
+
 // The same three nodes, each in its own host loop, with links that are
 // queues between the loops. What the rig above carries by hand here goes
 // the way it goes in a process: out of the core, through the loop, onto a
@@ -1335,6 +1659,135 @@ mod hosts {
             expected_generation: None,
             min_dedup_ms: None,
         }
+    }
+
+    // One node on its own, at R = 1: its host, not yet running.
+    fn solo(
+        advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
+    ) -> (Host<Stepped, Voice>, Handle) {
+        let bootstrap = Bootstrap {
+            cluster_id: ClusterId([0xc1; 16]),
+            generation: GENERATION,
+            cluster_version: 1,
+            shard_count: SHARDS,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings {
+                replication: 1,
+                ..Settings::default()
+            },
+            node_key: NodeKey([1; 32]),
+            url: "https://node-1.test".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            admin_key: ADMIN,
+        };
+        let registry = Registry::with_nodes(bootstrap, Vec::new()).expect("a cluster");
+        let seen = registry.view().expect("bootstrapped").applied;
+        let log = Rc::new(RefCell::new(Log {
+            registry,
+            applied: Vec::new(),
+            barriers: 0,
+        }));
+        let voice = Voice {
+            log,
+            pending: VecDeque::new(),
+            barriers: VecDeque::new(),
+            events: VecDeque::new(),
+            requests: 0,
+            process: [1; 16],
+            boot: None,
+            seen,
+        };
+        let config = Config {
+            node: NodeId(1),
+            nonce: [1; 16],
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+            limits: Limits::default(),
+            admission_budget_ms: 100,
+            shutdown_seal_grace_ms: 5_000,
+        };
+        let store = Stepped::new(Memory::default().open(storage_config()).expect("opens"));
+        let clock = SystemClock::start();
+        let core = Core::new(config, store, voice, clock);
+        let info = ServerInfo {
+            server_id: "node-1".to_owned(),
+            server_name: "node-1".to_owned(),
+            version: "0.1.0".to_owned(),
+            cluster_id: ClusterId([0xc1; 16]),
+            max_payload: 1 << 20,
+            connect_urls: Vec::new(),
+        };
+        Host::new(core, Wakeup::default(), clock, info, advertise)
+    }
+
+    #[tokio::test]
+    async fn a_call_taken_from_the_queue_after_a_stop_is_refused() {
+        use std::sync::OnceLock;
+
+        type Outcome =
+            tokio::sync::oneshot::Receiver<Result<autobus_core::ingress::PublishAck, PublishError>>;
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let handle: Arc<OnceLock<Handle>> = Arc::new(OnceLock::new());
+            let outcome: Arc<Mutex<Option<Outcome>>> = Arc::new(Mutex::new(None));
+            let (seen_handle, seen_outcome) = (Arc::clone(&handle), Arc::clone(&outcome));
+            // The loop shows every view to this function between its look
+            // at the stop flag and its wait for calls. Once the shard is
+            // writable it puts a publish in the queue and then asks for a
+            // stop, without waking the loop: the loop finds the publish
+            // first and the stop already asked for.
+            let (host, made) = solo(move |view| {
+                let writable = view
+                    .shard(shard_of(&queue("orders"), SHARDS))
+                    .is_some_and(|shard| shard.current().is_some());
+                let mut outcome = seen_outcome.lock().expect("the outcome");
+                if let (true, None, Some(handle)) = (writable, outcome.as_ref(), seen_handle.get())
+                {
+                    *outcome = handle.enqueue(message("late"));
+                    handle.stop_quietly();
+                }
+                Vec::new()
+            });
+            let _ = handle.set(made);
+            let ended = tokio::task::spawn_local(host.run());
+            let core = ended.await.expect("the loop ends");
+            assert_eq!(core.status(), Status::Stopped);
+            let outcome = outcome
+                .lock()
+                .expect("the outcome")
+                .take()
+                .expect("the publish was queued");
+            // It was not served by a node that had been told to stop.
+            assert_eq!(outcome.await, Ok(Err(PublishError::ShardUnavailable)));
+        });
+        tokio::time::timeout(Duration::from_secs(30), done)
+            .await
+            .expect("the node stops in time");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_publish_waits_for_room_in_the_queue_no_longer_than_for_admission() {
+        // The loop does not run: nothing leaves the queue.
+        let (host, handle) = solo(|_| Vec::new());
+        let mut queued = Vec::new();
+        while let Some(outcome) = handle.enqueue(message("filler")) {
+            queued.push(outcome);
+        }
+        assert!(!queued.is_empty());
+        // Time is virtual here. The wait for room ends when the time a
+        // publish may wait for admission is up, and the publish never
+        // entered the queue: it is refused as one that may be retried.
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            handle.publish(message("one more")).await,
+            Err(PublishError::CapacityExhausted)
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert!(handle.enqueue(message("still full")).is_none());
+        drop(host);
     }
 
     #[tokio::test]

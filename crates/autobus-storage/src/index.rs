@@ -206,10 +206,11 @@ fn extend(range: OffsetRange, other: OffsetRange) -> OffsetRange {
 }
 
 impl Index {
-    pub fn fits(&self, limit: u64, bound: u64, alignment: usize) -> bool {
+    pub fn room(&self, limit: u64, alignment: usize) -> u64 {
         let footer = 128 + self.segments.len() * 24 + self.ranges.len() * 40 + self.keys.len() * 2;
-        self.bytes + self.window as u64 + 2 * bound + footer.next_multiple_of(alignment) as u64
-            <= limit
+        limit.saturating_sub(
+            self.bytes + self.window as u64 + footer.next_multiple_of(alignment) as u64,
+        ) / 2
     }
 
     pub async fn add(

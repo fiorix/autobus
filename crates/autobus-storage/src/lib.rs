@@ -10,6 +10,10 @@
 //! and call `start` with those expected IDs and the event loop's waker.
 //! Apply the registry through the startup report's highest slot before
 //! serving. Submit BeginBoot and wait for its completion first.
+//! Supply the applied recovery state with
+//! [`SetPins`](autobus_core::store::StoreOp::SetPins) before serving
+//! capped writes and update it even when no appends arrive.
+//! [`Store::pin_usage`] reports disk allocation and pending growth.
 //!
 //! Poll until empty after submissions and on wakeup. Call advance even
 //! when idle. Drain closes admission. Shutdown needs outstanding reads
@@ -45,11 +49,13 @@ mod io;
 mod journal;
 mod memory;
 mod partition;
+mod pins;
 mod read;
 mod worker;
 
 pub use engine::Store;
 pub use memory::{Fault, Memory};
+pub use pins::PinUsage;
 use std::time::Duration;
 pub use worker::Worker;
 
@@ -73,6 +79,10 @@ pub struct Config {
     pub partition_bytes: u64,
     /// Maximum size of one partition index, at least four segment spans.
     pub index_bytes: u64,
+    /// Node budget for files held by recovery, including reservations
+    /// for growth. Zero disables capped writes. Recovery itself can
+    /// always pin existing data and install copies.
+    pub max_pinned_partition_bytes: u64,
     /// Allocate disk space in increments of this size.
     pub allocation_step: u64,
     /// Journal size at which a checkpoint is installed.
@@ -102,6 +112,7 @@ impl Default for Config {
             segment_bytes: 64 << 20,
             partition_bytes: 8 << 30,
             index_bytes: 1 << 30,
+            max_pinned_partition_bytes: 0,
             allocation_step: 64 << 20,
             checkpoint_bytes: 16 << 20,
             flush_interval: Duration::from_secs(1),

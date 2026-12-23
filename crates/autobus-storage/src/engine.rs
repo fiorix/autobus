@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
@@ -13,6 +14,7 @@ use autobus_core::time::MonoTime;
 use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
 use crate::partition::{self, Batch, Block, Flush};
+use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Purpose, Scan};
 use crate::worker::{Driver, Installation, Job, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
@@ -121,6 +123,7 @@ pub struct Store {
     ring: VecDeque<Batch>,
     hot_bytes: usize,
     blocks: Vec<Arc<Block>>,
+    pins: Pins,
     swap: bool,
     now: MonoTime,
     estimate: u64,
@@ -224,6 +227,7 @@ impl Store {
             ring: VecDeque::new(),
             hot_bytes: 0,
             blocks: recovery.blocks,
+            pins: Pins::new(recovery.allocations),
             swap: false,
             now: MonoTime::ZERO,
             estimate: recovery.estimate,
@@ -237,6 +241,40 @@ impl Store {
     /// The event stream reports this once as its final event.
     pub fn is_halted(&self) -> bool {
         self.halted
+    }
+
+    /// Allocation and growth held by recovery and outstanding readers.
+    pub fn pin_usage(&self) -> PinUsage {
+        self.pins.usage(&self.cfg)
+    }
+
+    /// Replace all recovery pins and capped successors from one applied
+    /// registry view. Refresh before serving after boot, even if the set
+    /// is empty, and whenever either set changes.
+    pub fn set_pins(
+        &mut self,
+        applied: Slot,
+        unresolved: Vec<EpochKey>,
+        capped: Vec<EpochKey>,
+    ) -> Result<()> {
+        let boot = self.boot.ok_or(StoreError::Stale)?;
+        if self.halted || self.shutdown || applied < boot.boot_slot {
+            return Err(StoreError::Stale);
+        }
+        if unresolved
+            .iter()
+            .chain(&capped)
+            .any(|key| key.shard.0 >= self.cfg.shards)
+        {
+            return Err(StoreError::Invalid);
+        }
+        self.pins.replace(applied, unresolved, capped)?;
+        let flushing = match &self.active {
+            Some(Active::Flush(batch, _)) => batch.records.as_slice(),
+            _ => &[],
+        };
+        self.pins.rebuild(&self.buffer.records, flushing, &self.cfg);
+        Ok(())
     }
 
     /// Gives one simulated worker a turn through at most one IO operation.
@@ -329,8 +367,7 @@ impl Store {
                 || shard_of(r.queue(), self.cfg.shards) != key.shard
                 || first.get() + i as u64 != r.position().offset().get()
                 || r.headers().len() + r.payload().len() > self.cfg.max_payload as usize
-                || r.msg_id()
-                    .is_some_and(|id| id.len() > self.cfg.max_payload as usize)
+                || r.msg_id().is_some_and(|id| id.len() > MAX_MSG_ID_BYTES)
                 || (i != 0 && r.timestamp_ms() < a.records[i - 1].timestamp_ms())
             {
                 return Err(StoreError::Invalid);
@@ -370,6 +407,14 @@ impl Store {
                 return Err(StoreError::Busy);
             }
         }
+        self.pins.reserve(
+            &self.cfg,
+            m.key,
+            &a.records,
+            self.now,
+            self.active.is_none() && self.installing.is_none(),
+            self.d.alignment(),
+        )?;
         let e = self.epochs.entry(m.key).or_insert_with(|| Epoch::new(m));
         e.committed = e.committed.max(a.committed);
         if a.records.is_empty() {
@@ -385,7 +430,7 @@ impl Store {
             self.buffer.records.push((m.key, r));
         }
         self.buffer.bytes += cost;
-        self.swap |= self.buffer.bytes == self.cfg.buffer_bytes;
+        self.swap |= self.buffer.bytes == self.cfg.buffer_bytes || self.pins.shared_at().is_some();
         if !e.open {
             e.opening = true;
             self.changes
@@ -399,7 +444,15 @@ impl Store {
         if self.reads.len() >= self.cfg.cold_slots {
             return Err(StoreError::Busy);
         }
-        self.driver.read(ticket, scan)?;
+        self.pins.hold(
+            ticket,
+            scan.key,
+            scan.blocks.iter().map(|(b, _)| b.addr.part),
+        );
+        if let Err(error) = self.driver.read(ticket, scan) {
+            self.pins.release(ticket);
+            return Err(error);
+        }
         self.reads.insert(ticket, after);
         Ok(Started::Pending(ticket))
     }
@@ -484,6 +537,7 @@ impl Store {
     }
 
     fn after_read(&mut self, ticket: Ticket, result: read::Result) {
+        self.pins.release(ticket);
         let after = self
             .reads
             .remove(&ticket)
@@ -586,13 +640,17 @@ impl Store {
                 changes.iter().map(|(entry, _)| entry.clone()).collect(),
             ));
             self.active = Some(Active::Journal(changes));
-        } else if let Some((ticket, job)) = self.installing.take() {
+        } else if self.pins.shared_at().is_none()
+            && let Some((ticket, job)) = self.installing.take()
+        {
             self.active = Some(Active::Install(ticket, job.receipt.clone()));
             self.driver.write(Job::Install(job));
         } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
             self.swap = false;
             let spare = self.spare.take().expect("no flush in progress");
             let batch = Arc::new(std::mem::replace(&mut self.buffer, spare));
+            let now = self.pins.shared_at().unwrap_or(self.now);
+            self.pins.start_flush();
             let commits = batch
                 .records
                 .iter()
@@ -602,7 +660,7 @@ impl Store {
                 batch: batch.clone(),
                 copy: None,
                 commits,
-                now: self.now,
+                now,
                 estimate: self.estimate,
             }));
             self.active = Some(Active::Flush(batch, std::mem::take(&mut self.barriers)));
@@ -741,6 +799,7 @@ impl Store {
                 }
             }
             Active::Flush(batch, waiters) => {
+                self.pins.end_flush();
                 let mut changed = BTreeMap::new();
                 for (key, r) in &batch.records {
                     let e = self.epochs.get_mut(key).expect("flushed member");
@@ -782,6 +841,7 @@ impl Store {
                         .iter()
                         .map(|(_, r)| block::charge(r))
                         .sum();
+                    self.pins.rebuild(&self.buffer.records, &[], &self.cfg);
                 }
                 batch.records.clear();
                 batch.bytes = 0;
@@ -801,6 +861,7 @@ impl Store {
                 self.barrier_done(waiters, err);
             }
             Active::Install(ticket, receipt) => {
+                self.pins.release(ticket);
                 if let Some(error) = err {
                     self.complete(ticket, Err(error));
                 } else {
@@ -825,8 +886,7 @@ impl Store {
                 r.position().epoch_key(key.shard) != key
                     || shard_of(r.queue(), self.cfg.shards) != key.shard
                     || r.headers().len() + r.payload().len() > self.cfg.max_payload as usize
-                    || r.msg_id()
-                        .is_some_and(|id| id.len() > self.cfg.max_payload as usize)
+                    || r.msg_id().is_some_and(|id| id.len() > MAX_MSG_ID_BYTES)
             })
             || request.records.iter().enumerate().any(|(i, r)| {
                 r.position().offset().get() != request.range.first().get() + i as u64
@@ -866,7 +926,7 @@ impl Store {
         if self.installing.is_some() || matches!(self.active, Some(Active::Install(..))) {
             return Err(StoreError::Busy);
         }
-        let existing = self
+        let existing: Vec<_> = self
             .blocks
             .iter()
             .filter(|block| {
@@ -876,6 +936,8 @@ impl Store {
             })
             .cloned()
             .collect();
+        self.pins
+            .hold(ticket, key, existing.iter().map(|b| b.addr.part));
         let receipt = RepairReceipt {
             key,
             decided_at: request.decided_at,
@@ -1002,6 +1064,14 @@ impl Store {
             }
             StoreOp::Read(op) => return self.read(op, t),
             StoreOp::Install(request) => return self.install(request, boot, t),
+            StoreOp::SetPins {
+                applied,
+                unresolved,
+                capped,
+            } => {
+                self.set_pins(applied, unresolved, capped)?;
+                return Ok(Started::Ready(StoreReply::Done));
+            }
             StoreOp::Drain => {
                 self.draining = true;
                 return Ok(Started::Ready(StoreReply::Done));
@@ -1046,7 +1116,8 @@ impl LocalStore for Store {
                         self.halt(StoreError::Io);
                     }
                 }
-                Output::Written(result, full) => {
+                Output::Written(result, full, delta) => {
+                    self.pins.update(delta);
                     self.capacity(full);
                     self.on_write(result);
                 }
@@ -1054,10 +1125,12 @@ impl LocalStore for Store {
                     let Some(Active::Install(ticket, _)) = self.active.take() else {
                         unreachable!("only comparison of an install can reject a write");
                     };
+                    self.pins.release(ticket);
                     self.complete(ticket, Err(error));
                 }
                 Output::Read(t, result) => self.after_read(t, result),
-                Output::Capacity(full) => {
+                Output::Capacity(full, delta) => {
+                    self.pins.update(delta);
                     self.active = None;
                     match full {
                         Ok(value) => self.capacity(value),

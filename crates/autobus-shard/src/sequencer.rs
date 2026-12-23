@@ -796,6 +796,29 @@ impl Sequencer {
         }
     }
 
+    /// A link to `node` came up. The commit is sent to its member again:
+    /// one that went out on the link before may never have arrived, and
+    /// nothing else would send it until the next store, so a reader on
+    /// that node would wait for records it already holds.
+    pub fn on_link_up(&mut self, node: NodeId, out: &mut Vec<Output>) {
+        if self.committed == Offset::ZERO {
+            return;
+        }
+        for index in 0..self.members.len() {
+            if self.members[index].replica.node != node || self.progress[index].refused {
+                continue;
+            }
+            self.progress[index].commit_sent = self.committed;
+            out.push(Output::Send {
+                to: node,
+                request: Request::Commit(Commit {
+                    member: self.members[index],
+                    committed: self.committed,
+                }),
+            });
+        }
+    }
+
     /// When [`on_timeout`](Self::on_timeout) next has something to do.
     pub fn next_deadline(&self) -> Option<MonoTime> {
         if self.state == State::Stopped {

@@ -694,6 +694,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    /// A link is up. What its predecessor may have lost and nothing else
+    /// would repeat is sent again.
+    pub fn peer_up(&mut self, origin: Origin) {
+        self.tick();
+        if !origin.dialed || origin.class != LinkClass::Data {
+            return;
+        }
+        let mut out = Vec::new();
+        if let Some(process) = &mut self.process {
+            for sequencer in process.sequencers.values_mut() {
+                sequencer.on_link_up(origin.peer.node, &mut out);
+            }
+        }
+        self.route_sequencer(out);
+        self.settle();
+    }
+
     /// A link is gone. What was sent on it and not answered will not be
     /// answered there.
     pub fn peer_down(&mut self, origin: Origin) {

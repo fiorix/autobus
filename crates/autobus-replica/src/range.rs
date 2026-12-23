@@ -6,15 +6,12 @@ pub(super) use pull::Pull;
 
 use std::time::Duration;
 
-use autobus_core::codec::Encode;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
-use autobus_core::peer::{MAX_CHUNKED, Origin, PeerMessage};
+use autobus_core::peer::{MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{EpochView, Location, NodeState, Phase, RepairReceipt, ShardView};
-use autobus_core::store::{
-    LocalStore, ReadItems, ReadOp, ReadPage, Select, Startup, StoreError, StoreOp, StoreReply,
-};
+use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{DecisionRef, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply};
 
@@ -484,18 +481,6 @@ pub(super) fn page_request(fetch: Fetch, deadline: MonoTime) -> ReadOp {
         Offset::new(call.range.first().get() - 1).expect("the first record offset is positive");
     let through = Offset::new(after.get() + call.range.len().min(SCAN_OFFSETS))
         .expect("the page ends within the requested range");
-    // Both item variants have one tag and a count. Encoding an empty
-    // page charges exactly the framing in addition to the caller's
-    // record or ID budget, including the optional decision.
-    let page = ReadPage {
-        items: ReadItems::Records(Vec::new()),
-        scanned_through: through,
-    };
-    let wrapper = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
-        call,
-        result: Ok(RangeDone::Page(page)),
-    })));
-    let room = MAX_CHUNKED - wrapper.to_bytes().len();
     ReadOp {
         key: call.key,
         after,
@@ -503,7 +488,7 @@ pub(super) fn page_request(fetch: Fetch, deadline: MonoTime) -> ReadOp {
         select: fetch.select,
         start_ms: fetch.start_ms,
         max_items: fetch.max_items,
-        max_bytes: fetch.max_bytes.min(room as u64),
+        max_bytes: fetch.max_bytes.min(MAX_RECORD_BYTES as u64),
         deadline,
     }
 }

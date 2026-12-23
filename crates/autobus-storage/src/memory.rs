@@ -40,6 +40,7 @@ pub enum Fault {
 #[derive(Default)]
 struct Image {
     current: BTreeMap<String, Vec<u8>>,
+    allocated: BTreeMap<String, u64>,
     stable: BTreeMap<String, Vec<u8>>,
     log_names: BTreeSet<String>,
     rename: Option<(String, String)>,
@@ -114,6 +115,7 @@ impl Memory {
         i.stable
             .retain(|path, _| !path.starts_with("log/") || names.contains(path));
         i.current = i.stable.clone();
+        i.allocated.clear();
         i.rename = None;
         i.fault = None;
     }
@@ -163,9 +165,18 @@ impl Backend for Memory {
             .map(|v| v.len() as u64)
             .ok_or_else(|| missing(path))
     }
+    fn allocated(&self, path: &str) -> io::Result<u64> {
+        let i = self.image();
+        let len = i.current.get(path).ok_or_else(|| missing(path))?.len() as u64;
+        Ok(len.max(i.allocated.get(path).copied().unwrap_or(0)))
+    }
+    fn has_slack(&self, path: &str) -> io::Result<bool> {
+        Ok(self.allocated(path)? > self.len(path)?)
+    }
     fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
-        self.image()
-            .current
+        let mut i = self.image();
+        i.allocated.remove(path);
+        i.current
             .entry(path.into())
             .or_default()
             .resize(len as usize, 0);
@@ -235,12 +246,14 @@ impl Backend for Memory {
         i.write(path, offset as usize, &buf);
         (buf, Ok(n))
     }
-    fn preallocate(&self, path: &str, _: u64, _: u64) -> io::Result<()> {
+    fn preallocate(&self, path: &str, offset: u64, len: u64) -> io::Result<()> {
         let mut i = self.image();
         if path.ends_with(".data") && i.take(Fault::NoSpace) {
             return Err(Error::new(ErrorKind::StorageFull, path.to_string()));
         }
         i.current.entry(path.into()).or_default();
+        let bytes = i.allocated.entry(path.into()).or_default();
+        *bytes = (*bytes).max(offset + len);
         Ok(())
     }
     fn read_meta(&self, path: &str) -> io::Result<Vec<u8>> {

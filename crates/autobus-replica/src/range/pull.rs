@@ -3,14 +3,15 @@
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::Member;
-use autobus_core::peer::{LinkClass, Origin};
+use autobus_core::ingress::MAX_MSG_ID_BYTES;
+use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::EpochView;
 use autobus_core::store::{Install, LocalStore, ReadItems, ReadPage, Select, StoreOp};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Fetch, RangeDone, RangeError, Reply, Request};
 
-use super::{Step, Work, page_request};
+use super::{Step, Work};
 use crate::{Output, Pending, Replica};
 
 // Bound aggregate page credit even if every coordinator asks at once.
@@ -85,14 +86,13 @@ impl Replica {
         call.to = source;
         call.range = range;
         call.timeout_ms = timeout_ms;
-        let mut fetch = Fetch {
+        let fetch = Fetch {
             call,
             select: Select::Copy,
             start_ms: None,
             max_items: PAGE_ITEMS,
-            max_bytes: u64::MAX,
+            max_bytes: MAX_RECORD_BYTES as u64,
         };
-        fetch.max_bytes = page_request(fetch.clone(), work.deadline).max_bytes;
         self.pulls.insert(
             id,
             Pull {
@@ -216,7 +216,7 @@ impl Replica {
                 || record.headers().len() + record.payload().len() > cluster.max_payload as usize
                 || record
                     .msg_id()
-                    .is_some_and(|id| id.len() > cluster.max_payload as usize)
+                    .is_some_and(|id| id.len() > MAX_MSG_ID_BYTES)
             {
                 return Err(RangeError::Invalid);
             }

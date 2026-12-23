@@ -459,6 +459,14 @@ impl Backend for Linux {
         let path = self.path(name);
         Ok(path.metadata().at("stat", &path)?.len())
     }
+    fn allocated(&self, name: &str) -> io::Result<u64> {
+        let path = self.path(name);
+        Ok(path
+            .metadata()
+            .at("stat", &path)?
+            .blocks()
+            .saturating_mul(512))
+    }
     fn has_slack(&self, name: &str) -> io::Result<bool> {
         let path = self.path(name);
         let m = path.metadata().at("stat", &path)?;

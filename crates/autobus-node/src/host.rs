@@ -109,6 +109,25 @@ impl Handle {
     }
 }
 
+#[cfg(test)]
+impl Handle {
+    // Sets the stop without waking the loop, as a stop does that lands
+    // between two looks of the loop.
+    pub(crate) fn stop_quietly(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
+    }
+
+    // Puts a publish in the queue at once. `None` when the queue is full.
+    pub(crate) fn enqueue(
+        &self,
+        publish: Publish,
+    ) -> Option<oneshot::Receiver<Result<PublishAck, PublishError>>> {
+        let (reply, outcome) = oneshot::channel();
+        let call = Call::Publish(publish, self.clock.now(), reply);
+        self.calls.try_send(call).ok().map(|()| outcome)
+    }
+}
+
 impl Backend for Handle {
     fn server_info(&self) -> ServerInfo {
         self.shared
@@ -501,7 +520,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             }
             Some(LinkEvent::Message(origin, message)) => self.core.peer(origin, message),
             Some(LinkEvent::Down(origin)) => self.core.peer_down(origin),
-            Some(LinkEvent::Up(_)) => {}
+            Some(LinkEvent::Up(origin)) => self.core.peer_up(origin),
             // That queue is closed for good: the links are gone. The
             // node goes on without them.
             None => match class {

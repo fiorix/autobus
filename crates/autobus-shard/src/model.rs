@@ -572,6 +572,8 @@ impl LocalStore for ModelStore {
             StoreOp::Read(op) => self.read(&op),
             // The model holds originals only.
             StoreOp::Install(_) => Err(StoreError::Invalid),
+            // The model has no files to keep or to grow.
+            StoreOp::SetPins { .. } => Ok(Started::Ready(StoreReply::Done)),
             StoreOp::Drain => {
                 self.draining = true;
                 Ok(Started::Ready(StoreReply::Done))

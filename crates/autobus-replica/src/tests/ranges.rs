@@ -438,10 +438,8 @@ fn an_unresolved_predecessor_keeps_later_committed_bytes_hidden() {
 }
 
 #[test]
-fn a_page_charges_the_actual_encoded_wrapper_and_bounds_empty_scans() {
-    use autobus_core::codec::Encode;
-    use autobus_core::peer::{MAX_CHUNKED, PeerMessage};
-    use autobus_core::wire::RangeReply;
+fn a_page_reserves_the_largest_envelope_and_bounds_empty_scans() {
+    use autobus_core::peer::MAX_RECORD_BYTES;
 
     for call in [call(span(7, 100_000)), decided_call(span(7, 100_000))] {
         let mut req = fetch(call);
@@ -449,25 +447,7 @@ fn a_page_charges_the_actual_encoded_wrapper_and_bounds_empty_scans() {
         let op = crate::range::page_request(req, NOW);
         assert_eq!(op.after, offset(6));
         assert_eq!(op.through, offset(6 + 4096));
-        let record = |len| {
-            Record::new(RecordFields {
-                position: Position::new(GENERATION, Epoch::FIRST, offset(7)).unwrap(),
-                queue: QueueName::new("orders").unwrap(),
-                timestamp_ms: 12,
-                headers: Default::default(),
-                payload: vec![0; len].into(),
-                msg_id: None,
-            })
-        };
-        let bytes = op.max_bytes as usize - record(0).encoded_len();
-        let msg = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
-            call,
-            result: Ok(RangeDone::Page(ReadPage {
-                items: ReadItems::Records(vec![record(bytes)]),
-                scanned_through: offset(7),
-            })),
-        })));
-        assert_eq!(msg.to_bytes().len(), MAX_CHUNKED);
+        assert_eq!(op.max_bytes, MAX_RECORD_BYTES as u64);
     }
 }
 
