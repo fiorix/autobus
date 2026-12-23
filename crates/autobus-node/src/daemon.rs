@@ -20,7 +20,7 @@ use autobus_core::store::LocalStore;
 use autobus_nats::{NKeySeed, Server, ServerConfig};
 use autobus_registry::{LocalRegistry, SCHEMA_VERSION, genesis};
 use autobus_shard::sequencer::Limits;
-use autobus_storage::StoreLock;
+use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Config, Core, Status};
@@ -28,6 +28,9 @@ use crate::host::{Host, SystemClock, Wakeup};
 
 const NODE_FILE: &str = "node.json";
 const NODE_KEY_FILE: &str = "node.key";
+// The node file while it is being written. The store knows this name as
+// one a provisioning run may leave behind.
+const NODE_FILE_TMP: &str = "node.json.tmp";
 const REGISTRY_DIR: &str = "registry";
 // The registry's own bounds on what a node says of itself. A request that
 // breaks them would be refused only after files were written.
@@ -327,24 +330,31 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         }
     }
     fs::create_dir_all(data).map_err(|error| failed("create", data, error))?;
-    let occupied = fs::read_dir(data)
-        .map_err(|error| failed("read", data, error))?
-        .next()
-        .is_some();
-    if occupied {
-        return Err(Error::new(format!(
-            "{} is not empty: init needs a new data directory",
-            data.display()
-        )));
+    // Both directories are locked before anything is written, so two
+    // runs exclude each other. The lock is given for a new directory and
+    // for one that an earlier init left unfinished: no node file was
+    // published and the store has seen no boot. Such a directory is
+    // finished here, with a new identity. One that holds a node is
+    // refused.
+    let guard = ProvisionLock::acquire(data, options.meta.as_deref(), options.allow_unsafe_fs)
+        .map_err(|error| failed("initialise", data, error))?;
+    let meta = guard.meta_dir().to_path_buf();
+    // What an interrupted run left of the node's own files belongs to a
+    // cluster that never came to be.
+    let registry_dir = meta.join(REGISTRY_DIR);
+    for leftover in [NODE_KEY_FILE, NODE_FILE_TMP] {
+        let path = meta.join(leftover);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed("remove", &path, error)),
+        }
     }
-    let lock = StoreLock::create(
-        data,
-        options.meta.as_deref(),
-        FIRST_NODE,
-        options.allow_unsafe_fs,
-    )
-    .map_err(|error| failed("create the store in", data, error))?;
-    let meta = lock.meta_dir().to_path_buf();
+    match fs::remove_dir_all(&registry_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed("remove", &registry_dir, error)),
+    }
 
     let node_key = nkeys::KeyPair::new_server();
     let node_seed = node_key
@@ -355,11 +365,6 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     write_private(&meta.join(NODE_KEY_FILE), node_seed.as_bytes())?;
 
     let admin = NKeySeed::generate_user();
-    write_private(
-        &options.admin_key_out,
-        format!("{}\n", admin.seed_string()).as_bytes(),
-    )?;
-
     let cluster_id = ClusterId(random()?);
     let generation = GenerationId(random()?);
     let settings = Settings {
@@ -381,7 +386,6 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         weight: 1,
         admin_key: admin.client_key(),
     };
-    let registry_dir = meta.join(REGISTRY_DIR);
     fs::create_dir(&registry_dir).map_err(|error| failed("create", &registry_dir, error))?;
     sync_dir(&meta)?;
     // Creating the registry writes and syncs the bootstrap entry. Dropping
@@ -404,6 +408,18 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     })?;
     drop(registry);
 
+    // The store is made once the node's identity is known, still under
+    // both locks. Then the admin key, which is the one thing written
+    // outside the node's directories: a run interrupted after it leaves a
+    // key for a cluster that does not exist, and the next run says so.
+    let lock = guard
+        .create(FIRST_NODE)
+        .map_err(|error| failed("create the store in", data, error))?;
+    write_private(
+        &options.admin_key_out,
+        format!("{}\n", admin.seed_string()).as_bytes(),
+    )?;
+
     let node = NodeFile {
         format: NODE_FILE_FORMAT,
         node_id: FIRST_NODE.0,
@@ -416,9 +432,13 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         consensus: ConsensusFile::of(&consensus),
     };
     let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
-    // The node file is written last: a directory without it was never
-    // fully initialised.
-    write_private(&meta.join(NODE_FILE), &json)
+    // The node file is published last, whole or not at all: a directory
+    // without it was never fully initialised, and init may finish it.
+    let staged = meta.join(NODE_FILE_TMP);
+    write_private(&staged, &json)?;
+    let node_path = meta.join(NODE_FILE);
+    fs::rename(&staged, &node_path).map_err(|error| failed("publish", &node_path, error))?;
+    sync_dir(&meta)
 }
 
 // The client address a node advertises, as `host:port`.
