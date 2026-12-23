@@ -1,0 +1,807 @@
+//! Integration tests for `autobus-nats` server, client, lifecycle controls and
+//! adversarial wire framing.
+
+#[path = "common/stub.rs"]
+mod stub;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use autobus_core::id::{ClusterId, Epoch, GenerationId, Offset, Permissions};
+use autobus_core::ingress::{Gap, GapKind, GapReason, PublishError, ReadError};
+use autobus_core::position::{Cursor, Position};
+use autobus_core::queue::QueueName;
+use autobus_nats::envelope::{
+    ERR_CODE_INVALID_CURSOR, ERR_CODE_PERMISSION_DENIED, ERR_CODE_TEMPORARY_UNAVAILABLE,
+    ERR_CODE_TOO_LARGE, ERR_CODE_UNKNOWN_OUTCOME, ERR_CODE_UNSUPPORTED,
+};
+use autobus_nats::proto::{
+    ConnectInfo, ServerOp, ServerParser, encode_connect, encode_hpub, encode_ping, encode_pub,
+    encode_sub,
+};
+use autobus_nats::{
+    Client, ClientConfig, ClientError, ClientPublish, IngressHandle, NKeySeed, ReadRequestPayload,
+    Server, ServerConfig, VerifiedItem,
+};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use stub::StubBackend;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+async fn spawn_server(
+    backend: Arc<StubBackend>,
+) -> (SocketAddr, IngressHandle, tokio::task::JoinHandle<()>) {
+    let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+    let (server, handle) = Server::bind(addr, backend, ServerConfig::default())
+        .await
+        .expect("bind");
+    let bound = handle.local_addr();
+    let task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    (bound, handle, task)
+}
+
+async fn http_get_status(addr: SocketAddr, path: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let line = std::str::from_utf8(&buf)
+        .expect("utf8")
+        .lines()
+        .next()
+        .expect("status line");
+    line.split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("u16")
+}
+
+async fn raw_ws_connect_and_auth(
+    url: &str,
+    seed: &NKeySeed,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    ServerParser,
+) {
+    let (mut ws, _) = connect_async(url).await.expect("ws connect");
+    let mut parser = ServerParser::new(64 * 1024, 4 * 1024 * 1024);
+    let info = loop {
+        let frame = ws.next().await.expect("info frame").expect("ok");
+        if let Message::Binary(data) = frame {
+            parser.feed(&data);
+            if let Some(ServerOp::Info(info)) = parser.next_op().expect("parse") {
+                break info;
+            }
+        }
+    };
+    let nonce = info.nonce.expect("nonce");
+    let sig = seed.sign_nonce(&nonce).expect("sign");
+    let connect = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(seed.public_key()),
+        sig: Some(sig),
+        headers: true,
+        ..Default::default()
+    };
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&encode_connect(&connect));
+    wire.extend_from_slice(&encode_ping());
+    ws.send(Message::Binary(Bytes::from(wire)))
+        .await
+        .expect("send connect");
+
+    loop {
+        let frame = ws.next().await.expect("pong").expect("ok");
+        if let Message::Binary(data) = frame {
+            parser.feed(&data);
+            if let Some(ServerOp::Pong) = parser.next_op().expect("parse") {
+                break;
+            }
+        }
+    }
+    (ws, parser)
+}
+
+async fn next_server_op(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    parser: &mut ServerParser,
+) -> Option<ServerOp> {
+    loop {
+        if let Some(op) = parser.next_op().expect("parse") {
+            return Some(op);
+        }
+        let frame = ws.next().await?;
+        let Ok(msg) = frame else {
+            return None;
+        };
+        match msg {
+            Message::Binary(data) => parser.feed(&data),
+            Message::Close(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn health_ready_and_upgrade_gate_follow_readiness() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+
+    assert_eq!(http_get_status(addr, "/_autobus/health").await, 200);
+    assert_eq!(http_get_status(addr, "/_autobus/ready").await, 200);
+    assert_eq!(http_get_status(addr, "/_autobus/unknown").await, 404);
+
+    backend.set_ready(false);
+    assert_eq!(http_get_status(addr, "/_autobus/health").await, 200);
+    assert_eq!(http_get_status(addr, "/_autobus/ready").await, 503);
+    assert_eq!(http_get_status(addr, "/").await, 503);
+
+    handle.shutdown();
+    task.await.expect("server stopped");
+}
+
+#[tokio::test]
+async fn auth_permissions_and_non_fatal_err_keep_connection_open() {
+    let backend = StubBackend::new(ClusterId([0xaa; 16]), GenerationId([0xbb; 16]));
+    let seed_read_only = NKeySeed::generate_user();
+    let seed_unknown = NKeySeed::generate_user();
+    backend.grant_key(seed_read_only.client_key(), Permissions::READ);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // Unknown key fails authentication.
+    let err = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: seed_unknown,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await;
+    assert!(matches!(err, Err(ClientError::Auth(_))));
+
+    // Read-only key: test exact -ERR strings keeping socket open, plus 403
+    // envelope with reply inbox and 501 for unsupported $AB.API.* subject.
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed_read_only).await;
+
+    // 1. Forbidden subscription -> exact non-fatal -ERR.
+    ws.send(Message::Binary(encode_sub("orders", "1")))
+        .await
+        .expect("send sub");
+    let op = next_server_op(&mut ws, &mut parser).await.expect("err");
+    assert_eq!(
+        op,
+        ServerOp::Err("Permissions Violation for Subscription to \"orders\"".into())
+    );
+
+    // 2. Unauthorized publish without reply -> exact non-fatal -ERR.
+    ws.send(Message::Binary(encode_pub("orders", None, b"hi")))
+        .await
+        .expect("send pub");
+    let op = next_server_op(&mut ws, &mut parser).await.expect("err");
+    assert_eq!(
+        op,
+        ServerOp::Err("Permissions Violation for Publish to \"orders\"".into())
+    );
+
+    // 3. Reserved publish without reply -> exact non-fatal -ERR.
+    ws.send(Message::Binary(encode_pub("$SECRET", None, b"hi")))
+        .await
+        .expect("send pub");
+    let op = next_server_op(&mut ws, &mut parser).await.expect("err");
+    assert_eq!(
+        op,
+        ServerOp::Err("Permissions Violation for Publish to \"$SECRET\"".into())
+    );
+
+    // 4. Connection is STILL open: subscribe to valid reply inbox and check 403
+    //    envelope with reply + 501 for unsupported $AB.API.INFO.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&encode_sub("_INBOX.mux.*", "2"));
+    batch.extend_from_slice(&encode_pub("orders", Some("_INBOX.mux.1"), b"hi"));
+    batch.extend_from_slice(&encode_pub("$AB.API.INFO", Some("_INBOX.mux.2"), b"{}"));
+    ws.send(Message::Binary(Bytes::from(batch)))
+        .await
+        .expect("send");
+
+    let ServerOp::Msg { payload: p1, .. } =
+        next_server_op(&mut ws, &mut parser).await.expect("403")
+    else {
+        panic!("expected MSG");
+    };
+    let e1: autobus_nats::ErrorEnvelope = serde_json::from_slice(&p1).expect("json");
+    assert_eq!(e1.error.code, 403);
+    assert_eq!(e1.error.err_code, ERR_CODE_PERMISSION_DENIED);
+
+    let ServerOp::Msg { payload: p2, .. } =
+        next_server_op(&mut ws, &mut parser).await.expect("501")
+    else {
+        panic!("expected MSG");
+    };
+    let e2: autobus_nats::ErrorEnvelope = serde_json::from_slice(&p2).expect("json");
+    assert_eq!(e2.error.code, 501);
+    assert_eq!(e2.error.err_code, ERR_CODE_UNSUPPORTED);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn inbox_replies_are_isolated_per_connection() {
+    let backend = StubBackend::new(ClusterId([1; 16]), GenerationId([2; 16]));
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let (mut ws_a, mut parser_a) = raw_ws_connect_and_auth(&url, &seed).await;
+    let (mut ws_b, mut parser_b) = raw_ws_connect_and_auth(&url, &seed).await;
+
+    // Both connections subscribe to the exact same inbox name.
+    ws_a.send(Message::Binary(encode_sub("_INBOX.shared", "1")))
+        .await
+        .expect("sub a");
+    ws_b.send(Message::Binary(encode_sub("_INBOX.shared", "1")))
+        .await
+        .expect("sub b");
+
+    // Connection A publishes with reply _INBOX.shared.
+    ws_a.send(Message::Binary(encode_pub(
+        "orders",
+        Some("_INBOX.shared"),
+        b"payload",
+    )))
+    .await
+    .expect("pub a");
+
+    // A receives the reply.
+    let op_a = next_server_op(&mut ws_a, &mut parser_a)
+        .await
+        .expect("reply a");
+    assert!(matches!(op_a, ServerOp::Msg { .. }));
+
+    // B must NOT receive A's reply; PING on B yields only PONG.
+    ws_b.send(Message::Binary(encode_ping()))
+        .await
+        .expect("ping b");
+    let op_b = next_server_op(&mut ws_b, &mut parser_b)
+        .await
+        .expect("pong b");
+    assert_eq!(op_b, ServerOp::Pong);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn publish_read_follow_gaps_errors_and_high_epoch_round_trip() {
+    let gen1: GenerationId = "7d91aa3f8e6d4920b65a741ac5500cef".parse().expect("valid");
+    let gen2: GenerationId = "11111111111111111111111111111111".parse().expect("valid");
+    let backend = StubBackend::new(ClusterId([0x42; 16]), gen1);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+
+    let queue = QueueName::new("orders").expect("valid");
+
+    // Empty queue read without cursor yields <gen1>:0:0.
+    let empty_batch = client
+        .read_batch(
+            &queue,
+            &ReadRequestPayload::default(),
+            None,
+            100,
+            1024 * 1024,
+        )
+        .await
+        .expect("empty read");
+    assert!(empty_batch.items.is_empty());
+    assert_eq!(empty_batch.next_after, Cursor::GenerationStart(gen1));
+
+    // Publish with message ID and custom headers, then test duplicate hit.
+    let info = client.publish_info(&queue).await.expect("pub info");
+    assert_eq!(info.generation, gen1.to_string());
+    assert!(info.ready && info.id_ready);
+
+    // Move to epoch 8192 so seq exceeds JS Number.MAX_SAFE_INTEGER.
+    backend.set_epoch(Some(Epoch::new(8192).expect("epoch")), 1);
+    let req = ClientPublish {
+        queue: queue.clone(),
+        msg_id: Some("msg-1".into()),
+        expected_generation: Some(gen1),
+        min_dedup_ms: Some(info.dedup_window_ms),
+        headers: vec![("X-Env".into(), "test".into())],
+        payload: Bytes::from_static(b"first"),
+    };
+    let ack1 = client.publish(&req).await.expect("pub 1");
+    assert!(!ack1.duplicate);
+    assert_eq!(ack1.seq, (8192u64 << 40) | 1);
+    assert_eq!(ack1.cursor, format!("{gen1}:8192:1"));
+
+    let dup = client.publish(&req).await.expect("dup");
+    assert!(dup.duplicate);
+    assert_eq!(dup.cursor, ack1.cursor);
+
+    // Scripted errors: 10008 retryable, unknown_outcome, too_large, invalid_cursor.
+    backend.script_publish(Err(PublishError::RecoveryInProgress));
+    let Err(ClientError::Server(env)) = client.publish(&req).await else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.err_code, ERR_CODE_TEMPORARY_UNAVAILABLE);
+    assert!(env.error.retryable);
+
+    backend.script_publish(Err(PublishError::UnknownOutcome));
+    let Err(ClientError::Server(env)) = client.publish(&req).await else {
+        panic!("expected unknown outcome");
+    };
+    assert_eq!(env.error.err_code, ERR_CODE_UNKNOWN_OUTCOME);
+    assert!(!env.error.retryable);
+
+    backend.script_read(Err(ReadError::TooLarge { required: 8192 }));
+    let Err(ClientError::Server(env)) = client
+        .read_batch(&queue, &ReadRequestPayload::default(), None, 10, 64)
+        .await
+    else {
+        panic!("expected too_large");
+    };
+    assert_eq!(env.error.err_code, ERR_CODE_TOO_LARGE);
+    assert_eq!(env.error.required_bytes, Some(8192));
+
+    let bad_req = ReadRequestPayload {
+        after: Some("not-a-cursor".into()),
+        ..Default::default()
+    };
+    let Err(ClientError::Server(env)) = client.read_batch(&queue, &bad_req, None, 10, 1024).await
+    else {
+        panic!("expected invalid_cursor");
+    };
+    assert_eq!(env.error.err_code, ERR_CODE_INVALID_CURSOR);
+
+    // Add an EpochEnd loss gap, switch to gen2 with cluster_recovery gap, and
+    // publish at epoch 8192 offset 1 in gen2 (identical numeric seq!).
+    backend.push_gap(
+        None,
+        Gap {
+            kind: GapKind::Loss,
+            next_after: Cursor::EpochEnd {
+                generation: gen1,
+                epoch: Epoch::new(8192).expect("epoch"),
+            },
+            reason: None,
+        },
+    );
+    backend.set_generation(gen2, true);
+    backend.set_epoch(Some(Epoch::new(8192).expect("epoch")), 1);
+    let ack2 = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: None,
+            expected_generation: Some(gen2),
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"second-gen"),
+        })
+        .await
+        .expect("pub gen2");
+    assert_eq!(ack2.seq, ack1.seq);
+    assert_ne!(ack2.stream, ack1.stream);
+    assert_ne!(ack2.cursor, ack1.cursor);
+
+    // Read full history across both generations and gaps.
+    let full = client
+        .read_batch(
+            &queue,
+            &ReadRequestPayload::default(),
+            None,
+            10,
+            1024 * 1024,
+        )
+        .await
+        .expect("full read");
+    assert_eq!(full.items.len(), 4);
+    assert!(
+        matches!(&full.items[0], VerifiedItem::Record(r) if r.payload == b"first"[..] && r.msg_id.as_deref() == Some("msg-1"))
+    );
+    assert!(
+        matches!(&full.items[1], VerifiedItem::Gap(g) if g.kind == GapKind::Loss && g.reason.is_none())
+    );
+    assert!(
+        matches!(&full.items[2], VerifiedItem::Gap(g) if g.reason == Some(GapReason::ClusterRecovery))
+    );
+    assert!(matches!(&full.items[3], VerifiedItem::Record(r) if r.payload == b"second-gen"[..]));
+
+    // Follow wait ignores traffic on another queue and wakes when target queue
+    // receives a record.
+    let after_full = full.next_after;
+    let other_q = QueueName::new("other").expect("valid");
+    let backend_bg = Arc::clone(&backend);
+    let target_q = queue.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        backend_bg.push_record_explicit(
+            other_q,
+            Position::new(
+                gen2,
+                Epoch::new(8192).expect("e"),
+                Offset::new(2).expect("o"),
+            )
+            .expect("p"),
+            1_800_000_000_000,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"noise"),
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        backend_bg.push_record_explicit(
+            target_q,
+            Position::new(
+                gen2,
+                Epoch::new(8192).expect("e"),
+                Offset::new(3).expect("o"),
+            )
+            .expect("p"),
+            1_800_000_000_001,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"wake-up"),
+        );
+    });
+
+    let follow_req = ReadRequestPayload {
+        after: Some(after_full.to_string()),
+        batch: Some(10),
+        max_bytes: Some(1024 * 1024),
+        wait_ms: Some(1_000),
+        ..Default::default()
+    };
+    let follow_batch = client
+        .read_batch(&queue, &follow_req, Some(after_full), 10, 1024 * 1024)
+        .await
+        .expect("follow read");
+    writer.await.expect("writer");
+    assert_eq!(follow_batch.items.len(), 1);
+    assert!(
+        matches!(&follow_batch.items[0], VerifiedItem::Record(r) if r.payload == b"wake-up"[..])
+    );
+
+    client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn ingress_handle_revokes_key_closes_on_isolation_and_updates_connect_urls() {
+    let backend = StubBackend::new(ClusterId([7; 16]), GenerationId([8; 16]));
+    let seed_a = NKeySeed::generate_user();
+    let seed_b = NKeySeed::generate_user();
+    backend.grant_key(seed_a.client_key(), Permissions::ALL);
+    backend.grant_key(seed_b.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let (mut ws_a, mut parser_a) = raw_ws_connect_and_auth(&url, &seed_a).await;
+    let (mut ws_b, mut parser_b) = raw_ws_connect_and_auth(&url, &seed_b).await;
+
+    // Connect URL refresh pushes INFO to both authenticated connections.
+    handle.update_connect_urls(vec!["127.0.0.1:9999".into()]);
+    let op_a = next_server_op(&mut ws_a, &mut parser_a)
+        .await
+        .expect("info a");
+    let op_b = next_server_op(&mut ws_b, &mut parser_b)
+        .await
+        .expect("info b");
+    assert!(matches!(op_a, ServerOp::Info(i) if i.connect_urls == vec!["127.0.0.1:9999"]));
+    assert!(matches!(op_b, ServerOp::Info(i) if i.connect_urls == vec!["127.0.0.1:9999"]));
+
+    // Revoking key A closes A while leaving B alive.
+    backend.revoke_key(seed_a.client_key());
+    handle.revoke_key(seed_a.client_key());
+    let closed_a = tokio::time::timeout(
+        Duration::from_secs(1),
+        next_server_op(&mut ws_a, &mut parser_a),
+    )
+    .await
+    .expect("timeout");
+    assert_eq!(closed_a, None);
+
+    ws_b.send(Message::Binary(encode_ping()))
+        .await
+        .expect("ping b");
+    assert_eq!(
+        next_server_op(&mut ws_b, &mut parser_b).await,
+        Some(ServerOp::Pong)
+    );
+
+    // Isolation close closes B within jitter bound.
+    let start = tokio::time::Instant::now();
+    handle.close_all_clients(Duration::from_millis(120));
+    let closed_b = tokio::time::timeout(
+        Duration::from_secs(1),
+        next_server_op(&mut ws_b, &mut parser_b),
+    )
+    .await
+    .expect("timeout");
+    assert_eq!(closed_b, None);
+    assert!(start.elapsed() < Duration::from_millis(500));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn client_discovers_connect_urls_and_fails_over() {
+    let cluster = ClusterId([9; 16]);
+    let gen_id = GenerationId([10; 16]);
+    let seed = NKeySeed::generate_user();
+
+    let b2 = StubBackend::new(cluster, gen_id);
+    b2.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr2, handle2, task2) = spawn_server(Arc::clone(&b2)).await;
+
+    let b1 = StubBackend::new(cluster, gen_id);
+    b1.grant_key(seed.client_key(), Permissions::ALL);
+    b1.set_connect_urls(vec![addr2.to_string()]);
+    let (addr1, handle1, task1) = spawn_server(Arc::clone(&b1)).await;
+
+    let mut client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr1}")],
+        seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("connect node 1");
+
+    assert!(client.known_servers().contains(&format!("ws://{addr2}")));
+
+    // Shut down node 1, then reconnect -> must fail over to node 2.
+    handle1.shutdown();
+    task1.await.expect("node 1 stopped");
+
+    client.reconnect().await.expect("failover to node 2");
+    let ack = client
+        .publish(&ClientPublish {
+            queue: QueueName::new("orders").expect("q"),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"after-failover"),
+        })
+        .await
+        .expect("pub on node 2");
+    assert_eq!(ack.cursor, format!("{gen_id}:1:1"));
+    assert_eq!(b2.record_count("orders"), 1);
+
+    client.close().await;
+    handle2.shutdown();
+    task2.await.expect("node 2 stopped");
+}
+
+#[tokio::test]
+async fn split_ws_frames_and_reserved_hpub_headers_work_over_wire() {
+    let backend = StubBackend::new(ClusterId([3; 16]), GenerationId([4; 16]));
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&format!("ws://{addr}"), &seed).await;
+    ws.send(Message::Binary(encode_sub("_INBOX.split.*", "1")))
+        .await
+        .expect("sub");
+
+    // Send an HPUB split across 2-byte binary frames with a forbidden
+    // Nats-Expected-Stream header.
+    let bad_hpub = encode_hpub(
+        "orders",
+        Some("_INBOX.split.1"),
+        b"NATS/1.0\r\nNats-Expected-Stream: s1\r\n\r\n",
+        b"hello",
+    );
+    for chunk in bad_hpub.chunks(2) {
+        ws.send(Message::Binary(Bytes::copy_from_slice(chunk)))
+            .await
+            .expect("chunk");
+    }
+
+    let ServerOp::Msg { payload, .. } = next_server_op(&mut ws, &mut parser).await.expect("err")
+    else {
+        panic!("expected MSG");
+    };
+    let env: autobus_nats::ErrorEnvelope = serde_json::from_slice(&payload).expect("json");
+    assert_eq!(env.error.code, 400);
+    assert_eq!(env.error.reason, "unsupported_condition");
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn client_read_batch_discards_dropped_reply_and_ignores_obsolete_inbox() {
+    use autobus_nats::BatchVerifyError;
+    use autobus_nats::headers::{encode_eob_headers, encode_record_headers};
+    use autobus_nats::proto::{
+        ClientOp, ClientParser, WireServerInfo, encode_hmsg, encode_info, encode_pong,
+    };
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    let gen_id: GenerationId = "7d91aa3f8e6d4920b65a741ac5500cef".parse().expect("valid");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seed = NKeySeed::generate_user();
+
+    let mock = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(stream).await.expect("ws");
+        let info = WireServerInfo {
+            server_id: "mock".into(),
+            server_name: "mock".into(),
+            version: "0.1".into(),
+            proto: 1,
+            max_payload: 1024 * 1024,
+            headers: true,
+            auth_required: true,
+            nonce: Some("mocknonce".into()),
+            connect_urls: Vec::new(),
+            cluster: Some("00".repeat(16)),
+        };
+        ws.send(Message::Binary(encode_info(&info)))
+            .await
+            .expect("info");
+
+        let mut parser = ClientParser::new(4096, 1024 * 1024);
+        let mut attempt = 0usize;
+        let mut first_inbox = String::new();
+        let mut first_sid = String::new();
+        let mut last_sid = String::new();
+
+        let make_rec = |off: u64| {
+            autobus_core::record::Record::new(autobus_core::record::RecordFields {
+                position: Position::new(gen_id, Epoch::FIRST, Offset::new(off).expect("o"))
+                    .expect("p"),
+                queue: QueueName::new("orders").expect("q"),
+                timestamp_ms: 1_700_000_000_000 + off,
+                msg_id: None,
+                headers: Bytes::new(),
+                payload: Bytes::from(format!("r-{off}")),
+            })
+        };
+
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Binary(data) = frame {
+                parser.feed(&data);
+                while let Some(op) = parser.next_op().expect("parse") {
+                    match op {
+                        ClientOp::Ping => {
+                            let _ = ws.send(Message::Binary(encode_pong())).await;
+                        }
+                        ClientOp::Sub { sid, .. } => {
+                            last_sid = sid;
+                        }
+                        ClientOp::Pub { subject, reply, .. }
+                            if subject == "$AB.API.READ.orders" =>
+                        {
+                            attempt += 1;
+                            let reply = reply.expect("reply");
+                            let sid = last_sid.clone();
+                            let r11 = make_rec(11);
+                            let r25 = make_rec(25);
+                            let r49 = make_rec(49);
+                            let eob = encode_eob_headers(r49.position().cursor(), 3);
+
+                            if attempt == 1 {
+                                first_inbox = reply.clone();
+                                first_sid = sid.clone();
+                                // Drop middle record 25 while EOB declares count=3.
+                                let mut out = Vec::new();
+                                out.extend_from_slice(&encode_hmsg(
+                                    &reply,
+                                    &sid,
+                                    None,
+                                    &encode_record_headers(&r11),
+                                    r11.payload(),
+                                ));
+                                out.extend_from_slice(&encode_hmsg(
+                                    &reply,
+                                    &sid,
+                                    None,
+                                    &encode_record_headers(&r49),
+                                    r49.payload(),
+                                ));
+                                out.extend_from_slice(&encode_hmsg(&reply, &sid, None, &eob, b""));
+                                let _ = ws.send(Message::Binary(Bytes::from(out))).await;
+                            } else {
+                                // Inject a late reply to the obsolete first inbox,
+                                // then deliver the complete valid batch on the new inbox.
+                                let mut out = Vec::new();
+                                out.extend_from_slice(&encode_hmsg(
+                                    &first_inbox,
+                                    &first_sid,
+                                    None,
+                                    &encode_record_headers(&r25),
+                                    r25.payload(),
+                                ));
+                                for r in [&r11, &r25, &r49] {
+                                    out.extend_from_slice(&encode_hmsg(
+                                        &reply,
+                                        &sid,
+                                        None,
+                                        &encode_record_headers(r),
+                                        r.payload(),
+                                    ));
+                                }
+                                out.extend_from_slice(&encode_hmsg(&reply, &sid, None, &eob, b""));
+                                let _ = ws.send(Message::Binary(Bytes::from(out))).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+
+    let queue = QueueName::new("orders").expect("q");
+    let req = ReadRequestPayload {
+        batch: Some(10),
+        max_bytes: Some(1024 * 1024),
+        ..Default::default()
+    };
+
+    // Attempt 1 fails with CountMismatch (expected 3, got 2).
+    let err = client
+        .read_batch(&queue, &req, None, 10, 1024 * 1024)
+        .await
+        .expect_err("must reject missing middle record");
+    assert!(matches!(
+        err,
+        ClientError::BatchVerify(BatchVerifyError::CountMismatch {
+            expected: 3,
+            actual: 2
+        })
+    ));
+
+    // Attempt 2 ignores the late reply to the obsolete inbox and verifies all 3.
+    let ok = client
+        .read_batch(&queue, &req, None, 10, 1024 * 1024)
+        .await
+        .expect("retry succeeds");
+    assert_eq!(ok.items.len(), 3);
+    assert_eq!(ok.next_after.to_string(), format!("{gen_id}:1:49"));
+
+    client.close().await;
+    mock.await.expect("mock done");
+}

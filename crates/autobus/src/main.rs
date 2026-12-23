@@ -1,8 +1,179 @@
-//! The `autobus` binary: node daemon, client and administration commands.
+//! The `autobus` binary: client commands (`pub`, `read`).
 
+mod cmd_pub;
+mod cmd_read;
+mod cursor_file;
+mod duration;
+
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use autobus_nats::{ClientConfig, NKeySeed};
+use clap::{Args, Parser, Subcommand};
+
+use crate::duration::parse_duration;
+
+/// Exit code: success.
+pub const EXIT_OK: u8 = 0;
+/// Exit code: general runtime or protocol error.
+pub const EXIT_ERR: u8 = 1;
+/// Exit code: invalid CLI arguments, subject or cursor.
+pub const EXIT_INVALID_ARG: u8 = 2;
+/// Exit code: retryable cluster error.
+pub const EXIT_RETRYABLE: u8 = 3;
+/// Exit code: authentication or permission denied.
+pub const EXIT_AUTH: u8 = 4;
+/// Exit code: ambiguous publish outcome.
+pub const EXIT_AMBIGUOUS: u8 = 5;
+/// Exit code: gap encountered during read with `--fail-on-gap`.
+pub const EXIT_GAP: u8 = 6;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "autobus",
+    version,
+    about = "Persistent, replicated, ordered message queue"
+)]
+struct Cli {
+    #[command(flatten)]
+    global: GlobalOpts,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+/// Global client options shared by `pub` and `read`.
+#[derive(Args, Debug, Clone)]
+pub struct GlobalOpts {
+    /// Comma-separated WebSocket server URLs (`ws://` or `wss://`).
+    #[arg(
+        long,
+        global = true,
+        env = "AUTOBUS_SERVER",
+        value_delimiter = ',',
+        value_name = "URL[,URL...]"
+    )]
+    pub server: Vec<String>,
+
+    /// Path to the NATS user NKey seed file (`0600`).
+    #[arg(long, global = true, env = "AUTOBUS_KEY", value_name = "FILE")]
+    pub key: Option<PathBuf>,
+
+    /// Custom PEM CA bundle for outgoing `wss://` connections.
+    #[arg(long, global = true, env = "AUTOBUS_CA", value_name = "FILE")]
+    pub ca: Option<PathBuf>,
+
+    /// Per-request timeout (e.g. `10s`).
+    #[arg(
+        long,
+        global = true,
+        env = "AUTOBUS_TIMEOUT",
+        default_value = "10s",
+        value_name = "DUR"
+    )]
+    pub timeout: String,
+
+    /// Emit machine-readable JSON or streaming JSONL on stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Write connection, routing, retry and timing diagnostics to stderr.
+    #[arg(short = 'v', long, global = true)]
+    pub verbose: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Publish one record or stream delimited records to a queue.
+    Pub(cmd_pub::PubArgs),
+    /// Read records and gaps from a queue using verified batches.
+    Read(cmd_read::ReadArgs),
+}
+
+/// Builds a [`ClientConfig`] from global CLI flags and environment variables.
+pub fn build_client_config(global: &GlobalOpts) -> Result<ClientConfig, (u8, String)> {
+    let servers: Vec<String> = global
+        .server
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if servers.is_empty() {
+        return Err((
+            EXIT_INVALID_ARG,
+            "missing --server URL (or AUTOBUS_SERVER)".into(),
+        ));
+    }
+    for url in &servers {
+        if !url.starts_with("ws://") && !url.starts_with("wss://") {
+            return Err((
+                EXIT_INVALID_ARG,
+                format!("server URL must start with ws:// or wss://: {url}"),
+            ));
+        }
+    }
+
+    let key_path = global.key.as_ref().ok_or_else(|| {
+        (
+            EXIT_INVALID_ARG,
+            "missing --key FILE (or AUTOBUS_KEY)".into(),
+        )
+    })?;
+    let seed = NKeySeed::from_file(key_path).map_err(|e| (EXIT_AUTH, e.to_string()))?;
+
+    let ca_pem = match &global.ca {
+        Some(path) => Some(fs::read(path).map_err(|e| {
+            (
+                EXIT_INVALID_ARG,
+                format!("failed to read CA file {}: {e}", path.display()),
+            )
+        })?),
+        None => None,
+    };
+
+    let request_timeout = parse_duration(&global.timeout)
+        .map_err(|e| (EXIT_INVALID_ARG, format!("invalid --timeout: {e}")))?;
+
+    Ok(ClientConfig {
+        servers,
+        seed,
+        ca_pem,
+        request_timeout,
+        verbose: global.verbose,
+    })
+}
+
 fn main() -> ExitCode {
-    eprintln!("autobus: no commands are implemented yet");
-    ExitCode::from(1)
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = if err.use_stderr() {
+                EXIT_INVALID_ARG
+            } else {
+                EXIT_OK
+            };
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("autobus: failed to start async runtime: {err}");
+            return ExitCode::from(EXIT_ERR);
+        }
+    };
+
+    let code = rt.block_on(async move {
+        match cli.command {
+            Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
+            Commands::Read(args) => cmd_read::run(&cli.global, args).await,
+        }
+    });
+    ExitCode::from(code)
 }
