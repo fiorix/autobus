@@ -49,6 +49,7 @@ struct RegisteredLink {
     dialed_url: Option<String>,
     generation: Option<GenerationId>,
     peer_boot_at_register: Option<Slot>,
+    announced: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ pub(crate) struct PeerState {
     links: Mutex<ActiveLinks>,
     pending_joins: Mutex<HashMap<u64, oneshot::Sender<JoinAnswer>>>,
     last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass), HandshakeError>>,
+    down_tasks: Mutex<Vec<JoinHandle<()>>>,
     events: EventSenders,
     tls_config: Result<Arc<rustls::ClientConfig>, String>,
     dial_bulk: bool,
@@ -129,6 +131,7 @@ impl PeerState {
             links: Mutex::new(ActiveLinks::default()),
             pending_joins: Mutex::new(HashMap::new()),
             last_handshake_failures: Mutex::new(HashMap::new()),
+            down_tasks: Mutex::new(Vec::new()),
             events,
             tls_config,
             dial_bulk,
@@ -198,6 +201,55 @@ impl PeerState {
 
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_topology(&self) -> watch::Receiver<u64> {
+        self.topology_tx.subscribe()
+    }
+
+    /// Delivers a `PeerEvent::Down` for a link whose `Up` was already queued.
+    ///
+    /// Attempts a non-blocking send first so ordinary disconnects queue `Down`
+    /// synchronously; if the class queue is full, hands delivery to a tracked
+    /// task that waits until space opens, the receiver closes, or the transport
+    /// shuts down (never dropping `Down` on a timeout).
+    pub(crate) fn deliver_down(&self, class: LinkClass, down: PeerEvent) {
+        let tx = self.event_sender(class);
+        match tx.try_send(down) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(down)) => {
+                if self.is_shutting_down() {
+                    return;
+                }
+                let mut shutdown_rx = self.subscribe_shutdown();
+                let handle = tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_true(&mut shutdown_rx) => {}
+                        _ = tx.send(down) => {}
+                    }
+                });
+                let mut tasks = self.down_tasks.lock().expect("down_tasks lock poisoned");
+                tasks.retain(|h| !h.is_finished());
+                if self.is_shutting_down() {
+                    handle.abort();
+                } else {
+                    tasks.push(handle);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_down_tasks(&self) -> Vec<JoinHandle<()>> {
+        let mut tasks = self.down_tasks.lock().expect("down_tasks lock poisoned");
+        std::mem::take(&mut *tasks)
+    }
+
+    pub(crate) fn mark_link_announced(&self, link_id: u64) {
+        let mut links = self.links.lock().expect("peer links lock poisoned");
+        if let Some(reg) = links.by_link_id.get_mut(&link_id) {
+            reg.announced = true;
+        }
     }
 
     pub(crate) fn snapshot(&self) -> (Arc<RegistryView>, PeerId) {
@@ -437,6 +489,7 @@ impl PeerState {
                 dialed_url: admission.dialed_url.clone(),
                 generation: admission.generation,
                 peer_boot_at_register,
+                announced: false,
             },
         );
         drop(links);
@@ -474,8 +527,8 @@ impl PeerState {
                 return Err(PeerSendError::Disconnected);
             };
             match links.by_link_id.get(&link_id) {
-                Some(r) => (r.origin, r.outbound.clone()),
-                None => return Err(PeerSendError::Disconnected),
+                Some(r) if r.announced => (r.origin, r.outbound.clone()),
+                _ => return Err(PeerSendError::Disconnected),
             }
         };
         outbound.try_send(message)?;
@@ -488,7 +541,7 @@ impl PeerState {
             links
                 .by_link_id
                 .get(&origin.link)
-                .filter(|r| r.origin == origin)
+                .filter(|r| r.announced && r.origin == origin)
                 .map(|r| r.outbound.clone())
         };
         match outbound {
@@ -686,6 +739,17 @@ impl PeerRunner {
         .await;
         draining.abort_all();
         while draining.join_next().await.is_some() {}
+
+        let down_tasks = self.state.take_down_tasks();
+        for mut handle in down_tasks {
+            if tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
 }
 
@@ -719,8 +783,16 @@ fn reconcile_dialers(
         } else {
             let (nudge_tx, nudge_rx) = watch::channel(seq);
             let (stop_tx, stop_rx) = watch::channel(false);
+            let topology_rx = state.subscribe_topology();
             let task_state = Arc::clone(state);
-            let handle = tokio::spawn(dialer_loop(task_state, key.0, key.1, nudge_rx, stop_rx));
+            let handle = tokio::spawn(dialer_loop(
+                task_state,
+                key.0,
+                key.1,
+                nudge_rx,
+                topology_rx,
+                stop_rx,
+            ));
             workers.insert(
                 key,
                 DialerWorker {
@@ -739,6 +811,7 @@ async fn dialer_loop(
     target_node: NodeId,
     class: LinkClass,
     mut nudge_rx: watch::Receiver<u64>,
+    mut topology_rx: watch::Receiver<u64>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
@@ -747,8 +820,11 @@ async fn dialer_loop(
         if *stop_rx.borrow() || state.is_shutting_down() {
             break;
         }
+        // Mark topology seen BEFORE reading peer_url so an unblock applied
+        // concurrently with our read always leaves an unseen notification.
+        let _ = topology_rx.borrow_and_update();
         let Some(raw_url) = state.peer_url(target_node) else {
-            if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+            if !wait_for_park_wakeup(&mut topology_rx, &mut nudge_rx, &mut stop_rx).await {
                 break;
             }
             attempt = 0;
@@ -805,13 +881,16 @@ async fn dialer_loop(
                             break;
                         }
                         if matches!(reason, DisconnectReason::Blocked) {
-                            // If a peer flipped Blocked -> Active in one batch,
-                            // peer_url() is already Some again and we redial
-                            // right away; otherwise wait quietly for a nudge.
+                            // Mark topology seen BEFORE reading peer_url so a
+                            // concurrent Blocked -> Active transition that the
+                            // runner coalesced never leaves this dialer parked.
+                            let _ = topology_rx.borrow_and_update();
                             if state.peer_url(target_node).is_some() {
                                 continue;
                             }
-                            if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+                            if !wait_for_park_wakeup(&mut topology_rx, &mut nudge_rx, &mut stop_rx)
+                                .await
+                            {
                                 break;
                             }
                             continue;
@@ -859,6 +938,19 @@ async fn dialer_loop(
     }
 }
 
+async fn wait_for_park_wakeup(
+    topology_rx: &mut watch::Receiver<u64>,
+    nudge_rx: &mut watch::Receiver<u64>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        changed = stop_rx.changed() => changed.is_ok() && !*stop_rx.borrow(),
+        changed = topology_rx.changed() => changed.is_ok(),
+        changed = nudge_rx.changed() => changed.is_ok(),
+    }
+}
+
 async fn wait_for_nudge_or_stop(
     nudge_rx: &mut watch::Receiver<u64>,
     stop_rx: &mut watch::Receiver<bool>,
@@ -867,6 +959,17 @@ async fn wait_for_nudge_or_stop(
         biased;
         changed = stop_rx.changed() => changed.is_ok() && !*stop_rx.borrow(),
         changed = nudge_rx.changed() => changed.is_ok(),
+    }
+}
+
+pub(crate) async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -912,7 +1015,78 @@ pub(crate) fn jittered_backoff(base: Duration, max: Duration, attempt: u32) -> D
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{ClusterId, GenerationId, ReplicaId, Roles};
+    use autobus_core::registry::{ClusterView, NodeView, Settings};
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::peer::PeerAcceptor;
+    use crate::peer::link::run_inbound_connection;
+
+    fn test_view(
+        applied: Slot,
+        s1: &NodeSigner,
+        url1: String,
+        s2: &NodeSigner,
+        url2: String,
+        n2_state: NodeState,
+    ) -> Arc<RegistryView> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                replica: ReplicaId(1),
+                key: s1.node_key(),
+                url: url1,
+                zone: None,
+                roles: Roles::ALL,
+                weight: 1,
+                state: NodeState::Active,
+                up: true,
+                boot: Some(Slot(5)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                replica: ReplicaId(2),
+                key: s2.node_key(),
+                url: url2,
+                zone: None,
+                roles: Roles::ALL,
+                weight: 1,
+                state: n2_state,
+                up: true,
+                boot: Some(Slot(6)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+            },
+        );
+        Arc::new(RegistryView {
+            applied,
+            time_ms: 1_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x41; 16]),
+                cluster_version: 1,
+                generations: vec![GenerationId([0x42; 16])],
+                shard_count: 16,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                voters: vec![ReplicaId(1)],
+                change: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: Vec::new(),
+        })
+    }
 
     #[test]
     fn jittered_backoff_stays_within_bounded_exponential_ceiling() {
@@ -929,5 +1103,119 @@ mod tests {
                 assert!(d <= Duration::from_millis(expected_cap));
             }
         }
+    }
+
+    /// Deterministically reproduces the parked-dialer schedule: a dialer parks
+    /// when `peer_url` is `None` (blocked), then `update()` unblocks the peer
+    /// WITHOUT sending a per-worker nudge (matching `reconcile_dialers` when
+    /// the target tuple is unchanged). The parked dialer must wake on the
+    /// topology update and establish the outbound link.
+    #[tokio::test]
+    async fn parked_dialer_wakes_on_unblock_without_nudge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url2 = format!("ws://{}", listener.local_addr().expect("addr"));
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let blocked_view = test_view(
+            Slot(10),
+            &s1,
+            "ws://127.0.0.1:1".into(),
+            &s2,
+            url2.clone(),
+            NodeState::Blocked,
+        );
+        let active_view = test_view(
+            Slot(11),
+            &s1,
+            "ws://127.0.0.1:1".into(),
+            &s2,
+            url2,
+            NodeState::Active,
+        );
+        let local1 = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        let local2 = PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        };
+
+        let (ctrl_tx1, mut ctrl_rx1) = mpsc::channel(16);
+        let (data_tx1, _data_rx1) = mpsc::channel(16);
+        let (bulk_tx1, _bulk_rx1) = mpsc::channel(16);
+        let (state1, _topo_rx1, _shut_rx1) = PeerState::new(
+            PeerConfig::new(s1, blocked_view, local1),
+            EventSenders {
+                control: ctrl_tx1,
+                data: data_tx1,
+                bulk: bulk_tx1,
+            },
+            false,
+        );
+
+        let (ctrl_tx2, _ctrl_rx2) = mpsc::channel(16);
+        let (data_tx2, _data_rx2) = mpsc::channel(16);
+        let (bulk_tx2, _bulk_rx2) = mpsc::channel(16);
+        let (state2, _topo_rx2, _shut_rx2) = PeerState::new(
+            PeerConfig::new(s2, Arc::clone(&active_view), local2),
+            EventSenders {
+                control: ctrl_tx2,
+                data: data_tx2,
+                bulk: bulk_tx2,
+            },
+            false,
+        );
+
+        let (_srv_shut_tx, srv_shut_rx) = watch::channel(false);
+        let state2_bg = Arc::clone(&state2);
+        let accept_task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(ws) = tokio_tungstenite::accept_async(tcp).await
+            {
+                let permit = state2_bg.try_acquire_handshake().expect("handshake permit");
+                run_inbound_connection(ws, state2_bg, srv_shut_rx, permit).await;
+            }
+        });
+        let _keep_acceptor_type = std::marker::PhantomData::<PeerAcceptor>;
+
+        let (_nudge_tx, nudge_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let topo_rx = state1.subscribe_topology();
+        let dialer_handle = tokio::spawn(dialer_loop(
+            Arc::clone(&state1),
+            NodeId(2),
+            LinkClass::Control,
+            nudge_rx,
+            topo_rx,
+            stop_rx,
+        ));
+
+        // Let the dialer read peer_url == None and enter its parked select.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Unblock via update() without ever touching _nudge_tx.
+        state1.update(active_view, local1);
+
+        let up_origin = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = ctrl_rx1.recv().await {
+                if let PeerEvent::Up { origin } = ev
+                    && origin.peer.node == NodeId(2)
+                    && origin.dialed
+                {
+                    return origin;
+                }
+            }
+            panic!("channel closed before Up");
+        })
+        .await
+        .expect("parked dialer must wake on topology update without a worker nudge");
+        assert_eq!(up_origin.peer.node, NodeId(2));
+
+        let _ = stop_tx.send(true);
+        state1.shutdown();
+        state2.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), dialer_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
     }
 }

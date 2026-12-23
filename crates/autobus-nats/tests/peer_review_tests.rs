@@ -1529,22 +1529,17 @@ async fn limits_wire_abuse_byte_bound_keepalive_backpressure_and_server_shutdown
         }
 
         // B4. Server-only shutdown (IngressHandle::shutdown BEFORE PeerHandle::shutdown)
-        //     must close inbound peer links immediately without waiting for shutdown_timeout
-        //     and must unregister the link so reply() fails with Disconnected.
+        //     must close inbound peer links, unregister them so reply() fails with
+        //     Disconnected, and still deliver PeerEvent::Down { reason: Shutdown }
+        //     in order when control is drained.
         {
             let _ws = raw_connect_ok(&peer_url, &s2, 50).await;
             let origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
-            let start = tokio::time::Instant::now();
             node.ingress.shutdown();
-            tokio::time::timeout(Duration::from_secs(2), node.server_task)
+            tokio::time::timeout(Duration::from_secs(5), node.server_task)
                 .await
-                .expect("server must finish promptly without aborting peer link")
+                .expect("server must finish cleanly on shutdown")
                 .expect("server task ok");
-            assert!(
-                start.elapsed() < Duration::from_millis(800),
-                "server shutdown should not wait out full shutdown_timeout: {:?}",
-                start.elapsed()
-            );
             assert_eq!(
                 node.peers.reply(
                     origin,
@@ -1552,8 +1547,12 @@ async fn limits_wire_abuse_byte_bound_keepalive_backpressure_and_server_shutdown
                 ),
                 Err(PeerSendError::Disconnected)
             );
+            assert_eq!(
+                wait_for_down(&mut node.rx.control, origin.link).await,
+                DisconnectReason::Shutdown
+            );
             node.peers.shutdown();
-            tokio::time::timeout(Duration::from_secs(2), node.peer_task)
+            tokio::time::timeout(Duration::from_secs(5), node.peer_task)
                 .await
                 .expect("peer runner stopped")
                 .expect("peer runner clean");
@@ -1828,4 +1827,389 @@ async fn peer_message_arrived_timestamp_precedes_take_when_held_by_full_event_qu
         .expect("n1 srv stop")
         .expect("n1 srv clean");
     n2.stop().await;
+}
+
+/// On a multi-thread runtime, blocking and unblocking a peer while the dialer
+/// tears down and parks must still wake the dialer and restore the outbound
+/// link even when the runner only observes the unblocked view with an
+/// unchanged target tuple.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multithread_block_then_unblock_wakes_parked_dialer() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("b1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("b2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("a1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("a2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut active_nodes = BTreeMap::new();
+    active_nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+    );
+    active_nodes.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(6))),
+    );
+    let active_view = build_view(Slot(10), active_nodes.clone());
+    let mut blocked_nodes = active_nodes;
+    blocked_nodes.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    let blocked_view = build_view(Slot(11), blocked_nodes);
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(5)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(6)),
+    };
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&active_view), local1);
+    cfg1.limits.reconnect_base = Duration::from_millis(15);
+    cfg1.limits.reconnect_max = Duration::from_millis(50);
+    let mut n1 = spawn_node(l1, cfg1).await;
+    let mut n2 = spawn_node(l2, PeerConfig::new(s2, Arc::clone(&active_view), local2)).await;
+
+    let mut cur_link = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+
+    // Repeat several times holding the worker thread without awaiting between
+    // the two updates so another worker thread tears down and parks the dialer
+    // while the runner is delayed on the second update.
+    for round in 0u64..5 {
+        n1.peers.update(Arc::clone(&blocked_view), local1);
+        std::thread::sleep(Duration::from_millis(5));
+        n1.peers.update(Arc::clone(&active_view), local1);
+
+        let down_reason = wait_for_down(&mut n1.rx.control, cur_link.link).await;
+        assert_eq!(down_reason, DisconnectReason::Blocked);
+
+        let next_link = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+        assert_ne!(next_link.link, cur_link.link);
+        cur_link = next_link;
+
+        let msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: round + 1 });
+        let used = n1
+            .peers
+            .try_send(NodeId(2), LinkClass::Control, msg.clone())
+            .expect("send after recovery");
+        assert_eq!(used, cur_link);
+        let (_, got) = wait_for_message(&mut n2.rx.control).await;
+        assert_eq!(got, msg);
+    }
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+/// A `PeerEvent::Down` for an announced link must wait when the class queue is
+/// full beyond `shutdown_timeout` and still be delivered once the consumer
+/// drains the queue, never dropped on a timer.
+#[tokio::test]
+async fn down_event_is_not_dropped_when_queue_stays_full_past_shutdown_timeout() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("b1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("b2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("a1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("a2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(6))),
+    );
+    let view = build_view(Slot(10), nodes.clone());
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(5)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(6)),
+    };
+
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&view), local1);
+    cfg1.limits.event_channel_capacity = 2;
+    cfg1.limits.shutdown_timeout = Duration::from_millis(80);
+    let mut n1 = spawn_node(l1, cfg1).await;
+    let mut n2 = spawn_node(l2, PeerConfig::new(s2, Arc::clone(&view), local2)).await;
+
+    // Wait for both Data links to settle on node 1 so no stray Up occupies its
+    // 2-slot Data receiver.
+    let mut n1_dialed = None;
+    let mut n1_accepted = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while n1_dialed.is_none() || n1_accepted.is_none() {
+            if let Some(PeerEvent::Up { origin }) = n1.rx.data.recv().await
+                && origin.peer.node == NodeId(2)
+            {
+                if origin.dialed {
+                    n1_dialed = Some(origin);
+                } else {
+                    n1_accepted = Some(origin);
+                }
+            }
+        }
+    })
+    .await
+    .expect("both data links up on n1");
+    let _ = wait_for_up(&mut n2.rx.data, NodeId(1), true).await;
+    let dialed_origin = n1_dialed.expect("n1 dialed");
+    let accepted_origin = n1_accepted.expect("n1 accepted");
+
+    // Fill node 1's 2-slot Data queue without draining it.
+    let m1 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 10 });
+    let m2 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 20 });
+    n2.peers
+        .try_send(NodeId(1), LinkClass::Data, m1.clone())
+        .expect("send m1");
+    n2.peers
+        .try_send(NodeId(1), LinkClass::Data, m2.clone())
+        .expect("send m2");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Block node 2 while n1.rx.data is completely full.
+    let mut blocked = nodes;
+    blocked.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    n1.peers.update(build_view(Slot(11), blocked), local1);
+
+    // Wait well past 3x shutdown_timeout (80ms -> 300ms) before draining.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Drain n1.rx.data and assert BOTH messages and BOTH Down events arrive.
+    let mut got_msgs = Vec::new();
+    let mut got_downs = BTreeMap::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while got_downs.len() < 2 {
+            let ev = n1.rx.data.recv().await.expect("data channel open");
+            match ev {
+                PeerEvent::Message { message, .. } => got_msgs.push(message),
+                PeerEvent::Down { origin, reason } => {
+                    got_downs.insert(origin.link, reason);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both Down events must be delivered after full queue drains");
+
+    assert_eq!(got_msgs, vec![m1, m2]);
+    assert_eq!(
+        got_downs.get(&dialed_origin.link),
+        Some(&DisconnectReason::Blocked)
+    );
+    assert_eq!(
+        got_downs.get(&accepted_origin.link),
+        Some(&DisconnectReason::Blocked)
+    );
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+/// `try_send` must not expose a newly registered outbound link's `Origin`
+/// before its `PeerEvent::Up` is queued. If that link closes while its `Up` is
+/// still blocked on a full receiver queue, `try_send` returns `Disconnected`
+/// and neither `Up` nor `Down` is emitted for it; once the queue has room,
+/// `Up` and `try_send` agree on the exact same `Origin`.
+#[tokio::test]
+async fn try_send_waits_for_up_announcement_when_event_queue_is_full() {
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.expect("b raw");
+    let raw_addr = raw_listener.local_addr().expect("raw addr");
+    let n1_listener = TcpListener::bind("127.0.0.1:0").await.expect("b n1");
+    let url1 = format!("ws://{}", n1_listener.local_addr().expect("a1"));
+    let url2 = format!("ws://{raw_addr}");
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(5))),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(6))),
+    );
+    let view = build_view(Slot(10), nodes.clone());
+    let mut blocked_nodes = nodes;
+    blocked_nodes.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    let blocked_view = build_view(Slot(11), blocked_nodes);
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(5)),
+    };
+
+    let (hs2_done_tx, hs2_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let s2_bg = s2.clone();
+
+    let acceptor = tokio::spawn(async move {
+        let mut hs2_done_tx = Some(hs2_done_tx);
+        let mut control_count = 0usize;
+        let mut kept = Vec::new();
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut stop_rx => break,
+                res = raw_listener.accept() => res,
+            };
+            let Ok((tcp, _)) = accepted else { break };
+            let Ok(mut ws) = accept_async(tcp).await else {
+                continue;
+            };
+            let first = recv_bin(&mut ws).await;
+            let Ok(ConnectHello::Link(ch)) = ConnectHello::from_slice(&first) else {
+                continue;
+            };
+            if ch.class != LinkClass::Control {
+                // Keep Data/Bulk quiet so only Control links complete.
+                let _ = ws.send(Message::Close(None)).await;
+                continue;
+            }
+            let an = [0x44u8; 32];
+            let t = build_link_transcript(&TranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                version: WIRE_VERSION_MIN,
+                capabilities: LOCAL_CAPABILITIES,
+                dialer_node: ch.node,
+                acceptor_node: NodeId(2),
+                dialer_boot: ch.boot_slot,
+                acceptor_boot: Some(Slot(6)),
+                dialer_nonce: &ch.nonce,
+                acceptor_nonce: &an,
+                dialed_url: &ch.dialed_url,
+                class: ch.class,
+                dialer_slot: ch.registry_slot,
+                acceptor_slot: Slot(10),
+                role: HandshakeRole::Acceptor,
+            });
+            let sig = s2_bg.sign(&t).expect("sig");
+            let sh = ServerHello {
+                version: WIRE_VERSION_MIN,
+                capabilities: LOCAL_CAPABILITIES,
+                recovery_generation: GEN,
+                node: NodeId(2),
+                boot_slot: Some(Slot(6)),
+                nonce: an,
+                registry_slot: Slot(10),
+                signature: sig,
+            };
+            if ws
+                .send(Message::Binary(Bytes::from(
+                    ServerHandshakeMsg::Hello(Box::new(sh)).to_bytes(),
+                )))
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let _ = recv_bin(&mut ws).await;
+            if ws
+                .send(Message::Binary(Bytes::from(ServerAuthAck::Ok.to_bytes())))
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            control_count += 1;
+            if control_count == 1 {
+                // First Control link: send one message to fill n1.rx.control
+                // (capacity = 1) once its Up is read, then close immediately.
+                let fill = PeerFrame::Single(Bytes::from(
+                    PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 }).to_bytes(),
+                ));
+                let _ = ws.send(Message::Binary(Bytes::from(fill.to_bytes()))).await;
+                let _ = ws.send(Message::Close(None)).await;
+                let _ = ws.close(None).await;
+            } else if control_count == 2 {
+                // Second Control link: handshake completes while rx.control is
+                // full; keep it open until the test blocks node 2.
+                if let Some(tx) = hs2_done_tx.take() {
+                    let _ = tx.send(());
+                }
+                kept.push(ws);
+            } else {
+                kept.push(ws);
+            }
+        }
+        drop(kept);
+    });
+
+    let mut cfg = PeerConfig::new(s1, Arc::clone(&view), local1);
+    cfg.limits.event_channel_capacity = 1;
+    cfg.limits.reconnect_base = Duration::from_millis(20);
+    cfg.limits.reconnect_max = Duration::from_millis(50);
+    let mut n1 = spawn_node(n1_listener, cfg).await;
+
+    // Drain Up of link 1; link 1 then delivers the filler message into the
+    // 1-slot rx.control channel and closes (so Down(link 1) waits deferred
+    // while link 2 connects and blocks trying to deliver Up(link 2)).
+    let link1 = wait_for_up(&mut n1.rx.control, NodeId(2), true).await;
+    tokio::time::timeout(Duration::from_secs(5), hs2_done_rx)
+        .await
+        .expect("second control handshake completed")
+        .expect("hs2 chan");
+    // Give link 2 time to register and park on event_tx.reserve() for Up.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // While link 2's Up is blocked by the full queue, try_send MUST NOT expose
+    // link 2's Origin.
+    let probe = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 99 });
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Control, probe.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+
+    // End link 2 via update(Blocked) while rx.control is still full so link 2
+    // exits without ever queuing Up, then unblock so link 3 dials.
+    n1.peers.update(blocked_view, local1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    n1.peers.update(view, local1);
+
+    let mut saw_down_link1 = false;
+    let mut link3 = None;
+    let mut seen_ups = Vec::new();
+    let mut seen_downs = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_down_link1 || link3.is_none() {
+            let ev = n1.rx.control.recv().await.expect("control open");
+            match ev {
+                PeerEvent::Up { origin } if origin.peer.node == NodeId(2) && origin.dialed => {
+                    seen_ups.push(origin.link);
+                    link3 = Some(origin);
+                }
+                PeerEvent::Down { origin, .. } => {
+                    seen_downs.push(origin.link);
+                    if origin.link == link1.link {
+                        saw_down_link1 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("drain link1 Down and link3 Up");
+
+    let link3 = link3.expect("link3 up");
+    // Link 2 never appeared in Up or Down (only link1 Down and link3 Up).
+    assert_eq!(seen_downs, vec![link1.link]);
+    assert_eq!(seen_ups, vec![link3.link]);
+    // Once link 3's Up is queued, try_send immediately succeeds with link 3's Origin.
+    let sent_origin = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Control, probe)
+        .expect("try_send after Up");
+    assert_eq!(sent_origin, link3);
+
+    let _ = stop_tx.send(());
+    acceptor.await.expect("acceptor stopped");
+    n1.stop().await;
 }

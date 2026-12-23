@@ -1908,6 +1908,11 @@ where
                 };
                 if let Some(ev) = pending_event.take() {
                     if matches!(ev, PeerEvent::Up { .. }) {
+                        // Mark announced only after owning an infallible channel
+                        // permit so try_send never exposes an Origin whose Up
+                        // was not queued, yet never returns Disconnected after
+                        // the host reads Up.
+                        state.mark_link_announced(origin.link);
                         up_sent = true;
                     }
                     permit.send(ev);
@@ -1986,11 +1991,13 @@ where
         finish_writer(outbound, handle).await;
     }
     if up_sent {
-        let down = PeerEvent::Down {
-            origin,
-            reason: reason.clone(),
-        };
-        let _ = tokio::time::timeout(state.limits.shutdown_timeout, event_tx.send(down)).await;
+        state.deliver_down(
+            origin.class,
+            PeerEvent::Down {
+                origin,
+                reason: reason.clone(),
+            },
+        );
     }
     reason
 }
