@@ -58,8 +58,8 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// earned. Past a week nothing is gained, and a time that keeps doubling
 /// would in the end not fit the clock or the wire.
 const ALLOWANCE_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// How many calls that were given up on are remembered for what they may
-/// still report. The oldest are forgotten first.
+/// How many calls that were given up on are remembered at least, for
+/// what they may still report. The oldest are forgotten first.
 const RETIRED: usize = 512;
 
 /// What the host must do for the coordinator.
@@ -91,14 +91,15 @@ struct Asked {
     link: Option<u64>,
 }
 
-// What an answer is the answer to, as far as this node remembers.
+// What an answer is the answer to.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Verification,
     // With the holder it was to copy from.
     Copy(Incarnation),
-    // A call of an earlier turn, or one forgotten since.
-    Unknown,
+    // A copy of an earlier turn, or one forgotten since: its number
+    // says that it was one, and nothing says from whom.
+    CopyFromSomebody,
 }
 
 // A call that was given up on before it was answered.
@@ -149,6 +150,9 @@ struct Recovery {
     // damaged counts whichever call brings it, and a verification that
     // ends well after all tells how long that holder's scans take.
     retired: BTreeMap<u64, Retired>,
+    // How many of them are kept: several times what can be out at once,
+    // so that calls given up on together are not forgotten together.
+    room: usize,
     // When a holder that lacks a stretch nobody is known to hold is
     // asked what it holds now. Another node may coordinate too and have
     // had it copy the stretch since: what is noted here of it is then
@@ -349,7 +353,8 @@ impl Coordinator {
                     (Some(Asked { source, .. }), _) | (None, Some(Retired { source, .. })) => {
                         source.map_or(Kind::Verification, Kind::Copy)
                     }
-                    (None, None) => Kind::Unknown,
+                    (None, None) if call.id % 2 == 1 => Kind::CopyFromSomebody,
+                    (None, None) => Kind::Verification,
                 };
                 // Three refusals are given before anything is done: the
                 // node was making another copy, had not caught up, or
@@ -367,8 +372,7 @@ impl Coordinator {
                     Kind::Copy(source) if ran => {
                         copy_over(recovery, call.to, call.range, (!well).then_some(source));
                     }
-                    // It may have been a copy, from any other member.
-                    Kind::Unknown if ran && well => {
+                    Kind::CopyFromSomebody if ran && well => {
                         copy_over(recovery, call.to, call.range, None);
                     }
                     // One that did not end well may have found the store
@@ -376,7 +380,7 @@ impl Coordinator {
                     // of its source, whoever that was. An earlier boot
                     // of that node says nothing of the store as its
                     // present boot has seen it since.
-                    Kind::Unknown if ran => {
+                    Kind::CopyFromSomebody if ran => {
                         let doubted: Vec<Incarnation> = match &recovery.basis {
                             Some((_, holders, _)) => holders
                                 .iter()
@@ -441,20 +445,15 @@ impl Coordinator {
                         };
                         let holders = holders.clone();
                         // Whose store the report is about.
-                        let about: Vec<Incarnation> = match retired {
-                            // A verification: the holder itself.
-                            Some(Retired { source: None, .. }) => vec![call.to],
-                            // A copy: the source it named, whether or not
-                            // the node that copied has booted again, or
-                            // that node's own store.
-                            Some(Retired {
-                                source: Some(source),
-                                ..
-                            }) => vec![source, call.to],
-                            // A call that is not remembered here. It may
-                            // have been a verification of the node that
-                            // answers, or a copy it made from any other.
-                            None => holders
+                        let about: Vec<Incarnation> = match kind {
+                            // The holder itself.
+                            Kind::Verification => vec![call.to],
+                            // The source it named, whether or not the
+                            // node that copied has booted again, or that
+                            // node's own store.
+                            Kind::Copy(source) => vec![source, call.to],
+                            // Any other member, or its own store.
+                            Kind::CopyFromSomebody => holders
                                 .iter()
                                 .filter(|holder| **holder == call.to || holder.node != call.to.node)
                                 .copied()
@@ -915,6 +914,7 @@ impl Coordinator {
                 None => Some(*member),
             })
             .collect();
+        recovery.room = holders.len() * stretches.len() * 4;
         // What the calls rely on. When it changes, the calls that are out
         // were made for something else and are given up.
         let relies_on = (decision.version, holders.clone());
@@ -1103,8 +1103,11 @@ impl Coordinator {
                         .unwrap_or(VERIFY_TIMEOUT),
                 };
                 self.calls += 1;
+                // The number says what the call is, so that its answer
+                // can be read when nothing else is remembered of it: a
+                // copy's is odd, a verification's even.
                 let call = RangeCall {
-                    id: self.calls,
+                    id: self.calls * 2 + u64::from(source.is_some()),
                     to: *holder,
                     key: epoch.key,
                     required_slot,
@@ -1305,7 +1308,7 @@ fn retire(recovery: &mut Recovery, asked: Asked) {
         call, source, at, ..
     } = asked;
     recovery.retired.insert(call.id, Retired { source, at });
-    while recovery.retired.len() > RETIRED {
+    while recovery.retired.len() > recovery.room.max(RETIRED) {
         recovery.retired.pop_first();
     }
 }
@@ -1677,7 +1680,7 @@ mod tests {
         // The member's store is held by a later boot of its node: that
         // boot is asked, against the decision as it stands.
         let call = RangeCall {
-            id: 1,
+            id: 2,
             to: me(),
             key: key(0, 1),
             required_slot: Slot(23),
@@ -2110,7 +2113,7 @@ mod tests {
         for old in 0..60 {
             coordinator.on_unsent(at(now), &Request::Verify(call));
             let forgotten = RangeCall {
-                id: 900 + old,
+                id: 900 + 2 * old,
                 ..calls[0]
             };
             coordinator.on_reply(at(now + 1), verified(forgotten, 23), &mut out);
@@ -2680,6 +2683,40 @@ mod tests {
     }
 
     #[test]
+    fn a_verification_nobody_remembers_that_could_not_be_made_takes_nothing_back() {
+        let (mut coordinator, calls, fresh) = two_hold_and_the_third_booted_again();
+        let mut out = Vec::new();
+        // The number of a call says that it was a verification. One
+        // that could not be ended read nothing, whatever else is
+        // forgotten of it: nobody is asked anew for it.
+        for (id, result) in [
+            (900, RangeError::Unfinished),
+            (902, RangeError::OutOfTime),
+            (904, RangeError::Io),
+        ] {
+            let forgotten = RangeCall { id, ..fresh };
+            let refused = Reply::Range(Box::new(RangeReply {
+                call: forgotten,
+                result: Err(result),
+            }));
+            coordinator.on_reply(at(5), refused, &mut out);
+        }
+        assert!(out.is_empty(), "{out:?}");
+        // An earlier boot's verification that found damage says nothing
+        // of the present one either.
+        let forgotten = RangeCall {
+            id: 906,
+            ..calls[2]
+        };
+        coordinator.on_reply(at(6), damaged(forgotten), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // The numbers of this node's own calls say what they are.
+        assert!(calls.iter().all(|call| call.id % 2 == 0), "{calls:?}");
+        let (_, _, copy) = the_third_copies_from_the_first();
+        assert_eq!(copy.call.id % 2, 1);
+    }
+
+    #[test]
     fn a_refusal_by_a_call_nobody_remembers_puts_the_other_members_in_doubt() {
         let (mut coordinator, calls, fresh) = two_hold_and_the_third_booted_again();
         let mut out = Vec::new();
@@ -2829,13 +2866,13 @@ mod tests {
         // the member answers: the next call is given twice as long,
         // however many of them come while this one is out.
         let forgotten = |id| RangeCall { id, ..calls[0] };
-        for id in [900, 901, 902] {
+        for id in [900, 902, 904] {
             coordinator.on_reply(at(now + 1), verified(forgotten(id), 23), &mut out);
         }
         assert!(proposals(&out).is_empty(), "{out:?}");
         (now, call) = next(&mut coordinator);
         assert_eq!(call.timeout_ms, 1_280_000);
-        coordinator.on_reply(at(now + 1), verified(forgotten(903), 23), &mut out);
+        coordinator.on_reply(at(now + 1), verified(forgotten(906), 23), &mut out);
         (_, call) = next(&mut coordinator);
         assert_eq!(call.timeout_ms, 2_560_000);
     }
@@ -3125,13 +3162,12 @@ mod tests {
     fn a_report_by_an_earlier_boot_is_about_the_other_members_only() {
         let (mut coordinator, calls, fresh) = two_hold_and_the_third_booted_again();
         let mut out = Vec::new();
-        // The same from the boot of the third member that is gone. If
-        // the call was a verification, it was of a store as it was
-        // before the present boot began, which says nothing now. If it
-        // was a copy, it is about one of the others, and they have not
-        // changed: those two are in doubt, the third is not.
+        // A copy of the boot of the third member that is gone reports
+        // damage. It is about one of the others, and they have not
+        // changed: those two are in doubt. The third is not: the store
+        // of the boot that is gone says nothing of the present one.
         let forgotten = RangeCall {
-            id: 900,
+            id: 901,
             ..calls[2]
         };
         coordinator.on_reply(at(5), damaged(forgotten), &mut out);
@@ -3594,6 +3630,31 @@ mod tests {
         coordinator.on_reply(at(16), verified(third, 23), &mut out);
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+    }
+
+    #[test]
+    fn calls_given_up_on_together_are_not_forgotten_together() {
+        // Every second offset is lost: two hundred and one stretches of
+        // one record each, and a call to each of three members for each.
+        let losses: Vec<LossRange> = (1..=200)
+            .map(|n| {
+                let lost = OffsetRange::new(offset(2 * n), offset(2 * n)).expect("range");
+                LossRange::bounded(lost)
+            })
+            .collect();
+        let view = handoff(3, Phase::Decided, 23, |epoch| {
+            decided(401, losses, 0)(epoch);
+            epoch.stopped = true;
+        });
+        let key = view.shards[0].epochs[0].key;
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert_eq!(verifications(&out).len(), 603, "{}", out.len());
+        // None is answered in time. All are given up on at once, and
+        // every one of them is still known when its answer comes.
+        coordinator.on_timeout(at(10_500), &mut out);
+        assert_eq!(coordinator.recoveries[&key].retired.len(), 603);
     }
 
     #[test]
