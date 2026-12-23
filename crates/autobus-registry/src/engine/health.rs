@@ -1,23 +1,22 @@
 //! What this node and others tell each other of themselves, and what a voter
 //! makes of the silence of a node.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use autobus_core::codec::Encode;
 use autobus_core::id::{Incarnation, NodeId};
 use autobus_core::peer::{LinkClass, Origin};
-use autobus_core::registry::{Command, HaltReason, Proposal, ProposalId, RegistryView};
+use autobus_core::registry::{
+    Command, HaltReason, Proposal, ProposalId, RegistryEvent, RegistryView,
+};
 use autobus_core::wire::{Digest, Health, RegistryMessage};
 
 use super::{Barrier, Engine, Submission};
+use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
 use crate::state::SCHEMA_VERSION;
-
-/// How many digests of another node are looked at. None keeps more.
-const DIGESTS: usize = 4;
 
 /// The part of an engine that deals with how the nodes are.
 #[derive(Default)]
@@ -31,8 +30,7 @@ pub(super) struct Contact {
     owed: Vec<Owed>,
     /// The round to send with this turn.
     round: Option<u64>,
-    /// What every node said last about its state.
-    digests: BTreeMap<NodeId, Vec<Digest>>,
+    digests: Digests,
 }
 
 /// The answer to a heartbeat or a probe.
@@ -62,6 +60,7 @@ impl<F: Files> Engine<F> {
         &mut self,
         origin: Origin,
         message: &RegistryMessage,
+        events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         let (RegistryMessage::Heartbeat(health)
         | RegistryMessage::HeartbeatSeen(health)
@@ -93,15 +92,23 @@ impl<F: Files> Engine<F> {
             RegistryMessage::ProbeSeen(_) => liveness.answered(now, health, next),
             _ => {}
         }
-        let digests = health.digests.iter().copied().take(DIGESTS).collect();
-        self.contact.digests.insert(health.from.node, digests);
-        if self.is_outvoted(&view) {
+        let node = health.from.node;
+        let own: Vec<_> = self.own_digests().collect();
+        let digests = &mut self.contact.digests;
+        digests.report(node, &health.digests);
+        let pairs = digests.news(&own, node).into_iter();
+        events.extend(pairs.map(|(own, theirs)| RegistryEvent::DigestDiffers {
+            node,
+            own,
+            theirs,
+        }));
+        if digests.is_outvoted(&own, &voters(&view)) {
             return Err(HaltReason::DigestMismatch);
         }
         Ok(())
     }
 
-    fn digests(&self) -> impl Iterator<Item = Digest> + '_ {
+    fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
         let generation = self.registry.view().and_then(|v| v.active_generation());
         let digests = self.registry.digests();
         digests.filter_map(move |digest| {
@@ -111,28 +118,6 @@ impl<F: Files> Engine<F> {
                 schema: SCHEMA_VERSION,
                 sha256: digest.sha256,
             })
-        })
-    }
-
-    /// Whether so many voters got to another state in the same slot that
-    /// this node is taken for the damaged one. One or two voters have no
-    /// majority against a single node, so there any difference counts.
-    fn is_outvoted(&self, view: &RegistryView) -> bool {
-        let voters = &view.cluster.voters;
-        let reported: Vec<_> = self
-            .contact
-            .digests
-            .iter()
-            .filter(|(id, _)| {
-                let node = view.nodes.get(id);
-                node.is_some_and(|node| voters.contains(&node.replica))
-            })
-            .map(|(_, digests)| digests)
-            .collect();
-        self.digests().any(|own| {
-            let differs = |digests: &&&Vec<Digest>| digests.iter().any(|d| differ(&own, d));
-            let against = reported.iter().filter(differs).count();
-            2 * against > voters.len() || voters.len() <= 2 && against > 0
         })
     }
 
@@ -193,7 +178,7 @@ impl<F: Files> Engine<F> {
         let (Some(from), Some(view)) = (self.incarnation(), self.registry.view()) else {
             return;
         };
-        let digests: Vec<_> = self.digests().collect();
+        let digests: Vec<_> = self.own_digests().collect();
         let health = |round| Health {
             from,
             round,
@@ -208,10 +193,8 @@ impl<F: Files> Engine<F> {
             return;
         };
         let send = |to, message| self.outbox.send(to, LinkClass::Control, message);
-        for (id, node) in view.nodes.iter() {
-            if *id != from.node && view.cluster.voters.contains(&node.replica) {
-                send(*id, RegistryMessage::Heartbeat(health(round)));
-            }
+        for id in voters(&view).into_iter().filter(|id| *id != from.node) {
+            send(id, RegistryMessage::Heartbeat(health(round)));
         }
         for id in self.contact.liveness.probed() {
             send(id, RegistryMessage::Probe(health(round)));
@@ -219,8 +202,8 @@ impl<F: Files> Engine<F> {
     }
 }
 
-/// Whether two nodes got to different states where they must not.
-fn differ(own: &Digest, other: &Digest) -> bool {
-    let key = |digest: &Digest| (digest.generation, digest.through, digest.schema);
-    key(own) == key(other) && own.sha256 != other.sha256
+fn voters(view: &RegistryView) -> Vec<NodeId> {
+    let nodes = view.nodes.iter();
+    let voters = nodes.filter(|(_, node)| view.cluster.voters.contains(&node.replica));
+    voters.map(|(id, _)| *id).collect()
 }

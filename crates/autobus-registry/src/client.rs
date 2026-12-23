@@ -564,6 +564,11 @@ impl<F: Files> Worker<F> {
         self.engine.registry()
     }
 
+    #[cfg(test)]
+    pub fn edit(&mut self, change: impl FnOnce(&mut crate::state::State)) {
+        self.engine.edit(change);
+    }
+
     /// When it has to take a turn if nothing arrives.
     pub fn deadline(&self) -> Option<MonoTime> {
         self.deadline

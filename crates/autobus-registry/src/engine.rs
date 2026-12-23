@@ -693,7 +693,10 @@ impl<F: Files> Engine<F> {
                     *event = RegistryEvent::Unknown { request: *request };
                     true
                 }
-                RegistryEvent::Unknown { .. } | RegistryEvent::Refused { .. } => true,
+                // The last one is why it stops, if that is why.
+                RegistryEvent::Unknown { .. }
+                | RegistryEvent::Refused { .. }
+                | RegistryEvent::DigestDiffers { .. } => true,
                 _ => false,
             });
             // Whatever left this engine may be decided without it.

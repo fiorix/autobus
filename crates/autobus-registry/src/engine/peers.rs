@@ -68,7 +68,7 @@ impl<F: Files> Engine<F> {
                 RegistryMessage::Heartbeat(_)
                 | RegistryMessage::HeartbeatSeen(_)
                 | RegistryMessage::Probe(_)
-                | RegistryMessage::ProbeSeen(_) => self.hear(origin, &message)?,
+                | RegistryMessage::ProbeSeen(_) => self.hear(origin, &message, events)?,
                 RegistryMessage::Consensus(_) => {}
             }
         }

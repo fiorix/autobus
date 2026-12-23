@@ -96,7 +96,7 @@ impl Watched {
 
     fn spoke(&mut self, health: &Health, next: Slot) {
         self.applied = health.applied;
-        self.behind = next.0.saturating_sub(health.applied.0 + 1);
+        self.behind = next.0.saturating_sub(health.applied.0.saturating_add(1));
     }
 }
 

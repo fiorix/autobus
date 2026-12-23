@@ -587,6 +587,12 @@ impl Network {
         process.worker.registry()
     }
 
+    /// Changes the state of `node` behind the back of the log.
+    pub(crate) fn edit(&mut self, node: NodeId, change: impl FnOnce(&mut crate::state::State)) {
+        let host = self.nodes.get_mut(&node).expect("a node");
+        host.process.as_mut().expect("running").worker.edit(change);
+    }
+
     /// How many slots were decided. Every process that applied one of them
     /// or read it back held the same in it and got to the same state.
     pub(crate) fn decided(&self) -> usize {

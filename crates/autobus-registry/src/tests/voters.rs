@@ -1244,7 +1244,7 @@ fn a_change_survives_a_power_cut_at_every_moment() {
                 None => {}
             }
             let voted = change_in(&engine).is_some();
-            assert!(engine.pass(30 * SECOND));
+            assert!(engine.pass(4 * SECOND));
             let change = change_in(&engine);
             assert_eq!(change.is_some(), voted, "operation {fail_at}, {what}");
             if let Some(change) = change {

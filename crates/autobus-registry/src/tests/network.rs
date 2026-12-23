@@ -761,7 +761,7 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
         network.restart(node).expect("opens");
         network.boot(node, nonce);
     }
-    network.pass(LONG);
+    network.pass(Duration::from_secs(4));
     network.level();
     let view = network.view(first);
     for (id, node) in view.nodes.iter() {
