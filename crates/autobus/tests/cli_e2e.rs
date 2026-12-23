@@ -282,9 +282,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
     assert_eq!(denied.status.code(), Some(4));
 
     // Exit 3: retryable error exhausts --retry-timeout.
-    for _ in 0..8 {
-        backend.script_publish(Err(PublishError::RecoveryInProgress));
-    }
+    backend.set_sticky_publish_error(Some(PublishError::RecoveryInProgress));
     let retry_fail = run_cli(
         &[
             "--server",
@@ -304,9 +302,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
     backend.clear_scripts();
 
     // Exit 5: ambiguous outcome on uncertain publish prints Nats-Msg-Id on stderr.
-    backend.script_publish(Err(PublishError::UnknownOutcome));
-    backend.script_publish(Err(PublishError::UnknownOutcome));
-    backend.script_publish(Err(PublishError::UnknownOutcome));
+    backend.set_sticky_publish_error(Some(PublishError::UnknownOutcome));
     let ambig = run_cli(
         &[
             "--server",
@@ -319,7 +315,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "--id",
             "ambig-42",
             "--retry-timeout",
-            "80ms",
+            "120ms",
         ],
         None,
     )
@@ -839,7 +835,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     assert_eq!(j["duplicate"], true);
     assert_eq!(backend.record_count("orders"), 1);
 
-    backend.script_accept_then_delay(Duration::from_millis(350));
+    backend.script_accept_then_delay(Duration::from_secs(2));
     let retried_timeout = run_cli(
         &[
             "--server",
@@ -847,7 +843,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "100ms",
+            "300ms",
             "--json",
             "pub",
             "orders",
@@ -869,10 +865,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     assert_eq!(backend.record_count("orders"), 2);
 
     // 3. No-ID publish timing out exits 5 immediately without retrying.
-    backend.script_publish_delayed(
-        Err(PublishError::ShardUnavailable),
-        Duration::from_millis(400),
-    );
+    backend.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(2));
     let no_id_to = run_cli(
         &[
             "--server",
@@ -880,7 +873,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "100ms",
+            "300ms",
             "pub",
             "orders",
             "no-id-msg",
@@ -901,8 +894,8 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             let _ = stop_rx.recv_timeout(Duration::from_secs(5));
         }
     });
-    backend.set_dedup_window_ms(250);
-    backend.script_accept_then_delay(Duration::from_millis(400));
+    backend.set_dedup_window_ms(600);
+    backend.script_accept_then_delay(Duration::from_secs(2));
     let servers_arg = format!("{url},ws://{stalled_addr}");
     let past_window = run_cli(
         &[
@@ -911,7 +904,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "100ms",
+            "300ms",
             "pub",
             "winq",
             "once",
@@ -973,8 +966,18 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     let status = child.wait().expect("wait");
     assert_eq!(status.code(), Some(0));
 
-    // 6. --concurrency > 1 preserves completed sibling acks when one line fails.
-    backend.script_publish_delayed(Err(PublishError::UnknownOutcome), Duration::from_millis(5));
+    // 6. --concurrency > 1 preserves completed and in-flight sibling acks when
+    //    one line fails ambiguously. Script "b" to fail uncertain then observe
+    //    GenerationChanged (immediate exit 5 regardless of clock), while "c"
+    //    stays in flight until "b" hits its terminal error.
+    backend.script_publish_for_payload(b"b", PublishError::UnknownOutcome);
+    backend.script_publish_for_payload(
+        b"b",
+        PublishError::GenerationChanged {
+            active: GenerationId([0xee; 16]),
+        },
+    );
+    backend.hold_payload_until_scripts_done(b"c");
     let conc_out = run_cli(
         &[
             "--server",
@@ -987,23 +990,30 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--concurrency",
             "4",
             "--retry-timeout",
-            "40ms",
+            "5s",
         ],
         Some(b"a\nb\nc\nd\n"),
     )
     .await;
-    // Every successful sibling ack must be printed before returning exit 5.
-    assert_eq!(conc_out.status.code(), Some(5));
+    backend.clear_scripts();
+    // Every successful sibling ack (a, c, d) must be printed before returning exit 5.
+    assert_eq!(
+        conc_out.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&conc_out.stderr)
+    );
     assert!(
         String::from_utf8_lossy(&conc_out.stderr).contains("Nats-Msg-Id="),
         "stderr={}",
         String::from_utf8_lossy(&conc_out.stderr)
     );
     let printed = String::from_utf8_lossy(&conc_out.stdout).lines().count();
-    assert!(
-        printed >= 3,
-        "expected >=3 sibling acks printed, got {printed}"
+    assert_eq!(
+        printed, 3,
+        "expected all 3 sibling acks printed, got {printed}"
     );
+    assert_eq!(backend.record_count("concq"), 3);
 
     handle.shutdown();
     task.await.expect("stopped");
@@ -1216,10 +1226,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
 
     // 1. Publish timeout on node 1 rotates to node 2 and succeeds while -v emits
     //    PUB.INFO and retry diagnostics.
-    b1.script_publish_delayed(
-        Err(PublishError::ShardUnavailable),
-        Duration::from_millis(500),
-    );
+    b1.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(2));
     let fo_timeout = run_cli(
         &[
             "--server",
@@ -1227,7 +1234,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--key",
             &key,
             "--timeout",
-            "120ms",
+            "300ms",
             "-v",
             "pub",
             "foq",
@@ -1254,9 +1261,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
     // 2. Persistent retryable 503 on node 1 rotates to node 2 for both pub
     //    and read.
     b1.clear_scripts();
-    for _ in 0..6 {
-        b1.script_publish(Err(PublishError::ShardUnavailable));
-    }
+    b1.set_sticky_publish_error(Some(PublishError::ShardUnavailable));
     let fo_pub_503 = run_cli(
         &[
             "--server",
@@ -1282,9 +1287,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
     );
     assert_eq!(b2.record_count("foq"), 2);
 
-    for _ in 0..6 {
-        b1.script_read(Err(ReadError::Unavailable));
-    }
+    b1.set_sticky_read_error(Some(ReadError::Unavailable));
     let fo_read_503 = run_cli(
         &[
             "--server",

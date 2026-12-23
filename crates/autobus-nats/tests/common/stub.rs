@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +51,10 @@ struct StubState {
     publish_scripts: VecDeque<ScriptedPublish>,
     publish_info_scripts: VecDeque<Result<PublishInfo, PublishError>>,
     read_scripts: VecDeque<Result<ReadBatch, ReadError>>,
+    sticky_publish_err: Option<PublishError>,
+    sticky_read_err: Option<ReadError>,
+    payload_publish_scripts: HashMap<Bytes, VecDeque<PublishError>>,
+    payload_hold_until_scripts_done: HashSet<Bytes>,
     next_timestamp_ms: u64,
 }
 
@@ -63,6 +67,7 @@ pub struct StubBackend {
     state: Mutex<StubState>,
     notify: Notify,
     read_waiting: Notify,
+    script_notify: Notify,
     read_wait_count: AtomicUsize,
     publish_delay: Mutex<Duration>,
     accept_then_err: Mutex<VecDeque<PublishError>>,
@@ -101,10 +106,15 @@ impl StubBackend {
                 publish_scripts: VecDeque::new(),
                 publish_info_scripts: VecDeque::new(),
                 read_scripts: VecDeque::new(),
+                sticky_publish_err: None,
+                sticky_read_err: None,
+                payload_publish_scripts: HashMap::new(),
+                payload_hold_until_scripts_done: HashSet::new(),
                 next_timestamp_ms: now_ms,
             }),
             notify: Notify::new(),
             read_waiting: Notify::new(),
+            script_notify: Notify::new(),
             read_wait_count: AtomicUsize::new(0),
             publish_delay: Mutex::new(Duration::ZERO),
             accept_then_err: Mutex::new(VecDeque::new()),
@@ -324,11 +334,48 @@ impl StubBackend {
             .push_back(result);
     }
 
+    pub fn set_sticky_publish_error(&self, err: Option<PublishError>) {
+        self.state.lock().expect("stub lock").sticky_publish_err = err;
+    }
+
+    pub fn set_sticky_read_error(&self, err: Option<ReadError>) {
+        self.state.lock().expect("stub lock").sticky_read_err = err;
+    }
+
+    /// Scripts an error specifically for publishes whose payload equals
+    /// `payload`, consumed in FIFO order for that payload.
+    pub fn script_publish_for_payload(&self, payload: &[u8], err: PublishError) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .payload_publish_scripts
+            .entry(Bytes::copy_from_slice(payload))
+            .or_default()
+            .push_back(err);
+    }
+
+    /// Holds publishes whose payload equals `payload` until every
+    /// `payload_publish_scripts` entry has been consumed, keeping the publish
+    /// in flight across sibling failures without clock races.
+    pub fn hold_payload_until_scripts_done(&self, payload: &[u8]) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .payload_hold_until_scripts_done
+            .insert(Bytes::copy_from_slice(payload));
+    }
+
     pub fn clear_scripts(&self) {
         let mut s = self.state.lock().expect("stub lock");
         s.publish_scripts.clear();
         s.publish_info_scripts.clear();
         s.read_scripts.clear();
+        s.sticky_publish_err = None;
+        s.sticky_read_err = None;
+        s.payload_publish_scripts.clear();
+        s.payload_hold_until_scripts_done.clear();
+        drop(s);
+        self.script_notify.notify_waiters();
         self.accept_then_err
             .lock()
             .expect("accept_then_err lock")
@@ -364,6 +411,9 @@ impl StubBackend {
 
     fn try_read_once(&self, request: &ReadRequest) -> Result<Option<ReadBatch>, ReadError> {
         let mut s = self.state.lock().expect("stub lock");
+        if let Some(sticky) = s.sticky_read_err {
+            return Err(sticky);
+        }
         if let Some(scripted) = s.read_scripts.pop_front() {
             return scripted.map(Some);
         }
@@ -515,6 +565,48 @@ impl Backend for StubBackend {
     }
 
     async fn publish(&self, publish: Publish) -> Result<PublishAck, PublishError> {
+        let (sticky_err, payload_err, notify_scripts, hold_for_scripts) = {
+            let mut s = self.state.lock().expect("stub lock");
+            let sticky = s.sticky_publish_err;
+            let mut p_err = None;
+            if let Some(q) = s.payload_publish_scripts.get_mut(&publish.payload) {
+                p_err = q.pop_front();
+                if q.is_empty() {
+                    s.payload_publish_scripts.remove(&publish.payload);
+                }
+            }
+            let all_done = p_err.is_some() && s.payload_publish_scripts.is_empty();
+            let hold = s.payload_hold_until_scripts_done.contains(&publish.payload);
+            (sticky, p_err, all_done, hold)
+        };
+        if notify_scripts {
+            self.script_notify.notify_waiters();
+        }
+        if let Some(err) = sticky_err {
+            return Err(err);
+        }
+        if let Some(err) = payload_err {
+            return Err(err);
+        }
+        if hold_for_scripts {
+            loop {
+                let notified = self.script_notify.notified();
+                let remaining = !self
+                    .state
+                    .lock()
+                    .expect("stub lock")
+                    .payload_publish_scripts
+                    .is_empty();
+                if !remaining {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            }
+            // Brief yield so the failing sibling completes its own reply path
+            // before this in-flight sibling returns its ack.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
         let scripted = self
             .state
             .lock()
