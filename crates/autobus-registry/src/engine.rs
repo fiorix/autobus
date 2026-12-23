@@ -1,15 +1,15 @@
 //! Joins consensus, the log and the state machine, on whatever thread may
 //! block on a sync.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{
-    Bootstrap, Changed, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryEvent,
-    Rejected, RequestId, SubmitError,
+    Bootstrap, Changed, Command, Genesis, HaltReason, NodeState, Proposal, ProposalId,
+    RegistryEvent, Rejected, RequestId, SubmitError, VoterChange,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
@@ -17,6 +17,7 @@ use bytes::Bytes;
 use quepaxa::{Action, Entry, Error, Frame, Input, Outbound, PersistId, Replica, Timestamp};
 use sha2::{Digest, Sha256};
 
+use crate::admission::Admitted;
 use crate::consensus::{
     Checkpoint, config, fits_links, link_class, max_payload, member, mono_time, timestamp,
 };
@@ -336,50 +337,111 @@ impl<F: Files> Engine<F> {
     }
 
     /// Creates the registry of a node that was admitted and never ran.
-    pub fn join(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
-        let registry = restore(&snapshot.state)?;
-        let view = registry
-            .view()
-            .ok_or(OpenError::Corrupt("the snapshot is empty"))?;
-        let node = view.nodes.values().find(|n| n.replica == seat.replica);
-        let node = node.ok_or(OpenError::Corrupt("the snapshot does not hold this node"))?;
-        // What it promised to others or was granted by them would be
-        // forgotten here.
-        if node.boot.is_some() || view.cluster.voters.contains(&seat.replica) {
-            return Err(OpenError::Corrupt("this node has a registry elsewhere"));
-        }
-        Self::adopt(files, seat, snapshot.state, snapshot.core)
-    }
-
-    /// Creates a registry from the snapshot of another replica, with the
-    /// core state after the same slot.
-    pub fn adopt(files: F, seat: Seat, state: Bytes, core: Bytes) -> Result<Self, OpenError> {
-        check_limits(&seat.genesis)?;
-        let registry = restore(&state)?;
-        let applied = registry
-            .applied()
-            .ok_or(OpenError::Corrupt("the snapshot is empty"))?;
-        let log = Log::create(files)?;
-        let follow = follow_interval(&registry);
-        let mut engine = Self::start(seat, registry, log, follow)?;
-        engine.replacement = Some(Snapshot {
-            through: applied,
-            state,
-            core: core.clone(),
-        });
-        engine
-            .call(|replica, now| replica.install_snapshot(now, quepaxa::Slot(applied.0), core))
-            .map_err(|_| {
-                OpenError::Corrupt("the snapshot belongs to another cluster or generation")
-            })?;
+    pub fn join(
+        files: F,
+        admitted: Admitted,
+        seed: [u8; 32],
+        snapshot: Snapshot,
+    ) -> Result<Self, OpenError> {
+        let genesis = admitted.genesis.clone();
+        let seat = Seat::new(genesis, admitted.replica, seed, Box::new(()));
+        let mut engine = Self::receive(files, seat, snapshot)?;
+        engine.check_admitted(&admitted).map_err(OpenError::Unfit)?;
         engine.advance(&mut Vec::new()).map_err(Failure::refuses)?;
         Ok(engine)
     }
 
-    /// Opens a registry and applies what its log holds. A voter that needs
-    /// no other, now or soon, also applies whatever else was decided. Any other registry
-    /// can be behind what it showed before it stopped, until its first
-    /// barrier completes.
+    /// Creates a registry from the snapshot of another replica, whoever that
+    /// was taken for.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn adopt(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
+        let mut engine = Self::receive(files, seat, snapshot)?;
+        engine.advance(&mut Vec::new()).map_err(Failure::refuses)?;
+        Ok(engine)
+    }
+
+    /// Starts from the snapshot of another replica. Nothing is written until
+    /// the engine is told to go on.
+    fn receive(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
+        if !fits_links(&seat.genesis) {
+            return Err(OpenError::Unfit(TOO_LARGE));
+        }
+        let registry = Registry::from_snapshot(&snapshot.state).map_err(|error| match error {
+            SnapshotError::Unsupported { needed } => OpenError::Unsupported { needed },
+            _ => OpenError::Unfit("the state does not decode"),
+        })?;
+        let through = snapshot.through;
+        if registry.applied() != Some(through) {
+            return Err(OpenError::Unfit("the state ends at another slot"));
+        }
+        let log = Log::create(files)?;
+        let follow = follow_interval(&registry);
+        let mut engine = Self::start(seat, registry, log, follow)?;
+        let core = snapshot.core.clone();
+        engine.replacement = Some(snapshot);
+        engine
+            .call(|replica, now| replica.install_snapshot(now, quepaxa::Slot(through.0), core))
+            .map_err(|_| {
+                OpenError::Unfit("the consensus state is of another slot or generation")
+            })?;
+        Ok(engine)
+    }
+
+    /// Compares what was just adopted with what the node knows of itself.
+    fn check_admitted(&self, admitted: &Admitted) -> Result<(), &'static str> {
+        let ensure = |ok: bool, what| if ok { Ok(()) } else { Err(what) };
+        let view = self.registry.view().ok_or("the state is empty")?;
+        let cluster = &view.cluster;
+        ensure(
+            cluster.cluster_id == admitted.cluster,
+            "it is of another cluster",
+        )?;
+        ensure(
+            view.active_generation() == Some(admitted.genesis.generation),
+            "it is of another generation",
+        )?;
+        ensure(
+            self.registry.applied() >= Some(admitted.through),
+            "it is older than the admission",
+        )?;
+        let node = view.nodes.get(&admitted.node);
+        let node = node.ok_or("it does not hold this node")?;
+        ensure(node.key == admitted.key, "the node has another key")?;
+        ensure(
+            node.replica == admitted.replica,
+            "the node has another replica",
+        )?;
+        ensure(
+            node.state == NodeState::Active,
+            "the node may not take part",
+        )?;
+        // What it promised to others or was granted by them would be
+        // forgotten here.
+        ensure(node.boot.is_none(), "the node has run before")?;
+        let next = self.registry.next_slot();
+        let change = cluster.change.as_ref();
+        let is_due = |change: &&VoterChange| change.effective.is_some_and(|from| from <= next);
+        let voters = change
+            .filter(is_due)
+            .map_or(&cluster.voters, |change| &change.voters);
+        let elected = change.is_some_and(|change| change.voters.contains(&admitted.replica));
+        ensure(
+            !elected && !voters.contains(&admitted.replica),
+            "the node votes",
+        )?;
+        // Whoever decides the next slot is all that both parts tell.
+        let expected: BTreeSet<_> = voters.iter().map(|voter| member(*voter)).collect();
+        let members: BTreeSet<_> = self.replica.members().iter().map(|m| m.id).collect();
+        ensure(
+            members == expected,
+            "the consensus state is of another registry",
+        )
+    }
+
+    /// Opens a registry and applies what its log holds, which is at least
+    /// what it reported before it stopped. A voter that needs no other, now
+    /// or soon, also applies whatever else was decided. Any other registry
+    /// can be behind the others until its first barrier completes.
     pub fn open(files: F, seat: Seat) -> Result<Self, OpenError> {
         check_limits(&seat.genesis)?;
         let garbled = |_| OpenError::Corrupt("the log does not decode");
@@ -589,9 +651,12 @@ impl<F: Files> Engine<F> {
         }
     }
 
-    /// Carries out everything queued and whatever is due at `now`. After an
-    /// error the engine must not be used again, and every request it was
-    /// given has been answered.
+    /// Carries out everything queued and whatever is due at `now`. Whatever
+    /// it reports is durable here.
+    ///
+    /// After an error the engine must not be used again, and every request
+    /// it was given has been answered. Slots that applied in that turn are
+    /// not reported, because the next process may have to learn them again.
     pub fn run(
         &mut self,
         now: MonoTime,
@@ -599,6 +664,15 @@ impl<F: Files> Engine<F> {
     ) -> Result<(), HaltReason> {
         self.now = self.now.max(now);
         self.take_turn(events).map_err(|failure| {
+            events.retain_mut(|event| match event {
+                RegistryEvent::Completed { request, .. }
+                | RegistryEvent::Barrier { request, .. } => {
+                    *event = RegistryEvent::Unknown { request: *request };
+                    true
+                }
+                RegistryEvent::Unknown { .. } | RegistryEvent::Refused { .. } => true,
+                _ => false,
+            });
             // Whatever left this engine may be decided without it.
             let open = std::mem::take(&mut self.open).into_values();
             let barriers = std::mem::take(&mut self.barriers).into_values();
@@ -1059,13 +1133,13 @@ fn group(error: Error) -> OpenError {
     })
 }
 
+const TOO_LARGE: &str = "a consensus message would exceed a link";
+
 fn check_limits(genesis: &Genesis) -> Result<(), OpenError> {
     if fits_links(genesis) {
         Ok(())
     } else {
-        Err(OpenError::Corrupt(
-            "a consensus message would exceed a link",
-        ))
+        Err(OpenError::Corrupt(TOO_LARGE))
     }
 }
 

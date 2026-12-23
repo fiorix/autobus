@@ -2138,7 +2138,7 @@ mod hosts {
             by,
             token: autobus_core::id::TokenId([7; 16]),
             secret_sha256: [3; 32],
-            ttl_ms: 60_000,
+            expires_ms: u64::MAX,
             uses: 1,
             roles: Roles::STORAGE,
         }
@@ -2180,7 +2180,7 @@ mod hosts {
                 roles: Roles::STORAGE,
             };
             assert!(matches!(
-                handle.admit(NodeKey([2; 32]), asks, 1).await,
+                handle.admit(NodeKey([2; 32]), asks, [3; 32], 1).await,
                 Ok(Ok(Applied::Admit { .. }))
             ));
             // A node that was told to stop answers neither.

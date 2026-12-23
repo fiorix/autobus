@@ -18,7 +18,7 @@ use autobus_core::ingress::{
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
-use autobus_core::registry::{Applied, Command, Outcome, RegistryView};
+use autobus_core::registry::{Applied, Command, Outcome, RegistryView, Rejected, TokenView};
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
 use bytes::Bytes;
@@ -374,6 +374,10 @@ impl StubBackend {
 
     pub fn set_registry_view(&self, view: Option<Arc<RegistryView>>) {
         self.state.lock().expect("stub lock").registry_view = view;
+    }
+
+    pub fn registry_view_snapshot(&self) -> Option<Arc<RegistryView>> {
+        self.state.lock().expect("stub lock").registry_view.clone()
     }
 
     pub fn script_admin(&self, result: Result<Outcome, AdminError>) {
@@ -796,7 +800,44 @@ impl Backend for StubBackend {
             return scripted;
         }
         match command {
-            Command::TokenCreate { .. } => Ok(Ok(Applied::TokenCreate)),
+            Command::TokenCreate {
+                token,
+                secret_sha256,
+                expires_ms,
+                uses,
+                roles,
+                ..
+            } => {
+                if let Some(ref mut view_arc) = s.registry_view {
+                    if let Some(existing) = view_arc.tokens.get(&token) {
+                        if existing.secret_sha256 == secret_sha256
+                            && existing.expires_ms == expires_ms
+                            && existing.roles == roles
+                        {
+                            return Ok(Ok(Applied::TokenCreate));
+                        }
+                        return Ok(Err(Rejected::Invalid));
+                    }
+                    if uses == 0 {
+                        return Ok(Err(Rejected::Invalid));
+                    }
+                    if expires_ms <= view_arc.time_ms {
+                        return Ok(Err(Rejected::TokenRefused));
+                    }
+                    let view = Arc::make_mut(view_arc);
+                    let tokens = Arc::make_mut(&mut view.tokens);
+                    tokens.insert(
+                        token,
+                        TokenView {
+                            secret_sha256,
+                            expires_ms,
+                            uses_left: uses,
+                            roles,
+                        },
+                    );
+                }
+                Ok(Ok(Applied::TokenCreate))
+            }
             Command::Promote { expect, nodes, .. } => {
                 let mut voters = expect;
                 if let Some(ref view) = s.registry_view {

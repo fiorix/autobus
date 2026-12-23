@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use autobus_core::registry::{RegistryEvent, VoterChange};
 
-use super::admission::{admit, decide, token};
+use super::admission::{admit, decide, second, token};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
 use super::*;
-use crate::Weather;
 use crate::engine::Engine;
 use crate::testing::disk::{Memory, aftermaths};
 use crate::voters::Decided;
+use crate::{Admitted, Weather};
 
 const SECOND: Duration = Duration::from_secs(1);
 const FIRST: NodeId = NodeId(1);
@@ -360,7 +360,7 @@ fn lone_voter() -> (Memory, Rig) {
     let command = rig.boot_command(1);
     run(&mut rig, None, command);
     let first = Some(rig.incarnation(1));
-    run(&mut rig, first, token(60_000, 2, Roles::ALL));
+    run(&mut rig, first, token(60_000, 3, Roles::ALL));
     for node in [2, 3] {
         run(&mut rig, first, admit(node, Roles::ALL));
         let command = rig.boot_command(u64::from(node));
@@ -440,6 +440,34 @@ fn a_change_waits_for_a_node_that_went_down() {
     let from = change.effective.expect("decided");
     assert!(from > decided);
     assert_eq!(engine.registry().next_slot(), from, "the others decide it");
+}
+
+#[test]
+fn a_node_can_join_right_before_new_voters_count() {
+    let (memory, rig) = lone_voter();
+    let mut engine = Engine::open(memory, seat(2)).expect("opens");
+    let commands = [admit(4, Roles::ALL), promote(&[1], &[2, 3])];
+    for (seq, command) in (20..).zip(commands) {
+        let proposal = Proposal {
+            version: 1,
+            id: ProposalId { seq, ..ID },
+            from: Some(rig.incarnation(1)),
+            commands: vec![command],
+        };
+        decide_later(&mut engine, &proposal);
+    }
+    assert!(alone_for(&mut engine, SECOND));
+    let change = change_in(&engine).expect("still to come");
+    let next = engine.registry().next_slot();
+    assert_eq!(change.effective, Some(next));
+    let admitted = Admitted {
+        key: NodeKey([4; 32]),
+        node: NodeId(4),
+        replica: ReplicaId(4),
+        ..second()
+    };
+    let joined = Engine::join(Memory::default(), admitted, [4; 32], engine.export());
+    assert_eq!(joined.expect("joins").registry().next_slot(), next);
 }
 
 fn decide_later(engine: &mut Engine<Memory>, proposal: &Proposal) {

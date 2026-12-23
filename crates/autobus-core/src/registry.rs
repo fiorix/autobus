@@ -585,7 +585,10 @@ pub enum Command {
         reason: String,
     },
     /// Creates a join token. Repeated with the same fields it changes
-    /// nothing.
+    /// nothing, for as long as the token exists, used up or not. Once
+    /// registry time has reached `expires_ms` the command creates nothing
+    /// and is refused, so a copy that arrives late never gives a token a
+    /// second life with all its uses.
     TokenCreate {
         /// The admin who asks.
         by: ClientKey,
@@ -595,9 +598,11 @@ pub enum Command {
         /// cluster id, the token id and the 32 bytes of the secret. The
         /// secret itself never enters the registry.
         secret_sha256: [u8; 32],
-        /// How long the token admits, in registry time from the slot that
-        /// applies this command.
-        ttl_ms: u64,
+        /// The registry time at which the token stops admitting. Whoever
+        /// issues the command fixes it once, from the registry time a
+        /// node reports plus the lifetime wanted, and repeats it
+        /// unchanged.
+        expires_ms: u64,
         /// How many nodes it admits.
         uses: u32,
         /// The roles a node may ask for with it.
@@ -611,6 +616,12 @@ pub enum Command {
     Admit {
         /// The token the node presented.
         token: TokenId,
+        /// The hash of the secret the seed checked, as
+        /// [`Command::TokenCreate`] defines it. A new key is admitted
+        /// only against a token that holds this hash, so an admission
+        /// never spends a token that was created later under the same
+        /// name. The secret itself never enters the registry.
+        secret_sha256: [u8; 32],
         /// The node's public key.
         key: NodeKey,
         /// The URL the node advertises.
@@ -696,8 +707,8 @@ codec_enum!(Command {
         accept_loss,
         reason
     },
-    12 => TokenCreate { by, token, secret_sha256, ttl_ms, uses, roles },
-    13 => Admit { token, key, url, zone, roles, weight },
+    12 => TokenCreate { by, token, secret_sha256, expires_ms, uses, roles },
+    13 => Admit { token, secret_sha256, key, url, zone, roles, weight },
     14 => Suspect { target, seq, failed },
     15 => Unsuspect { target, seq },
     16 => Promote { by, expect, nodes },
@@ -957,8 +968,9 @@ pub enum Rejected {
         /// The end the registry derives now.
         end: Offset,
     },
-    /// The token is unknown, expired or used up, or it does not allow the
-    /// roles asked for.
+    /// The token is unknown, expired or used up, it holds another secret
+    /// than the one the seed checked, or it does not allow the roles asked
+    /// for. Also the answer to a creation at or after its own expiry.
     TokenRefused,
     /// A change of the voters is recorded and not yet in effect. Changes
     /// never overlap.
@@ -1668,12 +1680,13 @@ mod tests {
                 by: ClientKey([0x44; 32]),
                 token: TokenId([0x77; 16]),
                 secret_sha256: [0x88; 32],
-                ttl_ms: 3_600_000,
+                expires_ms: 1_800_003_600_000,
                 uses: 2,
                 roles: Roles::ALL,
             },
             Command::Admit {
                 token: TokenId([0x77; 16]),
+                secret_sha256: [0x88; 32],
                 key: NodeKey([0x99; 32]),
                 url: "wss://n2.example.com".to_owned(),
                 zone: Some("b".to_owned()),

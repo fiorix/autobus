@@ -16,6 +16,7 @@ use autobus_core::id::{ClusterId, NodeKey};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
+use autobus_core::time::MonoTime;
 use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest, RegistryMessage};
 use autobus_nats::peer::{PeerEvent, PeerHandle, PeerReceivers};
 use autobus_registry::{Inbox, Outbox, token_hash};
@@ -166,6 +167,10 @@ impl Desk {
         let Ok(view) = self.handle.registry().await else {
             return refused(JoinRefusal::Retry);
         };
+        // The registry admits a new key only against a token that holds
+        // this hash, so the admission cannot spend a token that was made
+        // later under the same name.
+        let hash = token_hash(self.cluster, request.token, &request.secret);
         match view.nodes.values().find(|node| node.key == key) {
             // The key is pinned already. One that never booted is a join
             // that was interrupted: it gets its identity again, with no
@@ -183,7 +188,6 @@ impl Desk {
                 }
             }
             None => {
-                let hash = token_hash(self.cluster, request.token, &request.secret);
                 let held = view.tokens.get(&request.token);
                 if held.is_none_or(|token| token.secret_sha256 != hash) {
                     return refused(JoinRefusal::Token);
@@ -201,7 +205,7 @@ impl Desk {
             return refused(JoinRefusal::NotReachable { url: request.url });
         }
         let described = request.clone();
-        let (node, replica) = match self.handle.admit(key, request, WEIGHT).await {
+        let (node, replica) = match self.handle.admit(key, request, hash, WEIGHT).await {
             Ok(Ok(Applied::Admit { node, replica })) => (node, replica),
             Ok(Err(Rejected::TokenRefused)) => return refused(JoinRefusal::Token),
             // Refused for another reason, not proposed, or nobody knows:
@@ -314,8 +318,18 @@ async fn pump(
         let event = match event {
             PeerEvent::Up { origin } => LinkEvent::Up(origin),
             PeerEvent::Down { origin, .. } => LinkEvent::Down(origin),
-            PeerEvent::Message { origin, message } => {
-                LinkEvent::Message(origin, message, clock.now())
+            // The transport says when the message arrived. On the node's
+            // clock that is now, less what has passed since: the time
+            // in the transport's queue counts as time waited, like the
+            // time in the queue to the loop.
+            PeerEvent::Message {
+                origin,
+                message,
+                arrived,
+            } => {
+                let waited = u64::try_from(arrived.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let at = MonoTime::from_nanos(clock.now().as_nanos().saturating_sub(waited));
+                LinkEvent::Message(origin, message, at)
             }
             PeerEvent::Join { link, key, request } => {
                 desk.take(link, key, request);

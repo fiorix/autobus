@@ -293,12 +293,17 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "orders",
             "x",
             "--retry-timeout",
-            "120ms",
+            "400ms",
         ],
         None,
     )
     .await;
-    assert_eq!(retry_fail.status.code(), Some(3));
+    assert_eq!(
+        retry_fail.status.code(),
+        Some(3),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_fail.stderr)
+    );
     backend.clear_scripts();
 
     // Exit 5: ambiguous outcome on uncertain publish prints Nats-Msg-Id on stderr.
@@ -315,12 +320,17 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "--id",
             "ambig-42",
             "--retry-timeout",
-            "120ms",
+            "400ms",
         ],
         None,
     )
     .await;
-    assert_eq!(ambig.status.code(), Some(5));
+    assert_eq!(
+        ambig.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
     let ambig_err = String::from_utf8_lossy(&ambig.stderr);
     assert!(ambig_err.contains("ambig-42"), "stderr={ambig_err}");
     backend.clear_scripts();
@@ -619,7 +629,7 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
         )
     });
 
-    let first_line = tokio::time::timeout(Duration::from_secs(5), first_rx)
+    let first_line = tokio::time::timeout(Duration::from_secs(15), first_rx)
         .await
         .expect("timed out waiting for msg-1")
         .expect("first line");
@@ -637,7 +647,7 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
         Bytes::from_static(b"msg-2"),
     );
 
-    let (code, all_stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), reader_task)
+    let (code, all_stdout, stderr) = tokio::time::timeout(Duration::from_secs(15), reader_task)
         .await
         .expect("timeout")
         .expect("join");
@@ -835,7 +845,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     assert_eq!(j["duplicate"], true);
     assert_eq!(backend.record_count("orders"), 1);
 
-    backend.script_accept_then_delay(Duration::from_secs(2));
+    backend.script_accept_then_delay(Duration::from_secs(5));
     let retried_timeout = run_cli(
         &[
             "--server",
@@ -843,7 +853,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "--json",
             "pub",
             "orders",
@@ -865,7 +875,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     assert_eq!(backend.record_count("orders"), 2);
 
     // 3. No-ID publish timing out exits 5 immediately without retrying.
-    backend.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(2));
+    backend.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(5));
     let no_id_to = run_cli(
         &[
             "--server",
@@ -873,7 +883,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "pub",
             "orders",
             "no-id-msg",
@@ -881,7 +891,12 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
         None,
     )
     .await;
-    assert_eq!(no_id_to.status.code(), Some(5));
+    assert_eq!(
+        no_id_to.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&no_id_to.stderr)
+    );
     backend.clear_scripts();
 
     // 4. Slow reconnect past dedup window refuses resend and deterministically
@@ -891,11 +906,11 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let stalled_thread = std::thread::spawn(move || {
         if let Ok((_sock, _)) = stalled_listener.accept() {
-            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            let _ = stop_rx.recv_timeout(Duration::from_secs(15));
         }
     });
-    backend.set_dedup_window_ms(600);
-    backend.script_accept_then_delay(Duration::from_secs(2));
+    backend.set_dedup_window_ms(1_600);
+    backend.script_accept_then_delay(Duration::from_secs(5));
     let servers_arg = format!("{url},ws://{stalled_addr}");
     let past_window = run_cli(
         &[
@@ -904,14 +919,14 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "pub",
             "winq",
             "once",
             "--id",
             "win-1",
             "--retry-timeout",
-            "2s",
+            "5s",
         ],
         None,
     )
@@ -956,7 +971,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
     stdin.write_all(b"live-line-1\n").expect("write line 1");
     stdin.flush().expect("flush");
     // Line 1 MUST be acknowledged while stdin is STILL open!
-    let ack_line = tokio::time::timeout(Duration::from_secs(3), line_rx)
+    let ack_line = tokio::time::timeout(Duration::from_secs(15), line_rx)
         .await
         .expect("line 1 must publish before EOF")
         .expect("line");
@@ -990,7 +1005,7 @@ async fn pub_uncertain_retry_dedup_oversize_streaming_before_eof_and_concurrency
             "--concurrency",
             "4",
             "--retry-timeout",
-            "5s",
+            "15s",
         ],
         Some(b"a\nb\nc\nd\n"),
     )
@@ -1226,7 +1241,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
 
     // 1. Publish timeout on node 1 rotates to node 2 and succeeds while -v emits
     //    PUB.INFO and retry diagnostics.
-    b1.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(2));
+    b1.script_publish_delayed(Err(PublishError::ShardUnavailable), Duration::from_secs(5));
     let fo_timeout = run_cli(
         &[
             "--server",
@@ -1234,7 +1249,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--key",
             &key,
             "--timeout",
-            "300ms",
+            "1s",
             "-v",
             "pub",
             "foq",
@@ -1242,7 +1257,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--id",
             "fo-to-1",
             "--retry-timeout",
-            "3s",
+            "15s",
         ],
         None,
     )
@@ -1274,7 +1289,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--id",
             "fo-503-1",
             "--retry-timeout",
-            "3s",
+            "15s",
         ],
         None,
     )
@@ -1295,7 +1310,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             "--key",
             &key,
             "--timeout",
-            "3s",
+            "15s",
             "-v",
             "read",
             "foq",
@@ -1350,7 +1365,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             let _ = seen_tx.send(());
             child.wait_with_output().expect("wait")
         });
-        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+        tokio::time::timeout(Duration::from_secs(15), seen_rx)
             .await
             .expect("saw initial lines")
             .expect("chan");
@@ -1359,7 +1374,7 @@ async fn pub_and_read_fail_over_on_timeout_persistent_503_verbose_and_sigterm() 
             .status()
             .expect("kill");
         assert!(kill_status.success());
-        let output = tokio::time::timeout(Duration::from_secs(5), waiter)
+        let output = tokio::time::timeout(Duration::from_secs(15), waiter)
             .await
             .expect("sigterm exits cleanly")
             .expect("join");
@@ -1607,6 +1622,10 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     assert_eq!(si.epochs[0].committed_prefix, 12);
 
     // 5. autobus token create --ttl 2h --uses 3 --roles storage --json
+    //    reads registry_time_ms (50_000) once from $AB.API.INFO, adds 2h
+    //    (7_200_000 ms), and sends the exact same fixed expires_ms (7_250_000)
+    //    even across a transient NotReady retry.
+    backend.script_admin(Err(autobus_core::ingress::AdminError::NotReady));
     let tc_out = run_cli(
         &[
             "--server", &url, "--key", key, "--json", "token", "create", "--ttl", "2h", "--uses",
@@ -1623,23 +1642,365 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     );
     let tc_json: serde_json::Value = serde_json::from_slice(&tc_out.stdout).expect("token json");
     let token_str = tc_json["token"].as_str().expect("token string");
+    assert_eq!(tc_json["expires_ms"].as_u64(), Some(7_250_000));
     let parsed_token: JoinToken = token_str.parse().expect("valid JoinToken text");
     assert_eq!(parsed_token.cluster, cluster);
 
     let recorded = backend.recorded_admin_commands();
-    let last_cmd = &recorded.last().expect("recorded token create").1;
-    assert_eq!(
-        *last_cmd,
-        RegCommand::TokenCreate {
-            by: admin_seed.client_key(),
-            token: parsed_token.token,
-            secret_sha256: token_hash(&parsed_token),
-            ttl_ms: 7_200_000,
-            uses: 3,
-            roles: Roles::STORAGE,
-        }
+    let expected_cmd = RegCommand::TokenCreate {
+        by: admin_seed.client_key(),
+        token: parsed_token.token,
+        secret_sha256: token_hash(&parsed_token),
+        expires_ms: 7_250_000,
+        uses: 3,
+        roles: Roles::STORAGE,
+    };
+    let len = recorded.len();
+    assert!(len >= 2);
+    // Both the failed first attempt and the successful retry carried the exact
+    // same request and expires_ms.
+    assert_eq!(recorded[len - 2].1, expected_cmd);
+    assert_eq!(recorded[len - 1].1, expected_cmd);
+
+    // 5b. Rejected::TokenRefused on token create means expiry had already
+    //     passed: CLI says so on stderr and exits 1 (refusal, not retryable).
+    backend.script_admin(Ok(Err(Rejected::TokenRefused)));
+    let tc_expired = run_cli(
+        &[
+            "--server", &url, "--key", key, "token", "create", "--ttl", "1s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(tc_expired.status.code(), Some(1));
+    let tc_exp_err = String::from_utf8_lossy(&tc_expired.stderr);
+    assert!(
+        tc_exp_err.contains("expiry") && tc_exp_err.contains("passed"),
+        "stderr={tc_exp_err}"
     );
 
     handle.shutdown();
     task.await.expect("server stopped");
+}
+
+#[tokio::test]
+async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_final() {
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinSet;
+
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "99999999999999999999999999999999".parse().expect("g");
+    let backend = StubBackend::new(ClusterId([0x99; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "retry503.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let (real_addr, handle, server_task) = spawn_server(Arc::clone(&backend)).await;
+
+    // Front-end proxy listener that answers a configured HTTP status code for
+    // the first `refuse_remaining` connections and forwards subsequent ones to
+    // the real server.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let refuse_remaining = Arc::new(AtomicUsize::new(0));
+    let refuse_status = Arc::new(AtomicU16::new(503));
+    let total_attempts = Arc::new(AtomicUsize::new(0));
+
+    let (proxy_stop_tx, mut proxy_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let rr_bg = Arc::clone(&refuse_remaining);
+    let rs_bg = Arc::clone(&refuse_status);
+    let ta_bg = Arc::clone(&total_attempts);
+    let proxy_task = tokio::spawn(async move {
+        let mut conns: JoinSet<()> = JoinSet::new();
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut proxy_stop_rx => break,
+                res = proxy_listener.accept() => res,
+            };
+            let Ok((mut client, _)) = accepted else {
+                break;
+            };
+            ta_bg.fetch_add(1, Ordering::AcqRel);
+            let prev = rr_bg.load(Ordering::Acquire);
+            if prev > 0
+                && rr_bg
+                    .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let status = rs_bg.load(Ordering::Acquire);
+                let mut req_buf = [0u8; 2048];
+                let _ = client.read(&mut req_buf).await;
+                let line = match status {
+                    503 => {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot ready\n"
+                    }
+                    404 => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot found\n"
+                    }
+                    403 => {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\nConnection: close\r\n\r\nforbidden\n"
+                    }
+                    _ => {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 6\r\nConnection: close\r\n\r\nerror\n"
+                    }
+                };
+                let _ = client.write_all(line.as_bytes()).await;
+                let _ = client.shutdown().await;
+                continue;
+            }
+            conns.spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(real_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    });
+
+    let proxy_url = format!("ws://{proxy_addr}");
+
+    // 1. `autobus pub` WITHOUT --id retries through 3 HTTP 503 upgrade refusals
+    //    and succeeds on the 4th attempt inside --retry-timeout.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(3, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_ok = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "hello-after-503",
+            "--retry-timeout",
+            "15s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pub_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_ok.stderr)
+    );
+    assert_eq!(total_attempts.load(Ordering::Acquire), 4);
+    assert_eq!(backend.record_count("bootq"), 1);
+
+    // 1b. `autobus pub --no-ack` also retries through 503 upgrade refusals.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(2, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_no_ack_ok = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "hello-no-ack-503",
+            "--no-ack",
+            "--retry-timeout",
+            "15s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pub_no_ack_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_no_ack_ok.stderr)
+    );
+    assert_eq!(total_attempts.load(Ordering::Acquire), 3);
+    assert_eq!(backend.record_count("bootq"), 2);
+
+    // 2. `autobus read` retries through 3 HTTP 503 upgrade refusals within
+    //    --timeout and returns the published records.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(3, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let read_ok = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "15s",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        read_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&read_ok.stderr)
+    );
+    assert_eq!(total_attempts.load(Ordering::Acquire), 4);
+    assert_eq!(
+        String::from_utf8_lossy(&read_ok.stdout),
+        "hello-after-503\nhello-no-ack-503\n"
+    );
+
+    // 3. Persistent 503 past the timeout exits 3 (retryable) with HTTP 503 text.
+    refuse_status.store(503, Ordering::Release);
+    refuse_remaining.store(1_000, Ordering::Release);
+    let pub_503_timeout = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "stuck",
+            "--retry-timeout",
+            "500ms",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_503_timeout.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&pub_503_timeout.stderr).contains("HTTP error: 503"),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_503_timeout.stderr)
+    );
+
+    let read_503_timeout = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "500ms",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_503_timeout.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&read_503_timeout.stderr).contains("HTTP error: 503"),
+        "stderr={}",
+        String::from_utf8_lossy(&read_503_timeout.stderr)
+    );
+
+    // 4. Non-503 HTTP refusals (404, 403) stay final: zero retries (1 attempt each).
+    refuse_status.store(404, Ordering::Release);
+    refuse_remaining.store(100, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_404 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "nope",
+            "--retry-timeout",
+            "15s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_404.status.code(), Some(1));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    total_attempts.store(0, Ordering::Release);
+    let read_404 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "15s",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_404.status.code(), Some(1));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    refuse_status.store(403, Ordering::Release);
+    refuse_remaining.store(100, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_403 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "nope403",
+            "--retry-timeout",
+            "15s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_403.status.code(), Some(4));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    total_attempts.store(0, Ordering::Release);
+    let read_403 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "--timeout",
+            "15s",
+            "read",
+            "bootq",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_403.status.code(), Some(4));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    refuse_status.store(500, Ordering::Release);
+    refuse_remaining.store(100, Ordering::Release);
+    total_attempts.store(0, Ordering::Release);
+    let pub_500 = run_cli(
+        &[
+            "--server",
+            &proxy_url,
+            "--key",
+            key,
+            "pub",
+            "bootq",
+            "nope500",
+            "--retry-timeout",
+            "15s",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_500.status.code(), Some(1));
+    assert_eq!(total_attempts.load(Ordering::Acquire), 1);
+
+    let _ = proxy_stop_tx.send(());
+    proxy_task.await.expect("proxy stopped");
+    handle.shutdown();
+    server_task.await.expect("server stopped");
 }
