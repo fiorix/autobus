@@ -31,7 +31,9 @@ use autobus_nats::peer::{
     peer_transport,
 };
 use autobus_nats::{NKeySeed, Server, ServerConfig};
-use autobus_registry::{LocalRegistry, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis};
+use autobus_registry::{
+    Admitted, LocalRegistry, OpenError, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis,
+};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
@@ -653,6 +655,7 @@ struct Admission {
     node: NodeId,
     replica: ReplicaId,
     genesis: Genesis,
+    through: Slot,
     snapshot: Snapshot,
 }
 
@@ -764,18 +767,29 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     fs::create_dir(&registry_dir).map_err(|error| failed("create", &registry_dir, error))?;
     sync_dir(&meta)?;
     let generation = admitted.genesis.generation;
-    LocalRegistry::join(
-        &registry_dir,
-        admitted.genesis.clone(),
-        admitted.replica,
-        admitted.snapshot,
-    )
-    .map_err(|error| {
-        failed(
+    // The registry checks what the seed sent against what this node
+    // knows of itself: the cluster from its token and its own key never
+    // come from the seed's answer.
+    let itself = Admitted {
+        cluster,
+        key: signer.node_key(),
+        node: admitted.node,
+        replica: admitted.replica,
+        genesis: admitted.genesis.clone(),
+        through: admitted.through,
+    };
+    LocalRegistry::join(&registry_dir, itself, admitted.snapshot).map_err(|error| match error {
+        // Nothing was written. Another snapshot may fit.
+        OpenError::Unfit(why) => Error::new(format!(
+            "{} sent a registry this node cannot start from ({why}): \
+             join again, here or through another node",
+            options.seed
+        )),
+        other => failed(
             "create the registry in",
             &registry_dir,
-            format!("{error:?}"),
-        )
+            format!("{other:?}"),
+        ),
     })?;
     let lock = guard
         .create(admitted.node)
@@ -858,6 +872,7 @@ async fn admission(options: &JoinOptions, signer: &NodeSigner) -> Result<Admissi
         node,
         replica,
         genesis,
+        through,
         snapshot,
     })
 }

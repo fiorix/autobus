@@ -140,18 +140,21 @@ impl Handle {
 
     /// Proposes the admission of a node that joins through this one,
     /// under the key its link proved, and waits for what the registry
-    /// made of it. The caller has checked the token's secret and reached
-    /// the node at the address it asks to be known by.
+    /// made of it. The caller has checked the token's secret, whose hash
+    /// is `secret_sha256`, and reached the node at the address it asks
+    /// to be known by.
     pub fn admit(
         &self,
         key: NodeKey,
         request: JoinRequest,
+        secret_sha256: [u8; 32],
         weight: u32,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
         self.ask(
             None,
             Command::Admit {
                 token: request.token,
+                secret_sha256,
                 key,
                 url: request.url,
                 zone: request.zone,

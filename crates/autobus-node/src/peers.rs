@@ -166,6 +166,10 @@ impl Desk {
         let Ok(view) = self.handle.registry().await else {
             return refused(JoinRefusal::Retry);
         };
+        // The registry admits a new key only against a token that holds
+        // this hash, so the admission cannot spend a token that was made
+        // later under the same name.
+        let hash = token_hash(self.cluster, request.token, &request.secret);
         match view.nodes.values().find(|node| node.key == key) {
             // The key is pinned already. One that never booted is a join
             // that was interrupted: it gets its identity again, with no
@@ -183,7 +187,6 @@ impl Desk {
                 }
             }
             None => {
-                let hash = token_hash(self.cluster, request.token, &request.secret);
                 let held = view.tokens.get(&request.token);
                 if held.is_none_or(|token| token.secret_sha256 != hash) {
                     return refused(JoinRefusal::Token);
@@ -201,7 +204,7 @@ impl Desk {
             return refused(JoinRefusal::NotReachable { url: request.url });
         }
         let described = request.clone();
-        let (node, replica) = match self.handle.admit(key, request, WEIGHT).await {
+        let (node, replica) = match self.handle.admit(key, request, hash, WEIGHT).await {
             Ok(Ok(Applied::Admit { node, replica })) => (node, replica),
             Ok(Err(Rejected::TokenRefused)) => return refused(JoinRefusal::Token),
             // Refused for another reason, not proposed, or nobody knows:

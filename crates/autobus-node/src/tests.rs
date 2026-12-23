@@ -843,7 +843,7 @@ fn token(by: ClientKey) -> Command {
         by,
         token: TokenId([7; 16]),
         secret_sha256: [3; 32],
-        ttl_ms: 60_000,
+        expires_ms: u64::MAX,
         uses: 1,
         roles: Roles::STORAGE,
     }
