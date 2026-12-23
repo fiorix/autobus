@@ -278,6 +278,8 @@ fn a_voter_opens_while_the_ones_to_come_are_away() {
         for _ in 0..2 {
             network.crash(FIRST);
             network.restart(FIRST).expect("opens");
+            let state = network.state(FIRST);
+            assert_eq!(state.applied(), Some(before), "it decides nothing");
         }
         assert_eq!(fixed(&mut network), Some(from));
         for node in [2, 3].map(NodeId) {
@@ -299,26 +301,20 @@ fn a_voter_opens_while_the_ones_to_come_are_away() {
 }
 
 #[test]
-fn two_voters_that_both_lead_make_one_change() {
+fn a_leader_whose_proposal_came_to_nothing_makes_the_next_change() {
     let mut network = cluster(3, 2, 4, 3);
     network.boot_all();
-    // The second voter does not hear the first and takes over beside it.
-    network.cut(FIRST, NodeId(2));
+    // Nobody hears the first voter, which hears everybody. So it goes on to
+    // lead, beside the second one that takes over, and proposes in vain.
+    for other in [2, 3, 4, 5].map(NodeId) {
+        network.cut(FIRST, other);
+    }
     network.pass(10 * SECOND);
-    let leads = |network: &mut Cluster, node| {
-        let events = network.events(node);
-        let mut last = events.iter().rev();
-        last.find_map(|event| match event {
-            RegistryEvent::Leads(leads) => Some(*leads),
-            _ => None,
-        })
-    };
-    assert_eq!(leads(&mut network, NodeId(2)), Some(true));
-    assert_ne!(leads(&mut network, FIRST), Some(false));
-    assert_eq!(change(&mut network, NodeId(3), &[4]), ids(&[1, 2, 3, 4]));
+    let voters = ids(&[1, 2, 3, 4]);
+    assert_eq!(change(&mut network, NodeId(3), &[4]), voters);
+    assert_eq!(network.view(FIRST).cluster.change, None);
     network.heal();
     network.pass(10 * SECOND);
-    // Neither still waits for the one that came to nothing.
     assert_eq!(change(&mut network, NodeId(3), &[5]), ids(&[1, 2, 3, 4, 5]));
     for node in network.up() {
         network.catch_up(node);
