@@ -25,13 +25,16 @@ fn zero_disables_capped_writes_but_allows_repeats_and_release() {
     let key = member().key;
     call(&mut s, append(1, 1)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
-    s.set_pins(Slot(13), vec![], vec![key]).unwrap();
-    s.set_pins(Slot(13), vec![], vec![key, key]).unwrap();
+    let pins = |slot, capped| StoreOp::SetPins {
+        applied: Slot(slot),
+        unresolved: vec![],
+        capped,
+    };
+    let done = Ok(Started::Ready(StoreReply::Done));
+    assert_eq!(s.submit(pins(13, vec![key]), NOW), done);
+    assert_eq!(s.submit(pins(13, vec![key, key]), NOW), done);
     for slot in [12, 13] {
-        assert_eq!(
-            s.set_pins(Slot(slot), vec![], vec![]),
-            Err(StoreError::Stale)
-        );
+        assert_eq!(s.submit(pins(slot, vec![]), NOW), Err(StoreError::Stale));
     }
     assert_eq!(
         call(&mut s, append(1, 1)),
@@ -41,7 +44,7 @@ fn zero_disables_capped_writes_but_allows_repeats_and_release() {
     assert_eq!(call(&mut s, append(1, 2)), Err(StoreError::RecoveryStalled));
     assert_eq!(call(&mut s, append(2, 2)), Err(StoreError::RecoveryStalled));
     assert_eq!(charged(&s), FILE_BUDGET);
-    s.set_pins(Slot(14), vec![], vec![]).unwrap();
+    assert_eq!(s.submit(pins(14, vec![]), NOW), done);
     assert_eq!(charged(&s), 0);
     assert_eq!(
         call(&mut s, append(2, 2)),

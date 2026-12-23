@@ -109,6 +109,29 @@ pub enum StoreOp {
     /// [`StoreReply::Verified`] for exactly the page. An exact repeat
     /// writes nothing and replies the same.
     Install(Install),
+    /// Tells the store which epochs the registry still needs kept and
+    /// which may only grow within an allowance. It replaces what was told
+    /// before and replies [`StoreReply::Done`] at once. An older slot, or
+    /// other sets for the same slot, is refused as [`StoreError::Stale`].
+    ///
+    /// The store keeps the files of the pinned epochs whatever retention
+    /// says, and before it accepts a record of a capped epoch it reserves
+    /// the growth that record can cause against the node's allowance for
+    /// pinned files. Without room it refuses the record as
+    /// [`StoreError::RecoveryStalled`]. The node tells it after the boot
+    /// has begun and before it serves, and again whenever the sets
+    /// change, also when an epoch is released and nothing new is stored.
+    SetPins {
+        /// The registry slot the sets are taken from.
+        applied: Slot,
+        /// Every unresolved epoch, also one this store holds only a copy
+        /// of.
+        unresolved: Vec<EpochKey>,
+        /// Every successor that is still behind an unresolved epoch,
+        /// also one that is superseded itself and can still be sent a
+        /// delayed store.
+        capped: Vec<EpochKey>,
+    },
     /// Stops accepting appends while fences and seals still run.
     Drain,
     /// Flushes, syncs the clean marker of this boot and releases the store.
