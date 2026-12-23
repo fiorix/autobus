@@ -71,6 +71,10 @@ const BOOT_RETRY: Duration = Duration::from_secs(1);
 /// Names the node's link to itself, which no connection ever has.
 const LOCAL_LINK: u64 = 0;
 
+/// Marks the range calls a replica makes itself, when it copies a stretch
+/// from a holder. Every other caller numbers its calls below it.
+const REPLICA_CALLS: u64 = 1 << 63;
+
 /// Marks the token of a publish that another node handed over. The host
 /// counts its own tokens up from one and never reaches it.
 const TAKEN: Token = 1 << 63;
@@ -362,7 +366,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .sequencers
                 .values()
                 .map(Sequencer::next_deadline)
-                .chain([process.coordinator.next_deadline()])
+                .chain([
+                    process.coordinator.next_deadline(),
+                    process.replica.next_deadline(),
+                ])
         });
         // A read whose store page is out ends when the page arrives. Its
         // wait may be long over, and counting it would have the host call
@@ -575,6 +582,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     origin.dialed
                 };
                 if !placed || !speaks_for(sender, &reply) {
+                    return;
+                }
+                // The replica numbers its own calls apart from everybody
+                // else's, and takes their answers itself.
+                if let Reply::Range(answer) = &reply
+                    && answer.call.id & REPLICA_CALLS != 0
+                {
+                    let mut out = Vec::new();
+                    if let Some(process) = &mut self.process {
+                        process
+                            .replica
+                            .on_reply(&mut self.store, now, origin, reply, &mut out);
+                    }
+                    self.route_replica(out);
+                    self.settle();
                     return;
                 }
                 self.work.push_back(match reply {
@@ -1391,6 +1413,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     class: LinkClass::Data,
                     message: PeerMessage::Reply(reply),
                 }),
+                // The replica asks a holder for a page of what it copies.
+                replica::Output::Ask { to, request } if to == self.config.node => {
+                    self.work.push_back(Work::Request(request));
+                }
+                replica::Output::Ask { to, request } => self.outbound.push(Outbound::To {
+                    to,
+                    class: request.class(),
+                    message: PeerMessage::Request(request),
+                }),
                 replica::Output::CatchUp { through } => self.catch_up(through),
             }
         }
@@ -1409,8 +1440,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             let mut recovery = Vec::new();
             process.coordinator.on_timeout(now, &mut recovery);
+            let mut copies = Vec::new();
+            process.replica.on_timeout(now, &mut copies);
             self.route_sequencer(out);
             self.route_coordinator(recovery);
+            self.route_replica(copies);
         }
         // A publish that went to another node and was never answered.
         let overdue: Vec<u64> = self
