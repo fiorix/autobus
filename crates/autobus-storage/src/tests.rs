@@ -877,7 +877,7 @@ fn ambiguous_progress_fails_queued_work_and_stops_the_writer() {
                     ticket,
                     result: Err(StoreError::Io),
                 } => Some(ticket),
-                StoreEvent::Fault { .. } => None,
+                StoreEvent::Fault { .. } | StoreEvent::Halted => None,
                 _ => panic!("unexpected success {e:?}"),
             })
             .collect();
@@ -1475,10 +1475,13 @@ fn verify_waits_for_its_journal_sync_and_halt_spares_sealed_epochs() {
         }
         assert_eq!(
             drive(&mut s),
-            [StoreEvent::Complete {
-                ticket,
-                result: Err(StoreError::Io)
-            }]
+            [
+                StoreEvent::Complete {
+                    ticket,
+                    result: Err(StoreError::Io)
+                },
+                StoreEvent::Halted
+            ]
         );
         assert!(s.is_halted());
         let s = restart(s, &d);
@@ -1767,4 +1770,54 @@ fn rescan_cannot_advertise_a_new_prefix_before_its_sync() {
     d.crash();
     let s = d.open(config()).unwrap();
     assert_eq!(s.startup().epochs[0].durable, off(2));
+}
+
+#[test]
+fn failed_idle_marker_only_reports_halted_once() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    d.inject(Fault::MetaSync);
+    s.advance(MonoTime::from_millis(30_000), 0);
+    while s.step(Worker::Flusher) {}
+    assert_eq!(s.poll(), Some(StoreEvent::Halted));
+    assert_eq!(s.poll(), None);
+    assert!(s.is_halted());
+    assert_eq!(s.submit(append(2, 2), NOW), Err(StoreError::Io));
+    assert_eq!(s.poll(), None);
+}
+
+#[test]
+fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let Started::Pending(read_ticket) = s.submit(StoreOp::Read(read(1)), NOW).unwrap() else {
+        panic!()
+    };
+    assert!(s.step(Worker::Cold(0)));
+    call(&mut s, append(2, 2)).unwrap();
+    d.inject(Fault::MetaSync);
+    let Started::Pending(flush_ticket) = s.submit(StoreOp::Flush, NOW).unwrap() else {
+        panic!()
+    };
+    while s.step(Worker::Flusher) {}
+    let events: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+    assert_eq!(events.len(), 4);
+    for ticket in [read_ticket, flush_ticket] {
+        assert!(events.contains(&StoreEvent::Complete {
+            ticket,
+            result: Err(StoreError::Io)
+        }));
+    }
+    assert!(events.contains(&StoreEvent::Fault {
+        key: member().key,
+        last_durable: off(1),
+        error: StoreError::Io
+    }));
+    assert_eq!(events.last(), Some(&StoreEvent::Halted));
+    while s.step(Worker::Cold(0)) {}
+    assert_eq!(s.poll(), None);
 }
