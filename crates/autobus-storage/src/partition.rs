@@ -1,6 +1,6 @@
 //! Payload allocation, sequential writes and restart verification.
 
-use crate::index::{Index, Pointer};
+use crate::index::{self, Index, Pointer};
 use crate::io::finish;
 use std::collections::BTreeMap;
 use std::io;
@@ -73,7 +73,7 @@ pub(crate) struct Partitions {
     offset: u64,
     allocated: u64,
     opened: MonoTime,
-    index: Index,
+    index: Option<Index>,
 }
 
 impl Partitions {
@@ -82,7 +82,7 @@ impl Partitions {
             .part
             .checked_add(1)
             .ok_or_else(|| invalid("partition ids exhausted"))?;
-        self.index = Index::default();
+        self.index = Some(Index::default());
         self.seq = 0;
         self.offset = 0;
         self.allocated = 0;
@@ -90,20 +90,56 @@ impl Partitions {
         Ok(())
     }
 
-    // A short write, sync error or failed index cut can leave an
-    // arbitrary suffix. A fresh partition keeps later syncs independent.
-    pub fn abandon(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
+    // Keep the failed suffix for restart verification. Drop only unused
+    // allocation past EOF and never reuse this stream for another sync.
+    pub async fn abandon(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
         d.discard_handles();
+        if self.allocated != 0 {
+            let path = data_path(self.part);
+            step().await;
+            if let Ok(len) = d.len(&path) {
+                step().await;
+                if let Err(e) = d.truncate(&path, len) {
+                    eprintln!("release unused allocation in {path}: {e}");
+                } else {
+                    step().await;
+                    if let Err(e) = d.sync_data(&path) {
+                        eprintln!("sync abandoned {path}: {e}");
+                    }
+                }
+            }
+        }
         self.rotate(now)
+    }
+
+    // Only the index descriptor can be discarded. The data descriptor
+    // still carries any deferred error from the current payload write.
+    fn disable_index(&mut self, d: &Device, error: io::Error) {
+        let path = index::path(self.part);
+        eprintln!("stop indexing {path}: {error}");
+        d.discard_index(&path);
+        self.index = None;
     }
 
     pub async fn close(&mut self, d: &Device) -> io::Result<()> {
         if self.offset == 0 {
             return Ok(());
         }
+        let path = data_path(self.part);
         step().await;
-        d.sync_data(&data_path(self.part))?;
-        self.index.close(d, self.config.index_bytes).await?;
+        d.sync_data(&path)?;
+        if let Some(index) = &mut self.index
+            && let Err(e) = index.close(d, self.config.index_bytes).await
+        {
+            self.disable_index(d, e);
+        }
+        if self.allocated > self.offset {
+            step().await;
+            d.truncate(&path, self.offset)?;
+            step().await;
+            d.sync_data(&path)?;
+            self.allocated = self.offset;
+        }
         Ok(())
     }
 
@@ -111,10 +147,21 @@ impl Partitions {
         if self.offset > 0 && now.saturating_since(self.opened) >= self.config.partition_age {
             self.close(d).await?;
             self.rotate(now)?;
-        } else {
-            self.index.tick(d, now).await?;
+        } else if let Some(index) = &mut self.index
+            && let Err(e) = index.tick(d, now).await
+        {
+            self.disable_index(d, e);
         }
         Ok(())
+    }
+
+    // If a capacity probe fails, refuse new work until a successful
+    // probe. The writer still owes the accepted batch to its callers.
+    fn stop_admission(d: &Device, growth: u64) -> bool {
+        d.full(growth, false).unwrap_or_else(|e| {
+            eprintln!("check capacity: {e}");
+            true
+        })
     }
 
     pub async fn flush(
@@ -122,6 +169,7 @@ impl Partitions {
         d: &Device,
         journal: &mut Journal,
         flush: &Flush,
+        full: &mut bool,
     ) -> io::Result<Vec<Arc<Block>>> {
         let mut blocks = Vec::new();
         let mut tails = BTreeMap::new();
@@ -146,9 +194,9 @@ impl Partitions {
             let bound = size.next_multiple_of(d.alignment()) as u64;
             if self.offset != 0
                 && (self.config.partition_bytes - self.offset < bound
-                    || !self
-                        .index
-                        .fits(self.config.index_bytes, bound, d.alignment())
+                    || self.index.as_ref().is_some_and(|index| {
+                        !index.fits(self.config.index_bytes, bound, d.alignment())
+                    })
                     || flush.now.saturating_since(self.opened) >= self.config.partition_age)
             {
                 self.close(d).await?;
@@ -170,15 +218,14 @@ impl Partitions {
                     .min(self.config.partition_bytes);
                 let growth = target - self.allocated;
                 step().await;
-                if d.full(growth, false)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::StorageFull,
-                        format!("extend {path}: space reserve"),
-                    ));
-                }
+                // Admission stops at the reserve. The writer spends it
+                // on records that have already been acknowledged.
+                *full |= Self::stop_admission(d, growth);
                 step().await;
                 d.preallocate(&path, self.allocated, growth)?;
                 self.allocated = target;
+                step().await;
+                *full |= Self::stop_admission(d, 0);
             }
             if self.offset == 0 {
                 self.opened = flush.now;
@@ -195,16 +242,20 @@ impl Partitions {
                 tails.insert(key, (m, span.last(), *commit));
             }
             let entry = Arc::new(Block::new(&block.header));
-            self.index
-                .add(
-                    d,
-                    &self.config,
-                    flush.now,
-                    entry.clone(),
-                    &block.header,
-                    records,
-                )
-                .await?;
+            if let Some(index) = &mut self.index
+                && let Err(e) = index
+                    .add(
+                        d,
+                        &self.config,
+                        flush.now,
+                        entry.clone(),
+                        &block.header,
+                        records,
+                    )
+                    .await
+            {
+                self.disable_index(d, e);
+            }
             blocks.push(entry);
         }
         step().await;
@@ -219,6 +270,8 @@ impl Partitions {
                 }],
             )
             .await?;
+        step().await;
+        *full |= Self::stop_admission(d, 0);
         Ok(blocks)
     }
 }
@@ -343,7 +396,9 @@ pub(crate) struct Recovery {
     pub estimate: u64,
 }
 
-pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<Recovery> {
+pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
+    let state = &journal.state;
+    let mut ends = Vec::new();
     let mut estimate = state.estimate;
     let mut coverage: BTreeMap<EpochKey, Verified> = state
         .epochs
@@ -362,10 +417,16 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
         let mut seq = 0;
         let mut resync = false;
         let mut valid_end = 0;
+        let mut unreadable = false;
         let mut index = Index::default();
         let mut indexed = true;
         while len - offset >= alignment as u64 {
-            let first = d.read(&path, offset, alignment)?;
+            let Some(first) = d.probe(&path, offset, alignment)? else {
+                unreadable = true;
+                resync = true;
+                offset += alignment as u64;
+                continue;
+            };
             let Some(hlen) = block::header_len(&first)
                 .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
             else {
@@ -378,7 +439,13 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
                 if n as u64 > len - offset {
                     break;
                 }
-                d.read(&path, offset, n)?
+                let Some(page) = d.probe(&path, offset, n)? else {
+                    unreadable = true;
+                    resync = true;
+                    offset += alignment as u64;
+                    continue;
+                };
+                page
             } else {
                 first
             };
@@ -398,13 +465,17 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
                 continue;
             };
             let addr = head.address;
-            let data = d.read(&path, offset, addr.len as usize)?;
+            let data = d.probe(&path, offset, addr.len as usize)?;
             offset += addr.len as u64;
             seq = addr
                 .seq
                 .checked_add(1)
-                .ok_or_else(|| invalid("block sequence overflow"))?;
+                .ok_or_else(|| invalid(format!("block sequence overflow in {path}")))?;
             resync = false;
+            let Some(data) = data else {
+                unreadable = true;
+                continue;
+            };
             let Ok(decoded) = block::decode(&data, addr) else {
                 continue;
             };
@@ -418,7 +489,8 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
                 let v = coverage
                     .get_mut(key)
                     .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
-                v.add(record.position().offset(), record.encoded_len())?;
+                v.add(record.position().offset(), record.encoded_len())
+                    .map_err(|e| crate::io::context("scan", &path, e))?;
                 v.commit = v.commit.max(head.ranges[key].1);
             }
             estimate = estimate.max(head.estimate);
@@ -446,21 +518,47 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
             eprintln!("close index for {path}: {e}");
             d.discard_handles();
         }
-        if len > valid_end.max(confirmed) {
-            d.truncate(&path, valid_end.max(confirmed))?;
+        // A read failure is not proof of a torn last write.
+        let end = if unreadable {
+            len
+        } else {
+            len.min(valid_end.max(confirmed))
+        };
+        let trim = len > end || d.has_slack(&path)?;
+        if trim {
+            d.truncate(&path, end)?;
         }
-        if len > confirmed {
+        if trim || len > confirmed {
             d.sync_data(&path)?;
+        }
+        if valid_end > confirmed {
+            ends.push((part, valid_end));
         }
     }
     let mut epochs = Vec::new();
     for (&key, v) in &coverage {
         epochs.push(v.survivor(key, state)?);
     }
+    let tails: Vec<_> = epochs
+        .iter()
+        .filter_map(|epoch| {
+            let saved = &state.epochs[&epoch.key];
+            (saved.tail < epoch.durable).then_some((
+                saved.member,
+                epoch.durable,
+                epoch.saved_commit,
+            ))
+        })
+        .collect();
+    if !ends.is_empty() || !tails.is_empty() {
+        // Do not let the next crash turn a prefix we advertised into
+        // an unconfirmed write. Every contributing file was synced above.
+        finish(journal.append(d, vec![Entry::Rescanned { tails, ends }]))?;
+    }
     let startup = Startup {
-        last_boot: state.boot,
-        clean_shutdown: state.clean,
-        highest_slot: state.high,
+        last_boot: journal.state.boot,
+        clean_shutdown: journal.state.clean,
+        highest_slot: journal.state.high,
         full: d.full(0, false)?,
         epochs,
     };
@@ -473,7 +571,7 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
         offset: 0,
         allocated: 0,
         opened: MonoTime::ZERO,
-        index: Index::default(),
+        index: Some(Index::default()),
     };
     Ok(Recovery {
         files,

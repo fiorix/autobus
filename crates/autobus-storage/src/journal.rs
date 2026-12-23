@@ -10,9 +10,12 @@ use autobus_core::store::Marker;
 use autobus_core::{codec_enum, codec_struct};
 use crc32c::crc32c;
 
-use crate::io::{Device, invalid, step};
+use crate::io::{Device, context, finish, invalid, step};
 
 const LOG: &str = "meta.journal";
+// A zero-filled append and a zeroed synced frame have the same bytes.
+// Keep the acknowledged sequence in a separately installed file.
+const HEAD: &str = "meta.head";
 const SNAP: &str = "meta.checkpoint";
 const MAGIC: [u8; 8] = *b"ABMETA01";
 const HEADER: usize = 28;
@@ -91,11 +94,16 @@ pub(crate) enum Entry {
     Sealed(Member, TailReport),
     Verified(RepairReceipt),
     Clean(Incarnation, Vec<(Member, Offset)>),
+    Rescanned {
+        tails: Vec<(Member, Offset, Offset)>,
+        ends: Vec<(u64, u64)>,
+    },
 }
 codec_enum!(Entry {
     0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
     3=>Quiesced(member,commit),4=>Fence(member,receipt),5=>Sealed(member,report),
     6=>Verified(receipt),7=>Clean(boot,commits),
+    8=>Rescanned {tails,ends},
 });
 
 impl State {
@@ -150,6 +158,17 @@ impl State {
                     e.committed = e.committed.max(commit);
                 }
                 self.estimate = self.estimate.max(estimate);
+                self.confirmed.extend(ends);
+            }
+            Entry::Rescanned { tails, ends } => {
+                for (member, through, committed) in tails {
+                    let e = self.epoch(member)?;
+                    // Recovered bytes prove a historical sync, never that
+                    // admission ended cleanly before the crash.
+                    e.dirty = true;
+                    e.tail = e.tail.max(through);
+                    e.committed = e.committed.max(committed);
+                }
                 self.confirmed.extend(ends);
             }
             Entry::Quiesced(member, commit) => {
@@ -207,7 +226,11 @@ fn frame(seq: u64, body: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn next(input: &mut &[u8]) -> io::Result<Option<(u64, Vec<u8>)>> {
+fn next(input: &mut &[u8], name: &str) -> io::Result<Option<(u64, Vec<u8>)>> {
+    parse(input).map_err(|e| context("decode", name, e))
+}
+
+fn parse(input: &mut &[u8]) -> io::Result<Option<(u64, Vec<u8>)>> {
     let data = *input;
     if data.len() < HEADER {
         return Ok(None);
@@ -231,6 +254,20 @@ fn next(input: &mut &[u8]) -> io::Result<Option<(u64, Vec<u8>)>> {
     Ok(Some((seq, data[HEADER..end - 4].to_vec())))
 }
 
+fn unwritten_tail(data: &[u8]) -> bool {
+    let n = data.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    if n == data.len() || !MAGIC.starts_with(&data[..n.min(MAGIC.len())]) {
+        return false;
+    }
+    if n < HEADER {
+        return true;
+    }
+    // With a complete header, never skip nonzero bytes beyond the frame.
+    let len = u64::from_le_bytes(data[16..24].try_into().expect("complete length"));
+    crc32c(&data[..24]).to_le_bytes() == data[24..HEADER]
+        && len.checked_add((HEADER + 4) as u64) == Some(data.len() as u64)
+}
+
 pub(crate) struct Journal {
     pub state: State,
     seq: u64,
@@ -243,16 +280,33 @@ impl Journal {
     pub fn init(d: &Device) -> io::Result<()> {
         d.write_meta(LOG, &frame(0, &[]), false)?;
         d.sync_data(LOG)?;
-        d.sync_dir(false)
+        d.sync_dir(false)?;
+        finish(replace(d, HEAD, &frame(0, &[])))
     }
+
     pub fn recover(d: &Device, limit: usize) -> io::Result<Self> {
+        // Existing stores without a head must pass the original strict
+        // checks before they gain a confirmed sequence.
+        let confirmed = match d.read_meta(HEAD) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+            Ok(buf) => {
+                let mut slice = buf.as_slice();
+                let (s, body) =
+                    next(&mut slice, HEAD)?.ok_or_else(|| invalid("incomplete meta.head"))?;
+                if !slice.is_empty() || !body.is_empty() {
+                    return Err(invalid("invalid meta.head"));
+                }
+                Some(s)
+            }
+        };
         let (mut seq, mut state) = match d.read_meta(SNAP) {
             Err(e) if e.kind() == ErrorKind::NotFound => (0, State::default()),
             Err(e) => return Err(e),
             Ok(buf) => {
                 let mut slice = buf.as_slice();
                 let (s, b) =
-                    next(&mut slice)?.ok_or_else(|| invalid("incomplete meta.checkpoint"))?;
+                    next(&mut slice, SNAP)?.ok_or_else(|| invalid("incomplete meta.checkpoint"))?;
                 if !slice.is_empty() {
                     return Err(invalid("trailing meta.checkpoint bytes"));
                 }
@@ -265,11 +319,20 @@ impl Journal {
         let data = d.read_meta(LOG)?;
         let mut rest = data.as_slice();
         let (mut last, base) =
-            next(&mut rest)?.ok_or_else(|| invalid("missing meta.journal base"))?;
+            next(&mut rest, LOG)?.ok_or_else(|| invalid("missing meta.journal base"))?;
         if !base.is_empty() || last > seq {
             return Err(invalid("meta.journal needs matching meta.checkpoint"));
         }
-        while let Some((s, b)) = next(&mut rest)? {
+        loop {
+            let (s, b) = match next(&mut rest, LOG) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                // No later append can start before the previous head is
+                // installed. A partial header or payload can end in zeros
+                // when the file size survives ahead of buffered data.
+                Err(_) if confirmed == Some(last) && unwritten_tail(rest) => break,
+                Err(e) => return Err(e),
+            };
             if Some(s) != last.checked_add(1) {
                 return Err(invalid("meta.journal sequence gap"));
             }
@@ -287,8 +350,16 @@ impl Journal {
         if last != seq {
             return Err(invalid("meta.journal ends before checkpoint"));
         }
+        if confirmed.is_some_and(|s| s > last || last - s > 1) {
+            return Err(invalid("meta.journal disagrees with meta.head"));
+        }
         let bytes = data.len() - rest.len();
-        if !rest.is_empty() {
+        if confirmed != Some(last) {
+            // A complete unacknowledged frame could still be present
+            // only in the page cache after a failed sync.
+            finish(replace(d, LOG, &data[..bytes]))?;
+            finish(replace(d, HEAD, &frame(last, &[])))?;
+        } else if !rest.is_empty() {
             d.truncate(LOG, bytes as u64)?;
             d.sync_data(LOG)?;
         }
@@ -314,6 +385,7 @@ impl Journal {
         d.write_meta(LOG, &bytes, true)?;
         step().await;
         d.sync_data(LOG)?;
+        replace(d, HEAD, &frame(seq, &[])).await?;
         for entry in batch {
             self.state.apply(entry)?;
         }

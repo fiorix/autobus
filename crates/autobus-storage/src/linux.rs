@@ -135,6 +135,7 @@ impl StoreLock {
             pair.data.join("log"),
             pair.meta.join("node.json"),
             pair.meta.join("meta.journal"),
+            pair.meta.join("meta.head"),
             pair.meta.join("meta.checkpoint"),
         ] {
             if path.try_exists().at("check", &path)? {
@@ -145,7 +146,8 @@ impl StoreLock {
             }
         }
         let mut id = [0; 16];
-        File::open("/dev/urandom")?
+        File::open("/dev/urandom")
+            .at("open", Path::new("/dev/urandom"))?
             .read_exact(&mut id)
             .at("read store id from", Path::new("/dev/urandom"))?;
         let mut bytes = b"ABSTORE1".to_vec();
@@ -200,7 +202,8 @@ impl StoreLock {
 
     fn device(&self, config: Config) -> io::Result<Device> {
         let align = alignment(&self.pair.locks[0])?;
-        let shared = self.pair.data.metadata()?.dev() == self.pair.meta.metadata()?.dev();
+        let shared = self.pair.data.metadata().at("stat", &self.pair.data)?.dev()
+            == self.pair.meta.metadata().at("stat", &self.pair.meta)?.dev();
         if self.pair.running.swap(true, Ordering::AcqRel) {
             return Err(Error::other("store already running"));
         }
@@ -356,6 +359,15 @@ impl Linux {
     }
 }
 
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 impl Backend for Linux {
     fn alignment(&self) -> usize {
         self.align
@@ -376,7 +388,10 @@ impl Backend for Linux {
             let id = text
                 .parse::<u64>()
                 .map_err(|_| invalid(format!("invalid partition {}", item.path().display())))?;
-            if id == 0 || format!("{id:08}") != text || !item.file_type()?.is_file() {
+            if id == 0
+                || format!("{id:08}") != text
+                || !item.file_type().at("stat", &item.path())?.is_file()
+            {
                 return Err(invalid(format!(
                     "invalid partition {}",
                     item.path().display()
@@ -390,6 +405,11 @@ impl Backend for Linux {
     fn len(&self, name: &str) -> io::Result<u64> {
         let path = self.path(name);
         Ok(path.metadata().at("stat", &path)?.len())
+    }
+    fn has_slack(&self, name: &str) -> io::Result<bool> {
+        let path = self.path(name);
+        let m = path.metadata().at("stat", &path)?;
+        Ok(m.blocks().saturating_mul(512) > m.len())
     }
     fn truncate(&self, name: &str, len: u64) -> io::Result<()> {
         let path = self.path(name);
@@ -414,7 +434,7 @@ impl Backend for Linux {
                 .open(&path)
                 .at("open for direct IO", &path)?;
             self.validate_io(&file, offset, &buf)?;
-            file.read_at(&mut buf, offset)
+            retry_interrupted(|| file.read_at(&mut buf, offset))
         })();
         (buf, result)
     }
@@ -422,7 +442,7 @@ impl Backend for Linux {
         let result = (|| {
             let file = self.writer(name)?;
             self.validate_io(&file, offset, &buf)?;
-            file.write_at(&buf, offset)
+            retry_interrupted(|| file.write_at(&buf, offset))
         })();
         (buf, result)
     }
@@ -430,12 +450,16 @@ impl Backend for Linux {
         let f = self.writer(name)?;
         let offset = i64::try_from(offset).map_err(|_| invalid("allocation offset overflow"))?;
         let len = i64::try_from(len).map_err(|_| invalid("allocation length overflow"))?;
-        // SAFETY: the file remains open, and both ranges are representable
-        // kernel offsets. KEEP_SIZE leaves the last valid byte at EOF.
-        if unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, offset, len) } != 0 {
-            return Err(Error::last_os_error()).at("preallocate", &self.path(name));
-        }
-        Ok(())
+        retry_interrupted(|| {
+            // SAFETY: the file remains open and the offsets fit the kernel ABI.
+            if unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, offset, len) }
+                != 0
+            {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        })
+        .at("preallocate", &self.path(name))
     }
     fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
         let path = self.path(name);
@@ -480,6 +504,11 @@ impl Backend for Linux {
         }
         .at("sync", &path)
     }
+    fn discard_index(&self, path: &str) {
+        if let Ok(mut files) = self.writing.lock() {
+            files.remove(path);
+        }
+    }
     fn discard_handles(&self) {
         if let Ok(mut files) = self.writing.lock() {
             files.clear();
@@ -513,7 +542,36 @@ impl Backend for Linux {
         } else {
             low
         };
-        Ok(free.saturating_sub(extra) <= threshold
-            || (!self.shared && space(&self.pair.meta)?.1 <= cfg.meta_reserve))
+        // A probe may finish after a whole swap, with the other buffer
+        // already full. Neither buffer can be refused by the writer.
+        let pending = (cfg.buffer_bytes as u64)
+            .saturating_mul(2)
+            .saturating_add(cfg.allocation_step);
+        Ok(
+            free.saturating_sub(extra).saturating_sub(pending) <= threshold
+                || (!self.shared && space(&self.pair.meta)?.1 <= cfg.meta_reserve),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_only_interrupted_calls() {
+        let mut calls = 0;
+        let count = retry_interrupted(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!((count, calls), (7, 2));
+        let err = retry_interrupted::<()>(|| Err(Error::from_raw_os_error(libc::EIO))).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
     }
 }

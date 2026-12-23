@@ -31,7 +31,7 @@ pub(crate) enum Job {
 }
 
 pub(crate) enum Output {
-    Written(io::Result<Vec<Arc<Block>>>),
+    Written(io::Result<Vec<Arc<Block>>>, bool),
     Fatal(io::Error),
     Read(Ticket, read::Result),
     Capacity(io::Result<bool>),
@@ -52,14 +52,18 @@ impl Writer {
                 if entries.iter().any(|e| matches!(e, Entry::Clean(..)))
                     && let Err(e) = self.files.close(d).await
                 {
-                    return Output::Written(Err(e));
+                    return Output::Written(Err(e), self.full);
                 }
                 self.journal.append(d, entries).await.map(|()| Vec::new())
             }
-            Job::Flush(flush) => match self.files.flush(d, &mut self.journal, &flush).await {
+            Job::Flush(flush) => match self
+                .files
+                .flush(d, &mut self.journal, &flush, &mut self.full)
+                .await
+            {
                 Err(e) if self.journal.poisoned => return Output::Fatal(e),
                 Err(e) => {
-                    if let Err(error) = self.files.abandon(d, flush.now) {
+                    if let Err(error) = self.files.abandon(d, flush.now).await {
                         return Output::Fatal(error);
                     }
                     Err(e)
@@ -68,16 +72,15 @@ impl Writer {
             },
             Job::Capacity(now) => {
                 if let Err(e) = self.files.tick(d, now).await {
-                    if let Err(error) = self.files.abandon(d, now) {
+                    if let Err(error) = self.files.abandon(d, now).await {
                         return Output::Fatal(error);
                     }
+                    self.full = true;
                     return Output::Capacity(Err(e));
                 }
                 step().await;
                 let full = d.full(0, self.full);
-                if let Ok(value) = full {
-                    self.full = value;
-                }
+                self.full = full.as_ref().copied().unwrap_or(true);
                 return Output::Capacity(full);
             }
         };
@@ -87,7 +90,7 @@ impl Writer {
         {
             self.full = true;
         }
-        Output::Written(result)
+        Output::Written(result, self.full)
     }
 }
 

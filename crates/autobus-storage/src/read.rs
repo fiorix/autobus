@@ -122,6 +122,19 @@ struct Collector {
     page: Option<ReadPage>,
 }
 
+// A scan proves coverage through the previous offset. Keep that
+// information even when it cannot return the requested page.
+fn missing(range: OffsetRange, first: u64, next: Option<Offset>) -> StoreError {
+    let last = next
+        .map_or(range.last().get(), |o| o.get().saturating_sub(1))
+        .min(range.last().get());
+    let gap = Offset::new(first)
+        .zip(Offset::new(last))
+        .and_then(|(a, b)| OffsetRange::new(a, b))
+        .unwrap_or(range);
+    StoreError::Unavailable(gap)
+}
+
 impl Collector {
     fn new(scan: &Scan) -> Self {
         let page = match &scan.purpose {
@@ -168,7 +181,7 @@ impl Collector {
             return Ok(false);
         }
         if off.get() != self.next {
-            return Err(StoreError::Unavailable(scan.range));
+            return Err(missing(scan.range, self.next, Some(off)));
         }
         match &scan.purpose {
             Purpose::Compare(expected) => {
@@ -252,7 +265,7 @@ impl Scan {
                     if !segment.may_match(self.key, queue, addr, *start_ms))
                 {
                     if out.next < range.first().get() {
-                        return Err(StoreError::Unavailable(self.range));
+                        return Err(missing(self.range, out.next, Some(range.first())));
                     }
                     let through = range.last().min(self.range.last());
                     out.page.as_mut().expect("page collector").scanned_through = through;
@@ -291,7 +304,7 @@ impl Scan {
             }
         }
         if self.hot.first.map(Offset::get) != Some(out.next) {
-            return Err(StoreError::Unavailable(self.range));
+            return Err(missing(self.range, out.next, self.hot.first));
         }
         if let Purpose::Page(op) = &self.purpose {
             for item in self.hot.items {
@@ -312,6 +325,6 @@ impl Scan {
         if self.hot.through == self.range.last() {
             return Ok(out.page);
         }
-        Err(StoreError::Unavailable(self.range))
+        Err(missing(self.range, self.hot.through.get() + 1, None))
     }
 }
