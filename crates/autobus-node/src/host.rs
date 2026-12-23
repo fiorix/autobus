@@ -597,14 +597,15 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             // assigned. Once assigned it runs to its end.
                             let waited = self.clock.now().saturating_since(arrived);
                             let budget = self.core.admission_budget();
-                            if waited > budget {
+                            // What the queue did not use up is what the
+                            // publish has left, here or at the node it
+                            // is handed to, in whole milliseconds. With
+                            // none left it is refused, on either path.
+                            let left = budget.saturating_sub(waited);
+                            let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                            if left_ms == 0 {
                                 let _ = reply.send(Err(PublishError::CapacityExhausted));
                             } else {
-                                // What the queue did not use up is what
-                                // the publish has left, here or at the
-                                // node it is handed to.
-                                let left = budget.saturating_sub(waited);
-                                let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                                 next_id += 1;
                                 publishes.insert(next_id, reply);
                                 self.core.publish_within(next_id, publish, left_ms);

@@ -84,9 +84,17 @@ const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
 /// a single message ID still comes back in bounded pieces.
 const ID_SCAN_SPAN: u64 = 65_536;
 
-/// The most pages one scan takes in a row when the store has them at
-/// hand. Then everything else the node has to do gets its turn.
+/// The most pages the scans take between two calls of the host when the
+/// store has them at hand. Then everything else the node has to do gets
+/// its turn.
 const ID_SCAN_PAGES: u32 = 16;
+
+// A wait in whole milliseconds, rounded up. Time for admission is spent
+// by the millisecond: what two nodes each round down could pass a
+// publish whose time is gone.
+fn charged_ms(waited: Duration) -> u64 {
+    u64::try_from(waited.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
 
 // The message IDs of earlier epochs, being read from this node's own
 // store for a sequencer that started without them. With them it knows
@@ -290,6 +298,9 @@ pub struct Core<S, R, C> {
     // The history each scan that came to nothing was planned from. The
     // same history is not read again: it would end the same way.
     id_scans_failed: BTreeMap<EpochKey, Vec<(EpochKey, Slot, u32)>>,
+    // How many pages the scans may still take at once before the host
+    // calls again.
+    id_pages_left: u32,
     // The highest registry slot a peer named that this node has not
     // applied, the barrier asked for it, and when to ask again.
     catch_up_to: Slot,
@@ -380,6 +391,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             taken_seq: 0,
             id_scans: BTreeMap::new(),
             id_scans_failed: BTreeMap::new(),
+            id_pages_left: ID_SCAN_PAGES,
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
@@ -455,6 +467,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// what is due.
     pub fn poll(&mut self) {
         self.tick();
+        self.id_pages_left = ID_SCAN_PAGES;
         self.settle();
         self.timers();
         self.settle();
@@ -731,7 +744,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.taken_seq += 1;
                 let token = TAKEN | self.taken_seq;
                 self.taken.insert(token, (origin, forward.id));
-                let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+                let waited_ms = charged_ms(waited);
                 if forward.budget_ms <= waited_ms || self.taken.len() > MAX_FORWARDS {
                     // Its time for admission is used up, or too many wait
                     // here already. No position is assigned.
@@ -861,8 +874,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// What is to be sent to other nodes since the last call, in order.
     /// A publish on its way to another node is charged the time it
-    /// waited here since it was handed over, and one that has none left
-    /// does not leave: nothing was assigned, and its publisher is told.
+    /// waited here since it was handed over, up to this call, and one
+    /// that has none left does not leave: nothing was assigned, and its
+    /// publisher is told. The caller hands the batch on without waiting.
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
         self.tick();
         let now = self.now;
@@ -880,7 +894,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // Its wait already ended. Nobody waits for it.
                 return false;
             };
-            let waited = u64::try_from(now.saturating_since(made).as_millis()).unwrap_or(u64::MAX);
+            let waited = charged_ms(now.saturating_since(made));
             if waited >= forward.budget_ms {
                 late.push(forward.id);
                 return false;
@@ -1773,21 +1787,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // Reads on for one scan until the store keeps it waiting, the scan is
     // through, or something ends it.
     fn scan_on(&mut self, key: EpochKey) {
-        let mut pages = 0;
         loop {
             // The time is read again for every step: pages that come at
             // once must not leave the hand-over with a reading from
             // before them.
             self.tick();
             let now = self.now;
-            if pages == ID_SCAN_PAGES {
-                // It goes on at the next call, which is due at once.
+            if self.id_pages_left == 0 {
+                // It goes on at the host's next call, which is due at
+                // once.
                 if let Some(scan) = self.id_scans.get_mut(&key) {
                     scan.retry_at = Some(now);
                 }
                 return;
             }
-            pages += 1;
             let wanted = self
                 .process
                 .as_ref()
@@ -1842,6 +1855,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             match self.store.submit(StoreOp::Read(op.clone()), now) {
                 Ok(Started::Ready(StoreReply::Page(page))) => {
+                    // Only a page that came at once counts: one that the
+                    // store reads from disk gives everything else its
+                    // turn by itself.
+                    self.id_pages_left -= 1;
                     if !self.take_ids(key, &op, window_ms, page) {
                         return;
                     }

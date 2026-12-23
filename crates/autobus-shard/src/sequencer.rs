@@ -498,9 +498,6 @@ impl Sequencer {
             if !self.ids_ready(now) {
                 return Err(Err(PublishError::IdNotReady));
             }
-            if !self.ids_complete {
-                self.history_closed = true;
-            }
             let id_key = (publish.queue.clone(), msg_id.clone());
             match self.ids.get(&id_key) {
                 Some(entry) if matches!(entry.state, IdState::Pending) => {
@@ -591,6 +588,12 @@ impl Sequencer {
         self.pending_bytes += bytes;
         self.admitted_bytes += bytes;
         if let Some(msg_id) = msg_id {
+            // Only now does the table hold something history does not
+            // know. A publish that was refused on the way here left it
+            // as it was, and history can still be loaded.
+            if !self.ids_complete {
+                self.history_closed = true;
+            }
             self.ids.insert(
                 (publish.queue, msg_id),
                 IdEntry {
@@ -2510,6 +2513,50 @@ mod tests {
             Position::new(key(0, 1).generation, key(0, 1).epoch, offset(3)).expect("a position");
         let history = [(queue("orders"), Bytes::from_static(b"x"), stale, 120_000)];
         assert!(!seq.load_ids(history, at(121_001)));
+    }
+
+    #[test]
+    fn a_refused_publish_with_an_id_leaves_history_open() {
+        let view = successor_view(Phase::Recovered, 13, |_| {});
+        let epoch = view.epoch(key(0, 2)).expect("epoch").clone();
+        let limits = Limits {
+            max_pending_records: 1,
+            ..Limits::default()
+        };
+        let mut seq = Sequencer::new(
+            &epoch,
+            me(),
+            Arc::clone(&view),
+            limits,
+            IdReadiness::Incomplete,
+            MonoTime::ZERO,
+        );
+        let mut out = Vec::new();
+        seq.on_view(at(0), view, &mut out);
+        // The window is waited out. One record without an ID fills what
+        // may be pending, and the first publish with an ID is refused.
+        seq.publish(at(120_000), WALL, 1, message("orders", None), &mut out);
+        seq.publish(at(120_000), WALL, 2, message("orders", Some("x")), &mut out);
+        assert_eq!(acks(&out), [(2, Err(PublishError::CapacityExhausted))]);
+        // Nothing of this epoch entered the table. When a loss starts
+        // the wait again, history is still wanted and still loads.
+        let hold = |shard: &mut autobus_core::registry::ShardView| {
+            shard.id_hold = Some(IdHold {
+                since: Slot(14),
+                base_ms: None,
+                window_ms: 10_000,
+            });
+        };
+        seq.on_view(
+            at(121_000),
+            successor_view(Phase::Recovered, 14, hold),
+            &mut out,
+        );
+        assert!(seq.wants_ids(at(121_001)));
+        let earlier =
+            Position::new(key(0, 1).generation, key(0, 1).epoch, offset(3)).expect("a position");
+        let history = [(queue("orders"), Bytes::from_static(b"x"), earlier, 120_000)];
+        assert!(seq.load_ids(history, at(121_001)));
     }
 
     #[test]
