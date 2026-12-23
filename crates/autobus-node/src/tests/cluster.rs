@@ -395,9 +395,27 @@ impl Cluster {
         }
     }
 
+    // The pair reaches each other again. Each end dials its links anew
+    // and is told when they are up, as a transport does.
     fn heal(&mut self, a: u64, b: u64) {
-        self.cut.remove(&(a, b));
-        self.cut.remove(&(b, a));
+        let was_cut = self.cut.remove(&(a, b)) | self.cut.remove(&(b, a));
+        if !was_cut || !self.running(a) || !self.running(b) {
+            return;
+        }
+        for (from, to) in [(a, b), (b, a)] {
+            for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+                self.link_seq += 1;
+                let link = self.link_seq;
+                self.links.insert((from, to, class), link);
+                let origin = Origin {
+                    peer: self.peer_id(to),
+                    class,
+                    dialed: true,
+                    link,
+                };
+                self.core(from).peer_up(origin);
+            }
+        }
     }
 
     // The node that sequences the current epoch of the queue's shard.
@@ -807,6 +825,25 @@ fn a_publish_that_waited_out_its_time_unsent_never_leaves() {
         cluster.publish(ingress, "orders", Some("m")),
         Ok((1, 1, false))
     );
+}
+
+#[test]
+fn a_commit_lost_with_its_link_is_sent_again_when_the_link_is_back() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // The member holds the record. The link drops before the sequencer
+    // says that it committed, and that word is lost with it.
+    cluster.cut(sequencer, member);
+    cluster.pass(30);
+    assert!(cluster.read(member, "orders").is_empty());
+    // Nothing else is published. The link returns, and the member learns
+    // the commit all the same.
+    cluster.heal(sequencer, member);
+    cluster.settle();
+    assert_eq!(cluster.read(member, "orders"), ["1:1"]);
 }
 
 #[test]

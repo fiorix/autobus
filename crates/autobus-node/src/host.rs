@@ -520,7 +520,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             }
             Some(LinkEvent::Message(origin, message)) => self.core.peer(origin, message),
             Some(LinkEvent::Down(origin)) => self.core.peer_down(origin),
-            Some(LinkEvent::Up(_)) => {}
+            Some(LinkEvent::Up(origin)) => self.core.peer_up(origin),
             // That queue is closed for good: the links are gone. The
             // node goes on without them.
             None => match class {
