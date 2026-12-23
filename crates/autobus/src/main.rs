@@ -106,6 +106,8 @@ enum Commands {
     Shard(cmd_admin::ShardArgs),
     /// Manage cluster join tokens.
     Token(cmd_admin::TokenArgs),
+    /// Manage client NKeys.
+    Key(cmd_admin::KeyArgs),
 }
 
 /// Builds a [`ClientConfig`] from global CLI flags and environment variables.
@@ -197,6 +199,7 @@ fn main() -> ExitCode {
             Commands::Node(args) => cmd_admin::run_node(&cli.global, args).await,
             Commands::Shard(args) => cmd_admin::run_shard(&cli.global, args).await,
             Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
+            Commands::Key(args) => cmd_admin::run_key(&cli.global, args).await,
         }
     });
     ExitCode::from(code)
