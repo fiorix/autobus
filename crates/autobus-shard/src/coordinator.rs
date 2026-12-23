@@ -41,11 +41,22 @@ const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// before it makes it again.
 const PROPOSE_AGAIN: Duration = Duration::from_secs(1);
 /// How long a holder may take to read a stretch back and check it, the
-/// first time it is asked. A holder that ran out of time is given twice
-/// as long the next time.
+/// first time it is asked.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A holder that ran out of time is given twice as long the next time,
+/// up to this. Silence alone gives no more: a call that was lost would
+/// otherwise be waited for longer each time it happens. A holder is
+/// given longer than this once one of its scans has shown, by ending
+/// well after it was given up on, that it needs it.
+const VERIFY_TIMEOUT_MAX: Duration = Duration::from_secs(640);
 /// How long a node may take to copy a stretch from a holder.
 const COPY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a holder that lacked a stretch is left alone while nobody is
+/// known to hold it, before it is asked what it holds now.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// How many calls that were given up on are remembered for what they may
+/// still report. The oldest are forgotten first.
+const RETIRED: usize = 64;
 
 /// What the host must do for the coordinator.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +82,15 @@ struct Asked {
     at: MonoTime,
     // How long the holder was given.
     allowed: Duration,
+}
+
+// A call that was given up on before it was answered.
+#[derive(Clone, Copy, Debug)]
+struct Retired {
+    // The holder to copy from, for a copy.
+    source: Option<Incarnation>,
+    // When the call was made.
+    at: MonoTime,
 }
 
 // A holder's current boot and a stretch: what a call, a pause or a note
@@ -101,16 +121,22 @@ struct Recovery {
     // Holders that said they lack a stretch, or hold it damaged. They are
     // asked to copy it from one that holds it.
     lacking: BTreeSet<Held>,
-    // The one call to each holder whose word about its stretch counts:
-    // the last one made, a verification or a copy. An answer to an
-    // earlier call says how things were before, and a later call may be
-    // about to say otherwise, so it proves nothing. Absent once the
+    // The one call to each holder whose word that it holds its stretch
+    // counts: the last one made, a verification or a copy. An answer to
+    // an earlier call says how things were before, and a later call may
+    // be about to say otherwise, so it proves nothing. Absent once the
     // holder was found without the stretch, until it is asked anew.
     latest: BTreeMap<Held, u64>,
-    // Copies that were given up on, by their number, with the source
-    // each named and the stretch. If the holder then says the source
-    // did not have what it had claimed, the claim is still taken back.
-    retired_copies: BTreeMap<u64, Held>,
+    // Calls that were given up on, by their number. What they still
+    // report is not lost: a holder's word that a stretch is missing or
+    // damaged counts whichever call brings it, and a verification that
+    // ends well after all tells how long that holder's scans take.
+    retired: BTreeMap<u64, Retired>,
+    // When a holder that lacks a stretch nobody is known to hold is
+    // asked what it holds now. Another node may coordinate too and have
+    // had it copy the stretch since: what is noted here of it is then
+    // old, and nothing else would ever say so.
+    look_again_at: BTreeMap<Held, MonoTime>,
     // The holder each copy was last asked to copy from. The next attempt
     // tries another, so that one unreachable source does not stand in the
     // way of the others.
@@ -239,6 +265,12 @@ impl Coordinator {
                 let held = (call.to, call.range);
                 let out_now = recovery.verifying.get(&held).copied();
                 let answers_it = out_now.is_some_and(|asked| asked.call == call);
+                // What is remembered of a call that was given up on is
+                // used once, by its answer, whatever the answer is.
+                let retired = match answers_it {
+                    true => None,
+                    false => recovery.retired.remove(&call.id),
+                };
                 match result {
                     // The holder's statement that it holds exactly the
                     // stretch asked. It counts from the last call made
@@ -252,13 +284,30 @@ impl Coordinator {
                             && receipt.holder == call.to
                             && receipt.ranges == [call.range] =>
                     {
+                        // A verification that ends well after it was
+                        // given up on shows how long this holder's scans
+                        // take. The next one is given twice that.
+                        if let Some(Retired { source: None, at }) = retired {
+                            let took = now.saturating_since(at);
+                            let longer = took.checked_mul(2).unwrap_or(took);
+                            let patience = recovery.patience.entry(held).or_insert(VERIFY_TIMEOUT);
+                            *patience = (*patience).max(longer);
+                        }
                         if recovery.latest.get(&held) != Some(&call.id) {
                             // An answer to an earlier call proves
                             // nothing by itself. For a holder that is
                             // noted as lacking the stretch it is a
                             // reason to look once more before a copy is
                             // asked for: the copy may be there.
-                            if out_now.is_none() && recovery.lacking.remove(&held) {
+                            if answers_it {
+                                // The call that is out stopped counting
+                                // when the holder was doubted. It is
+                                // answered, and the holder is asked what
+                                // it holds, also after a copy.
+                                recovery.verifying.remove(&held);
+                                recovery.lacking.remove(&held);
+                                self.drive(now, out);
+                            } else if out_now.is_none() && recovery.lacking.remove(&held) {
                                 self.drive(now, out);
                             }
                             return;
@@ -270,14 +319,37 @@ impl Coordinator {
                             recovery.verifying.remove(&held);
                         }
                     }
-                    // A copy that was given up on reports, late, that its
-                    // source did not have the stretch. The source's
-                    // claim is taken back all the same.
+                    // A holder's word that a stretch is missing or damaged
+                    // counts whichever call brings it. The call may be
+                    // one that was given up on, and its scan may have
+                    // looked after the scan of a later call did: nobody
+                    // can tell here which saw the store last. What it
+                    // speaks against is taken back, and only a call made
+                    // from now on counts again.
                     Err(RangeError::Unavailable(_) | RangeError::Corrupt(_)) if !answers_it => {
-                        let Some(source) = recovery.retired_copies.remove(&call.id) else {
-                            return;
+                        // An earlier boot ended before the one that
+                        // holds the store now began: what it saw is
+                        // older than anything this one has said.
+                        let holders = match &recovery.basis {
+                            Some((_, holders, _)) if holders.contains(&call.to) => holders.clone(),
+                            _ => return,
                         };
-                        distrust(recovery, source);
+                        match retired {
+                            // A verification: about the holder itself.
+                            Some(Retired { source: None, .. }) => distrust(recovery, held),
+                            // A copy: about the source it named.
+                            Some(Retired {
+                                source: Some(source),
+                                ..
+                            }) => distrust(recovery, (source, call.range)),
+                            // A call that is not remembered here. It may
+                            // have been either, from any source.
+                            None => {
+                                for holder in holders {
+                                    distrust(recovery, (holder, call.range));
+                                }
+                            }
+                        }
                     }
                     // Anything else counts only as the answer to the call
                     // that is out.
@@ -333,6 +405,61 @@ impl Coordinator {
         self.drive(now, out);
     }
 
+    /// A request that never left this node. A verification or a copy
+    /// among them told its holder nothing: it is asked again after a
+    /// pause, and the holder is given no longer for it, since nothing
+    /// was learned about how long it takes.
+    pub fn on_unsent(&mut self, now: MonoTime, request: &Request) {
+        let (call, source) = match request {
+            Request::Verify(call) => (*call, None),
+            Request::Repair(repair) => (repair.call, Some(repair.source)),
+            _ => return,
+        };
+        let Some(recovery) = self.recoveries.get_mut(&call.key) else {
+            return;
+        };
+        let held = (call.to, call.range);
+        if recovery
+            .verifying
+            .get(&held)
+            .is_none_or(|asked| asked.call != call)
+        {
+            return;
+        }
+        recovery.verifying.remove(&held);
+        recovery.verify_again_at.insert(held, now + ASK_AGAIN);
+        // The source was not tried, and nothing speaks against it.
+        if let Some(source) = source {
+            recovery.same_source.insert(held, source.node);
+        }
+    }
+
+    /// The link that carried this node's calls to `node` is gone. An
+    /// answer comes back on the connection its call went out on, so the
+    /// calls that are out to that node will not be answered. Each is
+    /// made again after a pause, and the node is given no longer for it.
+    pub fn on_link_down(&mut self, now: MonoTime, node: NodeId) {
+        for recovery in self.recoveries.values_mut() {
+            let lost: Vec<Held> = recovery
+                .verifying
+                .keys()
+                .filter(|(holder, _)| holder.node == node)
+                .copied()
+                .collect();
+            for held in lost {
+                let Some(asked) = recovery.verifying.remove(&held) else {
+                    continue;
+                };
+                recovery.verify_again_at.insert(held, now + ASK_AGAIN);
+                // A copy may have been made all the same. The holder is
+                // asked what it holds before it copies again.
+                if asked.source.is_some() {
+                    recovery.lacking.remove(&held);
+                }
+            }
+        }
+    }
+
     /// When [`on_timeout`](Self::on_timeout) next has something to do.
     pub fn next_deadline(&self) -> Option<MonoTime> {
         let seal_wait = Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
@@ -344,6 +471,7 @@ impl Coordinator {
                     .values()
                     .map(|asked| asked.at + asked.allowed + ASK_AGAIN)
                     .chain(recovery.verify_again_at.values().copied())
+                    .chain(recovery.look_again_at.values().copied())
                     .min();
                 [
                     recovery.seal_asked_at.map(|at| at + ASK_AGAIN),
@@ -657,12 +785,8 @@ impl Coordinator {
                 .map(|(held, _)| *held)
                 .collect();
             for held in stale {
-                if let Some(asked) = recovery.verifying.remove(&held)
-                    && let Some(source) = asked.source
-                {
-                    recovery
-                        .retired_copies
-                        .insert(asked.call.id, (source, held.1));
+                if let Some(asked) = recovery.verifying.remove(&held) {
+                    retire(recovery, asked);
                 }
             }
             recovery.verify_again_at.clear();
@@ -684,20 +808,28 @@ impl Coordinator {
         });
         let current =
             |(holder, stretch): &Held| holders.contains(holder) && stretches.contains(stretch);
-        recovery.verifying.retain(|held, _| current(held));
+        // A call for a stretch that changed, because more of the epoch
+        // was proven since, is given up on.
+        let changed: Vec<Held> = recovery
+            .verifying
+            .keys()
+            .filter(|held| !current(held))
+            .copied()
+            .collect();
+        for held in changed {
+            if let Some(asked) = recovery.verifying.remove(&held) {
+                retire(recovery, asked);
+            }
+        }
         recovery.verify_again_at.retain(|held, _| current(held));
+        recovery.look_again_at.retain(|held, _| current(held));
         recovery.lacking.retain(current);
         recovery.last_source.retain(|held, _| current(held));
         recovery.same_source.retain(|held, _| current(held));
         recovery.patience.retain(|held, _| current(held));
         // A note about a boot that is gone is about a store nobody is
         // asked any more.
-        recovery
-            .latest
-            .retain(|(holder, _), _| holders.contains(holder));
-        recovery
-            .retired_copies
-            .retain(|_, (source, _)| holders.contains(source));
+        recovery.latest.retain(|held, _| current(held));
         // What has run out is retired before anything is decided on it,
         // so that nothing stays due once it is over.
         recovery.verify_again_at.retain(|_, at| now < *at);
@@ -711,23 +843,20 @@ impl Coordinator {
             let Some(asked) = recovery.verifying.remove(&held) else {
                 continue;
             };
+            retire(recovery, asked);
             match asked.source {
                 // A verification that took too long is given twice as
-                // long the next time, without a limit: a scan that needs
-                // longer than any fixed time would otherwise be asked
-                // for again just before it ends, for ever. Its answer
-                // still counts until the next call is made.
+                // long the next time, up to a limit. Its answer still
+                // counts until the next call is made.
                 None => {
-                    let longer = asked.allowed.checked_mul(2).unwrap_or(asked.allowed);
-                    recovery.patience.insert(held, longer);
+                    let longer = (asked.allowed * 2).min(VERIFY_TIMEOUT_MAX);
+                    let patience = recovery.patience.entry(held).or_insert(VERIFY_TIMEOUT);
+                    *patience = (*patience).max(longer);
                 }
                 // A copy that was never answered may have been made. The
                 // holder is asked what it holds before it copies again.
-                Some(source) => {
+                Some(_) => {
                     recovery.lacking.remove(&held);
-                    recovery
-                        .retired_copies
-                        .insert(asked.call.id, (source, held.1));
                 }
             }
         }
@@ -748,10 +877,7 @@ impl Coordinator {
                     continue;
                 }
                 // A holder that lacks the stretch copies it from one that
-                // has verified it, and from another one each time. Until
-                // somebody holds it there is nobody to copy from, and
-                // nothing is due: asking it to verify again would only
-                // repeat its answer.
+                // has verified it, and from another one each time.
                 let source = if recovery.lacking.contains(&held) {
                     let mut sources = holders.iter().filter(|other| {
                         other.node != holder.node && holds(&recovery.receipts, other.node, stretch)
@@ -766,11 +892,29 @@ impl Coordinator {
                                 .find(|other| last.is_none_or(|last| other.node > last))
                         })
                         .or_else(|| sources.next());
-                    let Some(source) = next else {
-                        continue;
-                    };
-                    recovery.last_source.insert(held, source.node);
-                    Some(*source)
+                    match next {
+                        Some(source) => {
+                            recovery.look_again_at.remove(&held);
+                            recovery.last_source.insert(held, source.node);
+                            Some(*source)
+                        }
+                        // Until somebody holds it there is nobody to
+                        // copy from. What is noted of this holder may be
+                        // old by then: after a pause it is asked what it
+                        // holds now.
+                        None => {
+                            let due = recovery
+                                .look_again_at
+                                .entry(held)
+                                .or_insert(now + LOOK_AGAIN);
+                            if now < *due {
+                                continue;
+                            }
+                            recovery.look_again_at.remove(&held);
+                            recovery.lacking.remove(&held);
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
@@ -903,13 +1047,28 @@ impl Coordinator {
     }
 }
 
-// Takes back what `held`'s holder was counted for on that stretch. No
-// call to it counts until it is asked anew.
+// Takes back what `held`'s holder was counted for on that stretch and on
+// any that shares an offset with it: the stretch asked about may have
+// changed since the call that found the damage. No call to the holder
+// counts for those until it is asked anew.
 fn distrust(recovery: &mut Recovery, held: Held) {
     recovery.receipts.retain(|known| {
         known.holder != held.0 || !known.ranges.iter().any(|range| overlaps(range, &held.1))
     });
-    recovery.latest.remove(&held);
+    recovery
+        .latest
+        .retain(|(holder, stretch), _| *holder != held.0 || !overlaps(stretch, &held.1));
+}
+
+// Remembers a call that is given up on, by its number.
+fn retire(recovery: &mut Recovery, asked: Asked) {
+    let Asked {
+        call, source, at, ..
+    } = asked;
+    recovery.retired.insert(call.id, Retired { source, at });
+    while recovery.retired.len() > RETIRED {
+        recovery.retired.pop_first();
+    }
 }
 
 // Whether two stretches share an offset.
@@ -1470,39 +1629,233 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_that_needs_longer_than_any_fixed_time_is_given_it_in_the_end() {
+    fn scans_that_take_longer_than_any_fixed_time_earn_it_by_ending() {
         let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
-        // The third member answers at once. The other two need twenty
-        // minutes for every scan, far longer than they are first given.
-        let third = verifications(&out)[2];
-        coordinator.on_reply(at(1), verified(third, 23), &mut out);
-        // Each time their calls run out they are asked again and given
-        // twice as long, until a call is out that leaves them the time.
-        let (now, slow) = loop {
-            let due = coordinator.next_deadline().expect("a call is out");
-            let now = due.as_nanos() / 1_000_000;
-            out.clear();
-            coordinator.on_timeout(at(now), &mut out);
-            let asked = verifications(&out);
-            if asked.len() == 2 && asked[0].timeout_ms >= 1_280_000 {
-                break (now, asked);
+        // The third member answers at once. Every scan of the other two
+        // takes twenty minutes, far longer than they are first given,
+        // and each of them ends well, whether anybody still waits for it
+        // or not.
+        const SCAN: u64 = 1_200_000;
+        let mut scans: Vec<(u64, RangeCall)> = Vec::new();
+        let (mut now, mut made) = (0, 0);
+        let commands = loop {
+            for call in verifications(&out) {
+                made += 1;
+                let ends = if call.to.node == NodeId(3) {
+                    now
+                } else {
+                    now + SCAN
+                };
+                scans.push((ends, call));
             }
-            assert!(now < 86_400_000, "no call was ever given long enough");
+            if let Some(commands) = proposals(&out).pop() {
+                break commands;
+            }
+            out.clear();
+            let due = coordinator
+                .next_deadline()
+                .map(|due| due.as_nanos() / 1_000_000);
+            let ends = scans.iter().map(|(ends, _)| *ends).min();
+            now = match (due, ends) {
+                (Some(due), Some(ends)) => due.min(ends),
+                (due, ends) => due.or(ends).expect("something is due"),
+            };
+            assert!(now < 7_200_000, "the three were never counted together");
+            assert!(made < 40, "{made} calls by {now}");
+            let (ended, running) = scans.into_iter().partition(|(ends, _)| *ends <= now);
+            scans = running;
+            for (_, call) in ended {
+                coordinator.on_reply(at(now), verified(call, 23), &mut out);
+            }
+            coordinator.on_timeout(at(now), &mut out);
         };
-        // Both answer within that call's time, twenty minutes after it
-        // was made, and count together.
-        out.clear();
-        coordinator.on_reply(at(now + 1_200_000), verified(slow[0], 23), &mut out);
-        assert!(proposals(&out).is_empty(), "{out:?}");
-        coordinator.on_reply(at(now + 1_200_001), verified(slow[1], 23), &mut out);
-        let commands = proposals(&out).pop().expect("a proposal");
         let [Command::Recovered { receipts, .. }] = &commands[..] else {
             panic!("expected Recovered, got {commands:?}");
         };
         assert_eq!(receipts.len(), 3);
+    }
+
+    #[test]
+    fn silence_earns_a_holder_no_more_than_a_fixed_time() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        // Nobody answers for a day: every call is lost on its way.
+        let mut now = 0;
+        let mut longest = 0;
+        while now < 86_400_000 {
+            now = coordinator
+                .next_deadline()
+                .expect("calls are out")
+                .as_nanos()
+                / 1_000_000;
+            out.clear();
+            coordinator.on_timeout(at(now), &mut out);
+            for call in verifications(&out) {
+                longest = longest.max(call.timeout_ms);
+            }
+        }
+        // A call that is lost now is made again within that time, not
+        // after as long as the silence has lasted.
+        assert_eq!(longest, 640_000);
+    }
+
+    #[test]
+    fn a_call_that_never_left_is_made_again_soon_and_given_no_longer() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[1], 23), &mut out);
+        coordinator.on_reply(at(1), verified(calls[2], 23), &mut out);
+        // The link to the first member is down for an hour: no call to
+        // it leaves this node. Each is made again half a second later,
+        // and the member is given what it was given at first.
+        let mut now = 1;
+        let mut call = calls[0];
+        while now < 3_600_000 {
+            coordinator.on_unsent(at(now), &Request::Verify(call));
+            assert_eq!(coordinator.next_deadline(), Some(at(now + 500)));
+            now += 500;
+            out.clear();
+            coordinator.on_timeout(at(now), &mut out);
+            let [again] = verifications(&out)[..] else {
+                panic!("expected the first member to be asked, got {out:?}");
+            };
+            assert_eq!((again.to, again.timeout_ms), (call.to, 10_000));
+            call = again;
+        }
+        // The link is back, and the member's answer counts.
+        out.clear();
+        coordinator.on_reply(at(now + 1), verified(call, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+    }
+
+    #[test]
+    fn a_copy_that_ends_after_its_holder_was_doubted_is_followed_by_a_look() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        out.clear();
+        coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
+        let [
+            Output::Send {
+                request: Request::Repair(copy),
+                ..
+            },
+        ] = &out[..]
+        else {
+            panic!("expected a copy, got {out:?}");
+        };
+        let copy = copy.call;
+        // While the third member copies, a call nobody remembers reports
+        // damage from it: everything said about the stretch is in doubt,
+        // what the copy is about to say included.
+        let forgotten = RangeCall {
+            id: 900,
+            ..calls[2]
+        };
+        coordinator.on_reply(at(4), damaged(forgotten), &mut out);
+        // The copy ends well. That counts for nothing by itself, and it
+        // is no reason to copy again either: the member is asked what it
+        // holds now.
+        out.clear();
+        coordinator.on_reply(at(5), verified(copy, 23), &mut out);
+        assert!(copies(&out).is_empty(), "{out:?}");
+        let [look] = verifications(&out)[..] else {
+            panic!("expected the third member to be asked, got {out:?}");
+        };
+        assert_eq!(look.to, calls[2].to);
+    }
+
+    #[test]
+    fn calls_out_on_a_link_that_went_down_are_made_again_soon() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        // The link to the second member goes down with its call out.
+        // The answer would have come back on it, so none will come: the
+        // member is asked again half a second later, and not after the
+        // ten seconds it was given.
+        coordinator.on_link_down(at(2), NodeId(2));
+        out.clear();
+        coordinator.on_timeout(at(502), &mut out);
+        let [again] = verifications(&out)[..] else {
+            panic!("expected the second member to be asked, got {out:?}");
+        };
+        assert_eq!((again.to, again.timeout_ms), (calls[1].to, 10_000));
+        coordinator.on_reply(at(503), verified(again, 23), &mut out);
+        // The third lacks the stretch and is told to copy it. That link
+        // goes down too. The copy may have been made all the same: the
+        // member is asked what it holds, not told to copy again.
+        out.clear();
+        coordinator.on_reply(at(504), lacks(calls[2]), &mut out);
+        assert_eq!(copies(&out).len(), 1, "{out:?}");
+        coordinator.on_link_down(at(505), NodeId(3));
+        out.clear();
+        coordinator.on_timeout(at(1_005), &mut out);
+        assert!(copies(&out).is_empty(), "{out:?}");
+        let [third] = verifications(&out)[..] else {
+            panic!("expected the third member to be asked, got {out:?}");
+        };
+        coordinator.on_reply(at(1_006), verified(third, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+    }
+
+    #[test]
+    fn a_copy_that_never_left_names_the_same_source_again() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        out.clear();
+        coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
+        let [request @ Output::Send { .. }] = &out[..] else {
+            panic!("expected a copy, got {out:?}");
+        };
+        let Output::Send {
+            request: request @ Request::Repair(copy),
+            ..
+        } = request
+        else {
+            panic!("expected a copy, got {out:?}");
+        };
+        let source = copy.source;
+        // It does not leave this node. Half a second later it is made
+        // again, of the same source: nobody has tried that one, and the
+        // next in turn is not due.
+        coordinator.on_unsent(at(4), request);
+        assert_eq!(coordinator.next_deadline(), Some(at(504)));
+        let mut again = Vec::new();
+        coordinator.on_timeout(at(504), &mut again);
+        let [
+            Output::Send {
+                request: Request::Repair(again),
+                ..
+            },
+        ] = &again[..]
+        else {
+            panic!("expected the copy again, got {again:?}");
+        };
+        assert_eq!(again.source, source);
+        assert_ne!(again.call.id, copy.call.id);
     }
 
     // Three members hold the stretch to verify. Each is asked, and asked
@@ -1632,15 +1985,108 @@ mod tests {
         let third = verifications(&out);
         assert_eq!(third.len(), 3, "{out:?}");
         // Its answer comes after that, and says so. Nobody waits for it
-        // any more, and the proof it would have refuted is gone already.
+        // any more. The call that is out to the first member was made
+        // before this was known, and its scan may have read the stretch
+        // before the damage: what it answers proves nothing.
         coordinator.on_reply(at(31_100), damaged(second[0]), &mut out);
         out.clear();
         coordinator.on_reply(at(31_200), verified(third[1], 23), &mut out);
         coordinator.on_reply(at(31_300), verified(third[2], 23), &mut out);
-        assert!(proposals(&out).is_empty(), "{out:?}");
-        // The first member counts again when a call made after that
-        // says it holds the stretch.
         coordinator.on_reply(at(31_400), verified(third[0], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The first member counts again when a call made after the
+        // report says it holds the stretch.
+        let [fourth] = verifications(&out)[..] else {
+            panic!("expected the first member to be asked anew, got {out:?}");
+        };
+        coordinator.on_reply(at(31_500), verified(fourth, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+    }
+
+    #[test]
+    fn damage_found_by_an_earlier_scan_takes_back_what_a_later_call_proved() {
+        let (mut coordinator, first, second) = asked_twice();
+        let mut out = Vec::new();
+        // The first member's second scan answers first, and well.
+        coordinator.on_reply(at(11_000), verified(second[0], 23), &mut out);
+        // Its first scan was slow to start. It read the stretch after
+        // the second had, and found it damaged. Which of the two saw the
+        // store last cannot be told from their numbers.
+        out.clear();
+        coordinator.on_reply(at(11_500), damaged(first[0]), &mut out);
+        let [again] = verifications(&out)[..] else {
+            panic!("expected the first member to be asked anew, got {out:?}");
+        };
+        assert_eq!(again.to, first[0].to);
+        out.clear();
+        coordinator.on_reply(at(11_600), verified(second[1], 23), &mut out);
+        coordinator.on_reply(at(11_700), verified(second[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The call made after the report finds the damage too, and the
+        // first member is told to copy the stretch.
+        coordinator.on_reply(at(11_800), damaged(again), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let asked = copies(&out);
+        assert!(
+            !asked.is_empty() && asked.iter().all(|(to, from)| *to == 1 && *from != 1),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_report_of_damage_by_a_call_nobody_remembers_puts_every_holder_in_doubt() {
+        let reboot = |boot| {
+            with_nodes(
+                handoff(3, Phase::Decided, 24, decided(40, Vec::new(), 38)),
+                &[(3, node_view(true, boot))],
+            )
+        };
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        // The third member boots again and is asked as it is now.
+        out.clear();
+        coordinator.on_view(at(3), reboot(24), &mut out);
+        let [fresh] = verifications(&out)[..] else {
+            panic!("expected one verification, got {out:?}");
+        };
+        // A call of an earlier turn of this node, which it has no note
+        // of, reports damage from the boot that is gone. That boot ended
+        // before the one that holds the store now began: nothing follows.
+        let forgotten = RangeCall {
+            id: 900,
+            ..calls[2]
+        };
+        out.clear();
+        coordinator.on_reply(at(4), damaged(forgotten), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // The same from the boot that holds the store now. The call may
+        // have been a verification of that member or a copy it made
+        // from either of the others: all three are in doubt.
+        let forgotten = RangeCall { id: 901, ..fresh };
+        coordinator.on_reply(at(5), damaged(forgotten), &mut out);
+        let asked: Vec<u64> = verifications(&out)
+            .iter()
+            .map(|call| call.to.node.0)
+            .collect();
+        assert_eq!(asked, [1, 2], "{out:?}");
+        // The call that was out to the third member was made before the
+        // report. It is answered, and the member asked once more.
+        let doubted = verifications(&out);
+        out.clear();
+        coordinator.on_reply(at(6), verified(fresh, 23), &mut out);
+        let [third] = verifications(&out)[..] else {
+            panic!("expected the third member to be asked anew, got {out:?}");
+        };
+        coordinator.on_reply(at(7), verified(doubted[0], 23), &mut out);
+        coordinator.on_reply(at(8), verified(doubted[1], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        coordinator.on_reply(at(9), verified(third, 23), &mut out);
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(matches!(&commands[..], [Command::Recovered { .. }]));
     }
@@ -1937,27 +2383,194 @@ mod tests {
         );
     }
 
+    // The answer of a holder that lacks all of what `call` asked.
+    fn lacks(call: RangeCall) -> Reply {
+        Reply::Range(Box::new(RangeReply {
+            call,
+            result: Err(RangeError::Unavailable(call.range)),
+        }))
+    }
+
     #[test]
-    fn with_no_holder_to_copy_from_nothing_is_due() {
+    fn holders_that_lacked_a_stretch_nobody_holds_are_asked_again_after_a_pause() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        // All three lack the stretch. There is nobody to copy from and
+        // no loss is inferred. Nothing is due at once or in the past.
+        for call in verifications(&out) {
+            coordinator.on_reply(at(1), lacks(call), &mut out);
+        }
+        out.clear();
+        coordinator.on_timeout(at(2), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(coordinator.next_deadline(), Some(at(5_001)));
+        // After a pause each is asked what it holds now, and as long as
+        // they lack it the same follows, a pause later.
+        coordinator.on_timeout(at(5_001), &mut out);
+        let again = verifications(&out);
+        assert_eq!(again.len(), 3, "{out:?}");
+        for call in &again {
+            coordinator.on_reply(at(5_002), lacks(*call), &mut out);
+        }
+        assert_eq!(coordinator.next_deadline(), Some(at(10_002)));
+        // Another node coordinates too, and has had all three copy the
+        // stretch from a member that is gone since. Nothing tells this
+        // one, which is why it asks: now they hold it.
+        out.clear();
+        coordinator.on_timeout(at(10_002), &mut out);
+        let later = verifications(&out);
+        assert_eq!(later.len(), 3, "{out:?}");
+        out.clear();
+        for call in &later {
+            coordinator.on_reply(at(10_003), verified(*call, 23), &mut out);
+        }
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+        assert_eq!(
+            coordinator.next_deadline().map(|due| due > at(10_003)),
+            Some(true)
+        );
+    }
+
+    // Three members are asked about the stretch after offset 38. The
+    // first two hold it and the third is told to copy it from the first.
+    // Then more of the epoch is proven, and what is left to verify is
+    // the stretch after offset 39: every call is made anew for it.
+    fn narrowed_with_a_copy_out() -> (Coordinator, RangeCall, Vec<RangeCall>) {
         let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
         let calls = verifications(&out);
-        // All three lack the stretch. There is nobody to copy from, no
-        // loss is inferred, and the coordinator waits for news: it does
-        // not keep a deadline that is due for ever.
-        for call in &calls {
-            let lacks = Reply::Range(Box::new(RangeReply {
-                call: *call,
-                result: Err(RangeError::Unavailable(call.range)),
-            }));
-            coordinator.on_reply(at(1), lacks, &mut out);
-        }
         out.clear();
-        coordinator.on_timeout(at(60_000), &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        assert_eq!(coordinator.next_deadline(), None);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
+        let Some(Output::Send {
+            request: Request::Repair(copy),
+            ..
+        }) = out.last()
+        else {
+            panic!("expected a copy, got {out:?}");
+        };
+        let copy = *copy;
+        assert_eq!(copy.source, calls[0].to);
+        let narrowed = handoff(3, Phase::Decided, 24, decided(40, Vec::new(), 39));
+        out.clear();
+        coordinator.on_view(at(10), narrowed, &mut out);
+        let fresh = verifications(&out);
+        assert_eq!(fresh.len(), 3, "{out:?}");
+        assert!(fresh.iter().all(|call| call.range != calls[0].range));
+        (coordinator, copy.call, fresh)
+    }
+
+    #[test]
+    fn a_copy_for_a_stretch_that_changed_can_still_say_its_source_was_bad() {
+        let (mut coordinator, copy, fresh) = narrowed_with_a_copy_out();
+        let mut out = Vec::new();
+        // The first two verify what is left of the stretch.
+        coordinator.on_reply(at(11), verified(fresh[0], 23), &mut out);
+        coordinator.on_reply(at(12), verified(fresh[1], 23), &mut out);
+        // The copy answers only now: its source, the first member, did
+        // not hold intact what it had said. That is about offsets the
+        // first member has just been counted for, and it is asked anew.
+        out.clear();
+        coordinator.on_reply(at(13), damaged(copy), &mut out);
+        let [again] = verifications(&out)[..] else {
+            panic!("expected the first member to be asked anew, got {out:?}");
+        };
+        assert_eq!(again.to, fresh[0].to);
+        // The third holds what is left. That does not make three.
+        out.clear();
+        coordinator.on_reply(at(14), verified(fresh[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        coordinator.on_reply(at(15), verified(again, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+    }
+
+    #[test]
+    fn a_call_that_is_out_when_its_holder_is_doubted_does_not_count() {
+        let (mut coordinator, copy, fresh) = narrowed_with_a_copy_out();
+        let mut out = Vec::new();
+        // The copy reports its source bad while the source's new call is
+        // still out. Whether that call looked before or after the damage
+        // nobody can tell: its answer proves nothing, and the first
+        // member is asked once more as soon as it has answered.
+        coordinator.on_reply(at(11), damaged(copy), &mut out);
+        assert!(verifications(&out).is_empty(), "{out:?}");
+        coordinator.on_reply(at(12), verified(fresh[0], 23), &mut out);
+        let [again] = verifications(&out)[..] else {
+            panic!("expected the first member to be asked anew, got {out:?}");
+        };
+        assert_eq!(again.to, fresh[0].to);
+        out.clear();
+        coordinator.on_reply(at(13), verified(fresh[1], 23), &mut out);
+        coordinator.on_reply(at(14), verified(fresh[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        coordinator.on_reply(at(15), verified(again, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+    }
+
+    #[test]
+    fn calls_given_up_on_are_remembered_up_to_a_bound() {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let key = view.shards[0].epochs[0].key;
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        // The third member lacks the stretch and never answers a copy.
+        // Each time one is given up on it says again that it lacks it.
+        let mut now = 3;
+        let mut asked = calls[2];
+        let mut given_up = Vec::new();
+        for _ in 0..RETIRED + 6 {
+            out.clear();
+            coordinator.on_reply(at(now), lacks(asked), &mut out);
+            let Some(Output::Send {
+                request: Request::Repair(copy),
+                ..
+            }) = out.last()
+            else {
+                panic!("expected a copy, got {out:?}");
+            };
+            given_up.push(*copy);
+            now = coordinator.next_deadline().expect("the copy").as_nanos() / 1_000_000;
+            out.clear();
+            coordinator.on_timeout(at(now), &mut out);
+            let [again] = verifications(&out)[..] else {
+                panic!("expected the third member to be asked, got {out:?}");
+            };
+            asked = again;
+        }
+        assert_eq!(coordinator.recoveries[&key].retired.len(), RETIRED);
+        // The oldest is forgotten. When it reports a bad source, nobody
+        // knows any more which it had named: both that hold the stretch
+        // are asked anew.
+        out.clear();
+        coordinator.on_reply(at(now + 1), damaged(given_up[0].call), &mut out);
+        let doubted = verifications(&out);
+        let asked_of: Vec<u64> = doubted.iter().map(|call| call.to.node.0).collect();
+        assert_eq!(asked_of, [1, 2], "{out:?}");
+        for call in &doubted {
+            coordinator.on_reply(at(now + 2), verified(*call, 23), &mut out);
+        }
+        // The last one is remembered, and only its source is doubted.
+        let last = given_up.last().expect("copies");
+        out.clear();
+        coordinator.on_reply(at(now + 3), damaged(last.call), &mut out);
+        let [doubted] = verifications(&out)[..] else {
+            panic!("expected one member to be asked anew, got {out:?}");
+        };
+        assert_eq!(doubted.to, last.source);
+        // An answer uses up what was remembered of its call.
+        assert_eq!(coordinator.recoveries[&key].retired.len(), RETIRED - 1);
     }
 
     #[test]

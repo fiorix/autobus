@@ -890,6 +890,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
         self.taken.retain(|_, (from, _)| from.link != origin.link);
+        // What this node asked of the other end to close an epoch is
+        // answered on the connection it went out on, so not any more.
+        // The coordinator asks again soon instead of waiting out the
+        // time it had given.
+        if origin.dialed
+            && origin.class == LinkClass::Control
+            && let Some(process) = &mut self.process
+        {
+            process.coordinator.on_link_down(self.now, origin.peer.node);
+        }
     }
 
     /// The transport could not take `message`: its queue was full, or the
@@ -927,6 +937,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     .and_then(|process| process.sequencers.get_mut(&key))
                 {
                     sequencer.on_unsent(now, &request);
+                }
+            }
+            // A verification or a copy that did not leave told its
+            // holder nothing either, and the holder may need minutes for
+            // one that does: the coordinator is told, so that it does
+            // not wait that long for an answer that cannot come.
+            Outbound::To {
+                message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
+                ..
+            } => {
+                if let Some(process) = &mut self.process {
+                    process.coordinator.on_unsent(now, &request);
                 }
             }
             _ => {}

@@ -191,9 +191,26 @@ struct Cluster {
     cut: BTreeSet<(u64, u64)>,
     // Links whose queue is full: they take nothing and stay up.
     full: BTreeSet<(u64, u64, LinkClass)>,
+    // Kinds of request no link has room for, and kinds every link takes
+    // and then loses on the way.
+    unsent: BTreeSet<&'static str>,
+    lost: BTreeSet<&'static str>,
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
+}
+
+// The name the rig knows a kind of request by.
+fn kind(request: &Request) -> &'static str {
+    match request {
+        Request::Store(_) => "Store",
+        Request::Commit(_) => "Commit",
+        Request::Seal(_) => "Seal",
+        Request::Stop(_) => "Stop",
+        Request::Verify(_) => "Verify",
+        Request::Fetch(_) => "Fetch",
+        Request::Repair(_) => "Repair",
+    }
 }
 
 type Acked = Result<(u32, u64, bool), PublishError>;
@@ -250,6 +267,8 @@ impl Cluster {
             link_seq: 0,
             cut: BTreeSet::new(),
             full: BTreeSet::new(),
+            unsent: BTreeSet::new(),
+            lost: BTreeSet::new(),
             token: 0,
             carried: Vec::new(),
         };
@@ -322,9 +341,17 @@ impl Cluster {
         match outbound {
             Outbound::To { to, class, .. } => {
                 let to = to.0;
+                let kind = match &outbound {
+                    Outbound::To {
+                        message: PeerMessage::Request(request),
+                        ..
+                    } => Some(kind(request)),
+                    _ => None,
+                };
                 if self.cut.contains(&(from, to))
                     || self.full.contains(&(from, to, class))
                     || !self.running(to)
+                    || kind.is_some_and(|kind| self.unsent.contains(kind))
                 {
                     self.core(from).send_failed(outbound);
                     return;
@@ -353,16 +380,11 @@ impl Cluster {
                 let Outbound::To { message, .. } = outbound else {
                     return;
                 };
-                if let PeerMessage::Request(request) = &message {
-                    self.carried.push(match request {
-                        Request::Store(_) => "Store",
-                        Request::Commit(_) => "Commit",
-                        Request::Seal(_) => "Seal",
-                        Request::Stop(_) => "Stop",
-                        Request::Verify(_) => "Verify",
-                        Request::Fetch(_) => "Fetch",
-                        Request::Repair(_) => "Repair",
-                    });
+                if let Some(kind) = kind {
+                    self.carried.push(kind);
+                    if self.lost.contains(kind) {
+                        return;
+                    }
                 }
                 self.core(to).peer(origin, message);
             }
@@ -1434,6 +1456,74 @@ fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
         );
         assert!(!read.iter().any(|item| item.starts_with("gap")), "{read:?}");
     }
+}
+
+// An epoch that was closed after a member crashed, up to the point
+// where the member is back and the holders are to be asked what they
+// hold. `before` runs before the member returns. Returns the cluster,
+// how many epochs are recovered by then, others that held nothing, and
+// how many requests had been carried when the member returned.
+fn decided_after_a_crash(before: impl FnOnce(&mut Cluster)) -> (Cluster, usize, usize) {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    for _ in 0..3 {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+    }
+    cluster.crash(member);
+    let token = cluster.submit(sequencer, "orders", None);
+    cluster.pass(3_001);
+    let _ = cluster.acked(sequencer, token);
+    cluster.pass(1_000);
+    before(&mut cluster);
+    let carried = cluster.carried.len();
+    cluster.start(member);
+    cluster.pass(2_000);
+    let recovered = recovered(&cluster);
+    (cluster, recovered, carried)
+}
+
+fn recovered(cluster: &Cluster) -> usize {
+    let proposed = cluster.proposed();
+    proposed.iter().filter(|name| **name == "Recovered").count()
+}
+
+#[test]
+fn a_verification_that_never_left_is_asked_again_when_the_link_has_room() {
+    // No link has room for a verification for two seconds.
+    let (mut cluster, before, carried) = decided_after_a_crash(|cluster| {
+        cluster.unsent.insert("Verify");
+    });
+    assert!(!cluster.carried[carried..].contains(&"Verify"));
+    // Then they have. The holders were given ten seconds each, and are
+    // not left alone for that long: nothing was ever asked of them.
+    cluster.unsent.clear();
+    for _ in 0..6 {
+        cluster.pass(500);
+    }
+    assert_eq!(recovered(&cluster), before + 1, "{:?}", cluster.proposed());
+}
+
+#[test]
+fn a_verification_lost_with_its_link_is_asked_again_on_the_next() {
+    // Every verification leaves and is lost on its way.
+    let (mut cluster, before, carried) = decided_after_a_crash(|cluster| {
+        cluster.lost.insert("Verify");
+    });
+    assert!(cluster.carried[carried..].contains(&"Verify"));
+    // The links go down and come back. An answer would have come on the
+    // connection its call went out on, so none will: the holders are
+    // asked again at once, not when their ten seconds are over.
+    cluster.lost.clear();
+    for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+        cluster.cut(a, b);
+        cluster.heal(a, b);
+    }
+    for _ in 0..6 {
+        cluster.pass(500);
+    }
+    assert_eq!(recovered(&cluster), before + 1, "{:?}", cluster.proposed());
 }
 
 #[test]
