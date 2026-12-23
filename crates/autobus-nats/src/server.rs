@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use autobus_core::id::{ClientKey, Permissions, ShardId};
 use autobus_core::ingress::{Backend, InvalidPublish, Publish, ReadError};
-use autobus_core::peer::FRAME_BYTES;
 use autobus_core::queue::{QueueName, QueueNameError};
 use autobus_core::registry::{Applied, Command};
 use bytes::Bytes;
@@ -52,6 +51,8 @@ use crate::headers::{
 use crate::inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
 use crate::nkey::{UserPublicKey, generate_nonce};
 use crate::peer::PeerAcceptor;
+use crate::peer::manager::wait_for_true;
+use crate::peer::proto::MAX_HANDSHAKE_FRAME_BYTES;
 use crate::proto::{
     ClientOp, ClientParser, ERR_AUTHORIZATION, ERR_AUTHORIZATION_TIMEOUT, ERR_INVALID_SUBJECT,
     ERR_MAX_CONTROL_LINE, ERR_PARSER, ERR_SLOW_CONSUMER, ERR_STALE_CONNECTION, EdgeLimits,
@@ -346,7 +347,7 @@ impl<B: Backend> Server<B> {
                                 );
                                 tokio::select! {
                                     _ = conn.as_mut() => {}
-                                    _ = conn_shutdown.changed() => {
+                                    _ = wait_for_true(&mut conn_shutdown) => {
                                         conn.as_mut().graceful_shutdown();
                                         let _ = tokio::time::timeout(
                                             WRITER_FLUSH_GRACE,
@@ -552,16 +553,16 @@ fn handle_peer_upgrade<B: Backend>(
     let Some(ref peer_limit) = shared.peer_limit else {
         return Ok(plain_response(StatusCode::NOT_FOUND, b"not found\n"));
     };
-    let Some(handshake_permit) = peer_acceptor.try_acquire_handshake() else {
-        return Ok(plain_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            b"peer handshake limit reached\n",
-        ));
-    };
     let Ok(peer_permit) = Arc::clone(peer_limit).try_acquire_owned() else {
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             b"peer connection limit reached\n",
+        ));
+    };
+    let Some(mut handshake_permit) = peer_acceptor.acquire_handshake() else {
+        return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"peer handshake limit reached\n",
         ));
     };
     let _ = permit_slot.lock().expect("permit lock poisoned").take();
@@ -572,15 +573,17 @@ fn handle_peer_upgrade<B: Backend>(
     let server_shutdown_rx = shared.server_shutdown_rx.clone();
     let handle = tokio::spawn(async move {
         let _permit = peer_permit;
-        let Ok(upgraded) = tokio::time::timeout(upgrade_timeout, on_upgrade).await else {
-            return;
-        };
-        let Ok(upgraded) = upgraded else {
-            return;
+        let upgraded = tokio::select! {
+            biased;
+            _ = handshake_permit.wait_evicted() => return,
+            res = tokio::time::timeout(upgrade_timeout, on_upgrade) => match res {
+                Ok(Ok(u)) => u,
+                _ => return,
+            },
         };
         let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(FRAME_BYTES);
-        ws_cfg.max_frame_size = Some(FRAME_BYTES);
+        ws_cfg.max_message_size = Some(MAX_HANDSHAKE_FRAME_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_HANDSHAKE_FRAME_BYTES);
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg))
                 .await;
@@ -1908,7 +1911,7 @@ fn handle_publish_op<B: Backend>(
             by: caller,
             token: parsed.token,
             secret_sha256: parsed.secret_sha256,
-            ttl_ms: parsed.ttl_ms,
+            expires_ms: parsed.expires_ms,
             uses: parsed.uses,
             roles: parsed.roles,
         };
@@ -1917,7 +1920,7 @@ fn handle_publish_op<B: Backend>(
             let body = match backend.admin(caller, cmd).await {
                 Ok(Ok(Applied::TokenCreate)) => serde_json::to_vec(&TokenCreateResponse {
                     token_id: parsed.token.to_string(),
-                    ttl_ms: parsed.ttl_ms,
+                    expires_ms: parsed.expires_ms,
                     uses: parsed.uses,
                     roles: roles_to_strings(parsed.roles),
                 })
@@ -1926,6 +1929,9 @@ fn handle_publish_op<B: Backend>(
                     "unexpected registry outcome for TokenCreate: {other:?}"
                 ))
                 .to_json_bytes(),
+                Ok(Err(autobus_core::registry::Rejected::TokenRefused)) => {
+                    ErrorEnvelope::token_expired().to_json_bytes()
+                }
                 Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
                 Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
             };

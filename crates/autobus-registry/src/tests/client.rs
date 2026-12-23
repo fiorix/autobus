@@ -212,8 +212,9 @@ fn an_admitted_node_joins_in_a_real_directory() {
     let dir = Scratch::new("join");
     let genesis = crate::genesis(GENERATION, ReplicaId(1));
     let (_, snapshot) = super::admission::admitted();
+    let admitted = super::admission::second();
     let through = snapshot.through();
-    let join = || LocalRegistry::join(&dir.0, genesis.clone(), ReplicaId(2), snapshot.clone());
+    let join = || LocalRegistry::join(&dir.0, admitted.clone(), snapshot.clone());
     let open = || {
         let outbox = Box::new(());
         LocalRegistry::open(&dir.0, genesis.clone(), ReplicaId(2), outbox, waker())

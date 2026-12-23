@@ -171,7 +171,10 @@ async fn wait_for_message(
 ) -> (Origin, PeerMessage) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
-            if let PeerEvent::Message { origin, message } = ev {
+            if let PeerEvent::Message {
+                origin, message, ..
+            } = ev
+            {
                 return (origin, message);
             }
         }
@@ -1946,6 +1949,9 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
         user_seed.client_key(),
         Permissions::PUBLISH.union(Permissions::READ),
     );
+    let mut initial_view = (*build_view(CLUSTER, GEN, Slot(10), BTreeMap::new())).clone();
+    initial_view.time_ms = 100_000;
+    backend.set_registry_view(Some(Arc::new(initial_view)));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let (server, handle) =
@@ -1971,7 +1977,7 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
         token: TokenId([0x44; 16]),
         secret: [0x99; 32],
     };
-    let req = TokenCreateRequest::from_join_token(&join_token, 3_600_000, 2, Roles::ALL);
+    let req = TokenCreateRequest::from_join_token(&join_token, 3_700_000, 2, Roles::ALL);
     let denied = user_client
         .create_token(&req)
         .await
@@ -1981,7 +1987,7 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
     user_client.close().await;
 
     // 2. Admin key succeeds; backend receives Command::TokenCreate with exact
-    //    canonical token_hash and caller key.
+    //    canonical token_hash, expires_ms, and caller key.
     let admin_client = Client::connect(ClientConfig {
         servers: vec![format!("ws://{addr}")],
         seed: admin_seed.clone(),
@@ -1996,7 +2002,7 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
         .await
         .expect("admin token create");
     assert_eq!(resp.token_id, join_token.token.to_string());
-    assert_eq!(resp.ttl_ms, 3_600_000);
+    assert_eq!(resp.expires_ms, 3_700_000);
     assert_eq!(resp.uses, 2);
     assert_eq!(resp.roles, vec!["storage", "sequencer"]);
 
@@ -2009,20 +2015,64 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
             by: admin_seed.client_key(),
             token: join_token.token,
             secret_sha256: token_hash(&join_token),
-            ttl_ms: 3_600_000,
+            expires_ms: 3_700_000,
             uses: 2,
             roles: Roles::ALL,
         }
     );
 
-    // 3. Invalid request (ttl_ms == 0) returns 400 without calling backend.
+    // 2b. Sending the exact same request a second time is idempotent and leaves
+    //     one token with its original uses untouched.
+    let resp_repeat = admin_client
+        .create_token(&req)
+        .await
+        .expect("repeated identical token create");
+    assert_eq!(resp_repeat, resp);
+    let snap = backend.registry_view_snapshot().expect("view");
+    assert_eq!(snap.tokens.len(), 1);
+    let stored = snap.tokens.get(&join_token.token).expect("stored token");
+    assert_eq!(stored.expires_ms, 3_700_000);
+    assert_eq!(stored.uses_left, 2);
+
+    // 3. Invalid request (expires_ms == 0) returns 400 without calling backend.
     let mut bad_req = req.clone();
-    bad_req.ttl_ms = 0;
+    bad_req.expires_ms = 0;
     let bad = admin_client
         .create_token(&bad_req)
         .await
-        .expect_err("zero ttl must fail");
+        .expect_err("zero expiry must fail");
     assert!(matches!(bad, ClientError::Server(ref env) if env.error.code == 400));
+
+    // 3b. Request with an expiry in the past (or at registry time) is refused
+    //     as non-retryable and creates no token.
+    for past_expiry in [99_999u64, 100_000u64] {
+        let past_token = JoinToken {
+            cluster: CLUSTER,
+            token: TokenId([past_expiry as u8; 16]),
+            secret: [0xaa; 32],
+        };
+        let past_req =
+            TokenCreateRequest::from_join_token(&past_token, past_expiry, 1, Roles::STORAGE);
+        let refused = admin_client
+            .create_token(&past_req)
+            .await
+            .expect_err("past expiry must be refused");
+        assert!(
+            matches!(
+                refused,
+                ClientError::Server(ref env)
+                    if !env.error.retryable
+                        && env.error.code == 409
+                        && env.error.description.contains("expiry")
+            ),
+            "expected non-retryable expiry refusal, got {refused:?}"
+        );
+        let snap = backend.registry_view_snapshot().expect("view");
+        assert!(
+            !snap.tokens.contains_key(&past_token.token),
+            "refused past-expiry request must create nothing"
+        );
+    }
 
     // 4. Backend NotReady -> retryable 503; registry NotPermitted -> 403.
     backend.script_admin(Err(AdminError::NotReady));
