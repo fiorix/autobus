@@ -1,0 +1,545 @@
+//! Deterministic apply: cluster, clock, node and assignment commands.
+//!
+//! Every command validates against the current state before it changes
+//! anything, so a rejection leaves no trace. Lists in a command describe
+//! sets; they are checked in a canonical order, so the order a proposer
+//! happened to collect them in cannot change the result.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use autobus_core::id::{
+    ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Permissions, ReplicaId, Roles,
+    ShardId, Slot,
+};
+use autobus_core::registry::{
+    Applied, Bootstrap, Command, DurableReport, MAX_SHARDS, NodeState, Outcome, Phase, Rejected,
+    Settings,
+};
+
+use crate::placement::{Vacancy, can_place, place};
+use crate::state::{
+    Boot, Chain, Clock, Cluster, EpochState, MAX_WEIGHT, MemberState, Node, Shard, State,
+};
+
+/// Longest advertised URL, in bytes.
+const MAX_URL: usize = 2_048;
+/// Longest zone name, in bytes.
+const MAX_ZONE: usize = 255;
+/// Longest binary version, in bytes.
+const MAX_BINARY_VERSION: usize = 128;
+/// Longest reason an operator can record, in bytes.
+pub(crate) const MAX_REASON: usize = 1_024;
+/// Reseats of one shard that apply within the reseat cooldown. The second
+/// moves the sequencer, and a third would only repeat what failed twice.
+const MAX_RESEATS: usize = 2;
+/// Shortest deduplication window. Release is sampled four times per window,
+/// and one millisecond is the finest interval.
+const MIN_DEDUP_WINDOW_MS: u64 = 4;
+
+const FIRST_NODE: NodeId = NodeId(1);
+const FIRST_REPLICA: ReplicaId = ReplicaId(1);
+
+/// The parts of the view that a slot touched.
+#[derive(Debug, Default)]
+pub(crate) struct Changes {
+    pub cluster: bool,
+    pub keys: bool,
+    pub nodes: BTreeSet<NodeId>,
+    pub shards: BTreeSet<ShardId>,
+}
+
+/// Applies one command of a proposal encoded at `version` and sent by
+/// `from`.
+pub(crate) fn apply(
+    state: &mut Option<State>,
+    slot: Slot,
+    version: u32,
+    from: Option<Incarnation>,
+    command: &Command,
+    changes: &mut Changes,
+) -> Outcome {
+    let state = match (state, command) {
+        (Some(_), Command::Bootstrap(_)) => return Err(Rejected::AlreadyBootstrapped),
+        (empty @ None, Command::Bootstrap(request)) => {
+            let created = bootstrap(version, request)?;
+            changes.cluster = true;
+            changes.keys = true;
+            changes.nodes.extend(created.nodes.keys());
+            changes
+                .shards
+                .extend((0..created.cluster.shard_count).map(ShardId));
+            *empty = Some(created);
+            return Ok(Applied::Bootstrap {
+                node: FIRST_NODE,
+                replica: FIRST_REPLICA,
+            });
+        }
+        (None, _) => return Err(Rejected::NotBootstrapped),
+        (Some(state), _) => state,
+    };
+    // A booting process has no incarnation yet. Its request is checked
+    // against the boot the registry holds instead.
+    if let Command::Boot {
+        generation,
+        node,
+        expected_prev,
+        nonce,
+        binary_version,
+        max_cluster_version,
+    } = command
+    {
+        if *generation != state.generation() {
+            return Err(Rejected::Invalid);
+        }
+        let boot = Boot {
+            slot,
+            expected_prev: *expected_prev,
+            nonce: *nonce,
+            binary_version: binary_version.clone(),
+            max_cluster_version: *max_cluster_version,
+        };
+        return state.boot(slot, *node, boot, changes);
+    }
+    let from = state.authenticate(from)?;
+    match command {
+        Command::Bootstrap(_) | Command::Boot { .. } => unreachable!("handled above"),
+        Command::Tick { base_seq, delta_ms } => state.tick(slot, *base_seq, *delta_ms, changes),
+        Command::Down { incarnation } => state.down(slot, from, *incarnation, changes),
+        Command::Reseat {
+            key,
+            sequencer,
+            timed_out,
+            committed,
+            durable,
+            unreleased_bytes,
+        } => {
+            if from != *sequencer {
+                return Err(Rejected::NotPermitted);
+            }
+            let request = Reseat {
+                key: *key,
+                sequencer: *sequencer,
+                timed_out,
+                committed: *committed,
+                durable,
+                unreleased_bytes: *unreleased_bytes,
+            };
+            state.reseat(slot, &request, changes)
+        }
+        Command::Fenced { key, answers } => state.fenced(slot, *key, answers, changes),
+        Command::SealClean {
+            key,
+            answers,
+            commits,
+        } => state.seal_clean(slot, *key, answers, commits, changes),
+        Command::Decided {
+            key,
+            answers,
+            commits,
+            durable,
+        } => state.decided(slot, *key, answers, commits, durable, changes),
+        Command::AdvanceProven {
+            key,
+            commits,
+            durable,
+        } => state.advance_proven(*key, commits, durable, changes),
+        Command::StopSequencer {
+            key,
+            sequencer,
+            evidence,
+        } => state.stop_sequencer(*key, *sequencer, evidence, changes),
+        Command::Recovered {
+            key,
+            decided_at,
+            version,
+            receipts,
+        } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
+        Command::ForceEnd { .. } => state.force_end(slot, command, changes),
+    }
+}
+
+struct Reseat<'a> {
+    key: EpochKey,
+    sequencer: Incarnation,
+    timed_out: &'a [NodeId],
+    committed: Offset,
+    durable: &'a [DurableReport],
+    unreleased_bytes: u64,
+}
+
+fn is_text(text: &str, max: usize) -> bool {
+    (1..=max).contains(&text.len())
+}
+
+fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
+    let intervals = [
+        settings.liveness_interval_ms,
+        settings.tick_interval_ms,
+        settings.store_timeout_ms,
+        settings.follow_interval_ms,
+        settings.max_tick_delta_ms,
+        settings.recovery_takeover_timeout_ms,
+        settings.fresh_dial_interval_ms,
+    ];
+    matches!(settings.replication, 1 | 3)
+        && intervals.iter().all(|interval| *interval > 0)
+        && settings.store_timeout_ms < settings.node_timeout_ms
+        && (MIN_DEDUP_WINDOW_MS..=max_dedup_window_ms).contains(&settings.dedup_window_ms)
+        && settings.retention_ms > max_dedup_window_ms
+}
+
+fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
+    let valid = request.cluster_version > 0
+        && request.cluster_version == version
+        && (1..=MAX_SHARDS).contains(&request.shard_count)
+        && request.max_payload > 0
+        && settings_are_valid(&request.settings, request.max_dedup_window_ms)
+        && is_text(&request.url, MAX_URL)
+        && request.zone.as_ref().is_none_or(|z| is_text(z, MAX_ZONE))
+        && (1..=MAX_WEIGHT).contains(&request.weight);
+    if !valid {
+        return Err(Rejected::Invalid);
+    }
+    let node = Node {
+        replica: FIRST_REPLICA,
+        key: request.node_key,
+        url: request.url.clone(),
+        zone: request.zone.clone(),
+        roles: request.roles,
+        weight: request.weight,
+        state: NodeState::Active,
+        up: false,
+        boot: None,
+    };
+    Ok(State {
+        cluster: Cluster {
+            id: request.cluster_id,
+            version: request.cluster_version,
+            generations: vec![request.generation],
+            shard_count: request.shard_count,
+            max_payload: request.max_payload,
+            max_dedup_window_ms: request.max_dedup_window_ms,
+            settings: request.settings.clone(),
+            voters: vec![FIRST_REPLICA],
+        },
+        clock: Clock::default(),
+        nodes: BTreeMap::from([(FIRST_NODE, node)]),
+        // Permissions never imply each other, so the only key of a new
+        // cluster needs all of them to be of any use.
+        keys: BTreeMap::from([(request.admin_key, Permissions::ALL)]),
+        cold_since_ms: None,
+        admin_results: Vec::new(),
+        shards: (0..request.shard_count).map(|_| Shard::default()).collect(),
+    })
+}
+
+impl State {
+    /// The proposer, once shown to be a current member.
+    fn authenticate(&self, from: Option<Incarnation>) -> Result<Incarnation, Rejected> {
+        let from = from.ok_or(Rejected::NotPermitted)?;
+        self.require_current(from)?;
+        Ok(from)
+    }
+
+    /// Requires `incarnation` to be the current boot of a node that takes
+    /// part in the cluster.
+    pub(crate) fn require_current(&self, incarnation: Incarnation) -> Result<(), Rejected> {
+        let node = self
+            .nodes
+            .get(&incarnation.node)
+            .ok_or(Rejected::UnknownNode)?;
+        if !self.is_current(incarnation) {
+            return Err(Rejected::StaleIncarnation {
+                current: node.boot_slot(),
+            });
+        }
+        if !node.is_member() {
+            return Err(Rejected::NotPermitted);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_admin(&self, key: &ClientKey) -> Result<(), Rejected> {
+        let held = self.keys.get(key).copied().unwrap_or(Permissions::NONE);
+        if held.contains(Permissions::ADMIN) {
+            Ok(())
+        } else {
+            Err(Rejected::NotPermitted)
+        }
+    }
+
+    fn tick(&mut self, slot: Slot, base_seq: u64, delta_ms: u64, changes: &mut Changes) -> Outcome {
+        if base_seq != self.clock.seq {
+            return Err(Rejected::StaleTick {
+                seq: self.clock.seq,
+            });
+        }
+        if delta_ms == 0 {
+            return Err(Rejected::Invalid);
+        }
+        let delta_ms = delta_ms.min(self.cluster.settings.max_tick_delta_ms);
+        let (Some(time_ms), Some(seq)) = (
+            self.clock.time_ms.checked_add(delta_ms),
+            self.clock.seq.checked_add(1),
+        ) else {
+            return Err(Rejected::Exhausted);
+        };
+        self.clock = Clock { time_ms, seq };
+        let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
+        for (shard, id) in self.shards.iter_mut().zip(0..) {
+            if shard.elapse(time_ms, cooldown_ms) {
+                changes.shards.insert(ShardId(id));
+            }
+        }
+        self.fill_unassigned(slot, changes);
+        Ok(Applied::Tick { time_ms, seq })
+    }
+
+    fn boot(&mut self, slot: Slot, id: NodeId, boot: Boot, changes: &mut Changes) -> Outcome {
+        let generation = self.generation();
+        let need = self.cluster.version;
+        let node = self.nodes.get_mut(&id).ok_or(Rejected::UnknownNode)?;
+        if !node.is_member() {
+            return Err(Rejected::NotPermitted);
+        }
+        let accepted = |boot_slot| {
+            Ok(Applied::Boot {
+                incarnation: Incarnation {
+                    generation,
+                    node: id,
+                    boot_slot,
+                },
+            })
+        };
+        if let Some(current) = node.boot.as_ref().filter(|b| b.nonce == boot.nonce) {
+            let replay = Boot {
+                slot: current.slot,
+                ..boot
+            };
+            return if *current == replay {
+                accepted(current.slot)
+            } else {
+                Err(Rejected::NonceConflict)
+            };
+        }
+        if !is_text(&boot.binary_version, MAX_BINARY_VERSION) {
+            return Err(Rejected::Invalid);
+        }
+        if boot.max_cluster_version < need {
+            return Err(Rejected::VersionTooOld { need });
+        }
+        // Two boots in one slot would share an incarnation. No process can
+        // have seen the slot being applied, so the later one is stale.
+        let current = node.boot_slot();
+        if boot.expected_prev != current || current >= Some(slot) {
+            return Err(Rejected::StaleBoot { current });
+        }
+
+        // Without any assignment the first nodes back would take every
+        // shard, so placement waits for the others.
+        if self.cold_since_ms.is_none() && self.shards.iter().all(|s| s.open().is_none()) {
+            self.cold_since_ms = Some(self.clock.time_ms);
+        }
+        node.boot = Some(boot);
+        node.up = true;
+        changes.nodes.insert(id);
+        self.supersede_node(slot, id, changes);
+        self.fill_unassigned(slot, changes);
+        accepted(slot)
+    }
+
+    fn down(
+        &mut self,
+        slot: Slot,
+        from: Incarnation,
+        incarnation: Incarnation,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_current(incarnation)?;
+        if from != incarnation {
+            return Err(Rejected::NotPermitted);
+        }
+        let node = self
+            .nodes
+            .get_mut(&incarnation.node)
+            .ok_or(Rejected::UnknownNode)?;
+        if node.up {
+            node.up = false;
+            changes.nodes.insert(incarnation.node);
+        }
+        let superseded = self.supersede_node(slot, incarnation.node, changes);
+        Ok(Applied::Down { superseded })
+    }
+
+    fn reseat(&mut self, slot: Slot, request: &Reseat<'_>, changes: &mut Changes) -> Outcome {
+        let at = self.locate(request.key)?;
+        let mut epoch = self.epoch(at).clone();
+        if epoch.phase != Phase::Open {
+            return Err(epoch.wrong_state());
+        }
+        if epoch.sequencer != request.sequencer {
+            return Err(Rejected::NotPermitted);
+        }
+        let mut timed_out = request.timed_out.to_vec();
+        timed_out.sort_unstable();
+        if timed_out.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(Rejected::Invalid);
+        }
+        if let Some(node) = timed_out.iter().find(|id| epoch.member(**id).is_none()) {
+            return Err(Rejected::NotMember { node: *node });
+        }
+        epoch.merge_durable(request.durable)?;
+        epoch.committed = epoch.committed.max(request.committed);
+        epoch.reported_bytes = Some(request.unreleased_bytes);
+
+        let now = self.clock.time_ms;
+        let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
+        let shard = &mut self.shards[at.shard];
+        if shard.reseats.len() >= MAX_RESEATS {
+            let oldest = shard.reseats[0];
+            return Err(Rejected::RetryAfter {
+                registry_ms: oldest.saturating_add(cooldown_ms).max(now + 1),
+            });
+        }
+        if shard.high_water.is_some_and(|epoch| epoch.next().is_none()) {
+            return Err(Rejected::Exhausted);
+        }
+
+        // Losing several replicas at once, or again right after a reseat,
+        // points at the sequencer's own connectivity.
+        let leave =
+            (timed_out.len() >= 2 || !shard.reseats.is_empty()).then_some(request.sequencer.node);
+        shard.reseats.push(now);
+        shard
+            .exclusions
+            .extend(timed_out.into_iter().map(|id| (id, now)));
+        shard.epochs[at.epoch] = Arc::new(epoch);
+        self.supersede(slot, request.key.shard);
+        let successor = self.assign(slot, request.key.shard, leave);
+        changes.shards.insert(request.key.shard);
+        Ok(Applied::Reseat { successor })
+    }
+
+    /// Supersedes every assignment that names `id` and replaces each where
+    /// placement allows. Returns how many there were.
+    fn supersede_node(&mut self, slot: Slot, id: NodeId, changes: &mut Changes) -> u32 {
+        let mut superseded = 0;
+        for shard in (0..self.cluster.shard_count).map(ShardId) {
+            let named = self.shards[shard.0 as usize]
+                .open()
+                .is_some_and(|epoch| epoch.names(id));
+            if named {
+                self.supersede(slot, shard);
+                self.assign(slot, shard, None);
+                changes.shards.insert(shard);
+                superseded += 1;
+            }
+        }
+        superseded
+    }
+
+    /// Closes the open epoch of `shard`. It says nothing about what the old
+    /// sequencer and replicas still do.
+    fn supersede(&mut self, slot: Slot, shard: ShardId) {
+        let now = self.clock.time_ms;
+        let shard = &mut self.shards[shard.0 as usize];
+        let Some(epoch) = shard.epochs.last_mut().filter(|e| e.phase == Phase::Open) else {
+            return;
+        };
+        let first = epoch.key;
+        let closing = Arc::make_mut(epoch);
+        closing.phase = Phase::Closing;
+        closing.superseded = Some(slot);
+        closing.last_transition_ms = now;
+        shard.chain.get_or_insert(Chain {
+            first,
+            since_ms: now,
+        });
+    }
+
+    /// Creates the next epoch of a shard that has no open one, if placement
+    /// and the epoch space allow.
+    fn assign(&mut self, slot: Slot, id: ShardId, leave: Option<NodeId>) -> Option<EpochKey> {
+        let shard = &self.shards[id.0 as usize];
+        let number = shard.high_water.map_or(Some(Epoch::FIRST), Epoch::next)?;
+        let seats = place(
+            &self.nodes,
+            &Vacancy {
+                shard: id,
+                replication: self.cluster.settings.replication,
+                previous: shard.epochs.last().map(Arc::as_ref),
+                exclusions: &shard.exclusions,
+                leave,
+            },
+        )?;
+        let key = EpochKey {
+            generation: self.generation(),
+            shard: id,
+            epoch: number,
+        };
+        let sequencer = self.incarnation(seats.sequencer)?;
+        let members = seats
+            .replicas
+            .iter()
+            .map(|node| {
+                Some(MemberState {
+                    replica: self.incarnation(*node)?,
+                    fence: None,
+                    tail: None,
+                    durable: Offset::ZERO,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let epoch = EpochState {
+            key,
+            sequencer,
+            members,
+            dedup_window_ms: self.cluster.settings.dedup_window_ms,
+            created: slot,
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: self.clock.time_ms,
+            committed: Offset::ZERO,
+            reported_bytes: None,
+            decision: None,
+            stop: None,
+            recovered: None,
+            locations: Vec::new(),
+            forced: Vec::new(),
+        };
+        let shard = &mut self.shards[id.0 as usize];
+        shard.high_water = Some(number);
+        shard.epochs.push(Arc::new(epoch));
+        self.cold_since_ms = None;
+        Some(key)
+    }
+
+    /// Places every shard without an assignment, unless a cold start still
+    /// waits for more nodes.
+    fn fill_unassigned(&mut self, slot: Slot, changes: &mut Changes) {
+        // Eligibility does not depend on the shard, so one check spares a
+        // cluster that is short of nodes from scoring every shard per tick.
+        if self.placement_is_held() || !can_place(&self.nodes, self.cluster.settings.replication) {
+            return;
+        }
+        for shard in (0..self.cluster.shard_count).map(ShardId) {
+            if self.shards[shard.0 as usize].open().is_none()
+                && self.assign(slot, shard, None).is_some()
+            {
+                changes.shards.insert(shard);
+            }
+        }
+    }
+
+    fn placement_is_held(&self) -> bool {
+        let holddown_ms = self.cluster.settings.placement_holddown_ms;
+        let waiting = self
+            .cold_since_ms
+            .is_some_and(|since| self.clock.time_ms < since.saturating_add(holddown_ms));
+        waiting
+            && self.nodes.values().any(|node| {
+                node.state == NodeState::Active && node.roles.contains(Roles::STORAGE) && !node.up
+            })
+    }
+}

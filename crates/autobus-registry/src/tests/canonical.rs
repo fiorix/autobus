@@ -1,0 +1,426 @@
+//! Canonical bytes, digests, order independence and view sharing.
+
+use std::sync::Arc;
+
+use autobus_core::id::ShardId;
+use autobus_core::registry::{Applied, Changed, Command, ExpectedState, Phase, StopEvidence};
+
+use super::*;
+use crate::SnapshotError;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A small generator, so that a failure replays from its seed.
+pub(super) struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % bound
+    }
+
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i as u64 + 1) as usize);
+        }
+    }
+}
+
+/// Runs a trace that applies every command at least once and rejects some.
+/// `arrange` may reorder the lists of each command before it is encoded.
+fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
+    let mut rig = Rig::new(3, 2, 4);
+    let mut outcomes = Vec::new();
+    let mut run = |rig: &mut Rig, node: u64, mut command: Command| {
+        arrange(&mut command);
+        let outcome = rig.by(node, command);
+        outcomes.push(outcome.clone());
+        outcome
+    };
+    let base_seq = rig.view().tick_seq;
+    run(
+        &mut rig,
+        1,
+        Command::Tick {
+            base_seq,
+            delta_ms: 700,
+        },
+    )
+    .expect("tick");
+
+    // The first epoch of shard 0 loses its tail.
+    let first = rig.current();
+    let epoch = rig.epoch(first);
+    let members: Vec<u64> = epoch.replicas.iter().map(|r| r.node.0).collect();
+    let [a, b, c] = members[..] else {
+        panic!("three replicas");
+    };
+    let durable = members.iter().map(|n| rig.durable(first, *n, 2)).collect();
+    let reseat = Command::Reseat {
+        key: first,
+        sequencer: epoch.sequencer,
+        timed_out: vec![epoch.replicas[1].node, epoch.replicas[2].node],
+        committed: offset(6),
+        durable,
+        unreleased_bytes: 900,
+    };
+    run(&mut rig, epoch.sequencer.node.0, reseat).expect("reseat");
+    let mut damaged = tail(false, 5, 6);
+    damaged.beyond = vec![range(9, 9), range(7, 7)];
+    damaged.unavailable = vec![range(8, 8), range(6, 6)];
+    let answers = rig.answers(first, &[(a, damaged.clone()), (b, tail(false, 4, 5))]);
+    run(
+        &mut rig,
+        2,
+        Command::Fenced {
+            key: first,
+            answers,
+        },
+    )
+    .expect("fenced");
+    let commits = vec![rig.commit(first, 6), rig.commit(first, 3)];
+    let durable = vec![rig.durable(first, b, 4), rig.durable(first, c, 3)];
+    run(
+        &mut rig,
+        2,
+        Command::AdvanceProven {
+            key: first,
+            commits: commits.clone(),
+            durable: durable.clone(),
+        },
+    )
+    .expect("advanced");
+    // Two members at once are missing, reported in member order.
+    let command = rig.seal_clean(first, &[(c, tail(true, 9, 0))]);
+    run(&mut rig, 2, command).expect_err("two are missing");
+    let command = Command::Decided {
+        key: first,
+        answers: rig.answers(
+            first,
+            &[(c, tail(false, 5, 0)), (a, damaged), (b, tail(false, 4, 5))],
+        ),
+        commits,
+        durable,
+    };
+    run(&mut rig, 2, command).expect("decided");
+    let (low, high) = (range(4, 4), range(5, 5));
+    let receipts: [(u64, &[OffsetRange]); 4] = [
+        (a, &[low, high]),
+        (b, &[high]),
+        (c, &[high, low]),
+        (b, &[low]),
+    ];
+    let command = rig.recovered(first, &receipts[..2]);
+    run(&mut rig, 2, command).expect_err("two copies are missing");
+    let command = rig.stop(first, 6);
+    run(&mut rig, 2, command).expect("stopped");
+    let command = rig.recovered(first, &receipts);
+    run(&mut rig, 2, command).expect("recovered");
+    let force = |rig: &Rig, range, mut gone: Vec<Incarnation>| {
+        gone.sort_unstable();
+        Command::ForceEnd {
+            request_id: [5; 16],
+            by: ADMIN,
+            key: first,
+            expect: ExpectedState {
+                phase: Phase::Recovered,
+                version: rig.epoch(first).decision.map(|d| d.version),
+            },
+            range: Some(range),
+            gone,
+            answers: Vec::new(),
+            accept_loss: true,
+            reason: "two disks destroyed".to_owned(),
+        }
+    };
+    let gone = vec![rig.incarnation(a)];
+    let command = force(&rig, range(2, 3), gone);
+    run(&mut rig, 3, command).expect_err("two holders are not declared");
+    let gone = members.iter().map(|n| rig.incarnation(*n)).collect();
+    let command = force(&rig, range(2, 3), gone);
+    run(&mut rig, 3, command).expect("forced");
+
+    // Its successor ends clean after a graceful stop of its sequencer.
+    let second = rig.current();
+    let epoch = rig.epoch(second);
+    let node = epoch.sequencer.node.0;
+    let incarnation = rig.incarnation(node);
+    run(&mut rig, node, Command::Down { incarnation }).expect("down");
+    let attested_by = rig.boot(node);
+    let command = Command::StopSequencer {
+        key: second,
+        sequencer: epoch.sequencer,
+        evidence: StopEvidence::ProcessExited { attested_by },
+    };
+    run(&mut rig, node, command).expect("attested");
+    let tails: Vec<_> = epoch
+        .replicas
+        .iter()
+        .zip(3..)
+        .map(|(r, last)| (r.node.0, tail(true, last, 3)))
+        .collect();
+    let command = rig.seal_clean(second, &tails);
+    run(&mut rig, 1, command).expect("sealed");
+    let base_seq = rig.view().tick_seq;
+    run(
+        &mut rig,
+        1,
+        Command::Tick {
+            base_seq,
+            delta_ms: 90_000,
+        },
+    )
+    .expect("tick");
+    (rig, outcomes)
+}
+
+#[test]
+fn the_trace_covers_every_command() {
+    let (_, outcomes) = trace(|_| {});
+    let mut kinds: Vec<u8> = outcomes
+        .iter()
+        .filter_map(|outcome| Some(outcome.as_ref().ok()?.to_bytes()[0]))
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    // Every tag but 0 and 2: the rig bootstraps and boots by itself.
+    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+}
+
+#[test]
+fn the_order_of_evidence_lists_changes_nothing() {
+    let (rig, outcomes) = trace(|_| {});
+    for seed in 0..64 {
+        let mut random = Random::new(seed);
+        let (other, shuffled) = trace(|command| match command {
+            Command::Reseat {
+                timed_out, durable, ..
+            } => {
+                random.shuffle(timed_out);
+                random.shuffle(durable);
+            }
+            Command::Fenced { answers, .. } => shuffle_answers(&mut random, answers),
+            Command::SealClean {
+                answers, commits, ..
+            } => {
+                shuffle_answers(&mut random, answers);
+                random.shuffle(commits);
+            }
+            Command::Decided {
+                answers,
+                commits,
+                durable,
+                ..
+            } => {
+                shuffle_answers(&mut random, answers);
+                random.shuffle(commits);
+                random.shuffle(durable);
+            }
+            Command::AdvanceProven {
+                commits, durable, ..
+            } => {
+                random.shuffle(commits);
+                random.shuffle(durable);
+            }
+            Command::Recovered { receipts, .. } => {
+                random.shuffle(receipts);
+                for receipt in receipts {
+                    random.shuffle(&mut receipt.ranges);
+                }
+            }
+            _ => {}
+        });
+        assert_eq!(shuffled, outcomes, "seed {seed}");
+        assert_eq!(other.registry.snapshot(), rig.registry.snapshot());
+        assert_eq!(other.registry.digest(), rig.registry.digest());
+    }
+}
+
+fn shuffle_answers(random: &mut Random, answers: &mut [SealAnswer]) {
+    random.shuffle(answers);
+    for tail in answers.iter_mut().filter_map(|a| a.tail.as_mut()) {
+        random.shuffle(&mut tail.beyond);
+        random.shuffle(&mut tail.unavailable);
+    }
+}
+
+#[test]
+fn a_fixed_snapshot_has_fixed_bytes() {
+    // A change here breaks every existing registry unless the schema
+    // version changes with it. The bytes were also derived by hand from
+    // the encoding rules, not only recorded from this code.
+    let rig = Rig::new(1, 1, 1);
+    assert_eq!(hex(&rig.registry.snapshot()), SNAPSHOT);
+    assert_eq!(hex(&rig.registry.digest()), SNAPSHOT_DIGEST);
+}
+
+const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c10100000001000000111111111111\
+    111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d4010000000000e8\
+    03000000000000e8030000000000008813000000000000b80b0000000000003075000000000000c800000000\
+    00000060ea000000000000307500000000000001000000983a00000000000060ea0000000000001027000000\
+    000000f40100000000000008000000080000000000000400000000c027090000000000010000000100000000\
+    0000000000000000000000000000000100000001000000000000000100000001010101010101010101010101\
+    010101010101010101010101010101010101011300000068747470733a2f2f6e6f64652d312e746573740003\
+    010000000001010100000000000000000100000000000000010000000000000005000000302e312e30010000\
+    0001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000000000001\
+    0000000101000000010000001111111111111111111111111111111100000000010000001111111111111111\
+    1111111111111111010000000000000001000000000000000100000011111111111111111111111111111111\
+    0100000000000000010000000000000000000000000000000000c0d401000000000001000000000000000000\
+    00000000000000000000000000000000000000000000000000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "bff1d51cd132c2cce2da7b984ae009d39c07414f2a7bcd6cfec2b28cb7eeea6f";
+
+#[test]
+fn a_fixed_trace_has_a_fixed_digest() {
+    // Covers the encoding of every command, outcome and state field.
+    let mut commands = Vec::new();
+    let (rig, outcomes) = trace(|command| commands.extend(command.to_bytes()));
+    let digests = [commands, outcomes_bytes(&outcomes), rig.registry.snapshot()]
+        .map(|bytes| hex(&<sha2::Sha256 as sha2::Digest>::digest(bytes)));
+    assert_eq!(digests, TRACE_DIGESTS);
+}
+
+const TRACE_DIGESTS: [&str; 3] = [
+    "50821a2a307a4feb3333f9f64466ed1b9340d62c632b753a627b328d947ac811",
+    "6d6e84f6fe664a438e1fb956039f6f9e4e4616dc359473878bf96c5c185d29b8",
+    "56c68f5483743918590ff978d462ff27025ddbee58860da032491463bcdb9653",
+];
+
+fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Ok(applied) => applied.encode(&mut out),
+            Err(rejected) => rejected.encode(&mut out),
+        }
+    }
+    out
+}
+
+#[test]
+fn digests_follow_every_1024_slots_and_four_are_kept() {
+    let mut registry = Registry::new();
+    let create = Proposal {
+        version: 1,
+        from: None,
+        commands: vec![Command::Bootstrap(Box::new(bootstrap(1, 1)))],
+    };
+    registry.apply(Slot(0), &create).expect("first");
+    let mut expected = Vec::new();
+    for slot in 1..6 * 1_024 {
+        registry.apply_slot(Slot(slot), &[]).expect("next");
+        if slot % 1_024 == 1_023 {
+            expected.push((Slot(slot), registry.digest()));
+        }
+    }
+    let kept: Vec<_> = registry.digests().map(|d| (d.slot, d.sha256)).collect();
+    assert_eq!(expected.len(), 6);
+    assert_eq!(kept, expected[2..]);
+    // The slot is part of what is digested.
+    assert_ne!(kept[0].1, kept[1].1);
+}
+
+#[test]
+fn damaged_snapshots_are_refused() {
+    let (rig, _) = trace(|_| {});
+    let snapshot = rig.registry.snapshot();
+    for len in 0..snapshot.len() {
+        assert!(
+            Registry::from_snapshot(&snapshot[..len]).is_err(),
+            "cut at {len}"
+        );
+    }
+    let mut longer = snapshot.clone();
+    longer.push(0);
+    assert!(matches!(
+        Registry::from_snapshot(&longer),
+        Err(SnapshotError::Malformed(_))
+    ));
+    // Whatever a flipped bit leaves readable is canonical again.
+    for index in 0..snapshot.len() {
+        let mut damaged = snapshot.clone();
+        damaged[index] ^= 1;
+        if let Ok(registry) = Registry::from_snapshot(&damaged) {
+            assert_eq!(registry.snapshot(), damaged, "byte {index}");
+        }
+    }
+}
+
+#[test]
+fn impossible_states_are_refused() {
+    type Edit = fn(&mut crate::state::State);
+    let edits: [Edit; 7] = [
+        |s| s.cluster.shard_count += 1,
+        |s| s.cluster.generations.clear(),
+        |s| s.shards.swap(0, 1),
+        |s| s.shards[0].epochs.reverse(),
+        |s| s.shards[0].high_water = None,
+        |s| Arc::make_mut(&mut s.shards[0].epochs[0]).stop = None,
+        |s| Arc::make_mut(&mut s.shards[0].epochs[0]).decision = None,
+    ];
+    let (rig, _) = trace(|_| {});
+    for (index, edit) in edits.into_iter().enumerate() {
+        let mut state = rig.registry.state().expect("state").clone();
+        edit(&mut state);
+        let mut snapshot = 1_u32.to_bytes();
+        Some(Slot(9)).encode(&mut snapshot);
+        Some(state).encode(&mut snapshot);
+        assert!(
+            matches!(
+                Registry::from_snapshot(&snapshot),
+                Err(SnapshotError::Inconsistent(_))
+            ),
+            "edit {index}"
+        );
+    }
+}
+
+#[test]
+fn unchanged_parts_of_the_view_are_shared() {
+    let mut rig = Rig::new(3, 4, 4);
+    let before = rig.view();
+    let from = before.shards[2].current().expect("assigned").sequencer;
+    let old = before.shards[2].epochs[0].clone();
+    rig.reseat_shard(ShardId(2), &[], 0).expect("reseat");
+    let after = rig.view();
+    for (index, (old, new)) in before.shards.iter().zip(&after.shards).enumerate() {
+        assert_eq!(Arc::ptr_eq(old, new), index != 2);
+    }
+    assert!(Arc::ptr_eq(&before.cluster, &after.cluster));
+    assert!(Arc::ptr_eq(&before.nodes, &after.nodes));
+    assert!(Arc::ptr_eq(&before.keys, &after.keys));
+    // A view taken earlier is not disturbed.
+    assert_eq!(old.phase, Phase::Open);
+
+    // Within a changed shard, the epoch nothing happened to is shared.
+    rig.tick(30_000).expect("tick");
+    let before = rig.view();
+    rig.reseat_shard(ShardId(2), &[], 0).expect("reseat");
+    let after = rig.view();
+    let epochs = |view: &RegistryView| view.shards[2].epochs.clone();
+    assert!(Arc::ptr_eq(&epochs(&before)[0], &epochs(&after)[0]));
+    assert!(!Arc::ptr_eq(&epochs(&before)[1], &epochs(&after)[1]));
+
+    let entry = rig.entry(Some(from), vec![Command::Down { incarnation: from }]);
+    let Ok(Applied::Down { superseded }) = entry.outcomes[0] else {
+        panic!("down");
+    };
+    assert_eq!(entry.changed.nodes, [from.node]);
+    assert_eq!(entry.changed.shards.len(), superseded as usize);
+    assert!(entry.changed.shards.is_sorted());
+    assert_eq!(
+        Changed {
+            nodes: Vec::new(),
+            shards: Vec::new(),
+            ..entry.changed
+        },
+        Changed::default()
+    );
+}

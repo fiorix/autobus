@@ -1,0 +1,610 @@
+//! Replicated state and its canonical form.
+//!
+//! Everything here is a pure function of the log. The order in which each
+//! struct lists its fields for the codec is the snapshot schema.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use autobus_core::codec_struct;
+use autobus_core::id::{
+    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
+    Permissions, ReplicaId, Roles, ShardId, Slot,
+};
+use autobus_core::range::{LossRange, OffsetRange, retained};
+use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
+
+/// The version of the snapshot schema and of the newest command schema this
+/// binary understands.
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct State {
+    pub cluster: Cluster,
+    pub clock: Clock,
+    pub nodes: BTreeMap<NodeId, Node>,
+    pub keys: BTreeMap<ClientKey, Permissions>,
+    /// Registry time of the first boot applied while no shard had an
+    /// assignment. Set until a shard is placed.
+    pub cold_since_ms: Option<u64>,
+    /// Results of the latest accepted admin requests, oldest first, so that
+    /// a relay retry returns the first result instead of acting twice.
+    pub admin_results: Vec<AdminResult>,
+    pub shards: Vec<Shard>,
+}
+
+codec_struct!(State {
+    cluster,
+    clock,
+    nodes,
+    keys,
+    cold_since_ms,
+    admin_results,
+    shards
+});
+
+/// How many admin results are kept.
+pub(crate) const MAX_ADMIN_RESULTS: usize = 128;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AdminResult {
+    pub by: ClientKey,
+    pub request_id: [u8; 16],
+    /// SHA-256 of the canonical command, which tells a retry from another
+    /// request under the same identifier.
+    pub command: [u8; 32],
+    pub applied: Applied,
+}
+
+codec_struct!(AdminResult {
+    by,
+    request_id,
+    command,
+    applied
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Cluster {
+    pub id: ClusterId,
+    pub version: u32,
+    /// History order, the active generation last. Never empty.
+    pub generations: Vec<GenerationId>,
+    pub shard_count: u32,
+    pub max_payload: u32,
+    pub max_dedup_window_ms: u64,
+    pub settings: Settings,
+    pub voters: Vec<ReplicaId>,
+}
+
+codec_struct!(Cluster {
+    id,
+    version,
+    generations,
+    shard_count,
+    max_payload,
+    max_dedup_window_ms,
+    settings,
+    voters
+});
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Clock {
+    pub time_ms: u64,
+    pub seq: u64,
+}
+
+codec_struct!(Clock { time_ms, seq });
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Node {
+    pub replica: ReplicaId,
+    pub key: NodeKey,
+    pub url: String,
+    pub zone: Option<String>,
+    pub roles: Roles,
+    pub weight: u32,
+    pub state: NodeState,
+    pub up: bool,
+    pub boot: Option<Boot>,
+}
+
+codec_struct!(Node {
+    replica,
+    key,
+    url,
+    zone,
+    roles,
+    weight,
+    state,
+    up,
+    boot
+});
+
+impl Node {
+    pub fn boot_slot(&self) -> Option<Slot> {
+        self.boot.as_ref().map(|boot| boot.slot)
+    }
+
+    /// Whether the node takes part in the cluster. A draining node still
+    /// serves and answers for what it holds.
+    pub fn is_member(&self) -> bool {
+        matches!(self.state, NodeState::Active | NodeState::Draining)
+    }
+
+    /// Whether the node may be given a role at all: it is active, counted
+    /// as up and holds between 1 and 64 placement tickets.
+    pub fn is_eligible(&self, role: Roles) -> bool {
+        self.state == NodeState::Active
+            && self.up
+            && self.boot.is_some()
+            && self.roles.contains(role)
+            && (1..=MAX_WEIGHT).contains(&self.weight)
+    }
+}
+
+/// Largest placement weight. The score of a node hashes one ticket per unit.
+pub(crate) const MAX_WEIGHT: u32 = 64;
+
+/// The boot a node currently runs under, with every field of its request so
+/// that an exact replay can be told from a conflicting one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Boot {
+    pub slot: Slot,
+    pub expected_prev: Option<Slot>,
+    pub nonce: [u8; 16],
+    pub binary_version: String,
+    pub max_cluster_version: u32,
+}
+
+codec_struct!(Boot {
+    slot,
+    expected_prev,
+    nonce,
+    binary_version,
+    max_cluster_version
+});
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Shard {
+    /// The highest epoch allocated in the active generation.
+    pub high_water: Option<Epoch>,
+    /// Retained epochs in history order. Only the last can be open.
+    pub epochs: Vec<Arc<EpochState>>,
+    /// The latest slot that fixed the end of any epoch of the shard. It
+    /// outlives the epochs, so the store gate never moves backwards.
+    pub last_decision: Option<Slot>,
+    /// The first supersession of the current unresolved chain.
+    pub chain: Option<Chain>,
+    /// The window owed for a loss that waits for a predecessor to recover.
+    pub pending_loss_window_ms: Option<u64>,
+    pub hold: Option<Hold>,
+    /// When a replica last timed out here, in registry time.
+    pub exclusions: BTreeMap<NodeId, u64>,
+    /// Registry times of the reseats inside the cooldown, oldest first.
+    pub reseats: Vec<u64>,
+}
+
+codec_struct!(Shard {
+    high_water,
+    epochs,
+    last_decision,
+    chain,
+    pending_loss_window_ms,
+    hold,
+    exclusions,
+    reseats
+});
+
+/// Where an unresolved chain of epochs started. Writes of every epoch after
+/// `first` count against one budget until no epoch is left unresolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Chain {
+    pub first: EpochKey,
+    pub since_ms: u64,
+}
+
+codec_struct!(Chain { first, since_ms });
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Hold {
+    pub since: Slot,
+    pub base_ms: Option<u64>,
+    pub window_ms: u64,
+}
+
+codec_struct!(Hold {
+    since,
+    base_ms,
+    window_ms
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EpochState {
+    pub key: EpochKey,
+    pub sequencer: Incarnation,
+    /// The original members in ascending node order. Their number is the R
+    /// of the epoch for as long as it is retained.
+    pub members: Vec<MemberState>,
+    pub dedup_window_ms: u64,
+    pub created: Slot,
+    pub superseded: Option<Slot>,
+    pub phase: Phase,
+    pub last_transition_ms: u64,
+    /// Capped at the end once decided.
+    pub committed: Offset,
+    /// Bytes the sequencer reported as admitted when it asked for a reseat.
+    pub reported_bytes: Option<u64>,
+    pub decision: Option<DecisionState>,
+    pub stop: Option<StopEvidence>,
+    pub recovered: Option<Slot>,
+    /// Ascending by node, then range.
+    pub locations: Vec<Copies>,
+    /// What an operator declared lost, in the order it applied.
+    pub forced: Vec<Forced>,
+}
+
+codec_struct!(EpochState {
+    key,
+    sequencer,
+    members,
+    dedup_window_ms,
+    created,
+    superseded,
+    phase,
+    last_transition_ms,
+    committed,
+    reported_bytes,
+    decision,
+    stop,
+    recovered,
+    locations,
+    forced
+});
+
+/// The record of one explicit loss declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Forced {
+    pub slot: Slot,
+    pub by: ClientKey,
+    /// The declared range, or `None` if the declaration fixed the end.
+    pub range: Option<OffsetRange>,
+    /// Ascending holders the operator declared permanently lost.
+    pub gone: Vec<Incarnation>,
+    pub reason: String,
+}
+
+codec_struct!(Forced {
+    slot,
+    by,
+    range,
+    gone,
+    reason
+});
+
+impl EpochState {
+    pub fn member(&self, node: NodeId) -> Option<&MemberState> {
+        self.members.iter().find(|m| m.replica.node == node)
+    }
+
+    /// Whether the assignment gives `node` any role.
+    pub fn names(&self, node: NodeId) -> bool {
+        self.sequencer.node == node || self.member(node).is_some()
+    }
+
+    /// Superseded and not yet recovered.
+    pub fn is_unresolved(&self) -> bool {
+        !matches!(self.phase, Phase::Open | Phase::Recovered)
+    }
+
+    pub fn losses(&self) -> &[LossRange] {
+        self.decision.as_ref().map_or(&[], |d| &d.losses)
+    }
+
+    /// The offset every member once proved durable.
+    pub fn durable_prefix(&self) -> Offset {
+        self.members
+            .iter()
+            .map(|m| m.durable)
+            .min()
+            .unwrap_or(Offset::ZERO)
+    }
+
+    /// Below this offset the epoch is proven both committed and durable on
+    /// every member, so it needs no new copies.
+    pub fn repair_from(&self) -> Offset {
+        self.committed.min(self.durable_prefix())
+    }
+
+    /// The stretches that need verified copies before recovery. Empty while
+    /// no end is fixed.
+    pub fn repair(&self) -> Vec<OffsetRange> {
+        self.decision
+            .as_ref()
+            .map(|d| retained(self.repair_from(), d.end, &d.losses))
+            .unwrap_or_default()
+    }
+
+    pub fn version(&self) -> Option<u32> {
+        self.decision.as_ref().map(|d| d.version)
+    }
+
+    /// Bytes this epoch holds against the write budget of its shard, or
+    /// `None` while they are unknown.
+    pub fn used_bytes(&self) -> Option<u64> {
+        self.decision
+            .as_ref()
+            .map(|d| d.retained_bytes)
+            .or(self.reported_bytes)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MemberState {
+    /// The incarnation the assignment names.
+    pub replica: Incarnation,
+    pub fence: Option<Fence>,
+    /// The latest tail report.
+    pub tail: Option<TailReport>,
+    /// The highest offset through which the member ever proved a contiguous
+    /// sync, capped at the end once decided. It states history, not what is
+    /// available now.
+    pub durable: Offset,
+}
+
+codec_struct!(MemberState {
+    replica,
+    fence,
+    tail,
+    durable
+});
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Fence {
+    pub answered_by: Incarnation,
+    pub applied: Slot,
+}
+
+codec_struct!(Fence {
+    answered_by,
+    applied
+});
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DecisionState {
+    pub decided_at: Slot,
+    pub version: u32,
+    pub end: Offset,
+    /// Ascending and disjoint. Adjacent declarations stay separate, so a
+    /// recorded gap never changes.
+    pub losses: Vec<LossRange>,
+    /// Ascending by node, then range.
+    pub sources: Vec<Copies>,
+    pub retained_bytes: u64,
+}
+
+codec_struct!(DecisionState {
+    decided_at,
+    version,
+    end,
+    losses,
+    sources,
+    retained_bytes
+});
+
+/// A verified range on one node.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Copies {
+    pub node: NodeId,
+    pub range: OffsetRange,
+}
+
+codec_struct!(Copies { node, range });
+
+impl State {
+    pub fn generation(&self) -> GenerationId {
+        *self
+            .cluster
+            .generations
+            .last()
+            .expect("bootstrap records the first generation")
+    }
+
+    /// The current incarnation of `node`, if it is known and has booted.
+    pub fn incarnation(&self, node: NodeId) -> Option<Incarnation> {
+        Some(Incarnation {
+            generation: self.generation(),
+            node,
+            boot_slot: self.nodes.get(&node)?.boot_slot()?,
+        })
+    }
+
+    pub fn is_current(&self, incarnation: Incarnation) -> bool {
+        self.incarnation(incarnation.node) == Some(incarnation)
+    }
+
+    pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
+        self.shards.get(shard.0 as usize)
+    }
+
+    /// Checks the invariants the transitions maintain, so that a snapshot
+    /// no transition could have written is refused.
+    pub fn check(&self) -> Result<(), &'static str> {
+        let ensure = |ok: bool, what| if ok { Ok(()) } else { Err(what) };
+        ensure(!self.cluster.generations.is_empty(), "no generation")?;
+        ensure(
+            self.shards.len() as u64 == u64::from(self.cluster.shard_count),
+            "shard count",
+        )?;
+        for (index, shard) in self.shards.iter().enumerate() {
+            let mut unresolved = false;
+            for (i, epoch) in shard.epochs.iter().enumerate() {
+                let last = i + 1 == shard.epochs.len();
+                ensure(epoch.key.shard.0 as usize == index, "epoch in wrong shard")?;
+                ensure(
+                    self.cluster.generations.contains(&epoch.key.generation),
+                    "epoch of unknown generation",
+                )?;
+                ensure(
+                    i == 0
+                        || shard.epochs[i - 1].key.generation != epoch.key.generation
+                        || shard.epochs[i - 1].key.epoch < epoch.key.epoch,
+                    "epochs out of order",
+                )?;
+                ensure(
+                    epoch.key.generation != self.generation()
+                        || shard.high_water >= Some(epoch.key.epoch),
+                    "epoch above the high-water mark",
+                )?;
+                ensure(
+                    !epoch.members.is_empty()
+                        && epoch
+                            .members
+                            .windows(2)
+                            .all(|pair| pair[0].replica.node < pair[1].replica.node),
+                    "epoch members",
+                )?;
+                ensure(epoch.phase != Phase::Open || last, "open epoch in history")?;
+                ensure(
+                    (epoch.phase == Phase::Open) == epoch.superseded.is_none(),
+                    "supersession and phase disagree",
+                )?;
+                ensure(
+                    (epoch.phase >= Phase::Decided) == epoch.decision.is_some(),
+                    "decision and phase disagree",
+                )?;
+                ensure(
+                    (epoch.phase == Phase::Recovered) == epoch.recovered.is_some(),
+                    "recovery and phase disagree",
+                )?;
+                if let Some(decision) = &epoch.decision {
+                    ensure(
+                        epoch.committed <= decision.end
+                            && epoch.members.iter().all(|m| m.durable <= decision.end),
+                        "progress beyond the end",
+                    )?;
+                    ensure(
+                        decision
+                            .losses
+                            .windows(2)
+                            .all(|pair| pair[0].last().is_some_and(|last| last < pair[1].first()))
+                            && decision.losses.iter().all(|loss| match loss.last() {
+                                Some(last) => last <= decision.end,
+                                None => Some(loss.first()) == decision.end.next(),
+                            }),
+                        "losses out of order",
+                    )?;
+                    ensure(
+                        decision.losses.is_empty()
+                            || epoch.phase != Phase::Recovered
+                            || epoch.stop.is_some(),
+                        "loss released before the sequencer stopped",
+                    )?;
+                    ensure(
+                        shard.last_decision >= Some(decision.decided_at),
+                        "decision above the latest",
+                    )?;
+                }
+                unresolved |= epoch.is_unresolved();
+            }
+            ensure(
+                shard.chain.is_some() == unresolved,
+                "unresolved chain disagrees",
+            )?;
+            ensure(
+                unresolved || shard.pending_loss_window_ms.is_none(),
+                "loss waits for nothing",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Shard {
+    /// The current assignment.
+    pub fn open(&self) -> Option<&EpochState> {
+        self.epochs
+            .last()
+            .map(Arc::as_ref)
+            .filter(|epoch| epoch.phase == Phase::Open)
+    }
+
+    pub fn position(&self, key: EpochKey) -> Option<usize> {
+        self.epochs.iter().rposition(|epoch| epoch.key == key)
+    }
+
+    pub fn has_unresolved(&self) -> bool {
+        self.epochs.iter().any(|epoch| epoch.is_unresolved())
+    }
+
+    /// Expires what registry time bounds: reseat exclusions and pacing, and
+    /// the message ID hold. Returns whether the hold changed.
+    pub fn elapse(&mut self, now_ms: u64, cooldown_ms: u64) -> bool {
+        let cooling = |at: &u64| at.saturating_add(cooldown_ms) > now_ms;
+        self.exclusions.retain(|_, at| cooling(at));
+        self.reseats.retain(cooling);
+        let Some(hold) = &mut self.hold else {
+            return false;
+        };
+        // The first tick after the transition can carry time from before
+        // it, so the window counts from that tick and not from the hold.
+        let stamped = hold.base_ms.is_none();
+        let base_ms = *hold.base_ms.get_or_insert(now_ms);
+        let over = now_ms >= base_ms.saturating_add(hold.window_ms);
+        if over {
+            self.hold = None;
+        }
+        stamped || over
+    }
+
+    /// Notes that message IDs accepted within `window_ms` may be lost. The
+    /// wait starts when no epoch is left unresolved.
+    pub fn owe_id_hold(&mut self, window_ms: u64) {
+        let owed = self.pending_loss_window_ms.unwrap_or(0);
+        self.pending_loss_window_ms = Some(owed.max(window_ms));
+    }
+
+    /// Releases what waits for the last unresolved epoch, once there is
+    /// none: the write budget resets and an owed hold starts at `slot`.
+    pub fn settle(&mut self, slot: Slot) {
+        if self.has_unresolved() {
+            return;
+        }
+        self.chain = None;
+        if let Some(owed) = self.pending_loss_window_ms.take() {
+            // A hold still running covers earlier losses, so the new one is
+            // at least as long.
+            let running = self.hold.map_or(0, |hold| hold.window_ms);
+            self.hold = Some(Hold {
+                since: slot,
+                base_ms: None,
+                window_ms: owed.max(running),
+            });
+        }
+    }
+
+    /// The slot a store of the current epoch must require, or `None` while
+    /// stores are closed.
+    pub fn store_gate(&self) -> Option<Slot> {
+        let open = self.open()?;
+        let undecided = self
+            .epochs
+            .iter()
+            .any(|epoch| matches!(epoch.phase, Phase::Closing | Phase::Fenced));
+        (!undecided).then(|| {
+            self.last_decision
+                .map_or(open.created, |d| d.max(open.created))
+        })
+    }
+
+    /// Bytes used by the superseded successors in the unresolved chain, or
+    /// `None` if one of them never reported.
+    pub fn chain_bytes(&self, chain: &Chain) -> Option<u64> {
+        let first = self.position(chain.first)?;
+        self.epochs[first + 1..]
+            .iter()
+            .filter(|epoch| epoch.phase != Phase::Open)
+            .try_fold(0_u64, |sum, epoch| {
+                Some(sum.saturating_add(epoch.used_bytes()?))
+            })
+    }
+}
