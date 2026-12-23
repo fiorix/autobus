@@ -150,15 +150,15 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         let source = work.source.expect("only a repair asks a source");
-        let id = self.pull_seq;
-        let Some(next) = id.checked_add(1) else {
-            return self.failed_pull(work, range, now, RangeError::Busy, out);
-        };
-        self.pull_seq = next;
         let timeout_ms = work.deadline.saturating_since(now).as_millis() as u64;
         if timeout_ms == 0 {
             return self.failed_pull(work, range, now, RangeError::OutOfTime, out);
         }
+        let id = self.pull_seq;
+        let Some(next) = id.checked_add(1) else {
+            return self.failed_pull(work, range, now, RangeError::Unfinished, out);
+        };
+        self.pull_seq = next;
         let mut call = work.call;
         call.id = id;
         call.to = source;
@@ -195,7 +195,13 @@ impl Replica {
     pub fn on_timeout(&mut self, now: MonoTime, out: &mut Vec<Output>) {
         while let Some((&id, _)) = self.pulls.iter().find(|(_, p)| now >= p.work.deadline) {
             let pull = self.pulls.remove(&id).expect("expired pull");
-            self.failed_pull(pull.work, pull.fetch.call.range, now, RangeError::Busy, out);
+            self.failed_pull(
+                pull.work,
+                pull.fetch.call.range,
+                now,
+                RangeError::OutOfTime,
+                out,
+            );
         }
     }
 
@@ -255,13 +261,11 @@ impl Replica {
             Err(error @ (RangeError::Corrupt(_) | RangeError::Unavailable(_))) => {
                 return Err(error);
             }
-            _ if now >= pull.work.deadline => return Err(RangeError::Busy),
+            _ if now >= pull.work.deadline => return Err(RangeError::OutOfTime),
             Ok(RangeDone::Page(page)) => page,
-            Ok(RangeDone::Verified(_)) => return Err(RangeError::Invalid),
-            // The source catches up against its own registry. This
-            // target has already applied through the required slot.
-            Err(RangeError::Behind { .. }) => return Err(RangeError::Busy),
-            Err(error) => return Err(error),
+            // A refusal to serve the page says nothing about the
+            // target's earlier scan or the state of the stretch.
+            Ok(RangeDone::Verified(_)) | Err(_) => return Err(RangeError::Unfinished),
         };
         let min_ms = match pull.work.step {
             Step::Install { last_ms, .. } => last_ms,

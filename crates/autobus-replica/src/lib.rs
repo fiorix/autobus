@@ -372,7 +372,19 @@ impl Replica {
         pending: Pending,
         out: &mut Vec<Output>,
     ) {
-        match store.submit(op, now) {
+        let result = store.submit(op, now);
+        self.submitted(store, now, pending, result, out);
+    }
+
+    fn submitted(
+        &mut self,
+        store: &mut dyn LocalStore,
+        now: MonoTime,
+        pending: Pending,
+        result: Result<Started, StoreError>,
+        out: &mut Vec<Output>,
+    ) {
+        match result {
             Ok(Started::Ready(reply)) => self.finish(store, now, pending, Ok(reply), out),
             Ok(Started::Pending(ticket)) => {
                 if matches!(pending, Pending::Range(_)) {
