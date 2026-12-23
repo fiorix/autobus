@@ -9,7 +9,7 @@ use autobus_core::id::{GenerationId, NodeId, NodeKey, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{NodeState, RegistryView};
 use autobus_core::wire::JoinAnswer;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
@@ -59,10 +59,130 @@ struct ActiveLinks {
     inbound_index: HashMap<(NodeId, LinkClass), u64>,
 }
 
-type CatchUpWatchRx = watch::Receiver<Option<Option<Arc<RegistryView>>>>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HandshakeStage {
+    AwaitingHello,
+    InCatchUp,
+    AwaitingAuth,
+}
+
+struct HandshakeSlot {
+    seq: u64,
+    stage: HandshakeStage,
+    evict_tx: watch::Sender<bool>,
+}
+
+struct HandshakePoolInner {
+    cap: usize,
+    next_seq: u64,
+    active: HashMap<u64, HandshakeSlot>,
+}
+
+/// Bounded pool of in-flight inbound `/_autobus/peer` handshakes that evicts
+/// the oldest stalled unauthenticated slot instead of letting silent upgrades
+/// lock out honest peers.
+pub(crate) struct HandshakePool {
+    inner: Mutex<HandshakePoolInner>,
+}
+
+pub(crate) struct HandshakePermit {
+    pool: Arc<HandshakePool>,
+    id: u64,
+    evict_rx: watch::Receiver<bool>,
+}
+
+impl HandshakePool {
+    pub(crate) fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(HandshakePoolInner {
+                cap: cap.max(1),
+                next_seq: 1,
+                active: HashMap::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn acquire(self: &Arc<Self>) -> Option<HandshakePermit> {
+        let mut inner = self.inner.lock().expect("handshake_pool lock poisoned");
+        if inner.active.len() >= inner.cap {
+            // Prefer evicting the oldest silent connection that has not even
+            // sent its first frame; otherwise evict the oldest stalled auth
+            // step, leaving active catch-up flights untouched.
+            let victim_id = inner
+                .active
+                .iter()
+                .filter(|(_, s)| s.stage == HandshakeStage::AwaitingHello)
+                .min_by_key(|(_, s)| s.seq)
+                .or_else(|| {
+                    inner
+                        .active
+                        .iter()
+                        .filter(|(_, s)| s.stage == HandshakeStage::AwaitingAuth)
+                        .min_by_key(|(_, s)| s.seq)
+                })
+                .map(|(&id, _)| id)?;
+            if let Some(victim) = inner.active.remove(&victim_id) {
+                let _ = victim.evict_tx.send(true);
+            }
+        }
+        let id = inner.next_seq;
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let (evict_tx, evict_rx) = watch::channel(false);
+        inner.active.insert(
+            id,
+            HandshakeSlot {
+                seq: id,
+                stage: HandshakeStage::AwaitingHello,
+                evict_tx,
+            },
+        );
+        Some(HandshakePermit {
+            pool: Arc::clone(self),
+            id,
+            evict_rx,
+        })
+    }
+}
+
+impl HandshakePermit {
+    pub(crate) fn mark_stage(&self, stage: HandshakeStage) {
+        let mut inner = self
+            .pool
+            .inner
+            .lock()
+            .expect("handshake_pool lock poisoned");
+        if let Some(slot) = inner.active.get_mut(&self.id) {
+            slot.stage = stage;
+        }
+    }
+
+    pub(crate) async fn wait_evicted(&mut self) {
+        wait_for_true(&mut self.evict_rx).await;
+    }
+}
+
+impl Drop for HandshakePermit {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.pool.inner.lock() {
+            inner.active.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CatchUpOutcome {
+    Completed(Option<Arc<RegistryView>>),
+    TimedOut,
+}
+
+#[derive(Clone)]
+struct CatchUpFlight {
+    target: Slot,
+    rx: watch::Receiver<Option<CatchUpOutcome>>,
+}
 
 struct CatchUpSlotGuard<'a> {
-    slot: &'a Mutex<Option<CatchUpWatchRx>>,
+    slot: &'a Mutex<Option<CatchUpFlight>>,
 }
 
 impl Drop for CatchUpSlotGuard<'_> {
@@ -85,8 +205,8 @@ pub(crate) struct PeerState {
     pub(crate) min_version: u16,
     pub(crate) max_version: u16,
     catch_up: Option<PeerCatchUp>,
-    catch_up_inflight: Mutex<Option<CatchUpWatchRx>>,
-    handshake_limit: Arc<Semaphore>,
+    catch_up_inflight: Mutex<Option<CatchUpFlight>>,
+    handshake_pool: Arc<HandshakePool>,
     view: Mutex<Arc<RegistryView>>,
     local: Mutex<PeerId>,
     next_link_id: AtomicU64,
@@ -96,7 +216,8 @@ pub(crate) struct PeerState {
     topology_tx: watch::Sender<u64>,
     links: Mutex<ActiveLinks>,
     pending_joins: Mutex<HashMap<u64, oneshot::Sender<JoinAnswer>>>,
-    last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass), HandshakeError>>,
+    last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass, bool), HandshakeError>>,
+    anonymous_handshake_failures: AtomicU64,
     down_tasks: Mutex<Vec<JoinHandle<()>>>,
     events: EventSenders,
     tls_config: Result<Arc<rustls::ClientConfig>, String>,
@@ -120,7 +241,7 @@ impl PeerState {
             max_version: config.max_version,
             catch_up: config.catch_up,
             catch_up_inflight: Mutex::new(None),
-            handshake_limit: Arc::new(Semaphore::new(handshake_cap)),
+            handshake_pool: HandshakePool::new(handshake_cap),
             view: Mutex::new(config.view),
             local: Mutex::new(config.local),
             next_link_id: AtomicU64::new(1),
@@ -131,6 +252,7 @@ impl PeerState {
             links: Mutex::new(ActiveLinks::default()),
             pending_joins: Mutex::new(HashMap::new()),
             last_handshake_failures: Mutex::new(HashMap::new()),
+            anonymous_handshake_failures: AtomicU64::new(0),
             down_tasks: Mutex::new(Vec::new()),
             events,
             tls_config,
@@ -139,8 +261,8 @@ impl PeerState {
         (state, topology_rx, shutdown_rx)
     }
 
-    pub(crate) fn try_acquire_handshake(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.handshake_limit).try_acquire_owned().ok()
+    pub(crate) fn acquire_handshake(&self) -> Option<HandshakePermit> {
+        self.handshake_pool.acquire()
     }
 
     pub(crate) fn register_pending_join(&self, link: u64, tx: oneshot::Sender<JoinAnswer>) -> bool {
@@ -151,7 +273,8 @@ impl PeerState {
             .pending_joins
             .lock()
             .expect("pending_joins lock poisoned");
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || pending.len() >= self.limits.max_concurrent_handshakes.max(1)
+        {
             return false;
         }
         pending.insert(link, tx);
@@ -266,41 +389,49 @@ impl PeerState {
         }
     }
 
+    pub(crate) fn record_anonymous_handshake_failure(&self) {
+        self.anonymous_handshake_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn anonymous_handshake_failures(&self) -> u64 {
+        self.anonymous_handshake_failures.load(Ordering::Relaxed)
+    }
+
+    /// Records a handshake failure for an outbound dial or an authenticated
+    /// inbound node, emitting `PeerEvent::HandshakeFailed` only when the
+    /// recorded error changes for `(node, class, dialed)`.
     pub(crate) fn record_handshake_failure(
         &self,
-        node: Option<NodeId>,
-        class: Option<LinkClass>,
+        node: NodeId,
+        class: LinkClass,
         dialed: bool,
         error: HandshakeError,
     ) {
-        if let (Some(n), Some(c)) = (node, class) {
-            let track = dialed
-                || self
-                    .view
-                    .lock()
-                    .expect("peer view lock poisoned")
-                    .nodes
-                    .contains_key(&n);
-            if track {
-                self.last_handshake_failures
-                    .lock()
-                    .expect("last_handshake_failures lock poisoned")
-                    .insert((n, c), error.clone());
+        {
+            let mut map = self
+                .last_handshake_failures
+                .lock()
+                .expect("last_handshake_failures lock poisoned");
+            let key = (node, class, dialed);
+            if map.get(&key) == Some(&error) {
+                return;
             }
+            map.insert(key, error.clone());
         }
         let _ = self.events.control.try_send(PeerEvent::HandshakeFailed {
-            node,
-            class,
+            node: Some(node),
+            class: Some(class),
             dialed,
             error,
         });
     }
 
-    pub(crate) fn clear_handshake_failure(&self, node: NodeId, class: LinkClass) {
+    pub(crate) fn clear_handshake_failure(&self, node: NodeId, class: LinkClass, dialed: bool) {
         self.last_handshake_failures
             .lock()
             .expect("last_handshake_failures lock poisoned")
-            .remove(&(node, class));
+            .remove(&(node, class, dialed));
     }
 
     pub(crate) fn last_handshake_error(
@@ -308,10 +439,12 @@ impl PeerState {
         node: NodeId,
         class: LinkClass,
     ) -> Option<HandshakeError> {
-        self.last_handshake_failures
+        let map = self
+            .last_handshake_failures
             .lock()
-            .expect("last_handshake_failures lock poisoned")
-            .get(&(node, class))
+            .expect("last_handshake_failures lock poisoned");
+        map.get(&(node, class, true))
+            .or_else(|| map.get(&(node, class, false)))
             .cloned()
     }
 
@@ -319,6 +452,12 @@ impl PeerState {
     /// concurrent handshakes without mutating `self.view` (which stays driven
     /// strictly by host `update()` calls so URL/state transitions are never
     /// masked).
+    ///
+    /// Followers reuse a leader's result only when it satisfies their own
+    /// `target_slot` (or the leader completed normally for the exact same
+    /// target); if the leader asked for a different slot that did not cover
+    /// ours, or timed out, the follower starts its own flight within its
+    /// remaining deadline.
     pub(crate) async fn run_catch_up(
         &self,
         target_slot: Slot,
@@ -326,11 +465,13 @@ impl PeerState {
     ) -> Option<Arc<RegistryView>> {
         let hook = self.catch_up.as_ref()?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let max_flight = (self.limits.handshake_timeout / 2).max(Duration::from_millis(50));
+        let mut best_view: Option<Arc<RegistryView>> = None;
 
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return None;
+                return best_view;
             }
 
             let existing_or_tx = {
@@ -338,11 +479,14 @@ impl PeerState {
                     .catch_up_inflight
                     .lock()
                     .expect("catch_up_inflight lock poisoned");
-                if let Some(rx) = guard.as_ref() {
-                    Err(rx.clone())
+                if let Some(flight) = guard.as_ref() {
+                    Err(flight.clone())
                 } else {
                     let (tx, rx) = watch::channel(None);
-                    *guard = Some(rx);
+                    *guard = Some(CatchUpFlight {
+                        target: target_slot,
+                        rx,
+                    });
                     Ok(tx)
                 }
             };
@@ -352,34 +496,54 @@ impl PeerState {
                     let _slot_guard = CatchUpSlotGuard {
                         slot: &self.catch_up_inflight,
                     };
-                    let refreshed = tokio::time::timeout(rem, hook(target_slot))
-                        .await
-                        .ok()
-                        .flatten();
-                    let _ = tx.send(Some(refreshed.clone()));
-                    return refreshed;
-                }
-                Err(mut rx) => {
-                    if let Some(result) = rx.borrow().clone() {
-                        return result;
-                    }
-                    match tokio::time::timeout(rem, rx.changed()).await {
-                        Ok(Ok(())) => {
-                            if let Some(result) = rx.borrow().clone() {
-                                return result;
+                    let flight_budget = rem.min(max_flight);
+                    let outcome = match tokio::time::timeout(flight_budget, hook(target_slot)).await
+                    {
+                        Ok(refreshed) => {
+                            if let Some(ref v) = refreshed
+                                && best_view.as_ref().is_none_or(|b| v.applied > b.applied)
+                            {
+                                best_view = Some(Arc::clone(v));
                             }
+                            CatchUpOutcome::Completed(refreshed)
                         }
-                        Ok(Err(_)) => {
-                            // If the leader sent a result right before dropping
-                            // `tx`, consume it instead of starting a second run.
-                            if let Some(result) = rx.borrow().clone() {
-                                return result;
+                        Err(_) => CatchUpOutcome::TimedOut,
+                    };
+                    let _ = tx.send(Some(outcome));
+                    return best_view;
+                }
+                Err(mut flight) => {
+                    let outcome = if let Some(out) = flight.rx.borrow().clone() {
+                        Some(out)
+                    } else {
+                        match tokio::time::timeout(rem, flight.rx.changed()).await {
+                            Ok(Ok(())) => flight.rx.borrow().clone(),
+                            Ok(Err(_)) => flight.rx.borrow().clone(),
+                            Err(_) => return best_view,
+                        }
+                    };
+                    match outcome {
+                        Some(CatchUpOutcome::Completed(refreshed)) => {
+                            if let Some(ref v) = refreshed
+                                && best_view.as_ref().is_none_or(|b| v.applied > b.applied)
+                            {
+                                best_view = Some(Arc::clone(v));
                             }
-                            // Otherwise the leading handshake timed out or was
-                            // cancelled; retry within our remaining deadline.
+                            if best_view.as_ref().is_some_and(|v| v.applied >= target_slot) {
+                                return best_view;
+                            }
+                            if flight.target == target_slot {
+                                return best_view;
+                            }
+                            // Leader targeted a different slot and did not cover
+                            // ours; start a fresh flight for our own target.
                             continue;
                         }
-                        Err(_) => return None,
+                        Some(CatchUpOutcome::TimedOut) | None => {
+                            // Leader timed out or was cancelled; start our own
+                            // flight within our remaining deadline.
+                            continue;
+                        }
                     }
                 }
             }
@@ -493,7 +657,7 @@ impl PeerState {
             },
         );
         drop(links);
-        self.clear_handshake_failure(origin.peer.node, origin.class);
+        self.clear_handshake_failure(origin.peer.node, origin.class, origin.dialed);
         Ok(())
     }
 
@@ -571,9 +735,7 @@ impl PeerState {
                     continue;
                 }
                 if reg.generation.is_some() && reg.generation != new_gen {
-                    let _ = reg.close_tx.send(Some(DisconnectReason::ProtocolError(
-                        "active generation changed".into(),
-                    )));
+                    let _ = reg.close_tx.send(Some(DisconnectReason::GenerationChanged));
                     continue;
                 }
                 let peer_node = reg.origin.peer.node;
@@ -584,6 +746,22 @@ impl PeerState {
                     Some(node_view) => {
                         if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
                             let _ = reg.close_tx.send(Some(DisconnectReason::Blocked));
+                            continue;
+                        }
+                        if let Some(claimed_boot) = reg.origin.peer.boot
+                            && new_view.applied >= claimed_boot
+                            && node_view.boot != Some(claimed_boot)
+                        {
+                            let reason = match node_view.boot {
+                                Some(cur) if cur > claimed_boot => {
+                                    DisconnectReason::Superseded { by: cur }
+                                }
+                                _ => DisconnectReason::ProtocolError(format!(
+                                    "claimed boot slot {claimed_boot} refuted by applied slot {}",
+                                    new_view.applied
+                                )),
+                            };
+                            let _ = reg.close_tx.send(Some(reason));
                             continue;
                         }
                         if let Some(cur_boot) = node_view.boot {
@@ -604,6 +782,11 @@ impl PeerState {
                 }
             }
         }
+
+        self.last_handshake_failures
+            .lock()
+            .expect("last_handshake_failures lock poisoned")
+            .retain(|(node, _, _), _| new_view.nodes.contains_key(node));
 
         let seq = self.topology_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.topology_tx.send(seq);
@@ -830,19 +1013,37 @@ async fn dialer_loop(
             attempt = 0;
             continue;
         };
-        let Ok(ws_url) = peer_endpoint_url(&raw_url) else {
-            if wait_backoff(&state.limits, &mut attempt, &mut nudge_rx, &mut stop_rx).await {
-                continue;
-            }
-            break;
-        };
-
-        let Ok(tls) = state.tls_config() else {
-            if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+        let ws_url = match peer_endpoint_url(&raw_url) {
+            Ok(u) => u,
+            Err(msg) => {
+                state.record_handshake_failure(
+                    target_node,
+                    class,
+                    true,
+                    HandshakeError::Config(format!("invalid peer url: {msg}")),
+                );
+                if wait_backoff(&state.limits, &mut attempt, &mut nudge_rx, &mut stop_rx).await {
+                    continue;
+                }
                 break;
             }
-            attempt = 0;
-            continue;
+        };
+
+        let tls = match state.tls_config() {
+            Ok(t) => t,
+            Err(msg) => {
+                state.record_handshake_failure(
+                    target_node,
+                    class,
+                    true,
+                    HandshakeError::Config(msg),
+                );
+                if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+                    break;
+                }
+                attempt = 0;
+                continue;
+            }
         };
 
         let mut ws_cfg = WebSocketConfig::default();
@@ -900,30 +1101,26 @@ async fn dialer_loop(
                             DisconnectReason::UrlChanged
                                 | DisconnectReason::Superseded { .. }
                                 | DisconnectReason::LocalBootChanged
+                                | DisconnectReason::GenerationChanged
                         ) {
                             continue;
                         }
                     }
                     Err(err) => {
-                        state.record_handshake_failure(Some(target_node), Some(class), true, err);
+                        state.record_handshake_failure(target_node, class, true, err);
                     }
                 }
             }
             Ok(Err(err)) => {
                 state.record_handshake_failure(
-                    Some(target_node),
-                    Some(class),
+                    target_node,
+                    class,
                     true,
                     HandshakeError::Transport(err.to_string()),
                 );
             }
             Err(_) => {
-                state.record_handshake_failure(
-                    Some(target_node),
-                    Some(class),
-                    true,
-                    HandshakeError::Timeout,
-                );
+                state.record_handshake_failure(target_node, class, true, HandshakeError::Timeout);
             }
         }
 
@@ -1173,7 +1370,7 @@ mod tests {
             if let Ok((tcp, _)) = listener.accept().await
                 && let Ok(ws) = tokio_tungstenite::accept_async(tcp).await
             {
-                let permit = state2_bg.try_acquire_handshake().expect("handshake permit");
+                let permit = state2_bg.acquire_handshake().expect("handshake permit");
                 run_inbound_connection(ws, state2_bg, srv_shut_rx, permit).await;
             }
         });

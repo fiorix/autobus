@@ -22,14 +22,14 @@ use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::RegistryView;
 use autobus_core::wire::{JoinAnswer, JoinRequest};
 use hyper_util::rt::TokioIo;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::client::build_tls_config;
 use crate::peer::link::{
     run_dial_join, run_inbound_connection, run_probe, run_probe_only_connection,
 };
-use crate::peer::manager::{EventSenders, PeerRunner, PeerState};
+use crate::peer::manager::{EventSenders, HandshakePermit, HandshakePool, PeerRunner, PeerState};
 use crate::peer::proto::{WIRE_VERSION_MAX, WIRE_VERSION_MIN};
 
 pub use crate::peer::link::{
@@ -260,6 +260,8 @@ pub enum DisconnectReason {
     UrlChanged,
     /// Local node's own `PeerId` changed (for example, `Boot` applied).
     LocalBootChanged,
+    /// Active recovery generation changed in the registry.
+    GenerationChanged,
     /// Replaced by a newer authenticated link for the same peer and class.
     Replaced,
     /// Local transport or listener is shutting down.
@@ -366,9 +368,16 @@ impl PeerHandle {
     }
 
     /// Returns the most recent handshake failure recorded for `(node, class)`,
-    /// if any, cleared once a link for that `(node, class)` reaches `Up`.
+    /// preferring outbound dial failures when present, cleared for a direction
+    /// once a link in that direction reaches `Up`.
     pub fn last_handshake_error(&self, node: NodeId, class: LinkClass) -> Option<HandshakeError> {
         self.state.last_handshake_error(node, class)
+    }
+
+    /// Total count of unauthenticated/anonymous inbound `/_autobus/peer`
+    /// handshake failures observed since startup.
+    pub fn anonymous_handshake_failures(&self) -> u64 {
+        self.state.anonymous_handshake_failures()
     }
 
     /// Opens a fresh connection to `url` (`/_autobus/peer`), verifying TLS
@@ -435,7 +444,7 @@ enum AcceptorMode {
     ProbeOnly {
         signer: Arc<NodeSigner>,
         max_peer_connections: usize,
-        handshake_limit: Arc<Semaphore>,
+        handshake_pool: Arc<HandshakePool>,
         timeout: Duration,
     },
 }
@@ -458,7 +467,7 @@ impl PeerAcceptor {
             mode: AcceptorMode::ProbeOnly {
                 signer: Arc::new(signer),
                 max_peer_connections: cap,
-                handshake_limit: Arc::new(Semaphore::new(cap.min(32))),
+                handshake_pool: HandshakePool::new(cap.min(32)),
                 timeout: Duration::from_secs(5),
             },
         }
@@ -474,12 +483,10 @@ impl PeerAcceptor {
         }
     }
 
-    pub(crate) fn try_acquire_handshake(&self) -> Option<OwnedSemaphorePermit> {
+    pub(crate) fn acquire_handshake(&self) -> Option<HandshakePermit> {
         match &self.mode {
-            AcceptorMode::Full(state) => state.try_acquire_handshake(),
-            AcceptorMode::ProbeOnly {
-                handshake_limit, ..
-            } => Arc::clone(handshake_limit).try_acquire_owned().ok(),
+            AcceptorMode::Full(state) => state.acquire_handshake(),
+            AcceptorMode::ProbeOnly { handshake_pool, .. } => handshake_pool.acquire(),
         }
     }
 
@@ -494,7 +501,7 @@ impl PeerAcceptor {
         &self,
         ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
         server_shutdown_rx: watch::Receiver<bool>,
-        handshake_permit: OwnedSemaphorePermit,
+        handshake_permit: HandshakePermit,
     ) {
         match &self.mode {
             AcceptorMode::Full(state) => {
@@ -504,8 +511,7 @@ impl PeerAcceptor {
             AcceptorMode::ProbeOnly {
                 signer, timeout, ..
             } => {
-                let _hs = handshake_permit;
-                run_probe_only_connection(ws, (**signer).clone(), *timeout).await;
+                run_probe_only_connection(ws, (**signer).clone(), *timeout, handshake_permit).await;
             }
         }
     }

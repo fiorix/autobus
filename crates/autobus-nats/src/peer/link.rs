@@ -13,17 +13,20 @@ use autobus_core::registry::{Genesis, NodeState, RegistryView};
 use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 
-use crate::peer::manager::{LinkAdmission, PeerState};
+use crate::peer::manager::{
+    HandshakePermit, HandshakeStage, LinkAdmission, PeerState, wait_for_true,
+};
 use crate::peer::proto::{
     ClientAuth, ClientHello, ConnectHello, DecodedFrame, FrameDecoder, HandshakeReject,
     HandshakeRole, JoinHello, JoinServerHello, JoinSubmit, LOCAL_CAPABILITIES,
@@ -43,6 +46,8 @@ const WRITER_FLUSH_GRACE: Duration = Duration::from_millis(250);
 /// Why a peer handshake failed before the link reached `Up`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HandshakeError {
+    /// Local peer URL or TLS CA configuration error.
+    Config(String),
     /// Handshake exceeded `limits.handshake_timeout`.
     Timeout,
     /// Remote peer explicitly rejected the handshake.
@@ -56,6 +61,7 @@ pub enum HandshakeError {
 impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Config(msg) => write!(f, "peer handshake config error: {msg}"),
             Self::Timeout => f.write_str("peer handshake timed out"),
             Self::Rejected(r) => write!(f, "peer rejected handshake: {r}"),
             Self::LocalReject(r) => write!(f, "rejected peer handshake: {r}"),
@@ -293,6 +299,35 @@ where
     }
 }
 
+async fn recv_handshake_frame_inbound<S>(
+    ws: &mut S,
+    deadline: Instant,
+    permit: &mut HandshakePermit,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    server_shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Bytes, HandshakeError>
+where
+    S: Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = permit.wait_evicted() => Err(HandshakeError::Transport("handshake slot evicted".into())),
+        _ = wait_for_true(shutdown_rx) => Err(HandshakeError::Transport("transport shutting down".into())),
+        _ = wait_for_true(server_shutdown_rx) => Err(HandshakeError::Transport("server shutting down".into())),
+        res = recv_handshake_frame(ws, deadline) => res,
+    }
+}
+
+async fn upgrade_ws_to_link_limits<S>(ws: WebSocketStream<S>) -> WebSocketStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(FRAME_BYTES);
+    cfg.max_frame_size = Some(FRAME_BYTES);
+    WebSocketStream::from_raw_socket(ws.into_inner(), Role::Server, Some(cfg)).await
+}
+
 async fn send_binary_frame<S>(
     ws_tx: &mut S,
     payload: Vec<u8>,
@@ -453,8 +488,8 @@ pub(crate) async fn run_probe(
     let deadline = Instant::now() + timeout;
 
     let mut ws_cfg = WebSocketConfig::default();
-    ws_cfg.max_message_size = Some(FRAME_BYTES);
-    ws_cfg.max_frame_size = Some(FRAME_BYTES);
+    ws_cfg.max_message_size = Some(MAX_HANDSHAKE_FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_HANDSHAKE_FRAME_BYTES);
 
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
@@ -510,6 +545,7 @@ pub(crate) async fn run_probe(
 
 fn map_handshake_to_probe_err(err: HandshakeError) -> ProbeError {
     match err {
+        HandshakeError::Config(msg) => ProbeError::Config(msg),
         HandshakeError::Timeout => ProbeError::Timeout,
         HandshakeError::Transport(msg) => ProbeError::Transport(msg),
         HandshakeError::Rejected(r) | HandshakeError::LocalReject(r) => {
@@ -521,20 +557,29 @@ fn map_handshake_to_probe_err(err: HandshakeError) -> ProbeError {
 /// Runs a probe-only `/_autobus/peer` connection (used by a node before
 /// admission, such as during `join` dial-back), answering only `Probe`
 /// challenges with `peer: None`.
-pub(crate) async fn run_probe_only_connection<S>(ws: S, signer: NodeSigner, timeout: Duration)
-where
-    S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
+pub(crate) async fn run_probe_only_connection<S>(
+    mut ws: WebSocketStream<S>,
+    signer: NodeSigner,
+    timeout: Duration,
+    mut handshake_permit: HandshakePermit,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut ws_tx, mut ws_rx) = ws.split();
+    let first_deadline = Instant::now() + timeout.min(Duration::from_secs(1));
     let deadline = Instant::now() + timeout;
-    if let Ok(first) = recv_handshake_frame(&mut ws_rx, deadline).await
+    let first = tokio::select! {
+        biased;
+        _ = handshake_permit.wait_evicted() => Err(HandshakeError::Transport("evicted".into())),
+        res = recv_handshake_frame(&mut ws, first_deadline) => res,
+    };
+    if let Ok(first) = first
         && let Ok(ConnectHello::Probe(probe)) = ConnectHello::from_slice(&first)
         && probe.dialed_url.len() <= MAX_DIALED_URL_BYTES
     {
-        let _ = answer_probe(&mut ws_tx, &signer, None, &probe, deadline).await;
+        let _ = answer_probe(&mut ws, &signer, None, &probe, deadline).await;
     }
-    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
 }
 
 async fn answer_probe<Tx>(
@@ -894,34 +939,33 @@ pub(crate) async fn run_dial_join(
 
 fn map_handshake_to_join_err(err: HandshakeError) -> JoinError {
     match err {
+        HandshakeError::Config(msg) => JoinError::Config(msg),
         HandshakeError::Timeout => JoinError::Timeout,
         HandshakeError::Transport(msg) => JoinError::Transport(msg),
         HandshakeError::Rejected(r) | HandshakeError::LocalReject(r) => JoinError::Rejected(r),
     }
 }
 
-async fn run_inbound_join<Tx, Rx>(
-    mut ws_tx: Tx,
-    mut ws_rx: Rx,
+async fn run_inbound_join<S>(
+    mut ws: WebSocketStream<S>,
     state: Arc<PeerState>,
     hello: JoinHello,
     handshake_deadline: Instant,
     mut server_shutdown_rx: watch::Receiver<bool>,
-    handshake_permit: OwnedSemaphorePermit,
+    mut handshake_permit: HandshakePermit,
 ) where
-    Tx: Sink<Message, Error = WsError> + Send + Unpin + 'static,
-    Rx: Stream<Item = Result<Message, WsError>> + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if hello.dialed_url.len() > MAX_DIALED_URL_BYTES {
         let reject = HandshakeReject::Protocol("join dialed_url exceeds limit".into());
         let _ = send_binary_frame(
-            &mut ws_tx,
+            &mut ws,
             JoinServerHello::Reject(reject).to_bytes(),
             handshake_deadline,
         )
         .await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
@@ -936,13 +980,13 @@ async fn run_inbound_join<Tx, Rx>(
             local_max: state.max_version,
         };
         let _ = send_binary_frame(
-            &mut ws_tx,
+            &mut ws,
             JoinServerHello::Reject(reject).to_bytes(),
             handshake_deadline,
         )
         .await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     };
 
@@ -971,14 +1015,24 @@ async fn run_inbound_join<Tx, Rx>(
         nonce: seed_nonce,
         signature: seed_sig,
     };
-    if send_binary_frame(&mut ws_tx, challenge.to_bytes(), handshake_deadline)
+    if send_binary_frame(&mut ws, challenge.to_bytes(), handshake_deadline)
         .await
         .is_err()
     {
         return;
     }
 
-    let Ok(raw_submit) = recv_handshake_frame(&mut ws_rx, handshake_deadline).await else {
+    handshake_permit.mark_stage(HandshakeStage::AwaitingAuth);
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let Ok(raw_submit) = recv_handshake_frame_inbound(
+        &mut ws,
+        handshake_deadline,
+        &mut handshake_permit,
+        &mut shutdown_rx,
+        &mut server_shutdown_rx,
+    )
+    .await
+    else {
         return;
     };
     let Ok(submit) = JoinSubmit::from_slice(&raw_submit) else {
@@ -995,80 +1049,89 @@ async fn run_inbound_join<Tx, Rx>(
         &submit.request,
     );
     if verify_node_signature(hello.key, &submit_transcript, &submit.signature).is_err() {
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
     let link_id = state.next_link_id();
     let (answer_tx, answer_rx) = oneshot::channel::<JoinAnswer>();
     if !state.register_pending_join(link_id, answer_tx) {
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
     let control_tx = state.event_sender(LinkClass::Control);
-    if control_tx
-        .send(PeerEvent::Join {
+    let rem = handshake_deadline.saturating_duration_since(Instant::now());
+    let join_sent = if rem.is_zero() {
+        false
+    } else {
+        let join_ev = PeerEvent::Join {
             link: link_id,
             key: hello.key,
             request: submit.request,
-        })
-        .await
-        .is_err()
-    {
+        };
+        tokio::select! {
+            biased;
+            _ = handshake_permit.wait_evicted() => false,
+            _ = wait_for_true(&mut shutdown_rx) => false,
+            _ = wait_for_true(&mut server_shutdown_rx) => false,
+            res = tokio::time::timeout(rem, control_tx.send(join_ev)) => matches!(res, Ok(Ok(()))),
+        }
+    };
+    if !join_sent {
         state.remove_pending_join(link_id);
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
-    let mut shutdown_rx = state.subscribe_shutdown();
+    // Release the handshake slot before waiting up to join_timeout for the
+    // host's admission decision so pending joins never starve honest dials.
+    drop(handshake_permit);
+
     let join_deadline = tokio::time::sleep(state.limits.join_timeout);
     tokio::pin!(join_deadline);
 
     let answer = tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => {
+        _ = wait_for_true(&mut shutdown_rx) => {
             state.remove_pending_join(link_id);
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
-        _ = server_shutdown_rx.changed() => {
+        _ = wait_for_true(&mut server_shutdown_rx) => {
             state.remove_pending_join(link_id);
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
         res = answer_rx => match res {
             Ok(ans) => ans,
             Err(_) => {
-                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
                 return;
             }
         },
         _ = &mut join_deadline => {
             state.remove_pending_join(link_id);
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
-        frame = ws_rx.next() => {
+        frame = ws.next() => {
             let _ = frame;
             state.remove_pending_join(link_id);
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
     };
 
     let write_deadline = Instant::now() + state.limits.write_timeout;
-    if send_binary_frame(&mut ws_tx, answer.to_bytes(), write_deadline)
-        .await
-        .is_err()
-    {
-        return;
-    }
-
     match answer {
         JoinAnswer::Admitted { node, .. } => {
             let origin = Origin {
@@ -1091,12 +1154,28 @@ async fn run_inbound_join<Tx, Rx>(
                 .register_link(origin, pair.outbound.clone(), close_tx, &admission)
                 .is_err()
             {
-                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None)))
-                    .await;
-                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+                let _ =
+                    tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
                 return;
             }
-            drop(handshake_permit);
+            let mut guard = ActiveLinkGuard::new(Arc::clone(&state), origin, pair.outbound.clone());
+            // Raise the WebSocket message/frame limit from the 16 KiB handshake
+            // bound to FRAME_BYTES before sending Admitted (while the joiner is
+            // blocked waiting for JoinAnswer and has not sent bulk frames yet).
+            let mut ws = upgrade_ws_to_link_limits(ws).await;
+            if send_binary_frame(&mut ws, answer.to_bytes(), write_deadline)
+                .await
+                .is_err()
+            {
+                drop(guard);
+                let _ =
+                    tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
+                return;
+            }
+            guard.disarm();
+            let (ws_tx, ws_rx) = ws.split();
             run_active_link_registered(
                 ws_tx,
                 ws_rx,
@@ -1105,13 +1184,14 @@ async fn run_inbound_join<Tx, Rx>(
                 pair,
                 close_rx,
                 server_shutdown_rx,
+                false,
             )
             .await;
         }
         JoinAnswer::Refused(_) => {
-            let _ =
-                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = send_binary_frame(&mut ws, answer.to_bytes(), write_deadline).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         }
     }
 }
@@ -1120,23 +1200,32 @@ async fn run_inbound_join<Tx, Rx>(
 /// response, a `Join` admission link, or the 3-step link handshake and active
 /// message loop.
 pub(crate) async fn run_inbound_connection<S>(
-    ws: S,
+    mut ws: WebSocketStream<S>,
     state: Arc<PeerState>,
-    server_shutdown_rx: watch::Receiver<bool>,
-    handshake_permit: OwnedSemaphorePermit,
+    mut server_shutdown_rx: watch::Receiver<bool>,
+    mut handshake_permit: HandshakePermit,
 ) where
-    S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut ws_tx, mut ws_rx) = ws.split();
-    let deadline = Instant::now() + state.limits.handshake_timeout;
+    let now = Instant::now();
+    let first_frame_deadline = now + state.limits.handshake_timeout.min(Duration::from_secs(1));
+    let deadline = now + state.limits.handshake_timeout;
+    let mut shutdown_rx = state.subscribe_shutdown();
 
-    let first = match recv_handshake_frame(&mut ws_rx, deadline).await {
+    let first = match recv_handshake_frame_inbound(
+        &mut ws,
+        first_frame_deadline,
+        &mut handshake_permit,
+        &mut shutdown_rx,
+        &mut server_shutdown_rx,
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(err) => {
-            state.record_handshake_failure(None, None, false, err);
-            let _ =
-                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        Err(_) => {
+            state.record_anonymous_handshake_failure();
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
     };
@@ -1144,16 +1233,14 @@ pub(crate) async fn run_inbound_connection<S>(
     let hello = match ConnectHello::from_slice(&first) {
         Ok(ConnectHello::Probe(probe)) => {
             let (_, local) = state.snapshot();
-            let _ = answer_probe(&mut ws_tx, &state.signer, Some(local), &probe, deadline).await;
-            let _ =
-                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = answer_probe(&mut ws, &state.signer, Some(local), &probe, deadline).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
         Ok(ConnectHello::Join(join_hello)) => {
             run_inbound_join(
-                ws_tx,
-                ws_rx,
+                ws,
                 state,
                 join_hello,
                 deadline,
@@ -1166,34 +1253,38 @@ pub(crate) async fn run_inbound_connection<S>(
         Ok(ConnectHello::Link(hello)) => hello,
         Err(err) => {
             let reject = HandshakeReject::Protocol(err.to_string());
-            state.record_handshake_failure(
-                None,
-                None,
-                false,
-                HandshakeError::LocalReject(reject.clone()),
-            );
+            state.record_anonymous_handshake_failure();
             let _ = send_binary_frame(
-                &mut ws_tx,
+                &mut ws,
                 ServerHandshakeMsg::Reject(reject).to_bytes(),
                 deadline,
             )
             .await;
-            let _ =
-                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
     };
 
-    let claimed_node = hello.node;
-    let claimed_class = hello.class;
-    let admitted = match handshake_inbound(&mut ws_tx, &mut ws_rx, &state, hello, deadline).await {
+    let admitted = match handshake_inbound(
+        &mut ws,
+        &state,
+        hello,
+        deadline,
+        &mut handshake_permit,
+        &mut shutdown_rx,
+        &mut server_shutdown_rx,
+    )
+    .await
+    {
         Ok(admitted) => admitted,
-        Err(err) => {
-            state.record_handshake_failure(Some(claimed_node), Some(claimed_class), false, err);
-            let _ =
-                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        Err(_) => {
+            // The peer never completed Ed25519 authentication, so count it as
+            // an anonymous failure without touching any known node's record or
+            // consuming control queue slots.
+            state.record_anonymous_handshake_failure();
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
             return;
         }
     };
@@ -1216,28 +1307,28 @@ pub(crate) async fn run_inbound_connection<S>(
         state.register_link(origin, pair.outbound.clone(), close_tx, &admitted.admission)
     {
         state.record_handshake_failure(
-            Some(origin.peer.node),
-            Some(origin.class),
+            origin.peer.node,
+            origin.class,
             false,
             HandshakeError::LocalReject(reject.clone()),
         );
-        let _ = send_binary_frame(
-            &mut ws_tx,
-            ServerAuthAck::Reject(reject).to_bytes(),
-            deadline,
-        )
-        .await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        let _ =
+            send_binary_frame(&mut ws, ServerAuthAck::Reject(reject).to_bytes(), deadline).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
     let mut guard = ActiveLinkGuard::new(Arc::clone(&state), origin, pair.outbound.clone());
-    if let Err(err) = send_binary_frame(&mut ws_tx, ServerAuthAck::Ok.to_bytes(), deadline).await {
-        state.record_handshake_failure(Some(origin.peer.node), Some(origin.class), false, err);
+    // Raise the WebSocket message/frame limit from the 16 KiB handshake bound
+    // to FRAME_BYTES before sending ServerAuthAck::Ok (while the dialer is
+    // blocked waiting for ServerAuthAck and has not sent peer frames yet).
+    let mut ws = upgrade_ws_to_link_limits(ws).await;
+    if let Err(err) = send_binary_frame(&mut ws, ServerAuthAck::Ok.to_bytes(), deadline).await {
+        state.record_handshake_failure(origin.peer.node, origin.class, false, err);
         drop(guard);
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
     }
 
@@ -1245,6 +1336,7 @@ pub(crate) async fn run_inbound_connection<S>(
     // long-lived active link loop.
     drop(handshake_permit);
     guard.disarm();
+    let (ws_tx, ws_rx) = ws.split();
     run_active_link_registered(
         ws_tx,
         ws_rx,
@@ -1253,6 +1345,7 @@ pub(crate) async fn run_inbound_connection<S>(
         pair,
         close_rx,
         server_shutdown_rx,
+        false,
     )
     .await;
 }
@@ -1314,7 +1407,8 @@ where
     }
 
     let reason =
-        run_active_link_registered(ws_tx, ws_rx, state, origin, pair, close_rx, stop_rx).await;
+        run_active_link_registered(ws_tx, ws_rx, state, origin, pair, close_rx, stop_rx, true)
+            .await;
     Ok(reason)
 }
 
@@ -1324,21 +1418,22 @@ struct AdmittedPeer {
     admission: LinkAdmission,
 }
 
-async fn handshake_inbound<Tx, Rx>(
-    ws_tx: &mut Tx,
-    ws_rx: &mut Rx,
+async fn handshake_inbound<W>(
+    ws: &mut W,
     state: &PeerState,
     hello: ClientHello,
     deadline: Instant,
+    handshake_permit: &mut HandshakePermit,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    server_shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<AdmittedPeer, HandshakeError>
 where
-    Tx: Sink<Message, Error = WsError> + Unpin,
-    Rx: Stream<Item = Result<Message, WsError>> + Unpin,
+    W: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin,
 {
     if hello.dialed_url.len() > MAX_DIALED_URL_BYTES {
         let reject = HandshakeReject::Protocol("dialed_url exceeds maximum length".into());
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1350,7 +1445,7 @@ where
     if hello.cluster_id != view.cluster.cluster_id {
         let reject = HandshakeReject::ClusterMismatch;
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1361,7 +1456,7 @@ where
     let Some(local_gen) = view.active_generation() else {
         let reject = HandshakeReject::Protocol("local node has no active generation".into());
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1374,7 +1469,7 @@ where
             remote: hello.recovery_generation,
         };
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1393,7 +1488,7 @@ where
             local_max: state.max_version,
         };
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1402,6 +1497,7 @@ where
     };
     let capabilities = LOCAL_CAPABILITIES & hello.capabilities;
 
+    handshake_permit.mark_stage(HandshakeStage::InCatchUp);
     let (view, catch_up_view) = maybe_catch_up(
         state,
         view,
@@ -1415,7 +1511,7 @@ where
     let Some(effective_gen) = view.active_generation() else {
         let reject = HandshakeReject::Protocol("local node has no active generation".into());
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1428,7 +1524,7 @@ where
             remote: hello.recovery_generation,
         };
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1441,7 +1537,7 @@ where
             Ok(key) => key,
             Err(reject) => {
                 let _ = send_binary_frame(
-                    ws_tx,
+                    ws,
                     ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
                     deadline,
                 )
@@ -1485,19 +1581,27 @@ where
         signature: server_sig,
     };
     send_binary_frame(
-        ws_tx,
+        ws,
         ServerHandshakeMsg::Hello(Box::new(server_hello)).to_bytes(),
         deadline,
     )
     .await?;
 
-    let third = recv_handshake_frame(ws_rx, deadline).await?;
+    handshake_permit.mark_stage(HandshakeStage::AwaitingAuth);
+    let third = recv_handshake_frame_inbound(
+        ws,
+        deadline,
+        handshake_permit,
+        shutdown_rx,
+        server_shutdown_rx,
+    )
+    .await?;
     let auth = match ClientAuth::from_slice(&third) {
         Ok(auth) => auth,
         Err(err) => {
             let reject = HandshakeReject::Protocol(err.to_string());
             let _ = send_binary_frame(
-                ws_tx,
+                ws,
                 ServerAuthAck::Reject(reject.clone()).to_bytes(),
                 deadline,
             )
@@ -1526,7 +1630,7 @@ where
     if verify_node_signature(peer_key, &dialer_transcript, &auth.signature).is_err() {
         let reject = HandshakeReject::BadSignature;
         let _ = send_binary_frame(
-            ws_tx,
+            ws,
             ServerAuthAck::Reject(reject.clone()).to_bytes(),
             deadline,
         )
@@ -1735,6 +1839,22 @@ where
     }
 }
 
+async fn wait_for_extra_stop(rx: &mut watch::Receiver<bool>, closes_on_drop: bool) {
+    if closes_on_drop {
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    } else {
+        wait_for_true(rx).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_active_link_registered<Tx, Rx>(
     mut ws_tx: Tx,
     mut ws_rx: Rx,
@@ -1743,6 +1863,7 @@ async fn run_active_link_registered<Tx, Rx>(
     pair: OutboundPair,
     mut close_rx: watch::Receiver<Option<DisconnectReason>>,
     mut extra_stop_rx: watch::Receiver<bool>,
+    extra_stop_closes_on_drop: bool,
 ) -> DisconnectReason
 where
     Tx: Sink<Message, Error = WsError> + Send + Unpin + 'static,
@@ -1869,35 +1990,38 @@ where
     keepalive_tick.tick().await;
 
     let reason = loop {
-        // Check pre-existing stop/close flags before entering select so a
-        // signal that arrived between registration and loop entry takes effect
-        // immediately without delivering any message.
-        if *shutdown_rx.borrow() || *extra_stop_rx.borrow() {
-            break DisconnectReason::Shutdown;
-        }
+        // Check explicit close reasons (Blocked, Superseded, UrlChanged,
+        // GenerationChanged, Replaced) BEFORE stop/shutdown signals so a
+        // dialer worker stop triggered by the same update never masks the
+        // real close reason as Shutdown.
         if let Some(reason) = close_rx.borrow().clone() {
             break reason;
+        }
+        if *shutdown_rx.borrow() || *extra_stop_rx.borrow() {
+            break DisconnectReason::Shutdown;
         }
 
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break DisconnectReason::Shutdown;
-                }
-            }
-            changed = extra_stop_rx.changed() => {
-                if changed.is_err() || *extra_stop_rx.borrow() {
-                    break DisconnectReason::Shutdown;
-                }
-            }
             changed = close_rx.changed() => {
-                if changed.is_err() {
-                    break DisconnectReason::Shutdown;
-                }
                 if let Some(reason) = close_rx.borrow().clone() {
                     break reason;
                 }
+                if changed.is_err() {
+                    break DisconnectReason::Shutdown;
+                }
+            }
+            _ = wait_for_true(&mut shutdown_rx) => {
+                if let Some(reason) = close_rx.borrow().clone() {
+                    break reason;
+                }
+                break DisconnectReason::Shutdown;
+            }
+            _ = wait_for_extra_stop(&mut extra_stop_rx, extra_stop_closes_on_drop) => {
+                if let Some(reason) = close_rx.borrow().clone() {
+                    break reason;
+                }
+                break DisconnectReason::Shutdown;
             }
             writer_res = &mut writer_done_rx => {
                 break writer_res.unwrap_or(DisconnectReason::PeerClosed);
