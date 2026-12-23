@@ -7,6 +7,7 @@
 //! The same code therefore runs in the daemon and under a deterministic
 //! harness.
 
+pub mod coordinator;
 pub mod replica;
 pub mod sequencer;
 
