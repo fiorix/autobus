@@ -150,6 +150,8 @@ struct Cluster {
     // Pairs that cannot reach each other.
     cut: BTreeSet<(u64, u64)>,
     token: u64,
+    // The kind of every request carried between two nodes, in order.
+    carried: Vec<&'static str>,
 }
 
 type Acked = Result<(u32, u64, bool), PublishError>;
@@ -201,6 +203,7 @@ impl Cluster {
             link_seq: 0,
             cut: BTreeSet::new(),
             token: 0,
+            carried: Vec::new(),
         };
         for node in 1..=3 {
             cluster.start(node);
@@ -298,6 +301,17 @@ impl Cluster {
                 let Outbound::To { message, .. } = outbound else {
                     return;
                 };
+                if let PeerMessage::Request(request) = &message {
+                    self.carried.push(match request {
+                        Request::Store(_) => "Store",
+                        Request::Commit(_) => "Commit",
+                        Request::Seal(_) => "Seal",
+                        Request::Stop(_) => "Stop",
+                        Request::Verify(_) => "Verify",
+                        Request::Fetch(_) => "Fetch",
+                        Request::Repair(_) => "Repair",
+                    });
+                }
                 self.core(to).peer(origin, message);
             }
             Outbound::Reply { origin, message } => {
@@ -485,6 +499,38 @@ impl Cluster {
             self.core(at).peer_down(origin);
         }
         self.settle();
+    }
+
+    // The process of one node dies and its disk loses what was not synced.
+    // Nobody is told: the others find out by what stops coming back.
+    fn crash(&mut self, node: u64) {
+        let member = &mut self.members[node as usize - 1];
+        drop(member.core.take().expect("running").into_store());
+        member.disk.crash();
+        let gone: Vec<(u64, u64, LinkClass)> = self
+            .links
+            .keys()
+            .filter(|(from, to, _)| *from == node || *to == node)
+            .copied()
+            .collect();
+        for (from, to, class) in gone {
+            let link = self.links.remove(&(from, to, class)).expect("listed");
+            let (at, dialed) = if from == node {
+                (to, false)
+            } else {
+                (from, true)
+            };
+            let origin = Origin {
+                peer: PeerId {
+                    node: NodeId(node),
+                    boot: None,
+                },
+                class,
+                dialed,
+                link,
+            };
+            self.core(at).peer_down(origin);
+        }
     }
 
     fn proposed(&self) -> Vec<&'static str> {
@@ -1029,5 +1075,59 @@ fn evidence_counts_only_from_the_node_it_is_about() {
     ];
     for (what, sender, reply, expected) in cases {
         assert_eq!(speaks_for(sender, &reply), expected, "{what}");
+    }
+}
+
+#[test]
+fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, third) = others(&cluster, "orders");
+    for _ in 0..3 {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+    }
+    // Acknowledged from memory on all three. One member dies before any
+    // of it reaches its disk.
+    cluster.crash(member);
+    let carried_before = cluster.carried.len();
+    // The sequencer notices when a store gets no answer, and asks for a
+    // new epoch.
+    let token = cluster.submit(sequencer, "orders", None);
+    cluster.pass(3_001);
+    assert!(
+        cluster.proposed().contains(&"Reseat"),
+        "{:?}",
+        cluster.proposed()
+    );
+    let _ = cluster.acked(sequencer, token);
+    // The dead member has not answered its seal, so the old epoch has no
+    // end yet.
+    cluster.pass(1_000);
+    assert!(!cluster.proposed().contains(&"Recovered"));
+    // It comes back with a shorter tail than was acknowledged. The end is
+    // fixed from what all three report, the two that hold everything
+    // verify it, and the one that returned copies what it lacks.
+    cluster.start(member);
+    for _ in 0..20 {
+        cluster.pass(500);
+    }
+    let proposed = cluster.proposed();
+    assert!(proposed.contains(&"Decided"), "{proposed:?}");
+    assert!(proposed.contains(&"Recovered"), "{proposed:?}");
+    // The copy went the way it is meant to: the member was told to make
+    // itself a holder, and pulled the stretch from one.
+    let after_crash = &cluster.carried[carried_before..];
+    assert!(after_crash.contains(&"Repair"), "{after_crash:?}");
+    assert!(after_crash.contains(&"Fetch"), "{after_crash:?}");
+    // Nothing that was acknowledged is missing, on any node, the one that
+    // lost it included.
+    for node in [sequencer, member, third] {
+        let read = cluster.read(node, "orders");
+        assert!(
+            read.starts_with(&["1:1".to_owned(), "1:2".to_owned(), "1:3".to_owned()]),
+            "node {node} reads {read:?}"
+        );
+        assert!(!read.iter().any(|item| item.starts_with("gap")), "{read:?}");
     }
 }
