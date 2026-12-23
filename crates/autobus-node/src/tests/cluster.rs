@@ -13,15 +13,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
-use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, Roles, Slot};
+use autobus_core::id::{ClusterId, Incarnation, Member, NodeId, NodeKey, Roles, Slot};
 use autobus_core::ingress::{Publish, PublishError, ReadRequest, ReadStart};
-use autobus_core::peer::{LinkClass, Origin, PeerId};
+use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Applied, Bootstrap, Changed, Command, Outcome, Proposal, ProposalId, RegistryClient,
-    RegistryEvent, RegistryView, RequestId, Settings,
+    Applied, Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId,
+    RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
 };
+use autobus_core::store::StoreEvent;
 use autobus_core::time::MonoTime;
+use autobus_core::wire::{Request, Seal};
 use autobus_registry::{Registry, SCHEMA_VERSION, TestNode};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::Memory;
@@ -34,6 +36,8 @@ use crate::{Config, Core, Outbound, Status};
 struct Log {
     registry: Registry,
     applied: Vec<(Command, Outcome)>,
+    // How often a node asked for a barrier.
+    barriers: u64,
 }
 
 // One node's handle on the shared log.
@@ -65,6 +69,7 @@ impl RegistryClient for Voice {
         self.requests += 1;
         let request = RequestId(self.requests);
         self.barriers.push_back((request, now));
+        self.log.borrow_mut().barriers += 1;
         request
     }
 
@@ -128,7 +133,7 @@ impl RegistryClient for Voice {
     }
 }
 
-struct Member {
+struct Process {
     disk: Memory,
     core: Option<Core<Stepped, Voice, TestClock>>,
     starts: u8,
@@ -138,7 +143,7 @@ struct Cluster {
     log: Rc<RefCell<Log>>,
     clock: TestClock,
     // Node `n` is `members[n - 1]`.
-    members: Vec<Member>,
+    members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
     links: BTreeMap<(u64, u64, LinkClass), u64>,
     link_seq: u64,
@@ -182,10 +187,11 @@ impl Cluster {
             log: Rc::new(RefCell::new(Log {
                 registry,
                 applied: Vec::new(),
+                barriers: 0,
             })),
             clock: TestClock::default(),
             members: (0..3)
-                .map(|_| Member {
+                .map(|_| Process {
                     disk: Memory::default(),
                     core: None,
                     starts: 0,
@@ -276,6 +282,13 @@ impl Cluster {
                         self.link_seq
                     }
                 };
+                let taken = Origin {
+                    peer: self.peer_id(to),
+                    class,
+                    dialed: true,
+                    link,
+                };
+                self.core(from).sent(&outbound, taken);
                 let origin = Origin {
                     peer: self.peer_id(from),
                     class,
@@ -606,5 +619,415 @@ fn a_node_stops_cleanly_and_the_shard_goes_on_when_it_is_back() {
             ["1:1", "1:2", "2:1"],
             "from node {node}"
         );
+    }
+}
+
+// The link `at` has to `other`, as `at` sees it.
+fn link_of(cluster: &Cluster, at: u64, other: u64, class: LinkClass, dialed: bool) -> Origin {
+    let key = if dialed {
+        (at, other, class)
+    } else {
+        (other, at, class)
+    };
+    Origin {
+        peer: cluster.peer_id(other),
+        class,
+        dialed,
+        link: *cluster.links.get(&key).expect("a link"),
+    }
+}
+
+fn others(cluster: &Cluster, name: &str) -> (u64, u64, u64) {
+    let sequencer = cluster.sequencer(name).expect("an epoch");
+    let mut rest = (1..=3).filter(|node| *node != sequencer);
+    (
+        sequencer,
+        rest.next().expect("a second node"),
+        rest.next().expect("a third node"),
+    )
+}
+
+#[test]
+fn only_the_connection_a_publish_left_on_settles_it() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, third) = others(&cluster, "orders");
+    // Links exist from an earlier publish.
+    cluster
+        .publish(ingress, "orders", None)
+        .expect("acknowledged");
+    cluster
+        .publish(third, "orders", None)
+        .expect("acknowledged");
+    let token = cluster.submit(ingress, "orders", None);
+    let mut id = 0;
+    for outbound in cluster.core(ingress).take_outbound() {
+        if let Outbound::To {
+            message: PeerMessage::Forward(forward),
+            ..
+        } = &outbound
+        {
+            id = forward.id;
+        }
+        cluster.carry(ingress, outbound);
+    }
+    assert_ne!(id, 0, "the publish was handed on");
+    let forged = PeerMessage::Forwarded(Forwarded {
+        id,
+        result: Err(PublishError::IdNotReady),
+    });
+    // Another node names the publish, on a link the ingress has to it.
+    let stranger = Origin {
+        peer: cluster.peer_id(third),
+        class: LinkClass::Data,
+        dialed: true,
+        link: 5_000,
+    };
+    cluster.core(ingress).peer(stranger, forged.clone());
+    // The sequencer's node names it on another connection than the one it
+    // left on, and on that one in the wrong direction.
+    let right = link_of(&cluster, ingress, sequencer, LinkClass::Data, true);
+    for origin in [
+        Origin {
+            link: right.link + 1_000,
+            ..right
+        },
+        Origin {
+            dialed: false,
+            ..right
+        },
+        Origin {
+            class: LinkClass::Control,
+            ..right
+        },
+    ] {
+        cluster.core(ingress).peer(origin, forged.clone());
+    }
+    assert_eq!(cluster.acked(ingress, token), None);
+    cluster.settle();
+    assert_eq!(cluster.acked(ingress, token), Some(Ok((1, 3, false))));
+}
+
+#[test]
+fn the_late_end_of_an_old_connection_does_not_touch_a_new_one() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    cluster
+        .publish(ingress, "orders", None)
+        .expect("acknowledged");
+    let old = link_of(&cluster, ingress, sequencer, LinkClass::Data, true);
+    cluster.cut(ingress, sequencer);
+    cluster.heal(ingress, sequencer);
+    let token = cluster.submit(ingress, "orders", None);
+    for outbound in cluster.core(ingress).take_outbound() {
+        cluster.carry(ingress, outbound);
+    }
+    // The publish left on a new connection. The end of the old one is
+    // reported once more, late.
+    cluster.core(ingress).peer_down(old);
+    assert_eq!(cluster.acked(ingress, token), None);
+    cluster.settle();
+    assert_eq!(cluster.acked(ingress, token), Some(Ok((1, 2, false))));
+}
+
+#[test]
+fn a_node_that_halts_says_nothing_more_to_the_others() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    let token = cluster.submit(sequencer, "orders", None);
+    for outbound in cluster.core(sequencer).take_outbound() {
+        cluster.carry(sequencer, outbound);
+    }
+    // The member took the record into memory and its answer waits to be
+    // sent. Then its store halts: what it held is gone.
+    cluster.core(member).store_mut().inject = Some(StoreEvent::Halted);
+    cluster.core(member).poll();
+    assert_eq!(
+        cluster.core(member).status(),
+        Status::Halted(HaltReason::Storage)
+    );
+    assert_eq!(cluster.core(member).take_outbound(), []);
+    // Nor does it take anything further: a publish handed to it now gets
+    // no answer at all, not even a refusal it would have to make up.
+    let origin = link_of(&cluster, member, sequencer, LinkClass::Data, false);
+    let late = PeerMessage::Forward(Forward {
+        id: 77,
+        publish: Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"late"),
+            expected_generation: None,
+            min_dedup_ms: None,
+        },
+        budget_ms: 100,
+    });
+    cluster.core(member).peer(origin, late);
+    assert_eq!(cluster.core(member).take_outbound(), []);
+    // The record was never held by all three, and is not acknowledged.
+    cluster.members[member as usize - 1].core = None;
+    cluster.settle();
+    assert_eq!(cluster.acked(sequencer, token), None);
+}
+
+#[test]
+fn a_read_waiting_on_a_member_wakes_when_the_commit_arrives() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster.core(member).read(
+        7,
+        ReadRequest {
+            queue: queue("orders"),
+            start: ReadStart::Oldest,
+            max_items: 10,
+            max_bytes: 1 << 20,
+            wait_ms: 10_000,
+        },
+    );
+    cluster.settle();
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    // The member holds the record and does not know it committed.
+    assert!(cluster.core(member).take_reads().is_empty());
+    // The sequencer says so a moment later, with no other publish, tick
+    // or registry change to carry the news.
+    cluster.pass(30);
+    let reads = cluster.core(member).take_reads();
+    let [(7, Ok(batch))] = &reads[..] else {
+        panic!("the read did not end: {reads:?}");
+    };
+    assert_eq!(delivered(batch), ["1:1"]);
+}
+
+#[test]
+fn a_peer_naming_far_slots_costs_one_barrier_at_a_time() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, _) = others(&cluster, "orders");
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    let view = cluster.view();
+    let epoch = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current())
+        .expect("an epoch")
+        .clone();
+    let me = epoch.replica(NodeId(member)).expect("a member");
+    let seal = PeerMessage::Request(Request::Seal(Seal {
+        member: Member {
+            key: epoch.key,
+            sequencer: epoch.sequencer,
+            replica: me,
+        },
+        // No registry is anywhere near this slot.
+        required_slot: Slot(1 << 40),
+    }));
+    let origin = Origin {
+        class: LinkClass::Control,
+        link: 9_000,
+        ..link_of(&cluster, member, sequencer, LinkClass::Data, false)
+    };
+    let before = cluster.log.borrow().barriers;
+    for _ in 0..5 {
+        cluster.core(member).peer(origin, seal.clone());
+    }
+    // The first makes the node ask the registry. That proves the slot is
+    // not decided yet, and for a while the others only repeat it.
+    assert_eq!(cluster.log.borrow().barriers - before, 1);
+    cluster.pass(100);
+    assert_eq!(cluster.log.borrow().barriers - before, 2);
+    // Nobody names the slot any more, and the node stops asking.
+    cluster.pass(1_000);
+    assert_eq!(cluster.log.borrow().barriers - before, 2);
+}
+
+#[test]
+fn evidence_counts_only_from_the_node_it_is_about() {
+    use crate::core::speaks_for;
+    use autobus_core::id::{Epoch, EpochKey, Offset, ShardId};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{FenceReceipt, RepairReceipt, SealAnswer};
+    use autobus_core::wire::{RangeCall, RangeDone, RangeError, RangeReply, Reply, StoreAnswer};
+
+    let boot = |node: u64, slot: u64| Incarnation {
+        generation: GENERATION,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    // A member, a later boot of its node, and another node.
+    let (first, later, stranger) = (boot(2, 6), boot(2, 40), boot(3, 7));
+    let key = EpochKey {
+        generation: GENERATION,
+        shard: ShardId(0),
+        epoch: Epoch::new(1).expect("an epoch"),
+    };
+    let member = |replica| Member {
+        key,
+        sequencer: boot(1, 5),
+        replica,
+    };
+    let fence = |member, answered_by| FenceReceipt {
+        key,
+        member,
+        answered_by,
+        applied: Slot(41),
+    };
+    let sealed = |member, answered_by| {
+        Reply::Sealed(SealAnswer {
+            fence: fence(member, answered_by),
+            tail: None,
+        })
+    };
+    let range = |to, result| {
+        Reply::Range(Box::new(RangeReply {
+            call: RangeCall {
+                id: 1,
+                to,
+                key,
+                required_slot: Slot(44),
+                decision: None,
+                range: OffsetRange::new(
+                    Offset::new(1).expect("an offset"),
+                    Offset::new(2).expect("an offset"),
+                )
+                .expect("a range"),
+                timeout_ms: 1_000,
+            },
+            result,
+        }))
+    };
+    let held = || {
+        Ok(RangeDone::Verified(RepairReceipt {
+            key,
+            decided_at: Slot(44),
+            holder: first,
+            ranges: Vec::new(),
+        }))
+    };
+    let cases: Vec<(&str, Incarnation, Reply, bool)> = vec![
+        // A fence the member's node made before it restarted, sent by
+        // the boot that holds the store now.
+        (
+            "an earlier receipt",
+            later,
+            Reply::Fenced(fence(first, first)),
+            true,
+        ),
+        (
+            "its own receipt",
+            later,
+            Reply::Fenced(fence(first, later)),
+            true,
+        ),
+        ("a seal the same way", later, sealed(first, first), true),
+        (
+            "a receipt from the future",
+            first,
+            Reply::Fenced(fence(first, later)),
+            false,
+        ),
+        (
+            "a member assigned after the receipt",
+            later,
+            Reply::Fenced(fence(later, first)),
+            false,
+        ),
+        (
+            "another node's member",
+            stranger,
+            Reply::Fenced(fence(first, stranger)),
+            false,
+        ),
+        ("another node's seal", stranger, sealed(first, first), false),
+        (
+            "behind, from a later boot",
+            later,
+            Reply::SealBehind {
+                member: member(first),
+                applied: Slot(3),
+            },
+            true,
+        ),
+        (
+            "behind, from an earlier boot than the member",
+            first,
+            Reply::SealBehind {
+                member: member(later),
+                applied: Slot(3),
+            },
+            false,
+        ),
+        (
+            "an exit attested by a later boot",
+            later,
+            Reply::Exited {
+                key,
+                sequencer: first,
+                attested_by: later,
+            },
+            true,
+        ),
+        (
+            "an exit attested by the same boot",
+            later,
+            Reply::Exited {
+                key,
+                sequencer: later,
+                attested_by: later,
+            },
+            false,
+        ),
+        (
+            "an exit attested by another node",
+            stranger,
+            Reply::Exited {
+                key,
+                sequencer: first,
+                attested_by: stranger,
+            },
+            false,
+        ),
+        (
+            "a store answered by a later boot",
+            later,
+            Reply::Store {
+                member: member(first),
+                responder: first,
+                answer: StoreAnswer::Stored {
+                    tail: Offset::new(1).expect("an offset"),
+                },
+            },
+            false,
+        ),
+        (
+            "a stretch held by the boot asked",
+            first,
+            range(first, held()),
+            true,
+        ),
+        (
+            "a stretch held, said by another boot",
+            later,
+            range(first, held()),
+            false,
+        ),
+        (
+            "nothing done, said by a later boot",
+            later,
+            range(first, Err(RangeError::Stale)),
+            true,
+        ),
+        (
+            "nothing done, said by another node",
+            stranger,
+            range(first, Err(RangeError::Stale)),
+            false,
+        ),
+    ];
+    for (what, sender, reply, expected) in cases {
+        assert_eq!(speaks_for(sender, &reply), expected, "{what}");
     }
 }
