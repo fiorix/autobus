@@ -26,6 +26,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "autobus-node"
+version = "0.1.0"
+dependencies = [
+ "autobus-core",
+ "autobus-registry",
+ "autobus-shard",
+ "autobus-storage",
+ "bytes",
+]
+
+[[package]]
 name = "autobus-registry"
 version = "0.1.0"
 dependencies = [

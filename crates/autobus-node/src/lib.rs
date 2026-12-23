@@ -1,0 +1,13 @@
+//! The autobus node.
+//!
+//! [`Core`] joins the registry handle, the local store and the shard state
+//! machines of one process. It does no IO of its own and reads no clock:
+//! a host calls it with the current time, and it moves whatever the
+//! registry and the store have reported since the last call.
+
+mod core;
+
+pub use crate::core::{Config, Core, ReadId, Status};
+
+#[cfg(test)]
+mod tests;

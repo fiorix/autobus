@@ -1,0 +1,23 @@
+[package]
+name = "autobus-node"
+description = "The autobus node: registry, storage and the shard protocol joined into one running process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+autobus-core = { path = "../autobus-core" }
+autobus-shard = { path = "../autobus-shard" }
+
+[dev-dependencies]
+# The registry state machine and the storage engine on its in-memory disk,
+# so the node is tested against what it will run on.
+autobus-registry = { path = "../autobus-registry", features = ["testing"] }
+autobus-storage = { path = "../autobus-storage" }
+bytes = "1.12"
+
+[lints]
+workspace = true
