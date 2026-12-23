@@ -17,14 +17,19 @@ use crate::{codec_enum, codec_struct};
 /// The largest WebSocket message a link carries, in bytes.
 pub const FRAME_BYTES: usize = 1 << 20;
 
-/// Room kept in every frame for the transport's own header and for the
-/// tags that wrap a payload.
+/// Room kept in every frame for the transport's own header.
 pub const ENVELOPE_RESERVE: usize = 1024;
 
 /// The largest encoded [`PeerMessage`] that travels in one frame. A control
 /// link carries nothing larger, so that no message of consensus, liveness
 /// or recovery coordination ever waits for the rest of itself.
 pub const MAX_UNCHUNKED: usize = FRAME_BYTES - ENVELOPE_RESERVE;
+
+/// The largest frame of the consensus protocol: what is left of
+/// [`MAX_UNCHUNKED`] once the frame is wrapped as a [`PeerMessage`], which
+/// costs two tags and a length. Consensus is configured with this limit,
+/// so every frame it produces crosses a control link whole.
+pub const MAX_CONSENSUS_FRAME: usize = MAX_UNCHUNKED - 6;
 
 /// The largest encoded [`PeerMessage`] on a data or bulk link. The
 /// transport splits it into frames and bounds what it reassembles. It
@@ -160,10 +165,22 @@ codec_enum!(PeerMessage {
 
 impl PeerMessage {
     /// Whether a process without a boot may send this. Until its boot is
-    /// applied a process follows the registry and takes part in
-    /// consensus, and nothing else.
+    /// applied a process follows the registry, takes part in consensus,
+    /// reads snapshots and hands a voter its own boot, and nothing else.
+    /// It is no incarnation, so it reports no health; and what a proposal
+    /// it relays may hold is for the voter that takes it to check.
     pub fn allowed_before_boot(&self) -> bool {
-        matches!(self, Self::Registry(_))
+        matches!(
+            self,
+            Self::Registry(
+                RegistryMessage::Consensus(_)
+                    | RegistryMessage::Relay { .. }
+                    | RegistryMessage::Relayed { .. }
+                    | RegistryMessage::SnapshotRead { .. }
+                    | RegistryMessage::SnapshotPart { .. }
+                    | RegistryMessage::SnapshotGone { .. }
+            )
+        )
     }
 }
 
@@ -232,7 +249,7 @@ mod tests {
                 },
                 through: Offset::new(9).expect("an offset"),
             }),
-            PeerMessage::Registry(RegistryMessage::SnapshotGone),
+            PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 4 }),
             PeerMessage::Forward(forward()),
             PeerMessage::Forwarded(Forwarded {
                 id: 7,
@@ -280,7 +297,19 @@ mod tests {
 
     #[test]
     fn only_registry_traffic_precedes_a_boot() {
-        assert!(PeerMessage::Registry(RegistryMessage::SnapshotGone).allowed_before_boot());
+        let gone = RegistryMessage::SnapshotGone { read: 4 };
+        assert!(PeerMessage::Registry(gone).allowed_before_boot());
+        let frame = RegistryMessage::Consensus(Bytes::from_static(b"opaque"));
+        assert!(PeerMessage::Registry(frame).allowed_before_boot());
+        // Health is the word of an incarnation, which such a process is
+        // not.
+        let health = crate::wire::Health {
+            from: incarnation(2, 6),
+            round: 1,
+            applied: Slot(9),
+            digests: Vec::new(),
+        };
+        assert!(!PeerMessage::Registry(RegistryMessage::Heartbeat(health)).allowed_before_boot());
         assert!(!PeerMessage::Forward(forward()).allowed_before_boot());
         let peer = PeerId {
             node: NodeId(2),
@@ -292,6 +321,17 @@ mod tests {
             boot: Some(Slot(6)),
         };
         assert_eq!(booted.incarnation(generation()), Some(incarnation(2, 6)));
+    }
+
+    #[test]
+    fn the_largest_consensus_frame_fills_a_control_message_exactly() {
+        let wrapped = |len: usize| {
+            PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![0; len])))
+                .to_bytes()
+                .len()
+        };
+        assert_eq!(wrapped(MAX_CONSENSUS_FRAME), MAX_UNCHUNKED);
+        assert!(wrapped(MAX_CONSENSUS_FRAME + 1) > LinkClass::Control.max_message());
     }
 
     #[test]
