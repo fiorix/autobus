@@ -17,6 +17,9 @@ bytes = "1.12"
 # The real registry apply, so the tests show that it accepts what the
 # coordinator and the sequencer propose.
 autobus-registry = { path = "../autobus-registry", features = ["testing"] }
+# The storage engine on its in-memory disk, stepped by hand, next to the
+# model store.
+autobus-storage = { path = "../autobus-storage" }
 
 [lints]
 workspace = true

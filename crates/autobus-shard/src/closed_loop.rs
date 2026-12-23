@@ -1,6 +1,7 @@
 //! One node end to end with the real registry: every proposal the state
 //! machines make is applied by the registry, and every view they see is
-//! one it produced.
+//! one it produced. Each scenario runs twice, on the model store and on
+//! the storage engine over its in-memory disk.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -15,15 +16,17 @@ use autobus_core::ingress::{
 use autobus_core::registry::{
     Applied, Bootstrap, Command, Outcome, Phase, Proposal, RegistryView, Settings,
 };
-use autobus_core::store::{LocalStore, Started, StoreEvent, StoreOp, StoreReply};
+use autobus_core::store::{LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Reply, Request};
 use autobus_registry::{Registry, SCHEMA_VERSION};
+use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 use std::time::Duration;
 
 use crate::coordinator::{self, Coordinator};
 use crate::model::{ModelStore, queue};
+
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
 use crate::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
@@ -35,6 +38,103 @@ const WALL: u64 = 1_800_000_000_000;
 // Epoch, offset and duplicate flag of an acknowledgement, or the refusal.
 type Acked = Result<(u32, u64, bool), PublishError>;
 
+// The store under test. Its contents outlive the process.
+enum Disk {
+    Model(Box<ModelStore>),
+    Engine {
+        memory: Memory,
+        store: Option<Box<Store>>,
+    },
+}
+
+fn engine_config(shards: u32) -> autobus_storage::Config {
+    // Small limits, so a handful of records crosses blocks and partitions,
+    // and no hot tail, so flushed records are read back from the disk.
+    autobus_storage::Config {
+        shards,
+        max_payload: 512,
+        buffer_bytes: 8192,
+        tail_bytes: 0,
+        segment_bytes: 4096,
+        partition_bytes: 8192,
+        index_bytes: 32768,
+        allocation_step: 4096,
+        ..autobus_storage::Config::default()
+    }
+}
+
+impl Disk {
+    fn engine(shards: u32) -> Self {
+        let memory = Memory::default();
+        let store = memory.open(engine_config(shards)).expect("opens");
+        Self::Engine {
+            memory,
+            store: Some(Box::new(store)),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Model(_) => "model",
+            Self::Engine { .. } => "engine",
+        }
+    }
+
+    fn local(&mut self) -> &mut dyn LocalStore {
+        match self {
+            Self::Model(model) => model.as_mut(),
+            Self::Engine { store, .. } => store.as_mut().expect("open").as_mut(),
+        }
+    }
+
+    // Completes every pending IO and returns what the store reported.
+    fn run(&mut self) -> Vec<StoreEvent> {
+        let mut events = Vec::new();
+        match self {
+            Self::Model(model) => {
+                model.settle();
+                while let Some(event) = model.poll() {
+                    events.push(event);
+                }
+            }
+            Self::Engine { store, .. } => {
+                let store = store.as_mut().expect("open");
+                for _ in 0..10_000 {
+                    while let Some(event) = store.poll() {
+                        events.push(event);
+                    }
+                    let stepped = store.step(Worker::Flusher)
+                        || store.step(Worker::Cold(0))
+                        || store.step(Worker::Cold(1));
+                    if !stepped {
+                        return events;
+                    }
+                }
+                panic!("the engine never went idle");
+            }
+        }
+        events
+    }
+
+    // Reopens the store after the process is gone. An unclean stop loses
+    // whatever was not synced.
+    fn reopen(&mut self, shards: u32, clean: bool) {
+        match self {
+            Self::Model(model) if clean => {}
+            Self::Model(model) => model.crash(),
+            Self::Engine { memory, store } => {
+                drop(store.take());
+                if !clean {
+                    memory.crash();
+                }
+                *store = Some(Box::new(
+                    memory.open(engine_config(shards)).expect("reopens"),
+                ));
+            }
+        }
+    }
+}
+
 // The machines of one process. They die with it.
 struct Process {
     boot: Incarnation,
@@ -45,7 +145,10 @@ struct Process {
 
 struct Rig {
     registry: Registry,
-    store: ModelStore,
+    store: Disk,
+    shards: u32,
+    // Store events not yet shown to the replica.
+    stray: Vec<StoreEvent>,
     process: Option<Process>,
     boots: u8,
     now: MonoTime,
@@ -69,10 +172,12 @@ enum Work {
 
 impl Rig {
     // A new single-node cluster with one replica per epoch, booted once.
-    fn init(shard_count: u32) -> Self {
+    fn init(shard_count: u32, store: Disk) -> Self {
         let mut rig = Self {
             registry: Registry::new(),
-            store: ModelStore::new(),
+            store,
+            shards: shard_count,
+            stray: Vec::new(),
             process: None,
             boots: 0,
             now: MonoTime::ZERO,
@@ -145,11 +250,8 @@ impl Rig {
         let [Ok(Applied::Boot { incarnation })] = outcomes[..] else {
             panic!("boot refused: {outcomes:?}");
         };
-        self.store
-            .submit(StoreOp::BeginBoot(incarnation), self.now)
-            .expect("boot accepted");
-        self.store.settle();
-        while self.store.poll().is_some() {}
+        let booted = self.call(StoreOp::BeginBoot(incarnation));
+        assert_eq!(booted, Ok(StoreReply::Done), "{}", self.store.name());
         let view = self.view();
         let mut coordinator = Coordinator::new(incarnation, Arc::clone(&view));
         // The only voter leads.
@@ -198,35 +300,46 @@ impl Rig {
                 }
                 Work::Verify(key, decided_at, range) => {
                     let now = self.now;
-                    self.store
-                        .submit(
-                            StoreOp::Verify {
-                                key,
-                                decided_at,
-                                range,
-                            },
-                            now,
-                        )
-                        .expect("verify accepted");
-                    self.store.settle();
+                    let result = self.call(StoreOp::Verify {
+                        key,
+                        decided_at,
+                        range,
+                    });
                     let mut out = Vec::new();
-                    while let Some(event) = self.store.poll() {
-                        let Some(process) = &mut self.process else {
-                            continue;
-                        };
-                        match event {
-                            StoreEvent::Complete {
-                                result: Ok(StoreReply::Verified(receipt)),
-                                ..
-                            } => process.coordinator.on_verified(now, receipt, &mut out),
-                            StoreEvent::Complete { result: Err(_), .. } => {
-                                process.coordinator.on_verify_failed(key, range);
+                    if let Some(process) = &mut self.process {
+                        match result {
+                            Ok(StoreReply::Verified(receipt)) => {
+                                process.coordinator.on_verified(now, receipt, &mut out);
                             }
-                            _ => {}
+                            _ => process.coordinator.on_verify_failed(key, range),
                         }
                     }
                     self.route_coordinator(out);
                 }
+            }
+        }
+    }
+
+    // Runs one store operation to its end. Events of other operations are
+    // kept for the replica.
+    fn call(&mut self, op: StoreOp) -> Result<StoreReply, StoreError> {
+        let now = self.now;
+        match self.store.local().submit(op, now)? {
+            Started::Ready(reply) => Ok(reply),
+            Started::Pending(ticket) => {
+                let mut result = None;
+                for event in self.store.run() {
+                    match event {
+                        StoreEvent::Complete {
+                            ticket: done,
+                            result: r,
+                        } if done == ticket => {
+                            result = Some(r);
+                        }
+                        other => self.stray.push(other),
+                    }
+                }
+                result.expect("a pending operation completes")
             }
         }
     }
@@ -330,7 +443,7 @@ impl Rig {
         let mut out = Vec::new();
         process
             .replica
-            .on_request(&mut self.store, now, NODE, request, &mut out);
+            .on_request(self.store.local(), now, NODE, request, &mut out);
         self.pump(out);
     }
 
@@ -338,18 +451,17 @@ impl Rig {
     fn pump(&mut self, mut out: Vec<replica::Output>) {
         let now = self.now;
         loop {
-            self.store.settle();
-            let mut progressed = false;
-            while let Some(event) = self.store.poll() {
-                progressed = true;
+            let mut events = std::mem::take(&mut self.stray);
+            events.extend(self.store.run());
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
                 if let Some(process) = &mut self.process {
                     process
                         .replica
-                        .on_store_event(&mut self.store, now, event, &mut out);
+                        .on_store_event(self.store.local(), now, event, &mut out);
                 }
-            }
-            if !progressed && self.store.pending() == 0 {
-                break;
             }
         }
         for output in out {
@@ -388,9 +500,8 @@ impl Rig {
     }
 
     fn flush(&mut self) {
-        self.store
-            .submit(StoreOp::Flush, self.now)
-            .expect("flush accepted");
+        let flushed = self.call(StoreOp::Flush);
+        assert_eq!(flushed, Ok(StoreReply::Done), "{}", self.store.name());
         self.pump(Vec::new());
         self.settle();
     }
@@ -402,18 +513,19 @@ impl Rig {
         self.work
             .push_back(Work::Propose(vec![Command::Down { incarnation: boot }]));
         self.settle();
-        self.store
-            .submit(StoreOp::Shutdown, self.now)
-            .expect("shutdown accepted");
-        self.store.settle();
+        let stopped = self.call(StoreOp::Shutdown);
+        assert_eq!(stopped, Ok(StoreReply::Done), "{}", self.store.name());
         self.process = None;
+        self.stray.clear();
+        self.store.reopen(self.shards, true);
     }
 
     // The process dies where it stands.
     fn crash(&mut self) {
         self.process = None;
         self.work.clear();
-        self.store.crash();
+        self.stray.clear();
+        self.store.reopen(self.shards, false);
     }
 
     fn pass(&mut self, ms: u64) {
@@ -454,8 +566,8 @@ impl Rig {
         let mut reader = Reader::new(request, &view, shard, committed).expect("valid read");
         let batch: ReadBatch = loop {
             match reader.step(shard, committed, MonoTime::ZERO) {
-                Step::Read(op) => match self.store.submit(StoreOp::Read(op.clone()), self.now) {
-                    Ok(Started::Ready(StoreReply::Page(page))) => reader.on_page(&op, page),
+                Step::Read(op) => match self.call(StoreOp::Read(op.clone())) {
+                    Ok(StoreReply::Page(page)) => reader.on_page(&op, page),
                     Ok(other) => panic!("unexpected {other:?}"),
                     Err(error) => reader.on_error(error),
                 },
@@ -505,7 +617,11 @@ impl Rig {
     // The registry accepted everything it was offered.
     fn assert_all_accepted(&self) {
         for (command, outcome) in &self.log {
-            assert!(outcome.is_ok(), "{outcome:?} for {command:?}");
+            assert!(
+                outcome.is_ok(),
+                "{}: {outcome:?} for {command:?}",
+                self.store.name()
+            );
         }
     }
 
@@ -541,133 +657,149 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
         .collect()
 }
 
+// Both stores, fresh.
+fn disks(shards: u32) -> [Disk; 2] {
+    [
+        Disk::Model(Box::new(ModelStore::new())),
+        Disk::engine(shards),
+    ]
+}
+
 #[test]
 fn a_node_publishes_and_reads_through_the_real_registry() {
-    let mut rig = Rig::init(4);
-    for token in 1..=3 {
-        rig.publish(token, "orders", None);
+    for disk in disks(4) {
+        let mut rig = Rig::init(4, disk);
+        for token in 1..=3 {
+            rig.publish(token, "orders", None);
+        }
+        rig.publish(4, "orders", Some("m4"));
+        rig.publish(5, "orders", Some("m4"));
+        assert_eq!(
+            rig.acked(),
+            [
+                (1, Ok((1, 1, false))),
+                (2, Ok((1, 2, false))),
+                (3, Ok((1, 3, false))),
+                (4, Ok((1, 4, false))),
+                (5, Ok((1, 4, true))),
+            ]
+        );
+        assert_eq!(rig.read("orders"), ["1:1", "1:2", "1:3", "1:4"]);
+        assert_eq!(rig.read("invoices"), Vec::<String>::new());
+        assert_eq!(proposed(&rig), ["Bootstrap", "Boot"]);
+        rig.assert_all_accepted();
     }
-    rig.publish(4, "orders", Some("m4"));
-    rig.publish(5, "orders", Some("m4"));
-    assert_eq!(
-        rig.acked(),
-        [
-            (1, Ok((1, 1, false))),
-            (2, Ok((1, 2, false))),
-            (3, Ok((1, 3, false))),
-            (4, Ok((1, 4, false))),
-            (5, Ok((1, 4, true))),
-        ]
-    );
-    assert_eq!(rig.read("orders"), ["1:1", "1:2", "1:3", "1:4"]);
-    assert_eq!(rig.read("invoices"), Vec::<String>::new());
-    assert_eq!(proposed(&rig), ["Bootstrap", "Boot"]);
-    rig.assert_all_accepted();
 }
 
 #[test]
 fn a_graceful_stop_seals_every_shard_clean_before_the_process_exits() {
-    let mut rig = Rig::init(4);
-    for token in 1..=3 {
-        rig.publish(token, "orders", None);
-    }
-    rig.stop();
-    // The stopping process answered its own seals: every shard, the idle
-    // ones included, was closed in one step each.
-    assert_eq!(
-        proposed(&rig),
-        [
-            "Bootstrap",
-            "Boot",
-            "Down",
-            "SealClean",
-            "SealClean",
-            "SealClean",
-            "SealClean"
-        ]
-    );
-    rig.assert_all_accepted();
-    assert_eq!(rig.phases("orders"), [(1, Phase::Recovered)]);
+    for disk in disks(4) {
+        let mut rig = Rig::init(4, disk);
+        for token in 1..=3 {
+            rig.publish(token, "orders", None);
+        }
+        rig.stop();
+        // The stopping process answered its own seals: every shard, the idle
+        // ones included, was closed in one step each.
+        assert_eq!(
+            proposed(&rig),
+            [
+                "Bootstrap",
+                "Boot",
+                "Down",
+                "SealClean",
+                "SealClean",
+                "SealClean",
+                "SealClean"
+            ]
+        );
+        rig.assert_all_accepted();
+        assert_eq!(rig.phases("orders"), [(1, Phase::Recovered)]);
 
-    rig.boot();
-    assert_eq!(
-        rig.phases("orders"),
-        [(1, Phase::Recovered), (2, Phase::Open)]
-    );
-    rig.publish(4, "orders", None);
-    assert_eq!(rig.acked().last(), Some(&(4, Ok((2, 1, false)))));
-    assert_eq!(rig.read("orders"), ["1:1", "1:2", "1:3", "2:1"]);
-    rig.assert_all_accepted();
+        rig.boot();
+        assert_eq!(
+            rig.phases("orders"),
+            [(1, Phase::Recovered), (2, Phase::Open)]
+        );
+        rig.publish(4, "orders", None);
+        assert_eq!(rig.acked().last(), Some(&(4, Ok((2, 1, false)))));
+        assert_eq!(rig.read("orders"), ["1:1", "1:2", "1:3", "2:1"]);
+        rig.assert_all_accepted();
+    }
 }
 
 #[test]
 fn an_unclean_restart_ends_in_a_loss_gap_the_registry_accepted() {
-    let mut rig = Rig::init(4);
-    rig.publish(1, "orders", None);
-    rig.publish(2, "orders", None);
-    rig.flush();
-    // Acknowledged from memory and never flushed.
-    rig.publish(3, "orders", None);
-    assert_eq!(rig.acked().len(), 3);
-    rig.crash();
+    for disk in disks(4) {
+        let mut rig = Rig::init(4, disk);
+        rig.publish(1, "orders", None);
+        rig.publish(2, "orders", None);
+        rig.flush();
+        // Acknowledged from memory and never flushed.
+        rig.publish(3, "orders", None);
+        assert_eq!(rig.acked().len(), 3);
+        rig.crash();
 
-    rig.boot();
-    let since_boot: Vec<&str> = proposed(&rig).into_iter().skip(2).collect();
-    // The busy shard needed a decision, proof that the old process is gone
-    // and a verified copy. The three idle shards closed clean.
-    let count = |name: &str| since_boot.iter().filter(|c| **c == name).count();
-    assert_eq!(since_boot[0], "Boot");
-    assert_eq!(count("SealClean"), 3, "{since_boot:?}");
-    assert_eq!(count("Decided"), 1, "{since_boot:?}");
-    assert_eq!(count("StopSequencer"), 1, "{since_boot:?}");
-    assert_eq!(count("Recovered"), 1, "{since_boot:?}");
-    rig.assert_all_accepted();
-    assert_eq!(
-        rig.phases("orders"),
-        [(1, Phase::Recovered), (2, Phase::Open)]
-    );
+        rig.boot();
+        let since_boot: Vec<&str> = proposed(&rig).into_iter().skip(2).collect();
+        // The busy shard needed a decision, proof that the old process is gone
+        // and a verified copy. The three idle shards closed clean.
+        let count = |name: &str| since_boot.iter().filter(|c| **c == name).count();
+        assert_eq!(since_boot[0], "Boot");
+        assert_eq!(count("SealClean"), 3, "{since_boot:?}");
+        assert_eq!(count("Decided"), 1, "{since_boot:?}");
+        assert_eq!(count("StopSequencer"), 1, "{since_boot:?}");
+        assert_eq!(count("Recovered"), 1, "{since_boot:?}");
+        rig.assert_all_accepted();
+        assert_eq!(
+            rig.phases("orders"),
+            [(1, Phase::Recovered), (2, Phase::Open)]
+        );
 
-    // The surviving records, the gap, and nothing invented.
-    assert_eq!(rig.read("orders"), ["1:1", "1:2", "gap>1:end"]);
-    rig.publish(4, "orders", None);
-    assert_eq!(rig.acked().last(), Some(&(4, Ok((2, 1, false)))));
-    assert_eq!(rig.read("orders"), ["1:1", "1:2", "gap>1:end", "2:1"]);
+        // The surviving records, the gap, and nothing invented.
+        assert_eq!(rig.read("orders"), ["1:1", "1:2", "gap>1:end"]);
+        rig.publish(4, "orders", None);
+        assert_eq!(rig.acked().last(), Some(&(4, Ok((2, 1, false)))));
+        assert_eq!(rig.read("orders"), ["1:1", "1:2", "gap>1:end", "2:1"]);
 
-    // After a loss, message IDs wait a full window on the local clock.
-    rig.publish(5, "orders", Some("m5"));
-    assert_eq!(
-        rig.acked().last(),
-        Some(&(5, Err(PublishError::IdNotReady)))
-    );
-    rig.pass(119_999);
-    rig.publish(6, "orders", Some("m5"));
-    assert_eq!(
-        rig.acked().last(),
-        Some(&(6, Err(PublishError::IdNotReady)))
-    );
-    rig.pass(1);
-    rig.publish(7, "orders", Some("m5"));
-    assert_eq!(rig.acked().last(), Some(&(7, Ok((2, 2, false)))));
+        // After a loss, message IDs wait a full window on the local clock.
+        rig.publish(5, "orders", Some("m5"));
+        assert_eq!(
+            rig.acked().last(),
+            Some(&(5, Err(PublishError::IdNotReady)))
+        );
+        rig.pass(119_999);
+        rig.publish(6, "orders", Some("m5"));
+        assert_eq!(
+            rig.acked().last(),
+            Some(&(6, Err(PublishError::IdNotReady)))
+        );
+        rig.pass(1);
+        rig.publish(7, "orders", Some("m5"));
+        assert_eq!(rig.acked().last(), Some(&(7, Ok((2, 2, false)))));
+    }
 }
 
 #[test]
 fn a_process_that_dies_after_reporting_down_is_recovered_as_dirty() {
-    let mut rig = Rig::init(2);
-    rig.publish(1, "orders", None);
-    rig.flush();
-    // The stop is reported, and the process dies before it answers a seal.
-    let boot = rig.process.as_ref().expect("running").boot;
-    rig.apply(Some(boot), vec![Command::Down { incarnation: boot }]);
-    rig.crash();
+    for disk in disks(2) {
+        let mut rig = Rig::init(2, disk);
+        rig.publish(1, "orders", None);
+        rig.flush();
+        // The stop is reported, and the process dies before it answers a seal.
+        let boot = rig.process.as_ref().expect("running").boot;
+        rig.apply(Some(boot), vec![Command::Down { incarnation: boot }]);
+        rig.crash();
 
-    rig.boot();
-    rig.assert_all_accepted();
-    assert_eq!(
-        rig.phases("orders"),
-        [(1, Phase::Recovered), (2, Phase::Open)]
-    );
-    // Everything it stored was flushed, but no marker proves that nothing
-    // else was accepted: the epoch stayed open, so its tail is uncertain
-    // and reported as such.
-    assert_eq!(rig.read("orders"), ["1:1", "gap>1:end"]);
+        rig.boot();
+        rig.assert_all_accepted();
+        assert_eq!(
+            rig.phases("orders"),
+            [(1, Phase::Recovered), (2, Phase::Open)]
+        );
+        // Everything it stored was flushed, but no marker proves that nothing
+        // else was accepted: the epoch stayed open, so its tail is uncertain
+        // and reported as such.
+        assert_eq!(rig.read("orders"), ["1:1", "gap>1:end"]);
+    }
 }
