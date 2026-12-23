@@ -32,6 +32,7 @@ mod tests;
 mod tick;
 mod transfer;
 mod view;
+mod voters;
 
 pub use admission::token_hash;
 pub use client::LocalRegistry;

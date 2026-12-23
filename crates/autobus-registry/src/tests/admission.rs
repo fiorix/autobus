@@ -14,7 +14,7 @@ use crate::{OpenError, PullError, Snapshot, Weather, token_hash};
 const TOKEN: TokenId = TokenId([0x70; 16]);
 const SECRET: [u8; 32] = [0x5e; 32];
 
-fn token(ttl_ms: u64, uses: u32, roles: Roles) -> Command {
+pub(super) fn token(ttl_ms: u64, uses: u32, roles: Roles) -> Command {
     Command::TokenCreate {
         by: ADMIN,
         token: TOKEN,
@@ -25,7 +25,7 @@ fn token(ttl_ms: u64, uses: u32, roles: Roles) -> Command {
     }
 }
 
-fn admit(key: u8, roles: Roles) -> Command {
+pub(super) fn admit(key: u8, roles: Roles) -> Command {
     Command::Admit {
         token: TOKEN,
         key: NodeKey([key; 32]),
@@ -282,7 +282,7 @@ fn an_admitted_node_takes_part_once_it_boots() {
     }
 }
 
-fn decide(engine: &mut Engine<Memory>, proposal: &Proposal) {
+pub(super) fn decide(engine: &mut Engine<Memory>, proposal: &Proposal) {
     let mut events = Vec::new();
     let request = submit(proposal.id.seq, proposal);
     engine.request(MonoTime::ZERO, request, &mut events);

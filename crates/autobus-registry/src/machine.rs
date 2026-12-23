@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::apply::{Changes, apply};
 use crate::state::{SCHEMA_VERSION, State};
 use crate::view::ViewCache;
+use crate::voters::Decided;
 
 /// A digest is taken after every slot that completes this many.
 const DIGEST_INTERVAL: u64 = 1_024;
@@ -114,6 +115,9 @@ impl ApplyError {
     }
 }
 
+/// A slot with the voters and the proposals that it decided.
+pub(crate) type ReplayedSlot = (Slot, Option<Decided>, Vec<Proposal>);
+
 /// Why a snapshot was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotError {
@@ -194,7 +198,17 @@ impl Registry {
         slot: Slot,
         proposals: &[Proposal],
     ) -> Result<SlotEntries, ApplyError> {
-        let (outcomes, changes) = self.advance(slot, proposals)?;
+        self.apply_decided(slot, None, proposals)
+    }
+
+    /// Applies a slot that may also have decided new voters.
+    pub(crate) fn apply_decided(
+        &mut self,
+        slot: Slot,
+        voters: Option<&Decided>,
+        proposals: &[Proposal],
+    ) -> Result<SlotEntries, ApplyError> {
+        let (outcomes, changes) = self.advance(slot, voters, proposals)?;
         if let Some(state) = &self.state {
             match &mut self.view {
                 Some(cache) => cache.update(slot, state, &changes),
@@ -211,11 +225,11 @@ impl Registry {
     /// the last. A view per slot would cost a pointer per shard each time.
     pub(crate) fn replay(
         &mut self,
-        slots: impl Iterator<Item = Result<(Slot, Vec<Proposal>), HaltReason>>,
+        slots: impl Iterator<Item = Result<ReplayedSlot, HaltReason>>,
     ) -> Result<(), HaltReason> {
         for entry in slots {
-            let (slot, proposals) = entry?;
-            self.advance(slot, &proposals)
+            let (slot, voters, proposals) = entry?;
+            self.advance(slot, voters.as_ref(), &proposals)
                 .map_err(|error| error.halts(slot))?;
         }
         self.view = self
@@ -229,6 +243,7 @@ impl Registry {
     fn advance(
         &mut self,
         slot: Slot,
+        voters: Option<&Decided>,
         proposals: &[Proposal],
     ) -> Result<(Vec<Vec<Outcome>>, Changes), ApplyError> {
         let expected = self.next_slot();
@@ -242,6 +257,9 @@ impl Registry {
             check_version(proposal.version)?;
         }
         let mut changes = Changes::default();
+        if let Some(state) = &mut self.state {
+            state.cluster.enter(slot, voters, &mut changes);
+        }
         let outcomes = proposals
             .iter()
             .map(|proposal| {

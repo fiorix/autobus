@@ -6,7 +6,7 @@ use std::sync::Arc;
 use autobus_core::id::{NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Changed, ClusterView, Decision, EpochView, IdHold, Location, NodeView, RegistryView, ShardView,
-    TokenView, WriteCap,
+    TokenView, VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
@@ -103,7 +103,11 @@ fn cluster_view(state: &State) -> ClusterView {
         max_dedup_window_ms: cluster.max_dedup_window_ms,
         settings: cluster.settings.clone(),
         voters: cluster.voters.clone(),
-        change: None,
+        change: cluster.change.as_ref().map(|change| VoterChange {
+            requested: change.requested,
+            voters: change.voters.clone(),
+            effective: change.effective,
+        }),
     }
 }
 

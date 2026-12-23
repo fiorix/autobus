@@ -14,6 +14,7 @@ mod placement;
 mod recovery;
 mod tick;
 mod transfer;
+mod voters;
 
 use std::sync::Arc;
 

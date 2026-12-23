@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
     Changed, Command, HaltReason, NodeView, Proposal, ProposalId, RegistryEvent, RegistryView,
@@ -18,6 +18,9 @@ use crate::files::Files;
 use crate::machine::{Registry, SnapshotError, decode_proposal};
 use crate::relay::{Known, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
+
+/// How long a change of the voters that could not be proposed waits.
+const DRIVE_AGAIN: Duration = Duration::from_secs(1);
 
 impl<F: Files> Engine<F> {
     /// Answers what other nodes sent. Every slot handed out so far has to be
@@ -179,6 +182,40 @@ impl<F: Files> Engine<F> {
             None => {}
         }
         Ok(())
+    }
+
+    /// The voters after the change that this voter has to put to consensus,
+    /// if there is one. It waits until every new one is up: without them it
+    /// could not be undone.
+    pub(super) fn new_voters(&self) -> Option<Vec<quepaxa::NodeId>> {
+        let view = self.registry.view()?;
+        let change = view.cluster.change.as_ref()?;
+        let leads = self.leads_from().is_some_and(|at| at <= self.now);
+        if !leads || self.driving.is_some() || change.effective.is_some() {
+            return None;
+        }
+        let is_ready = |voter: &ReplicaId| {
+            view.cluster.voters.contains(voter)
+                || view.nodes.values().any(|n| n.replica == *voter && n.up)
+        };
+        let ready = change.voters.iter().all(is_ready);
+        ready.then(|| change.voters.iter().copied().map(member).collect())
+    }
+
+    /// Puts the recorded change of the voters to consensus. If something
+    /// else is decided first, it is dropped there and comes again.
+    pub(super) fn drive_change(&mut self) {
+        if self.drive_from > self.now {
+            return;
+        }
+        let Some(voters) = self.new_voters() else {
+            return;
+        };
+        let order = voters.clone();
+        match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
+            Ok(id) => self.driving = Some(id),
+            Err(_) => self.drive_from = self.now + DRIVE_AGAIN,
+        }
     }
 
     /// Sends whatever is due to other nodes.
