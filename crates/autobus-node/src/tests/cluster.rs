@@ -1165,3 +1165,243 @@ fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
         assert!(!read.iter().any(|item| item.starts_with("gap")), "{read:?}");
     }
 }
+
+// The same three nodes, each in its own host loop, with links that are
+// queues between the loops. What the rig above carries by hand here goes
+// the way it goes in a process: out of the core, through the loop, onto a
+// link, into the other loop and its core, and back.
+mod hosts {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use autobus_core::id::NodeId;
+    use autobus_core::ingress::{Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo};
+    use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
+    use autobus_core::registry::RegistryView;
+    use autobus_core::wire::RegistryMessage;
+    use bytes::Bytes;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::host::{Handle, Host, LinkEvent, LinkEvents, Links, SystemClock, Wakeup};
+
+    #[derive(Default)]
+    struct Wire {
+        queues: BTreeMap<(u64, LinkClass), mpsc::Sender<LinkEvent>>,
+        // What each node last said of itself.
+        peers: BTreeMap<u64, PeerId>,
+        links: BTreeMap<(u64, u64, LinkClass), u64>,
+        link_seq: u64,
+    }
+
+    struct End {
+        me: u64,
+        wire: Arc<Mutex<Wire>>,
+    }
+
+    impl Links for End {
+        fn send(&self, to: NodeId, class: LinkClass, message: PeerMessage) -> Option<Origin> {
+            let mut wire = self.wire.lock().expect("the wire");
+            let (me, other) = (*wire.peers.get(&self.me)?, *wire.peers.get(&to.0)?);
+            let link = match wire.links.get(&(self.me, to.0, class)) {
+                Some(link) => *link,
+                None => {
+                    wire.link_seq += 1;
+                    let link = wire.link_seq;
+                    wire.links.insert((self.me, to.0, class), link);
+                    link
+                }
+            };
+            let arrives = Origin {
+                peer: me,
+                class,
+                dialed: false,
+                link,
+            };
+            wire.queues
+                .get(&(to.0, class))?
+                .try_send(LinkEvent::Message(arrives, message))
+                .ok()?;
+            Some(Origin {
+                peer: other,
+                class,
+                dialed: true,
+                link,
+            })
+        }
+
+        fn reply(&self, origin: Origin, message: PeerMessage) {
+            let wire = self.wire.lock().expect("the wire");
+            let to = origin.peer.node.0;
+            // On the connection the request came on, or not at all.
+            if wire.links.get(&(to, self.me, origin.class)) != Some(&origin.link) {
+                return;
+            }
+            let (Some(me), Some(queue)) = (
+                wire.peers.get(&self.me),
+                wire.queues.get(&(to, origin.class)),
+            ) else {
+                return;
+            };
+            let arrives = Origin {
+                peer: *me,
+                class: origin.class,
+                dialed: true,
+                link: origin.link,
+            };
+            let _ = queue.try_send(LinkEvent::Message(arrives, message));
+        }
+
+        fn update(&self, _: Arc<RegistryView>, local: PeerId) {
+            self.wire
+                .lock()
+                .expect("the wire")
+                .peers
+                .insert(self.me, local);
+        }
+
+        fn registry(&self, _: Origin, _: RegistryMessage) {}
+    }
+
+    fn start(cluster: &Cluster, wire: &Arc<Mutex<Wire>>, node: u64) -> Handle {
+        let store = Stepped::new(Memory::default().open(storage_config()).expect("opens"));
+        let nonce = [node as u8; 16];
+        let voice = Voice {
+            log: Rc::clone(&cluster.log),
+            pending: VecDeque::new(),
+            barriers: VecDeque::new(),
+            events: VecDeque::new(),
+            requests: 0,
+            process: nonce,
+            boot: None,
+            seen: cluster.view().applied,
+        };
+        let config = Config {
+            node: NodeId(node),
+            nonce,
+            binary_version: "0.1.0".to_owned(),
+            max_cluster_version: 1,
+            limits: Limits::default(),
+            admission_budget_ms: 1_000,
+            shutdown_seal_grace_ms: 5_000,
+        };
+        let clock = SystemClock::start();
+        let core = Core::new(config, store, voice, clock);
+        let info = ServerInfo {
+            server_id: format!("node-{node}"),
+            server_name: format!("node-{node}"),
+            version: "0.1.0".to_owned(),
+            cluster_id: cluster.view().cluster.cluster_id,
+            max_payload: 1 << 20,
+            connect_urls: Vec::new(),
+        };
+        let (host, handle) = Host::new(core, Wakeup::default(), clock, info, |_| Vec::new());
+        let mut queues = Vec::new();
+        for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+            let (sender, receiver) = mpsc::channel(1_024);
+            wire.lock()
+                .expect("the wire")
+                .queues
+                .insert((node, class), sender);
+            queues.push(receiver);
+        }
+        let bulk = queues.pop().expect("three queues");
+        let data = queues.pop().expect("three queues");
+        let control = queues.pop().expect("three queues");
+        let host = host.with_links(
+            Box::new(End {
+                me: node,
+                wire: Arc::clone(wire),
+            }),
+            LinkEvents {
+                control,
+                data,
+                bulk,
+            },
+        );
+        tokio::task::spawn_local(async move {
+            let _ = host.run().await;
+        });
+        handle
+    }
+
+    fn message(payload: &str) -> Publish {
+        Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::copy_from_slice(payload.as_bytes()),
+            expected_generation: None,
+            min_dedup_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn three_hosts_carry_publishes_and_reads_over_their_links() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            // The registry state of the rig above, with none of its
+            // cores: every node runs in a loop of its own here.
+            let mut cluster = Cluster::new();
+            for node in 1..=3 {
+                cluster.stop(node);
+            }
+            let wire = Arc::new(Mutex::new(Wire::default()));
+            let handles: Vec<Handle> = (1..=3).map(|node| start(&cluster, &wire, node)).collect();
+            // One publish through each node, as soon as the shard has an
+            // epoch on the three of them.
+            for (at, handle) in handles.iter().enumerate() {
+                let payload = format!("through-{}", at + 1);
+                loop {
+                    match handle.publish(message(&payload)).await {
+                        Ok(ack) => {
+                            assert!(!ack.duplicate);
+                            break;
+                        }
+                        Err(error) => {
+                            assert!(error.is_retryable(), "{error:?}");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                }
+            }
+            // Every node serves all three from its own copy, once the
+            // commit has reached it.
+            for handle in &handles {
+                loop {
+                    let batch = handle
+                        .read(ReadRequest {
+                            queue: queue("orders"),
+                            start: ReadStart::Oldest,
+                            max_items: 10,
+                            max_bytes: 1 << 20,
+                            wait_ms: 200,
+                        })
+                        .await
+                        .expect("readable");
+                    let payloads: Vec<String> = batch
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            ReadItem::Record(record) => {
+                                Some(String::from_utf8_lossy(record.payload()).into_owned())
+                            }
+                            ReadItem::Gap(_) => None,
+                        })
+                        .collect();
+                    if payloads.len() == 3 {
+                        assert_eq!(payloads, ["through-1", "through-2", "through-3"]);
+                        break;
+                    }
+                }
+            }
+            for handle in &handles {
+                handle.stop();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), done)
+            .await
+            .expect("three hosts settle in time");
+    }
+}

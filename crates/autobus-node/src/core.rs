@@ -311,6 +311,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// Whether the node admits clients: it is running and its store has
     /// room.
+    /// The identity the registry gave this node.
+    pub fn node(&self) -> NodeId {
+        self.config.node
+    }
+
     pub fn is_ready(&self) -> bool {
         self.status == Status::Running && !self.full
     }
