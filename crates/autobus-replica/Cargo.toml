@@ -1,0 +1,15 @@
+[package]
+name = "autobus-replica"
+description = "Sans-IO storage replica for autobus: what a member of a shard epoch answers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+autobus-core = { path = "../autobus-core" }
+
+[lints]
+workspace = true

@@ -1,5 +1,6 @@
-//! Shard protocol without IO: the sequencer, the storage replica and the
-//! recovery coordinator as state machines over explicit inputs and outputs.
+//! Shard protocol without IO: the sequencer, the reader and the recovery
+//! coordinator as state machines over explicit inputs and outputs. The
+//! storage replica they talk to is a crate of its own, re-exported here.
 //!
 //! Nothing here reads a clock, opens a socket or touches a file. A host
 //! feeds each machine the applied registry view, peer messages, store
@@ -9,8 +10,10 @@
 
 pub mod coordinator;
 pub mod reader;
-pub mod replica;
 pub mod sequencer;
+
+/// The storage replica, which lives in a crate of its own.
+pub use autobus_replica as replica;
 
 #[cfg(test)]
 mod closed_loop;
@@ -20,3 +23,5 @@ mod harness;
 mod model;
 #[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod replica_tests;

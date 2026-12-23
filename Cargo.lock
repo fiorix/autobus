@@ -133,11 +133,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "autobus-replica"
+version = "0.1.0"
+dependencies = [
+ "autobus-core",
+]
+
+[[package]]
 name = "autobus-shard"
 version = "0.1.0"
 dependencies = [
  "autobus-core",
  "autobus-registry",
+ "autobus-replica",
  "autobus-storage",
  "bytes",
 ]

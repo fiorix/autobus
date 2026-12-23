@@ -1,6 +1,6 @@
 [package]
 name = "autobus-shard"
-description = "Sans-IO shard protocol for autobus: sequencer, replica and recovery coordinator."
+description = "Sans-IO shard protocol for autobus: sequencer, reader and recovery coordinator."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,9 @@ publish.workspace = true
 
 [dependencies]
 autobus-core = { path = "../autobus-core" }
+# The member side of the protocol, which the sequencer and the coordinator
+# are tested against.
+autobus-replica = { path = "../autobus-replica" }
 # Message IDs and payloads are shared buffers, as in autobus-core.
 bytes = "1.12"
 
