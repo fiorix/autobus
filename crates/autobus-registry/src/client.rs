@@ -565,6 +565,11 @@ impl<F: Files> Worker<F> {
     }
 
     #[cfg(test)]
+    pub fn hold_change(&mut self, until: MonoTime) {
+        self.engine.hold_change(until);
+    }
+
+    #[cfg(test)]
     pub fn edit(&mut self, change: impl FnOnce(&mut crate::state::State)) {
         self.engine.edit(change);
     }

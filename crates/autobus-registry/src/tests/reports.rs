@@ -181,6 +181,18 @@ fn the_latest_report_of_each_voter_stands() {
 }
 
 #[test]
+fn a_report_counts_only_while_its_reporter_votes() {
+    let mut rig = rig(3, 4);
+    rig.suspect(3, 4, 1).expect("the first");
+    for registry in [&mut rig.registry, &mut rig.restored] {
+        registry.edit(|state| state.cluster.voters.truncate(2));
+    }
+    // One of the two that are left is not more than half of them.
+    assert_eq!(rig.suspect(1, 4, 1), Ok(Applied::Suspect { up: true }));
+    assert_eq!(rig.suspect(2, 4, 1), Ok(Applied::Suspect { up: false }));
+}
+
+#[test]
 fn a_new_boot_starts_without_reports() {
     let mut rig = rig(3, 4);
     rig.suspect(1, 4, 7).expect("the first");

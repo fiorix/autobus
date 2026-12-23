@@ -438,8 +438,11 @@ fn has_mark(bytes: &[u8]) -> bool {
     parts.any(|part| part == MARK.as_bytes())
 }
 
-#[test]
-fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
+/// Five nodes, of which the first is the third voter that hears nobody.
+/// The request for a fourth voter is recorded, and the slot after it holds
+/// what the first one never gets to see. Returns both slots. No voter makes
+/// the change yet.
+fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     let mut network = cluster(3, 2, 4, 5);
     network.boot_all();
     let (second, third) = (NodeId(2), NodeId(3));
@@ -452,6 +455,7 @@ fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
         network.submit(second, command).expect("applies");
         network.pass(SECOND);
     }
+    hold_change(&mut network, 1_000 * LONG);
     // The leader sends out the request by itself. What the third voter
     // hands to it is known by reference, and the first voter hears that it
     // is decided and never what it is.
@@ -465,14 +469,19 @@ fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
     };
     let requested = slot_of(network.answer(second, request));
     let missing = slot_of(network.answer(third, large));
-    settle(&mut network, third);
-    let voters = ids(&[1, 2, 3, 4, 5]);
-    assert_eq!(change(&mut network, third, &[5]), voters);
+    (network, requested, missing)
+}
 
-    // It still shows the first change as one that nobody has made, and it
-    // leads again.
-    network.crash(FIRST);
-    network.restart(FIRST).expect("opens");
+fn hold_change(network: &mut Cluster, time: Duration) {
+    let until = network.now() + time;
+    for voter in [1, 2, 3].map(NodeId) {
+        network.hold_change(voter, until);
+    }
+}
+
+/// Lets the first voter hear the others and lead again. It still shows the
+/// change as one that nobody has made.
+fn first_returns(network: &mut Cluster, requested: Slot, missing: Slot) {
     network.heal();
     network.pass(10 * SECOND);
     let recorded = VoterChange {
@@ -482,6 +491,18 @@ fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
     };
     assert_eq!(network.state(FIRST).applied(), Some(Slot(missing.0 - 1)));
     assert_eq!(network.view(FIRST).cluster.change, Some(recorded));
+}
+
+#[test]
+fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
+    let (mut network, requested, missing) = requested_without_the_first();
+    let third = NodeId(3);
+    hold_change(&mut network, Duration::ZERO);
+    settle(&mut network, third);
+    let voters = ids(&[1, 2, 3, 4, 5]);
+    assert_eq!(change(&mut network, third, &[5]), voters);
+
+    first_returns(&mut network, requested, missing);
     for _ in 0..3 {
         for node in [2, 3, 4, 5].map(NodeId) {
             let command = network.tick(node);
@@ -496,6 +517,37 @@ fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
     network.catch_up(FIRST);
     network.level();
     assert_eq!(network.view(FIRST).cluster.voters, voters);
+}
+
+#[test]
+fn a_voter_that_cannot_apply_what_it_knows_adds_no_node_that_went_down() {
+    let (mut network, requested, missing) = requested_without_the_first();
+    let (third, fourth) = (NodeId(3), NodeId(4));
+    let boot_slot = network.boot_of(fourth).expect("booted");
+    let incarnation = Incarnation {
+        generation: GENERATION,
+        node: fourth,
+        boot_slot,
+    };
+    let down = network.submit(fourth, Command::Down { incarnation });
+    down.expect("its own word");
+
+    // For the first voter the node is up, and it hears from it.
+    first_returns(&mut network, requested, missing);
+    assert!(network.view(FIRST).nodes[&fourth].up);
+    assert!(!network.view(third).nodes[&fourth].up);
+    hold_change(&mut network, Duration::ZERO);
+    for _ in 0..3 {
+        for node in [2, 3, 5].map(NodeId) {
+            let command = network.tick(node);
+            network.send(node, command);
+        }
+        network.pass(SECOND);
+        let cluster = network.view(third).cluster.clone();
+        assert_eq!(cluster.voters, ids(&[1, 2, 3]));
+        let change = cluster.change.as_ref().expect("recorded");
+        assert_eq!(change.effective, None);
+    }
 }
 
 /// The change that `node` shows as decided, once it does.

@@ -420,7 +420,8 @@ impl<F: Files> Engine<F> {
 
     /// From when on this voter leads if none of those before it says
     /// anything until then. `None` if it is no voter. One that is not up
-    /// comes after all that are, because nothing it proposes may arrive.
+    /// comes after all that are: most voters cannot reach it, so whatever it
+    /// led would wait.
     pub(super) fn leads_from(&self) -> Option<MonoTime> {
         if !self.replica.is_member() {
             return None;

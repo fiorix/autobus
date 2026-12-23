@@ -553,6 +553,13 @@ impl<F: Files> Engine<F> {
         self.registry.edit(change);
     }
 
+    /// Puts no change of the voters to consensus before `until`, as if that
+    /// were busy.
+    #[cfg(test)]
+    pub fn hold_change(&mut self, until: MonoTime) {
+        self.drive_from = until;
+    }
+
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
