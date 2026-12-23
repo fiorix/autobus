@@ -436,7 +436,7 @@ impl Replica {
         // Expiry prevents another operation. A final result already
         // on disk remains useful if its binding still holds.
         if now >= work.deadline {
-            return self.end_range(store, now, work, Err(RangeError::Busy), out);
+            return self.end_range(store, now, work, Err(RangeError::OutOfTime), out);
         }
         work.step = step;
         self.start(store, now, op, Pending::Range(work), out);

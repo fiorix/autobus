@@ -547,8 +547,80 @@ fn wrong_links_and_expired_fences_start_no_further_work() {
     assert_eq!(store.ops.len(), 1);
     assert!(replica.pending.is_empty());
     assert!(
-        matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Busy))
+        matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::OutOfTime))
     );
+}
+
+#[test]
+fn a_slow_flush_leaves_time_to_verify_on_the_longer_retry() {
+    let (mut replica, mut store) = recorder();
+    let mut out = Vec::new();
+    let link = origin(LinkClass::Control, 1);
+    let mut call = decided_call(span(1, 2));
+    let fence = FenceReceipt {
+        key: call.key,
+        member: call.to,
+        answered_by: call.to,
+        applied: Slot(11),
+    };
+    let mut now = NOW;
+    for timeout in [10_000, 20_000] {
+        call.id += 1;
+        call.timeout_ms = timeout;
+        replica.on_request(&mut store, now, link, Request::Verify(call), &mut out);
+        let ticket = store.ops.len() as u64;
+        store.complete(
+            &mut replica,
+            now,
+            ticket,
+            Ok(StoreReply::Fenced(fence)),
+            &mut out,
+        );
+        // Damage outside this range prevents a seal of the whole epoch.
+        store.complete(
+            &mut replica,
+            now,
+            ticket + 1,
+            Err(StoreError::Corrupt(span(3, 3))),
+            &mut out,
+        );
+        assert!(matches!(store.ops.last(), Some(StoreOp::Flush)));
+        now = now + std::time::Duration::from_millis(10_100);
+        store.complete(
+            &mut replica,
+            now,
+            ticket + 2,
+            Ok(StoreReply::Done),
+            &mut out,
+        );
+        if timeout == 10_000 {
+            assert!(
+                matches!(out.pop(), Some(Output::Reply { reply: Reply::Range(r), .. })
+                if r.call == call && r.result == Err(RangeError::OutOfTime))
+            );
+            assert!(replica.pending.is_empty());
+        } else {
+            assert!(matches!(store.ops.last(), Some(StoreOp::Verify { .. })));
+            let receipt = RepairReceipt {
+                key: call.key,
+                decided_at: Slot(10),
+                holder: call.to,
+                ranges: vec![call.range],
+            };
+            store.complete(
+                &mut replica,
+                now,
+                ticket + 3,
+                Ok(StoreReply::Verified(receipt)),
+                &mut out,
+            );
+            assert!(
+                matches!(out.pop(), Some(Output::Reply { reply: Reply::Range(r), .. })
+                if r.call == call && matches!(r.result, Ok(RangeDone::Verified(_))))
+            );
+        }
+    }
+    assert!(replica.pending.is_empty() && out.is_empty());
 }
 
 #[test]

@@ -151,7 +151,7 @@ impl Replica {
         self.pull_seq = next;
         let timeout_ms = work.deadline.saturating_since(now).as_millis() as u64;
         if timeout_ms == 0 {
-            return self.failed_pull(work, range, now, RangeError::Busy, out);
+            return self.failed_pull(work, range, now, RangeError::OutOfTime, out);
         }
         let mut call = work.call;
         call.id = id;
