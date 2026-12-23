@@ -5,15 +5,13 @@ use std::collections::BTreeMap;
 
 use autobus_core::codec::Encode;
 use autobus_core::id::Slot;
-use autobus_core::registry::{
-    Bootstrap, Command, HaltReason, Proposal, RegistryEvent, RequestId, SubmitError,
-};
+use autobus_core::registry::{Bootstrap, HaltReason, RegistryEvent, RequestId, SubmitError};
 use autobus_core::time::MonoTime;
 
 use crate::consensus::{Action, Consensus, Entry, SingleVoter};
 use crate::files::Files;
 use crate::log::{Log, OpenError};
-use crate::machine::{Registry, SnapshotError, decode_proposal};
+use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
 
 /// What a client asks of the engine.
 #[derive(Debug)]
@@ -41,11 +39,7 @@ pub(crate) struct Engine<C, F> {
 impl<F: Files> Engine<SingleVoter, F> {
     /// Creates a registry that has applied `bootstrap` at slot 0.
     pub fn create(files: F, bootstrap: Bootstrap) -> Result<Self, OpenError> {
-        let proposal = Proposal {
-            version: bootstrap.cluster_version,
-            from: None,
-            commands: vec![Command::Bootstrap(Box::new(bootstrap))],
-        };
+        let proposal = founding(bootstrap);
         let mut registry = Registry::new();
         let entry = registry
             .apply(Slot(0), &proposal)

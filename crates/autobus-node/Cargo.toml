@@ -29,6 +29,8 @@ tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 # Constructors that skip admission, for tests on the registry state machine.
 autobus-registry = { path = "../autobus-registry", features = ["testing"] }
 bytes = "1.12"
+# Virtual time for the tests of waits that must not really be waited for.
+tokio = { version = "1", features = ["test-util"] }
 
 [lints]
 workspace = true

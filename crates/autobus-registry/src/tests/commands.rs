@@ -1,6 +1,8 @@
 //! Cluster, clock, node and assignment commands, and every rejection.
 
-use autobus_core::id::{ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, ShardId, Slot};
+use autobus_core::id::{
+    ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Paths, ShardId, Slot, TokenId,
+};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, ExpectedState, HaltReason, Phase, Proposal, Rejected, Settings,
     StopEvidence,
@@ -12,6 +14,7 @@ use crate::{ApplyError, SCHEMA_VERSION, SnapshotError};
 fn proposal(from: Option<Incarnation>, command: Command) -> Proposal {
     Proposal {
         version: 1,
+        id: ID,
         from,
         commands: vec![command],
     }
@@ -217,6 +220,7 @@ fn two_boots_in_one_slot_cannot_both_succeed() {
             } else {
                 vec![Proposal {
                     version: 1,
+                    id: ID,
                     from: None,
                     commands: vec![first.clone(), second],
                 }]
@@ -235,6 +239,7 @@ fn two_boots_in_one_slot_cannot_both_succeed() {
             let slot = again.registry.next_slot();
             let twice = Proposal {
                 version: 1,
+                id: ID,
                 from: None,
                 commands: vec![first.clone(), first],
             };
@@ -662,6 +667,7 @@ fn slots_apply_in_order_and_may_be_empty() {
 fn newer_schemas_are_named_and_damage_is_not_mistaken_for_one() {
     let newer = Proposal {
         version: SCHEMA_VERSION + 1,
+        id: ID,
         from: None,
         commands: Vec::new(),
     };
@@ -881,4 +887,43 @@ fn a_snapshot_of_a_newer_cluster_is_not_served() {
         Registry::from_snapshot(&rig.registry.snapshot()).err(),
         Some(SnapshotError::Unsupported { needed: 2 })
     );
+}
+
+#[test]
+fn commands_without_rules_are_refused_and_change_nothing() {
+    let mut rig = Rig::new(1, 1, 2);
+    let target = rig.incarnation(2);
+    let token = TokenId([7; 16]);
+    for command in [
+        Command::TokenCreate {
+            by: ADMIN,
+            token,
+            secret_sha256: [8; 32],
+            ttl_ms: 60_000,
+            uses: 1,
+            roles: Roles::ALL,
+        },
+        Command::Admit {
+            token,
+            key: NodeKey([9; 32]),
+            url: "https://node-3.test".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+        },
+        Command::Suspect {
+            target,
+            seq: 1,
+            failed: Paths::PROBE,
+        },
+        Command::Unsuspect { target, seq: 2 },
+        Command::Promote {
+            by: ADMIN,
+            expect: rig.view().cluster.voters.clone(),
+            nodes: vec![NodeId(2)],
+        },
+    ] {
+        // The rig checks that a rejection leaves no trace.
+        assert_eq!(rig.run(command), Err(Rejected::Invalid));
+    }
 }

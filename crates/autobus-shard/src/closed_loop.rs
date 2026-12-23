@@ -17,9 +17,11 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
 };
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, RegistryView, Settings,
+    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, ProposalId, RegistryView,
+    Settings,
 };
 use autobus_core::store::{LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -234,6 +236,10 @@ impl Rig {
     fn apply(&mut self, from: Option<Incarnation>, commands: Vec<Command>) -> Vec<Outcome> {
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: self.log.len() as u64,
+            },
             from,
             commands: commands.clone(),
         };
@@ -487,10 +493,20 @@ impl Rig {
             self.route_sequencer(out);
             return;
         }
+        // The node asks itself, as a link to itself would carry it.
+        let origin = Origin {
+            peer: PeerId {
+                node: NODE,
+                boot: Some(process.boot.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: 0,
+        };
         let mut out = Vec::new();
         process
             .replica
-            .on_request(self.store.local(), now, NODE, request, &mut out);
+            .on_request(self.store.local(), now, origin, request, &mut out);
         self.pump(out);
     }
 
@@ -512,7 +528,9 @@ impl Rig {
             }
         }
         for output in out {
-            if let replica::Output::Send { reply, .. } = output {
+            if let replica::Output::Reply { reply, .. } | replica::Output::Report { reply, .. } =
+                output
+            {
                 self.work.push_back(match reply {
                     Reply::Store { .. } | Reply::Durable { .. } => Work::ToSequencer(reply),
                     other => Work::ToCoordinator(other),
@@ -803,6 +821,11 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
             Command::StopSequencer { .. } => "StopSequencer",
             Command::Recovered { .. } => "Recovered",
             Command::ForceEnd { .. } => "ForceEnd",
+            Command::TokenCreate { .. } => "TokenCreate",
+            Command::Admit { .. } => "Admit",
+            Command::Suspect { .. } => "Suspect",
+            Command::Unsuspect { .. } => "Unsuspect",
+            Command::Promote { .. } => "Promote",
         })
         .collect()
 }

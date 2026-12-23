@@ -16,6 +16,7 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError, ReadRequest,
 };
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
@@ -67,6 +68,9 @@ const STORE_READ_BUDGET: Duration = Duration::from_secs(5);
 /// How long a boot that the registry refused or lost waits before it is
 /// asked again.
 const BOOT_RETRY: Duration = Duration::from_secs(1);
+
+/// Names the node's link to itself, which no connection ever has.
+const LOCAL_LINK: u64 = 0;
 
 /// How long a node whose store reported a failed flush waits for the store
 /// to save what it still holds before the node ends anyway.
@@ -152,7 +156,7 @@ pub struct Core<S, R, C> {
     reads: BTreeMap<ReadId, Read>,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
-    // Paces registry time by the local clock. The only voter leads.
+    // Paces registry time by the local clock, while this node leads.
     ticks: TickTimer,
     // A stop asked for before the boot was through.
     stop_requested: bool,
@@ -161,6 +165,9 @@ pub struct Core<S, R, C> {
     // The store failed a flush. The node is closing its store to save what
     // it still holds, until this time at the latest, and then halts.
     failing: Option<MonoTime>,
+    // Whether this node's voter is the one that proposes for all. A
+    // registry with one voter never says: that voter leads.
+    leads: bool,
     full: bool,
     // Whether this start is the first the store has seen.
     first_boot: bool,
@@ -222,6 +229,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             down: None,
             shutdown: None,
             failing: None,
+            leads: true,
             full,
             first_boot,
             saved_commits,
@@ -286,7 +294,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if self.is_over() {
             return None;
         }
-        let tick = (self.status == Status::Running).then(|| self.ticks.deadline(true));
+        let tick = (self.status == Status::Running).then(|| self.ticks.deadline(self.leads));
         let machines = self.process.iter().flat_map(|process| {
             process
                 .sequencers
@@ -545,16 +553,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if self.is_over() {
             return;
         }
+        // The grace covers the whole attempt. Once it has run out the
+        // store is asked nothing more, not even a close it would now
+        // accept: a failed node ends on time.
+        if self.now >= until {
+            self.halt(HaltReason::Storage);
+            return;
+        }
         if self.shutdown.is_some() {
-            if self.now >= until {
-                self.halt(HaltReason::Storage);
-            }
             return;
         }
         match self.store.submit(StoreOp::Shutdown, self.now) {
             Ok(Started::Pending(ticket)) => self.shutdown = Some(ticket),
             // Reads still hold the store. Asked again on the next call.
-            Err(StoreError::Busy) if self.now < until => {}
+            Err(StoreError::Busy) => {}
             // Closed at once, or not at all: either way the node is done.
             _ => self.halt(HaltReason::Storage),
         }
@@ -688,6 +700,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.halt(reason);
                 self.process = None;
             }
+            RegistryEvent::Leads(leads) => {
+                self.leads = leads;
+                if let Some(process) = &mut self.process {
+                    process.coordinator.set_leads(leads);
+                }
+            }
+            // No link to another node exists here, so nobody can be asked.
+            // That proves nothing about the node, and says so.
+            RegistryEvent::ProbeNode { probe, .. } => self.registry.probed(probe, None),
             // A proposal is conditional at the registry. Its outcome shows
             // in the next view, and the machines make it again if not.
             RegistryEvent::Completed { .. }
@@ -711,7 +732,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let mut coordinator = Coordinator::new(boot, Arc::clone(&self.view));
         // Every voter may act for a shard with no current epoch. With one
         // voter that is this node.
-        coordinator.set_leads(true);
+        coordinator.set_leads(self.leads);
         self.process = Some(Process {
             boot,
             replica: Replica::new(boot, Arc::clone(&self.view)),
@@ -866,10 +887,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.route_sequencer(out);
             return;
         }
+        // The node asks itself, as a link to itself would carry it.
+        let origin = Origin {
+            peer: PeerId {
+                node,
+                boot: Some(process.boot.boot_slot),
+            },
+            class: request.class(),
+            dialed: false,
+            link: LOCAL_LINK,
+        };
         let mut out = Vec::new();
         process
             .replica
-            .on_request(&mut self.store, now, node, request, &mut out);
+            .on_request(&mut self.store, now, origin, request, &mut out);
         self.route_replica(out);
     }
 
@@ -967,13 +998,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn route_replica(&mut self, out: Vec<replica::Output>) {
         for output in out {
             match output {
-                replica::Output::Send { to, reply } if to == self.config.node => {
+                replica::Output::Reply { origin, reply } if origin.link == LOCAL_LINK => {
                     self.work.push_back(match reply {
-                        Reply::Store { .. } | Reply::Durable { .. } => Work::ToSequencer(reply),
+                        Reply::Store { .. } => Work::ToSequencer(reply),
                         other => Work::ToCoordinator(other),
                     });
                 }
-                replica::Output::Send { .. } | replica::Output::CatchUp { .. } => {}
+                replica::Output::Report { to, reply } if to == self.config.node => {
+                    self.work.push_back(Work::ToSequencer(reply));
+                }
+                replica::Output::Reply { .. }
+                | replica::Output::Report { .. }
+                | replica::Output::CatchUp { .. } => {}
             }
         }
     }
@@ -1009,7 +1045,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // applied. A tick that was lost is proposed again after a pause,
         // so the clock cannot stop on one refused submission.
         if self.status == Status::Running
-            && let Some(tick) = self.ticks.poll(now, true)
+            && let Some(tick) = self.ticks.poll(now, self.leads)
         {
             self.work.push_back(Work::Propose(vec![tick]));
         }

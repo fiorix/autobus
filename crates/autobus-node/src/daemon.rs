@@ -41,6 +41,8 @@ const FIRST_NODE: NodeId = NodeId(1);
 const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
 /// How long the client edge is given to end after it is told to.
 const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a failed node waits for its store and registry to close.
+const TEARDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Why a node could not be created or run.
 #[derive(Debug)]
@@ -147,6 +149,37 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
+// Where the admin key will be written, checked as far as it can be before
+// anything exists: the directory is there, and the name is free. A link
+// counts as taken even when it points nowhere, because the file is made
+// with `create_new`, which refuses it.
+fn key_place(path: &Path) -> Result<PathBuf, Error> {
+    let path = std::path::absolute(path).map_err(|error| failed("resolve", path, error))?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Error::usage(format!(
+            "{} names no file for the admin key",
+            path.display()
+        )));
+    };
+    let parent = match parent.canonicalize() {
+        Ok(real) if real.is_dir() => real,
+        _ => {
+            return Err(Error::usage(format!(
+                "{} is not an existing directory: the admin key needs one to be written into",
+                parent.display()
+            )));
+        }
+    };
+    let place = parent.join(name);
+    if fs::symlink_metadata(&place).is_ok() {
+        return Err(Error::usage(format!(
+            "{} exists: the admin key is never written over a file",
+            place.display()
+        )));
+    }
+    Ok(place)
+}
+
 // Where `path` really is: links and parent components are followed as far
 // as the path exists, so that two spellings of one place compare equal.
 // What does not exist yet is taken as written below the last directory
@@ -233,20 +266,16 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
             "a zone is between 1 and {MAX_ZONE} bytes"
         )));
     }
-    let key_out = resolved(&options.admin_key_out)?;
-    if key_out.exists() {
-        return Err(Error::usage(format!(
-            "{} exists: the admin key is never written over a file",
-            key_out.display()
-        )));
-    }
+    let key_out = key_place(&options.admin_key_out)?;
     // The store owns every name in its directories, some of them only
-    // created later.
+    // created later. And a key file where a directory of the node is to
+    // be would keep that directory from being made.
     let owned = [Some(data), options.meta.as_ref()];
     for dir in owned.into_iter().flatten() {
-        if key_out.starts_with(resolved(dir)?) {
+        let dir_place = resolved(dir)?;
+        if key_out.starts_with(&dir_place) || dir_place.starts_with(&key_out) {
             return Err(Error::usage(format!(
-                "{} is inside {}: the admin key belongs outside the node's directories",
+                "{} and {} overlap: the admin key belongs outside the node's directories",
                 key_out.display(),
                 dir.display()
             )));
@@ -603,13 +632,38 @@ pub async fn run(
     };
     let status = core.status();
     // The store and the registry close before the locks are released.
-    drop(core);
-    drop(lock);
+    let close = move || {
+        drop(core);
+        drop(lock);
+    };
+    if status == Status::Stopped {
+        close();
+    } else if !closed_within(TEARDOWN_WAIT, close).await {
+        // The locks stay with the teardown that is still running. They
+        // go when it ends or when the process does, never before the
+        // store is through.
+        return Err(Error::new(format!(
+            "the node ended as {status:?} and its store did not close"
+        )));
+    }
     match (status, edge_failure) {
         (Status::Stopped, None) => Ok(()),
         (Status::Stopped, Some(failure)) => Err(Error::new(failure)),
         (other, _) => Err(Error::new(format!("the node ended as {other:?}"))),
     }
+}
+
+// Runs `close` on a thread of its own and waits for it at most `wait`.
+// Closing a store joins its workers, and a device that stopped answering
+// can keep one for ever. A node that already failed does not hang on
+// that as well. A close that is still running keeps whatever it owns.
+async fn closed_within(wait: Duration, close: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        close();
+        let _ = done.send(());
+    });
+    matches!(tokio::time::timeout(wait, finished).await, Ok(Ok(())))
 }
 
 /// What a running node tells whoever started it.
@@ -631,6 +685,24 @@ enum Ended<C, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_close_that_ends_is_waited_for() {
+        assert!(closed_within(TEARDOWN_WAIT, || {}).await);
+    }
+
+    // Time is virtual here, so the wait runs out without a real second
+    // passing. It only suits a close that never ends: virtual time also
+    // runs ahead of a thread that is about to finish.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_that_never_ends_is_waited_for_only_so_long() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let stuck = move || {
+            let _ = held.recv();
+        };
+        assert!(!closed_within(TEARDOWN_WAIT, stuck).await);
+        drop(release);
+    }
 
     #[test]
     fn client_addresses_carry_a_port() {

@@ -19,8 +19,8 @@ use autobus_core::id::{
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, CommitReport, DurableReport, EpochView, FenceReceipt, Outcome,
-    Proposal, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer, Settings, ShardView,
-    StopEvidence, TailReport,
+    Proposal, ProposalId, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer, Settings,
+    ShardView, StopEvidence, TailReport,
 };
 
 use crate::{Entry, Registry, TestNode, decode_proposal};
@@ -28,6 +28,11 @@ use crate::{Entry, Registry, TestNode, decode_proposal};
 pub(crate) const GENERATION: GenerationId = GenerationId([0x11; 16]);
 pub(crate) const ADMIN: ClientKey = ClientKey([0xad; 32]);
 const S0: ShardId = ShardId(0);
+/// Apply never looks at the name of a proposal, so these tests share one.
+pub(crate) const ID: ProposalId = ProposalId {
+    process: [0x1d; 16],
+    seq: 1,
+};
 
 pub(crate) fn offset(value: u64) -> Offset {
     Offset::new(value).expect("offset in range")
@@ -117,6 +122,7 @@ impl Rig {
         let before = self.state_bytes();
         let payload = Proposal {
             version: 1,
+            id: ID,
             from,
             commands,
         }
@@ -345,6 +351,7 @@ impl Rig {
             }
             let proposal = Proposal {
                 version: 1,
+                id: ID,
                 from: Some(self.incarnation(1)),
                 commands: vec![command.clone()],
             };

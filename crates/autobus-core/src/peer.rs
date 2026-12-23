@@ -17,8 +17,7 @@ use crate::{codec_enum, codec_struct};
 /// The largest WebSocket message a link carries, in bytes.
 pub const FRAME_BYTES: usize = 1 << 20;
 
-/// Room kept in every frame for the transport's own header and for the
-/// tags that wrap a payload.
+/// Room kept in every frame for the transport's own header.
 pub const ENVELOPE_RESERVE: usize = 1024;
 
 /// The largest encoded [`PeerMessage`] that travels in one frame. A control
@@ -26,10 +25,22 @@ pub const ENVELOPE_RESERVE: usize = 1024;
 /// or recovery coordination ever waits for the rest of itself.
 pub const MAX_UNCHUNKED: usize = FRAME_BYTES - ENVELOPE_RESERVE;
 
+/// The largest frame of the consensus protocol: what is left of
+/// [`MAX_UNCHUNKED`] once the frame is wrapped as a [`PeerMessage`], which
+/// costs two tags and a length. Consensus is configured with this limit,
+/// so every frame it produces crosses a control link whole.
+pub const MAX_CONSENSUS_FRAME: usize = MAX_UNCHUNKED - 6;
+
 /// The largest encoded [`PeerMessage`] on a data or bulk link. The
 /// transport splits it into frames and bounds what it reassembles. It
 /// holds one record of the largest client message with its framing.
 pub const MAX_CHUNKED: usize = 4 << 20;
+
+/// What a [`Store`](crate::wire::Store) request costs on a link beside its
+/// records: the two tags that wrap it, the member, the slot, the commit
+/// and the record count. A sequencer adds the encoded size of each record
+/// to this and keeps the sum within [`MAX_CHUNKED`].
+pub const STORE_ENVELOPE: usize = 110;
 
 /// The class of a link. Each class has its own connection and its own
 /// send queue, so that one kind of traffic cannot hold up another.
@@ -160,10 +171,22 @@ codec_enum!(PeerMessage {
 
 impl PeerMessage {
     /// Whether a process without a boot may send this. Until its boot is
-    /// applied a process follows the registry and takes part in
-    /// consensus, and nothing else.
+    /// applied a process follows the registry, takes part in consensus,
+    /// reads snapshots and hands a voter its own boot, and nothing else.
+    /// It is no incarnation, so it reports no health; and what a proposal
+    /// it relays may hold is for the voter that takes it to check.
     pub fn allowed_before_boot(&self) -> bool {
-        matches!(self, Self::Registry(_))
+        matches!(
+            self,
+            Self::Registry(
+                RegistryMessage::Consensus(_)
+                    | RegistryMessage::Relay { .. }
+                    | RegistryMessage::Relayed { .. }
+                    | RegistryMessage::SnapshotRead { .. }
+                    | RegistryMessage::SnapshotPart { .. }
+                    | RegistryMessage::SnapshotGone { .. }
+            )
+        )
     }
 }
 
@@ -232,7 +255,7 @@ mod tests {
                 },
                 through: Offset::new(9).expect("an offset"),
             }),
-            PeerMessage::Registry(RegistryMessage::SnapshotGone),
+            PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 4 }),
             PeerMessage::Forward(forward()),
             PeerMessage::Forwarded(Forwarded {
                 id: 7,
@@ -280,7 +303,19 @@ mod tests {
 
     #[test]
     fn only_registry_traffic_precedes_a_boot() {
-        assert!(PeerMessage::Registry(RegistryMessage::SnapshotGone).allowed_before_boot());
+        let gone = RegistryMessage::SnapshotGone { read: 4 };
+        assert!(PeerMessage::Registry(gone).allowed_before_boot());
+        let frame = RegistryMessage::Consensus(Bytes::from_static(b"opaque"));
+        assert!(PeerMessage::Registry(frame).allowed_before_boot());
+        // Health is the word of an incarnation, which such a process is
+        // not.
+        let health = crate::wire::Health {
+            from: incarnation(2, 6),
+            round: 1,
+            applied: Slot(9),
+            digests: Vec::new(),
+        };
+        assert!(!PeerMessage::Registry(RegistryMessage::Heartbeat(health)).allowed_before_boot());
         assert!(!PeerMessage::Forward(forward()).allowed_before_boot());
         let peer = PeerId {
             node: NodeId(2),
@@ -292,6 +327,53 @@ mod tests {
             boot: Some(Slot(6)),
         };
         assert_eq!(booted.incarnation(generation()), Some(incarnation(2, 6)));
+    }
+
+    #[test]
+    fn the_largest_consensus_frame_fills_a_control_message_exactly() {
+        let wrapped = |len: usize| {
+            PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![0; len])))
+                .to_bytes()
+                .len()
+        };
+        assert_eq!(wrapped(MAX_CONSENSUS_FRAME), MAX_UNCHUNKED);
+        assert!(wrapped(MAX_CONSENSUS_FRAME + 1) > LinkClass::Control.max_message());
+    }
+
+    #[test]
+    fn a_store_costs_its_envelope_and_its_records() {
+        let key = EpochKey {
+            generation: generation(),
+            shard: ShardId(3),
+            epoch: Epoch::new(2).expect("an epoch"),
+        };
+        let store = |records| {
+            PeerMessage::Request(Request::Store(crate::wire::Store {
+                member: Member {
+                    key,
+                    sequencer: incarnation(1, 5),
+                    replica: incarnation(2, 6),
+                },
+                required_slot: Slot(8),
+                committed: Offset::ZERO,
+                records,
+            }))
+        };
+        assert_eq!(store(Vec::new()).to_bytes().len(), STORE_ENVELOPE);
+        let record = crate::record::Record::new(crate::record::RecordFields {
+            position: Position::new(generation(), key.epoch, Offset::new(1).expect("an offset"))
+                .expect("a record position"),
+            queue: QueueName::new("orders").expect("a queue name"),
+            timestamp_ms: 1,
+            msg_id: Some(Bytes::from_static(b"m-1")),
+            headers: Bytes::from_static(b"K: v\r\n"),
+            payload: Bytes::from_static(b"payload"),
+        });
+        let len = record.encoded_len();
+        assert_eq!(
+            store(vec![record.clone(), record]).to_bytes().len(),
+            STORE_ENVELOPE + 2 * len
+        );
     }
 
     #[test]
