@@ -968,7 +968,9 @@ pub enum Rejected {
         /// The voters now.
         voters: Vec<ReplicaId>,
     },
-    /// A node to promote is not up.
+    /// A node the command depends on is not up: one to promote, or the
+    /// node that proposes an admission, which has to be active and up
+    /// itself.
     NotReady {
         /// The node.
         node: NodeId,
@@ -1395,7 +1397,9 @@ pub enum SubmitError {
 /// What a [`RegistryClient`] reports, in order.
 #[derive(Clone, Debug)]
 pub enum RegistryEvent {
-    /// One or more slots applied.
+    /// One or more slots applied. What the view shows is durable in
+    /// this node's registry: after a restart the registry shows no less,
+    /// so a consumer may record that it relied on a slot it was shown.
     Applied {
         /// The state afterwards.
         view: Arc<RegistryView>,
