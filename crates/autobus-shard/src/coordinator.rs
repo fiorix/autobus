@@ -261,6 +261,16 @@ impl Coordinator {
                     recovery.phase = Some(epoch.phase);
                     recovery.proposed = None;
                 }
+                // The note of a proposal only holds back its repeat for a
+                // while. Past that it says nothing, and keeping it would
+                // leave a deadline that is due for ever once the command
+                // no longer applies.
+                if recovery
+                    .proposed
+                    .is_some_and(|(at, ..)| now.saturating_since(at) >= PROPOSE_AGAIN)
+                {
+                    recovery.proposed = None;
+                }
                 match epoch.phase {
                     Phase::Closing | Phase::Fenced => self.seal(now, epoch, &mut recovery, out),
                     Phase::Decided => self.repair(now, epoch, &mut recovery, out),
@@ -318,7 +328,9 @@ impl Coordinator {
         let any_clean = tails.iter().any(|tail| tail.clean);
         let any_dirty = tails.iter().any(|tail| !tail.clean);
         let command = if all_answered && !any_dirty {
-            // Every member is clean: the handoff completes in one step.
+            // Every member is clean: the handoff completes in one step, and
+            // there is nobody left to wait for.
+            recovery.waited = true;
             Command::SealClean {
                 key: epoch.key,
                 answers,
@@ -1079,5 +1091,70 @@ mod tests {
         assert_eq!(seals(&out), [(1, 9), (3, 9)]);
         // Nothing but the next round of asking is due.
         assert_eq!(coordinator.next_deadline(), Some(at(10_500)));
+    }
+
+    // After a timeout nothing may stay due: a deadline at or before `now`
+    // would have the host call straight back.
+    fn nothing_stays_due(coordinator: &Coordinator, now: MonoTime) {
+        let next = coordinator.next_deadline();
+        assert!(next.is_none_or(|due| due > now), "{next:?} at {now:?}");
+    }
+
+    #[test]
+    fn the_wait_for_clean_answers_ends_when_every_member_answered_clean() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        for node in 1..=3 {
+            coordinator.on_reply(
+                at(9 + node),
+                Reply::Sealed(answer(node, true, 100)),
+                &mut out,
+            );
+        }
+        assert_eq!(proposals(&out).len(), 1);
+        // The registry is slow to apply it. The wait that started with the
+        // first answer runs out meanwhile and must not stay due.
+        out.clear();
+        coordinator.on_timeout(at(510), &mut out);
+        assert!(proposals(&out).is_empty());
+        nothing_stays_due(&coordinator, at(510));
+        // The proposal is repeated after its pause, which is timed anew.
+        coordinator.on_timeout(at(1_012), &mut out);
+        assert_eq!(proposals(&out).len(), 1);
+        assert_eq!(coordinator.next_deadline(), Some(at(2_012)));
+    }
+
+    #[test]
+    fn a_stop_that_was_applied_leaves_no_deadline_behind() {
+        let loss = LossRange::unknown_tail(offset(41)).expect("tail");
+        let view = handoff(1, Phase::Decided, 23, decided(40, vec![loss], 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let stop = Stop {
+            key: key(0, 1),
+            sequencer: old_sequencer(),
+            required_slot: Slot(9),
+        };
+        coordinator.on_reply(at(1), exited(me(), &stop).expect("earlier boot"), &mut out);
+        assert!(matches!(
+            &proposals(&out)[..],
+            [commands] if matches!(&commands[..], [Command::StopSequencer { .. }])
+        ));
+        // The stop is applied. The epoch stays decided: its copies are
+        // still being verified.
+        let stopped = handoff(1, Phase::Decided, 24, |epoch| {
+            decided(40, vec![loss], 38)(epoch);
+            epoch.stopped = true;
+        });
+        out.clear();
+        coordinator.on_view(at(2), stopped, &mut out);
+        coordinator.on_timeout(at(1_001), &mut out);
+        assert!(proposals(&out).is_empty());
+        nothing_stays_due(&coordinator, at(1_001));
+        coordinator.on_timeout(at(60_000), &mut out);
+        nothing_stays_due(&coordinator, at(60_000));
     }
 }

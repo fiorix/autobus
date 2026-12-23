@@ -267,7 +267,9 @@ impl World {
         loop {
             match reader.step(shard, committed, MonoTime::ZERO) {
                 Step::Read(op) => match store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO) {
-                    Ok(Started::Ready(StoreReply::Page(page))) => reader.on_page(&op, page),
+                    Ok(Started::Ready(StoreReply::Page(page))) => {
+                        reader.on_page(shard, committed, &op, page);
+                    }
                     Ok(other) => panic!("unexpected {other:?}"),
                     Err(error) => reader.on_error(error),
                 },

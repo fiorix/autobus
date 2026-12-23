@@ -199,11 +199,22 @@ impl Replica {
         }
         // The slot recorded with the open marker is what a restart must
         // apply before it serves. A request that names less than the gate
-        // of its own epoch would record too little.
-        let gate = shard
+        // of its own epoch would record too little. The gate is the later
+        // of the epoch's creation and every earlier decision, and it holds
+        // for an epoch that has since been superseded as well: the shard's
+        // own gate speaks only for the current one.
+        let decided_before = shard
+            .epochs
+            .iter()
+            .take_while(|other| other.key != member.key)
+            .filter_map(|other| other.decision.as_ref())
+            .map(|decision| decision.decided_at);
+        let current_gate = shard
             .store_gate
-            .filter(|_| shard.current == Some(member.key))
-            .map_or(epoch.created, |gate| gate.max(epoch.created));
+            .filter(|_| shard.current == Some(member.key));
+        let gate = decided_before
+            .chain(current_gate)
+            .fold(epoch.created, Slot::max);
         if request.required_slot < gate {
             return Err(StoreAnswer::Refused(Refusal::Invalid));
         }
@@ -976,5 +987,50 @@ mod tests {
         assert_eq!(answers(&out), [StoreAnswer::Refused(Refusal::Invalid)]);
         assert_eq!(store.pending(), 0, "nothing reached the store");
         assert_eq!(store.marker(key(0, 1)), Marker::Empty);
+    }
+
+    #[test]
+    fn a_superseded_epoch_keeps_the_gate_of_the_decisions_before_it() {
+        // Epoch 2 was created at slot 9 and became writable when the end
+        // of epoch 1 was fixed at slot 12. It was superseded at 14, and
+        // this member has not fenced it yet.
+        let sequencer = incarnation(SEQUENCER, 5);
+        let replicas = [incarnation(2, 6)];
+        let mut first = epoch_view(1, sequencer, &replicas, 8, Phase::Decided);
+        first.decision = Some(Decision {
+            decided_at: Slot(12),
+            version: 0,
+            end: offset(3),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: 0,
+        });
+        let mut second = epoch_view(2, sequencer, &replicas, 9, Phase::Closing);
+        second.superseded = Some(Slot(14));
+        let third = epoch_view(3, sequencer, &replicas, 14, Phase::Open);
+        let (mut replica, mut store) = booted(6, view(14, vec![first, second, third]));
+        let mut out = Vec::new();
+        // A store that requires only the creation would have the open
+        // marker record a slot from before the epoch could be written.
+        replica.on_request(
+            &mut store,
+            MonoTime::ZERO,
+            NodeId(SEQUENCER),
+            store_request(2, 9, 1..=1),
+            &mut out,
+        );
+        assert_eq!(answers(&out), [StoreAnswer::Refused(Refusal::Invalid)]);
+        assert_eq!(store.marker(key(0, 2)), Marker::Empty);
+        // One that requires the decision is taken.
+        out.clear();
+        replica.on_request(
+            &mut store,
+            MonoTime::ZERO,
+            NodeId(SEQUENCER),
+            store_request(2, 12, 1..=1),
+            &mut out,
+        );
+        pump(&mut replica, &mut store, &mut out);
+        assert_eq!(answers(&out), [StoreAnswer::Stored { tail: offset(1) }]);
     }
 }
