@@ -148,13 +148,15 @@ fn first_open_is_synced_before_ack_and_quiescence_orders_a_racing_append() {
     assert!(s.step(Worker::Flusher));
     assert!(s.step(Worker::Flusher));
     assert_eq!(s.poll(), None);
+    assert!(s.step(Worker::Flusher));
     assert!(matches!(
-        drive(&mut s).as_slice(),
-        [StoreEvent::Complete {
+        s.poll(),
+        Some(StoreEvent::Complete {
             result: Ok(StoreReply::Stored { .. }),
             ..
-        }]
+        })
     ));
+    assert_eq!(s.poll(), None);
     assert_eq!(
         s.submit(append(2, 2), NOW),
         Ok(Started::Ready(StoreReply::Stored { tail: off(2) }))
@@ -474,7 +476,7 @@ fn invalid_header_length_and_crc_do_not_truncate_the_next_block() {
 
 #[test]
 fn checkpoint_rotation_survives_each_io_boundary() {
-    for stop in 0..=16 {
+    for stop in 0..=12 {
         let d = Memory::default();
         let mut cfg = config();
         cfg.checkpoint_bytes = 1;
@@ -567,6 +569,41 @@ mod ext4 {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+
+    #[test]
+    fn ext4_requires_an_explicit_safe_data_mode_for_the_right_device() {
+        use std::os::unix::fs::symlink;
+        let dir = Scratch::new();
+        let sys = dir.0.join("block");
+        let proc = dir.0.join("ext4");
+        let options = proc.join("dm-3/options");
+        fs::create_dir(&sys).unwrap();
+        fs::create_dir_all(proc.join("dm-3")).unwrap();
+        let check = || crate::linux::check_ext4(libc::makedev(253, 3), &sys, &proc);
+        let err = check().unwrap_err().to_string();
+        assert!(err.contains("block/253:3"));
+        symlink("../../devices/virtual/block/dm-3", sys.join("253:3")).unwrap();
+        let err = check().unwrap_err().to_string();
+        assert!(err.contains("253:3") && err.contains("dm-3/options"));
+        for mode in ["ordered", "journal"] {
+            fs::write(&options, format!("rw\ndata={mode}\ncommit=30\n")).unwrap();
+            check().unwrap();
+        }
+        for bad in [
+            "rw\ncommit=30\n",
+            "data=writeback",
+            "data=orderedX",
+            "data=ordered\ndata=writeback\n",
+        ] {
+            fs::write(&options, bad).unwrap();
+            let err = check().unwrap_err().to_string();
+            assert!(err.contains("253:3") && err.contains("dm-3/options"));
+            if bad == "data=writeback" {
+                assert!(err.contains(bad));
+            }
+        }
+    }
+
     struct Signal(thread::Thread);
     impl Wake for Signal {
         fn wake(self: Arc<Self>) {
@@ -757,6 +794,9 @@ mod ext4 {
         assert_eq!(meta.blocks() * 512, meta.len());
         drop(s);
         drop(lock);
+        let head = data.join("meta.head");
+        assert!(!head.try_exists().unwrap());
+        fs::write(&head, b"obsolete").unwrap();
         let lock = StoreLock::open(data, None, false).unwrap();
         let mut s = lock.start(NodeId(1), id, cfg, waker()).unwrap();
         assert!(s.startup().clean_shutdown);
@@ -769,6 +809,7 @@ mod ext4 {
         assert_eq!(r.tail, off(3));
         assert_eq!(wait(&mut s, StoreOp::Read(read(3))), expected);
         wait(&mut s, StoreOp::Shutdown);
+        assert_eq!(fs::read(head).unwrap(), b"obsolete");
     }
 }
 
@@ -1199,21 +1240,30 @@ fn index_errors_cannot_fail_a_flush_or_clean_shutdown() {
 }
 
 #[test]
-fn only_an_unconfirmed_zero_padded_journal_tail_is_torn() {
+fn only_short_journal_tails_are_torn() {
     use crate::io::Backend;
     const LOG: &str = "meta.journal";
     for at in [0, 4, 20, 27, 35, 60] {
-        let d = Memory::default();
-        let mut s = running(&d);
-        let before = d.bytes(LOG).unwrap();
-        d.inject(Fault::MetaZeros(at));
-        assert_eq!(call(&mut s, append(1, 1)), Err(StoreError::Io));
-        drop(s);
-        d.crash();
-        assert!(d.bytes(LOG).unwrap().len() > before.len() + at);
-        let s = d.open(config()).unwrap();
-        assert!(s.startup().epochs.is_empty());
-        assert_eq!(d.bytes(LOG).unwrap(), before);
+        for fault in [Fault::MetaTear(at), Fault::MetaZeros(at)] {
+            let d = Memory::default();
+            let mut s = running(&d);
+            let before = d.bytes(LOG).unwrap();
+            d.inject(fault);
+            assert_eq!(call(&mut s, append(1, 1)), Err(StoreError::Io));
+            drop(s);
+            d.crash();
+            let after = d.bytes(LOG).unwrap();
+            if fault == Fault::MetaTear(at) {
+                assert_eq!(after.len(), before.len() + at);
+                let s = d.open(config()).unwrap();
+                assert!(s.startup().epochs.is_empty());
+                assert_eq!(d.bytes(LOG).unwrap(), before);
+            } else {
+                assert!(after.len() > before.len() + at);
+                assert!(d.open(config()).err().unwrap().to_string().contains(LOG));
+                assert_eq!(d.bytes(LOG).unwrap(), after);
+            }
+        }
     }
     let d = Memory::default();
     let mut s = running(&d);
@@ -1458,7 +1508,12 @@ fn crash_at_every_flush_seal_and_shutdown_boundary() {
 fn verify_waits_for_its_journal_sync_and_halt_spares_sealed_epochs() {
     for fault in [Fault::MetaSync, Fault::MetaTear(5), Fault::DirectorySync] {
         let d = Memory::default();
-        let mut s = running(&d);
+        let mut cfg = config();
+        if fault == Fault::DirectorySync {
+            cfg.checkpoint_bytes = 1;
+        }
+        let mut s = d.open(cfg).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
         call(&mut s, append(1, 2)).unwrap();
         assert!(report(&mut s).clean);
         d.inject(fault);
@@ -1730,7 +1785,7 @@ fn errors_name_the_bad_limit_and_metadata_file() {
             .to_string()
             .contains("cold_slots")
     );
-    for name in ["meta.checkpoint", "meta.journal", "meta.head"] {
+    for name in ["meta.checkpoint", "meta.journal"] {
         let d = Memory::default();
         let cfg = Config {
             checkpoint_bytes: 1,
@@ -1757,6 +1812,24 @@ fn aligned_slices_fit_their_allocation() {
 }
 
 #[test]
+fn recovery_persists_a_complete_frame_left_in_cache_after_a_failed_sync() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 1)).unwrap();
+    d.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, fence()), Err(StoreError::Io));
+    drop(s);
+    d.inject(Fault::MetaSync);
+    assert!(d.open(config()).is_err());
+    let s = d.open(config()).unwrap();
+    assert!(s.startup().epochs[0].fenced);
+    drop(s);
+    d.crash();
+    let s = d.open(config()).unwrap();
+    assert!(s.startup().epochs[0].fenced);
+}
+
+#[test]
 fn rescan_cannot_advertise_a_new_prefix_before_its_sync() {
     let d = Memory::default();
     let mut s = running(&d);
@@ -1765,8 +1838,10 @@ fn rescan_cannot_advertise_a_new_prefix_before_its_sync() {
     assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
     drop(s);
     d.crash();
+    let device = crate::io::Device(std::sync::Arc::new(d.clone()));
+    let mut journal = journal::Journal::recover(&device, config().checkpoint_bytes).unwrap();
     d.inject(Fault::MetaSync);
-    assert!(d.open(config()).is_err());
+    assert!(partition::recover(&device, config(), &mut journal).is_err());
     d.crash();
     let s = d.open(config()).unwrap();
     assert_eq!(s.startup().epochs[0].durable, off(2));

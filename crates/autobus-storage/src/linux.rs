@@ -249,7 +249,7 @@ impl Drop for Linux {
     }
 }
 
-fn statfs(path: &Path) -> io::Result<libc::statfs> {
+fn statfs(path: &Path) -> io::Result<(File, libc::statfs)> {
     let f = File::open(path).at("open directory", path)?;
     let mut stats = MaybeUninit::uninit();
     // SAFETY: f stays open and the kernel initializes the entire statfs on success.
@@ -257,7 +257,33 @@ fn statfs(path: &Path) -> io::Result<libc::statfs> {
         return Err(Error::last_os_error()).at("fstatfs", path);
     }
     // SAFETY: fstatfs succeeded.
-    Ok(unsafe { stats.assume_init() })
+    Ok((f, unsafe { stats.assume_init() }))
+}
+
+// Mountinfo can omit data= when the mode matches the superblock default,
+// which can itself be writeback. Per-device options include the default.
+pub(super) fn check_ext4(dev: libc::dev_t, sys_block: &Path, proc_ext4: &Path) -> io::Result<()> {
+    let device = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let link = sys_block.join(&device);
+    let target = fs::read_link(&link).at("read device link", &link)?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| invalid(format!("missing device name in {}", link.display())))?;
+    let path = proc_ext4.join(name).join("options");
+    let options = fs::read(&path).at(&format!("read device {device} options from"), &path)?;
+    let mut modes = options
+        .split(|&b| b == b'\n')
+        .filter(|line| line.starts_with(b"data="));
+    let reason = match (modes.next(), modes.next()) {
+        (Some(b"data=ordered" | b"data=journal"), None) => return Ok(()),
+        (Some(b"data=writeback"), None) => "unsafe data=writeback",
+        (None, _) => "missing data mode",
+        (Some(_), _) => "unknown or ambiguous data mode",
+    };
+    Err(invalid(format!(
+        "{reason} for device {device} in {}",
+        path.display()
+    )))
 }
 
 fn alignment(file: &File) -> io::Result<usize> {
@@ -293,13 +319,20 @@ fn alignment(file: &File) -> io::Result<usize> {
 impl Directories for Linux {
     type Guard = File;
     fn detect_fs(path: &Path) -> io::Result<bool> {
-        Ok(!matches!(
-            statfs(path)?.f_type,
+        let (dir, stats) = statfs(path)?;
+        match stats.f_type {
+            libc::EXT4_SUPER_MAGIC => {
+                let dev = dir.metadata().at("read device of", path)?.dev();
+                check_ext4(dev, Path::new("/sys/dev/block"), Path::new("/proc/fs/ext4"))
+                    .at("check ext4 data mode for", path)?;
+                Ok(true)
+            }
             libc::TMPFS_MAGIC
-                | libc::OVERLAYFS_SUPER_MAGIC
-                | libc::NFS_SUPER_MAGIC
-                | libc::FUSE_SUPER_MAGIC
-        ))
+            | libc::OVERLAYFS_SUPER_MAGIC
+            | libc::NFS_SUPER_MAGIC
+            | libc::FUSE_SUPER_MAGIC => Ok(false),
+            _ => Ok(true),
+        }
     }
     fn lock_dir(dir: &Path) -> io::Result<File> {
         let path = dir.join("lock");
@@ -523,7 +556,7 @@ impl Backend for Linux {
     }
     fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
         let space = |path: &Path| -> io::Result<(u64, u64)> {
-            let s = statfs(path)?;
+            let (_, s) = statfs(path)?;
             Ok((
                 s.f_blocks.saturating_mul(s.f_bsize as u64),
                 s.f_bavail.saturating_mul(s.f_bsize as u64),
