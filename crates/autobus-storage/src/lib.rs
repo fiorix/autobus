@@ -19,8 +19,13 @@
 //! reconstructed the unavailable ranges. Stop serving on
 //! [`autobus_core::store::StoreEvent::Halted`]. This is the last event,
 //! even when reads are in flight. [`Store::is_halted`] stays true.
-//! Keep meta.head with meta.journal and meta.checkpoint. It names the
-//! confirmed sequence.
+//!
+//! Recovery discards a short final journal frame. It cannot distinguish
+//! truncation of a synced tail from an interrupted append. A complete
+//! invalid frame prevents startup. Legacy meta.head files stay unused.
+//! For each store directory on ext4, Linux must report data=ordered or
+//! data=journal. The unsafe filesystem override skips these checks and
+//! is intended only for development and tests.
 
 #![warn(missing_docs)]
 
