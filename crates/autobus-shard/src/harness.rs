@@ -2,7 +2,8 @@
 //! store, with registry transitions applied by hand.
 //!
 //! Each machine is tested on its own elsewhere. These tests check that what
-//! one sends is what another accepts, through a handoff end to end.
+//! one sends is what another accepts, through a handoff end to end. An
+//! oracle watches every publish, store, registry state and read on the way.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use bytes::Bytes;
 
 use crate::coordinator::{self, Coordinator};
 use crate::model::{ModelStore, epoch_view, incarnation, key, offset, queue, view};
+use crate::oracle::Oracle;
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
 use crate::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
@@ -43,6 +45,16 @@ struct World {
     acks: Vec<(Token, Outcome)>,
     proposals: Vec<Vec<Command>>,
     now: MonoTime,
+    // The registry state last applied.
+    view: Arc<RegistryView>,
+    oracle: Oracle,
+}
+
+// The oracle's verdict ends the test.
+fn hold(verdict: Result<(), String>) {
+    if let Err(violation) = verdict {
+        panic!("oracle: {violation}");
+    }
 }
 
 fn boot(store: &mut ModelStore, boot: Incarnation) {
@@ -67,11 +79,13 @@ impl World {
         Self {
             nodes,
             sequencer: None,
-            coordinator: Coordinator::new(home, view),
+            coordinator: Coordinator::new(home, Arc::clone(&view)),
             home,
             acks: Vec::new(),
             proposals: Vec::new(),
             now: MonoTime::ZERO,
+            oracle: Oracle::new(view.cluster.settings.dedup_window_ms),
+            view,
         }
     }
 
@@ -87,7 +101,13 @@ impl World {
         ));
     }
 
+    fn now_ms(&self) -> u64 {
+        self.now.saturating_since(MonoTime::ZERO).as_millis() as u64
+    }
+
     fn apply(&mut self, view: &Arc<RegistryView>) {
+        self.view = Arc::clone(view);
+        hold(self.oracle.applied(view, self.now_ms()));
         for node in self.nodes.values_mut() {
             node.replica.on_view(Arc::clone(view));
         }
@@ -111,6 +131,12 @@ impl World {
             expected_generation: None,
             min_dedup_ms: None,
         };
+        self.oracle.invoke(
+            token,
+            ShardId(0),
+            publish.queue.clone(),
+            publish.msg_id.clone(),
+        );
         let mut out = Vec::new();
         let now = self.now;
         self.sequencer
@@ -124,18 +150,27 @@ impl World {
         for output in out {
             match output {
                 sequencer::Output::Send { to, request } => {
+                    if let Request::Store(store) = &request {
+                        for record in &store.records {
+                            hold(self.oracle.assigned(store.member.key, record));
+                        }
+                    }
                     self.deliver(self.home.node, to, request)
                 }
-                sequencer::Output::Ack { token, result } => self.acks.push((
-                    token,
-                    result.map(|ack| {
-                        (
-                            ack.position.epoch().get(),
-                            ack.position.offset().get(),
-                            ack.duplicate,
-                        )
-                    }),
-                )),
+                sequencer::Output::Ack { token, result } => {
+                    let now_ms = self.now_ms();
+                    hold(self.oracle.outcome(token, &result, &self.view, now_ms));
+                    self.acks.push((
+                        token,
+                        result.map(|ack| {
+                            (
+                                ack.position.epoch().get(),
+                                ack.position.offset().get(),
+                                ack.duplicate,
+                            )
+                        }),
+                    ))
+                }
                 sequencer::Output::Propose(command) => self.proposals.push(vec![command]),
                 sequencer::Output::Reply { reply, .. } => self.reply_to_coordinator(reply),
                 sequencer::Output::CatchUp { .. } => {}
@@ -251,6 +286,7 @@ impl World {
             .as_ref()
             .filter(|s| shard.current == Some(s.key()))
             .map_or(Offset::ZERO, Sequencer::committed);
+        let from_oldest = matches!(start, ReadStart::Oldest);
         let request = ReadRequest {
             queue: queue(queue_name),
             start,
@@ -264,7 +300,7 @@ impl World {
             .get_mut(&self.home.node.0)
             .expect("home node")
             .store;
-        loop {
+        let (batch, complete) = loop {
             match reader.step(shard, committed, MonoTime::ZERO) {
                 Step::Read(op) => match store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO) {
                     Ok(Started::Ready(StoreReply::Page(page))) => {
@@ -273,10 +309,17 @@ impl World {
                     Ok(other) => panic!("unexpected {other:?}"),
                     Err(error) => reader.on_error(error),
                 },
-                Step::Idle => return reader.finish().expect("batch"),
-                Step::Done(result) => return result.expect("batch"),
+                Step::Idle => break (reader.finish().expect("batch"), true),
+                Step::Done(result) => break (result.expect("batch"), false),
             }
+        };
+        if from_oldest {
+            let verdict = self
+                .oracle
+                .read(shard, &queue(queue_name), committed, &batch, complete);
+            hold(verdict);
         }
+        batch
     }
 }
 
@@ -407,7 +450,10 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
         )
     };
     let closing = superseded(Phase::Closing, 21, &|_| {});
+    // What clients and the wire saw outlives the process.
+    let oracle = std::mem::take(&mut world.oracle);
     let mut world = World::new(Arc::clone(&closing), &[], second);
+    world.oracle = oracle;
     world.nodes.insert(
         1,
         Node {

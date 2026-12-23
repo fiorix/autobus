@@ -16,3 +16,5 @@ pub mod sequencer;
 mod harness;
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod oracle;
