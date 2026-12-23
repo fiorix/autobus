@@ -148,6 +148,11 @@ pub struct InitOptions {
     pub replication: u8,
     /// The zone of this node.
     pub zone: Option<String>,
+    /// The roles of this node.
+    pub roles: Roles,
+    /// The largest deduplication window the cluster can ever be set to,
+    /// in milliseconds, or `None` for the window it starts with.
+    pub max_dedup_window_ms: Option<u64>,
     /// Accept a filesystem the store would otherwise refuse.
     pub allow_unsafe_fs: bool,
 }
@@ -508,6 +513,19 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
             options.replication
         )));
     }
+    // The registry takes no window shorter than the one the cluster
+    // starts with, and none that reaches its retention.
+    let defaults = Settings::default();
+    if let Some(window) = options.max_dedup_window_ms
+        && !(defaults.dedup_window_ms..defaults.retention_ms).contains(&window)
+    {
+        return Err(Error::usage(format!(
+            "the largest deduplication window must be at least {} s and less than {} h, \
+             not {window} ms",
+            defaults.dedup_window_ms / 1_000,
+            defaults.retention_ms / 3_600_000
+        )));
+    }
     if options.shards == 0 || options.shards > MAX_SHARDS {
         return Err(Error::usage(format!(
             "shards must be between 1 and {MAX_SHARDS}, not {}",
@@ -607,12 +625,14 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         cluster_version: SCHEMA_VERSION,
         shard_count: options.shards,
         max_payload: 1 << 20,
-        max_dedup_window_ms: settings.dedup_window_ms,
+        max_dedup_window_ms: options
+            .max_dedup_window_ms
+            .unwrap_or(settings.dedup_window_ms),
         settings,
         node_key: node_public,
         url: options.advertise.clone(),
         zone: options.zone.clone(),
-        roles: Roles::ALL,
+        roles: options.roles,
         weight: 1,
         admin_key: admin.client_key(),
     };

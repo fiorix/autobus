@@ -77,10 +77,26 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
     std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).expect("a link");
     // The key would sit where the data directory has to be made.
     let above = dir.join("data");
-    let cases: [(&str, Vec<&str>, &Path); 12] = [
+    let cases: [(&str, Vec<&str>, &Path); 16] = [
         (
             "a replication the design does not have",
             vec!["--replication", "2"],
+            &key,
+        ),
+        ("a role no node has", vec!["--roles", "storage,chef"], &key),
+        (
+            "a largest window that is no duration",
+            vec!["--max-dedup-window", "soon"],
+            &key,
+        ),
+        (
+            "a largest window shorter than the one the cluster starts with",
+            vec!["--max-dedup-window", "10s"],
+            &key,
+        ),
+        (
+            "a largest window that reaches the retention",
+            vec!["--max-dedup-window", "72h"],
             &key,
         ),
         ("no shards", vec!["--shards", "0"], &key),

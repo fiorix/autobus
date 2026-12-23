@@ -188,7 +188,7 @@ fn main() -> ExitCode {
 
     let code = rt.block_on(async move {
         match cli.command {
-            Commands::Init(args) => cmd_node::init(&args),
+            Commands::Init(args) => cmd_node::init(&cli.global, args).await,
             Commands::Join(args) => cmd_node::join(&cli.global, args).await,
             Commands::Run(args) => cmd_node::run(&cli.global, args).await,
             Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,

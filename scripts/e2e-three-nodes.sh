@@ -160,8 +160,18 @@ echo "== two nodes join with a token for two"
 (umask 077 && : > "$DIR/token")
 "$BIN" --server "$(url 1)" token create --ttl 10m --uses 2 > "$DIR/token" 2> "$DIR/token.err" \
     || fail "token create: $(cat "$DIR/token.err")"
-join 2 1 || fail "join of node 2: $(cat "$DIR/join2.log")"
-start 2
+# The second node joins and runs in one step, as a container would.
+"$BIN" join --data "$DIR/n2" --seed "$(url 1)" --advertise "$(url 2)" \
+    --listen "127.0.0.1:$((BASE + 2))" --token-file "$DIR/token" --run >> "$DIR/run2.log" 2>&1 &
+pid=$!
+PIDS="$PIDS $pid"
+echo "$pid" > "$DIR/pid2"
+for _ in $(seq 1 300); do
+    grep -q "listening on" "$DIR/run2.log" && break
+    kill -0 "$pid" 2>/dev/null || fail "the join of node 2 ended"
+    sleep 0.1
+done
+grep -q "joined cluster" "$DIR/run2.log" || fail "node 2 did not say that it joined"
 nodes_up 1 2
 # A node that does not answer at the address it advertises is not
 # admitted, and takes no use of the token.
