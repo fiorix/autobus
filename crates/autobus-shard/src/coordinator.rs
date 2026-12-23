@@ -156,7 +156,15 @@ impl Coordinator {
                 key,
                 sequencer,
                 committed,
-            } => self.stopped(key, sequencer, StopEvidence::Stopped { committed }),
+            } => self.stopped(
+                key,
+                sequencer,
+                StopEvidence::Stopped {
+                    key,
+                    sequencer,
+                    committed,
+                },
+            ),
             Reply::Exited {
                 key,
                 sequencer,

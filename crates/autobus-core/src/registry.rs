@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::id::{
-    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
-    Permissions, ReplicaId, Roles, ShardId, Slot,
+    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey,
+    Offset, Permissions, ReplicaId, Roles, ShardId, Slot,
 };
 use crate::position::Position;
 use crate::range::{LossRange, OffsetRange};
@@ -235,8 +235,14 @@ codec_struct!(SealAnswer { fence, tail });
 
 /// A sequencer's statement that every replica of its epoch held the records
 /// through `committed` in memory.
+///
+/// The report names the epoch it was made for. One incarnation sequences
+/// many shards, so a report that named only the sequencer could be counted
+/// for another of its epochs. Apply counts it only for the epoch it names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommitReport {
+    /// The epoch the commit belongs to.
+    pub key: EpochKey,
     /// The sequencer incarnation of the epoch.
     pub sequencer: Incarnation,
     /// The committed offset.
@@ -244,16 +250,21 @@ pub struct CommitReport {
 }
 
 codec_struct!(CommitReport {
+    key,
     sequencer,
     committed
 });
 
 /// A member's statement that a completed sync covers its contiguous prefix
 /// through `through`.
+///
+/// The report names the whole assignment, as the member's reply did. One
+/// incarnation is a replica of many shards, so apply counts a report only
+/// for the epoch, sequencer and replica it names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DurableReport {
-    /// The replica incarnation the assignment names.
-    pub member: Incarnation,
+    /// The member that synced.
+    pub member: Member,
     /// The durable offset.
     pub through: Offset,
 }
@@ -285,8 +296,14 @@ codec_struct!(RepairReceipt {
 /// Proof that a superseded sequencer can no longer advance commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StopEvidence {
-    /// The sequencer closed admission, froze its commit and answered.
+    /// The sequencer closed admission, froze its commit and answered. The
+    /// receipt is kept whole: apply counts it only for the epoch and the
+    /// sequencer it names, whatever command carries it.
     Stopped {
+        /// The epoch the sequencer stopped.
+        key: EpochKey,
+        /// The sequencer that answered.
+        sequencer: Incarnation,
         /// The final committed offset.
         committed: Offset,
     },
@@ -308,7 +325,7 @@ pub enum StopEvidence {
 }
 
 codec_enum!(StopEvidence {
-    0 => Stopped { committed },
+    0 => Stopped { key, sequencer, committed },
     1 => ProcessExited { attested_by },
     2 => Operator { key, reason },
 });
@@ -324,6 +341,24 @@ pub struct ExpectedState {
 }
 
 codec_struct!(ExpectedState { phase, version });
+
+/// What an admin reviewed before ending a fenced epoch by force: the end
+/// and the losses the registry was expected to derive.
+///
+/// Evidence can change between the review and apply, for example when a
+/// surviving member restarts with damage and reports a shorter tail. Apply
+/// derives the end and the losses again from what it holds and from the
+/// answers of the command, and rejects the command when either differs, so
+/// a delayed request never declares more loss than was accepted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewedEnd {
+    /// The surviving prefix the admin reviewed.
+    pub end: Offset,
+    /// The losses the admin accepted, in ascending order.
+    pub losses: Vec<LossRange>,
+}
+
+codec_struct!(ReviewedEnd { end, losses });
 
 /// The first command of a cluster: its fixed and initial settings, its
 /// first node and its first admin key.
@@ -501,6 +536,9 @@ pub enum Command {
         /// The exact range to declare lost in a decided or recovered
         /// epoch, or `None` to end a fenced epoch.
         range: Option<OffsetRange>,
+        /// The end and losses the admin reviewed, required to end a fenced
+        /// epoch and absent otherwise.
+        reviewed: Option<ReviewedEnd>,
         /// Holders the admin declares permanently lost.
         gone: Vec<Incarnation>,
         /// Answers of surviving members, for a fenced epoch.
@@ -524,7 +562,18 @@ codec_enum!(Command {
     8 => AdvanceProven { key, commits, durable },
     9 => StopSequencer { key, sequencer, evidence },
     10 => Recovered { key, decided_at, version, receipts },
-    11 => ForceEnd { request_id, by, key, expect, range, gone, answers, accept_loss, reason },
+    11 => ForceEnd {
+        request_id,
+        by,
+        key,
+        expect,
+        range,
+        reviewed,
+        gone,
+        answers,
+        accept_loss,
+        reason
+    },
 });
 
 /// One consensus payload: commands from one proposer, applied in order and
@@ -727,6 +776,12 @@ pub enum Rejected {
     Invalid,
     /// An identifier space is used up.
     Exhausted,
+    /// The epoch no longer yields the end and the losses the admin
+    /// reviewed. Nothing was declared lost.
+    ReviewChanged {
+        /// The end the registry derives now.
+        end: Offset,
+    },
 }
 
 codec_enum!(Rejected {
@@ -749,6 +804,7 @@ codec_enum!(Rejected {
     16 => NotPermitted,
     17 => Invalid,
     18 => Exhausted,
+    19 => ReviewChanged { end },
 });
 
 /// The result of applying one command.
@@ -1185,6 +1241,14 @@ mod tests {
         }
     }
 
+    fn member(node: u64, slot: u64) -> Member {
+        Member {
+            key: key(),
+            sequencer: incarnation(1, 5),
+            replica: incarnation(node, slot),
+        }
+    }
+
     fn answer(node: u64, tail: u64) -> SealAnswer {
         SealAnswer {
             fence: FenceReceipt {
@@ -1244,7 +1308,7 @@ mod tests {
                 timed_out: vec![NodeId(3)],
                 committed: offset(100),
                 durable: vec![DurableReport {
-                    member: incarnation(2, 6),
+                    member: member(2, 6),
                     through: offset(50),
                 }],
                 unreleased_bytes: 1 << 20,
@@ -1260,6 +1324,7 @@ mod tests {
                 key: key(),
                 answers: vec![answer(1, 101), answer(2, 100), answer(3, 100)],
                 commits: vec![CommitReport {
+                    key: key(),
                     sequencer: incarnation(1, 5),
                     committed: offset(100),
                 }],
@@ -1274,7 +1339,7 @@ mod tests {
                 key: key(),
                 commits: Vec::new(),
                 durable: vec![DurableReport {
-                    member: incarnation(3, 7),
+                    member: member(3, 7),
                     through: offset(100),
                 }],
             },
@@ -1305,12 +1370,70 @@ mod tests {
                     version: Some(0),
                 },
                 range: Some(range),
+                reviewed: None,
                 gone: vec![incarnation(2, 6)],
                 answers: Vec::new(),
                 accept_loss: true,
                 reason: "disk destroyed".to_owned(),
             },
         ]
+    }
+
+    #[test]
+    fn evidence_names_what_it_was_made_for() {
+        // A receipt that named only an offset could be counted for another
+        // epoch of the same sequencer. The identity travels in the value.
+        let stopped = StopEvidence::Stopped {
+            key: key(),
+            sequencer: incarnation(1, 5),
+            committed: offset(40),
+        };
+        let other = StopEvidence::Stopped {
+            key: EpochKey {
+                shard: ShardId(18),
+                ..key()
+            },
+            sequencer: incarnation(1, 5),
+            committed: offset(40),
+        };
+        assert_ne!(stopped.to_bytes(), other.to_bytes());
+        assert_eq!(StopEvidence::from_slice(&stopped.to_bytes()), Ok(stopped));
+
+        let commit = CommitReport {
+            key: key(),
+            sequencer: incarnation(1, 5),
+            committed: offset(100),
+        };
+        assert_eq!(CommitReport::from_slice(&commit.to_bytes()), Ok(commit));
+        let durable = DurableReport {
+            member: member(2, 6),
+            through: offset(50),
+        };
+        assert_eq!(DurableReport::from_slice(&durable.to_bytes()), Ok(durable));
+    }
+
+    #[test]
+    fn a_forced_end_of_a_fenced_epoch_carries_what_was_reviewed() {
+        let range = OffsetRange::new(offset(31), offset(100)).expect("range");
+        let command = Command::ForceEnd {
+            request_id: [0x67; 16],
+            by: ClientKey([0x44; 32]),
+            key: key(),
+            expect: ExpectedState {
+                phase: Phase::Fenced,
+                version: None,
+            },
+            range: None,
+            reviewed: Some(ReviewedEnd {
+                end: offset(30),
+                losses: vec![LossRange::bounded(range)],
+            }),
+            gone: vec![incarnation(2, 6), incarnation(3, 7)],
+            answers: vec![answer(1, 30)],
+            accept_loss: true,
+            reason: "two disks destroyed".to_owned(),
+        };
+        assert_eq!(Command::from_slice(&command.to_bytes()), Ok(command));
     }
 
     #[test]
@@ -1456,6 +1579,7 @@ mod tests {
             Rejected::NotPermitted,
             Rejected::Invalid,
             Rejected::Exhausted,
+            Rejected::ReviewChanged { end: offset(30) },
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
