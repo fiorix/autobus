@@ -27,6 +27,10 @@ const MAX_RESTARTS: u8 = 3;
 /// busy shard could otherwise scan for as long as others keep appending.
 /// The batch then ends where the scan stands, and the watermark carries
 /// the progress to the next read.
+///
+/// A read that is still looking for its starting time is not cut: the
+/// watermark of an empty batch would let the next read start before that
+/// time, and a time newer than every record must report the released tip.
 const MAX_PAGES: u32 = 64;
 
 /// What the host does next for a read.
@@ -252,7 +256,7 @@ impl Reader {
                     if self.stalled {
                         return Step::Idle;
                     }
-                    if self.pages >= MAX_PAGES {
+                    if self.pages >= MAX_PAGES && self.since_ms.is_none() {
                         return Step::Done(Ok(self.batch()));
                     }
                     return Step::Read(ReadOp {
@@ -380,6 +384,8 @@ impl Reader {
         op: &ReadOp,
         page: ReadPage,
     ) {
+        // Every page the store was asked for counts, taken or not.
+        self.pages += 1;
         let ReadItems::Records(records) = page.items else {
             self.failed = Some(ReadError::Unavailable);
             return;
@@ -398,7 +404,6 @@ impl Reader {
             self.stalled = false;
             return;
         };
-        self.pages += 1;
         let scanned = page.scanned_through.min(allowed);
         let cut = page.scanned_through > allowed;
         self.reach(op.key, scanned.get());
@@ -1478,5 +1483,136 @@ mod tests {
         };
         // The batch is empty, and its watermark keeps what was scanned.
         assert_eq!(shape(&batch), (vec![], format!("1:{MAX_PAGES}")));
+    }
+
+    #[test]
+    fn a_page_that_is_dropped_still_counts() {
+        let mut store = booted();
+        fill(&mut store, 1, 200);
+        let shard_id = autobus_core::id::ShardId(0);
+        // Epoch 1 recovered through 200. Each time a page is out, the very
+        // next offset is declared lost: the page is dropped, the gap is
+        // reported and the read asks again.
+        let lossy = |holes: u64| {
+            let losses = (1..=holes)
+                .map(|at| {
+                    let at = offset(at);
+                    LossRange::bounded(OffsetRange::new(at, at).expect("range"))
+                })
+                .collect();
+            let mut state = (*two_epochs(Phase::Recovered, 200, Some((200, losses)))).clone();
+            let mut shard = (*state.shards[0]).clone();
+            let mut epoch = (*shard.epochs[0]).clone();
+            epoch.decision.as_mut().expect("decided").version = holes as u32;
+            shard.epochs[0] = Arc::new(epoch);
+            state.shards = vec![Arc::new(shard)];
+            state
+        };
+        let start = lossy(0);
+        let shard = start.shard(shard_id).expect("shard");
+        let request = ReadRequest {
+            max_items: 150,
+            ..request(ReadStart::Oldest, 150)
+        };
+        let mut reader = Reader::new(request, &start, shard, Offset::ZERO).expect("valid");
+        let mut asked = 0;
+        let mut holes = 0;
+        loop {
+            let state = lossy(holes);
+            let shard = state.shard(shard_id).expect("shard");
+            match reader.step(shard, Offset::ZERO, MonoTime::ZERO) {
+                Step::Read(op) => {
+                    asked += 1;
+                    let (op, page) = page_for(&mut store, Step::Read(op));
+                    holes += 1;
+                    let state = lossy(holes);
+                    let shard = state.shard(shard_id).expect("shard");
+                    reader.on_page(shard, Offset::ZERO, &op, page);
+                }
+                Step::Done(result) => {
+                    result.expect("batch");
+                    break;
+                }
+                Step::Idle => panic!("the read went idle"),
+            }
+        }
+        assert_eq!(asked, MAX_PAGES);
+    }
+
+    #[test]
+    fn a_time_seek_is_not_cut_short_by_the_page_bound() {
+        // More epochs than one batch may take pages, one record each. Only
+        // the last is stamped at or after the time asked for.
+        const EPOCHS: u32 = MAX_PAGES + 2;
+        let base = 1_800_000_000_000_u64;
+        let seq = incarnation(1, 5);
+        let mut store = booted();
+        let mut epochs = Vec::new();
+        for epoch in 1..=EPOCHS {
+            let stamp = if epoch == EPOCHS {
+                base + 500
+            } else {
+                base + 1
+            };
+            let key = key(0, epoch);
+            let record = autobus_core::record::Record::new(autobus_core::record::RecordFields {
+                position: autobus_core::position::Position::new(
+                    key.generation,
+                    key.epoch,
+                    offset(1),
+                )
+                .expect("position"),
+                queue: queue("orders"),
+                timestamp_ms: stamp,
+                msg_id: None,
+                headers: bytes::Bytes::new(),
+                payload: bytes::Bytes::from(format!("payload-{epoch}")),
+            });
+            store
+                .submit(
+                    StoreOp::Append(Append {
+                        member: member(epoch),
+                        required_slot: Slot(8),
+                        records: vec![record],
+                        committed: Offset::ZERO,
+                    }),
+                    MonoTime::ZERO,
+                )
+                .expect("append accepted");
+            store.settle();
+            while store.poll().is_some() {}
+            let mut ended = epoch_view(epoch, seq, &[seq], 8 + u64::from(epoch), Phase::Recovered);
+            ended.committed_prefix = offset(1);
+            ended.decision = Some(Decision {
+                decided_at: Slot(100 + u64::from(epoch)),
+                version: 0,
+                end: offset(1),
+                losses: Vec::new(),
+                sources: Vec::new(),
+                retained_bytes: 0,
+            });
+            epochs.push(ended);
+        }
+        epochs.push(epoch_view(EPOCHS + 1, seq, &[seq], 500, Phase::Open));
+        let state = view(600, epochs);
+        // The seek goes on past the page bound to its first record.
+        let batch = run(
+            &mut store,
+            &state,
+            0,
+            request(ReadStart::Time(base + 500), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch).0, [format!("{EPOCHS}:1")]);
+        // A time newer than every record ends at the released tip, not at
+        // wherever the bound fell.
+        let batch = run(
+            &mut store,
+            &state,
+            0,
+            request(ReadStart::Time(base + 1_000), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch), (vec![], format!("{}:0", EPOCHS + 1)));
     }
 }

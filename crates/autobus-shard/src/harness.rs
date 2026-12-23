@@ -140,8 +140,10 @@ impl World {
             match output {
                 sequencer::Output::Send { to, request } => {
                     if let Request::Store(store) = &request {
+                        let now_ms = self.now_ms();
                         for record in &store.records {
-                            hold(self.oracle.assigned(store.member.key, record));
+                            let key = store.member.key;
+                            hold(self.oracle.assigned(key, record, &self.view, now_ms));
                         }
                     }
                     self.deliver(self.home.node, to, request)

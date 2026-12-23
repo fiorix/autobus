@@ -405,8 +405,10 @@ impl Rig {
             match output {
                 sequencer::Output::Send { request, .. } => {
                     if let Request::Store(store) = &request {
+                        let (view, now_ms) = (self.view(), self.now_ms());
                         for record in &store.records {
-                            hold(self.oracle.assigned(store.member.key, record));
+                            let key = store.member.key;
+                            hold(self.oracle.assigned(key, record, &view, now_ms));
                         }
                     }
                     self.work.push_back(Work::Request(request))
