@@ -129,6 +129,15 @@ impl Handle {
 }
 
 impl Handle {
+    /// The registry state the loop last made visible, if it has run.
+    pub fn view(&self) -> Option<Arc<RegistryView>> {
+        self.shared
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Proposes one command of this node's own, such as the admission of
     /// a node that joins through it, and waits for what the registry
     /// made of it.

@@ -1,10 +1,12 @@
-//! The node commands: `init` and `run`.
+//! The node commands: `init`, `join` and `run`.
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use autobus_node::daemon::{self, InitOptions, Notice, RunOptions};
+use autobus_core::id::JoinToken;
+use autobus_nats::parse_roles;
+use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -38,6 +40,57 @@ pub struct InitArgs {
     /// The zone of this node.
     #[arg(long, value_name = "Z")]
     zone: Option<String>,
+    /// Accept a filesystem the store would otherwise refuse. For
+    /// development and tests.
+    #[arg(long)]
+    allow_unsafe_fs: bool,
+}
+
+/// Arguments of `autobus join`.
+#[derive(Args, Debug)]
+pub struct JoinArgs {
+    /// The data directory. It must be empty, absent, or left by a join
+    /// that did not finish.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+    /// A separate directory for metadata, to keep its syncs off the
+    /// payload device.
+    #[arg(long, value_name = "META_DIR")]
+    meta_dir: Option<PathBuf>,
+    /// The URL of a node of the cluster to join through.
+    #[arg(long, value_name = "URL")]
+    seed: String,
+    /// The URL other nodes and clients reach this node at. The seed dials
+    /// it before it admits the node.
+    #[arg(long, value_name = "URL")]
+    advertise: String,
+    /// The join token. Anyone who can list processes sees it here: prefer
+    /// `--token-file` or the environment.
+    #[arg(
+        long,
+        env = "AUTOBUS_TOKEN",
+        hide_env_values = true,
+        value_name = "TOKEN",
+        conflicts_with = "token_file"
+    )]
+    token: Option<String>,
+    /// A file that holds the join token.
+    #[arg(long, value_name = "PATH")]
+    token_file: Option<PathBuf>,
+    /// The address the node listens on.
+    #[arg(long, default_value = "127.0.0.1:7422", value_name = "ADDR")]
+    listen: SocketAddr,
+    /// The zone of this node.
+    #[arg(long, value_name = "Z")]
+    zone: Option<String>,
+    /// Comma-separated roles the node asks for (`storage`, `sequencer`).
+    #[arg(
+        long,
+        default_value = "storage,sequencer",
+        value_delimiter = ',',
+        value_name = "ROLES"
+    )]
+    roles: Vec<String>,
     /// Accept a filesystem the store would otherwise refuse. For
     /// development and tests.
     #[arg(long)]
@@ -92,6 +145,67 @@ pub fn init(args: &InitArgs) -> u8 {
         }
         Err(error) => {
             eprintln!("autobus: init failed: {error}");
+            EXIT_ERR
+        }
+    }
+}
+
+/// Makes a node of an existing cluster.
+pub async fn join(args: JoinArgs) -> u8 {
+    let text = match (&args.token, &args.token_file) {
+        (Some(token), _) => token.clone(),
+        (None, Some(path)) => match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("autobus: join: cannot read {}: {error}", path.display());
+                return EXIT_INVALID_ARG;
+            }
+        },
+        (None, None) => {
+            eprintln!("autobus: join: a token is needed: --token-file, AUTOBUS_TOKEN or --token");
+            return EXIT_INVALID_ARG;
+        }
+    };
+    // The token is never echoed, also not when it does not parse.
+    let Ok(token) = text.trim().parse::<JoinToken>() else {
+        eprintln!(
+            "autobus: join: a join token is <cluster id>.<token id>.<secret> in lowercase hex"
+        );
+        return EXIT_INVALID_ARG;
+    };
+    let roles = match parse_roles(&args.roles) {
+        Ok(roles) => roles,
+        Err(error) => {
+            eprintln!("autobus: join: {error}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+    let options = JoinOptions {
+        data: args.data.clone(),
+        meta: args.meta_dir,
+        seed: args.seed,
+        advertise: args.advertise,
+        token,
+        listen: args.listen,
+        zone: args.zone,
+        roles,
+        allow_unsafe_fs: args.allow_unsafe_fs,
+    };
+    match daemon::join(&options).await {
+        Ok(()) => {
+            eprintln!(
+                "autobus: joined cluster {} in {}",
+                options.token.cluster,
+                args.data.display()
+            );
+            EXIT_OK
+        }
+        Err(error) if error.is_usage() => {
+            eprintln!("autobus: join: {error}");
+            EXIT_INVALID_ARG
+        }
+        Err(error) => {
+            eprintln!("autobus: join failed: {error}");
             EXIT_ERR
         }
     }
