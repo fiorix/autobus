@@ -35,7 +35,7 @@ mod transfer;
 mod view;
 mod voters;
 
-pub use admission::token_hash;
+pub use admission::{Admitted, token_hash};
 pub use client::LocalRegistry;
 pub use consensus::genesis;
 pub use log::OpenError;

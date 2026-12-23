@@ -58,10 +58,10 @@ codec_struct!(State {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Token {
-    /// These five are the request, which tells a retry from another one.
+    /// All but the uses left are the request, which tells a retry from
+    /// another one.
     pub by: ClientKey,
     pub secret_sha256: [u8; 32],
-    pub ttl_ms: u64,
     pub uses: u32,
     pub roles: Roles,
     /// The registry time from which it admits nobody.
@@ -72,7 +72,6 @@ pub(crate) struct Token {
 codec_struct!(Token {
     by,
     secret_sha256,
-    ttl_ms,
     uses,
     roles,
     expires_ms,
@@ -169,6 +168,11 @@ codec_struct!(Node {
 impl Node {
     pub fn boot_slot(&self) -> Option<Slot> {
         self.boot.as_ref().map(|boot| boot.slot)
+    }
+
+    /// Whether the node runs and is there to stay.
+    pub fn is_ready(&self) -> bool {
+        self.state == NodeState::Active && self.up
     }
 
     /// Whether the node takes part in the cluster. A draining node still

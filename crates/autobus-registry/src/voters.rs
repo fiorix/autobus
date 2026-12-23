@@ -6,7 +6,7 @@
 
 use autobus_core::codec_struct;
 use autobus_core::id::{ClientKey, NodeId, ReplicaId, Slot};
-use autobus_core::registry::{Applied, NodeState, Outcome, Rejected};
+use autobus_core::registry::{Applied, Outcome, Rejected};
 
 use crate::apply::Changes;
 use crate::state::{Cluster, State};
@@ -63,7 +63,7 @@ impl State {
                 return Err(Rejected::Invalid);
             }
             // A change cannot be undone without the voters that it adds.
-            if node.state != NodeState::Active || !node.up {
+            if !node.is_ready() {
                 return Err(Rejected::NotReady { node: *id });
             }
             voters.push(node.replica);

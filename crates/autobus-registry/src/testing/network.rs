@@ -18,6 +18,7 @@ use quepaxa::{Action, Input, Outbound, Replica};
 use super::Trail;
 use super::disk::{Memory, Unsynced};
 use super::{Random, TestNode};
+use crate::admission::Admitted;
 use crate::client::{Handle, Worker, connect};
 use crate::consensus::{config, genesis, member, mono_time, timestamp};
 use crate::engine::{Engine, Pace, Seat};
@@ -85,6 +86,16 @@ struct Host {
     replica: ReplicaId,
     disk: Memory,
     process: Option<Process>,
+    /// The last slot that its host has seen.
+    shown: Option<Slot>,
+}
+
+impl Host {
+    fn stop(&mut self) {
+        if let Some(process) = self.process.take() {
+            self.shown = self.shown.max(Some(process.handle.view().applied));
+        }
+    }
 }
 
 struct Process {
@@ -175,6 +186,7 @@ impl Network {
                 replica: node.replica,
                 disk,
                 process: None,
+                shown: None,
             };
             network.nodes.insert(*id, host);
             network
@@ -254,7 +266,7 @@ impl Network {
         let unsynced = unsynced[self.random.below(4) as usize];
         let names = self.random.below(2) == 0;
         if let Some(host) = self.nodes.get_mut(&node) {
-            host.process = None;
+            host.stop();
             let left = host.disk.disk().after_power_cut(unsynced, names);
             host.disk = Memory::new(left);
         }
@@ -262,12 +274,18 @@ impl Network {
 
     /// Starts `node` again after a crash or a halt, as a new process.
     pub fn restart(&mut self, node: NodeId) -> Result<(), OpenError> {
-        let Some((replica, disk)) = self.nodes.get(&node).map(|h| (h.replica, h.disk.clone()))
-        else {
+        let Some(host) = self.nodes.get_mut(&node) else {
             return Err(OpenError::Missing);
         };
+        host.stop();
+        let (replica, disk, shown) = (host.replica, host.disk.clone(), host.shown);
         let (seat, outbox) = self.seat(replica);
         let engine = Engine::open(disk, seat)?;
+        let applied = engine.registry().applied();
+        assert!(
+            applied >= shown,
+            "{node} is back at {applied:?} after {shown:?}"
+        );
         self.start(node, engine, outbox)
     }
 
@@ -310,24 +328,21 @@ impl Network {
         }
     }
 
-    /// Gives the admitted `node` a disk with the registry that `snapshot`
+    /// Gives the `admitted` node a disk with the registry that `snapshot`
     /// holds, and starts it.
-    pub fn join(
-        &mut self,
-        node: NodeId,
-        replica: ReplicaId,
-        snapshot: Snapshot,
-    ) -> Result<(), OpenError> {
+    pub fn join(&mut self, admitted: Admitted, snapshot: Snapshot) -> Result<(), OpenError> {
+        let (node, replica) = (admitted.node, admitted.replica);
         if self.nodes.contains_key(&node) {
             return Err(OpenError::Exists);
         }
         let disk = Memory::default();
         let (seat, _) = self.seat(replica);
-        Engine::join(disk.clone(), seat, snapshot)?;
+        Engine::join(disk.clone(), admitted, seat.seed, snapshot)?;
         let host = Host {
             replica,
             disk,
             process: None,
+            shown: None,
         };
         self.nodes.insert(node, host);
         self.restart(node)
@@ -601,7 +616,12 @@ impl Group {
 
     /// The engine of one of them, on an empty disk.
     pub fn join(&self, disk: Memory, seat: Seat) -> Result<Engine<Memory>, OpenError> {
-        Engine::adopt(disk, seat, self.state.clone(), self.core.clone())
+        let snapshot = Snapshot {
+            through: Slot(0),
+            state: self.state.clone(),
+            core: self.core.clone(),
+        };
+        Engine::adopt(disk, seat, snapshot)
     }
 }
 

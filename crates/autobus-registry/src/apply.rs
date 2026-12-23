@@ -207,14 +207,14 @@ fn apply(
             by,
             token,
             secret_sha256,
-            ttl_ms,
+            expires_ms,
             uses,
             roles,
         } => {
             let request = TokenRequest {
                 by: *by,
                 secret_sha256: *secret_sha256,
-                ttl_ms: *ttl_ms,
+                expires_ms: *expires_ms,
                 uses: *uses,
                 roles: *roles,
             };
@@ -222,12 +222,18 @@ fn apply(
         }
         Command::Admit {
             token,
+            secret_sha256,
             key,
             url,
             zone,
             roles,
             weight,
         } => {
+            // Its refusal must not be taken for one of the candidate.
+            let seed = state.nodes.get(&from.node);
+            if !seed.is_some_and(Node::is_ready) {
+                return Err(Rejected::NotReady { node: from.node });
+            }
             let candidate = Candidate {
                 key: *key,
                 url,
@@ -235,7 +241,7 @@ fn apply(
                 roles: *roles,
                 weight: *weight,
             };
-            state.admit(*token, candidate, changes)
+            state.admit(*token, secret_sha256, candidate, changes)
         }
         // The schema has these and this binary has no rules for them.
         Command::Suspect { .. } | Command::Unsuspect { .. } => Err(Rejected::Invalid),
