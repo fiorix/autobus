@@ -69,6 +69,15 @@ impl Store {
         true
     }
 
+    pub fn flush(&mut self, io_error: bool) -> bool {
+        if io_error {
+            self.dirty = true;
+            return true;
+        }
+        self.synced = self.original.len();
+        true
+    }
+
     pub fn sync(&mut self) -> usize {
         self.synced = self.original.len();
         self.synced

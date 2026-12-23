@@ -31,7 +31,7 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let counts = schedule::explore()?;
     println!(
-        "{} handoff schedules, {} fence-only inversions, 0 V7 inversions, {} V7 events",
+        "{} handoff schedules, {} fence-only inversions, 0 decided-end inversions, {} decided-end events",
         counts.schedules, counts.inversions, counts.events
     );
     let (mut events, mut acks, mut accepted) = (0, 0, 0);

@@ -53,7 +53,7 @@ pub(crate) fn witness() -> Result<String, String> {
     };
     let safe = handoff(Rule::Decided, &schedule)?;
     Ok(format!(
-        "Fence-only control\n{inversion}\nV7\n{}released {:?}\n",
+        "Fence-only control\n{inversion}\nDecided-end gate\n{}released {:?}\n",
         safe.trace(),
         safe.model.read().0
     ))
@@ -120,16 +120,20 @@ impl Rng {
         NODES[self.index(4)]
     }
 
-    fn assignment(&mut self, r: usize) -> [Node; 3] {
-        let candidates = NODES.map(|node| Candidate {
-            node,
-            zone: node as u8 % 3,
-            weight: (1 + self.index(4)) as u32,
-        });
+    fn assignment(&mut self, r: usize, up: [bool; 4]) -> Option<[Node; 3]> {
+        let candidates: Vec<_> = NODES
+            .into_iter()
+            .filter(|n| up[*n as usize])
+            .map(|node| Candidate {
+                node,
+                zone: node as u8 % 3,
+                weight: (1 + self.index(4)) as u32,
+            })
+            .collect();
+        let chosen = place(0, &candidates, r)?;
         let mut members = [A, B, C];
-        let chosen = place(0, &candidates, r).expect("four eligible stores");
         members[..r].copy_from_slice(&chosen);
-        members
+        Some(members)
     }
 }
 
@@ -160,7 +164,14 @@ fn converge(run: &mut Run) -> Result<(), String> {
     for node in NODES {
         run.step(Restart(node))?;
     }
-    run.step(Rotate([A, B, C], 3))?;
+    let live: Vec<Node> = NODES
+        .into_iter()
+        .filter(|n| run.model.up[*n as usize])
+        .collect();
+    let r = if live.len() >= 3 { 3 } else { 1 };
+    let mut target = [A, B, C];
+    target[..r].copy_from_slice(&live[..r]);
+    run.step(Rotate(target, r))?;
     for e in 0..run.model.active() {
         if run.model.epochs[e].forgotten || run.model.epochs[e].phase == Phase::Recovered {
             continue;
@@ -171,18 +182,48 @@ fn converge(run: &mut Run) -> Result<(), String> {
         }
         run.step(SealClean(e))?;
         if run.model.epochs[e].phase != Phase::Recovered {
-            run.step(Decide(e))?;
-            for n in NODES {
-                run.step(Repair(e, n))?;
+            if run.model.epochs[e].phase == Phase::Closing {
+                run.step(Abandon {
+                    epoch: e,
+                    externally_fenced: true,
+                })?;
+                continue;
             }
-            run.step(Recover(e))?;
+            run.step(Decide(e))?;
+            if run.model.epochs[e].phase == Phase::Fenced {
+                run.step(ForceEnd(e))?;
+            }
+            for _ in 0..2 {
+                for &n in &live {
+                    run.step(Repair(e, n))?;
+                }
+                if run.step(Recover(e))? == Outcome::Applied {
+                    break;
+                }
+                run.step(ForceEnd(e))?;
+            }
+        }
+    }
+    // If an earlier Recovered epoch's sole surviving copy was permanently banned
+    // (e.g. via Abandon on a later epoch), declare its unavailable range lost.
+    if !run.model.read().1 {
+        for e in 0..run.model.active() {
+            if !run.model.epochs[e].forgotten && run.model.epochs[e].phase == Phase::Recovered {
+                run.step(ForceEnd(e))?;
+            }
         }
     }
     run.step(Rebuild)?;
     refresh(run)?;
     let active = run.model.active();
     deliver(run, active, None)?;
-    if !run.model.read().1 || run.model.epochs[active].committed != 1 || !run.model.ids_ready {
+    if run.model.clock.now < run.model.hold_until {
+        let wait = run.model.hold_until - run.model.clock.now;
+        run.step(Wait(wait))?;
+        refresh(run)?;
+    }
+    deliver(run, active, Some(99))?;
+    if !run.model.read().1 || run.model.epochs[active].committed != 2 || !run.model.ids_ready {
         return Err(format!("no progress after healing\n{}", run.trace()));
     }
     Ok(())
@@ -193,6 +234,7 @@ pub(crate) fn fault_run(seed: u64) -> Result<Run, String> {
     let mut run = Run::new(Model::new(Rule::Decided, vec![A, B, C]));
     deliver(&mut run, 0, Some(0))?;
     let mut ticks = 0;
+    let mut abandoned = false;
     for round in 0..4 {
         let active = run.model.active();
         for _ in 0..32 {
@@ -215,7 +257,7 @@ pub(crate) fn fault_run(seed: u64) -> Result<Run, String> {
                 7 => Quiesce(e, n),
                 8 => ReportSync(e, n),
                 9 => Commit(e, n),
-                10 | 11 => Flush(e, n),
+                10 | 11 => Flush(e, n, rng.index(10) == 0),
                 12 | 13 => Publish(e, None),
                 14 => Publish(e, Some(rng.index(3) as u8)),
                 15..=18 => Store(e, n),
@@ -227,37 +269,80 @@ pub(crate) fn fault_run(seed: u64) -> Result<Run, String> {
                 26 => Repair(old, n),
                 27 => Recover(old),
                 28 => Rebuild,
-                29 if run.model.epochs[old].phase == Phase::Closing => Abandon {
-                    epoch: old,
-                    externally_fenced: false,
-                },
+                29 if run.model.epochs[old].phase == Phase::Closing => {
+                    let allow_real = !abandoned && run.model.epochs[old].members.len() == 1;
+                    Abandon {
+                        epoch: old,
+                        externally_fenced: allow_real && rng.index(2) == 0,
+                    }
+                }
                 29 => ForceEnd(old),
                 _ => {
                     deliver(&mut run, e, None)?;
                     continue;
                 }
             };
-            if run.step(event)? == Outcome::Applied && matches!(event, ProposeTick(_)) {
-                ticks += 1;
+            let outcome = run.step(event)?;
+            if outcome == Outcome::Applied {
+                match event {
+                    ProposeTick(_) => ticks += 1,
+                    Abandon { .. } => abandoned = true,
+                    _ => {}
+                }
             }
         }
+        let leave_down = (rng.index(2) == 0).then(|| rng.node());
         for n in NODES {
-            run.step(Restart(n))?;
+            if Some(n) != leave_down {
+                run.step(Restart(n))?;
+            }
         }
         if round == 2 && rng.index(4) == 0 {
-            run.step(Disaster { forgotten_from: 0 })?;
-            ticks = 0;
+            let generation = run.model.epochs[run.model.active()].generation;
+            let resolved = run
+                .model
+                .epochs
+                .iter()
+                .take_while(|ep| ep.forgotten || ep.phase == Phase::Recovered)
+                .count();
+            let first_in_gen = run
+                .model
+                .epochs
+                .iter()
+                .position(|ep| ep.generation == generation)
+                .unwrap_or(0);
+            let forgotten_from =
+                if resolved > first_in_gen && resolved <= run.model.active() && rng.index(2) == 0 {
+                    resolved
+                } else {
+                    first_in_gen
+                };
+            if run.step(Disaster { forgotten_from })? == Outcome::Applied {
+                ticks = 0;
+                abandoned = false;
+            }
         } else {
-            let r = if rng.index(3) == 0 { 1 } else { 3 };
-            run.step(Rotate(rng.assignment(r), r))?;
-            // Let one clean source race the remaining reports and repairs.
-            let first = run.model.epochs[active].members[0];
-            run.step(Fence(active, first))?;
-            run.step(Seal(active, first, rng.index(8) == 0))?;
-            run.step(Decide(active))?;
+            let live_count = run.model.up.iter().filter(|&&u| u).count();
+            let r = if live_count < 3 || rng.index(3) == 0 {
+                1
+            } else {
+                3
+            };
+            if let Some(members) = rng.assignment(r, run.model.up) {
+                let prev = run.model.active();
+                if run.step(Rotate(members, r))? == Outcome::Applied && rng.index(2) == 0 {
+                    // Sometimes let one clean source race the remaining reports and repairs;
+                    // other rounds leave predecessors undecided across rotations.
+                    let first = run.model.epochs[prev].members[0];
+                    run.step(Fence(prev, first))?;
+                    run.step(Seal(prev, first, rng.index(8) == 0))?;
+                    run.step(Decide(prev))?;
+                }
+            }
         }
         refresh(&mut run)?;
-        deliver(&mut run, active + 1, None)?;
+        let tip = run.model.active();
+        deliver(&mut run, tip, None)?;
     }
     converge(&mut run)?;
     Ok(run)

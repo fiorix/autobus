@@ -48,7 +48,7 @@ pub(crate) enum Event {
     Store(EpochId, Node),
     Reply(EpochId, Node, usize),
     Commit(EpochId, Node),
-    Flush(EpochId, Node),
+    Flush(EpochId, Node, bool),
     ReportSync(EpochId, Node),
     Quiesce(EpochId, Node),
     Crash(Node),
@@ -273,6 +273,7 @@ pub(crate) struct Model {
     ids: BTreeMap<u8, IdEntry>,
     pub ids_ready: bool,
     pub hold_until: u64,
+    pending_loss_hold: bool,
 }
 
 impl Model {
@@ -294,6 +295,7 @@ impl Model {
             ids: BTreeMap::new(),
             ids_ready: true,
             hold_until: 0,
+            pending_loss_hold: false,
         }
     }
 
@@ -389,13 +391,18 @@ impl Model {
         epoch.phase = Phase::Recovered;
         epoch.recovered_at = Some(self.clock.now);
         if epoch.loss_from.is_some() {
-            self.hold_until = self.clock.now + WINDOW;
+            self.pending_loss_hold = true;
+            self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
         }
         if self.epochs[..self.active()]
             .iter()
             .all(|p| p.forgotten || p.phase == Phase::Recovered)
         {
             self.cap_origin = None;
+            if self.pending_loss_hold {
+                self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+                self.pending_loss_hold = false;
+            }
         }
         true
     }
@@ -420,7 +427,8 @@ impl Model {
         self.epochs.push(Epoch::new(g + 1, 1, members, self.up));
         self.ids.clear();
         self.ids_ready = false;
-        self.hold_until = self.clock.now + WINDOW;
+        self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+        self.pending_loss_hold = false;
         self.cap_origin = None;
         self.barrier = None;
         self.sampled = None;
@@ -505,7 +513,7 @@ impl Model {
                         },
                     );
                 }
-                Entry::Loss(_) | Entry::Boundary(_) => self.ids.clear(),
+                Entry::Boundary(_) => self.ids.clear(),
                 _ => {}
             }
         }
@@ -620,7 +628,7 @@ impl Model {
                 return result;
             }
             Commit(e, n)
-            | Flush(e, n)
+            | Flush(e, n, _)
             | ReportSync(e, n)
             | Quiesce(e, n)
             | Fence(e, n)
@@ -636,10 +644,7 @@ impl Model {
                         store.commit = store.commit.max(epoch.committed);
                         true
                     }
-                    Flush(..) if !store.dirty && !store.fence => {
-                        store.sync();
-                        true
-                    }
+                    Flush(_, _, error) if !store.dirty && !store.fence => store.flush(error),
                     Quiesce(..) => store.quiesce(self.clock.now),
                     ReportSync(..) if epoch.phase != Phase::Recovered => {
                         epoch.sync_reports[i] = store.synced().min(epoch.end.unwrap_or(usize::MAX));
@@ -696,18 +701,32 @@ impl Model {
                 if epoch.forgotten {
                     return Outcome::Refused;
                 }
-                if epoch.phase == Phase::Decided {
+                if matches!(epoch.phase, Phase::Decided | Phase::Recovered) {
+                    let repair_from = epoch.repair_from();
+                    let is_recovered = epoch.phase == Phase::Recovered;
                     let missing = (1..=epoch.retained()).find(|&offset| {
-                        !epoch
-                            .stores
-                            .iter()
-                            .enumerate()
-                            .any(|(i, s)| self.up[i] && s.durable(offset).is_some())
+                        !epoch.stores.iter().enumerate().any(|(i, s)| {
+                            self.up[i]
+                                && (!is_recovered
+                                    || offset <= repair_from
+                                    || epoch.receipts[i] >= offset)
+                                && s.durable(offset).is_some()
+                        })
                     });
                     let Some(offset) = missing else {
                         return Outcome::Refused;
                     };
                     epoch.loss_from = Some(offset);
+                    if is_recovered {
+                        let generation = epoch.generation;
+                        let num = epoch.number;
+                        self.ids.retain(|_, entry| {
+                            !(entry.pos.generation == generation
+                                && entry.pos.epoch == num
+                                && entry.pos.offset >= offset)
+                        });
+                        self.hold_until = self.hold_until.max(self.clock.now + WINDOW);
+                    }
                     true
                 } else {
                     epoch.decide(false, true)

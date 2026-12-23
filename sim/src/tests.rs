@@ -62,7 +62,12 @@ fn clean_tail_is_not_a_commit_or_a_repair_receipt_from_other_stores() {
     publish(&mut run, None, true);
     apply(
         &mut run,
-        &[Commit(0, A), Flush(0, A), Flush(0, B), Flush(0, C)],
+        &[
+            Commit(0, A),
+            Flush(0, A, false),
+            Flush(0, B, false),
+            Flush(0, C, false),
+        ],
     );
     let Assigned(pos) = send(&mut run, Publish(0, Some(7))) else {
         panic!()
@@ -93,7 +98,7 @@ fn repair_uses_original_r_and_each_members_sync_floor() {
             let mut run = start();
             publish(&mut run, None, true);
             for n in ABC {
-                apply(&mut run, &[Flush(0, n)]);
+                apply(&mut run, &[Flush(0, n, false)]);
                 if reported {
                     apply(&mut run, &[ReportSync(0, n)]);
                 }
@@ -172,7 +177,7 @@ fn flushed_pending_id_starts_window_at_recovery() {
     let pos = run.model.epochs[0].pos(1);
     assert_eq!(send(&mut run, Publish(0, Some(9))), Joined(pos));
     for n in ABC {
-        apply(&mut run, &[Flush(0, n)]);
+        apply(&mut run, &[Flush(0, n, false)]);
     }
     apply(&mut run, &[Wait(180_000), Rotate(ABC, 3)]);
     seal(&mut run, 0, &ABC);
@@ -201,7 +206,7 @@ fn lazy_journal_marker_and_racing_store() {
         let mut run = Run::new(Model::new(Rule::Decided, vec![A]));
         for _ in 0..4 {
             publish(&mut run, None, true);
-            apply(&mut run, &[Flush(0, A), Wait(1_000)]);
+            apply(&mut run, &[Flush(0, A, false), Wait(1_000)]);
             assert_eq!(send(&mut run, Quiesce(0, A)), Refused);
         }
         assert_eq!(run.model.epochs[0].stores[0].opens, 1);
@@ -255,7 +260,7 @@ fn refusal_survives_crash_and_failed_seal_flush() {
 fn all_dirty_preserves_longest_verified_prefix_and_records_gap() {
     let mut run = start();
     publish(&mut run, Some(1), true);
-    apply(&mut run, &[Flush(0, A)]);
+    apply(&mut run, &[Flush(0, A, false)]);
     publish(&mut run, Some(2), true);
     for n in ABC {
         apply(&mut run, &[Crash(n), Restart(n)]);
@@ -480,4 +485,111 @@ fn capped_writes_age_only_on_accepted_ticks() {
     seal(&mut run, 0, &[B, C]);
     apply(&mut run, &[Recover(0)]);
     publish(&mut run, None, true);
+}
+
+#[test]
+fn out_of_order_loss_recovery_preserves_earlier_surviving_ids_and_hold() {
+    let mut run = start();
+    // Uncommitted pending ID 7 flushed on all replicas in epoch 0 at t = 0.
+    publish(&mut run, Some(7), false);
+    let pos0 = run.model.epochs[0].pos(1);
+    for n in ABC {
+        apply(&mut run, &[Flush(0, n, false)]);
+    }
+    apply(&mut run, &[Wait(1_000), Rotate(ABC, 3)]);
+    seal(&mut run, 0, &[A]);
+    apply(&mut run, &[Decide(0)]);
+    // Capped non-ID write in epoch 1, then all-dirty crash and rotate to epoch 2.
+    publish(&mut run, None, true);
+    for n in ABC {
+        apply(&mut run, &[Crash(n), Restart(n)]);
+    }
+    apply(
+        &mut run,
+        &[Wait(2_000), StartBarrier, FinishBarrier, Rotate(ABC, 3)],
+    );
+    // Epoch 1 recovers FIRST with loss at t = 3_000.
+    seal(&mut run, 1, &ABC);
+    apply(&mut run, &[Decide(1), Recover(1)]);
+    assert_eq!(run.model.hold_until, 3_000 + WINDOW);
+    // Wait 50s, then epoch 0 recovers SECOND cleanly at t = 53_000 (accepting ID 7).
+    apply(&mut run, &[Wait(50_000), StartBarrier, FinishBarrier]);
+    seal(&mut run, 0, &[B, C]);
+    apply(&mut run, &[Recover(0), Rebuild]);
+    // Loss hold extends through full predecessor recovery (53_000 + WINDOW).
+    assert_eq!(run.model.hold_until, 53_000 + WINDOW);
+    // At t = 123_000 (70s after epoch 0 recovered), ID 7 must STILL be withheld.
+    apply(&mut run, &[Wait(70_000), StartBarrier, FinishBarrier]);
+    assert_eq!(send(&mut run, Publish(2, Some(7))), Refused);
+    // At t = 173_000 (WINDOW after epoch 0 recovery), ID 7 has expired cleanly.
+    apply(&mut run, &[Wait(50_000), StartBarrier, FinishBarrier]);
+    publish(&mut run, Some(7), true);
+    assert_ne!(run.model.epochs[2].pos(1), pos0);
+}
+
+#[test]
+fn normal_flush_io_error_marks_epoch_dirty() {
+    let mut run = start();
+    publish(&mut run, None, true);
+    apply(&mut run, &[Flush(0, A, true), Rotate(ABC, 3)]);
+    seal(&mut run, 0, &ABC);
+    assert!(run.model.epochs[0].stores[0].dirty);
+    assert_eq!(send(&mut run, SealClean(0)), Refused);
+    apply(&mut run, &[Decide(0), Repair(0, A), Recover(0)]);
+    assert_eq!(run.model.read().0.len(), 1);
+}
+
+#[test]
+fn post_recovery_force_end_adds_loss_range_and_fresh_id_hold() {
+    let mut run = start();
+    publish(&mut run, Some(5), true);
+    apply(&mut run, &[Rotate([D, A, B], 1)]);
+    seal(&mut run, 0, &ABC);
+    apply(&mut run, &[SealClean(0), Rebuild]);
+    let pos = run.model.epochs[0].pos(1);
+    assert_eq!(run.model.read().0.len(), 1);
+    // All copies of recovered epoch 0 go down permanently; ForceEnd adds loss.
+    for n in ABC {
+        apply(&mut run, &[Crash(n)]);
+    }
+    apply(&mut run, &[ForceEnd(0)]);
+    assert_eq!(run.model.epochs[0].end, Some(1));
+    assert_eq!(run.model.epochs[0].loss_from, Some(1));
+    // Even if nodes restart later, a late copy cannot fill the declared gap.
+    for n in ABC {
+        apply(&mut run, &[Restart(n)]);
+    }
+    assert_eq!(run.model.read().0, vec![Entry::Loss(pos)]);
+    assert_eq!(send(&mut run, Publish(1, Some(5))), Refused);
+    apply(&mut run, &[Wait(WINDOW), StartBarrier, FinishBarrier]);
+    publish(&mut run, Some(5), true);
+}
+
+#[test]
+fn disaster_preserves_resolved_prefix_before_generation_boundary() {
+    let mut run = start();
+    publish(&mut run, Some(1), true);
+    apply(&mut run, &[Rotate(ABC, 3)]);
+    seal(&mut run, 0, &ABC);
+    apply(&mut run, &[SealClean(0), Rebuild]);
+    publish(&mut run, Some(2), true);
+    apply(
+        &mut run,
+        &[
+            Disaster { forgotten_from: 1 },
+            Rebuild,
+            StartBarrier,
+            FinishBarrier,
+        ],
+    );
+    publish(&mut run, None, true);
+    let entries = run.model.read().0;
+    assert_eq!(
+        entries,
+        vec![
+            Entry::Data(run.model.epochs[0].pos(1), run.model.epochs[0].log[0]),
+            Entry::Boundary(2),
+            Entry::Data(run.model.epochs[2].pos(1), run.model.epochs[2].log[0]),
+        ]
+    );
 }

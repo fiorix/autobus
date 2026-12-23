@@ -1,6 +1,6 @@
 # Autobus protocol simulator
 
-This Rust program explores [the frozen v7 design](../design-v7.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
+This Rust program explores [the frozen v8 design](../design.md#deterministic-protocol-simulation) for one queue on one shard. Four storage nodes share a deterministic registry. Every event runs on a single thread with a virtual clock. The program has no external dependencies.
 
 ## Run
 
@@ -14,11 +14,11 @@ cargo run --release --locked --offline -- check 100000
 cargo run --release --locked --offline -- replay 2189
 ```
 
-- `witness` runs a single schedule twice. A durably fences the predecessor. The successor tries to publish X. A later publish Y reaches B in the predecessor, and B's clean report determines its end. Under a fence-only gate X succeeds before Y starts, yet recovery puts Y first. V7 refuses X until the decision. The retry succeeds, and recovery releases Y followed by X.
+- `witness` runs a single schedule twice. A durably fences the predecessor. The successor tries to publish X. A later publish Y reaches B in the predecessor, and B's clean report determines its end. Under a fence-only gate X succeeds before Y starts, yet recovery puts Y first. The decided-end gate refuses X until the decision. The retry succeeds, and recovery releases Y followed by X.
 - `check N` explores every merge of the three event sequences in [schedule.rs](src/schedule.rs), then runs fault seeds `0` through `N - 1`. Use `check 0` for the handoff alone. Running without arguments selects 100 seeds. Any unexpected violation exits unsuccessfully and prints the event trace. A seeded failure also prints its replay command.
 - `replay SEED` prints every event and outcome for a single seed. Keep the source revision with the seed. Changing the generator can change the trace.
 
-The trace shows event number, monotonic milliseconds, event and outcome. Events use zero-based indices into the assignment history. Positions use the generation's index in history and one-based epoch and offset. `Seal(e, node, true)` injects a flush error. `Refused` includes blocked, delayed, redundant and invalid requests. The scheduler deliberately delivers events out of order.
+The trace shows event number, monotonic milliseconds, event and outcome. Events use zero-based indices into the assignment history. Positions use the generation's index in history and one-based epoch and offset. `Flush(e, node, true)` and `Seal(e, node, true)` inject IO errors. `Refused` includes blocked, delayed, redundant and invalid requests. The scheduler deliberately delivers events out of order.
 
 ## What a pass means
 
@@ -26,7 +26,7 @@ The handoff explores 7,920 schedules. It preserves order within each of three se
 
 Each fault seed starts with a successful publish, injects four rounds of faults and then restores communication and available stores. The final coordinator seals outstanding epochs, repairs any required ranges, rebuilds IDs and attempts another write and read. A stalled run fails this convergence check. The acknowledged count includes positions with a successful write-all reply. The accepted count also includes previously uncertain records retained by recovery. Both counts include positions subsequently covered by loss.
 
-[The checker](src/check.rs) keeps invocation, store, acknowledgement and acceptance history outside the simulated machines. After each event it checks [the six guarantees](../design-v7.md#guarantees) within the model.
+[The checker](src/check.rs) keeps invocation, store, acknowledgement, acceptance and first-release history outside the simulated machines. After each event it checks [the six guarantees](../design.md#guarantees), per-replica read consistency and the release-checkpoint age bound within the model.
 
 | Guarantee | Check |
 |---|---|
@@ -37,7 +37,7 @@ Each fault seed starts with a successful publish, injects four rounds of faults 
 | Positions | Full positions are unique and a decision's end is immutable. |
 | Deduplication | Distinct accepted positions for one ID are separated by at least the window. Loss and incomplete recovery block ID admission. |
 
-[Directed tests](src/tests.rs) cover cases that random schedules can miss, including a lost sole source, no fence, unequal clean tails, delayed replies, idle journal races, membership changes between R = 1 and R = 3, cumulative write limits, ingress expiry, release checkpoints and a generation boundary. [Registry tests](src/registry.rs) include XXH64 vectors and shuffled placement inputs.
+[Directed tests](src/tests.rs) cover cases that random schedules can miss, including a lost sole source, no fence, unequal clean tails, delayed replies, idle journal races, normal-path flush IO errors, out-of-order loss recovery preserving earlier surviving IDs, post-recovery `ForceEnd`, membership changes between R = 1 and R = 3, cumulative write limits, ingress expiry, release checkpoints and generation boundaries preserving resolved prefixes. [Registry tests](src/registry.rs) include XXH64 vectors and shuffled placement inputs.
 
 ## Model boundaries
 
