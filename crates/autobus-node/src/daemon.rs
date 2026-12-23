@@ -331,12 +331,12 @@ fn connect_urls(view: &RegistryView) -> Vec<String> {
 }
 
 /// Runs the node in `options.data` until `shutdown` completes, then stops
-/// it gracefully. Returns the address the node listened on to `listening`
-/// as soon as it is bound.
+/// it gracefully. `notify` is told the address the node listens on as soon
+/// as it is bound, and when a stop takes the registry's majority away.
 pub async fn run(
     options: RunOptions,
     shutdown: impl Future<Output = ()>,
-    listening: impl FnOnce(SocketAddr),
+    notify: impl Fn(Notice),
 ) -> Result<(), Error> {
     let data = &options.data;
     // Opening the store creates its lock file. A directory that was never
@@ -452,6 +452,7 @@ pub async fn run(
         max_cluster_version: SCHEMA_VERSION,
         limits: Limits::default(),
         admission_budget_ms: 100,
+        shutdown_seal_grace_ms: 5_000,
     };
     let info = ServerInfo {
         server_id: format!("{}-{}", view.cluster.cluster_id, node_id),
@@ -466,7 +467,7 @@ pub async fn run(
     let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), ServerConfig::default())
         .await
         .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
-    listening(ingress.local_addr());
+    notify(Notice::Listening(ingress.local_addr()));
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());
 
@@ -480,6 +481,9 @@ pub async fn run(
     };
     let (core, edge) = match ended {
         Ended::Asked => {
+            // This node is the registry's only voter. Without it nothing
+            // can be decided until it runs again.
+            notify(Notice::StoppingLastVoter);
             // Clients first, so nothing new is admitted, then the node.
             ingress.close_all_clients(CLIENT_CLOSE_JITTER);
             handle.stop();
@@ -536,6 +540,15 @@ pub async fn run(
         (Status::Stopped, Some(failure)) => Err(Error::new(failure)),
         (other, _) => Err(Error::new(format!("the node ended as {other:?}"))),
     }
+}
+
+/// What a running node tells whoever started it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Notice {
+    /// The client edge is bound to this address.
+    Listening(SocketAddr),
+    /// A stop was asked for, and it takes the registry's majority with it.
+    StoppingLastVoter,
 }
 
 // What ended the wait of a running node.

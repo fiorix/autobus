@@ -4,9 +4,11 @@
 //! or with a kill, after a pause that sometimes lets the store flush and
 //! sometimes does not. After every restart the whole queue is read back
 //! and checked against what the publisher was told: order is kept, nothing
-//! is delivered twice or with another body, a graceful stop loses nothing,
-//! and every acknowledged record is either read or behind a loss gap of
-//! its epoch.
+//! is delivered twice or with another body, what an epoch delivers is an
+//! unbroken prefix of what was acknowledged in it, a graceful stop loses
+//! nothing, every acknowledged record beyond that prefix is behind the
+//! loss gap of its epoch, and what was released once is released the same
+//! way ever after.
 //!
 //! Ignored by default: it needs a filesystem the store accepts under the
 //! target directory, a free port and about half a minute. Run it with
@@ -189,12 +191,23 @@ fn item(line: &str) -> Item {
 }
 
 // Checks one read of the whole queue against what the publisher was told.
-// `acked` maps each position to the body acknowledged there, and `clean`
-// says for each epoch whether it ended in a graceful stop.
-fn check(read: &[Item], acked: &BTreeMap<(u64, u64), String>, clean: &BTreeMap<u64, bool>) {
+// `acked` maps each position to the body acknowledged there, `clean` says
+// for each epoch whether it ended in a graceful stop, and `before` is the
+// read taken after the restart before this one.
+fn check(
+    read: &[Item],
+    acked: &BTreeMap<(u64, u64), String>,
+    clean: &BTreeMap<u64, bool>,
+    before: &[Item],
+) {
+    // What was released stays released, in the same place.
+    assert!(
+        read.starts_with(before),
+        "an earlier read is no longer a prefix: {before:?} then {read:?}"
+    );
     let mut last: Option<(u64, u64)> = None;
-    let mut tails = Vec::new();
-    let mut delivered = BTreeMap::new();
+    let mut tails: Vec<u64> = Vec::new();
+    let mut delivered: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for entry in read {
         match entry {
             Item::Record { at, body } => {
@@ -211,31 +224,45 @@ fn check(read: &[Item], acked: &BTreeMap<(u64, u64), String>, clean: &BTreeMap<u
                 // so nothing unknown can appear.
                 assert_eq!(acked.get(at), Some(body), "another body at {at:?}");
                 last = Some(*at);
-                delivered.insert(*at, body);
+                delivered.entry(at.0).or_default().push(at.1);
             }
             Item::Tail { epoch } => {
                 assert!(
                     last.is_none_or(|before| before.0 <= *epoch),
                     "a gap of epoch {epoch} after a later record: {read:?}"
                 );
-                assert!(!tails.contains(epoch), "the tail of {epoch} reported twice");
-                assert_ne!(
+                assert!(
+                    tails.last().is_none_or(|before| before < epoch),
+                    "gaps out of order or repeated: {read:?}"
+                );
+                // A gap belongs to an epoch that was published into and
+                // ended in a kill.
+                assert_eq!(
                     clean.get(epoch),
-                    Some(&true),
-                    "epoch {epoch} ended in a graceful stop and still reports loss"
+                    Some(&false),
+                    "a loss reported for epoch {epoch}, which did not end in a kill"
                 );
                 tails.push(*epoch);
             }
         }
     }
+    // What an epoch delivers is an unbroken prefix of what was acknowledged
+    // in it. A record that survives behind a missing one is a hole that
+    // the gap at the end does not excuse.
+    for (epoch, offsets) in &delivered {
+        let prefix: Vec<u64> = (1..=offsets.len() as u64).collect();
+        assert_eq!(*offsets, prefix, "epoch {epoch} has a hole: {read:?}");
+    }
     for (at, body) in acked {
-        if delivered.contains_key(at) {
+        let kept = delivered.get(&at.0).map_or(0, Vec::len) as u64;
+        if at.1 <= kept {
             continue;
         }
         // An epoch that is still open, or was just superseded, may not be
         // released through this record yet. One that reports no loss and
-        // is followed by a later record has silently dropped it.
-        let passed = last.is_some_and(|reached| reached.0 > at.0);
+        // is followed by a later epoch has silently dropped it.
+        let passed =
+            last.is_some_and(|reached| reached.0 > at.0) || tails.iter().any(|epoch| *epoch > at.0);
         assert!(
             tails.contains(&at.0) || !passed,
             "acknowledged {body} at {at:?} is neither read nor reported lost: {read:?}"
@@ -248,21 +275,21 @@ fn check(read: &[Item], acked: &BTreeMap<(u64, u64), String>, clean: &BTreeMap<u
     }
 }
 
-#[test]
-#[ignore = "needs real files under the target directory, a free port and half a minute"]
-fn acknowledged_records_survive_or_are_reported_lost_across_restarts() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("node-restarts-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a directory");
-    let data = dir.join("data");
-    let key = dir.join("admin.nk");
-    // A port that was free a moment ago.
-    let port = TcpListener::bind("127.0.0.1:0")
+// A port that was free a moment ago.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
-        .port();
-    let address = format!("127.0.0.1:{port}");
+        .port()
+}
+
+// A new one-node cluster in `dir`, and a client for it.
+fn cluster(dir: &Path) -> (PathBuf, Client) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).expect("a directory");
+    let data = dir.join("data");
+    let key = dir.join("admin.nk");
+    let address = format!("127.0.0.1:{}", free_port());
     let init = Command::new(BIN)
         .args(["init", "--shards", "2", "--replication", "1", "--data"])
         .arg(&data)
@@ -285,20 +312,26 @@ fn acknowledged_records_survive_or_are_reported_lost_across_restarts() {
         server: format!("ws://{address}"),
         key,
     };
+    (data, client)
+}
+
+#[test]
+#[ignore = "needs real files under the target directory, a free port and half a minute"]
+fn acknowledged_records_survive_or_are_reported_lost_across_restarts() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-restarts-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
 
     let mut rng = Rng(0x5eed_0fa1_0c5e);
     let mut acked = BTreeMap::new();
     let mut clean = BTreeMap::new();
     let mut sent = 0;
-    let mut losses = 0;
+    let mut before = Vec::new();
     for round in 0..ROUNDS {
         let node = Node::start(&data);
         let read = client.read_all();
-        check(&read, &acked, &clean);
-        losses = read
-            .iter()
-            .filter(|entry| matches!(entry, Item::Tail { .. }))
-            .count();
+        check(&read, &acked, &clean, &before);
+        before = read;
 
         let mut epoch = None;
         for _ in 0..1 + rng.below(5) {
@@ -326,9 +359,13 @@ fn acknowledged_records_survive_or_are_reported_lost_across_restarts() {
     // more.
     let node = Node::start(&data);
     let read = client.read_all();
-    check(&read, &acked, &clean);
+    check(&read, &acked, &clean, &before);
     node.stop_gracefully();
 
+    let losses = read
+        .iter()
+        .filter(|entry| matches!(entry, Item::Tail { .. }))
+        .count();
     let records = read
         .iter()
         .filter(|entry| matches!(entry, Item::Record { .. }))
@@ -339,5 +376,43 @@ fn acknowledged_records_survive_or_are_reported_lost_across_restarts() {
     // A run in which nothing was ever lost, or everything was, checked
     // little.
     assert!(losses > 0 && records > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs real files under the target directory and a free port"]
+fn a_registry_that_ends_below_what_the_store_recorded_is_refused() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-registry-behind-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
+    // The registry as init left it: the bootstrap and nothing else.
+    let registry = data.join("registry");
+    let early = dir.join("registry-as-initialised");
+    std::fs::create_dir_all(&early).expect("a directory");
+    let copy = |from: &Path, to: &Path| {
+        for entry in std::fs::read_dir(from).expect("readable") {
+            let entry = entry.expect("an entry");
+            std::fs::copy(entry.path(), to.join(entry.file_name())).expect("copied");
+        }
+    };
+    copy(&registry, &early);
+
+    // One boot and one record: the store's journal now names slots the
+    // early registry never applied.
+    let node = Node::start(&data);
+    client.publish("kept");
+    node.stop_gracefully();
+
+    std::fs::remove_dir_all(&registry).expect("removed");
+    std::fs::create_dir_all(&registry).expect("a directory");
+    copy(&early, &registry);
+    let out = Command::new(BIN)
+        .args(["run", "--data"])
+        .arg(&data)
+        .output()
+        .expect("run runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the store has recorded slot"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

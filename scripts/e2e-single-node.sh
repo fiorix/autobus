@@ -16,7 +16,7 @@ NODE=""
 
 cleanup() {
     if [ -n "$NODE" ]; then
-        kill -TERM "$NODE" 2>/dev/null || true
+        kill -KILL "$NODE" 2>/dev/null || true
     fi
     rm -rf "$DIR"
 }
@@ -27,28 +27,40 @@ fail() {
     exit 1
 }
 
+# Starts the node and waits until it serves: the listening notice only
+# says the port is bound, so a read is tried until one is answered.
 start() {
     "$BIN" run --data "$DIR/data" > "$DIR/run.log" 2>&1 &
     NODE=$!
     for _ in $(seq 1 100); do
-        grep -q "listening on" "$DIR/run.log" && return 0
+        if grep -q "listening on" "$DIR/run.log" \
+            && "$BIN" read e2e-probe > /dev/null 2>&1; then
+            return 0
+        fi
         kill -0 "$NODE" 2>/dev/null || fail "the node exited: $(cat "$DIR/run.log")"
         sleep 0.1
     done
-    fail "the node did not start listening"
+    fail "the node did not start serving: $(cat "$DIR/run.log")"
 }
 
-# Waits for the node to exit after a signal.
-gone() {
-    for _ in $(seq 1 100); do
-        kill -0 "$NODE" 2>/dev/null || { NODE=""; return 0; }
-        sleep 0.1
-    done
-    fail "the node did not exit"
+# Sends the node a signal, waits for it and checks how it ended.
+stop() {
+    kill "-$1" "$NODE"
+    code=0
+    # The shell reports a killed child on its own; that is expected here.
+    { wait "$NODE" || code=$?; } 2> /dev/null
+    NODE=""
+    [ "$code" = "$2" ] || fail "the node ended with $code after SIG$1, expected $2: $(cat "$DIR/run.log")"
 }
 
 expect() {
     [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
+}
+
+# Runs a client command and returns its output only if it succeeded: a
+# pipeline would hide its exit status behind the last command's.
+client() {
+    "$BIN" "$@" 2> "$DIR/client.err" || fail "autobus $*: exit $?: $(cat "$DIR/client.err")"
 }
 
 echo "== init"
@@ -64,40 +76,40 @@ export AUTOBUS_KEY="$DIR/admin.nk"
 
 echo "== publish and read"
 start
-"$BIN" pub orders one > /dev/null
-"$BIN" pub orders two > /dev/null
-expect "$("$BIN" read orders | tr '\n' ' ')" "one two " "first read"
-expect "$("$BIN" read invoices | wc -l)" 0 "another queue"
+client pub orders one > /dev/null
+client pub orders two > /dev/null
+expect "$(client read orders | tr '\n' ' ')" "one two " "first read"
+expect "$(client read invoices | wc -l)" 0 "another queue"
 
 echo "== graceful restart"
-kill -TERM "$NODE"
-gone
+stop TERM 0
 start
-expect "$("$BIN" read orders | tr '\n' ' ')" "one two " "read after a graceful restart"
-"$BIN" pub orders three > /dev/null
-expect "$("$BIN" read orders --fail-on-gap | tr '\n' ' ')" "one two three " "read across epochs"
+expect "$(client read orders | tr '\n' ' ')" "one two " "read after a graceful restart"
+client pub orders three > /dev/null
+expect "$(client read orders --fail-on-gap | tr '\n' ' ')" "one two three " "read across epochs"
 
 echo "== unclean restart"
-# Let the first three reach the disk, then lose one acknowledged from
-# memory.
-sleep 2
-"$BIN" pub orders four > /dev/null
-kill -KILL "$NODE"
-gone
+client pub orders four > /dev/null
+stop KILL 137
 start
-OUT=$("$BIN" read orders --format jsonl)
-expect "$(echo "$OUT" | grep -c '"type":"record"')" 3 "records after an unclean restart"
+# What survives a kill depends on what the store had flushed, so only
+# what must hold is checked: the two records that went through a graceful
+# stop are there, what is read is a prefix of what was acknowledged, and
+# the loss is reported once, last.
+OUT=$(client read orders --format jsonl)
+RECORDS=$(echo "$OUT" | grep '"type":"record"' | sed 's/.*"data":"\([^"]*\)".*/\1/' | tr '\n' ' ')
+case "$RECORDS" in
+    "one two " | "one two three " | "one two three four ") ;;
+    *) fail "records after an unclean restart: '$RECORDS'" ;;
+esac
 expect "$(echo "$OUT" | grep -c '"gap":"loss"')" 1 "loss gaps after an unclean restart"
 echo "$OUT" | tail -1 | grep -q '"gap":"loss"' || fail "the gap is not last: $OUT"
-set +e
-"$BIN" read orders --fail-on-gap > /dev/null 2>&1
-CODE=$?
-set -e
-expect "$CODE" 6 "exit code of read --fail-on-gap"
-"$BIN" pub orders five > /dev/null
-expect "$("$BIN" read orders 2> /dev/null | tr '\n' ' ')" "one two three five " "read past the gap"
+code=0
+"$BIN" read orders --fail-on-gap > /dev/null 2>&1 || code=$?
+expect "$code" 6 "exit code of read --fail-on-gap"
+client pub orders five > /dev/null
+expect "$(client read orders | tr '\n' ' ')" "${RECORDS}five " "read past the gap"
 
 echo "== stop"
-kill -TERM "$NODE"
-gone
+stop TERM 0
 echo "e2e: ok"

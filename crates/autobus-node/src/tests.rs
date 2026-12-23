@@ -326,6 +326,7 @@ impl Machine {
             max_cluster_version: 1,
             limits: Limits::default(),
             admission_budget_ms: 100,
+            shutdown_seal_grace_ms: 5_000,
         };
         self.core = Some(Core::new(config, store, handle, self.now));
         self.poll();

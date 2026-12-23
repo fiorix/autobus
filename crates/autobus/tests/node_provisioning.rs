@@ -1,0 +1,168 @@
+//! What `init` and `run` refuse, with the real binary on real files.
+//!
+//! Nothing here serves a client: every case ends before a listener is
+//! bound. The store is told to accept whatever filesystem holds the target
+//! directory, since these cases are about files and exit codes, not about
+//! durability.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_autobus");
+
+// A fresh directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("provisioning-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("a directory");
+    dir
+}
+
+fn init(data: &Path, key: &Path, extra: &[&str]) -> Output {
+    let mut command = Command::new(BIN);
+    command
+        .args(["init", "--allow-unsafe-fs", "--data"])
+        .arg(data)
+        .arg("--admin-key-out")
+        .arg(key);
+    // Later values of an option replace earlier ones only if given once, so
+    // the defaults are added for what a case does not set itself.
+    let defaults = [
+        ("--advertise", "ws://127.0.0.1:7422"),
+        ("--shards", "2"),
+        ("--replication", "1"),
+    ];
+    for (flag, value) in defaults {
+        if !extra.contains(&flag) {
+            command.args([flag, value]);
+        }
+    }
+    command.args(extra).output().expect("init runs")
+}
+
+fn run(data: &Path) -> Output {
+    Command::new(BIN)
+        .args(["run", "--allow-unsafe-fs", "--data"])
+        .arg(data)
+        .output()
+        .expect("run runs")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn is_empty_or_absent(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())
+}
+
+#[test]
+fn init_refuses_a_bad_request_before_it_creates_anything() {
+    let dir = scratch("bad-request");
+    let data = dir.join("data");
+    let key = dir.join("admin.nk");
+    let inside = data.join("meta.ref");
+    let cases: [(&str, Vec<&str>, &Path); 4] = [
+        (
+            "a replication the design does not have",
+            vec!["--replication", "2"],
+            &key,
+        ),
+        ("no shards", vec!["--shards", "0"], &key),
+        (
+            "an address without a scheme",
+            vec!["--advertise", "n1.example.com"],
+            &key,
+        ),
+        // A name the store itself uses later.
+        ("an admin key inside the data directory", vec![], &inside),
+    ];
+    for (what, extra, key_out) in cases {
+        let out = init(&data, key_out, &extra);
+        assert_eq!(out.status.code(), Some(2), "{what}: {}", stderr(&out));
+        assert!(is_empty_or_absent(&data), "{what} left files behind");
+        assert!(!key_out.exists(), "{what} wrote a key");
+    }
+    // An admin key that exists is never written over.
+    fs::write(&key, "kept").expect("a file");
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(is_empty_or_absent(&data));
+    assert_eq!(fs::read_to_string(&key).expect("still there"), "kept");
+    fs::remove_file(&key).expect("removed");
+
+    // After all those refusals the same directory still takes a good one.
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(data.join("node.json").is_file());
+    // And a second init of it is refused as a failure, not as bad usage.
+    let out = init(&data, &dir.join("other.nk"), &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_leaves_a_directory_that_was_never_initialised_alone() {
+    let dir = scratch("uninitialised");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).expect("a directory");
+    let out = run(&data);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("not an initialised"),
+        "{}",
+        stderr(&out)
+    );
+    // Not even a lock file: init can still take the directory.
+    assert!(is_empty_or_absent(&data));
+    let out = init(&data, &dir.join("admin.nk"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Replaces directory `to` with a copy of the files in `from`.
+fn replace_dir(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to).expect("a directory");
+    for entry in fs::read_dir(from).expect("readable") {
+        let entry = entry.expect("an entry");
+        fs::copy(entry.path(), to.join(entry.file_name())).expect("copied");
+    }
+}
+
+#[test]
+fn run_refuses_a_registry_or_a_node_key_that_is_not_its_own() {
+    let dir = scratch("identity");
+    let (ours, theirs) = (dir.join("a"), dir.join("b"));
+    for (data, key) in [(&ours, "a.nk"), (&theirs, "b.nk")] {
+        let out = init(data, &dir.join(key), &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    let kept = dir.join("kept-registry");
+    replace_dir(&ours.join("registry"), &kept);
+
+    // The registry of another cluster beside this node's store. Both
+    // clusters call their first node 1.
+    replace_dir(&theirs.join("registry"), &ours.join("registry"));
+    let out = run(&ours);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("another cluster"), "{}", stderr(&out));
+
+    // Its own registry back, and another node's key.
+    replace_dir(&kept, &ours.join("registry"));
+    let own_key = fs::read(ours.join("node.key")).expect("a key");
+    fs::copy(theirs.join("node.key"), ours.join("node.key")).expect("copied");
+    let out = run(&ours);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("under its key"), "{}", stderr(&out));
+
+    // No key at all.
+    fs::remove_file(ours.join("node.key")).expect("removed");
+    let out = run(&ours);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("node.key"), "{}", stderr(&out));
+    fs::write(ours.join("node.key"), own_key).expect("restored");
+    let _ = fs::remove_dir_all(&dir);
+}

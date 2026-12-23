@@ -48,6 +48,9 @@ pub struct Config {
     pub limits: Limits,
     /// How long a publish may wait for admission.
     pub admission_budget_ms: u64,
+    /// How long a stopping node keeps its store open, once its stop is
+    /// applied, to answer the seals that follow.
+    pub shutdown_seal_grace_ms: u64,
 }
 
 /// How long the store may take to fetch one stretch of a read from disk.
@@ -56,11 +59,6 @@ const STORE_READ_BUDGET: Duration = Duration::from_secs(5);
 /// How long a boot that the registry refused or lost waits before it is
 /// asked again.
 const BOOT_RETRY: Duration = Duration::from_secs(1);
-
-/// How long a stopping node waits, once its stop is applied, for the
-/// handoff that sets off: the seals of its epochs and their clean end. Then
-/// it closes its store anyway, and the next start completes the handoff.
-const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Identifies one read to its caller.
 pub type ReadId = u64;
@@ -562,9 +560,12 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                     .as_ref()
                     .is_some_and(|down| down.request == Some(request)) =>
             {
+                // Then the store closes anyway, and the next start completes
+                // the handoff.
+                let grace = Duration::from_millis(self.config.shutdown_seal_grace_ms);
                 self.down = Some(Down {
                     request: None,
-                    until: Some(self.now + STOP_GRACE),
+                    until: Some(self.now + grace),
                 });
             }
             RegistryEvent::Halted(reason) => {

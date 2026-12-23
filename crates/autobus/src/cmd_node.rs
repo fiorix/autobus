@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use autobus_node::daemon::{self, InitOptions, RunOptions};
+use autobus_node::daemon::{self, InitOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -140,8 +140,13 @@ pub async fn run(args: RunArgs) -> u8 {
         allow_unsafe_fs: args.allow_unsafe_fs,
         storage: None,
     };
-    let listening = |addr: SocketAddr| eprintln!("autobus: listening on {addr}");
-    match daemon::run(options, signals.received(), listening).await {
+    let notify = |notice| match notice {
+        Notice::Listening(addr) => eprintln!("autobus: listening on {addr}"),
+        Notice::StoppingLastVoter => eprintln!(
+            "autobus: stopping the only registry voter: nothing can be decided until it runs again"
+        ),
+    };
+    match daemon::run(options, signals.received(), notify).await {
         Ok(()) => EXIT_OK,
         Err(error) => {
             eprintln!("autobus: run failed: {error}");
