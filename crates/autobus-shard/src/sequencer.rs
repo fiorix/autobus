@@ -195,6 +195,12 @@ pub struct Sequencer {
     // Whether the table holds every ID of earlier epochs that could still
     // be inside its window.
     ids_complete: bool,
+    // A publish with a message ID was taken on the strength of a wait,
+    // not of a complete table. From then on the table holds entries of
+    // this epoch that history knows nothing of, and forgets them as they
+    // run out. No history is loaded beside them any more, whatever
+    // starts a wait again later.
+    history_closed: bool,
     // When the wait for an incomplete table started: when this sequencer
     // first saw every earlier epoch recovered, or a loss declared after
     // that. It is not when the sequencer started: a record that recovery
@@ -253,6 +259,7 @@ impl Sequencer {
             last_timestamp_ms: 0,
             ids: BTreeMap::new(),
             ids_complete: alone && id_readiness == IdReadiness::Ready,
+            history_closed: false,
             recovered_at: None,
             id_hold: None,
             required_slot: epoch.created,
@@ -429,10 +436,12 @@ impl Sequencer {
     /// their place. Once it has, it takes publishes with IDs and forgets
     /// entries as they run out. What history held then no longer belongs
     /// beside what it holds: an old position of an ID could come back to
-    /// life next to a newer one that was forgotten.
+    /// life next to a newer one that was forgotten. That stays so when a
+    /// loss declared later starts the wait again.
     pub fn wants_ids(&self, now: MonoTime) -> bool {
         self.state == State::Active
             && !self.ids_complete
+            && !self.history_closed
             && self
                 .recovered_at
                 .is_none_or(|at| now.saturating_since(at) < self.longest_window())
@@ -488,6 +497,9 @@ impl Sequencer {
         if let Some(msg_id) = &publish.msg_id {
             if !self.ids_ready(now) {
                 return Err(Err(PublishError::IdNotReady));
+            }
+            if !self.ids_complete {
+                self.history_closed = true;
             }
             let id_key = (publish.queue.clone(), msg_id.clone());
             match self.ids.get(&id_key) {
@@ -855,16 +867,17 @@ impl Sequencer {
         if progress.refused {
             return;
         }
-        match request {
-            Request::Commit(_) => {
-                progress.commit_sent = Offset::ZERO;
-                self.commit_due.get_or_insert(now + COMMIT_IDLE);
-            }
-            _ => {
-                progress.commit_sent = Offset::ZERO;
-                progress.resend_from = Some(progress.tail);
-                progress.retry_at.get_or_insert(now + LAG_RETRY);
-            }
+        // Whatever the request said of the commit, the member was not
+        // told. A store that did not leave owes it as much as a commit
+        // does: the retry of the store may be called off by an answer to
+        // an earlier one, and then nothing else would carry it.
+        progress.commit_sent = Offset::ZERO;
+        if matches!(request, Request::Store(_)) {
+            progress.resend_from = Some(progress.tail);
+            progress.retry_at.get_or_insert(now + LAG_RETRY);
+        }
+        if self.committed > Offset::ZERO {
+            self.commit_due.get_or_insert(now + COMMIT_IDLE);
         }
     }
 
@@ -2462,6 +2475,118 @@ mod tests {
         out.clear();
         seq.on_timeout(at(100), &mut out);
         assert_eq!(stores(&out), [(3, vec![2], 1)]);
+    }
+
+    #[test]
+    fn a_loss_after_the_wait_was_used_does_not_bring_history_back() {
+        let view = successor_view(Phase::Recovered, 13, |_| {});
+        let mut seq = successor(Arc::clone(&view), IdReadiness::Incomplete);
+        let mut out = Vec::new();
+        seq.on_view(at(0), view, &mut out);
+        // The window is waited out and X is taken in this epoch.
+        seq.publish(at(120_000), WALL, 1, message("orders", Some("x")), &mut out);
+        let stored = StoreAnswer::Stored { tail: offset(1) };
+        answer_in(&mut seq, 2, at(120_001), 1, stored, &mut out);
+        assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+        // A loss is declared in the earlier epoch, and the wait starts
+        // again. A scan of that epoch could now succeed where it failed
+        // before. What it finds is still not wanted: the table has
+        // entries of its own.
+        let hold = |shard: &mut autobus_core::registry::ShardView| {
+            shard.id_hold = Some(IdHold {
+                since: Slot(14),
+                base_ms: None,
+                window_ms: 10_000,
+            });
+        };
+        seq.on_view(
+            at(121_000),
+            successor_view(Phase::Recovered, 14, hold),
+            &mut out,
+        );
+        assert!(!seq.ids_ready(at(121_001)), "the new wait runs");
+        assert!(!seq.wants_ids(at(121_001)));
+        let stale =
+            Position::new(key(0, 1).generation, key(0, 1).epoch, offset(3)).expect("a position");
+        let history = [(queue("orders"), Bytes::from_static(b"x"), stale, 120_000)];
+        assert!(!seq.load_ids(history, at(121_001)));
+    }
+
+    #[test]
+    fn an_unsent_store_that_carried_the_commit_still_owes_it() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        for token in 1..=3 {
+            seq.publish(at(0), WALL, token, message("orders", None), &mut out);
+        }
+        // The first member holds all three. The second holds one and is
+        // behind on the rest. The third holds one and then stalls, so
+        // one record is committed and stays the only one.
+        stored(&mut seq, at(1), 1, 3, &mut out);
+        stored(&mut seq, at(1), 2, 1, &mut out);
+        answer(&mut seq, at(1), 2, StoreAnswer::Lag(Lag::Busy), &mut out);
+        // The second member is sent the rest again, before anything is
+        // committed, and is busy once more.
+        out.clear();
+        seq.on_timeout(at(51), &mut out);
+        assert_eq!(stores(&out), [(2, vec![2, 3], 0)]);
+        answer(&mut seq, at(52), 2, StoreAnswer::Lag(Lag::Busy), &mut out);
+        stored(&mut seq, at(55), 3, 1, &mut out);
+        answer(
+            &mut seq,
+            at(55),
+            3,
+            StoreAnswer::Lag(Lag::RecoveryStalled),
+            &mut out,
+        );
+        assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+        let unsent = |out: &[Output]| -> Vec<Request> {
+            out.iter()
+                .filter_map(|output| match output {
+                    Output::Send { to, request } if *to == NodeId(2) => Some(request.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // The commit goes out on its own. The second member's queue is
+        // full, twice.
+        for ms in [75, 95] {
+            out.clear();
+            seq.on_timeout(at(ms), &mut out);
+            for request in unsent(&out) {
+                assert!(matches!(request, Request::Commit(_)), "{request:?}");
+                seq.on_unsent(at(ms), &request);
+            }
+        }
+        // Its next store carries the commit, and is refused as well.
+        out.clear();
+        seq.on_timeout(at(102), &mut out);
+        assert_eq!(stores(&out), [(2, vec![2, 3], 1)]);
+        for request in unsent(&out) {
+            seq.on_unsent(at(102), &request);
+        }
+        // Then the answer to the earlier store arrives: the member holds
+        // everything, and nothing is left to send it but the commit.
+        out.clear();
+        stored(&mut seq, at(103), 2, 3, &mut out);
+        // The queue has room again. Nothing else happens in the shard,
+        // and the member still learns what committed.
+        let mut told = Vec::new();
+        for ms in (104..400).step_by(10) {
+            out.clear();
+            seq.on_timeout(at(ms), &mut out);
+            told.extend(unsent(&out));
+        }
+        assert!(
+            told.iter().any(|request| matches!(
+                request,
+                Request::Commit(commit) if commit.committed == offset(1)
+            ) || matches!(
+                request,
+                Request::Store(store) if store.committed == offset(1)
+            )),
+            "{told:?}"
+        );
     }
 
     #[test]

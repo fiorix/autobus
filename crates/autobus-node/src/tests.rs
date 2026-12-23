@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles,
+    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles, TokenId,
 };
 use autobus_core::ingress::{
-    Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart,
+    AdminError, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
+    ReadStart,
 };
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
@@ -76,6 +77,8 @@ struct Durable {
     halt: bool,
     // Proposals of somebody else, which the handle only sees applied.
     foreign: VecDeque<Vec<Command>>,
+    // How many barriers were asked for.
+    barriers: u32,
 }
 
 // A registry handle that applies each submission when it is next polled,
@@ -83,6 +86,8 @@ struct Durable {
 struct Handle {
     durable: Rc<RefCell<Durable>>,
     pending: VecDeque<(RequestId, Vec<Command>)>,
+    // Barriers asked for and not yet proved, with when they were asked.
+    barriers: VecDeque<(RequestId, MonoTime)>,
     events: VecDeque<RegistryEvent>,
     requests: u64,
     boot: Option<Incarnation>,
@@ -141,9 +146,12 @@ impl RegistryClient for Handle {
         request
     }
 
-    fn read_barrier(&mut self, _now: MonoTime) -> RequestId {
+    fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         self.requests += 1;
-        RequestId(self.requests)
+        let request = RequestId(self.requests);
+        self.barriers.push_back((request, now));
+        self.durable.borrow_mut().barriers += 1;
+        request
     }
 
     fn poll(&mut self) -> Option<RegistryEvent> {
@@ -181,6 +189,18 @@ impl RegistryClient for Handle {
         if !self.durable.borrow().hold {
             while let Some((request, commands)) = self.pending.pop_front() {
                 self.apply(request, commands);
+            }
+            // One barrier is proved at a time, as each is a round of its
+            // own with the other voters.
+            if self.events.is_empty()
+                && let Some((request, started)) = self.barriers.pop_front()
+            {
+                let slot = self.view().applied;
+                self.events.push_back(RegistryEvent::Barrier {
+                    request,
+                    started,
+                    slot,
+                });
             }
         }
         self.events.pop_front()
@@ -386,6 +406,7 @@ impl Machine {
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             pending: VecDeque::new(),
+            barriers: VecDeque::new(),
             events: VecDeque::new(),
             requests: 0,
             boot: None,
@@ -714,6 +735,146 @@ fn message_ids_are_known_again_after_a_clean_restart() {
     assert_eq!(machine.publish(5, "orders", Some("n")), Ok((2, 1, true)));
     let batch = machine.read("orders", 0).expect("a batch");
     assert_eq!(delivered(&batch), ["1:1", "2:1"]);
+}
+
+fn token(by: ClientKey) -> Command {
+    Command::TokenCreate {
+        by,
+        token: TokenId([7; 16]),
+        secret_sha256: [3; 32],
+        ttl_ms: 60_000,
+        uses: 1,
+        roles: Roles::STORAGE,
+    }
+}
+
+// The answers so far, in a form a test can compare.
+fn answers(machine: &mut Machine) -> Vec<(u64, String)> {
+    machine
+        .core()
+        .take_answers()
+        .into_iter()
+        .map(|(ask, answer)| {
+            let said = match answer {
+                crate::Answer::View(Ok(view)) => format!("view at {}", view.applied.0),
+                crate::Answer::View(Err(_)) => "no view".to_owned(),
+                crate::Answer::Outcome(outcome) => format!("{outcome:?}"),
+            };
+            (ask, said)
+        })
+        .collect()
+}
+
+#[test]
+fn an_admin_command_is_proposed_for_its_author_and_nobody_else() {
+    let mut machine = Machine::init();
+    let before = machine.durable.borrow().log.len();
+    // Another key than the one the command names, and a command that
+    // names nobody: neither is proposed.
+    let other = ClientKey([8; 32]);
+    machine.core().admin(1, other, token(ADMIN));
+    let down = Command::Down {
+        incarnation: machine.core().boot().expect("booted"),
+    };
+    machine.core().admin(2, ADMIN, down);
+    machine.poll();
+    let refused = format!("{:?}", Err::<Outcome, _>(AdminError::NotAdmin));
+    assert_eq!(answers(&mut machine), [(1, refused.clone()), (2, refused)]);
+    assert_eq!(machine.durable.borrow().log.len(), before);
+    // The author's own command is, and its outcome comes back.
+    machine.core().admin(3, ADMIN, token(ADMIN));
+    machine.poll();
+    let created = format!("{:?}", Ok::<Outcome, AdminError>(Ok(Applied::TokenCreate)));
+    assert_eq!(answers(&mut machine), [(3, created)]);
+    assert!(machine.core().view().tokens.contains_key(&TokenId([7; 16])));
+}
+
+#[test]
+fn a_proposal_that_was_lost_or_refused_says_which() {
+    let mut machine = Machine::init();
+    machine.durable.borrow_mut().answer_next = Some(Answer::Lose);
+    machine.core().propose(1, token(ADMIN));
+    machine.durable.borrow_mut().answer_next = Some(Answer::Refuse);
+    machine.core().propose(2, token(ADMIN));
+    machine.poll();
+    assert_eq!(
+        answers(&mut machine),
+        [
+            (
+                1,
+                format!("{:?}", Err::<Outcome, _>(AdminError::UnknownOutcome))
+            ),
+            (2, format!("{:?}", Err::<Outcome, _>(AdminError::NotReady))),
+        ]
+    );
+}
+
+#[test]
+fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
+    let mut machine = Machine::init();
+    let asked = machine.durable.borrow().barriers;
+    // The registry does not answer for now, and a command is on its way
+    // through it.
+    machine.durable.borrow_mut().hold = true;
+    machine.core().propose(9, token(ADMIN));
+    machine.core().fresh_view(1);
+    machine.poll();
+    assert!(answers(&mut machine).is_empty());
+    // A second question comes while the first barrier is on its way.
+    // That barrier began before the question and proves nothing for it.
+    machine.core().fresh_view(2);
+    machine.poll();
+    assert_eq!(machine.durable.borrow().barriers, asked + 1);
+    machine.durable.borrow_mut().hold = false;
+    machine.poll();
+    // Each question got its answer, the second from a barrier of its
+    // own, and both views hold what was decided before they were asked.
+    let applied = machine.core().view().applied.0;
+    let created = format!("{:?}", Ok::<Outcome, AdminError>(Ok(Applied::TokenCreate)));
+    assert_eq!(
+        answers(&mut machine),
+        [
+            (9, created),
+            (1, format!("view at {applied}")),
+            (2, format!("view at {applied}"))
+        ]
+    );
+    assert_eq!(machine.durable.borrow().barriers, asked + 2);
+    assert!(machine.core().view().tokens.contains_key(&TokenId([7; 16])));
+}
+
+#[test]
+fn a_node_that_halts_answers_what_was_still_asked() {
+    let mut machine = Machine::init();
+    machine.durable.borrow_mut().hold = true;
+    machine.core().fresh_view(1);
+    machine.core().propose(2, token(ADMIN));
+    machine.poll();
+    assert!(answers(&mut machine).is_empty());
+    machine.durable.borrow_mut().halt = true;
+    machine.poll();
+    assert!(matches!(machine.core().status(), Status::Halted(_)));
+    // No view is to be had, and the command may have applied.
+    assert_eq!(
+        answers(&mut machine),
+        [
+            (1, "no view".to_owned()),
+            (
+                2,
+                format!("{:?}", Err::<Outcome, _>(AdminError::UnknownOutcome))
+            ),
+        ]
+    );
+    // A question put to a node that is over is answered at once.
+    machine.core().fresh_view(3);
+    machine.core().propose(4, token(ADMIN));
+    assert_eq!(
+        answers(&mut machine),
+        [
+            (3, "no view".to_owned()),
+            (4, format!("{:?}", Err::<Outcome, _>(AdminError::NotReady))),
+        ]
+    );
 }
 
 #[test]
