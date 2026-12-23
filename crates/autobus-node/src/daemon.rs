@@ -170,6 +170,9 @@ pub struct JoinOptions {
     pub roles: Roles,
     /// Accept a filesystem the store would otherwise refuse.
     pub allow_unsafe_fs: bool,
+    /// A file of PEM certificates to trust for a `wss://` seed, in place
+    /// of the public roots.
+    pub ca: Option<PathBuf>,
 }
 
 /// What `run` needs to serve an initialised node.
@@ -187,6 +190,9 @@ pub struct RunOptions {
     /// Overrides the store's limits. The shard count and payload limit are
     /// always taken from the cluster.
     pub storage: Option<autobus_storage::Config>,
+    /// A file of PEM certificates to trust for `wss://` links to other
+    /// nodes, in place of the public roots.
+    pub ca: Option<PathBuf>,
 }
 
 // The node's local record of who it is. The registry is the authority for
@@ -336,6 +342,27 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
     }
 }
 
+// The certificates to trust for outgoing `wss://` connections, if a
+// file of them was named. The transport parses them when it first
+// dials. A file that cannot hold one is found here, before anything is
+// opened or dialed: a node that started with it would dial for ever
+// and reach nobody.
+fn ca_bundle(path: Option<&Path>) -> Result<Option<Vec<u8>>, Error> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let pem = fs::read(path)
+        .map_err(|error| Error::usage(format!("the CA file {}: {error}", path.display())))?;
+    let marker = b"-----BEGIN CERTIFICATE-----";
+    if !pem.windows(marker.len()).any(|window| window == marker) {
+        return Err(Error::usage(format!(
+            "the CA file {} holds no PEM certificate",
+            path.display()
+        )));
+    }
+    Ok(Some(pem))
+}
+
 // What a directory that holds a key and no node file was being made
 // into.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -365,11 +392,15 @@ impl Purpose {
     }
 }
 
-// The seed in a node key file: its first line that is not a comment.
+// The seed in a node key file: its one line that is not a comment. A
+// file with none, or with more than one, is not a key this node made.
 fn seed_line(text: &str) -> Option<&str> {
-    text.lines()
+    let mut lines = text
+        .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let seed = lines.next()?;
+    lines.next().is_none().then_some(seed)
 }
 
 // What an unfinished directory holds of an earlier attempt: the purpose
@@ -389,19 +420,28 @@ fn earlier_attempt(meta: &Path) -> Result<Option<(Purpose, String)>, Error> {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // No key was ever published here, so no attempt got far
-            // enough to make anything else.
+            // enough to make anything else. Only a name that is plainly
+            // not there counts as absent: one that cannot be looked at
+            // may be there.
             for name in [REGISTRY_DIR, NODE_FILE_TMP] {
                 let path = meta.join(name);
-                if fs::symlink_metadata(&path).is_ok() {
-                    return Err(unknown(&path));
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => return Err(unknown(&path)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(failed("look at", &path, error)),
                 }
             }
             return Ok(None);
         }
         Err(error) => return Err(failed("read", &key_path, error)),
     };
+    // The key has to be whole before it accounts for anything: a line
+    // that says what the directory was for, and one seed that is a
+    // node's. A file that is less than that is left alone with all it
+    // would otherwise have let this run remove.
     let purpose = text.lines().next().and_then(Purpose::of);
-    match (purpose, seed_line(&text)) {
+    let seed = seed_line(&text).filter(|seed| NodeSigner::from_seed(seed).is_ok());
+    match (purpose, seed) {
         (Some(purpose), Some(seed)) => Ok(Some((purpose, seed.to_owned()))),
         _ => Err(unknown(&key_path)),
     }
@@ -509,6 +549,17 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     let guard = ProvisionLock::acquire(data, options.meta.as_deref(), options.allow_unsafe_fs)
         .map_err(|error| failed("initialise", data, error))?;
     let meta = guard.meta_dir().to_path_buf();
+    // The metadata directory may be one an earlier run paired with this
+    // data directory, and not one this request names. The admin key must
+    // stay out of it as well.
+    let meta_place = resolved(&meta)?;
+    if key_out.starts_with(&meta_place) || meta_place.starts_with(&key_out) {
+        return Err(Error::usage(format!(
+            "{} and {} overlap: the admin key belongs outside the node's directories",
+            key_out.display(),
+            meta.display()
+        )));
+    }
     // What an interrupted init left belongs to a cluster that never came
     // to be: its key says so, and it goes with everything made under it.
     // Anything else is somebody else's and is not touched.
@@ -516,7 +567,11 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     match earlier_attempt(&meta)? {
         None => {}
         Some((Purpose::Create(_), _)) => {
+            // The key goes last, and only once the removal of the rest
+            // is on disk: a cut must not leave the rest behind with
+            // nothing that says whose it was.
             clear_attempt(&meta)?;
+            sync_dir(&meta)?;
             let key_path = meta.join(NODE_KEY_FILE);
             fs::remove_file(&key_path).map_err(|error| failed("remove", &key_path, error))?;
             sync_dir(&meta)?;
@@ -668,6 +723,7 @@ struct Admission {
 /// of the token.
 pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     let data = &options.data;
+    let ca = ca_bundle(options.ca.as_deref())?;
     for (name, url) in [("advertise", &options.advertise), ("seed", &options.seed)] {
         if client_address(url).is_none() || url.len() > MAX_URL {
             return Err(Error::usage(format!(
@@ -704,14 +760,15 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     let node_seed = match earlier_attempt(&meta)? {
         None => publish_key(&meta, Purpose::Join(cluster))?,
         Some((Purpose::Join(earlier), seed)) if earlier == cluster => {
-            clear_attempt(&meta)?;
             // The attempt before may have ended before its key was
             // synced. The cluster may know the key by now, so it is made
-            // to last before anything more is done under it.
+            // to last before anything else is done, the removal of what
+            // that attempt left included.
             File::open(&key_path)
                 .and_then(|key| key.sync_all())
                 .map_err(|error| failed("sync", &key_path, error))?;
             sync_dir(&meta)?;
+            clear_attempt(&meta)?;
             seed
         }
         Some((Purpose::Join(earlier), _)) => {
@@ -755,7 +812,7 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     // The listener ends with the join, also with one that is given up
     // half way: left behind it would hold the port.
     let mut serving = Listening(tokio::spawn(server.run()));
-    let admitted = admission(options, &signer).await;
+    let admitted = admission(options, &signer, ca.as_deref()).await;
     ingress.shutdown();
     let _ = tokio::time::timeout(EDGE_STOP_WAIT, &mut serving.0).await;
     drop(serving);
@@ -813,7 +870,11 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
 }
 
 // Asks the seed for admission and reads the registry from it.
-async fn admission(options: &JoinOptions, signer: &NodeSigner) -> Result<Admission, Error> {
+async fn admission(
+    options: &JoinOptions,
+    signer: &NodeSigner,
+    ca: Option<&[u8]>,
+) -> Result<Admission, Error> {
     let seed = &options.seed;
     let request = JoinRequest {
         cluster: options.token.cluster,
@@ -823,7 +884,7 @@ async fn admission(options: &JoinOptions, signer: &NodeSigner) -> Result<Admissi
         zone: options.zone.clone(),
         roles: options.roles,
     };
-    let outcome = dial_join(seed, signer, request, None, JOIN_WAIT)
+    let outcome = dial_join(seed, signer, request, ca, JOIN_WAIT)
         .await
         .map_err(|error| Error::new(format!("join through {seed}: {error}")))?;
     let (node, replica, genesis, through, link) = match outcome {
@@ -962,6 +1023,7 @@ pub async fn run(
     notify: impl Fn(Notice),
 ) -> Result<(), Error> {
     let data = &options.data;
+    let ca = ca_bundle(options.ca.as_deref())?;
     // Opening the store creates its lock file. A directory that was never
     // initialised is left as it is, so that init can still take it.
     if !data.join(STORE_ID_FILE).is_file() {
@@ -1127,6 +1189,7 @@ pub async fn run(
         boot: None,
     };
     let mut links = PeerConfig::new(signer, Arc::clone(&view), local);
+    links.ca_pem = ca;
     let asking = handle.clone();
     links.catch_up = Some(Arc::new(move |_| {
         let handle = asking.clone();
@@ -1288,7 +1351,18 @@ pub enum Notice {
 // node with member id `leaving` stops: this node votes, and the other
 // voters the view shows as up are too few.
 fn leaves_no_majority(view: &RegistryView, leaving: ReplicaId) -> bool {
-    let voters = &view.cluster.voters;
+    // A change that takes effect with the next slot is what the next
+    // decision is made by.
+    let voters = match &view.cluster.change {
+        Some(change)
+            if change
+                .effective
+                .is_some_and(|slot| slot.0 <= view.applied.0 + 1) =>
+        {
+            &change.voters
+        }
+        _ => &view.cluster.voters,
+    };
     if !voters.contains(&leaving) {
         return false;
     }
@@ -1309,7 +1383,93 @@ enum Ended<C, E> {
 
 #[cfg(test)]
 mod tests {
+    use autobus_core::registry::{ClusterView, VoterChange};
+
     use super::*;
+
+    // A cluster whose nodes 1 to 3 are up, with `voters`, and a change
+    // of them if one is recorded.
+    fn cluster(voters: &[u32], change: Option<VoterChange>) -> RegistryView {
+        let bootstrap = Bootstrap {
+            cluster_id: ClusterId([1; 16]),
+            generation: GenerationId([2; 16]),
+            cluster_version: SCHEMA_VERSION,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            node_key: autobus_core::id::NodeKey([1; 32]),
+            url: "ws://n1".to_owned(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            admin_key: ClientKey([9; 32]),
+        };
+        let more = autobus_registry::TestNode {
+            roles: Roles::ALL,
+            weight: 1,
+            zone: None,
+        };
+        let registry = autobus_registry::Registry::with_nodes(bootstrap, vec![more.clone(), more])
+            .expect("a cluster");
+        let mut view = (*registry.view().expect("a view")).clone();
+        let mut nodes = (*view.nodes).clone();
+        for node in nodes.values_mut() {
+            node.up = true;
+        }
+        view.nodes = Arc::new(nodes);
+        view.cluster = Arc::new(ClusterView {
+            voters: voters.iter().copied().map(ReplicaId).collect(),
+            change,
+            ..(*view.cluster).clone()
+        });
+        view
+    }
+
+    #[test]
+    fn the_stop_warning_counts_the_voters_that_stay_up() {
+        // Three voters, all up: one may go.
+        let view = cluster(&[1, 2, 3], None);
+        assert!(!leaves_no_majority(&view, ReplicaId(1)));
+        // With one of the others away, the second to go takes the
+        // majority with it.
+        let mut short = view.clone();
+        let mut nodes = (*short.nodes).clone();
+        nodes
+            .values_mut()
+            .find(|node| node.replica == ReplicaId(3))
+            .expect("the third")
+            .up = false;
+        short.nodes = Arc::new(nodes);
+        assert!(leaves_no_majority(&short, ReplicaId(1)));
+        // A node without a vote takes nothing with it.
+        let alone = cluster(&[1], None);
+        assert!(leaves_no_majority(&alone, ReplicaId(1)));
+        assert!(!leaves_no_majority(&alone, ReplicaId(2)));
+        // One voter is about to be three: the next slot is decided by
+        // the three, and the old voter may go.
+        let applied = alone.applied;
+        let growing = |effective| {
+            cluster(
+                &[1],
+                Some(VoterChange {
+                    requested: applied,
+                    voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                    effective,
+                }),
+            )
+        };
+        assert!(!leaves_no_majority(
+            &growing(Some(Slot(applied.0 + 1))),
+            ReplicaId(1)
+        ));
+        // Until then the one voter decides alone.
+        assert!(leaves_no_majority(
+            &growing(Some(Slot(applied.0 + 2))),
+            ReplicaId(1)
+        ));
+        assert!(leaves_no_majority(&growing(None), ReplicaId(1)));
+    }
 
     #[tokio::test]
     async fn a_close_that_ends_is_waited_for() {

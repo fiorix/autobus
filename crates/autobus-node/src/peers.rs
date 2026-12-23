@@ -16,6 +16,7 @@ use autobus_core::id::{ClusterId, NodeKey};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
+use autobus_core::time::MonoTime;
 use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest, RegistryMessage};
 use autobus_nats::peer::{PeerEvent, PeerHandle, PeerReceivers};
 use autobus_registry::{Inbox, Outbox, token_hash};
@@ -317,8 +318,18 @@ async fn pump(
         let event = match event {
             PeerEvent::Up { origin } => LinkEvent::Up(origin),
             PeerEvent::Down { origin, .. } => LinkEvent::Down(origin),
-            PeerEvent::Message { origin, message } => {
-                LinkEvent::Message(origin, message, clock.now())
+            // The transport says when the message arrived. On the node's
+            // clock that is now, less what has passed since: the time
+            // in the transport's queue counts as time waited, like the
+            // time in the queue to the loop.
+            PeerEvent::Message {
+                origin,
+                message,
+                arrived,
+            } => {
+                let waited = u64::try_from(arrived.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let at = MonoTime::from_nanos(clock.now().as_nanos().saturating_sub(waited));
+                LinkEvent::Message(origin, message, at)
             }
             PeerEvent::Join { link, key, request } => {
                 desk.take(link, key, request);

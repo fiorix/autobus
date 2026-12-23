@@ -1200,6 +1200,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.status = Status::Halted(reason);
         self.boot_request = None;
         self.boot_retry_at = None;
+        self.boot_stop_at = None;
         self.failing = None;
         self.abandon();
     }
@@ -1381,7 +1382,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             } if Some(request) == self.boot_request => {
                 self.boot_request = None;
                 self.boot_ambiguous = false;
-                self.boot_stop_at = None;
                 let current = self
                     .view
                     .nodes
@@ -1591,6 +1591,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     fn start(&mut self, boot: Incarnation) {
+        // The boot is through, so a stop that waited for it waits no
+        // longer on that account.
+        self.boot_stop_at = None;
         let mut coordinator = Coordinator::new(boot, Arc::clone(&self.view));
         // Every voter may act for a shard with no current epoch. With one
         // voter that is this node.
@@ -2158,16 +2161,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.catch_up_at = None;
             self.ask_barrier();
         }
-        // A stop has waited long enough for a boot nobody can account
-        // for. The node never ran, so there is nothing to close in order.
-        if self.status == Status::Booting
-            && self.opening.is_none()
-            && self.boot_stop_at.is_some_and(|at| now >= at)
-        {
-            self.boot_request = None;
-            self.boot_retry_at = None;
+        // A stop has waited long enough for the boot. While nobody can
+        // account for the boot the node never ran, and there is nothing
+        // to close in order. Once the registry has applied it and only
+        // the store's journal for it is still out, the store is what
+        // keeps the node, and the node ends as it does for any store
+        // that does not answer.
+        if self.status == Status::Booting && self.boot_stop_at.is_some_and(|at| now >= at) {
             self.boot_stop_at = None;
-            self.status = Status::BootUnresolved;
+            if self.opening.is_some() {
+                self.halt(HaltReason::Storage);
+            } else {
+                self.boot_request = None;
+                self.boot_retry_at = None;
+                self.status = Status::BootUnresolved;
+            }
         }
         // The first step of a boot, and every step that the registry
         // refused or lost, asked again: the barrier while no boot was
