@@ -29,15 +29,16 @@ use autobus_core::wire::{
     Reply, Request, Seal, Store, StoreAnswer,
 };
 use autobus_nats::peer::proto::{
-    ClientAuth, ClientHello, ConnectHello, HandshakeRole, PeerFrame, ServerAuthAck,
-    ServerHandshakeMsg, TranscriptInput, build_link_transcript,
+    ClientAuth, ClientHello, ConnectHello, HandshakeRole, JoinHello, JoinServerHello, PeerFrame,
+    ServerAuthAck, ServerHandshakeMsg, TranscriptInput, WIRE_VERSION_MAX, WIRE_VERSION_MIN,
+    build_link_transcript,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, DisconnectReason, EdgeLimits, HandshakeReject,
-    IngressHandle, JoinError, JoinOutcome, NKeySeed, NodeSigner, PeerAcceptor, PeerCatchUp,
-    PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError, ProbeError,
-    ProbeResult, Server, ServerConfig, TokenCreateRequest, dial_join, peer_endpoint_url,
-    peer_transport, probe_peer, token_hash,
+    Client, ClientConfig, ClientError, DisconnectReason, EdgeLimits, HandshakeError,
+    HandshakeReject, IngressHandle, JoinError, JoinOutcome, NKeySeed, NodeSigner, PeerAcceptor,
+    PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError,
+    ProbeError, ProbeResult, Server, ServerConfig, TokenCreateRequest, dial_join,
+    peer_endpoint_url, peer_transport, probe_peer, token_hash,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -2091,4 +2092,192 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
     admin_client.close().await;
     handle.shutdown();
     server_task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn version_1_peer_is_refused_by_version_2_node_for_links_and_joins() {
+    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (2, 2));
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(6)),
+        ),
+    );
+    let view = build_view(CLUSTER, GEN, Slot(10), nodes);
+
+    // Node 1 uses the default wire version range (2..=2); Node 2 offers only 1..=1.
+    let cfg1 = PeerConfig::new(
+        s1,
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+    assert_eq!((cfg1.min_version, cfg1.max_version), (2, 2));
+
+    let mut cfg2 = PeerConfig::new(
+        s2,
+        Arc::clone(&view),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        },
+    );
+    cfg2.min_version = 1;
+    cfg2.max_version = 1;
+
+    let mut node_v2 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut node_v1 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    // 1. Node offering only version 1 dialing version-2 node is refused with
+    //    IncompatibleVersion { 2..=2 } and emits the operator-facing error.
+    let v1_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v1.rx.control.recv().await {
+            match ev {
+                PeerEvent::Up { .. } => panic!("incompatible version-1 peer must never reach Up"),
+                PeerEvent::HandshakeFailed {
+                    node: Some(n),
+                    class: Some(LinkClass::Control),
+                    dialed: true,
+                    error,
+                } => {
+                    assert_eq!(n, NodeId(1));
+                    return error;
+                }
+                _ => {}
+            }
+        }
+        panic!("control receiver closed before HandshakeFailed");
+    })
+    .await
+    .expect("timed out waiting for version-1 HandshakeFailed");
+    assert_eq!(
+        v1_err,
+        HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
+            local_min: 2,
+            local_max: 2,
+        })
+    );
+    assert_eq!(
+        v1_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 2..=2)"
+    );
+    assert_eq!(
+        node_v1
+            .peers
+            .last_handshake_error(NodeId(1), LinkClass::Control),
+        Some(v1_err)
+    );
+
+    // 2. Version-2 node dialing version-1 node is likewise refused with 1..=1.
+    let v2_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v2.rx.control.recv().await {
+            match ev {
+                PeerEvent::Up { .. } => panic!("incompatible version-2 peer must never reach Up"),
+                PeerEvent::HandshakeFailed {
+                    node: Some(n),
+                    class: Some(LinkClass::Control),
+                    dialed: true,
+                    error,
+                } => {
+                    assert_eq!(n, NodeId(2));
+                    return error;
+                }
+                _ => {}
+            }
+        }
+        panic!("control receiver closed before HandshakeFailed");
+    })
+    .await
+    .expect("timed out waiting for version-2 HandshakeFailed");
+    assert_eq!(
+        v2_err,
+        HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
+            local_min: 1,
+            local_max: 1,
+        })
+    );
+    assert_eq!(
+        v2_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 1..=1)"
+    );
+
+    // 3. A join offering only version 1 is refused by the version-2 seed with
+    //    IncompatibleVersion { 2..=2 }.
+    let peer_url1 = peer_endpoint_url(&url1).expect("peer url");
+    let joiner = NodeSigner::generate();
+    let (mut ws, _) = connect_async(&peer_url1).await.expect("connect join");
+    let join_hello = JoinHello {
+        min_version: 1,
+        max_version: 1,
+        key: joiner.node_key(),
+        nonce: [0x55; 32],
+        dialed_url: peer_url1,
+    };
+    ws.send(Message::Binary(Bytes::from(
+        ConnectHello::Join(join_hello).to_bytes(),
+    )))
+    .await
+    .expect("send join hello");
+    let Message::Binary(reply) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("join reply timeout")
+        .expect("ws stream")
+        .expect("ws frame")
+    else {
+        panic!("expected binary JoinServerHello");
+    };
+    let join_reply = JoinServerHello::from_slice(&reply).expect("decode JoinServerHello");
+    assert_eq!(
+        join_reply,
+        JoinServerHello::Reject(HandshakeReject::IncompatibleVersion {
+            local_min: 2,
+            local_max: 2,
+        })
+    );
+    if let JoinServerHello::Reject(reject) = join_reply {
+        assert_eq!(
+            reject.to_string(),
+            "incompatible wire protocol version (supported 2..=2)"
+        );
+    }
+
+    node_v1.stop().await;
+    node_v2.stop().await;
 }
