@@ -3,7 +3,7 @@
 //! Everything here is a pure function of the log. The order in which each
 //! struct lists its fields for the codec is the snapshot schema.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec_struct;
@@ -106,6 +106,9 @@ pub(crate) struct Node {
     pub state: NodeState,
     pub up: bool,
     pub boot: Option<Boot>,
+    /// The nonces of all earlier boots. A nonce names one process, so none
+    /// may come back.
+    pub used_nonces: BTreeSet<[u8; 16]>,
 }
 
 codec_struct!(Node {
@@ -117,7 +120,8 @@ codec_struct!(Node {
     weight,
     state,
     up,
-    boot
+    boot,
+    used_nonces
 });
 
 impl Node {
@@ -235,8 +239,15 @@ pub(crate) struct EpochState {
     /// Bytes the sequencer reported as admitted when it asked for a reseat.
     pub reported_bytes: Option<u64>,
     pub decision: Option<DecisionState>,
+    /// The first proof that the sequencer stopped.
     pub stop: Option<StopEvidence>,
+    /// The final commit from the sequencer's own stop receipt, which can
+    /// arrive after another proof.
+    pub final_commit: Option<Offset>,
     pub recovered: Option<Slot>,
+    /// What the receipts of the recovery proved, ascending by holder. It
+    /// stays as it was when locations are withdrawn later.
+    pub receipts: Vec<Receipt>,
     /// Ascending by node, then range.
     pub locations: Vec<Copies>,
     /// What an operator declared lost, in the order it applied.
@@ -256,10 +267,22 @@ codec_struct!(EpochState {
     reported_bytes,
     decision,
     stop,
+    final_commit,
     recovered,
+    receipts,
     locations,
     forced
 });
+
+/// The ranges one holder verified for a decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Receipt {
+    pub holder: Incarnation,
+    /// Ascending, not touching each other.
+    pub ranges: Vec<OffsetRange>,
+}
+
+codec_struct!(Receipt { holder, ranges });
 
 /// The record of one explicit loss declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -322,6 +345,29 @@ impl EpochState {
             .as_ref()
             .map(|d| retained(self.repair_from(), d.end, &d.losses))
             .unwrap_or_default()
+    }
+
+    /// Every slot the epoch refers to.
+    fn slots(&self) -> impl Iterator<Item = Slot> {
+        let members = self.members.iter().flat_map(|m| {
+            let fence = m.fence.map(|f| [f.answered_by.boot_slot, f.applied]);
+            std::iter::once(m.replica.boot_slot).chain(fence.into_iter().flatten())
+        });
+        let attested = match &self.stop {
+            Some(StopEvidence::ProcessExited { attested_by }) => Some(attested_by.boot_slot),
+            _ => None,
+        };
+        let decided = self.decision.as_ref().map(|d| d.decided_at);
+        [self.created, self.sequencer.boot_slot]
+            .into_iter()
+            .chain(
+                [self.superseded, decided, self.recovered, attested]
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(members)
+            .chain(self.receipts.iter().map(|r| r.holder.boot_slot))
+            .chain(self.forced.iter().map(|f| f.slot))
     }
 
     pub fn version(&self) -> Option<u32> {
@@ -426,16 +472,27 @@ impl State {
         self.shards.get(shard.0 as usize)
     }
 
-    /// Checks the invariants the transitions maintain, so that a snapshot
-    /// no transition could have written is refused.
-    pub fn check(&self) -> Result<(), &'static str> {
+    /// Checks the invariants that the transitions through `applied`
+    /// maintain, so that a snapshot no transition could have written is
+    /// refused.
+    pub fn check(&self, applied: Slot) -> Result<(), &'static str> {
         let ensure = |ok: bool, what| if ok { Ok(()) } else { Err(what) };
         ensure(!self.cluster.generations.is_empty(), "no generation")?;
         ensure(
             self.shards.len() as u64 == u64::from(self.cluster.shard_count),
             "shard count",
         )?;
+        ensure(self.cluster.version > 0, "cluster version")?;
+        ensure(
+            self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
+            "boot from a later slot",
+        )?;
         for (index, shard) in self.shards.iter().enumerate() {
+            let latest = shard.last_decision.max(shard.hold.map(|hold| hold.since));
+            ensure(
+                latest <= Some(applied),
+                "decision or hold from a later slot",
+            )?;
             let mut unresolved = false;
             for (i, epoch) in shard.epochs.iter().enumerate() {
                 let last = i + 1 == shard.epochs.len();
@@ -475,6 +532,18 @@ impl State {
                 ensure(
                     (epoch.phase == Phase::Recovered) == epoch.recovered.is_some(),
                     "recovery and phase disagree",
+                )?;
+                ensure(
+                    epoch.slots().all(|slot| slot <= applied),
+                    "epoch from a later slot",
+                )?;
+                ensure(
+                    epoch.stop.is_some() || epoch.final_commit.is_none(),
+                    "final commit without a stop",
+                )?;
+                ensure(
+                    epoch.phase == Phase::Recovered || epoch.receipts.is_empty(),
+                    "receipts before recovery",
                 )?;
                 if let Some(decision) = &epoch.decision {
                     ensure(
@@ -539,7 +608,10 @@ impl Shard {
     /// Expires what registry time bounds: reseat exclusions and pacing, and
     /// the message ID hold. Returns whether the hold changed.
     pub fn elapse(&mut self, now_ms: u64, cooldown_ms: u64) -> bool {
-        let cooling = |at: &u64| at.saturating_add(cooldown_ms) > now_ms;
+        // Elapsed time cannot overflow, and a deadline near the end of the
+        // clock could.
+        let elapsed = |since_ms: u64| now_ms.saturating_sub(since_ms);
+        let cooling = |at: &u64| elapsed(*at) < cooldown_ms;
         self.exclusions.retain(|_, at| cooling(at));
         self.reseats.retain(cooling);
         let Some(hold) = &mut self.hold else {
@@ -549,7 +621,7 @@ impl Shard {
         // it, so the window counts from that tick and not from the hold.
         let stamped = hold.base_ms.is_none();
         let base_ms = *hold.base_ms.get_or_insert(now_ms);
-        let over = now_ms >= base_ms.saturating_add(hold.window_ms);
+        let over = elapsed(base_ms) >= hold.window_ms;
         if over {
             self.hold = None;
         }

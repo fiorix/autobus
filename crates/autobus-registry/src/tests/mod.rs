@@ -13,14 +13,14 @@ use std::sync::Arc;
 
 use autobus_core::codec::Encode;
 use autobus_core::id::{
-    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset, Roles,
-    ShardId, Slot,
+    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey, Offset,
+    Roles, ShardId, Slot,
 };
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, CommitReport, DurableReport, EpochView, FenceReceipt, Outcome,
-    Proposal, RegistryView, RepairReceipt, SealAnswer, Settings, ShardView, StopEvidence,
-    TailReport,
+    Proposal, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer, Settings, ShardView,
+    StopEvidence, TailReport,
 };
 
 use crate::{Entry, Registry, TestNode, decode_proposal};
@@ -128,7 +128,7 @@ impl Rig {
             assert_eq!(self.state_bytes(), before, "a rejection left a trace");
         }
         if let Some(state) = self.registry.state() {
-            state.check().expect("invariants hold");
+            state.check(slot).expect("invariants hold");
         }
 
         let again = self.restored.apply(slot, &proposal).expect("next slot");
@@ -300,6 +300,7 @@ impl Rig {
 
     pub fn commit(&self, key: EpochKey, committed: u64) -> CommitReport {
         CommitReport {
+            key,
             sequencer: self.epoch(key).sequencer,
             committed: offset(committed),
         }
@@ -307,7 +308,11 @@ impl Rig {
 
     pub fn durable(&self, key: EpochKey, node: u64, through: u64) -> DurableReport {
         DurableReport {
-            member: self.epoch(key).replica(NodeId(node)).expect("member"),
+            member: Member {
+                key,
+                sequencer: self.epoch(key).sequencer,
+                replica: self.epoch(key).replica(NodeId(node)).expect("member"),
+            },
             through: offset(through),
         }
     }
@@ -331,11 +336,42 @@ impl Rig {
         }
     }
 
+    /// `command`, a forced end, with what the registry derives right now as
+    /// the reviewed end and losses.
+    pub fn review(&self, mut command: Command) -> Command {
+        let mut changed = |end: Offset, losses: Vec<LossRange>| {
+            if let Command::ForceEnd { reviewed, .. } = &mut command {
+                *reviewed = Some(ReviewedEnd { end, losses });
+            }
+            let proposal = Proposal {
+                version: 1,
+                from: Some(self.incarnation(1)),
+                commands: vec![command.clone()],
+            };
+            let mut registry = self.registry.clone();
+            let entry = registry.apply(registry.next_slot(), &proposal);
+            match entry.expect("next slot").outcomes[0] {
+                Err(Rejected::ReviewChanged { end }) => Some(end),
+                _ => None,
+            }
+        };
+        if let Some(end) = changed(Offset::MAX, Vec::new())
+            && changed(end, Vec::new()).is_some()
+        {
+            let tail = end.next().and_then(LossRange::unknown_tail);
+            changed(end, tail.into_iter().collect());
+        }
+        command
+    }
+
     pub fn stop(&self, key: EpochKey, committed: u64) -> Command {
+        let sequencer = self.epoch(key).sequencer;
         Command::StopSequencer {
             key,
-            sequencer: self.epoch(key).sequencer,
+            sequencer,
             evidence: StopEvidence::Stopped {
+                key,
+                sequencer,
                 committed: offset(committed),
             },
         }

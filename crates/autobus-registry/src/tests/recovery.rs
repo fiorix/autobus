@@ -595,7 +595,7 @@ fn reports_of_strangers_are_refused() {
     let mut commit = s.commit(key, 1);
     commit.sequencer = s.incarnation(spare);
     let mut durable = s.durable(key, s.members[0], 1);
-    durable.member = s.incarnation(spare);
+    durable.member.replica = s.incarnation(spare);
     for (commits, durable) in [(vec![commit], Vec::new()), (Vec::new(), vec![durable])] {
         assert_eq!(
             s.run(Command::AdvanceProven {
@@ -612,6 +612,8 @@ fn reports_of_strangers_are_refused() {
             key,
             sequencer,
             evidence: StopEvidence::Stopped {
+                key,
+                sequencer,
                 committed: Offset::ZERO
             }
         }),
@@ -735,7 +737,7 @@ fn the_write_budget_spans_successors_until_none_is_unresolved() {
 
 fn force(s: &Shard, range: Option<OffsetRange>, gone: &[u64], request: u8) -> Command {
     let epoch = s.epoch(s.key);
-    Command::ForceEnd {
+    let command = Command::ForceEnd {
         request_id: [request; 16],
         by: ADMIN,
         key: s.key,
@@ -744,10 +746,16 @@ fn force(s: &Shard, range: Option<OffsetRange>, gone: &[u64], request: u8) -> Co
             version: epoch.decision.map(|d| d.version),
         },
         range,
+        reviewed: None,
         gone: gone.iter().map(|n| s.incarnation(*n)).collect(),
         answers: Vec::new(),
         accept_loss: true,
         reason: "disk destroyed".to_owned(),
+    };
+    if range.is_none() && epoch.phase == Phase::Fenced {
+        s.review(command)
+    } else {
+        command
     }
 }
 
@@ -819,6 +827,7 @@ struct ForceFields<'a> {
     by: &'a mut autobus_core::id::ClientKey,
     expect: &'a mut ExpectedState,
     range: &'a mut Option<OffsetRange>,
+    reviewed: &'a mut Option<ReviewedEnd>,
     gone: &'a mut Vec<Incarnation>,
     answers: &'a mut Vec<SealAnswer>,
     accept_loss: &'a mut bool,
@@ -830,6 +839,7 @@ fn set(command: &mut Command, edit: impl FnOnce(&mut ForceFields<'_>)) {
         by,
         expect,
         range,
+        reviewed,
         gone,
         answers,
         accept_loss,
@@ -843,6 +853,7 @@ fn set(command: &mut Command, edit: impl FnOnce(&mut ForceFields<'_>)) {
         by,
         expect,
         range,
+        reviewed,
         gone,
         answers,
         accept_loss,
@@ -1128,4 +1139,397 @@ fn a_lossy_restart_of_a_lone_node_recovers_in_three_steps() {
     assert_eq!(entry.changed.shards, [ShardId(0)]);
     assert_eq!(rig.epoch(key).locations, [at(1, 1, 6)]);
     assert!(rig.shard().id_hold.is_some());
+}
+
+/// Two superseded epochs of different shards with the same sequencer and
+/// the same members.
+fn twins() -> (Rig, EpochKey, EpochKey) {
+    let mut rig = Rig::new(3, 8, 3);
+    let view = rig.view();
+    let first: Vec<_> = view.shards.iter().filter_map(|s| s.current()).collect();
+    let (x, y) = first
+        .iter()
+        .enumerate()
+        .find_map(|(i, x)| {
+            let twin = first[i + 1..].iter().find(|y| y.sequencer == x.sequencer);
+            twin.map(|y| (x.key, y.key))
+        })
+        .expect("eight shards on three nodes");
+    rig.reseat_shard(x.shard, &[], 0).expect("reseat");
+    rig.reseat_shard(y.shard, &[], 0).expect("reseat");
+    (rig, x, y)
+}
+
+#[test]
+fn reports_count_only_for_the_epoch_they_name() {
+    let (mut rig, x, y) = twins();
+    let commits = |rig: &Rig, key| vec![rig.commit(key, 100)];
+    let durable = |rig: &Rig, key| {
+        let reports = (1..=3).map(|n| rig.durable(key, n, 100));
+        reports.collect::<Vec<_>>()
+    };
+    let advance = |key, commits, durable| Command::AdvanceProven {
+        key,
+        commits,
+        durable,
+    };
+    let invalid = Err(Rejected::Invalid);
+    let (own_commits, other_commits) = (commits(&rig, y), commits(&rig, x));
+    let (own_durable, other_durable) = (durable(&rig, y), durable(&rig, x));
+    // One wrong value among right ones is enough, wherever it stands.
+    let mut mixed = own_durable.clone();
+    mixed[2] = other_durable[2];
+    let mut both = own_commits.clone();
+    both.extend(&other_commits);
+    let answers = rig.answers(y, &[1, 2, 3].map(|n| (n, tail(true, 100, 0))));
+    let decided = |commits: &[CommitReport], durable: &[DurableReport]| Command::Decided {
+        key: y,
+        answers: answers.clone(),
+        commits: commits.to_vec(),
+        durable: durable.to_vec(),
+    };
+    for command in [
+        advance(y, other_commits.clone(), Vec::new()),
+        advance(y, both, Vec::new()),
+        advance(y, Vec::new(), other_durable.clone()),
+        advance(y, own_commits.clone(), mixed.clone()),
+        advance(x, own_commits.clone(), own_durable.clone()),
+        decided(&other_commits, &own_durable),
+        decided(&own_commits, &mixed),
+        Command::SealClean {
+            key: y,
+            answers: answers.clone(),
+            commits: other_commits,
+        },
+    ] {
+        assert_eq!(rig.run(command.clone()), invalid, "{command:?}");
+    }
+    // The epoch, the sequencer and the replica each have to match.
+    let edits: [fn(&mut DurableReport); 3] = [
+        |r| r.member.key.epoch = r.member.key.epoch.next().expect("epoch"),
+        |r| r.member.sequencer.boot_slot.0 += 1,
+        |r| r.member.replica.boot_slot.0 += 1,
+    ];
+    for edit in edits {
+        let mut durable = own_durable.clone();
+        edit(&mut durable[1]);
+        assert_eq!(rig.run(advance(y, Vec::new(), durable)), invalid);
+    }
+
+    // The same rule holds for what a reseat carries.
+    let open = rig.view().shards[y.shard.0 as usize].clone();
+    let open = open.current().expect("assigned");
+    let command = Command::Reseat {
+        key: open.key,
+        sequencer: open.sequencer,
+        timed_out: Vec::new(),
+        committed: Offset::ZERO,
+        durable: vec![own_durable[0]],
+        unreleased_bytes: 0,
+    };
+    assert_eq!(rig.apply(Some(open.sequencer), command), invalid);
+
+    rig.run(decided(&[], &[])).expect("decided");
+    assert_eq!(rig.epoch(y).committed_prefix, Offset::ZERO);
+    rig.run(advance(y, own_commits, own_durable))
+        .expect("its own reports");
+    assert_eq!(rig.epoch(y).repair_from(), offset(100));
+}
+
+#[test]
+fn a_stop_receipt_stops_only_the_epoch_it_names() {
+    let (mut rig, x, y) = twins();
+    let tails = [1, 2, 3].map(|n| (n, tail(false, 0, 0)));
+    let command = rig.decided(y, &tails);
+    rig.run(command).expect("decided");
+    let Command::StopSequencer {
+        sequencer,
+        evidence,
+        ..
+    } = rig.stop(x, 0)
+    else {
+        panic!("a stop");
+    };
+    let command = Command::StopSequencer {
+        key: y,
+        sequencer,
+        evidence,
+    };
+    assert_eq!(rig.run(command), Err(Rejected::Invalid));
+    let recover = rig.recovered(y, &[]);
+    assert_eq!(rig.run(recover.clone()), Err(Rejected::StopRequired));
+
+    // The receipt names its sequencer as well.
+    let mut other = sequencer;
+    other.boot_slot.0 += 1;
+    for (outer, inner) in [(sequencer, other), (other, sequencer)] {
+        let command = Command::StopSequencer {
+            key: y,
+            sequencer: outer,
+            evidence: StopEvidence::Stopped {
+                key: y,
+                sequencer: inner,
+                committed: Offset::ZERO,
+            },
+        };
+        assert_eq!(rig.run(command), Err(Rejected::Invalid));
+    }
+    let command = rig.stop(y, 0);
+    rig.run(command).expect("its own receipt");
+    rig.run(recover).expect("recovered");
+}
+
+#[test]
+fn a_delayed_forced_end_never_declares_more_than_was_reviewed() {
+    let mut s = closing(0);
+    let [a, b, c] = s.members;
+    let key = s.key;
+    let answers = s.answers(key, &[(a, tail(false, 100, 0))]);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    let delayed = force(&s, None, &[b, c], 1);
+
+    // A restarts with damage while the request waits at a relay.
+    s.boot(a);
+    let mut shorter = tail(false, 30, 0);
+    shorter.unavailable = vec![range(31, 100)];
+    let answers = s.answers(key, &[(a, shorter)]);
+    s.run(Command::Fenced { key, answers }).expect("damaged");
+    let changed = Err(Rejected::ReviewChanged { end: offset(30) });
+    assert_eq!(s.run(delayed.clone()), changed);
+    assert_eq!(s.epoch(key).phase, Phase::Fenced);
+
+    // The answers of the command itself count too.
+    let mut answered = force(&s, None, &[b, c], 1);
+    let answer = s.answer(key, a, Some(tail(false, 20, 0)));
+    set(&mut answered, |f| f.answers.push(answer));
+    let changed = Err(Rejected::ReviewChanged { end: offset(20) });
+    assert_eq!(s.run(answered), changed);
+    // So does a loss that differs while the end is the same.
+    let good = force(&s, None, &[b, c], 1);
+    let changed = Err(Rejected::ReviewChanged { end: offset(30) });
+    for losses in [vec![], vec![LossRange::bounded(range(31, 100))]] {
+        let command = edited(good.clone(), |c| {
+            set(c, |f| {
+                f.reviewed.as_mut().expect("reviewed").losses = losses
+            });
+        });
+        assert_eq!(s.run(command), changed);
+    }
+    let unreviewed = edited(good.clone(), |c| set(c, |f| *f.reviewed = None));
+    assert_eq!(s.run(unreviewed), Err(Rejected::Invalid));
+
+    // A rejection is not remembered, so the same request can be reviewed
+    // again.
+    assert_eq!(
+        s.run(good.clone()),
+        Ok(Applied::ForceEnd {
+            version: 0,
+            losses: vec![unknown_tail(31)]
+        })
+    );
+    // Once the end is fixed there is nothing to review.
+    let command = edited(force(&s, Some(range(1, 1)), &[a, b, c], 2), |c| {
+        let Command::ForceEnd { reviewed, .. } = good else {
+            panic!("a forced end");
+        };
+        set(c, |f| *f.reviewed = reviewed);
+    });
+    assert_eq!(s.run(command), Err(Rejected::Invalid));
+}
+
+#[test]
+fn known_damage_survives_a_delayed_copy_of_an_earlier_report() {
+    let mut rig = Rig::new(1, 1, 1);
+    let key = rig.current();
+    rig.reseat(&[], 100).expect("reseat");
+    let first = rig.answers(key, &[(1, tail(false, 100, 100))]);
+    let fenced = |answers| Command::Fenced { key, answers };
+    rig.run(fenced(first.clone())).expect("fenced");
+    rig.boot(1);
+    let mut damaged = tail(false, 30, 100);
+    damaged.beyond = vec![range(51, 60)];
+    damaged.unavailable = vec![range(31, 40)];
+    let answers = rig.answers(key, &[(1, damaged)]);
+    rig.run(fenced(answers)).expect("damaged");
+    rig.run(fenced(first)).expect("a copy that was delayed");
+    let held = |rig: &Rig| {
+        let state = rig.registry.state().expect("state");
+        let member = &state.shards[0].epochs[0].members[0];
+        let tail = member.tail.clone().expect("reported");
+        (tail.tail, tail.beyond, tail.unavailable, member.durable)
+    };
+    // What was missing without a word is as gone as what was named.
+    let expected = (
+        offset(30),
+        vec![range(51, 60)],
+        vec![range(31, 50), range(61, 100)],
+        offset(100),
+    );
+    assert_eq!(held(&rig), expected);
+
+    let command = rig.decided(key, &[]);
+    rig.run(command).expect("decided");
+    let decision = rig.epoch(key).decision.expect("decided");
+    assert_eq!(decision.end, offset(30));
+    assert_eq!(decision.losses, [unknown_tail(31)]);
+    assert_eq!(decision.sources, [at(1, 1, 30)]);
+    assert_eq!(decision.retained_bytes, 3_000);
+}
+
+#[test]
+fn a_member_may_report_more_when_nothing_was_damaged() {
+    let mut s = closing(0);
+    let [a, ..] = s.members;
+    let key = s.key;
+    let fence = |s: &mut Shard, report| {
+        let answers = s.answers(key, &[(a, report)]);
+        s.run(Command::Fenced { key, answers }).expect("fenced");
+        let state = s.registry.state().expect("state");
+        let member = state.shards[0].epochs[0].members.iter();
+        let tail = member.filter_map(|m| m.tail.clone()).next();
+        tail.expect("reported")
+    };
+    fence(&mut s, tail(false, 10, 0));
+    assert_eq!(fence(&mut s, tail(false, 25, 0)), tail(false, 25, 0));
+    // A tail between two reports keeps the larger size.
+    let mut hole = tail(false, 10, 0);
+    hole.unavailable = vec![range(21, 22)];
+    let mut merged = tail(false, 10, 0);
+    merged.unavailable = vec![range(11, 25)];
+    assert_eq!(fence(&mut s, hole), merged);
+    let mut all_gone = tail(false, 0, 0);
+    all_gone.unavailable = vec![range(1, 1)];
+    let nothing = fence(&mut s, all_gone);
+    assert_eq!((nothing.tail, nothing.retained_bytes), (Offset::ZERO, 0));
+    assert_eq!(nothing.unavailable, [range(1, 25)]);
+    let nothing = fence(&mut s, tail(false, 10, 0));
+    assert_eq!((nothing.tail, nothing.retained_bytes), (Offset::ZERO, 0));
+}
+
+#[test]
+fn a_forced_end_needs_every_member_even_beside_a_clean_tail() {
+    let mut s = closing(0);
+    let [a, b, c] = s.members;
+    let key = s.key;
+    let answers = s.answers(key, &[(a, tail(true, 30, 0))]);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    let command = force(&s, None, &[b], 1);
+    let missing = vec![NodeId(c)];
+    assert_eq!(
+        s.run(command),
+        Err(Rejected::IncompleteEvidence { missing })
+    );
+    // The ordinary decision needs no more than the clean tail.
+    let command = s.decided(key, &[]);
+    assert!(
+        s.registry
+            .clone()
+            .apply(s.registry.next_slot(), &by_first(&s, command))
+            .is_ok_and(|entry| entry.outcomes[0].is_ok())
+    );
+    let command = force(&s, None, &[b, c], 1);
+    s.run(command).expect("forced");
+    let decision = s.epoch(key).decision.expect("decided");
+    assert_eq!((decision.end, decision.losses), (offset(30), Vec::new()));
+}
+
+fn by_first(rig: &Rig, command: Command) -> Proposal {
+    Proposal {
+        version: 1,
+        from: Some(rig.incarnation(1)),
+        commands: vec![command],
+    }
+}
+
+#[test]
+fn a_final_commit_counts_after_another_proof_of_the_stop() {
+    let mut rig = Rig::new(1, 1, 1);
+    let key = rig.current();
+    let sequencer = rig.epoch(key).sequencer;
+    rig.reseat(&[], 38).expect("reseat");
+    let attested_by = rig.boot(1);
+    let durable = vec![rig.durable(key, 1, 40)];
+    let answers = rig.answers(key, &[(1, tail(false, 40, 38))]);
+    rig.run(Command::Decided {
+        key,
+        answers,
+        commits: Vec::new(),
+        durable,
+    })
+    .expect("decided");
+    let exited = StopEvidence::ProcessExited { attested_by };
+    let command = Command::StopSequencer {
+        key,
+        sequencer,
+        evidence: exited.clone(),
+    };
+    rig.run(command.clone()).expect("exited");
+    assert_eq!(rig.epoch(key).repair_from(), offset(38));
+
+    let receipt = rig.stop(key, 40);
+    rig.run(receipt.clone()).expect("the delayed receipt");
+    assert_eq!(rig.epoch(key).repair_from(), offset(40));
+    let state = |rig: &Rig| rig.registry.state().expect("state").shards[0].epochs[0].clone();
+    assert_eq!(state(&rig).stop, Some(exited));
+    // Repeats of either change nothing, and there is only one final commit.
+    let before = rig.state_bytes();
+    rig.run(receipt).expect("a repeat");
+    rig.run(command).expect("a repeat");
+    assert_eq!(rig.state_bytes(), before);
+    for other in [39, 41] {
+        let command = rig.stop(key, other);
+        assert_eq!(
+            rig.run(command),
+            Err(Rejected::Contradiction { node: NodeId(1) })
+        );
+    }
+    let command = rig.recovered(key, &[]);
+    rig.run(command).expect("nothing is left to repair");
+}
+
+#[test]
+fn receipts_are_kept_as_they_were_given() {
+    let mut s = closing(0);
+    let [a, b, c] = s.members;
+    let (key, spare) = (s.key, s.spare);
+    let command = s.decided(key, &[(a, tail(true, 6, 0))]);
+    s.run(command).expect("decided");
+    let command = s.recovered(
+        key,
+        &[
+            (spare, &[range(4, 6), range(1, 2)]),
+            (b, &[range(1, 6)]),
+            (a, &[range(3, 6)]),
+            (a, &[range(1, 3)]),
+            (spare, &[range(3, 3)]),
+            (c, &[]),
+        ],
+    );
+    let mut holders = [a, b, spare];
+    holders.sort_unstable();
+    let expected = holders.map(|node| crate::state::Receipt {
+        holder: s.incarnation(node),
+        ranges: vec![range(1, 6)],
+    });
+    s.run(command).expect("recovered");
+    let receipts = |s: &Shard| {
+        let state = s.registry.state().expect("state");
+        state.shards[0].epochs[0].receipts.clone()
+    };
+    assert_eq!(receipts(&s), expected);
+
+    // A later boot of a holder and a later loss change what can be read,
+    // not what was proven.
+    s.boot(spare);
+    let command = s.stop(key, 0);
+    s.run(command).expect("stopped");
+    let command = force(&s, Some(range(2, 6)), &[a, b, c, spare], 1);
+    s.run(command).expect("forced");
+    assert!(
+        s.epoch(key)
+            .locations
+            .iter()
+            .all(|l| l.range == range(1, 1))
+    );
+    assert_eq!(receipts(&s), expected);
 }

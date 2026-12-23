@@ -1,5 +1,7 @@
 //! Clusters for deterministic tests.
 
+use std::collections::BTreeSet;
+
 use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
 use autobus_core::registry::{Bootstrap, Command, NodeState, Proposal, Rejected};
 
@@ -19,7 +21,8 @@ pub struct TestNode {
 
 impl Registry {
     /// A registry that applied `bootstrap` at slot 0 and also holds `nodes`,
-    /// which get the ids 2, 3 and so on. None of them has booted.
+    /// which get the ids 2, 3 and so on. All of them are voters, and none
+    /// has booted.
     ///
     /// This stands in for admission, so the state is not reachable from the
     /// log alone. Restore it from a snapshot, not by replay.
@@ -36,6 +39,7 @@ impl Registry {
         entry.outcomes.into_iter().collect::<Result<Vec<_>, _>>()?;
         registry.edit(|state| {
             for (node, id) in nodes.into_iter().zip(2_u8..) {
+                state.cluster.voters.push(ReplicaId(u32::from(id)));
                 state.nodes.insert(
                     NodeId(u64::from(id)),
                     Node {
@@ -48,6 +52,7 @@ impl Registry {
                         state: NodeState::Active,
                         up: false,
                         boot: None,
+                        used_nonces: BTreeSet::new(),
                     },
                 );
             }

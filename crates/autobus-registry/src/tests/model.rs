@@ -495,6 +495,8 @@ impl World {
         let evidence = if self.alive[s] && current == sequencer {
             self.epochs[e].stopped = true;
             StopEvidence::Stopped {
+                key,
+                sequencer,
                 committed: offset(self.epochs[e].committed),
             }
         } else if self.alive[s] {
@@ -552,10 +554,16 @@ impl World {
                 version: view.decision.map(|d| d.version),
             },
             range,
+            reviewed: None,
             gone: gone.into_iter().map(|n| self.incarnation(n)).collect(),
             answers,
             accept_loss: true,
             reason: "destroyed".to_owned(),
+        };
+        let command = if phase == Phase::Fenced {
+            self.rig.review(command)
+        } else {
+            command
         };
         self.submit("forced", command);
     }

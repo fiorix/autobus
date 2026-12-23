@@ -16,6 +16,8 @@ use crate::view::ViewCache;
 
 /// A digest is taken after every slot that completes this many.
 const DIGEST_INTERVAL: u64 = 1_024;
+/// Never decided, so that every applied slot has a successor.
+const LAST_SLOT: Slot = Slot(u64::MAX);
 /// How many digests are kept for comparison with peers.
 const DIGESTS_KEPT: usize = 4;
 
@@ -77,6 +79,10 @@ pub enum ApplyError {
         /// The cluster version the binary would need.
         needed: u32,
     },
+    /// A proposal names schema version 0, which never existed.
+    Malformed,
+    /// The last slot is never applied, because none could follow it.
+    Exhausted,
 }
 
 impl fmt::Display for ApplyError {
@@ -86,11 +92,25 @@ impl fmt::Display for ApplyError {
             Self::Unsupported { needed } => {
                 write!(f, "entry needs a binary that supports version {needed}")
             }
+            Self::Malformed => f.write_str("entry names schema version 0"),
+            Self::Exhausted => f.write_str("no slot is left"),
         }
     }
 }
 
 impl std::error::Error for ApplyError {}
+
+impl ApplyError {
+    /// Why a handle has to stop when it cannot apply `slot`.
+    pub(crate) fn halts(self, slot: Slot) -> HaltReason {
+        match self {
+            Self::Unsupported { needed } => HaltReason::UnsupportedVersion { needed },
+            Self::OutOfOrder { .. } | Self::Malformed | Self::Exhausted => {
+                HaltReason::Corrupt { slot }
+            }
+        }
+    }
+}
 
 /// Why a snapshot was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,13 +192,34 @@ impl Registry {
         slot: Slot,
         proposals: &[Proposal],
     ) -> Result<SlotEntries, ApplyError> {
+        let (outcomes, changes) = self.advance(slot, proposals)?;
+        if let Some(state) = &self.state {
+            match &mut self.view {
+                Some(cache) => cache.update(slot, state, &changes),
+                None => self.view = Some(ViewCache::build(slot, state)),
+            }
+        }
+        Ok(SlotEntries {
+            outcomes,
+            changed: changes.into(),
+        })
+    }
+
+    /// Applies a slot to everything but the view.
+    fn advance(
+        &mut self,
+        slot: Slot,
+        proposals: &[Proposal],
+    ) -> Result<(Vec<Vec<Outcome>>, Changes), ApplyError> {
         let expected = self.next_slot();
         if slot != expected {
             return Err(ApplyError::OutOfOrder { expected });
         }
-        let newest = proposals.iter().map(|p| p.version).max().unwrap_or(0);
-        if newest > SCHEMA_VERSION {
-            return Err(ApplyError::Unsupported { needed: newest });
+        if slot == LAST_SLOT {
+            return Err(ApplyError::Exhausted);
+        }
+        for proposal in proposals {
+            check_version(proposal.version)?;
         }
         let mut changes = Changes::default();
         let outcomes = proposals
@@ -201,12 +242,6 @@ impl Registry {
             })
             .collect();
         self.applied = Some(slot);
-        if let Some(state) = &self.state {
-            match &mut self.view {
-                Some(cache) => cache.update(slot, state, &changes),
-                None => self.view = Some(ViewCache::build(slot, state)),
-            }
-        }
         if (slot.0 + 1).is_multiple_of(DIGEST_INTERVAL) {
             if self.digests.len() == DIGESTS_KEPT {
                 self.digests.pop_front();
@@ -216,10 +251,7 @@ impl Registry {
                 sha256: self.digest(),
             });
         }
-        Ok(SlotEntries {
-            outcomes,
-            changed: changes.into(),
-        })
+        Ok((outcomes, changes))
     }
 
     /// The canonical snapshot: the schema version, the last applied slot
@@ -235,15 +267,20 @@ impl Registry {
     /// digests are not part of a snapshot and start empty.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let mut reader = Reader::new(bytes);
-        let version = decode_version(&mut reader)?;
-        if version > SCHEMA_VERSION {
-            return Err(SnapshotError::Unsupported { needed: version });
-        }
+        check_version(u32::decode(&mut reader)?)?;
         let body = Body::decode(&mut reader)?;
         reader.finish()?;
         let view = match (body.applied, &body.state) {
+            (Some(LAST_SLOT), _) => return Err(SnapshotError::Inconsistent("no slot is left")),
             (Some(applied), Some(state)) => {
-                state.check().map_err(SnapshotError::Inconsistent)?;
+                // The cluster may have moved on to entries that this binary
+                // cannot apply, although it can read the snapshot.
+                if state.cluster.version > SCHEMA_VERSION {
+                    return Err(SnapshotError::Unsupported {
+                        needed: state.cluster.version,
+                    });
+                }
+                state.check(applied).map_err(SnapshotError::Inconsistent)?;
                 Some(ViewCache::build(applied, state))
             }
             (None, Some(_)) => return Err(SnapshotError::Inconsistent("state without a slot")),
@@ -283,11 +320,37 @@ impl Registry {
     }
 }
 
-/// Versions start at 1, so a zero is damage.
-fn decode_version(reader: &mut Reader<'_>) -> Result<u32, DecodeError> {
-    match u32::decode(reader)? {
-        0 => Err(DecodeError::InvalidValue("schema version")),
-        version => Ok(version),
+/// Why this binary cannot use a schema version.
+enum VersionError {
+    /// Versions start at 1, so a zero is damage.
+    Zero,
+    Newer(u32),
+}
+
+/// The one test of a schema version, for typed and for encoded input.
+fn check_version(version: u32) -> Result<(), VersionError> {
+    match version {
+        0 => Err(VersionError::Zero),
+        1..=SCHEMA_VERSION => Ok(()),
+        _ => Err(VersionError::Newer(version)),
+    }
+}
+
+impl From<VersionError> for ApplyError {
+    fn from(error: VersionError) -> Self {
+        match error {
+            VersionError::Zero => Self::Malformed,
+            VersionError::Newer(needed) => Self::Unsupported { needed },
+        }
+    }
+}
+
+impl From<VersionError> for SnapshotError {
+    fn from(error: VersionError) -> Self {
+        match error {
+            VersionError::Zero => Self::Malformed(DecodeError::InvalidValue("schema version")),
+            VersionError::Newer(needed) => Self::Unsupported { needed },
+        }
     }
 }
 
@@ -297,9 +360,7 @@ fn decode_version(reader: &mut Reader<'_>) -> Result<u32, DecodeError> {
 /// schema is reported as that and not as damage.
 pub fn decode_proposal(slot: Slot, payload: &[u8]) -> Result<Proposal, HaltReason> {
     let corrupt = |_| HaltReason::Corrupt { slot };
-    let version = decode_version(&mut Reader::new(payload)).map_err(corrupt)?;
-    if version > SCHEMA_VERSION {
-        return Err(HaltReason::UnsupportedVersion { needed: version });
-    }
+    let version = u32::decode(&mut Reader::new(payload)).map_err(corrupt)?;
+    check_version(version).map_err(|error| ApplyError::from(error).halts(slot))?;
     Proposal::from_slice(payload).map_err(corrupt)
 }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
-use autobus_core::id::{EpochKey, Incarnation, NodeId, Offset, Slot};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
     Applied, Command, CommitReport, DurableReport, FenceReceipt, Outcome, Phase, Rejected,
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::apply::{Changes, MAX_REASON};
 use crate::state::{
     AdminResult, Copies, DecisionState, EpochState, Fence, Forced, MAX_ADMIN_RESULTS, MemberState,
-    State,
+    Receipt, State,
 };
 
 /// Where an epoch sits in the state.
@@ -260,20 +260,30 @@ impl State {
             Phase::Recovered,
         ];
         let (at, mut epoch) = self.draft(key, &phases)?;
-        if epoch.sequencer != sequencer {
-            return Err(Rejected::NotMember {
-                node: sequencer.node,
-            });
-        }
-        if epoch.stop.is_some() {
-            return Ok(Applied::StopSequencer);
-        }
+        epoch.require_sequencer(epoch.key, sequencer)?;
         match evidence {
-            StopEvidence::Stopped { committed } => {
+            StopEvidence::Stopped {
+                key,
+                sequencer,
+                committed,
+            } => {
+                epoch.require_sequencer(*key, *sequencer)?;
+                // The commit is final, so there is only one. It counts even
+                // if the stop was proven in another way before.
+                match epoch.final_commit {
+                    Some(earlier) if earlier == *committed => return Ok(Applied::StopSequencer),
+                    Some(_) => {
+                        return Err(Rejected::Contradiction {
+                            node: sequencer.node,
+                        });
+                    }
+                    None => epoch.final_commit = Some(*committed),
+                }
                 epoch.committed = epoch.committed.max(*committed);
                 epoch.check_commit()?;
                 epoch.cap_progress();
             }
+            _ if epoch.stop.is_some() => return Ok(Applied::StopSequencer),
             StopEvidence::ProcessExited { attested_by } => {
                 if attested_by.node != sequencer.node {
                     return Err(Rejected::Invalid);
@@ -292,7 +302,7 @@ impl State {
                 require_reason(reason)?;
             }
         }
-        epoch.stop = Some(evidence.clone());
+        epoch.stop.get_or_insert_with(|| evidence.clone());
         self.commit(at, epoch, changes);
         Ok(Applied::StopSequencer)
     }
@@ -313,7 +323,17 @@ impl State {
         else {
             return Err(epoch.wrong_state());
         };
-        let copies = self.check_receipts(&epoch, decision, receipts)?;
+        let receipts = self.check_receipts(&epoch, decision, receipts)?;
+        let copies: Vec<Copies> = receipts
+            .iter()
+            .flat_map(|receipt| {
+                let node = receipt.holder.node;
+                receipt.ranges.iter().map(move |range| Copies {
+                    node,
+                    range: *range,
+                })
+            })
+            .collect();
         let need = u32::try_from(epoch.members.len()).unwrap_or(u32::MAX);
         for stretch in epoch.repair() {
             if let Some((range, have)) = first_shortfall(stretch, &copies, need) {
@@ -330,6 +350,7 @@ impl State {
         let mut locations = epoch.history_copies(epoch.repair_from());
         locations.extend(clip(&copies, &epoch.retained()));
         epoch.locations = normalize(locations);
+        epoch.receipts = receipts;
         let window_ms = epoch.dedup_window_ms;
         let shard = &mut self.shards[at.shard];
         if lossy {
@@ -341,33 +362,37 @@ impl State {
         })
     }
 
-    /// The copies that `receipts` prove, by node.
+    /// What `receipts` prove, one entry per holder. All holders are current,
+    /// so there is one holder per node.
     fn check_receipts(
         &self,
         epoch: &EpochState,
         decision: &DecisionState,
         receipts: &[RepairReceipt],
-    ) -> Result<Vec<Copies>, Rejected> {
+    ) -> Result<Vec<Receipt>, Rejected> {
         let mut receipts: Vec<&RepairReceipt> = receipts.iter().collect();
         receipts.sort_by_key(|r| (r.holder, r.key, r.decided_at));
-        let mut copies = Vec::new();
+        let mut proven: BTreeMap<Incarnation, Vec<OffsetRange>> = BTreeMap::new();
         for receipt in receipts {
             if (receipt.key, receipt.decided_at) != (epoch.key, decision.decided_at) {
                 return Err(Rejected::Invalid);
             }
             self.require_current(receipt.holder)?;
-            let node = receipt.holder.node;
-            for range in &receipt.ranges {
-                if range.last() > decision.end {
-                    return Err(Rejected::Contradiction { node });
-                }
-                copies.push(Copies {
-                    node,
-                    range: *range,
+            let ranges = &receipt.ranges;
+            if ranges.iter().any(|range| range.last() > decision.end) {
+                return Err(Rejected::Contradiction {
+                    node: receipt.holder.node,
                 });
             }
+            if !ranges.is_empty() {
+                proven.entry(receipt.holder).or_default().extend(ranges);
+            }
         }
-        Ok(normalize(copies))
+        let receipts = proven.into_iter().map(|(holder, ranges)| Receipt {
+            holder,
+            ranges: union(ranges),
+        });
+        Ok(receipts.collect())
     }
 
     pub(crate) fn force_end(
@@ -382,6 +407,7 @@ impl State {
             key,
             expect,
             range,
+            reviewed,
             gone,
             answers,
             accept_loss,
@@ -391,7 +417,7 @@ impl State {
             return Err(Rejected::Invalid);
         };
         self.require_admin(by)?;
-        let digest: [u8; 32] = Sha256::digest(command.to_bytes()).into();
+        let digest: [u8; 32] = Sha256::digest(canonical(command).to_bytes()).into();
         let earlier = self
             .admin_results
             .iter()
@@ -434,14 +460,20 @@ impl State {
             reason: reason.clone(),
         });
 
-        let phase = match (epoch.phase, range) {
-            (Phase::Fenced, None) => {
+        let phase = match (epoch.phase, range, reviewed) {
+            (Phase::Fenced, None, Some(reviewed)) => {
                 self.merge_answers(&mut epoch, slot, answers)?;
+                // An admin who names the lost members vouches for the rest,
+                // so even a clean tail does not excuse a silent one.
+                epoch.require_tails(&gone)?;
                 let end = epoch.find_end(&gone)?;
+                if (end.offset, &end.losses) != (reviewed.end, &reviewed.losses) {
+                    return Err(Rejected::ReviewChanged { end: end.offset });
+                }
                 epoch.decide(slot, end, &gone);
                 Phase::Decided
             }
-            (Phase::Decided | Phase::Recovered, Some(range)) if answers.is_empty() => {
+            (Phase::Decided | Phase::Recovered, Some(range), None) if answers.is_empty() => {
                 if epoch.phase == Phase::Recovered && epoch.stop.is_none() {
                     return Err(Rejected::StopRequired);
                 }
@@ -493,16 +525,26 @@ impl EpochState {
             .ok_or(Rejected::NotMember { node: replica.node })
     }
 
+    /// Requires a statement by `sequencer` about `key` to be about this
+    /// epoch. One incarnation sequences many shards, so its name alone does
+    /// not say which.
+    fn require_sequencer(&self, key: EpochKey, sequencer: Incarnation) -> Result<(), Rejected> {
+        if (key, sequencer) == (self.key, self.sequencer) {
+            Ok(())
+        } else if self.names(sequencer.node) {
+            Err(Rejected::Invalid)
+        } else {
+            Err(Rejected::NotMember {
+                node: sequencer.node,
+            })
+        }
+    }
+
     fn merge_commits(&mut self, commits: &[CommitReport]) -> Result<(), Rejected> {
-        let stranger = commits
-            .iter()
-            .map(|report| report.sequencer)
-            .filter(|sequencer| *sequencer != self.sequencer)
-            .min();
-        if let Some(stranger) = stranger {
-            return Err(Rejected::NotMember {
-                node: stranger.node,
-            });
+        let mut named: Vec<_> = commits.iter().map(|r| (r.key, r.sequencer)).collect();
+        named.sort_unstable();
+        for (key, sequencer) in named {
+            self.require_sequencer(key, sequencer)?;
         }
         let reported = commits.iter().map(|report| report.committed).max();
         self.committed = self.committed.max(reported.unwrap_or(Offset::ZERO));
@@ -512,17 +554,30 @@ impl EpochState {
     pub(crate) fn merge_durable(&mut self, reports: &[DurableReport]) -> Result<(), Rejected> {
         let mut reports = reports.to_vec();
         reports.sort_unstable_by_key(|r| r.member);
-        if has_duplicates(reports.iter().map(|r| r.member.node)) {
+        for Member {
+            key,
+            sequencer,
+            replica,
+        } in reports.iter().map(|r| r.member)
+        {
+            let member = self
+                .member(replica.node)
+                .ok_or(Rejected::NotMember { node: replica.node })?;
+            if (key, sequencer, replica) != (self.key, self.sequencer, member.replica) {
+                return Err(Rejected::Invalid);
+            }
+        }
+        if has_duplicates(reports.iter().map(|r| r.member.replica.node)) {
             return Err(Rejected::Invalid);
         }
         for report in reports {
-            let member = self.member_mut(report.member)?;
+            let member = self.member_mut(report.member.replica)?;
             if member
                 .clean_tail()
                 .is_some_and(|tail| tail < report.through)
             {
                 return Err(Rejected::Contradiction {
-                    node: report.member.node,
+                    node: report.member.replica.node,
                 });
             }
             member.durable = member.durable.max(report.through);
@@ -556,6 +611,20 @@ impl EpochState {
         }
     }
 
+    /// Requires a tail report from every member not in `gone`.
+    fn require_tails(&self, gone: &BTreeSet<NodeId>) -> Result<(), Rejected> {
+        let silent = self.members.iter().filter(|m| m.tail.is_none());
+        let missing: Vec<NodeId> = silent
+            .map(|m| m.replica.node)
+            .filter(|node| !gone.contains(node))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Rejected::IncompleteEvidence { missing })
+        }
+    }
+
     /// Derives the end from the tail reports of every member not in `gone`.
     ///
     /// One clean tail is enough, because it holds every record that all
@@ -574,13 +643,7 @@ impl EpochState {
                 losses: Vec::new(),
             });
         }
-        let missing: Vec<NodeId> = members()
-            .filter(|m| m.tail.is_none())
-            .map(|m| m.replica.node)
-            .collect();
-        if !missing.is_empty() {
-            return Err(Rejected::IncompleteEvidence { missing });
-        }
+        self.require_tails(gone)?;
         let offset = members()
             .filter_map(|m| m.tail.as_ref())
             .map(|tail| tail.tail)
@@ -740,9 +803,72 @@ impl MemberState {
             return Err(contradiction);
         }
         self.durable = self.durable.max(tail.tail);
-        self.tail = Some(tail);
+        self.tail = Some(match &self.tail {
+            Some(earlier) => withdraw(earlier, tail),
+            None => tail,
+        });
         Ok(())
     }
+}
+
+/// `later` without anything that `earlier` or it says is damaged or gone.
+///
+/// Reports carry no order, so the later one can be a delayed copy from
+/// before the damage. A fenced member gains no records, and what it verifies
+/// again it can prove with a repair receipt.
+fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
+    let held = |report: &TailReport| {
+        let prefix = OffsetRange::after(Offset::ZERO, report.tail);
+        union(
+            prefix
+                .into_iter()
+                .chain(report.beyond.iter().copied())
+                .collect(),
+        )
+    };
+    let mut withdrawn = without(&held(earlier), &held(&later));
+    withdrawn.extend(&earlier.unavailable);
+    withdrawn.extend(&later.unavailable);
+    let withdrawn = union(withdrawn);
+    let mut beyond = without(&held(&later), &withdrawn);
+    let from_start = beyond.first().map(OffsetRange::first) == Offset::ZERO.next();
+    let tail = if from_start {
+        beyond.remove(0).last()
+    } else {
+        Offset::ZERO
+    };
+    TailReport {
+        clean: later.clean,
+        floor: later.floor,
+        tail,
+        beyond,
+        unavailable: withdrawn,
+        committed: earlier.committed.max(later.committed),
+        // Between two reported tails the size is unknown. The larger one
+        // can only shrink the write budget.
+        retained_bytes: if tail == Offset::ZERO {
+            0
+        } else if tail == earlier.tail {
+            earlier.retained_bytes
+        } else {
+            later.retained_bytes
+        },
+    }
+}
+
+/// `command` with every set it holds in one order, so that a retry is the
+/// same request however its lists were collected.
+fn canonical(command: &Command) -> Command {
+    let mut command = command.clone();
+    if let Command::ForceEnd { gone, answers, .. } = &mut command {
+        gone.sort_unstable();
+        for tail in answers.iter_mut().filter_map(|a| a.tail.as_mut()) {
+            tail.beyond.sort_unstable();
+            tail.unavailable.sort_unstable();
+        }
+        answers.sort_by_cached_key(Encode::to_bytes);
+    }
+    command
 }
 
 /// Whether two adjacent items of an ordered sequence are equal.
@@ -766,6 +892,45 @@ fn require_reason(reason: &str) -> Result<(), Rejected> {
 
 fn intersect(a: OffsetRange, b: OffsetRange) -> Option<OffsetRange> {
     OffsetRange::new(a.first().max(b.first()), a.last().min(b.last()))
+}
+
+/// `ranges` in ascending order, with those that touch joined.
+fn union(mut ranges: Vec<OffsetRange>) -> Vec<OffsetRange> {
+    ranges.sort_unstable();
+    let mut joined: Vec<OffsetRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let touching = joined
+            .last()
+            .filter(|last| last.last().next().is_none_or(|next| range.first() <= next));
+        match touching.and_then(|t| OffsetRange::new(t.first(), t.last().max(range.last()))) {
+            Some(whole) => {
+                joined.pop();
+                joined.push(whole);
+            }
+            None => joined.push(range),
+        }
+    }
+    joined
+}
+
+/// The parts of `ranges` outside `holes`. Both must be ascending and
+/// disjoint, and so is the result.
+fn without(ranges: &[OffsetRange], holes: &[OffsetRange]) -> Vec<OffsetRange> {
+    let mut left = Vec::new();
+    for range in ranges {
+        let mut rest = Some(*range);
+        for hole in holes {
+            let Some(whole) = rest.filter(|rest| intersect(*rest, *hole).is_some()) else {
+                continue;
+            };
+            let below = hole.first().get().checked_sub(1).and_then(Offset::new);
+            left.extend(below.and_then(|below| OffsetRange::new(whole.first(), below)));
+            let above = hole.last().next();
+            rest = above.and_then(|above| OffsetRange::new(above, whole.last()));
+        }
+        left.extend(rest);
+    }
+    left
 }
 
 /// The parts of `copies` inside `stretches`, in the order of `copies`.

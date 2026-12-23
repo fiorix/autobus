@@ -51,7 +51,7 @@ impl<F: Files> Engine<SingleVoter, F> {
             .apply(Slot(0), &proposal)
             .map_err(|error| match error {
                 ApplyError::Unsupported { needed } => OpenError::Unsupported { needed },
-                ApplyError::OutOfOrder { .. } => OpenError::Corrupt("slot 0 is not the first"),
+                _ => OpenError::Corrupt("slot 0 does not apply"),
             })?;
         if let Some(Err(rejected)) = entry.outcomes.into_iter().next() {
             return Err(OpenError::Rejected(rejected));
@@ -187,12 +187,7 @@ impl<C: Consensus, F: Files> Engine<C, F> {
             .and_then(|proposals| {
                 self.registry
                     .apply_slot(slot, &proposals)
-                    .map_err(|error| match error {
-                        ApplyError::Unsupported { needed } => {
-                            HaltReason::UnsupportedVersion { needed }
-                        }
-                        ApplyError::OutOfOrder { .. } => HaltReason::Corrupt { slot },
-                    })
+                    .map_err(|error| error.halts(slot))
             });
         let applied = match applied {
             Ok(applied) => applied,
