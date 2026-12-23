@@ -76,8 +76,9 @@ pub(crate) struct Encoded {
 // Upper bound per record including a private range, chunk, offset,
 // summary entry and counts. A block always has room for its own envelope.
 pub(crate) const ENVELOPE: usize = 128;
+pub(crate) const OVERHEAD: usize = 128;
 pub(crate) fn charge(record: &Record) -> usize {
-    record.encoded_len() + record.msg_id().map_or(0, Bytes::len) + 128
+    record.encoded_len() + record.msg_id().map_or(0, Bytes::len) + OVERHEAD
 }
 
 pub(crate) fn encode(

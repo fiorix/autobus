@@ -303,6 +303,7 @@ fn never_open_and_verified_idle_are_clean() {
         Marker::Quiesced { tail: off(1) }
     );
     assert!(report(&mut s).clean);
+    drop(s);
     d.corrupt("meta.journal", 1, 1).unwrap();
     assert!(d.open(config()).is_err());
 }
@@ -531,4 +532,490 @@ fn capacity_and_cold_slot_pressure() {
     while s.step(Worker::Cold(1)) {}
     assert!(matches!(s.poll(),Some(StoreEvent::Complete{ticket,..}) if ticket==second));
     drive(&mut s);
+}
+
+#[cfg(target_os = "linux")]
+mod ext4 {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Wake, Waker};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(format!(
+                    "autobus-io-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    struct Signal(thread::Thread);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    fn waker() -> Waker {
+        Waker::from(Arc::new(Signal(thread::current())))
+    }
+
+    fn wait(s: &mut Store, op: StoreOp) -> StoreReply {
+        let pending = match s.submit(op, NOW).unwrap() {
+            Started::Ready(r) => return r,
+            Started::Pending(t) => t,
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Some(event) = s.poll() {
+                match event {
+                    StoreEvent::Complete { ticket, result } => {
+                        assert_eq!(ticket, pending);
+                        return result.unwrap();
+                    }
+                    StoreEvent::Fault { error, .. } => panic!("storage fault: {error:?}"),
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < until, "missing wake for {pending:?}");
+            thread::park_timeout(until.saturating_duration_since(Instant::now()));
+        }
+    }
+    #[test]
+    fn separate_metadata_and_duplicate_owners() {
+        let dir = Scratch::new();
+        let data = dir.0.join("data");
+        let meta = dir.0.join("metadata");
+        let lock = StoreLock::create(&data, Some(&meta), NodeId(1), false).unwrap();
+        let id = lock.store_id();
+        assert_eq!(lock.node_id(), NodeId(1));
+        assert!(StoreLock::open(&data, None, false).is_err());
+        assert!(StoreLock::create(&dir.0.join("another"), Some(&meta), NodeId(1), false).is_err());
+        assert!(lock.start(NodeId(1), [0; 16], config(), waker()).is_err());
+        assert!(lock.start(NodeId(2), id, config(), waker()).is_err());
+        drop(lock);
+        assert!(StoreLock::open(&data, Some(&data), false).is_err());
+        let lock = StoreLock::open(&data, None, false).unwrap();
+        assert_eq!(lock.meta_dir(), meta.canonicalize().unwrap());
+        let store = lock.start(NodeId(1), id, config(), waker()).unwrap();
+        assert!(lock.start(NodeId(1), id, config(), waker()).is_err());
+        drop(lock);
+        assert!(StoreLock::open(&data, None, false).is_err());
+        drop(store);
+        fs::write(data.join("store.id"), b"invalid").unwrap();
+        assert!(StoreLock::open(&data, None, false).is_err());
+    }
+
+    #[test]
+    fn aligned_write_restart_and_cold_read() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = Scratch::new();
+        let data = &dir.0;
+        let lock = StoreLock::create(data, None, NodeId(1), false).unwrap();
+        let id = lock.store_id();
+        let mut cfg = config();
+        cfg.checkpoint_bytes = 1;
+        cfg.allocation_step = 8192;
+        let mut s = lock.start(NodeId(1), id, cfg.clone(), waker()).unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        wait(&mut s, append(1, 3));
+        wait(&mut s, StoreOp::Flush);
+        let meta = data.join(FILE).metadata().unwrap();
+        assert_eq!(meta.len(), 4096);
+        assert!(meta.blocks() * 512 >= 8192);
+        let expected = wait(&mut s, StoreOp::Read(read(3)));
+        wait(&mut s, StoreOp::Shutdown);
+        drop(s);
+        drop(lock);
+        let lock = StoreLock::open(data, None, false).unwrap();
+        let mut s = lock.start(NodeId(1), id, cfg, waker()).unwrap();
+        assert!(s.startup().clean_shutdown);
+        wait(&mut s, StoreOp::BeginBoot(boot(21)));
+        wait(&mut s, fence());
+        let StoreReply::Sealed(r) = wait(&mut s, seal()) else {
+            panic!()
+        };
+        assert!(r.clean);
+        assert_eq!(r.tail, off(3));
+        assert_eq!(wait(&mut s, StoreOp::Read(read(3))), expected);
+        wait(&mut s, StoreOp::Shutdown);
+    }
+}
+
+#[test]
+fn invalid_index_falls_back_and_restart_rebuilds_the_segment_and_footer() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    call(&mut s, append(1, 4)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let name = index::path(1);
+    let original = image.bytes(&name).unwrap();
+    assert_eq!(&original[..8], b"ABIDX001");
+    image.corrupt(&name, 40, 1).unwrap();
+    let expected = StoreReply::Page(ReadPage {
+        items: ReadItems::Records(vec![record(1), record(3)]),
+        scanned_through: off(4),
+    });
+    assert_eq!(call(&mut s, StoreOp::Read(read(4))), Ok(expected.clone()));
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    let n = original.len();
+    assert_eq!(&image.bytes(&name).unwrap()[n..n + 8], b"ABFOOT01");
+    image.corrupt(&name, n + 20, 1).unwrap();
+    let mut s = restart(s, &image);
+    let rebuilt = image.bytes(&name).unwrap();
+    assert_eq!(rebuilt[..n], original);
+    assert_eq!(&rebuilt[n..n + 8], b"ABFOOT01");
+    assert_eq!(call(&mut s, StoreOp::Read(read(4))), Ok(expected));
+    let mut absent = read(4);
+    absent.select = Select::Queue(QueueName::new("absent").unwrap());
+    assert_eq!(
+        call(&mut s, StoreOp::Read(absent)),
+        Ok(StoreReply::Page(ReadPage {
+            items: ReadItems::Records(vec![]),
+            scanned_through: off(4),
+        }))
+    );
+}
+
+#[test]
+fn split_flush_keeps_the_latest_whole_block_hot_and_backpressures() {
+    let image = Memory::default();
+    let mut cfg = config();
+    cfg.tail_bytes = 4096;
+    let mut s = image.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    call(&mut s, append(1, 24)).unwrap();
+    assert!(matches!(
+        s.submit(StoreOp::Flush, NOW),
+        Ok(Started::Pending(_))
+    ));
+    assert_eq!(
+        s.submit(append(25, 48), NOW),
+        Ok(Started::Ready(StoreReply::Stored { tail: off(48) }))
+    );
+    assert_eq!(s.submit(append(49, 60), NOW), Err(StoreError::Busy));
+    let events = drive(&mut s);
+    let durable: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            StoreEvent::Durable { through, .. } => Some(*through),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(durable, [off(24), off(48)]);
+    assert_eq!(image.bytes(FILE).unwrap().len(), 8192);
+    assert!(image.bytes(&partition::data_path(2)).is_some());
+    let mut tail = read(48);
+    tail.after = off(46);
+    assert!(matches!(
+        s.submit(StoreOp::Read(tail), NOW),
+        Ok(Started::Ready(_))
+    ));
+    let mut op = read(48);
+    op.after = off(22);
+    let expected = StoreReply::Page(ReadPage {
+        items: ReadItems::Records((23..=47).step_by(2).map(record).collect()),
+        scanned_through: off(48),
+    });
+    assert_eq!(
+        call(&mut s, StoreOp::Read(op.clone())),
+        Ok(expected.clone())
+    );
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    let mut s = restart(s, &image);
+    assert_eq!(s.startup().epochs[0].durable, off(48));
+    assert_eq!(call(&mut s, StoreOp::Read(op)), Ok(expected));
+}
+
+#[test]
+fn ambiguous_progress_fails_queued_work_and_stops_the_writer() {
+    for fault in [Fault::MetaTear(35), Fault::MetaSync] {
+        let image = Memory::default();
+        let mut s = running(&image);
+        call(&mut s, append(1, 2)).unwrap();
+        image.inject(fault);
+        let Started::Pending(t) = s.submit(StoreOp::Flush, NOW).unwrap() else {
+            panic!()
+        };
+        let Started::Pending(f) = s.submit(fence(), NOW).unwrap() else {
+            panic!()
+        };
+        let mut failed: Vec<_> = drive(&mut s)
+            .into_iter()
+            .filter_map(|e| match e {
+                StoreEvent::Complete {
+                    ticket,
+                    result: Err(StoreError::Io),
+                } => Some(ticket),
+                StoreEvent::Fault { .. } => None,
+                _ => panic!("unexpected success {e:?}"),
+            })
+            .collect();
+        failed.sort();
+        assert_eq!(failed, [t, f]);
+        assert_eq!(call(&mut s, StoreOp::Shutdown), Err(StoreError::Io));
+        let mut s = restart(s, &image);
+        assert!(!s.startup().epochs[0].fenced);
+        assert!(!report(&mut s).clean);
+    }
+}
+
+#[test]
+fn damaged_journal_length_cannot_erase_an_open_marker() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    let at = image.bytes("meta.journal").unwrap().len();
+    call(&mut s, append(1, 1)).unwrap();
+    drop(s);
+    image.corrupt("meta.journal", at + 20, 1).unwrap();
+    image.crash();
+    assert!(image.open(config()).is_err());
+}
+
+#[test]
+fn verified_suffix_survives_lost_progress_as_evidence_of_damage() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    call(&mut s, append(1, 2)).unwrap();
+    image.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    let mut s = restart(s, &image);
+    assert_eq!(s.startup().epochs[0].durable, off(2));
+    call(&mut s, fence()).unwrap();
+    let verify = StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(2, 2),
+    };
+    assert!(matches!(call(&mut s, verify), Ok(StoreReply::Verified(_))));
+    image.corrupt(FILE, 0, 1).unwrap();
+    let mut s = restart(s, &image);
+    let r = report(&mut s);
+    assert!(!r.clean);
+    assert_eq!(r.tail, Offset::ZERO);
+    assert_eq!(r.unavailable, [range(2, 2)]);
+}
+
+#[test]
+fn hot_and_mixed_scans_match_disk_at_every_item_and_byte_boundary() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    call(&mut s, append(1, 8)).unwrap();
+    let mut ops = Vec::new();
+    for select in [read(8).select, Select::Ids] {
+        for max_bytes in [1, 21, 22, 42, record(1).encoded_len() as u64, 500, 1000] {
+            for max_items in [1, 2, 3, 4] {
+                ops.push(StoreOp::Read(ReadOp {
+                    select: select.clone(),
+                    max_bytes,
+                    max_items,
+                    ..read(8)
+                }));
+            }
+        }
+    }
+    let results = |s: &mut Store| ops.iter().map(|op| call(s, op.clone())).collect::<Vec<_>>();
+    let hot = results(&mut s);
+    call(&mut s, StoreOp::Flush).unwrap();
+    assert_eq!(results(&mut s), hot);
+    let mut mixed = running(&Memory::default());
+    call(&mut mixed, append(1, 3)).unwrap();
+    call(&mut mixed, StoreOp::Flush).unwrap();
+    call(&mut mixed, append(4, 8)).unwrap();
+    assert_eq!(results(&mut mixed), hot);
+}
+
+#[test]
+fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
+    let image = Memory::default();
+    let mut cfg = config();
+    cfg.segment_bytes = 8192;
+    cfg.partition_age = Duration::from_secs(15);
+    let mut s = image.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    call(&mut s, append(1, 2)).unwrap();
+    s.advance(MonoTime::from_millis(1000), 100);
+    assert!(drive(&mut s).contains(&StoreEvent::Durable {
+        member: member(),
+        through: off(2)
+    }));
+    assert_eq!(
+        block::header(&image.bytes(FILE).unwrap()).unwrap().estimate,
+        1000
+    );
+    let name = index::path(1);
+    assert!(image.bytes(&name).is_none());
+    s.advance(MonoTime::from_millis(11_000), 90);
+    drive(&mut s);
+    let segment = image.bytes(&name).unwrap();
+    assert_eq!(&segment[..8], b"ABIDX001");
+    s.advance(MonoTime::from_millis(16_000), 80);
+    drive(&mut s);
+    assert_eq!(
+        &image.bytes(&name).unwrap()[segment.len()..segment.len() + 8],
+        b"ABFOOT01"
+    );
+    call(&mut s, append(3, 4)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    let data = image.bytes(&partition::data_path(2)).unwrap();
+    assert_eq!(block::header(&data).unwrap().estimate, 16000);
+}
+
+#[test]
+fn failed_partition_is_never_reused_by_another_epoch() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    call(&mut s, append(1, 1)).unwrap();
+    image.inject(Fault::Tear(300));
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    let mut other = member();
+    other.key.epoch = Epoch::new(2).unwrap();
+    let r = Record::new(RecordFields {
+        position: Position::new(other.key.generation, other.key.epoch, off(1)).unwrap(),
+        queue: QueueName::new("a").unwrap(),
+        timestamp_ms: 10,
+        headers: Bytes::new(),
+        payload: Bytes::new(),
+        msg_id: None,
+    });
+    let op = StoreOp::Append(Append {
+        member: other,
+        required_slot: Slot(17),
+        committed: off(1),
+        records: vec![r],
+    });
+    call(&mut s, op).unwrap();
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    let s = restart(s, &image);
+    assert_eq!(s.startup().highest_slot, Slot(17));
+    let epochs = &s.startup().epochs;
+    assert!(!epochs[0].clean);
+    assert_eq!(epochs[0].durable, Offset::ZERO);
+    assert!(epochs[1].clean);
+    assert_eq!(epochs[1].saved_commit, off(1));
+    assert_eq!(image.bytes(&partition::data_path(2)).unwrap().len(), 4096);
+}
+
+#[test]
+fn observed_damage_withdraws_a_clean_seal_until_rescan() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    assert!(image.open(config()).is_err());
+    call(&mut s, append(1, 2)).unwrap();
+    assert!(report(&mut s).clean);
+    let data = image.bytes(FILE).unwrap();
+    image
+        .corrupt(FILE, block::header_len(&data).unwrap() + 8, 1)
+        .unwrap();
+    let error = StoreError::Corrupt(range(1, 1));
+    assert_eq!(call(&mut s, StoreOp::Read(read(2))), Err(error));
+    assert_eq!(call(&mut s, seal()), Err(error));
+    let mut s = restart(s, &image);
+    let r = report(&mut s);
+    assert!(!r.clean);
+    assert_eq!(r.unavailable, [range(1, 1)]);
+    assert_eq!(r.beyond, [range(2, 2)]);
+}
+
+#[test]
+fn shutdown_waiting_for_an_earlier_flush_inherits_the_failure() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    assert_eq!(call(&mut s, StoreOp::Flush), Ok(StoreReply::Done));
+    call(&mut s, append(1, 1)).unwrap();
+    image.inject(Fault::DataSync);
+    for op in [StoreOp::Flush, StoreOp::Flush, StoreOp::Shutdown] {
+        assert!(matches!(s.submit(op, NOW), Ok(Started::Pending(_))));
+    }
+    let events = drive(&mut s);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                StoreEvent::Complete {
+                    result: Err(StoreError::Io),
+                    ..
+                }
+            ))
+            .count(),
+        3
+    );
+    let s = restart(s, &image);
+    assert!(!s.startup().clean_shutdown);
+    assert!(!s.startup().epochs[0].clean);
+}
+
+#[test]
+fn same_block_can_hold_multiple_epochs_and_sorted_queue_runs() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    let mut other = member();
+    other.key.epoch = Epoch::new(2).unwrap();
+    let second: Vec<_> = (1..=2)
+        .map(|n| {
+            Record::new(RecordFields {
+                position: Position::new(other.key.generation, other.key.epoch, off(n)).unwrap(),
+                queue: QueueName::new("a").unwrap(),
+                timestamp_ms: n,
+                headers: Bytes::new(),
+                payload: Bytes::from_static(b"p"),
+                msg_id: None,
+            })
+        })
+        .collect();
+    let op = StoreOp::Append(Append {
+        member: other,
+        required_slot: Slot(54),
+        committed: off(2),
+        records: second.clone(),
+    });
+    call(&mut s, append(1, 2)).unwrap();
+    call(&mut s, op).unwrap();
+    call(&mut s, append(3, 4)).unwrap();
+    call(&mut s, StoreOp::Drain).unwrap();
+    assert_eq!(call(&mut s, append(5, 5)), Err(StoreError::Stale));
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    let data = image.bytes(FILE).unwrap();
+    let header = block::header(&data).unwrap();
+    assert_eq!(header.ranges.len(), 2);
+    assert_eq!(header.chunks.len(), 3);
+    let mut s = restart(s, &image);
+    assert_eq!(s.startup().highest_slot, Slot(54));
+    assert!(s.startup().epochs.iter().all(|e| e.clean));
+    let op = ReadOp {
+        key: other.key,
+        ..read(2)
+    };
+    assert_eq!(
+        call(&mut s, StoreOp::Read(op)),
+        Ok(StoreReply::Page(ReadPage {
+            items: ReadItems::Records(second),
+            scanned_through: off(2),
+        }))
+    );
+    assert_eq!(
+        call(&mut s, StoreOp::Read(read(4))),
+        Ok(StoreReply::Page(ReadPage {
+            items: ReadItems::Records(vec![record(1), record(3)]),
+            scanned_through: off(4),
+        }))
+    );
 }

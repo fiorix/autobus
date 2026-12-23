@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Error, ErrorKind};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::io::{AlignedBuf, Backend, PAGE, Transfer};
 
@@ -30,6 +30,7 @@ struct Image {
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
+    owner: Weak<()>,
 }
 
 impl Image {
@@ -68,6 +69,19 @@ impl Memory {
         self.0
             .lock()
             .expect("memory disk operations do not panic while holding the lock")
+    }
+
+    pub(crate) fn lock_dir(&self) -> io::Result<Arc<()>> {
+        let mut image = self.image();
+        if image.owner.upgrade().is_some() {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "lock memory store: already open",
+            ));
+        }
+        let guard = Arc::new(());
+        image.owner = Arc::downgrade(&guard);
+        Ok(guard)
     }
 
     /// Replaces the pending fault. Other operations pass through normally.

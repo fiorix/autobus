@@ -1,8 +1,10 @@
 //! Payload allocation, sequential writes and restart verification.
 
+use crate::index::{Index, Pointer};
+use crate::io::finish;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::Config;
 use crate::block::{self, Address, Header, Keyed};
@@ -20,21 +22,41 @@ pub(crate) fn data_path(part: u64) -> String {
 #[derive(Debug)]
 pub(crate) struct Block {
     pub addr: Address,
+    pub index: OnceLock<Pointer>,
+    pub footer: OnceLock<Arc<OnceLock<Pointer>>>,
+    pub intact: bool,
+    pub count: usize,
     pub ranges: BTreeMap<EpochKey, OffsetRange>,
 }
 impl Block {
     fn new(h: &Header) -> Self {
         Self {
             addr: h.address,
+            index: OnceLock::new(),
+            footer: OnceLock::new(),
+            intact: true,
+            count: h.chunks.iter().map(|c| c.offsets.len()).sum(),
             ranges: h.ranges.iter().map(|(k, (span, _))| (*k, *span)).collect(),
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct Batch {
     pub records: Vec<Keyed>,
     pub bytes: usize,
+}
+
+impl Batch {
+    pub fn new(budget: usize) -> io::Result<Self> {
+        let mut records = Vec::new();
+        // Every accepted record is charged at least this much. Reserve
+        // descriptors up front while the record owns its byte strings.
+        records
+            .try_reserve_exact(budget / block::OVERHEAD)
+            .map_err(io::Error::other)?;
+        Ok(Self { records, bytes: 0 })
+    }
 }
 
 pub(crate) struct Flush {
@@ -51,6 +73,7 @@ pub(crate) struct Partitions {
     offset: u64,
     allocated: u64,
     opened: MonoTime,
+    index: Index,
 }
 
 impl Partitions {
@@ -59,10 +82,38 @@ impl Partitions {
             .part
             .checked_add(1)
             .ok_or_else(|| invalid("partition ids exhausted"))?;
+        self.index = Index::default();
         self.seq = 0;
         self.offset = 0;
         self.allocated = 0;
         self.opened = now;
+        Ok(())
+    }
+
+    // A short write, sync error or failed index cut can leave an
+    // arbitrary suffix. A fresh partition keeps later syncs independent.
+    pub fn abandon(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
+        d.discard_handles();
+        self.rotate(now)
+    }
+
+    pub async fn close(&mut self, d: &Device) -> io::Result<()> {
+        if self.offset == 0 {
+            return Ok(());
+        }
+        step().await;
+        d.sync_data(&data_path(self.part))?;
+        self.index.close(d, self.config.index_bytes).await?;
+        Ok(())
+    }
+
+    pub async fn tick(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
+        if self.offset > 0 && now.saturating_since(self.opened) >= self.config.partition_age {
+            self.close(d).await?;
+            self.rotate(now)?;
+        } else {
+            self.index.tick(d, now).await?;
+        }
         Ok(())
     }
 
@@ -95,10 +146,12 @@ impl Partitions {
             let bound = size.next_multiple_of(d.alignment()) as u64;
             if self.offset != 0
                 && (self.config.partition_bytes - self.offset < bound
+                    || !self
+                        .index
+                        .fits(self.config.index_bytes, bound, d.alignment())
                     || flush.now.saturating_since(self.opened) >= self.config.partition_age)
             {
-                step().await;
-                d.sync_data(&data_path(self.part))?;
+                self.close(d).await?;
                 self.rotate(flush.now)?;
             }
             let addr = Address {
@@ -141,7 +194,18 @@ impl Partitions {
                 let m = journal.state.epochs[&key].member;
                 tails.insert(key, (m, span.last(), *commit));
             }
-            blocks.push(Arc::new(Block::new(&block.header)));
+            let entry = Arc::new(Block::new(&block.header));
+            self.index
+                .add(
+                    d,
+                    &self.config,
+                    flush.now,
+                    entry.clone(),
+                    &block.header,
+                    records,
+                )
+                .await?;
+            blocks.push(entry);
         }
         step().await;
         d.sync_data(&data_path(self.part))?;
@@ -202,17 +266,23 @@ impl Verified {
         } else {
             Offset::ZERO
         };
-        let mut unavailable = Vec::new();
-        let mut at = durable;
-        for span in &beyond {
-            let before = Offset::new(span.first().get() - 1).expect("valid range start");
-            unavailable.extend(OffsetRange::after(at, before.min(saved.tail)));
-            at = span.last();
+        // A receipt can cover records that survived the data sync but
+        // lost the progress frame. It says nothing about gaps below it.
+        let mut known: Vec<_> = OffsetRange::after(Offset::ZERO, saved.tail)
+            .into_iter()
+            .collect();
+        for receipt in &saved.receipts {
+            known.extend_from_slice(&receipt.ranges);
         }
-        unavailable.extend(OffsetRange::after(at, saved.tail));
+        if let Status::Sealed(report) = &saved.status {
+            known.extend_from_slice(&report.beyond);
+            known.extend_from_slice(&report.unavailable);
+        }
+        let unavailable = missing(known, &self.spans);
         let clean = !saved.dirty
             && saved.tail == durable
             && beyond.is_empty()
+            && unavailable.is_empty()
             && !matches!(saved.status, Status::Open);
         Ok(Survivor {
             key,
@@ -226,6 +296,43 @@ impl Verified {
             saved_commit: saved.committed.max(self.commit).min(durable),
         })
     }
+}
+
+fn missing(mut known: Vec<OffsetRange>, verified: &[OffsetRange]) -> Vec<OffsetRange> {
+    known.sort_unstable();
+    let mut verified = verified.iter().peekable();
+    let mut holes: Vec<OffsetRange> = Vec::new();
+    let mut previous = 0;
+    for span in known {
+        let mut first = span.first().get().max(previous + 1);
+        let last = span.last().get();
+        previous = previous.max(last);
+        while first <= last {
+            while verified.peek().is_some_and(|r| r.last().get() < first) {
+                verified.next();
+            }
+            let mut end = last;
+            if let Some(good) = verified.peek() {
+                if good.first().get() <= first {
+                    first = good.last().get() + 1;
+                    continue;
+                }
+                end = end.min(good.first().get() - 1);
+            }
+            if holes.last().is_some_and(|r| r.last().get() + 1 == first) {
+                first = holes.pop().expect("adjacent hole").first().get();
+            }
+            holes.push(
+                OffsetRange::new(
+                    Offset::new(first).expect("within span"),
+                    Offset::new(end).expect("within span"),
+                )
+                .expect("nonempty gap"),
+            );
+            first = end + 1;
+        }
+    }
+    holes
 }
 
 pub(crate) struct Recovery {
@@ -255,10 +362,12 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
         let mut seq = 0;
         let mut resync = false;
         let mut valid_end = 0;
+        let mut index = Index::default();
+        let mut indexed = true;
         while len - offset >= alignment as u64 {
             let first = d.read(&path, offset, alignment)?;
             let Some(hlen) = block::header_len(&first)
-                .filter(|&n| n <= config.segment_bytes && n as u64 <= len - offset)
+                .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
             else {
                 resync = true;
                 offset += alignment as u64;
@@ -280,7 +389,7 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
                     && (a.seq == seq || (resync && a.seq >= seq))
                     && a.len > 0
                     && (a.len as usize).is_multiple_of(alignment)
-                    && a.len as usize <= config.segment_bytes
+                    && a.len as usize <= crate::MAX_BLOCK
                     && a.len as u64 <= len - offset
             });
             let Some(head) = head else {
@@ -313,8 +422,29 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
                 v.commit = v.commit.max(head.ranges[key].1);
             }
             estimate = estimate.max(head.estimate);
-            blocks.push(Arc::new(Block::new(&decoded.header)));
+            let mut entry = Block::new(&decoded.header);
+            entry.intact = decoded.bad.is_empty();
+            let entry = Arc::new(entry);
+            if indexed
+                && let Err(e) = finish(index.add(
+                    d,
+                    &config,
+                    MonoTime::ZERO,
+                    entry.clone(),
+                    &decoded.header,
+                    &decoded.records,
+                ))
+            {
+                eprintln!("rebuild index for {path}: {e}");
+                d.discard_handles();
+                indexed = false;
+            }
+            blocks.push(entry);
             valid_end = offset;
+        }
+        if indexed && let Err(e) = finish(index.close(d, config.index_bytes)) {
+            eprintln!("close index for {path}: {e}");
+            d.discard_handles();
         }
         if len > valid_end.max(confirmed) {
             d.truncate(&path, valid_end.max(confirmed))?;
@@ -343,6 +473,7 @@ pub(crate) fn recover(d: &Device, config: Config, state: &State) -> io::Result<R
         offset: 0,
         allocated: 0,
         opened: MonoTime::ZERO,
+        index: Index::default(),
     };
     Ok(Recovery {
         files,

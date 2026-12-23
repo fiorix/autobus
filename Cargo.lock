@@ -46,6 +46,7 @@ dependencies = [
  "autobus-core",
  "bytes",
  "crc32c",
+ "libc",
 ]
 
 [[package]]
@@ -62,6 +63,12 @@ checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
 dependencies = [
  "rustc_version",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "rustc_version"

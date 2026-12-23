@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::hash::shard_of;
-use autobus_core::id::{EpochKey, Incarnation, Member, Offset};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
@@ -28,6 +28,7 @@ struct Epoch {
     beyond: Vec<OffsetRange>,
     unavailable: Vec<OffsetRange>,
     dirty: bool,
+    damage: Option<OffsetRange>,
     open: bool,
     opening: bool,
     fencing: bool,
@@ -48,6 +49,7 @@ impl Epoch {
             beyond: vec![],
             unavailable: vec![],
             dirty: false,
+            damage: None,
             open: false,
             opening: false,
             fencing: false,
@@ -71,7 +73,7 @@ impl Epoch {
 }
 
 enum AfterRead {
-    Page(MonoTime),
+    Page(EpochKey, MonoTime),
     Compare(Append, Offset),
     Verify(RepairReceipt),
 }
@@ -97,6 +99,7 @@ pub struct Store {
     d: Device,
     driver: Box<dyn Driver>,
     startup: Startup,
+    expected_node: Option<NodeId>,
     boot: Option<Incarnation>,
     starting: bool,
     draining: bool,
@@ -111,7 +114,8 @@ pub struct Store {
     barriers: Vec<Barrier>,
     reads: BTreeMap<Ticket, AfterRead>,
     buffer: Batch,
-    ring: VecDeque<Arc<Batch>>,
+    spare: Option<Batch>,
+    ring: VecDeque<Batch>,
     hot_bytes: usize,
     blocks: Vec<Arc<Block>>,
     swap: bool,
@@ -125,6 +129,7 @@ pub struct Store {
 impl Memory {
     /// Initializes an empty image or verifies and reopens a previous one.
     pub fn open(&self, config: Config) -> io::Result<Store> {
+        let guard = self.lock_dir()?;
         let d = Device(Arc::new(self.clone()));
         config.validate(d.alignment())?;
         if self.bytes("meta.journal").is_none() {
@@ -133,7 +138,9 @@ impl Memory {
             }
             Journal::init(&d)?;
         }
-        Store::open(d, config, |writer| Ok(Box::new(Manual::new(writer))))
+        Store::open(d, config, None, |writer| {
+            Ok(Box::new(Manual::new(writer, guard)))
+        })
     }
 }
 
@@ -141,10 +148,16 @@ impl Store {
     pub(crate) fn open(
         d: Device,
         cfg: Config,
+        expected_node: Option<NodeId>,
         start: impl FnOnce(Writer) -> io::Result<Box<dyn Driver>>,
     ) -> io::Result<Self> {
         cfg.validate(d.alignment())?;
         let journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
+        if let (Some(node), Some(boot)) = (expected_node, journal.state.boot)
+            && node != boot.node
+        {
+            return Err(invalid("meta.journal boot does not match DATA/store.id"));
+        }
         let recovery = partition::recover(&d, cfg.clone(), &journal.state)?;
         let mut epochs = BTreeMap::new();
         for s in &recovery.startup.epochs {
@@ -166,6 +179,8 @@ impl Store {
             epochs.insert(s.key, e);
         }
         let full = recovery.startup.full;
+        let buffer = Batch::new(cfg.buffer_bytes)?;
+        let spare = Some(Batch::new(cfg.buffer_bytes)?);
         let driver = start(Writer {
             device: d.clone(),
             journal,
@@ -177,6 +192,7 @@ impl Store {
             d,
             driver,
             startup: recovery.startup,
+            expected_node,
             boot: None,
             starting: false,
             draining: false,
@@ -190,7 +206,8 @@ impl Store {
             active: None,
             barriers: Vec::new(),
             reads: BTreeMap::new(),
-            buffer: Batch::default(),
+            buffer,
+            spare,
             ring: VecDeque::new(),
             hot_bytes: 0,
             blocks: recovery.blocks,
@@ -302,7 +319,7 @@ impl Store {
             if !scan.blocks.is_empty() {
                 return self.cold(ticket, scan, AfterRead::Compare(a, tail));
             }
-            finish(scan.run(&self.d))?;
+            finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))?;
         }
         self.accept(a, ticket)
     }
@@ -347,37 +364,33 @@ impl Store {
     }
 
     fn cold(&mut self, ticket: Ticket, scan: Scan, after: AfterRead) -> Result<Started> {
+        if self.reads.len() >= self.cfg.cold_slots {
+            return Err(StoreError::Busy);
+        }
         self.driver.read(ticket, scan)?;
         self.reads.insert(ticket, after);
         Ok(Started::Pending(ticket))
     }
 
     fn scan(&self, key: EpochKey, range: OffsetRange, purpose: Purpose) -> Scan {
-        let mut hot = Vec::new();
-        if !matches!(purpose, Purpose::Verify) {
+        let hot = if matches!(purpose, Purpose::Verify) {
+            read::Hot::default()
+        } else {
             let inflight = match &self.active {
                 Some(Active::Flush(b, _)) => Some(b.as_ref()),
                 _ => None,
             };
-            for batch in self
+            let records = self
                 .ring
                 .iter()
-                .map(AsRef::as_ref)
                 .chain(inflight)
                 .chain([&self.buffer])
-            {
-                hot.extend(
-                    batch
-                        .records
-                        .iter()
-                        .filter(|(k, r)| *k == key && range.contains(r.position().offset()))
-                        .cloned(),
-                );
-            }
-        }
-        let first_hot = hot
-            .first()
-            .map_or(u64::MAX, |(_, r)| r.position().offset().get());
+                .flat_map(|batch| &batch.records)
+                .filter(|(k, r)| *k == key && range.contains(r.position().offset()))
+                .map(|(_, r)| r);
+            read::Hot::capture(&purpose, range, records)
+        };
+        let first_hot = hot.first.map_or(u64::MAX, Offset::get);
         let blocks = self
             .blocks
             .iter()
@@ -385,7 +398,7 @@ impl Store {
                 b.ranges.get(&key).is_some_and(|s| {
                     s.last() >= range.first()
                         && s.first() <= range.last()
-                        && s.first().get() < first_hot
+                        && s.last().get() < first_hot
                 })
             })
             .cloned()
@@ -410,12 +423,20 @@ impl Store {
             return Ok(Started::Ready(StoreReply::Page(read::empty(&op))));
         };
         let deadline = op.deadline;
+        let key = op.key;
+        if let Some(bad) = self.epochs.get(&key).and_then(|e| e.damage)
+            && bad.last() >= range.first()
+            && bad.first() <= range.last()
+        {
+            return Err(StoreError::Corrupt(bad));
+        }
         let scan = self.scan(op.key, range, Purpose::Page(op));
         if scan.blocks.is_empty() {
-            let page = finish(scan.run(&self.d))?.expect("page requested");
+            let page = finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))?
+                .expect("page requested");
             return Ok(Started::Ready(StoreReply::Page(page)));
         }
-        self.cold(ticket, scan, AfterRead::Page(deadline))
+        self.cold(ticket, scan, AfterRead::Page(key, deadline))
     }
 
     fn after_read(&mut self, ticket: Ticket, result: read::Result) {
@@ -423,9 +444,25 @@ impl Store {
             .reads
             .remove(&ticket)
             .expect("one completion per reader");
+        if let Err(StoreError::Corrupt(bad)) = result {
+            let key = match &after {
+                AfterRead::Page(key, _) => *key,
+                AfterRead::Verify(r) => r.key,
+                AfterRead::Compare(a, _) => a.member.key,
+            };
+            // Startup reconstructs an exact prefix from the device. If
+            // bytes change later, withdraw the old evidence until then.
+            if let Some(e) = self.epochs.get_mut(&key)
+                && !e.unavailable.iter().any(|r| r.covers(&bad))
+            {
+                e.dirty = true;
+                e.damage = Some(bad);
+                e.sealed = None;
+            }
+        }
         let reply = match (result, after) {
             (Err(error), _) => Err(error),
-            (Ok(Some(page)), AfterRead::Page(deadline)) => {
+            (Ok(Some(page)), AfterRead::Page(_, deadline)) => {
                 if self.now > deadline {
                     Err(StoreError::Busy)
                 } else {
@@ -457,6 +494,10 @@ impl Store {
             match waiter {
                 Barrier::Flush(t) => self.complete(t, error.map_or(Ok(StoreReply::Done), Err)),
                 Barrier::Seal(t, m) => {
+                    if let Some(bad) = self.epochs[&m.key].damage {
+                        self.complete(t, Err(StoreError::Corrupt(bad)));
+                        continue;
+                    }
                     let report = self.epochs[&m.key].report();
                     self.changes.push((Entry::Sealed(m, report), Some(t)));
                 }
@@ -494,7 +535,8 @@ impl Store {
             self.active = Some(Active::Journal(changes));
         } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
             self.swap = false;
-            let batch = Arc::new(std::mem::take(&mut self.buffer));
+            let spare = self.spare.take().expect("no flush in progress");
+            let batch = Arc::new(std::mem::replace(&mut self.buffer, spare));
             let commits = batch
                 .records
                 .iter()
@@ -512,7 +554,7 @@ impl Store {
             && self.now.saturating_since(self.probe_at) >= Duration::from_secs(1)
         {
             self.probe_at = self.now;
-            self.driver.write(Job::Capacity);
+            self.driver.write(Job::Capacity(self.now));
             self.active = Some(Active::Capacity);
         }
     }
@@ -538,6 +580,12 @@ impl Store {
                     StoreReply::Fenced(r)
                 }
                 Entry::Sealed(m, report) => {
+                    if let Some(bad) = self.epochs[&m.key].damage {
+                        if let Some(t) = ticket {
+                            self.complete(t, Err(StoreError::Corrupt(bad)));
+                        }
+                        continue;
+                    }
                     self.epochs.get_mut(&m.key).expect("fenced epoch").sealed =
                         Some(report.clone());
                     StoreReply::Sealed(report)
@@ -568,6 +616,29 @@ impl Store {
         });
     }
 
+    // No acknowledgement may rely on a journal whose last sync
+    // was ambiguous. Outstanding reads still own their tickets.
+    fn halt(&mut self, error: StoreError) {
+        self.halted = true;
+        match self.active.take() {
+            Some(Active::Journal(changes)) => self.changes.extend(changes),
+            Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
+            Some(Active::Capacity) | None => {}
+        }
+        for (_, ticket) in std::mem::take(&mut self.changes) {
+            if let Some(t) = ticket {
+                self.complete(t, Err(error));
+            }
+        }
+        for barrier in std::mem::take(&mut self.barriers) {
+            let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) = barrier;
+            self.complete(t, Err(error));
+        }
+        for key in self.epochs.keys().copied().collect::<Vec<_>>() {
+            self.fault(key, error);
+        }
+    }
+
     fn on_write(&mut self, result: io::Result<Vec<Arc<Block>>>) {
         let op = self.active.take().expect("writer was active");
         let err = result.as_ref().err().map(|e| {
@@ -580,25 +651,10 @@ impl Store {
             }
         });
         match op {
-            Active::Journal(mut changes) => {
+            Active::Journal(changes) => {
                 if let Some(error) = err {
-                    // An ambiguous metadata sync must not be followed by a
-                    // new acknowledgement against an uncertain history.
-                    self.halted = true;
-                    changes.append(&mut self.changes);
-                    for (_, ticket) in changes {
-                        if let Some(t) = ticket {
-                            self.complete(t, Err(error));
-                        }
-                    }
-                    for barrier in std::mem::take(&mut self.barriers) {
-                        let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) =
-                            barrier;
-                        self.complete(t, Err(error));
-                    }
-                    for key in self.epochs.keys().copied().collect::<Vec<_>>() {
-                        self.fault(key, error);
-                    }
+                    self.changes.extend(changes);
+                    self.halt(error);
                 } else {
                     self.journal_done(changes);
                 }
@@ -621,13 +677,22 @@ impl Store {
                             .push_back(StoreEvent::Durable { member, through });
                     }
                 }
+                let mut batch = Arc::unwrap_or_clone(batch);
                 if let Ok(blocks) = result {
-                    self.blocks.extend(blocks);
-                    self.hot_bytes += batch.bytes;
-                    self.ring.push_back(batch);
-                    while self.hot_bytes > self.cfg.tail_bytes {
-                        self.hot_bytes -= self.ring.pop_front().expect("nonempty hot ring").bytes;
+                    if self.cfg.tail_bytes != 0 {
+                        let mut records = batch.records.drain(..);
+                        for block in &blocks {
+                            let records: Vec<_> = records.by_ref().take(block.count).collect();
+                            let bytes = records.iter().map(|(_, r)| block::charge(r)).sum();
+                            self.hot_bytes += bytes;
+                            self.ring.push_back(Batch { records, bytes });
+                            while self.hot_bytes > self.cfg.tail_bytes {
+                                self.hot_bytes -=
+                                    self.ring.pop_front().expect("nonempty hot ring").bytes;
+                            }
+                        }
                     }
+                    self.blocks.extend(blocks);
                 } else {
                     self.buffer.records.retain(|(k, _)| !self.epochs[k].dirty);
                     self.buffer.bytes = self
@@ -636,6 +701,21 @@ impl Store {
                         .iter()
                         .map(|(_, r)| block::charge(r))
                         .sum();
+                }
+                batch.records.clear();
+                batch.bytes = 0;
+                self.spare = Some(batch);
+                if let Some(error) = err {
+                    // A later flush or shutdown was also waiting for
+                    // this batch. A pending seal still needs its report.
+                    for barrier in std::mem::take(&mut self.barriers) {
+                        match barrier {
+                            Barrier::Flush(t) | Barrier::Shutdown(t) => {
+                                self.complete(t, Err(error))
+                            }
+                            Barrier::Seal(..) => self.barriers.push(barrier),
+                        }
+                    }
                 }
                 self.barrier_done(waiters, err);
             }
@@ -653,6 +733,7 @@ impl Store {
         if let StoreOp::BeginBoot(b) = op {
             if self.boot.is_some()
                 || self.starting
+                || self.expected_node.is_some_and(|node| node != b.node)
                 || self.startup.last_boot.is_some_and(|prev| {
                     prev.node != b.node
                         || (prev.generation == b.generation && prev.boot_slot >= b.boot_slot)
@@ -673,6 +754,9 @@ impl Store {
                 let e = self.epochs.get_mut(&member.key).expect("member checked");
                 if member.replica != boot {
                     return Err(StoreError::Stale);
+                }
+                if e.fencing || e.fence.is_some() {
+                    return Err(StoreError::Fenced);
                 }
                 e.committed = e.committed.max(committed);
                 return Ok(Started::Ready(StoreReply::Done));
@@ -703,10 +787,16 @@ impl Store {
                 if e.fence.is_none() {
                     return Err(StoreError::Invalid);
                 }
+                if let Some(bad) = e.damage {
+                    return Err(StoreError::Corrupt(bad));
+                }
                 if let Some(report) = &e.sealed {
                     return Ok(Started::Ready(StoreReply::Sealed(report.clone())));
                 }
                 self.barriers.push(Barrier::Seal(t, member));
+            }
+            StoreOp::Flush if self.buffer.records.is_empty() && self.active.is_none() => {
+                return Ok(Started::Ready(StoreReply::Done));
             }
             StoreOp::Flush => self.barriers.push(Barrier::Flush(t)),
             StoreOp::Verify {
@@ -766,6 +856,15 @@ impl LocalStore for Store {
         while self.events.is_empty() {
             let output = self.driver.next()?;
             match output {
+                Output::Fatal(e) => {
+                    eprintln!("storage writer stopped: {e}");
+                    if e.kind() == ErrorKind::StorageFull {
+                        self.capacity(true);
+                        self.halt(StoreError::Full);
+                    } else {
+                        self.halt(StoreError::Io);
+                    }
+                }
                 Output::Written(result) => self.on_write(result),
                 Output::Read(t, result) => self.after_read(t, result),
                 Output::Capacity(full) => {

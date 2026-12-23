@@ -15,7 +15,7 @@ use crate::io::{Device, invalid, step};
 const LOG: &str = "meta.journal";
 const SNAP: &str = "meta.checkpoint";
 const MAGIC: [u8; 8] = *b"ABMETA01";
-const HEADER: usize = 24;
+const HEADER: usize = 28;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Status {
@@ -200,6 +200,8 @@ fn frame(seq: u64, body: &[u8]) -> Vec<u8> {
     MAGIC.encode(&mut bytes);
     seq.encode(&mut bytes);
     (body.len() as u64).encode(&mut bytes);
+    // A damaged length must not turn a complete open or fence into a torn tail.
+    crc32c(&bytes).encode(&mut bytes);
     bytes.extend_from_slice(body);
     crc32c(&bytes).encode(&mut bytes);
     bytes
@@ -210,8 +212,8 @@ fn next(input: &mut &[u8]) -> io::Result<Option<(u64, Vec<u8>)>> {
     if data.len() < HEADER {
         return Ok(None);
     }
-    if data[..8] != MAGIC {
-        return Err(invalid("metadata version or magic mismatch"));
+    if data[..8] != MAGIC || crc32c(&data[..24]).to_le_bytes() != data[24..HEADER] {
+        return Err(invalid("metadata header CRC or magic mismatch"));
     }
     let seq = u64::from_le_bytes(data[8..16].try_into().expect("eight-byte sequence"));
     let len = u64::from_le_bytes(data[16..24].try_into().expect("eight-byte length"));
@@ -234,6 +236,7 @@ pub(crate) struct Journal {
     seq: u64,
     bytes: usize,
     limit: usize,
+    pub poisoned: bool,
 }
 
 impl Journal {
@@ -295,10 +298,13 @@ impl Journal {
             seq,
             bytes,
             limit,
+            poisoned: false,
         })
     }
 
     pub async fn append(&mut self, d: &Device, batch: Vec<Entry>) -> io::Result<()> {
+        // Every error after this point leaves the writer's history uncertain.
+        self.poisoned = true;
         let seq = self
             .seq
             .checked_add(1)
@@ -321,6 +327,7 @@ impl Journal {
             replace(d, LOG, &base).await?;
             self.bytes = base.len();
         }
+        self.poisoned = false;
         Ok(())
     }
 }

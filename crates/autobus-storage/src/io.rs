@@ -67,6 +67,8 @@ pub(crate) trait Backend: Send + Sync {
     fn write_meta(&self, path: &str, bytes: &[u8], append: bool) -> io::Result<()>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     fn sync_data(&self, path: &str) -> io::Result<()>;
+    // Only file-backed devices retain writer handles for deferred errors.
+    fn discard_handles(&self) {}
     fn sync_dir(&self, log: bool) -> io::Result<()>;
     fn full(&self, growth: u64, recovering: bool) -> io::Result<bool>;
 }
@@ -81,9 +83,30 @@ impl Deref for Device {
     }
 }
 
+/// One allocation per reader, grown on demand and reused for both files.
+#[derive(Default)]
+pub(crate) struct ReadSlot(Option<AlignedBuf>);
+
+impl ReadSlot {
+    pub fn read(&mut self, d: &Device, path: &str, offset: u64, len: usize) -> io::Result<&[u8]> {
+        let buf = match self.0.take() {
+            Some(mut buf) if len <= buf.bytes.len() - buf.start => {
+                buf.len = len;
+                buf
+            }
+            _ => AlignedBuf::new(len, d.alignment())?,
+        };
+        Ok(self.0.insert(d.read_into(path, offset, buf)?))
+    }
+}
+
 impl Device {
     pub fn read(&self, path: &str, offset: u64, len: usize) -> io::Result<AlignedBuf> {
-        let buf = AlignedBuf::new(len, self.alignment())?;
+        self.read_into(path, offset, AlignedBuf::new(len, self.alignment())?)
+    }
+
+    fn read_into(&self, path: &str, offset: u64, buf: AlignedBuf) -> io::Result<AlignedBuf> {
+        let len = buf.len();
         let (buf, n) = self.read_at(path, offset, buf);
         if n.map_err(|e| context("read", path, e))? != len {
             return Err(Error::new(
@@ -133,4 +156,12 @@ pub(crate) fn finish<F: Future>(work: F) -> F::Output {
             return output;
         }
     }
+}
+
+/// Operations needed before the host can even open the registry.
+#[cfg(target_os = "linux")]
+pub(crate) trait Directories {
+    type Guard;
+    fn detect_fs(path: &std::path::Path) -> io::Result<bool>;
+    fn lock_dir(path: &std::path::Path) -> io::Result<Self::Guard>;
 }
