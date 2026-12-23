@@ -525,7 +525,9 @@ fn parse_json_or_error<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
         .map_err(|e| ClientError::Protocol(format!("invalid JSON reply: {e}")))
 }
 
-fn build_tls_config(ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+pub(crate) fn build_tls_config(
+    ca_pem: Option<&[u8]>,
+) -> Result<Arc<rustls::ClientConfig>, ClientError> {
     let mut roots = RootCertStore::empty();
     if let Some(pem) = ca_pem {
         let mut reader = IoCursor::new(pem);

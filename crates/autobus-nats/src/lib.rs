@@ -30,7 +30,8 @@ pub use nkey::{NKeyError, NKeySeed, UserPublicKey, generate_nonce, generate_toke
 pub use peer::{
     CatchUpFuture, DisconnectReason, HandshakeError, HandshakeReject, NodeSigner, PeerAcceptor,
     PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError,
-    PeerTransportRunner, peer_endpoint_url, peer_transport, verify_node_signature,
+    PeerTransportRunner, ProbeError, ProbeResult, peer_endpoint_url, peer_transport, probe_peer,
+    verify_node_signature,
 };
 pub use proto::{
     ClientOp, ClientParser, ConnectInfo, EdgeLimits, ProtoError, ServerOp, ServerParser,

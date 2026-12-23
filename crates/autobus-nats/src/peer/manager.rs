@@ -5,15 +5,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, NodeKey, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{NodeState, RegistryView};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
-use crate::peer::link::{LinkOutbound, run_outbound_connection};
+use crate::client::build_tls_config;
+use crate::peer::link::{
+    LinkOutbound, ProbeError, ProbeResult, run_outbound_connection, run_probe,
+};
 use crate::peer::proto::peer_endpoint_url;
 use crate::peer::signer::NodeSigner;
 use crate::peer::{
@@ -54,6 +57,7 @@ pub(crate) struct PeerState {
     topology_tx: watch::Sender<u64>,
     links: Mutex<ActiveLinks>,
     events: EventSenders,
+    tls_config: Result<Arc<rustls::ClientConfig>, String>,
     dial_bulk: bool,
 }
 
@@ -65,6 +69,7 @@ impl PeerState {
     ) -> (Arc<Self>, watch::Receiver<u64>, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (topology_tx, topology_rx) = watch::channel(0u64);
+        let tls_config = build_tls_config(config.ca_pem.as_deref()).map_err(|e| e.to_string());
         let state = Arc::new(Self {
             signer: config.signer,
             limits: config.limits,
@@ -80,9 +85,24 @@ impl PeerState {
             topology_tx,
             links: Mutex::new(ActiveLinks::default()),
             events,
+            tls_config,
             dial_bulk,
         });
         (state, topology_rx, shutdown_rx)
+    }
+
+    pub(crate) fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        self.tls_config.clone()
+    }
+
+    pub(crate) async fn probe(
+        &self,
+        url: &str,
+        expected_key: Option<NodeKey>,
+        timeout: Duration,
+    ) -> Result<ProbeResult, ProbeError> {
+        let tls = self.tls_config().map_err(ProbeError::Config)?;
+        run_probe(url, expected_key, tls, timeout).await
     }
 
     pub(crate) fn next_link_id(&self) -> u64 {
@@ -452,6 +472,10 @@ async fn dialer_loop(
             break;
         };
 
+        let Ok(tls) = state.tls_config() else {
+            break;
+        };
+
         let mut ws_cfg = WebSocketConfig::default();
         ws_cfg.max_message_size = Some(FRAME_BYTES);
         ws_cfg.max_frame_size = Some(FRAME_BYTES);
@@ -460,7 +484,12 @@ async fn dialer_loop(
             _ = stop_rx.changed() => break,
             res = tokio::time::timeout(
                 state.limits.handshake_timeout,
-                connect_async_with_config(&ws_url, Some(ws_cfg), true),
+                connect_async_tls_with_config(
+                    &ws_url,
+                    Some(ws_cfg),
+                    true,
+                    Some(Connector::Rustls(tls)),
+                ),
             ) => res,
         };
 

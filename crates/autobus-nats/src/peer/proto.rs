@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 use autobus_core::codec::{Decode, DecodeError, Encode};
-use autobus_core::id::{ClusterId, GenerationId, NodeId, Slot};
+use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Slot};
 use autobus_core::peer::{
-    ENVELOPE_RESERVE, FRAME_BYTES, LinkClass, MAX_CHUNKED, MAX_UNCHUNKED, PeerMessage,
+    ENVELOPE_RESERVE, FRAME_BYTES, LinkClass, MAX_CHUNKED, MAX_UNCHUNKED, PeerId, PeerMessage,
 };
 use autobus_core::{codec_enum, codec_struct};
 use bytes::Bytes;
@@ -21,6 +21,8 @@ pub const LOCAL_CAPABILITIES: u64 = 0;
 
 /// Domain separation tag for peer link handshake transcripts.
 const LINK_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-peer-v1\0";
+/// Domain separation tag for peer identity probe transcripts.
+const PROBE_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-probe-v1\0";
 
 /// Maximum body bytes placed inside one `ChunkStart` or `ChunkData` frame.
 /// Leaves `ENVELOPE_RESERVE` bytes for the frame envelope so every WebSocket
@@ -44,11 +46,61 @@ pub enum HandshakeRole {
 pub enum ConnectHello {
     /// Authenticated inter-node link (`Control`, `Data`, or `Bulk`).
     Link(ClientHello),
+    /// Fresh-connection identity probe (dial-back, duplicate-boot check, or
+    /// fresh TLS reachability check).
+    Probe(ProbeHello),
 }
 
 codec_enum!(ConnectHello {
     0 => Link(hello),
+    1 => Probe(probe),
 });
+
+/// Identity probe challenge sent on `/_autobus/peer`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeHello {
+    /// Fresh 32-byte random challenge chosen by the prober.
+    pub nonce: [u8; 32],
+    /// Exact URL the prober dialed.
+    pub dialed_url: String,
+}
+
+codec_struct!(ProbeHello { nonce, dialed_url });
+
+/// Signed identity probe reply returned by the listener at `/_autobus/peer`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProbeReply {
+    /// Ed25519 public key of the answering process.
+    pub key: NodeKey,
+    /// Answering node's [`PeerId`], or `None` if not yet admitted (for example,
+    /// during `join` dial-back).
+    pub peer: Option<PeerId>,
+    /// Ed25519 signature by `key` over [`build_probe_transcript`].
+    pub signature: [u8; 64],
+}
+
+codec_struct!(ProbeReply {
+    key,
+    peer,
+    signature,
+});
+
+/// Builds the canonical domain-separated transcript signed by a listener
+/// answering a [`ProbeHello`].
+pub fn build_probe_transcript(
+    nonce: &[u8; 32],
+    dialed_url: &str,
+    key: NodeKey,
+    peer: Option<PeerId>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + dialed_url.len());
+    out.extend_from_slice(PROBE_TRANSCRIPT_DOMAIN);
+    nonce.encode(&mut out);
+    dialed_url.to_owned().encode(&mut out);
+    key.encode(&mut out);
+    peer.encode(&mut out);
+    out
+}
 
 /// Handshake step 1 (Dialer -> Acceptor).
 #[derive(Clone, Debug, Eq, PartialEq)]

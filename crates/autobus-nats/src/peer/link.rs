@@ -7,22 +7,25 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, NodeKey, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{NodeState, RegistryView};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::peer::manager::PeerState;
 use crate::peer::proto::{
     ClientAuth, ClientHello, ConnectHello, DecodedFrame, FrameDecoder, HandshakeReject,
-    HandshakeRole, LOCAL_CAPABILITIES, PeerFrame, ServerAuthAck, ServerHandshakeMsg, ServerHello,
-    TranscriptInput, build_link_transcript, encode_message_frames, negotiate_version,
+    HandshakeRole, LOCAL_CAPABILITIES, PeerFrame, ProbeHello, ProbeReply, ServerAuthAck,
+    ServerHandshakeMsg, ServerHello, TranscriptInput, build_link_transcript,
+    build_probe_transcript, encode_message_frames, negotiate_version, peer_endpoint_url,
 };
-use crate::peer::signer::verify_node_signature;
+use crate::peer::signer::{NodeSigner, verify_node_signature};
 use crate::peer::{DisconnectReason, PeerEvent, PeerSendError};
 
 /// Grace period granted to a link's writer task to flush final close frames
@@ -262,8 +265,179 @@ fn validate_peer_in_view(
     Ok(node_view.key)
 }
 
-/// Runs an accepted `/_autobus/peer` WebSocket connection through the 3-step
-/// handshake and then its active message loop.
+/// Identity proved by a remote listener answering a peer probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProbeResult {
+    /// Verified Ed25519 public key of the answering process.
+    pub key: NodeKey,
+    /// Answering node's [`PeerId`], or `None` if the process is not yet admitted
+    /// (for example, a joining node answering dial-back).
+    pub peer: Option<PeerId>,
+}
+
+/// Failure probing a URL at `/_autobus/peer`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProbeError {
+    /// Invalid URL or TLS CA configuration.
+    Config(String),
+    /// Dial or probe exchange exceeded `timeout`.
+    Timeout,
+    /// Transport, TLS verification, or WebSocket error.
+    Transport(String),
+    /// Answering process proved a different key than `expected_key`.
+    UnexpectedKey {
+        /// Key expected by the caller.
+        expected: NodeKey,
+        /// Key actually presented by the listener.
+        actual: NodeKey,
+    },
+    /// Probe signature failed strict Ed25519 verification.
+    BadSignature,
+    /// Malformed or unexpected probe response.
+    Protocol(String),
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(msg) => write!(f, "probe config error: {msg}"),
+            Self::Timeout => f.write_str("peer probe timed out"),
+            Self::Transport(msg) => write!(f, "peer probe transport error: {msg}"),
+            Self::UnexpectedKey { expected, actual } => {
+                write!(
+                    f,
+                    "peer probe key mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::BadSignature => f.write_str("peer probe signature verification failed"),
+            Self::Protocol(msg) => write!(f, "peer probe protocol error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+/// Opens a brand-new connection to `url` (`/_autobus/peer`), runs TLS
+/// verification against `tls_config` when `wss://`, and verifies the answering
+/// process's Ed25519 proof of key ownership.
+pub(crate) async fn run_probe(
+    url: &str,
+    expected_key: Option<NodeKey>,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> Result<ProbeResult, ProbeError> {
+    let ws_url = peer_endpoint_url(url).map_err(ProbeError::Config)?;
+    let deadline = Instant::now() + timeout;
+
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(FRAME_BYTES);
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let (ws, _) = tokio::time::timeout(
+        rem,
+        connect_async_tls_with_config(
+            &ws_url,
+            Some(ws_cfg),
+            true,
+            Some(Connector::Rustls(tls_config)),
+        ),
+    )
+    .await
+    .map_err(|_| ProbeError::Timeout)?
+    .map_err(|e| ProbeError::Transport(e.to_string()))?;
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let nonce = random_nonce_32().map_err(|e| ProbeError::Transport(e.to_string()))?;
+    let hello = ConnectHello::Probe(ProbeHello {
+        nonce,
+        dialed_url: ws_url.clone(),
+    });
+    send_binary_frame(&mut ws_tx, hello.to_bytes(), deadline)
+        .await
+        .map_err(map_handshake_to_probe_err)?;
+
+    let raw_reply = recv_binary_frame(&mut ws_rx, deadline)
+        .await
+        .map_err(map_handshake_to_probe_err)?;
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+
+    let reply = ProbeReply::from_slice(&raw_reply)
+        .map_err(|e| ProbeError::Protocol(format!("invalid probe reply: {e}")))?;
+    if let Some(expected) = expected_key
+        && reply.key != expected
+    {
+        return Err(ProbeError::UnexpectedKey {
+            expected,
+            actual: reply.key,
+        });
+    }
+    let transcript = build_probe_transcript(&nonce, &ws_url, reply.key, reply.peer);
+    verify_node_signature(reply.key, &transcript, &reply.signature)
+        .map_err(|_| ProbeError::BadSignature)?;
+    Ok(ProbeResult {
+        key: reply.key,
+        peer: reply.peer,
+    })
+}
+
+fn map_handshake_to_probe_err(err: HandshakeError) -> ProbeError {
+    match err {
+        HandshakeError::Timeout => ProbeError::Timeout,
+        HandshakeError::Transport(msg) => ProbeError::Transport(msg),
+        HandshakeError::Rejected(r) | HandshakeError::LocalReject(r) => {
+            ProbeError::Protocol(r.to_string())
+        }
+    }
+}
+
+/// Runs a probe-only `/_autobus/peer` connection (used by a node before
+/// admission, such as during `join` dial-back), answering only `Probe`
+/// challenges with `peer: None`.
+pub(crate) async fn run_probe_only_connection<S>(ws: S, signer: NodeSigner, timeout: Duration)
+where
+    S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
+{
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let deadline = Instant::now() + timeout;
+    if let Ok(first) = recv_binary_frame(&mut ws_rx, deadline).await
+        && let Ok(ConnectHello::Probe(probe)) = ConnectHello::from_slice(&first)
+    {
+        let _ = answer_probe(&mut ws_tx, &signer, None, &probe, deadline).await;
+    }
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+}
+
+async fn answer_probe<Tx>(
+    ws_tx: &mut Tx,
+    signer: &NodeSigner,
+    local_peer: Option<PeerId>,
+    probe: &ProbeHello,
+    deadline: Instant,
+) -> Result<(), HandshakeError>
+where
+    Tx: Sink<Message, Error = WsError> + Unpin,
+{
+    let key = signer.node_key();
+    let transcript = build_probe_transcript(&probe.nonce, &probe.dialed_url, key, local_peer);
+    let signature = signer
+        .sign(&transcript)
+        .map_err(|e| HandshakeError::Transport(e.to_string()))?;
+    let reply = ProbeReply {
+        key,
+        peer: local_peer,
+        signature,
+    };
+    send_binary_frame(ws_tx, reply.to_bytes(), deadline).await
+}
+
+/// Runs an accepted `/_autobus/peer` WebSocket connection through either a
+/// `Probe` response or the 3-step link handshake and active message loop.
 pub(crate) async fn run_inbound_connection<S>(ws: S, state: Arc<PeerState>)
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
@@ -271,7 +445,42 @@ where
     let (mut ws_tx, mut ws_rx) = ws.split();
     let deadline = Instant::now() + state.limits.handshake_timeout;
 
-    let admitted = match handshake_inbound(&mut ws_tx, &mut ws_rx, &state, deadline).await {
+    let first = match recv_binary_frame(&mut ws_rx, deadline).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ =
+                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+    };
+
+    let hello = match ConnectHello::from_slice(&first) {
+        Ok(ConnectHello::Probe(probe)) => {
+            let (_, local) = state.snapshot();
+            let _ = answer_probe(&mut ws_tx, &state.signer, Some(local), &probe, deadline).await;
+            let _ =
+                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+        Ok(ConnectHello::Link(hello)) => hello,
+        Err(err) => {
+            let reject = HandshakeReject::Protocol(err.to_string());
+            let _ = send_binary_frame(
+                &mut ws_tx,
+                ServerHandshakeMsg::Reject(reject).to_bytes(),
+                deadline,
+            )
+            .await;
+            let _ =
+                tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+    };
+
+    let admitted = match handshake_inbound(&mut ws_tx, &mut ws_rx, &state, hello, deadline).await {
         Ok(admitted) => admitted,
         Err(_) => {
             let _ =
@@ -347,27 +556,13 @@ async fn handshake_inbound<Tx, Rx>(
     ws_tx: &mut Tx,
     ws_rx: &mut Rx,
     state: &PeerState,
+    hello: ClientHello,
     deadline: Instant,
 ) -> Result<AdmittedPeer, HandshakeError>
 where
     Tx: Sink<Message, Error = WsError> + Unpin,
     Rx: Stream<Item = Result<Message, WsError>> + Unpin,
 {
-    let first = recv_binary_frame(ws_rx, deadline).await?;
-    let hello = match ConnectHello::from_slice(&first) {
-        Ok(ConnectHello::Link(hello)) => hello,
-        Err(err) => {
-            let reject = HandshakeReject::Protocol(err.to_string());
-            let _ = send_binary_frame(
-                ws_tx,
-                ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
-                deadline,
-            )
-            .await;
-            return Err(HandshakeError::LocalReject(reject));
-        }
-    };
-
     let (view, local) = state.snapshot();
     if hello.cluster_id != view.cluster.cluster_id {
         let reject = HandshakeReject::ClusterMismatch;

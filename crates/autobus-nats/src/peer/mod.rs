@@ -17,18 +17,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, Slot};
+use autobus_core::id::{NodeId, NodeKey, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::RegistryView;
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 
-use crate::peer::link::run_inbound_connection;
+use crate::client::build_tls_config;
+use crate::peer::link::{run_inbound_connection, run_probe, run_probe_only_connection};
 use crate::peer::manager::{EventSenders, PeerRunner, PeerState};
 use crate::peer::proto::{WIRE_VERSION_MAX, WIRE_VERSION_MIN};
 
-pub use crate::peer::link::HandshakeError;
+pub use crate::peer::link::{HandshakeError, ProbeError, ProbeResult};
 pub use crate::peer::manager::PeerRunner as PeerTransportRunner;
 pub use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
 pub use crate::peer::signer::{NodeSigner, verify_node_signature};
@@ -123,6 +124,8 @@ pub struct PeerConfig {
     /// Optional hook to catch up the local registry before rejecting an unknown
     /// or ahead peer during handshake.
     pub catch_up: Option<PeerCatchUp>,
+    /// Optional custom PEM CA bundle for outgoing `wss://` peer dials and probes.
+    pub ca_pem: Option<Vec<u8>>,
     /// Lowest wire protocol version advertised/accepted (defaults to `1`).
     pub min_version: u16,
     /// Highest wire protocol version advertised/accepted (defaults to `1`).
@@ -138,6 +141,7 @@ impl PeerConfig {
             local,
             limits: PeerLimits::default(),
             catch_up: None,
+            ca_pem: None,
             min_version: WIRE_VERSION_MIN,
             max_version: WIRE_VERSION_MAX,
         }
@@ -286,10 +290,46 @@ impl PeerHandle {
         self.state.update(view, local);
     }
 
+    /// Opens a fresh connection to `url` (`/_autobus/peer`), verifying TLS
+    /// against this transport's configured CA bundle when `wss://`, and returns
+    /// the answering process's verified [`NodeKey`] and optional [`PeerId`].
+    pub async fn probe(
+        &self,
+        url: &str,
+        expected_key: Option<NodeKey>,
+        timeout: Duration,
+    ) -> Result<ProbeResult, ProbeError> {
+        self.state.probe(url, expected_key, timeout).await
+    }
+
     /// Stops all outbound dialers and closes active peer links.
     pub fn shutdown(&self) {
         self.state.shutdown();
     }
+}
+
+/// Standalone peer probe without a running [`PeerHandle`]. Opens a fresh
+/// connection to `url` (`/_autobus/peer`), verifying TLS with `ca_pem` (or
+/// public roots when `None`) for `wss://`, and returns the answering process's
+/// verified [`NodeKey`] and optional [`PeerId`].
+pub async fn probe_peer(
+    url: &str,
+    expected_key: Option<NodeKey>,
+    ca_pem: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<ProbeResult, ProbeError> {
+    let tls = build_tls_config(ca_pem).map_err(|e| ProbeError::Config(e.to_string()))?;
+    run_probe(url, expected_key, tls, timeout).await
+}
+
+#[derive(Clone)]
+enum AcceptorMode {
+    Full(Arc<PeerState>),
+    ProbeOnly {
+        signer: Arc<NodeSigner>,
+        max_peer_connections: usize,
+        timeout: Duration,
+    },
 }
 
 /// Inbound `/_autobus/peer` acceptor attached to [`ServerConfig::peer`][sc].
@@ -297,26 +337,53 @@ impl PeerHandle {
 /// [sc]: crate::ServerConfig::peer
 #[derive(Clone)]
 pub struct PeerAcceptor {
-    state: Arc<PeerState>,
+    mode: AcceptorMode,
 }
 
 impl PeerAcceptor {
+    /// Creates a lightweight acceptor that answers only identity probes with
+    /// `peer: None` (used by a node before admission, such as during `join`
+    /// dial-back).
+    pub fn probe_only(signer: NodeSigner, max_peer_connections: usize) -> Self {
+        Self {
+            mode: AcceptorMode::ProbeOnly {
+                signer: Arc::new(signer),
+                max_peer_connections: max_peer_connections.max(1),
+                timeout: Duration::from_secs(5),
+            },
+        }
+    }
+
     pub(crate) fn max_peer_connections(&self) -> usize {
-        self.state.limits.max_peer_connections
+        match &self.mode {
+            AcceptorMode::Full(state) => state.limits.max_peer_connections,
+            AcceptorMode::ProbeOnly {
+                max_peer_connections,
+                ..
+            } => *max_peer_connections,
+        }
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
-        self.state.is_shutting_down()
+        match &self.mode {
+            AcceptorMode::Full(state) => state.is_shutting_down(),
+            AcceptorMode::ProbeOnly { .. } => false,
+        }
     }
 
     pub(crate) async fn accept_ws(&self, ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) {
-        run_inbound_connection(ws, Arc::clone(&self.state)).await;
+        match &self.mode {
+            AcceptorMode::Full(state) => run_inbound_connection(ws, Arc::clone(state)).await,
+            AcceptorMode::ProbeOnly {
+                signer, timeout, ..
+            } => run_probe_only_connection(ws, (**signer).clone(), *timeout).await,
+        }
     }
 }
 
 /// Constructs the peer transport components:
 /// - [`PeerRunner`]: run as a task to supervise outbound dialers.
-/// - [`PeerHandle`]: passed to the node host loop for sends and topology updates.
+/// - [`PeerHandle`]: passed to the node host loop for sends, probes, and topology updates.
 /// - [`PeerReceivers`]: per-class bounded event receivers polled by the host loop.
 /// - [`PeerAcceptor`]: attached to [`crate::ServerConfig::peer`] to serve `/_autobus/peer`.
 pub fn peer_transport(config: PeerConfig) -> (PeerRunner, PeerHandle, PeerReceivers, PeerAcceptor) {
@@ -329,12 +396,14 @@ pub fn peer_transport(config: PeerConfig) -> (PeerRunner, PeerHandle, PeerReceiv
         data: data_tx,
         bulk: bulk_tx,
     };
-    let (state, topology_rx, shutdown_rx) = PeerState::new(config, events, false);
+    let (state, topology_rx, shutdown_rx) = PeerState::new(config, events, true);
     let runner = PeerRunner::new(Arc::clone(&state), topology_rx, shutdown_rx);
     let handle = PeerHandle {
         state: Arc::clone(&state),
     };
-    let acceptor = PeerAcceptor { state };
+    let acceptor = PeerAcceptor {
+        mode: AcceptorMode::Full(state),
+    };
     let receivers = PeerReceivers {
         control: ctrl_rx,
         data: data_rx,
