@@ -1166,6 +1166,293 @@ fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
     }
 }
 
+// A small generator, so that a schedule is the same every time its seed is
+// run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+}
+
+// What became of one publish, as its client saw it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Seen {
+    Waiting(u64),
+    Acked(u32, u64, bool),
+    Refused(PublishError),
+    // Its node went away with the answer.
+    Gone,
+}
+
+impl Cluster {
+    fn running_nodes(&self) -> Vec<u64> {
+        (1..=3).filter(|node| self.running(*node)).collect()
+    }
+
+    // Takes whatever outcomes the running nodes have.
+    fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
+        for node in self.running_nodes() {
+            for (token, result) in self.core(node).take_acks() {
+                let outcome = match result {
+                    Ok(ack) => Seen::Acked(
+                        ack.position.epoch().get(),
+                        ack.position.offset().get(),
+                        ack.duplicate,
+                    ),
+                    Err(error) => Seen::Refused(error),
+                };
+                let before = seen.insert(token, outcome);
+                assert!(
+                    matches!(before, Some(Seen::Waiting(_))),
+                    "publish {token} got a second outcome after {before:?}"
+                );
+            }
+        }
+    }
+
+    // A node leaves in order, however long the others take to let it.
+    fn leave(&mut self, node: u64, seen: &mut BTreeMap<u64, Seen>) {
+        self.core(node).stop();
+        for _ in 0..20 {
+            self.pass(500);
+            self.collect(seen);
+            if matches!(
+                self.core(node).status(),
+                Status::Stopped | Status::Halted(_)
+            ) {
+                break;
+            }
+        }
+        assert_eq!(self.core(node).status(), Status::Stopped, "node {node}");
+        self.drop_node(node, false, seen);
+    }
+
+    // Removes a node's process and its connections. `lose` drops what its
+    // disk had not synced.
+    fn drop_node(&mut self, node: u64, lose: bool, seen: &mut BTreeMap<u64, Seen>) {
+        for outcome in seen.values_mut() {
+            if *outcome == Seen::Waiting(node) {
+                *outcome = Seen::Gone;
+            }
+        }
+        if lose {
+            self.crash(node);
+        } else {
+            let member = &mut self.members[node as usize - 1];
+            drop(member.core.take().expect("running").into_store());
+            let gone: Vec<(u64, u64, LinkClass)> = self
+                .links
+                .keys()
+                .filter(|(from, to, _)| *from == node || *to == node)
+                .copied()
+                .collect();
+            for (from, to, class) in gone {
+                let link = self.links.remove(&(from, to, class)).expect("listed");
+                let (at, dialed) = if from == node {
+                    (to, false)
+                } else {
+                    (from, true)
+                };
+                if self.running(at) {
+                    let origin = Origin {
+                        peer: PeerId {
+                            node: NodeId(node),
+                            boot: None,
+                        },
+                        class,
+                        dialed,
+                        link,
+                    };
+                    self.core(at).peer_down(origin);
+                }
+            }
+        }
+    }
+}
+
+// What a schedule went through, so that a run of many can show it went
+// through enough.
+#[derive(Debug, Default)]
+struct Covered {
+    acked: u64,
+    duplicates: u64,
+    refused: u64,
+    gone: u64,
+    crashes: u64,
+    leaves: u64,
+    cuts: u64,
+    copies: u64,
+    decided: u64,
+    gaps: u64,
+}
+
+// One schedule of publishes, pauses, stops, crashes and cut links, then
+// rest, then the checks every schedule must pass.
+fn run_schedule(seed: u64) -> Covered {
+    let mut covered = Covered::default();
+    let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut cluster = Cluster::new();
+    let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
+    let mut ids = 0;
+    for _ in 0..40 {
+        let running = cluster.running_nodes();
+        match dice.roll(100) {
+            0..=54 => {
+                let node = running[dice.roll(running.len() as u64) as usize];
+                let id = (dice.roll(10) < 3).then(|| {
+                    ids += 1;
+                    format!("id-{}", ids - dice.roll(2).min(ids - 1))
+                });
+                let token = cluster.submit(node, "orders", id.as_deref());
+                seen.insert(token, Seen::Waiting(node));
+                cluster.settle();
+            }
+            55..=69 => {
+                let ms = [1, 25, 600, 3_100, 5_100][dice.roll(5) as usize];
+                cluster.pass(ms);
+            }
+            70..=77 if running.len() == 3 => {
+                let node = running[dice.roll(3) as usize];
+                cluster.drop_node(node, true, &mut seen);
+                covered.crashes += 1;
+            }
+            78..=85 if running.len() == 3 => {
+                let node = running[dice.roll(3) as usize];
+                cluster.leave(node, &mut seen);
+                covered.leaves += 1;
+            }
+            86..=93 => {
+                if let Some(node) = (1..=3).find(|node| !cluster.running(*node)) {
+                    cluster.start(node);
+                }
+            }
+            94..=97 => {
+                let a = 1 + dice.roll(3);
+                let b = 1 + (a + dice.roll(2)) % 3;
+                if a != b && cluster.running(a) && cluster.running(b) {
+                    cluster.cut(a, b);
+                    covered.cuts += 1;
+                }
+            }
+            _ => {
+                for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+                    cluster.heal(a, b);
+                }
+            }
+        }
+        cluster.collect(&mut seen);
+    }
+    // Rest: every link is back, every node runs, and time passes for
+    // whatever recovery is owed.
+    for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+        cluster.heal(a, b);
+    }
+    for node in 1..=3 {
+        if !cluster.running(node) {
+            cluster.start(node);
+        }
+    }
+    for _ in 0..60 {
+        cluster.pass(1_000);
+        cluster.collect(&mut seen);
+    }
+    // Every publish has one outcome, unless its node went away with it.
+    for (token, outcome) in &seen {
+        assert!(
+            !matches!(outcome, Seen::Waiting(_)),
+            "seed {seed}: publish {token} never got an outcome"
+        );
+    }
+    // Every node serves the same queue.
+    let reads: Vec<Vec<String>> = (1..=3).map(|node| cluster.read(node, "orders")).collect();
+    assert_eq!(reads[0], reads[1], "seed {seed}");
+    assert_eq!(reads[0], reads[2], "seed {seed}");
+    let read = &reads[0];
+    // Two publishes never share a position, and what was acknowledged is
+    // served, or lies where a gap says something was lost.
+    let mut positions = BTreeSet::new();
+    let lost = read.iter().any(|item| item.starts_with("gap"));
+    for (token, outcome) in &seen {
+        let Seen::Acked(epoch, offset, duplicate) = outcome else {
+            continue;
+        };
+        if !duplicate {
+            assert!(
+                positions.insert((*epoch, *offset)),
+                "seed {seed}: publish {token} shares {epoch}:{offset}"
+            );
+        }
+        assert!(
+            lost || read.contains(&format!("{epoch}:{offset}")),
+            "seed {seed}: publish {token} was acknowledged at {epoch}:{offset} and is not served: {read:?}"
+        );
+    }
+    // Nothing is due in the past once the cluster is at rest.
+    let now = MonoTime::from_millis(cluster.clock.0.0.get());
+    for node in 1..=3 {
+        let due = cluster.core(node).next_deadline();
+        assert!(
+            due.is_none_or(|due| due > now),
+            "seed {seed}: node {node} has {due:?} due at {now:?}"
+        );
+    }
+    for outcome in seen.values() {
+        match outcome {
+            Seen::Acked(_, _, false) => covered.acked += 1,
+            Seen::Acked(_, _, true) => covered.duplicates += 1,
+            Seen::Refused(_) => covered.refused += 1,
+            Seen::Gone | Seen::Waiting(_) => covered.gone += 1,
+        }
+    }
+    covered.copies = cluster
+        .carried
+        .iter()
+        .filter(|kind| **kind == "Repair")
+        .count() as u64;
+    covered.decided = cluster
+        .proposed()
+        .iter()
+        .filter(|name| **name == "Decided")
+        .count() as u64;
+    covered.gaps = read.iter().filter(|item| item.starts_with("gap")).count() as u64;
+    covered
+}
+
+#[test]
+fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
+    let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
+        .ok()
+        .and_then(|runs| runs.parse().ok())
+        .unwrap_or(40);
+    let mut total = Covered::default();
+    for seed in 1..=runs {
+        let covered = run_schedule(seed);
+        total.acked += covered.acked;
+        total.duplicates += covered.duplicates;
+        total.refused += covered.refused;
+        total.gone += covered.gone;
+        total.crashes += covered.crashes;
+        total.leaves += covered.leaves;
+        total.cuts += covered.cuts;
+        total.copies += covered.copies;
+        total.decided += covered.decided;
+        total.gaps += covered.gaps;
+    }
+    println!("{runs} schedules: {total:?}");
+    // A run that never crashed a node, never copied a stretch or never
+    // acknowledged anything proves nothing about any of it.
+    assert!(total.acked >= 5 * runs, "{total:?}");
+    assert!(total.crashes >= runs / 4, "{total:?}");
+    assert!(total.leaves >= runs / 4, "{total:?}");
+    assert!(total.copies >= 1, "{total:?}");
+    assert!(total.decided >= 1, "{total:?}");
+}
+
 // The same three nodes, each in its own host loop, with links that are
 // queues between the loops. What the rig above carries by hand here goes
 // the way it goes in a process: out of the core, through the loop, onto a
