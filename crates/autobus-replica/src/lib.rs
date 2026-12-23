@@ -92,6 +92,9 @@ impl Replica {
             }
             Request::Seal(request) => self.on_seal(store, now, from, request, out),
             Request::Stop(_) => {}
+            // Not served here. The asker hears nothing, its wait runs
+            // out, and it turns to another holder.
+            Request::Verify(_) | Request::Fetch(_) => {}
         }
     }
 
