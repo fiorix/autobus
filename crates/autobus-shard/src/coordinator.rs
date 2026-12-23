@@ -10,10 +10,19 @@
 //! Proposals are conditional at the registry, so two coordinators that act
 //! on the same epoch converge on one decision. A proposal whose fate is
 //! unknown is simply made again.
+//!
+//! One node acts for a shard in the first place: the sequencer of its
+//! current epoch, or the leading voter when it has none. When the
+//! registry records no transition of an epoch for a while, other nodes
+//! step in, one more with every takeover timeout that passes, so that
+//! recovery does not depend on that one node or on anybody leading.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+use autobus_core::hash::takeover_rank;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Slot};
 use autobus_core::range::{OffsetRange, retained};
@@ -93,6 +102,12 @@ struct Recovery {
     // Holders that said they lack a stretch, or hold it damaged. They are
     // asked to copy it from one that holds it.
     lacking: BTreeSet<Held>,
+    // Where a holder was found without a stretch after it had been
+    // asked: the number of the last call that was out by then. Its word
+    // that it holds the stretch counts again only from a call made
+    // after that, so an answer that was read before the damage and
+    // arrives late does not bring back what the damage took away.
+    refuted: BTreeMap<Held, u64>,
     // The holder each copy was last asked to copy from. The next attempt
     // tries another, so that one unreachable source does not stand in the
     // way of the others.
@@ -211,10 +226,16 @@ impl Coordinator {
             } => self.stopped(key, sequencer, StopEvidence::ProcessExited { attested_by }),
             Reply::Range(reply) => {
                 let RangeReply { call, result } = *reply;
+                let asked_so_far = self.calls;
                 let Some(recovery) = self.recoveries.get_mut(&call.key) else {
                     return;
                 };
                 let held = (call.to, call.range);
+                // The holder was found without this stretch, or part of
+                // it, after this call was made.
+                let outdated = recovery.refuted.iter().any(|((holder, range), last)| {
+                    *holder == call.to && overlaps(range, &call.range) && call.id <= *last
+                });
                 let out_now = recovery.verifying.get(&held).copied();
                 let answers_it = out_now.is_some_and(|asked| asked.call == call);
                 match result {
@@ -230,6 +251,9 @@ impl Coordinator {
                             && receipt.holder == call.to
                             && receipt.ranges == [call.range] =>
                     {
+                        if outdated {
+                            return;
+                        }
                         recovery.receipts.retain(|known| *known != receipt);
                         recovery.receipts.push(receipt);
                         recovery.lacking.remove(&held);
@@ -243,10 +267,20 @@ impl Coordinator {
                     Err(RangeError::Unavailable(_) | RangeError::Corrupt(_)) => {
                         recovery.verifying.remove(&held);
                         match out_now.and_then(|asked| asked.source) {
-                            // It does not hold all of the stretch intact.
-                            // It is asked to copy it as soon as somebody
-                            // else holds it.
+                            // It does not hold all of the stretch intact,
+                            // whatever it said before: what it was
+                            // counted for there is taken back. It is
+                            // asked to copy the stretch as soon as
+                            // somebody else holds it.
                             None => {
+                                recovery.receipts.retain(|known| {
+                                    known.holder != call.to
+                                        || !known
+                                            .ranges
+                                            .iter()
+                                            .any(|range| overlaps(range, &call.range))
+                                });
+                                recovery.refuted.insert(held, asked_so_far);
                                 recovery.lacking.insert(held);
                             }
                             // Its source did not have what it had said it
@@ -255,6 +289,7 @@ impl Coordinator {
                             // after a pause.
                             Some(source) => {
                                 recovery.receipts.retain(|known| known.holder != source);
+                                recovery.refuted.insert((source, call.range), asked_so_far);
                                 recovery.verify_again_at.insert(held, now + ASK_AGAIN);
                             }
                         }
@@ -329,8 +364,9 @@ impl Coordinator {
             .is_some_and(|epoch| epoch.replica(fence.member.node) == Some(fence.member))
     }
 
-    // Whether this node acts for `shard`: the sequencer of its current
-    // epoch does, and the leading voter when the shard has none.
+    // Whether this node acts for `shard` in the first place: the
+    // sequencer of its current epoch does, and the leading voter when the
+    // shard has none.
     fn acts_for(&self, shard: &ShardView) -> bool {
         match shard.current() {
             Some(current) => current.sequencer == self.me,
@@ -338,17 +374,83 @@ impl Coordinator {
         }
     }
 
+    // Whether this node steps in for the recovery of `epoch` because
+    // whoever acts for the shard got nowhere: the registry has recorded
+    // no transition of the epoch for this node's place among the
+    // candidates times the takeover timeout, in registry time. Several
+    // nodes may step in at once. The registry applies each step only if
+    // it still holds, so they arrive at one outcome.
+    fn takes_over(&self, shard: &ShardView, epoch: &EpochView) -> bool {
+        let step = self.view.cluster.settings.recovery_takeover_timeout_ms;
+        let quiet = self.view.time_ms.saturating_sub(epoch.last_transition_ms);
+        // Before the first turn has come nobody steps in, and nobody
+        // needs to be ranked: the common case costs one comparison.
+        if quiet < step {
+            return false;
+        }
+        let candidates = self.candidates(shard, epoch);
+        let Some(place) = candidates.iter().position(|node| *node == self.me.node) else {
+            return false;
+        };
+        quiet >= step.saturating_mul(place as u64 + 1)
+    }
+
+    // The nodes that may step in for `epoch`, in the order of their turn:
+    // the storage members of the epoch after it, then its own members,
+    // then the voters, each group by descending takeover rank and then
+    // by node, and each node once. Only a node the registry shows as up
+    // and not banned has a turn, so that one that is known to be away
+    // does not hold up the next.
+    fn candidates(&self, shard: &ShardView, epoch: &EpochView) -> Vec<NodeId> {
+        let able = |node: &NodeId| {
+            self.view.nodes.get(node).is_some_and(|known| {
+                known.up && matches!(known.state, NodeState::Active | NodeState::Draining)
+            })
+        };
+        let nodes = |members: &[Incarnation]| -> Vec<NodeId> {
+            members.iter().map(|member| member.node).collect()
+        };
+        // The epoch after this one is the next entry of the shard's
+        // history, whatever its number: a later generation may count
+        // epochs anew.
+        let successor = shard
+            .epochs
+            .iter()
+            .position(|known| known.key == epoch.key)
+            .and_then(|at| shard.epochs.get(at + 1))
+            .map(|next| nodes(&next.replicas))
+            .unwrap_or_default();
+        let voters = self
+            .view
+            .nodes
+            .iter()
+            .filter(|(_, known)| self.view.cluster.voters.contains(&known.replica))
+            .map(|(node, _)| *node)
+            .collect();
+        let mut ordered = Vec::new();
+        for mut group in [successor, nodes(&epoch.replicas), voters] {
+            group.sort_by_key(|node| (Reverse(takeover_rank(epoch.key, *node)), *node));
+            for node in group {
+                if able(&node) && !ordered.contains(&node) {
+                    ordered.push(node);
+                }
+            }
+        }
+        ordered
+    }
+
     fn drive(&mut self, now: MonoTime, out: &mut Vec<Output>) {
         let view = Arc::clone(&self.view);
-        let mut live = Vec::new();
+        let mut live = BTreeSet::new();
         for shard in &view.shards {
-            if !self.acts_for(shard) {
-                continue;
-            }
+            let acts = self.acts_for(shard);
             // Every outstanding epoch is fenced without waiting for the
             // repair of an older one. Unresolved epochs come oldest first.
             for epoch in shard.unresolved() {
-                live.push(epoch.key);
+                if !acts && !self.takes_over(shard, epoch) {
+                    continue;
+                }
+                live.insert(epoch.key);
                 let mut recovery = self.recoveries.remove(&epoch.key).unwrap_or_default();
                 if recovery.phase != Some(epoch.phase) {
                     // A proposal made in an earlier phase has had its
@@ -731,6 +833,11 @@ impl Coordinator {
     }
 }
 
+// Whether two stretches share an offset.
+fn overlaps(a: &OffsetRange, b: &OffsetRange) -> bool {
+    a.first() <= b.last() && b.first() <= a.last()
+}
+
 // Whether the receipts of `node` cover all of `stretch` between them. A
 // holder may have verified a stretch in pieces, under an earlier version
 // of the decision or after a copy filled a hole.
@@ -775,7 +882,7 @@ pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
 mod tests {
     use autobus_core::id::Offset;
     use autobus_core::range::LossRange;
-    use autobus_core::registry::{Decision, NodeView, TailReport};
+    use autobus_core::registry::{Decision, NodeView, Settings, TailReport};
 
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, view};
@@ -1278,6 +1385,109 @@ mod tests {
         assert!(matches!(&commands[..], [Command::Recovered { .. }]));
     }
 
+    // Three members hold the stretch to verify. Each is asked, and asked
+    // again when ten and a half seconds have passed without an answer.
+    // Returns the coordinator with both rounds of calls, by member.
+    fn asked_twice() -> (Coordinator, Vec<RangeCall>, Vec<RangeCall>) {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let first = verifications(&out);
+        out.clear();
+        coordinator.on_timeout(at(10_500), &mut out);
+        let second = verifications(&out);
+        assert_eq!((first.len(), second.len()), (3, 3), "{out:?}");
+        (coordinator, first, second)
+    }
+
+    fn damaged(call: RangeCall) -> Reply {
+        Reply::Range(Box::new(RangeReply {
+            call,
+            result: Err(RangeError::Corrupt(call.range)),
+        }))
+    }
+
+    // The copies asked for: who is to copy, and from whom.
+    fn copies(out: &[Output]) -> Vec<(u64, u64)> {
+        out.iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    to,
+                    request: Request::Repair(repair),
+                } => Some((to.0, repair.source.node.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stretch_found_damaged_after_it_was_verified_no_longer_counts() {
+        let (mut coordinator, first, second) = asked_twice();
+        let mut out = Vec::new();
+        // The first member's first scan ends well, while its second is
+        // still out. Then the second scan finds the stretch damaged: the
+        // bytes went bad between the two reads.
+        coordinator.on_reply(at(11_000), verified(first[0], 23), &mut out);
+        coordinator.on_reply(at(11_500), damaged(second[0]), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The other two hold it. The first is not counted among the
+        // holders: it is told to copy the stretch from one of them.
+        out.clear();
+        coordinator.on_reply(at(11_600), verified(second[1], 23), &mut out);
+        coordinator.on_reply(at(11_700), verified(second[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let asked = copies(&out);
+        assert!(
+            asked.iter().all(|(to, from)| *to == 1 && *from != 1) && !asked.is_empty(),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_read_before_the_damage_does_not_bring_the_stretch_back() {
+        let (mut coordinator, first, second) = asked_twice();
+        let mut out = Vec::new();
+        // The second scan of the first member finds the damage. The
+        // answer of its first scan, read before that, arrives after.
+        coordinator.on_reply(at(11_000), damaged(second[0]), &mut out);
+        coordinator.on_reply(at(11_500), verified(first[0], 23), &mut out);
+        coordinator.on_reply(at(11_600), verified(second[1], 23), &mut out);
+        coordinator.on_reply(at(11_700), verified(second[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let asked = copies(&out);
+        assert!(
+            !asked.is_empty() && asked.iter().all(|(to, _)| *to == 1),
+            "{out:?}"
+        );
+        // A late answer of a member nobody found anything wrong with
+        // still counts: once the first has copied the stretch and says
+        // so in answer to a call made after the damage, three hold it.
+        let Some(Output::Send {
+            request: Request::Repair(repair),
+            ..
+        }) = out.iter().rev().find(|output| {
+            matches!(
+                output,
+                Output::Send {
+                    request: Request::Repair(_),
+                    ..
+                }
+            )
+        })
+        else {
+            panic!("expected a copy, got {out:?}");
+        };
+        let copy = repair.call;
+        out.clear();
+        coordinator.on_reply(at(12_000), verified(copy, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Recovered { receipts, .. }] = &commands[..] else {
+            panic!("expected Recovered, got {commands:?}");
+        };
+        assert_eq!(receipts.len(), 3);
+    }
+
     #[test]
     fn a_holder_is_asked_to_have_applied_one_slot_however_often_it_is_asked() {
         let view = booted(handoff(1, Phase::Decided, 23, decided(40, Vec::new(), 38)));
@@ -1622,6 +1832,113 @@ mod tests {
         assert!(out.is_empty());
         coordinator.set_leads(true);
         coordinator.on_timeout(at(1), &mut out);
+        assert_eq!(seals(&out), [(1, 9)]);
+    }
+
+    // Epoch 1 with three members, superseded and not moving since the
+    // registry time 1,000. Node 2 runs the current epoch, with itself as
+    // its only member. All three nodes are up, at registry time `time`.
+    fn stuck(time: u64, edit: impl FnOnce(&mut RegistryView)) -> Arc<RegistryView> {
+        let mut old = epoch_view(1, old_sequencer(), &old_replicas(3), 8, Phase::Closing);
+        old.superseded = Some(Slot(9));
+        old.last_transition_ms = 1_000;
+        let new = epoch_view(
+            2,
+            incarnation(2, 30),
+            &[incarnation(2, 30)],
+            21,
+            Phase::Open,
+        );
+        // The node table holds the boots the epochs name: node 2 has
+        // booted again since it was a member of the first, at slot 30,
+        // and this node at slot 20.
+        let mut made = (*view(31, vec![old, new])).clone();
+        for (node, boot) in [(1, 20), (2, 30), (3, 7)] {
+            made = (*crate::model::with_node(&made, node, boot)).clone();
+        }
+        made.time_ms = time;
+        edit(&mut made);
+        Arc::new(made)
+    }
+
+    // The place of node 1 among those that may step in for epoch 1 of
+    // `stuck`, counted from one: node 2 comes first as the member of the
+    // epoch after, then nodes 1 and 3 by their rank.
+    fn my_turn() -> u64 {
+        let rank = |node| takeover_rank(key(0, 1), NodeId(node));
+        if rank(1) > rank(3) { 2 } else { 3 }
+    }
+
+    #[test]
+    fn another_node_steps_in_when_an_epoch_does_not_move() {
+        let step = Settings::default().recovery_takeover_timeout_ms;
+        let due = 1_000 + my_turn() * step;
+        // Node 1 does not act for the shard: node 2 sequences it. Until
+        // its turn has come it does nothing.
+        let early = stuck(due - 1, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&early));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), early, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // Registry time reaches its turn and the epoch has not moved: it
+        // has the members fenced, as the node that acts would.
+        coordinator.on_view(at(1), stuck(due, |_| {}), &mut out);
+        assert_eq!(seals(&out), [(1, 9), (2, 9), (3, 9)]);
+        // The epoch moves, by whoever got there. The wait starts again
+        // from that transition, and this node stands back.
+        out.clear();
+        let moved = stuck(due + 5, |view| {
+            let mut shard = (*view.shards[0]).clone();
+            let mut old = (*shard.epochs[0]).clone();
+            old.phase = Phase::Fenced;
+            old.last_transition_ms = due + 5;
+            shard.epochs[0] = Arc::new(old);
+            view.shards = vec![Arc::new(shard)];
+        });
+        coordinator.on_view(at(20_000), moved, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(coordinator.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_node_that_is_known_to_be_away_has_no_turn() {
+        let step = Settings::default().recovery_takeover_timeout_ms;
+        // With node 2 down, everybody after it moves up by one.
+        let due = 1_000 + (my_turn() - 1) * step;
+        let down = |view: &mut RegistryView| {
+            let mut nodes = (*view.nodes).clone();
+            nodes.get_mut(&NodeId(2)).expect("node 2").up = false;
+            view.nodes = Arc::new(nodes);
+        };
+        let mut out = Vec::new();
+        let early = stuck(due - 1, down);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&early));
+        coordinator.on_view(at(0), early, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        coordinator.on_view(at(1), stuck(due, down), &mut out);
+        assert_eq!(seals(&out).len(), 3);
+    }
+
+    #[test]
+    fn a_shard_without_a_sequencer_recovers_though_nobody_leads() {
+        // Epoch 1 is superseded with no epoch after it, and this node's
+        // voter does not lead, nor does any other.
+        let mut old = epoch_view(1, old_sequencer(), &old_replicas(1), 8, Phase::Closing);
+        old.superseded = Some(Slot(9));
+        old.last_transition_ms = 1_000;
+        let step = Settings::default().recovery_takeover_timeout_ms;
+        let orphan = |time: u64| {
+            let mut made = (*crate::model::with_node(&view(22, vec![old.clone()]), 1, 20)).clone();
+            made.time_ms = time;
+            Arc::new(made)
+        };
+        let mut out = Vec::new();
+        let mut coordinator = Coordinator::new(me(), orphan(1_000));
+        coordinator.on_view(at(0), orphan(1_000 + step - 1), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // It is the epoch's only member and the only voter, so its turn
+        // is the first.
+        coordinator.on_view(at(1), orphan(1_000 + step), &mut out);
         assert_eq!(seals(&out), [(1, 9)]);
     }
 

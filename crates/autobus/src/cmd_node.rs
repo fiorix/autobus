@@ -10,7 +10,7 @@ use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK};
+use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, GlobalOpts};
 
 /// Arguments of `autobus init`.
 #[derive(Args, Debug)]
@@ -151,7 +151,7 @@ pub fn init(args: &InitArgs) -> u8 {
 }
 
 /// Makes a node of an existing cluster.
-pub async fn join(args: JoinArgs) -> u8 {
+pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
     let text = match (&args.token, &args.token_file) {
         (Some(token), _) => token.clone(),
         (None, Some(path)) => match std::fs::read_to_string(path) {
@@ -190,6 +190,7 @@ pub async fn join(args: JoinArgs) -> u8 {
         zone: args.zone,
         roles,
         allow_unsafe_fs: args.allow_unsafe_fs,
+        ca: global.ca.clone(),
     };
     match daemon::join(&options).await {
         Ok(()) => {
@@ -236,7 +237,7 @@ impl StopSignals {
 }
 
 /// Runs a node until SIGINT or SIGTERM, then stops it gracefully.
-pub async fn run(args: RunArgs) -> u8 {
+pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
     // Before anything is opened or announced: a signal that arrived after
     // the listening notice and before the handlers were in place would
     // kill the node uncleanly, as if nobody had asked.
@@ -253,6 +254,7 @@ pub async fn run(args: RunArgs) -> u8 {
         listen: args.listen,
         allow_unsafe_fs: args.allow_unsafe_fs,
         storage: None,
+        ca: global.ca.clone(),
     };
     let notify = |notice| match notice {
         Notice::Listening(addr) => eprintln!("autobus: listening on {addr}"),
@@ -263,6 +265,11 @@ pub async fn run(args: RunArgs) -> u8 {
     };
     match daemon::run(options, signals.received(), notify).await {
         Ok(()) => EXIT_OK,
+        // Nothing was opened: the request itself was at fault.
+        Err(error) if error.is_usage() => {
+            eprintln!("autobus: run: {error}");
+            EXIT_INVALID_ARG
+        }
         Err(error) => {
             eprintln!("autobus: run failed: {error}");
             EXIT_ERR
