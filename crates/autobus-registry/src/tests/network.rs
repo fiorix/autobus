@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId};
+use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, RequestId, SubmitError};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::RegistryMessage;
@@ -321,10 +321,10 @@ fn proposal_of(size: usize, seq: u64) -> Proposal {
 #[test]
 fn the_largest_proposal_fits_and_one_byte_more_does_not() {
     let genesis = crate::genesis(GENERATION, ReplicaId(1));
-    assert_eq!(genesis.max_message_bytes as usize, MAX_UNCHUNKED);
-    assert_eq!(genesis.max_entry_bytes, 523_264);
+    assert_eq!(genesis.max_message_bytes as usize, MAX_CONSENSUS_FRAME);
+    assert_eq!(genesis.max_entry_bytes, 523_261);
     let largest = max_payload(&genesis) as usize;
-    assert_eq!(largest, 523_235);
+    assert_eq!(largest, 523_232);
 
     let mut engine = create(&Memory::default(), bootstrap(1, 1)).expect("created");
     let mut events = Vec::new();
@@ -338,7 +338,7 @@ fn the_largest_proposal_fits_and_one_byte_more_does_not() {
         engine.request(MonoTime::ZERO, request, &mut events);
     }
     engine.run(MonoTime::ZERO, &mut events).expect("goes on");
-    let refused = SubmitError::TooLarge { limit: 523_235 };
+    let refused = SubmitError::TooLarge { limit: 523_232 };
     assert!(events.iter().any(|event| matches!(
         event,
         RegistryEvent::Completed {

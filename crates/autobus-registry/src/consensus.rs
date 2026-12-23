@@ -3,7 +3,7 @@
 
 use autobus_core::codec_struct;
 use autobus_core::id::{GenerationId, ReplicaId};
-use autobus_core::peer::{LinkClass, MAX_UNCHUNKED};
+use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME};
 use autobus_core::registry::Genesis;
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
@@ -11,13 +11,9 @@ use quepaxa::{Config, NodeId as Member, OutboundClass, Timestamp};
 
 use crate::client::MAX_OPEN;
 
-/// The largest message a group of voters exchanges. It travels whole as the
-/// payload of one peer message.
-const MAX_MESSAGE: usize = MAX_UNCHUNKED;
 /// The largest entry, framing included. A voter passes on two of them in
 /// one message, and the crate keeps this much for everything around them.
-/// The few bytes that wrap a message for its link come out of that too.
-const MAX_ENTRY: usize = (MAX_MESSAGE - 1_024) / 2;
+const MAX_ENTRY: usize = (MAX_CONSENSUS_FRAME - 1_024) / 2;
 /// What the crate adds to a payload that has an entry to itself.
 const ENTRY_FRAMING: u32 = 29;
 
@@ -30,7 +26,7 @@ pub fn genesis(generation: GenerationId, first: ReplicaId) -> Genesis {
         voters: vec![first],
         leader_order: vec![first],
         max_entry_bytes: MAX_ENTRY as u32,
-        max_message_bytes: MAX_MESSAGE as u32,
+        max_message_bytes: MAX_CONSENSUS_FRAME as u32,
     }
 }
 

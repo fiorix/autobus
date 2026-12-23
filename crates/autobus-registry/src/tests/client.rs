@@ -25,7 +25,7 @@ use crate::testing::network::Group;
 use crate::{Inbox, LocalRegistry, OpenError, Outbox};
 
 /// Half of what one peer message holds, less what the consensus crate adds.
-const MAX_PAYLOAD: u32 = 523_235;
+const MAX_PAYLOAD: u32 = 523_232;
 
 struct Unpark(Thread);
 
