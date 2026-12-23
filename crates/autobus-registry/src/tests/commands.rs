@@ -586,6 +586,8 @@ fn nothing_but_a_reseat_applies_to_an_open_epoch() {
             key,
             sequencer,
             evidence: StopEvidence::Stopped {
+                key,
+                sequencer,
                 committed: Offset::ZERO,
             },
         },
@@ -604,6 +606,7 @@ fn nothing_but_a_reseat_applies_to_an_open_epoch() {
                 version: None,
             },
             range: None,
+            reviewed: None,
             gone: Vec::new(),
             answers,
             accept_loss: true,
@@ -698,4 +701,184 @@ fn newer_schemas_are_named_and_damage_is_not_mistaken_for_one() {
 fn settings_defaults_are_accepted() {
     assert_eq!(bootstrap(3, 1).settings, Settings::default());
     Rig::cold(bootstrap(3, 1), Vec::new());
+}
+
+#[test]
+fn a_replaced_process_cannot_boot_in_its_own_name() {
+    let mut rig = Rig::new(1, 1, 1);
+    let old = rig.incarnation(1);
+    let current = rig.boot(1);
+    let stale = Err(Rejected::StaleIncarnation {
+        current: Some(current.boot_slot),
+    });
+    let command = rig.boot_command(1);
+    assert_eq!(rig.apply(Some(old), command.clone()), stale);
+    assert!(rig.apply(Some(current), command).is_ok());
+}
+
+#[test]
+fn a_nonce_names_one_process_for_good() {
+    let mut rig = Rig::new(1, 1, 1);
+    let first = rig.boot_command(1);
+    rig.apply(None, first.clone()).expect("first");
+    rig.boot(1);
+    let reuse = |rig: &Rig| {
+        let mut command = first.clone();
+        if let Command::Boot {
+            expected_prev,
+            binary_version,
+            ..
+        } = &mut command
+        {
+            *expected_prev = rig.view().nodes[&NodeId(1)].boot;
+            *binary_version = "0.2.0".to_owned();
+        }
+        command
+    };
+    let command = reuse(&rig);
+    assert_eq!(rig.apply(None, command), Err(Rejected::NonceConflict));
+    rig.down(1).expect("down");
+    let command = reuse(&rig);
+    assert_eq!(rig.apply(None, command), Err(Rejected::NonceConflict));
+    rig.boot(1);
+    let command = reuse(&rig);
+    assert_eq!(rig.apply(None, command), Err(Rejected::NonceConflict));
+}
+
+#[test]
+fn only_a_voter_advances_time() {
+    let mut rig = Rig::new(1, 1, 2);
+    rig.registry
+        .edit(|state| state.cluster.voters = vec![autobus_core::id::ReplicaId(1)]);
+    rig.restored = rig.registry.clone();
+    let tick = Command::Tick {
+        base_seq: 0,
+        delta_ms: 5,
+    };
+    assert_eq!(rig.by(2, tick.clone()), Err(Rejected::NotPermitted));
+    assert!(rig.by(1, tick).is_ok());
+}
+
+#[test]
+fn one_slot_advances_time_once() {
+    let mut rig = Rig::new(1, 1, 1);
+    let from = rig.incarnation(1);
+    let tick = |base_seq| Command::Tick {
+        base_seq,
+        delta_ms: 5,
+    };
+    // Nobody can have seen the second base when the slot was proposed.
+    let entry = rig.entry(Some(from), vec![tick(0), tick(1), tick(2)]);
+    let stale = Err(Rejected::StaleTick { seq: 1 });
+    assert!(entry.outcomes[0].is_ok());
+    assert_eq!(entry.outcomes[1..], [stale.clone(), stale.clone()]);
+    // Neither can another proposal of the same slot.
+    let proposals = [1, 2].map(|base| proposal(Some(from), tick(base)));
+    let slot = rig.registry.next_slot();
+    let entries = rig.registry.apply_slot(slot, &proposals).expect("next");
+    assert!(entries.outcomes[0][0].is_ok());
+    let stale = Err(Rejected::StaleTick { seq: 2 });
+    assert_eq!(entries.outcomes[1][0], stale);
+    assert_eq!(rig.view().time_ms, 10);
+}
+
+#[test]
+fn deadlines_beyond_the_end_of_the_clock_do_not_expire() {
+    let mut request = bootstrap(1, 1);
+    request.settings.max_tick_delta_ms = u64::MAX;
+    let mut rig = Rig::cold(request, Vec::new());
+    rig.boot(1);
+    let key = rig.current();
+    rig.reseat(&[1], 0).expect("reseat");
+    let command = rig.decided(key, &[(1, tail(false, 0, 0))]);
+    rig.run(command).expect("decided");
+    let command = rig.stop(key, 0);
+    rig.run(command).expect("stopped");
+    let command = rig.recovered(key, &[]);
+    rig.run(command).expect("recovered");
+    rig.tick(u64::MAX).expect("the last tick");
+    let hold = rig.shard().id_hold.expect("the wait has only begun");
+    assert_eq!(hold.base_ms, Some(u64::MAX));
+    // Two reseats at the end of time fill the cooldown for good.
+    for _ in 0..2 {
+        rig.reseat(&[], 0).expect("reseat");
+    }
+    assert_eq!(rig.reseat(&[], 0), Err(Rejected::Exhausted));
+
+    for cooldown_ms in [0, 30_000] {
+        let mut request = bootstrap(1, 1);
+        request.settings.max_tick_delta_ms = u64::MAX;
+        request.settings.reseat_cooldown_ms = cooldown_ms;
+        let mut rig = Rig::cold(request, Vec::new());
+        rig.boot(1);
+        rig.tick(u64::MAX - 10).expect("tick");
+        rig.reseat(&[], 0).expect("reseat");
+        rig.tick(10).expect("the last tick");
+        // Ten milliseconds end a cooldown of none and no other.
+        for _ in 0..if cooldown_ms == 0 { 2 } else { 1 } {
+            rig.reseat(&[], 0).expect("reseat");
+        }
+        assert_eq!(rig.reseat(&[], 0), Err(Rejected::Exhausted));
+    }
+}
+
+#[test]
+fn the_last_slot_is_never_applied() {
+    let mut rig = Rig::new(1, 1, 1);
+    let at = |slot: u64| {
+        let mut snapshot = SCHEMA_VERSION.to_bytes();
+        Some(Slot(slot)).encode(&mut snapshot);
+        snapshot.extend(rig.state_bytes());
+        snapshot
+    };
+    let mut last = Registry::from_snapshot(&at(u64::MAX - 1)).expect("a slot is left");
+    let slot = last.next_slot();
+    assert_eq!(slot, Slot(u64::MAX));
+    assert_eq!(last.apply_slot(slot, &[]), Err(ApplyError::Exhausted));
+    assert_eq!(last.applied(), Some(Slot(u64::MAX - 1)));
+    assert!(matches!(
+        Registry::from_snapshot(&at(u64::MAX)),
+        Err(SnapshotError::Inconsistent(_))
+    ));
+    rig.tick(1).expect("the original is untouched");
+}
+
+#[test]
+fn typed_and_encoded_input_agree_on_versions() {
+    let mut rig = Rig::new(1, 1, 1);
+    let from = rig.incarnation(1);
+    let before = rig.registry.snapshot();
+    let slot = rig.registry.next_slot();
+    let tick = Command::Tick {
+        base_seq: 0,
+        delta_ms: 5,
+    };
+    for (version, typed, encoded) in [
+        (0, ApplyError::Malformed, HaltReason::Corrupt { slot }),
+        (
+            2,
+            ApplyError::Unsupported { needed: 2 },
+            HaltReason::UnsupportedVersion { needed: 2 },
+        ),
+    ] {
+        let good = proposal(Some(from), tick.clone());
+        let bad = Proposal {
+            version,
+            ..good.clone()
+        };
+        assert_eq!(decode_proposal(slot, &bad.to_bytes()), Err(encoded));
+        // The good one in front of it must not apply either.
+        assert_eq!(rig.registry.apply_slot(slot, &[good, bad]), Err(typed));
+        assert_eq!(rig.registry.snapshot(), before);
+    }
+}
+
+#[test]
+fn a_snapshot_of_a_newer_cluster_is_not_served() {
+    let mut rig = Rig::new(1, 1, 1);
+    rig.registry.edit(|state| state.cluster.version = 2);
+    assert_eq!(
+        Registry::from_snapshot(&rig.registry.snapshot()).err(),
+        Some(SnapshotError::Unsupported { needed: 2 })
+    );
 }

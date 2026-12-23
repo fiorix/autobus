@@ -124,22 +124,20 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     run(&mut rig, 2, command).expect("stopped");
     let command = rig.recovered(first, &receipts);
     run(&mut rig, 2, command).expect("recovered");
-    let force = |rig: &Rig, range, mut gone: Vec<Incarnation>| {
-        gone.sort_unstable();
-        Command::ForceEnd {
-            request_id: [5; 16],
-            by: ADMIN,
-            key: first,
-            expect: ExpectedState {
-                phase: Phase::Recovered,
-                version: rig.epoch(first).decision.map(|d| d.version),
-            },
-            range: Some(range),
-            gone,
-            answers: Vec::new(),
-            accept_loss: true,
-            reason: "two disks destroyed".to_owned(),
-        }
+    let force = |rig: &Rig, range, gone: Vec<Incarnation>| Command::ForceEnd {
+        request_id: [5; 16],
+        by: ADMIN,
+        key: first,
+        expect: ExpectedState {
+            phase: Phase::Recovered,
+            version: rig.epoch(first).decision.map(|d| d.version),
+        },
+        range: Some(range),
+        reviewed: None,
+        gone,
+        answers: Vec::new(),
+        accept_loss: true,
+        reason: "two disks destroyed".to_owned(),
     };
     let gone = vec![rig.incarnation(a)];
     let command = force(&rig, range(2, 3), gone);
@@ -236,6 +234,10 @@ fn the_order_of_evidence_lists_changes_nothing() {
                     random.shuffle(&mut receipt.ranges);
                 }
             }
+            Command::ForceEnd { gone, answers, .. } => {
+                random.shuffle(gone);
+                shuffle_answers(&mut random, answers);
+            }
             _ => {}
         });
         assert_eq!(shuffled, outcomes, "seed {seed}");
@@ -249,6 +251,72 @@ fn shuffle_answers(random: &mut Random, answers: &mut [SealAnswer]) {
     for tail in answers.iter_mut().filter_map(|a| a.tail.as_mut()) {
         random.shuffle(&mut tail.beyond);
         random.shuffle(&mut tail.unavailable);
+    }
+}
+
+#[test]
+fn a_forced_end_is_the_same_request_in_any_order() {
+    // The state keeps a digest of the request to recognize its retry.
+    let mut rig = Rig::new(3, 1, 4);
+    let key = rig.current();
+    let members: Vec<u64> = rig.epoch(key).replicas.iter().map(|r| r.node.0).collect();
+    rig.reseat(&[], 0).expect("reseat");
+    let answers = rig.answers(key, &[(members[0], tail(false, 2, 0))]);
+    rig.run(Command::Fenced { key, answers }).expect("fenced");
+
+    let mut damaged = tail(false, 2, 0);
+    damaged.beyond = vec![range(4, 4), range(6, 6), range(8, 9)];
+    damaged.unavailable = vec![range(3, 3), range(5, 5), range(7, 7)];
+    let force = |rig: &Rig, gone: &[u64], answering: &[u64]| {
+        let tails: Vec<_> = answering.iter().map(|n| (*n, damaged.clone())).collect();
+        rig.review(Command::ForceEnd {
+            request_id: [6; 16],
+            by: ADMIN,
+            key,
+            expect: ExpectedState {
+                phase: Phase::Fenced,
+                version: None,
+            },
+            range: None,
+            reviewed: None,
+            gone: gone.iter().map(|n| rig.incarnation(*n)).collect(),
+            answers: rig.answers(key, &tails),
+            accept_loss: true,
+            reason: "disks destroyed".to_owned(),
+        })
+    };
+    let slot = rig.registry.next_slot();
+    let from = Some(rig.incarnation(1));
+    for command in [
+        force(&rig, &members[1..], &members[..1]),
+        force(&rig, &members[2..], &members[..2]),
+    ] {
+        let apply = |registry: &mut Registry, command: &Command| {
+            let proposal = Proposal {
+                version: 1,
+                from,
+                commands: vec![command.clone()],
+            };
+            let slot = registry.next_slot();
+            registry.apply(slot, &proposal).expect("next").outcomes
+        };
+        let mut first = rig.registry.clone();
+        let applied = apply(&mut first, &command);
+        assert!(applied[0].is_ok(), "{applied:?}");
+        assert_eq!(first.applied(), Some(slot));
+        for seed in 0..32 {
+            let mut random = Random::new(seed);
+            let mut shuffled = command.clone();
+            if let Command::ForceEnd { gone, answers, .. } = &mut shuffled {
+                random.shuffle(gone);
+                shuffle_answers(&mut random, answers);
+            }
+            let mut other = rig.registry.clone();
+            assert_eq!(apply(&mut other, &shuffled), applied);
+            assert_eq!(other.snapshot(), first.snapshot(), "seed {seed}");
+            // And it is recognized as the retry that it is.
+            assert_eq!(apply(&mut first.clone(), &shuffled), applied);
+        }
     }
 }
 
@@ -270,12 +338,13 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     0000000000000000000000000000000100000001000000000000000100000001010101010101010101010101\
     010101010101010101010101010101010101011300000068747470733a2f2f6e6f64652d312e746573740003\
     010000000001010100000000000000000100000000000000010000000000000005000000302e312e30010000\
-    0001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000000000001\
-    0000000101000000010000001111111111111111111111111111111100000000010000001111111111111111\
-    1111111111111111010000000000000001000000000000000100000011111111111111111111111111111111\
-    0100000000000000010000000000000000000000000000000000c0d401000000000001000000000000000000\
-    00000000000000000000000000000000000000000000000000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "bff1d51cd132c2cce2da7b984ae009d39c07414f2a7bcd6cfec2b28cb7eeea6f";
+    000000000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad070000\
+    0000000100000001010000000100000011111111111111111111111111111111000000000100000011111111\
+    1111111111111111111111110100000000000000010000000000000001000000111111111111111111111111\
+    111111110100000000000000010000000000000000000000000000000000c0d4010000000000010000000000\
+    0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000";
+const SNAPSHOT_DIGEST: &str = "bcffe01b23fca96d28e9af2c0663a8105a5501b12a9b674ac8251fa4529516f4";
 
 #[test]
 fn a_fixed_trace_has_a_fixed_digest() {
@@ -288,9 +357,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "50821a2a307a4feb3333f9f64466ed1b9340d62c632b753a627b328d947ac811",
+    "fb9469f128ec327aecb18d43fcfaeeca8d4d783e06ff332509f62aec8ae547bb",
     "6d6e84f6fe664a438e1fb956039f6f9e4e4616dc359473878bf96c5c185d29b8",
-    "56c68f5483743918590ff978d462ff27025ddbee58860da032491463bcdb9653",
+    "896cd79b56ba010311872d714618ccdda485e766f5a965e299b559141dd42936",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -353,10 +422,15 @@ fn damaged_snapshots_are_refused() {
     }
 }
 
+fn boot_of(state: &mut crate::state::State) -> &mut crate::state::Boot {
+    let node = state.nodes.get_mut(&NodeId(1)).expect("node");
+    node.boot.as_mut().expect("booted")
+}
+
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 7] = [
+    let edits: [Edit; 14] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
@@ -364,13 +438,21 @@ fn impossible_states_are_refused() {
         |s| s.shards[0].high_water = None,
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).stop = None,
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).decision = None,
+        // Slots that a snapshot through an earlier one cannot know of.
+        |s| boot_of(s).slot = Slot(1_000),
+        |s| s.shards[0].last_decision = Some(Slot(1_000)),
+        |s| Arc::make_mut(&mut s.shards[0].epochs[1]).created = Slot(1_000),
+        |s| Arc::make_mut(&mut s.shards[0].epochs[1]).superseded = Some(Slot(1_000)),
+        |s| Arc::make_mut(&mut s.shards[0].epochs[0]).recovered = Some(Slot(1_000)),
+        |s| Arc::make_mut(&mut s.shards[0].epochs[0]).forced[0].slot = Slot(1_000),
+        |s| s.cluster.version = 0,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {
         let mut state = rig.registry.state().expect("state").clone();
         edit(&mut state);
         let mut snapshot = 1_u32.to_bytes();
-        Some(Slot(9)).encode(&mut snapshot);
+        Some(rig.applied()).encode(&mut snapshot);
         Some(state).encode(&mut snapshot);
         assert!(
             matches!(

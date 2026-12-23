@@ -47,6 +47,8 @@ pub(crate) struct Changes {
     pub keys: bool,
     pub nodes: BTreeSet<NodeId>,
     pub shards: BTreeSet<ShardId>,
+    /// Whether the slot has advanced registry time.
+    pub ticked: bool,
 }
 
 /// Applies one command of a proposal encoded at `version` and sent by
@@ -78,6 +80,10 @@ pub(crate) fn apply(
         (None, _) => return Err(Rejected::NotBootstrapped),
         (Some(state), _) => state,
     };
+    // Whoever names an incarnation has to be it, whatever they ask for.
+    if let Some(from) = from {
+        state.require_current(from)?;
+    }
     // A booting process has no incarnation yet. Its request is checked
     // against the boot the registry holds instead.
     if let Command::Boot {
@@ -101,10 +107,12 @@ pub(crate) fn apply(
         };
         return state.boot(slot, *node, boot, changes);
     }
-    let from = state.authenticate(from)?;
+    let from = from.ok_or(Rejected::NotPermitted)?;
     match command {
         Command::Bootstrap(_) | Command::Boot { .. } => unreachable!("handled above"),
-        Command::Tick { base_seq, delta_ms } => state.tick(slot, *base_seq, *delta_ms, changes),
+        Command::Tick { base_seq, delta_ms } => {
+            state.tick(slot, from, *base_seq, *delta_ms, changes)
+        }
         Command::Down { incarnation } => state.down(slot, from, *incarnation, changes),
         Command::Reseat {
             key,
@@ -211,6 +219,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
         state: NodeState::Active,
         up: false,
         boot: None,
+        used_nonces: BTreeSet::new(),
     };
     Ok(State {
         cluster: Cluster {
@@ -235,13 +244,6 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
 }
 
 impl State {
-    /// The proposer, once shown to be a current member.
-    fn authenticate(&self, from: Option<Incarnation>) -> Result<Incarnation, Rejected> {
-        let from = from.ok_or(Rejected::NotPermitted)?;
-        self.require_current(from)?;
-        Ok(from)
-    }
-
     /// Requires `incarnation` to be the current boot of a node that takes
     /// part in the cluster.
     pub(crate) fn require_current(&self, incarnation: Incarnation) -> Result<(), Rejected> {
@@ -269,8 +271,25 @@ impl State {
         }
     }
 
-    fn tick(&mut self, slot: Slot, base_seq: u64, delta_ms: u64, changes: &mut Changes) -> Outcome {
-        if base_seq != self.clock.seq {
+    fn is_voter(&self, node: NodeId) -> bool {
+        let replica = self.nodes.get(&node).map(|n| n.replica);
+        replica.is_some_and(|replica| self.cluster.voters.contains(&replica))
+    }
+
+    fn tick(
+        &mut self,
+        slot: Slot,
+        from: Incarnation,
+        base_seq: u64,
+        delta_ms: u64,
+        changes: &mut Changes,
+    ) -> Outcome {
+        if !self.is_voter(from.node) {
+            return Err(Rejected::NotPermitted);
+        }
+        // Nobody can have measured time from a tick of this very slot, so a
+        // second one would count the same time twice.
+        if changes.ticked || base_seq != self.clock.seq {
             return Err(Rejected::StaleTick {
                 seq: self.clock.seq,
             });
@@ -286,6 +305,7 @@ impl State {
             return Err(Rejected::Exhausted);
         };
         self.clock = Clock { time_ms, seq };
+        changes.ticked = true;
         let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
         for (shard, id) in self.shards.iter_mut().zip(0..) {
             if shard.elapse(time_ms, cooldown_ms) {
@@ -335,13 +355,17 @@ impl State {
         if boot.expected_prev != current || current >= Some(slot) {
             return Err(Rejected::StaleBoot { current });
         }
+        if node.used_nonces.contains(&boot.nonce) {
+            return Err(Rejected::NonceConflict);
+        }
 
         // Without any assignment the first nodes back would take every
         // shard, so placement waits for the others.
         if self.cold_since_ms.is_none() && self.shards.iter().all(|s| s.open().is_none()) {
             self.cold_since_ms = Some(self.clock.time_ms);
         }
-        node.boot = Some(boot);
+        let replaced = node.boot.replace(boot);
+        node.used_nonces.extend(replaced.map(|boot| boot.nonce));
         node.up = true;
         changes.nodes.insert(id);
         self.supersede_node(slot, id, changes);
@@ -397,9 +421,13 @@ impl State {
         let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
         let shard = &mut self.shards[at.shard];
         if shard.reseats.len() >= MAX_RESEATS {
-            let oldest = shard.reseats[0];
-            return Err(Rejected::RetryAfter {
-                registry_ms: oldest.saturating_add(cooldown_ms).max(now + 1),
+            let cooled = shard.reseats[0].checked_add(cooldown_ms);
+            let next = now.checked_add(1);
+            return Err(match cooled.zip(next) {
+                Some((cooled, next)) => Rejected::RetryAfter {
+                    registry_ms: cooled.max(next),
+                },
+                None => Rejected::Exhausted,
             });
         }
         if shard.high_water.is_some_and(|epoch| epoch.next().is_none()) {
@@ -504,7 +532,9 @@ impl State {
             reported_bytes: None,
             decision: None,
             stop: None,
+            final_commit: None,
             recovered: None,
+            receipts: Vec::new(),
             locations: Vec::new(),
             forced: Vec::new(),
         };
@@ -536,7 +566,7 @@ impl State {
         let holddown_ms = self.cluster.settings.placement_holddown_ms;
         let waiting = self
             .cold_since_ms
-            .is_some_and(|since| self.clock.time_ms < since.saturating_add(holddown_ms));
+            .is_some_and(|since| self.clock.time_ms.saturating_sub(since) < holddown_ms);
         waiting
             && self.nodes.values().any(|node| {
                 node.state == NodeState::Active && node.roles.contains(Roles::STORAGE) && !node.up

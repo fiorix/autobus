@@ -278,6 +278,149 @@ fn a_failed_disk_halts_the_registry_and_answers_everyone() {
     }
 }
 
+fn started(memory: &Memory) -> LocalRegistry {
+    let engine = Engine::create(memory.clone(), bootstrap(1, 1)).expect("created");
+    LocalRegistry::start(engine, waker()).expect("started")
+}
+
+/// The events up to and including the halt, which has to be the last.
+fn until_halted(registry: &mut LocalRegistry) -> Vec<String> {
+    let mut events = Vec::new();
+    loop {
+        let event = next(registry);
+        events.push(format!("{event:?}"));
+        if matches!(event, RegistryEvent::Halted(_)) {
+            assert!(registry.poll().is_none(), "something follows the halt");
+            return events;
+        }
+    }
+}
+
+/// Submits until the thread hangs in a sync with at least one request that
+/// it has not seen.
+fn hang(memory: &Memory, registry: &mut LocalRegistry, first: Command) -> [RequestId; 2] {
+    memory.pause(true);
+    let written = registry.submit(vec![first]);
+    memory.wait_until_hanging();
+    [written, registry.read_barrier(MonoTime::ZERO)]
+}
+
+#[test]
+fn every_open_request_is_answered_before_the_halt() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    let [written, barrier] = hang(&memory, &mut registry, boot(None, 1));
+    memory.fail_next();
+    memory.pause(false);
+    assert_eq!(
+        until_halted(&mut registry),
+        [
+            format!("Unknown {{ request: {written:?} }}"),
+            format!("Refused {{ request: {barrier:?}, reason: Halted }}"),
+            "Halted(Storage)".to_owned(),
+        ]
+    );
+    // The halt is the reason now, whatever else would be one.
+    for _ in 0..=MAX_OPEN {
+        registry.submit(vec![tick(&registry)]);
+        registry.read_barrier(MonoTime::ZERO);
+    }
+    while let Some(event) = registry.poll() {
+        assert!(
+            matches!(
+                event,
+                RegistryEvent::Refused {
+                    reason: SubmitError::Halted,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
+    }
+}
+
+#[test]
+fn a_panic_leaves_no_request_open() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    let [written, barrier] = hang(&memory, &mut registry, boot(None, 1));
+    memory.panic_on_sync();
+    memory.pause(false);
+    assert_eq!(
+        until_halted(&mut registry),
+        [
+            format!("Unknown {{ request: {written:?} }}"),
+            format!("Unknown {{ request: {barrier:?} }}"),
+            "Halted(Storage)".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn oversized_submissions_never_wait_for_the_disk() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    booted(&mut registry, 1);
+    let first = tick(&registry);
+    hang(&memory, &mut registry, first);
+    let oversized = vec![tick(&registry); 523_776 / 17 + 1];
+    for _ in 0..MAX_OPEN {
+        let request = registry.submit(oversized.clone());
+        // The disk still hangs, and no room is used up.
+        assert!(matches!(
+            registry.poll(),
+            Some(RegistryEvent::Refused {
+                request: id,
+                reason: SubmitError::TooLarge { .. },
+            }) if id == request
+        ));
+    }
+    let request = registry.submit(vec![tick(&registry)]);
+    memory.pause(false);
+    assert!(matches!(
+        answer(&mut registry, request),
+        RegistryEvent::Completed { .. }
+    ));
+}
+
+#[test]
+fn a_host_that_does_not_poll_is_refused_more() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    booted(&mut registry, 1);
+    let wait_for = |registry: &LocalRegistry, slot| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while registry.view().applied < Slot(slot) {
+            assert!(Instant::now() < deadline, "slot {slot} never applied");
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    };
+    let slot = registry.view().applied.0;
+    // One slot each, all applied and answered, and nothing read.
+    for index in 1..=MAX_OPEN as u64 {
+        registry.submit(vec![tick(&registry)]);
+        wait_for(&registry, slot + index);
+    }
+    let refused = registry.submit(vec![tick(&registry)]);
+    let mut events = 0;
+    loop {
+        match registry.poll().expect("the refusal is there") {
+            RegistryEvent::Refused { request, reason } => {
+                assert_eq!((request, reason), (refused, SubmitError::Busy));
+                break;
+            }
+            _ => events += 1,
+        }
+    }
+    assert_eq!(events, 2 * MAX_OPEN);
+    // Reading made room.
+    let request = registry.submit(vec![tick(&registry)]);
+    assert!(matches!(
+        answer(&mut registry, request),
+        RegistryEvent::Completed { .. }
+    ));
+}
+
 struct Count(AtomicUsize);
 
 impl Wake for Count {
