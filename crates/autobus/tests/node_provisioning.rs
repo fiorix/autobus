@@ -68,7 +68,16 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
     fs::create_dir_all(dir.join("spare")).expect("a directory");
     let aliased = dir.join("spare").join("..").join("data").join("meta.ref");
     let long_zone = "z".repeat(256);
-    let cases: [(&str, Vec<&str>, &Path); 8] = [
+    // Places a key file cannot be written to, each found before anything
+    // is created.
+    let no_parent = dir.join("missing").join("admin.nk");
+    fs::write(dir.join("plain"), b"").expect("a file");
+    let file_parent = dir.join("plain").join("admin.nk");
+    let dangling = dir.join("dangling.nk");
+    std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).expect("a link");
+    // The key would sit where the data directory has to be made.
+    let above = dir.join("data");
+    let cases: [(&str, Vec<&str>, &Path); 12] = [
         (
             "a replication the design does not have",
             vec!["--replication", "2"],
@@ -94,6 +103,14 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
         // A name the store itself uses later.
         ("an admin key inside the data directory", vec![], &inside),
         ("the same place under another spelling", vec![], &aliased),
+        (
+            "a key in a directory that does not exist",
+            vec![],
+            &no_parent,
+        ),
+        ("a key below a plain file", vec![], &file_parent),
+        ("a key at a link that points nowhere", vec![], &dangling),
+        ("a key where the data directory goes", vec![], &above),
     ];
     for (what, extra, key_out) in cases {
         let out = init(&data, key_out, &extra);
