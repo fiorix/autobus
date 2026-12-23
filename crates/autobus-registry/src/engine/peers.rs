@@ -220,8 +220,7 @@ impl<F: Files> Engine<F> {
         // Consensus takes a change for one of the voters that it knows by
         // then, so one that only an old state shows as open could undo what
         // came after it.
-        let is_current = self.is_level() && self.agrees_on_voters();
-        if !leads || !is_open || self.driving.is_some() || !is_current {
+        if !leads || !is_open || self.driving.is_some() || !self.is_level() {
             return None;
         }
         let is_ready = |voter: &ReplicaId| {
@@ -354,15 +353,11 @@ impl<F: Files> Engine<F> {
         let installed = self
             .call(|replica, now| replica.install_snapshot(now, through, core))
             .map_err(refused)?;
-        if !installed {
-            return Err(HaltReason::Storage.into());
+        if installed {
+            Ok(())
+        } else {
+            Err(HaltReason::Storage.into())
         }
-        // Nothing of it is written yet.
-        if self.is_level() && !self.agrees_on_voters() {
-            let slot = Slot(through.0);
-            return Err(HaltReason::Corrupt { slot }.into());
-        }
-        Ok(())
     }
 
     /// Whether `other`, which is to end at `through`, is a later state of

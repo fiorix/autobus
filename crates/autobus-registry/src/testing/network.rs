@@ -598,6 +598,11 @@ impl Network {
         self.trail.times(payload)
     }
 
+    /// Compares no process that starts from now on with the others.
+    pub(crate) fn compare_no_more(&mut self) {
+        self.trail = Trail::default();
+    }
+
     /// Loses whatever `node` sent and nobody received yet.
     pub(crate) fn lose_from(&mut self, node: NodeId) {
         self.flights.retain(|_, f| f.origin.peer.node != node);
