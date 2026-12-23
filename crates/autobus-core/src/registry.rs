@@ -1325,7 +1325,9 @@ pub struct RequestId(pub u64);
 /// what: a consumer compares the new view with what it last acted on, which
 /// also holds across a snapshot install. The applied slot, registry time
 /// and tick sequence can change with nothing set here, as an idle tick
-/// does.
+/// does. So can the join tokens: an entry that only creates, uses up or
+/// expires one sets nothing, because nothing acts on a token except the
+/// node that is asked to admit with it, and that node looks when asked.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Changed {
     /// Everything may have changed, as after a snapshot install.
