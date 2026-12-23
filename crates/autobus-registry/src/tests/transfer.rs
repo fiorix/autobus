@@ -259,7 +259,9 @@ fn an_errand_asks_one_voter_after_the_other() {
     let verdict = errands.answered(at(3), NodeId(1), &name(1), decided);
     assert_eq!(verdict, Some(Verdict::Decided));
     assert_eq!(errands.deadline(), None, "the log tells the rest");
-    assert!(errands.remove(&name(1)));
+    assert!(!errands.complete(&name(1), &Bytes::from_static(b"other")));
+    assert!(!errands.complete(&name(2), &Bytes::from_static(b"p")));
+    assert!(errands.complete(&name(1), &Bytes::from_static(b"p")));
     assert_eq!(errands.answered(at(3), NodeId(1), &name(1), decided), None);
 }
 
@@ -285,8 +287,14 @@ fn a_voter_carries_only_so_many_and_forgets_the_oldest_answers() {
     assert_eq!(look_up(&mut carried, 256), Known::Full);
     // The answer goes to whoever asked last.
     assert_eq!(look_up(&mut carried, 0), Known::Pending);
-    assert_eq!(carried.decide(&name(0), Slot(7)), Some(origin(2)));
-    assert_eq!(carried.decide(&name(0), Slot(8)), None);
+    let other = Bytes::from_static(b"other");
+    assert_eq!(carried.decide(&name(0), &other, Slot(6)), None);
+    assert_eq!(
+        carried.look_up(origin(1), &name(0), &other),
+        Known::Conflict
+    );
+    assert_eq!(carried.decide(&name(0), &payload, Slot(7)), Some(origin(2)));
+    assert_eq!(carried.decide(&name(0), &payload, Slot(8)), None);
     assert_eq!(look_up(&mut carried, 0), Known::Decided(Slot(7)));
     assert_eq!(look_up(&mut carried, 256), Known::No);
 
@@ -298,7 +306,7 @@ fn a_voter_carries_only_so_many_and_forgets_the_oldest_answers() {
     assert_eq!(carried.deadline(), None);
     for seq in 1..=256 {
         carried.propose(origin(1), name(seq), &payload, at(9));
-        carried.decide(&name(seq), Slot(seq));
+        carried.decide(&name(seq), &payload, Slot(seq));
     }
     assert_eq!(look_up(&mut carried, 0), Known::No, "the oldest");
     assert_eq!(look_up(&mut carried, 1), Known::Decided(Slot(1)));

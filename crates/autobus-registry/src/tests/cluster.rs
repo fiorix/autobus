@@ -10,6 +10,17 @@ use autobus_core::registry::{RegistryClient, RegistryEvent, RequestId};
 use super::*;
 use crate::Network;
 
+/// What stands behind each answer to a request, or `None` for a state.
+pub(super) fn order(events: &[RegistryEvent]) -> Vec<Option<RequestId>> {
+    let told = events.iter().filter(|event| {
+        !matches!(
+            event,
+            RegistryEvent::Leads(_) | RegistryEvent::ProbeNode { .. }
+        )
+    });
+    told.map(request_of).collect()
+}
+
 /// More than any request here needs when a majority is there.
 pub(super) const LONG: Duration = Duration::from_secs(20);
 
@@ -19,6 +30,8 @@ pub(super) struct Cluster {
     heard: BTreeMap<NodeId, Vec<RegistryEvent>>,
     /// Nodes of which an older process seems to run elsewhere.
     pub twins: BTreeSet<NodeId>,
+    /// Nodes that nobody listens to.
+    pub deaf: BTreeSet<NodeId>,
     /// Whether nobody ever says what came of looking for a process.
     pub mute: bool,
     /// How often somebody was looked for.
@@ -53,6 +66,7 @@ pub(super) fn cluster(voters: usize, others: usize, shards: u32, seed: u64) -> C
         network: network.expect("valid"),
         heard: BTreeMap::new(),
         twins: BTreeSet::new(),
+        deaf: BTreeSet::new(),
         mute: false,
         probes: 0,
     }
@@ -77,7 +91,11 @@ impl Cluster {
     /// Takes what every node reports and answers their questions about each
     /// other.
     fn listen(&mut self) {
-        for node in self.network.nodes().collect::<Vec<_>>() {
+        let nodes = self
+            .network
+            .nodes()
+            .filter(|node| !self.deaf.contains(node));
+        for node in nodes.collect::<Vec<_>>() {
             while let Some(event) = self.network.registry(node).and_then(|r| r.poll()) {
                 if let RegistryEvent::ProbeNode {
                     probe, node: whom, ..

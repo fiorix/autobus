@@ -252,13 +252,13 @@ impl<F: Files> Engine<F> {
             _ => return Ok(()),
         };
         self.registry = registry;
-        if let Some(view) = self.registry.view() {
-            let changed = Changed {
-                all: true,
-                ..Changed::default()
-            };
-            events.push(RegistryEvent::Applied { view, changed });
-        }
+        #[cfg(test)]
+        self.trail.applied(&self.registry);
+        let changed = Changed {
+            all: true,
+            ..Changed::default()
+        };
+        self.announce(changed, events);
         // Any of the slots that were skipped may hold one of these. A second
         // copy could still be decided, and its outcome would not be the
         // first.
@@ -297,7 +297,7 @@ impl<F: Files> Engine<F> {
         others.filter_map(|m| self.node_of(m.id)).collect()
     }
 
-    fn node_of(&self, replica: quepaxa::NodeId) -> Option<NodeId> {
+    pub(super) fn node_of(&self, replica: quepaxa::NodeId) -> Option<NodeId> {
         let view = self.registry.view()?;
         let mut nodes = view.nodes.iter();
         nodes

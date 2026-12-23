@@ -15,6 +15,7 @@ mod apply;
 mod client;
 mod consensus;
 mod engine;
+mod events;
 mod files;
 mod log;
 mod machine;

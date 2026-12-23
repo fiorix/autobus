@@ -35,6 +35,19 @@ impl Inode {
     }
 }
 
+/// Where `new` differs from the shorter `old`.
+fn differences(old: &[u8], new: &[u8]) -> Vec<usize> {
+    const BLOCK: usize = 4_096;
+    let blocks = old.chunks(BLOCK).zip(new.chunks(BLOCK)).enumerate();
+    let changed = blocks.filter(|(_, (old, new))| !new.starts_with(old));
+    let bytes = changed.flat_map(|(block, (old, new))| {
+        let bytes = old.iter().zip(new).enumerate();
+        let differ = bytes.filter(|(_, (old, new))| old != new);
+        differ.map(move |(at, _)| block * BLOCK + at)
+    });
+    bytes.collect()
+}
+
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Disk {
     pub inodes: Vec<Inode>,
@@ -70,30 +83,27 @@ impl Disk {
                     ..inode.clone()
                 };
             }
-            let changed = |at: &usize| old.get(*at) != Some(&new[*at]);
-            let changed: Vec<usize> = (0..new.len()).filter(changed).collect();
-            let content = match unsynced {
-                Unsynced::Lost => old.clone(),
-                Unsynced::Kept => new.clone(),
+            // Nothing here makes a file shorter.
+            let (changed, added) = (differences(old, new), &new[old.len()..]);
+            let mut content = old.clone();
+            match unsynced {
+                Unsynced::Lost => {}
+                Unsynced::Kept => content.clone_from(new),
                 Unsynced::Zeroed => {
-                    let mut content = new.clone();
                     for at in changed {
                         content[at] = 0;
                     }
-                    content
+                    content.resize(new.len(), 0);
                 }
                 Unsynced::Half => {
-                    let mut content = old.clone();
-                    for at in &changed[..changed.len() / 2] {
-                        if let Some(byte) = content.get_mut(*at) {
-                            *byte = new[*at];
-                        } else {
-                            content.push(new[*at]);
-                        }
+                    let half = (changed.len() + added.len()) / 2;
+                    for at in changed.iter().take(half) {
+                        content[*at] = new[*at];
                     }
-                    content
+                    let more = half.saturating_sub(changed.len());
+                    content.extend_from_slice(&added[..more]);
                 }
-            };
+            }
             Inode::synced(content)
         });
         let names = if names_survive {

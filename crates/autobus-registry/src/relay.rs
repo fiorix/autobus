@@ -60,9 +60,20 @@ impl Errands {
         self.0.insert(id, errand);
     }
 
-    /// Forgets a proposal whose fate is known or given up on.
-    pub fn remove(&mut self, id: &ProposalId) -> bool {
-        self.0.remove(id).is_some()
+    /// Notes that `payload` was decided under the name `id`. Returns whether
+    /// that is what this node asked for. Anybody can use a name, so the
+    /// content has to be the same.
+    pub fn complete(&mut self, id: &ProposalId, payload: &Bytes) -> bool {
+        let is_it = self.0.get(id).is_some_and(|e| e.payload == payload);
+        if is_it {
+            self.0.remove(id);
+        }
+        is_it
+    }
+
+    /// Forgets a proposal that is given up on.
+    pub fn remove(&mut self, id: &ProposalId) {
+        self.0.remove(id);
     }
 
     /// Forgets all of them.
@@ -248,11 +259,12 @@ impl Carried {
         Some(payload)
     }
 
-    /// Notes that `slot` holds the proposal. The first slot counts, whoever
-    /// proposed it. Returns where the answer goes.
-    pub fn decide(&mut self, id: &ProposalId, slot: Slot) -> Option<Origin> {
+    /// Notes that `slot` holds `payload` under the name `id`. The first slot
+    /// counts, whoever proposed it. Returns where the answer goes, if this
+    /// is what another node asked for.
+    pub fn decide(&mut self, id: &ProposalId, payload: &Bytes, slot: Slot) -> Option<Origin> {
         let carry = self.all.get_mut(id)?;
-        if matches!(carry.stage, Stage::Decided(_)) {
+        if matches!(carry.stage, Stage::Decided(_)) || carry.sha256 != hash(payload) {
             return None;
         }
         carry.stage = Stage::Decided(slot);

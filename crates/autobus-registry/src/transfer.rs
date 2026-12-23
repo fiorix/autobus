@@ -5,7 +5,6 @@
 
 use std::time::Duration;
 
-use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::Slot;
 use autobus_core::time::MonoTime;
 use autobus_core::wire::RegistryMessage;
@@ -167,7 +166,7 @@ impl SnapshotPull {
         if <[u8; 32]>::from(Sha256::digest(&whole)) != part.sha256 {
             return Err(PullError::Damaged);
         }
-        let checkpoint = Checkpoint::from_slice(&whole).map_err(|_| PullError::Damaged)?;
+        let checkpoint = Checkpoint::from_bytes(&whole).map_err(|_| PullError::Damaged)?;
         Ok(Some(Snapshot {
             through: part.through,
             state: checkpoint.state,

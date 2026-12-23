@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use autobus_core::codec_struct;
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::id::{GenerationId, ReplicaId};
 use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME};
 use autobus_core::registry::Genesis;
@@ -30,6 +30,12 @@ pub fn genesis(generation: GenerationId, first: ReplicaId) -> Genesis {
         max_entry_bytes: MAX_ENTRY as u32,
         max_message_bytes: MAX_CONSENSUS_FRAME as u32,
     }
+}
+
+/// Whether the largest message of the group crosses every link whole. The
+/// crate checks that its other limits fit this one.
+pub(crate) fn fits_links(genesis: &Genesis) -> bool {
+    genesis.max_message_bytes as usize <= MAX_CONSENSUS_FRAME
 }
 
 /// The largest proposal that an entry holds, in bytes.
@@ -77,7 +83,7 @@ pub(crate) fn link_class(class: OutboundClass) -> LinkClass {
 
 /// What the snapshot file of a registry holds: a state, and what a replica
 /// needs to go on from there.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Checkpoint {
     /// The snapshot of the registry.
     pub state: Bytes,
@@ -87,8 +93,26 @@ pub(crate) struct Checkpoint {
     pub records: Vec<Bytes>,
 }
 
-codec_struct!(Checkpoint {
-    state,
-    core,
-    records
-});
+impl Checkpoint {
+    /// The state comes last and has no length of its own. A large cluster
+    /// has more of it than the length of a byte string can tell.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.state.len());
+        self.core.encode(&mut out);
+        self.records.encode(&mut out);
+        out.extend_from_slice(&self.state);
+        out
+    }
+
+    pub fn from_bytes(bytes: &Bytes) -> Result<Self, DecodeError> {
+        let mut reader = Reader::shared(bytes);
+        let core = Bytes::decode(&mut reader)?;
+        let records = Vec::decode(&mut reader)?;
+        let state = bytes.slice(bytes.len() - reader.remaining()..);
+        Ok(Self {
+            state,
+            core,
+            records,
+        })
+    }
+}

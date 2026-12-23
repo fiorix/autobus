@@ -4,10 +4,11 @@
 //!
 //! - `log` is a header and then one record per append. The checksum of each
 //!   record is seeded with the one before it, so a record verifies only in
-//!   its own place in its own history. That chain goes on when the log is
-//!   replaced.
+//!   its own place in its own history.
 //! - `snapshot` is what the log continues, under the same header. It stands
-//!   for everything in the logs before.
+//!   for everything in the logs before. It is a link of the same chain: its
+//!   checksum is seeded with the last record it covers and seeds the first
+//!   one that follows. So no log goes with the snapshot of another registry.
 //! - `boundary` says how far the log is synced. A record is reported only
 //!   after the boundary covers it.
 //!
@@ -48,7 +49,7 @@ const BOUNDARY: &str = "boundary";
 const BOUNDARY_TMP: &str = "boundary.tmp";
 
 /// Version of the files.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.
@@ -59,6 +60,8 @@ const MARK_BLOCK: usize = 4_096;
 
 /// The number of the first log of a registry.
 const FIRST_LOG: u64 = 1;
+/// The number of the mark at the start of that log.
+const FIRST_MARK: u64 = 1;
 
 /// Why a registry directory could not be created or opened.
 #[derive(Debug)]
@@ -118,19 +121,26 @@ struct Header {
     format: u32,
     /// Counts the logs of this registry.
     log: u64,
-    /// The checksum of the last record in the snapshot. It seeds the first
-    /// one here.
+    /// The checksum of the snapshot. It seeds the first record here.
     chain: u64,
+    /// The checksum of the last record in the snapshot, which seeds that of
+    /// the snapshot.
+    covered: u64,
     /// The newest mark of the log that this one replaces. The snapshot can
     /// cover one record more.
     previous: Mark,
+    /// The checksum of another snapshot that was to replace the same log. Its
+    /// mark can be in the boundary until this log has one there.
+    abandoned: u64,
 }
 
 codec_struct!(Header {
     format,
     log,
     chain,
-    previous
+    covered,
+    previous,
+    abandoned
 });
 
 impl Header {
@@ -151,13 +161,13 @@ impl Header {
 /// size than this length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SnapshotHeader {
-    /// The header of the log that continues the snapshot.
+    /// The header of the log that continues the snapshot. It holds the
+    /// checksum.
     log: Header,
     len: u64,
-    sum: u64,
 }
 
-codec_struct!(SnapshotHeader { log, len, sum });
+codec_struct!(SnapshotHeader { log, len });
 
 /// A synced prefix of one log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,7 +177,7 @@ struct Mark {
     log: u64,
     /// Where the prefix ends, in bytes.
     end: u64,
-    /// The checksum of its last record.
+    /// The checksum of its last record, or of the snapshot before the first.
     chain: u64,
 }
 
@@ -181,7 +191,7 @@ codec_struct!(Mark {
 impl Mark {
     /// What the first log of a registry replaces.
     const NOTHING: Self = Self {
-        number: 0,
+        number: FIRST_MARK - 1,
         log: FIRST_LOG - 1,
         end: 0,
         chain: 0,
@@ -214,9 +224,11 @@ pub(crate) struct Log<F> {
     files: F,
     /// The newest mark of the log in place.
     mark: Mark,
-    /// The checksum of the last record the snapshot or the log holds. Right
-    /// after opening, that can be one the mark does not cover.
+    /// The checksum that seeds the next one. Right after opening, that can
+    /// be of a record the mark does not cover.
     chain: u64,
+    /// See [`Header::abandoned`].
+    abandoned: u64,
 }
 
 impl<F: Files> Log<F> {
@@ -224,13 +236,14 @@ impl<F: Files> Log<F> {
     /// be to [`replace`](Self::replace), which creates it. A crash there
     /// leaves either a complete registry or none.
     pub fn create(mut files: F) -> Result<Self, OpenError> {
-        if files.read(LOG)?.is_some() || !never_completed(files.read(SNAPSHOT)?) {
+        if files.read(LOG)?.is_some() || !never_completed(&mut files)? {
             return Err(OpenError::Exists);
         }
         Ok(Self {
             files,
             mark: Mark::NOTHING,
             chain: Mark::NOTHING.chain,
+            abandoned: 0,
         })
     }
 
@@ -241,15 +254,23 @@ impl<F: Files> Log<F> {
     /// synced, and syncing the old file now proves nothing: after a failed
     /// sync the kernel can report success for pages it never wrote.
     pub fn open(mut files: F) -> Result<(Self, Contents), OpenError> {
-        let snapshot = files.read(SNAPSHOT)?;
         let Some(log) = files.read(LOG)? else {
-            return Err(if never_completed(snapshot) {
+            return Err(if never_completed(&mut files)? {
                 OpenError::Missing
             } else {
                 OpenError::Corrupt("the log is missing")
             });
         };
-        let snapshot = snapshot.ok_or(OpenError::Corrupt("the snapshot is missing"))?;
+        let (header, _, body) =
+            first_frame(&log, 0).ok_or(OpenError::Corrupt("the log header does not verify"))?;
+        if u32::decode(&mut Reader::new(header)) != Ok(FORMAT) {
+            return Err(OpenError::Corrupt("another version wrote the log"));
+        }
+        let header = Header::from_slice(header)
+            .map_err(|_| OpenError::Corrupt("the log header does not decode"))?;
+        let snapshot = files
+            .read(SNAPSHOT)?
+            .ok_or(OpenError::Corrupt("the snapshot is missing"))?;
         let boundary = files
             .read(BOUNDARY)?
             .ok_or(OpenError::Corrupt("the log boundary is missing"))?;
@@ -266,13 +287,6 @@ impl<F: Files> Log<F> {
             [None, None] => return Err(OpenError::Corrupt("the log boundary does not verify")),
         };
 
-        let (header, _, body) =
-            first_frame(&log, 0).ok_or(OpenError::Corrupt("the log header does not verify"))?;
-        if u32::decode(&mut Reader::new(header)) != Ok(FORMAT) {
-            return Err(OpenError::Corrupt("another version wrote the log"));
-        }
-        let header = Header::from_slice(header)
-            .map_err(|_| OpenError::Corrupt("the log header does not decode"))?;
         // A new boundary is written before the log it names. In between, the
         // mark of the log in place is the older one.
         let (mark, replacement) = if newest.log == header.log {
@@ -313,18 +327,27 @@ impl<F: Files> Log<F> {
             // can have taken back either the last mark or the record after
             // it.
             records.clear();
-            chain = of.chain;
+            chain = of.covered;
             let (_, start) = of.start()?;
+            let abandoned = Mark {
+                chain: of.abandoned,
+                ..start
+            };
             (of.previous == mark || Some(of.previous) == next)
-                && next.is_none_or(|next| next.chain == of.chain)
-                && replacement.is_none_or(|replacement| replacement == start)
+                && next.is_none_or(|next| next.chain == of.covered)
+                && replacement.is_none_or(|mark| mark == start || mark == abandoned)
         };
         if !fits {
             return Err(OpenError::Corrupt(
                 "the snapshot does not belong to the log",
             ));
         }
-        let log = Self { files, mark, chain };
+        let log = Self {
+            files,
+            mark,
+            chain,
+            abandoned: replacement.map_or(0, |mark| mark.chain),
+        };
         Ok((log, Contents { snapshot, records }))
     }
 
@@ -350,13 +373,14 @@ impl<F: Files> Log<F> {
         let header = Header {
             format: FORMAT,
             log: log.ok_or_else(|| io::Error::other("no log number is left"))?,
-            chain: self.chain,
+            chain: xxh64(snapshot, self.chain),
+            covered: self.chain,
             previous: self.mark,
+            abandoned: self.abandoned,
         };
         let covering = SnapshotHeader {
             log: header,
             len: snapshot.len() as u64,
-            sum: xxh64(snapshot, 0),
         };
         let (covering, _) = frame(&covering.to_bytes(), 0)?;
         self.put(SNAPSHOT_TMP, SNAPSHOT, &[&covering, snapshot])?;
@@ -367,6 +391,8 @@ impl<F: Files> Log<F> {
         // The log comes last: without one there is no registry yet.
         self.put(LOG_TMP, LOG, &[&bytes])?;
         self.mark = mark;
+        self.chain = mark.chain;
+        self.abandoned = 0;
         Ok(())
     }
 
@@ -424,10 +450,22 @@ fn read_covered<'a>(
     })
 }
 
-/// Whether `snapshot` shows that no log was ever in place: there is none, or
-/// it belongs to the first log, which its creation puts in place last.
-fn never_completed(snapshot: Option<Vec<u8>>) -> bool {
-    snapshot.is_none_or(|file| read_snapshot(file).is_some_and(|(of, _)| of.log == FIRST_LOG))
+/// Whether the files show that no log was ever in place, given that none is
+/// there now. Creation puts it in place last, behind the snapshot that it
+/// continues and a boundary at its start. A mark any further was written for
+/// a record, and that was in a log.
+fn never_completed(files: &mut impl Files) -> io::Result<bool> {
+    let first = |(of, _): (Header, _)| of.log == FIRST_LOG;
+    let snapshot = files.read(SNAPSHOT)?;
+    let starts = |boundary: Vec<u8>| {
+        let marks = [0, 1].map(|block| read_mark(&boundary, block));
+        let at_start = |mark: &Option<Mark>| mark.is_some_and(|mark| mark.number <= FIRST_MARK);
+        marks.iter().all(at_start)
+    };
+    Ok(
+        snapshot.is_none_or(|file| read_snapshot(file).is_some_and(first))
+            && files.read(BOUNDARY)?.is_none_or(starts),
+    )
 }
 
 /// A frame with `record`: its length as `u32`, its XXH64 under `seed`, and
@@ -476,7 +514,8 @@ fn read_mark(boundary: &[u8], block: usize) -> Option<Mark> {
 fn read_snapshot(mut file: Vec<u8>) -> Option<(Header, Vec<u8>)> {
     let (covering, _, content) = first_frame(&file, 0)?;
     let covering = SnapshotHeader::from_slice(covering).ok()?;
-    let verifies = content.len() as u64 == covering.len && xxh64(content, 0) == covering.sum;
+    let verifies = content.len() as u64 == covering.len
+        && xxh64(content, covering.log.covered) == covering.log.chain;
     let start = file.len() - content.len();
     verifies.then(|| {
         file.drain(..start);
@@ -493,23 +532,21 @@ mod tests {
         assert!(frame(&vec![0; MAX_RECORD], 0).is_ok());
         assert!(frame(&vec![0; MAX_RECORD + 1], 0).is_err());
 
+        let state = vec![7; MAX_RECORD + 1];
         let header = Header {
             format: FORMAT,
             log: 2,
-            chain: 3,
+            chain: xxh64(&state, 3),
+            covered: 3,
             previous: Mark::NOTHING,
+            abandoned: 0,
         };
         let file = |len: u64, state: &[u8]| {
-            let covering = SnapshotHeader {
-                log: header,
-                len,
-                sum: xxh64(state, 0),
-            };
+            let covering = SnapshotHeader { log: header, len };
             let (mut file, _) = frame(&covering.to_bytes(), 0).expect("small");
             file.extend_from_slice(state);
             file
         };
-        let state = vec![7; MAX_RECORD + 1];
         let read = read_snapshot(file(state.len() as u64, &state));
         assert_eq!(read, Some((header, state.clone())));
         // The length keeps its upper bits.
