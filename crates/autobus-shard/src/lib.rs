@@ -13,4 +13,6 @@ pub mod replica;
 pub mod sequencer;
 
 #[cfg(test)]
+mod harness;
+#[cfg(test)]
 mod model;
