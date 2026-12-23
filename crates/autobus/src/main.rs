@@ -96,6 +96,12 @@ enum Commands {
     Pub(cmd_pub::PubArgs),
     /// Read records and gaps from a queue using verified batches.
     Read(cmd_read::ReadArgs),
+    /// Show cluster overview, settings, voters, and applied registry slot.
+    Info(cmd_admin::InfoArgs),
+    /// Inspect cluster nodes.
+    Node(cmd_admin::NodeArgs),
+    /// Inspect cluster shards and epoch recovery state.
+    Shard(cmd_admin::ShardArgs),
     /// Manage cluster join tokens.
     Token(cmd_admin::TokenArgs),
 }
@@ -184,6 +190,9 @@ fn main() -> ExitCode {
             Commands::Run(args) => cmd_node::run(args).await,
             Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
             Commands::Read(args) => cmd_read::run(&cli.global, args).await,
+            Commands::Info(args) => cmd_admin::run_info(&cli.global, args).await,
+            Commands::Node(args) => cmd_admin::run_node(&cli.global, args).await,
+            Commands::Shard(args) => cmd_admin::run_shard(&cli.global, args).await,
             Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
         }
     });

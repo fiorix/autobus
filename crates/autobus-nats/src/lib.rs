@@ -16,8 +16,14 @@ pub mod retry;
 pub mod server;
 
 pub use admin::{
-    ParsedTokenCreate, TokenCreateRequest, TokenCreateResponse, encode_lower_hex, parse_lower_hex,
-    parse_roles, roles_to_strings, token_hash,
+    AdminBuildError, ClusterInfoResponse, ClusterSettingsInfo, DecisionInfo, EpochInfo, IdHoldInfo,
+    LocationInfo, LossRangeInfo, MemberDurableInfo, NodeInfo, NodeListRequest, NodeListResponse,
+    OffsetRangeInfo, ParsedTokenCreate, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, ShardSummary, SuspicionInfo, TokenCreateRequest, TokenCreateResponse,
+    VoterChangeInfo, WriteCapInfo, build_cluster_info, build_node_list, build_shard_info,
+    build_shard_list, encode_lower_hex, node_state_str, parse_canonical_u32, parse_canonical_u64,
+    parse_empty_json_request, parse_lower_hex, parse_optional_json_request, parse_roles,
+    paths_to_strings, phase_str, roles_to_strings, token_hash,
 };
 pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
 pub use client::{Client, ClientConfig, ClientError, ClientPublish};

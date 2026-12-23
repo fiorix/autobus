@@ -251,6 +251,34 @@ impl ErrorEnvelope {
         }
     }
 
+    /// Builds a 404 not-found envelope.
+    pub fn not_found(description: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 404,
+                err_code: ERR_CODE_INVALID_REQUEST,
+                description: description.into(),
+                retryable: false,
+                reason: "not_found".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
+    /// Builds a 413 payload-too-large envelope reporting the required limit.
+    pub fn too_large(description: impl Into<String>, required_bytes: u64) -> Self {
+        Self {
+            error: ErrorBody {
+                code: 413,
+                err_code: ERR_CODE_TOO_LARGE,
+                description: description.into(),
+                retryable: false,
+                reason: "too_large".to_owned(),
+                required_bytes: Some(required_bytes),
+            },
+        }
+    }
+
     /// Builds a 500 internal-error envelope.
     pub fn internal(description: impl Into<String>) -> Self {
         Self {

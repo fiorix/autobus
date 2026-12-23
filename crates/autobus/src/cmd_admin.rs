@@ -1,11 +1,13 @@
-//! Admin CLI subcommands (`token create`, plus cluster/node/shard inspection).
+//! Admin CLI subcommands (`info`, `node list`, `shard list|info`, `token create`).
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use autobus_core::id::{ClusterId, JoinToken, TokenId};
+use autobus_core::id::{ClusterId, JoinToken, ShardId, TokenId};
 use autobus_nats::{
-    Client, ClientError, TokenCreateRequest, parse_lower_hex, parse_roles, roles_to_strings,
+    Client, ClientError, ClusterInfoResponse, NodeInfo, NodeListRequest, NodeListResponse,
+    ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary, TokenCreateRequest,
+    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -14,6 +16,74 @@ use crate::duration::parse_duration;
 use crate::{
     EXIT_AUTH, EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, EXIT_RETRYABLE, GlobalOpts, build_client_config,
 };
+
+/// Arguments for `autobus info`.
+#[derive(Args, Debug)]
+pub struct InfoArgs {}
+
+/// Arguments for `autobus node`.
+#[derive(Args, Debug)]
+pub struct NodeArgs {
+    #[command(subcommand)]
+    command: NodeCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum NodeCommand {
+    /// List registered cluster nodes and their liveness state.
+    List(NodeListArgs),
+}
+
+/// Arguments for `autobus node list`.
+#[derive(Args, Debug)]
+pub struct NodeListArgs {
+    /// Resume strictly after a pagination cursor returned by a previous call.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
+
+    /// Maximum number of nodes to return (omit to fetch all pages).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+}
+
+/// Arguments for `autobus shard`.
+#[derive(Args, Debug)]
+pub struct ShardArgs {
+    #[command(subcommand)]
+    command: ShardCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ShardCommand {
+    /// List cluster shards and their assignment/recovery summary.
+    List(ShardListArgs),
+    /// Show detailed epoch history and recovery state for one shard.
+    Info(ShardInfoArgs),
+}
+
+/// Arguments for `autobus shard list`.
+#[derive(Args, Debug)]
+pub struct ShardListArgs {
+    /// Show only shards with unresolved predecessors, closed gates, caps, or no assignment.
+    #[arg(long)]
+    pub stalled: bool,
+
+    /// Resume strictly after a pagination cursor returned by a previous call.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
+
+    /// Maximum number of shards to return (omit to fetch all pages).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+}
+
+/// Arguments for `autobus shard info`.
+#[derive(Args, Debug)]
+pub struct ShardInfoArgs {
+    /// Numeric shard identifier to inspect.
+    #[arg(value_name = "SHARD")]
+    pub shard: u32,
+}
 
 /// Arguments for `autobus token`.
 #[derive(Args, Debug)]
@@ -58,6 +128,279 @@ struct TokenCreateJsonOutput {
     roles: Vec<String>,
 }
 
+/// Runs `autobus info` and returns the process exit code.
+pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "info").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let info = loop {
+        match client.cluster_info().await {
+            Ok(info) => break info,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "info",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("info", |out| {
+        if global.json {
+            write_json_line(out, &info)
+        } else {
+            write_cluster_info_text(out, &info)
+        }
+    })
+}
+
+/// Runs `autobus node ...` and returns the process exit code.
+pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
+    match args.command {
+        NodeCommand::List(list) => run_node_list(global, list).await,
+    }
+}
+
+async fn run_node_list(global: &GlobalOpts, args: NodeListArgs) -> u8 {
+    if let Some(0) = args.limit {
+        eprintln!("autobus node list: --limit must be at least 1");
+        return EXIT_INVALID_ARG;
+    }
+    if let Some(ref cursor) = args.after
+        && parse_canonical_u64(cursor).is_none()
+    {
+        eprintln!("autobus node list: invalid --after cursor {cursor:?}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "node list").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let mut after = args.after;
+    let mut remaining = args.limit;
+    let mut all_nodes: Vec<NodeInfo> = Vec::new();
+    let mut applied_slot;
+    let mut next_cursor;
+
+    loop {
+        let req = NodeListRequest {
+            after: after.clone(),
+            limit: remaining,
+        };
+        let start = Instant::now();
+        let mut attempt: u32 = 0;
+        let page = loop {
+            match client.node_list(&req).await {
+                Ok(page) => break page,
+                Err(err) => {
+                    if let Err(code) = maybe_retry_admin(
+                        global,
+                        "node list",
+                        start,
+                        op_timeout,
+                        &mut attempt,
+                        &mut client,
+                        err,
+                    )
+                    .await
+                    {
+                        client.close().await;
+                        return code;
+                    }
+                }
+            }
+        };
+
+        applied_slot = page.applied_slot;
+        let count = u32::try_from(page.nodes.len()).unwrap_or(u32::MAX);
+        all_nodes.extend(page.nodes);
+        next_cursor = page.next_cursor;
+
+        if next_cursor.is_none() || next_cursor == after {
+            break;
+        }
+        if let Some(rem) = remaining {
+            let left = rem.saturating_sub(count);
+            if left == 0 {
+                break;
+            }
+            remaining = Some(left);
+        }
+        after = next_cursor.clone();
+    }
+
+    client.close().await;
+
+    let combined = NodeListResponse {
+        applied_slot,
+        nodes: all_nodes,
+        next_cursor,
+    };
+    write_stdout("node list", |out| {
+        if global.json {
+            write_json_line(out, &combined)
+        } else {
+            write_node_list_text(out, &combined)
+        }
+    })
+}
+
+/// Runs `autobus shard ...` and returns the process exit code.
+pub async fn run_shard(global: &GlobalOpts, args: ShardArgs) -> u8 {
+    match args.command {
+        ShardCommand::List(list) => run_shard_list(global, list).await,
+        ShardCommand::Info(info) => run_shard_info(global, info).await,
+    }
+}
+
+async fn run_shard_list(global: &GlobalOpts, args: ShardListArgs) -> u8 {
+    if let Some(0) = args.limit {
+        eprintln!("autobus shard list: --limit must be at least 1");
+        return EXIT_INVALID_ARG;
+    }
+    if let Some(ref cursor) = args.after
+        && parse_canonical_u32(cursor).is_none()
+    {
+        eprintln!("autobus shard list: invalid --after cursor {cursor:?}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "shard list").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let mut after = args.after;
+    let mut remaining = args.limit;
+    let mut all_shards: Vec<ShardSummary> = Vec::new();
+    let mut applied_slot;
+    let mut registry_time_ms;
+    let mut next_cursor;
+
+    loop {
+        let req = ShardListRequest {
+            after: after.clone(),
+            limit: remaining,
+            stalled: args.stalled,
+        };
+        let start = Instant::now();
+        let mut attempt: u32 = 0;
+        let page = loop {
+            match client.shard_list(&req).await {
+                Ok(page) => break page,
+                Err(err) => {
+                    if let Err(code) = maybe_retry_admin(
+                        global,
+                        "shard list",
+                        start,
+                        op_timeout,
+                        &mut attempt,
+                        &mut client,
+                        err,
+                    )
+                    .await
+                    {
+                        client.close().await;
+                        return code;
+                    }
+                }
+            }
+        };
+
+        applied_slot = page.applied_slot;
+        registry_time_ms = page.registry_time_ms;
+        let count = u32::try_from(page.shards.len()).unwrap_or(u32::MAX);
+        all_shards.extend(page.shards);
+        next_cursor = page.next_cursor;
+
+        if next_cursor.is_none() || next_cursor == after {
+            break;
+        }
+        if let Some(rem) = remaining {
+            let left = rem.saturating_sub(count);
+            if left == 0 {
+                break;
+            }
+            remaining = Some(left);
+        }
+        after = next_cursor.clone();
+    }
+
+    client.close().await;
+
+    let combined = ShardListResponse {
+        applied_slot,
+        registry_time_ms,
+        shards: all_shards,
+        next_cursor,
+    };
+    write_stdout("shard list", |out| {
+        if global.json {
+            write_json_line(out, &combined)
+        } else {
+            write_shard_list_text(out, &combined)
+        }
+    })
+}
+
+async fn run_shard_info(global: &GlobalOpts, args: ShardInfoArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "shard info").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let shard = ShardId(args.shard);
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let info = loop {
+        match client.shard_info(shard).await {
+            Ok(info) => break info,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "shard info",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("shard info", |out| {
+        if global.json {
+            write_json_line(out, &info)
+        } else {
+            write_shard_info_text(out, &info)
+        }
+    })
+}
+
 /// Runs `autobus token ...` and returns the process exit code.
 pub async fn run_token(global: &GlobalOpts, args: TokenArgs) -> u8 {
     match args.command {
@@ -92,18 +435,9 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
         }
     };
 
-    let client_config = match build_client_config(global) {
-        Ok(cfg) => cfg,
-        Err((code, msg)) => {
-            eprintln!("autobus token create: {msg}");
-            return code;
-        }
-    };
-    let op_timeout = client_config.request_timeout;
-
-    let mut client = match Client::connect(client_config).await {
-        Ok(c) => c,
-        Err(err) => return report_client_error("token create", err),
+    let (mut client, op_timeout) = match connect_admin_client(global, "token create").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
 
     let Some(cluster_str) = client.cluster_id() else {
@@ -142,60 +476,324 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
     let resp = loop {
         match client.create_token(&req).await {
             Ok(resp) => break resp,
-            Err(ClientError::Server(env))
-                if env.error.retryable && start.elapsed() < op_timeout =>
-            {
-                attempt = attempt.saturating_add(1);
-                if global.verbose {
-                    eprintln!(
-                        "autobus token create: retrying after {} ({})",
-                        env.error.code, env.error.description
-                    );
-                }
-                if attempt >= 2 {
-                    let _ = client.reconnect().await;
-                }
-                tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
-                    .await;
-            }
-            Err(ClientError::Disconnected(_) | ClientError::Timeout)
-                if start.elapsed() < op_timeout =>
-            {
-                attempt = attempt.saturating_add(1);
-                let _ = client.reconnect().await;
-                tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
-                    .await;
-            }
             Err(err) => {
-                let code = report_client_error("token create", err);
-                client.close().await;
-                return code;
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "token create",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
             }
         }
     };
-
     client.close().await;
 
-    let mut stdout = io::stdout().lock();
-    let write_res = if global.json {
-        let out = TokenCreateJsonOutput {
-            token: join_token.to_string(),
-            token_id: resp.token_id,
-            ttl_ms: resp.ttl_ms,
-            uses: resp.uses,
-            roles: roles_to_strings(roles),
-        };
-        serde_json::to_writer(&mut stdout, &out)
-            .map_err(io::Error::other)
-            .and_then(|()| stdout.write_all(b"\n"))
-    } else {
-        writeln!(stdout, "{join_token}")
+    write_stdout("token create", |out| {
+        if global.json {
+            let payload = TokenCreateJsonOutput {
+                token: join_token.to_string(),
+                token_id: resp.token_id,
+                ttl_ms: resp.ttl_ms,
+                uses: resp.uses,
+                roles: roles_to_strings(roles),
+            };
+            write_json_line(out, &payload)
+        } else {
+            writeln!(out, "{join_token}")
+        }
+    })
+}
+
+async fn connect_admin_client(global: &GlobalOpts, cmd: &str) -> Result<(Client, Duration), u8> {
+    let client_config = match build_client_config(global) {
+        Ok(cfg) => cfg,
+        Err((code, msg)) => {
+            eprintln!("autobus {cmd}: {msg}");
+            return Err(code);
+        }
     };
-    if let Err(err) = write_res.and_then(|()| stdout.flush()) {
-        eprintln!("autobus token create: stdout write failed: {err}");
+    let op_timeout = client_config.request_timeout;
+    match Client::connect(client_config).await {
+        Ok(client) => Ok((client, op_timeout)),
+        Err(err) => Err(report_client_error(cmd, err)),
+    }
+}
+
+async fn maybe_retry_admin(
+    global: &GlobalOpts,
+    cmd: &str,
+    start: Instant,
+    op_timeout: Duration,
+    attempt: &mut u32,
+    client: &mut Client,
+    err: ClientError,
+) -> Result<(), u8> {
+    match err {
+        ClientError::Server(env) if env.error.retryable && start.elapsed() < op_timeout => {
+            *attempt = attempt.saturating_add(1);
+            if global.verbose {
+                eprintln!(
+                    "autobus {cmd}: retrying after {} ({})",
+                    env.error.code, env.error.description
+                );
+            }
+            if *attempt >= 2 {
+                let _ = client.reconnect().await;
+            }
+            tokio::time::sleep(Duration::from_millis(
+                (50u64 << (*attempt).min(5)).min(1_000),
+            ))
+            .await;
+            Ok(())
+        }
+        ClientError::Disconnected(_) | ClientError::Timeout if start.elapsed() < op_timeout => {
+            *attempt = attempt.saturating_add(1);
+            let _ = client.reconnect().await;
+            tokio::time::sleep(Duration::from_millis(
+                (50u64 << (*attempt).min(5)).min(1_000),
+            ))
+            .await;
+            Ok(())
+        }
+        other => Err(report_client_error(cmd, other)),
+    }
+}
+
+fn write_stdout(cmd: &str, f: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -> u8 {
+    let mut stdout = io::stdout().lock();
+    if let Err(err) = f(&mut stdout).and_then(|()| stdout.flush()) {
+        eprintln!("autobus {cmd}: stdout write failed: {err}");
         return EXIT_ERR;
     }
     EXIT_OK
+}
+
+fn write_json_line<T: Serialize>(out: &mut impl Write, value: &T) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
+    out.write_all(b"\n")
+}
+
+fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> io::Result<()> {
+    writeln!(out, "cluster_id: {}", info.cluster_id)?;
+    writeln!(out, "cluster_version: {}", info.cluster_version)?;
+    writeln!(
+        out,
+        "active_generation: {}",
+        info.active_generation.as_deref().unwrap_or("-")
+    )?;
+    writeln!(out, "applied_slot: {}", info.applied_slot)?;
+    writeln!(out, "registry_time_ms: {}", info.registry_time_ms)?;
+    writeln!(out, "tick_seq: {}", info.tick_seq)?;
+    writeln!(out, "shards: {}", info.shard_count)?;
+    writeln!(out, "nodes: {}", info.node_count)?;
+    writeln!(out, "active_tokens: {}", info.active_tokens)?;
+    writeln!(out, "max_payload: {}", info.max_payload)?;
+    writeln!(out, "max_dedup_window_ms: {}", info.max_dedup_window_ms)?;
+    writeln!(out, "voters: {}", join_u32(&info.voters))?;
+    if !info.voter_nodes.is_empty() {
+        writeln!(out, "voter_nodes: {}", join_u64(&info.voter_nodes))?;
+    }
+    if let Some(change) = &info.voter_change {
+        writeln!(
+            out,
+            "voter_change: requested={} effective={} target=[{}]",
+            change.requested_slot,
+            change
+                .effective_slot
+                .map_or_else(|| "-".to_owned(), |s| s.to_string()),
+            join_u32(&change.voters)
+        )?;
+    }
+    writeln!(out, "replication: {}", info.settings.replication)?;
+    writeln!(out, "retention_ms: {}", info.settings.retention_ms)?;
+    writeln!(out, "dedup_window_ms: {}", info.settings.dedup_window_ms)?;
+    writeln!(out, "node_timeout_ms: {}", info.settings.node_timeout_ms)?;
+    writeln!(out, "store_timeout_ms: {}", info.settings.store_timeout_ms)?;
+    Ok(())
+}
+
+fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
+    writeln!(
+        out,
+        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tURL"
+    )?;
+    for n in &resp.nodes {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            n.node_id,
+            n.replica_id,
+            n.state,
+            if n.up { "yes" } else { "no" },
+            if n.voter { "yes" } else { "no" },
+            if n.roles.is_empty() {
+                "-".to_owned()
+            } else {
+                n.roles.join(",")
+            },
+            n.weight,
+            n.zone.as_deref().unwrap_or("-"),
+            n.boot_slot
+                .map_or_else(|| "-".to_owned(), |s| s.to_string()),
+            n.suspected_by.len(),
+            n.url
+        )?;
+    }
+    if let Some(cursor) = &resp.next_cursor {
+        writeln!(out, "next_cursor: {cursor}")?;
+    }
+    Ok(())
+}
+
+fn write_shard_list_text(out: &mut impl Write, resp: &ShardListResponse) -> io::Result<()> {
+    writeln!(
+        out,
+        "SHARD\tEPOCH\tPHASE\tUNRESOLVED\tSTORE_GATE\tID_READY\tSTALLED\tSEQUENCER\tBLOCKED"
+    )?;
+    for s in &resp.shards {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            s.shard,
+            s.current_epoch
+                .map_or_else(|| "-".to_owned(), |e| e.to_string()),
+            s.phase.as_deref().unwrap_or("-"),
+            s.unresolved_count,
+            s.store_gate
+                .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+            if s.id_ready { "yes" } else { "no" },
+            if s.stalled { "yes" } else { "no" },
+            s.sequencer.as_deref().unwrap_or("-"),
+            if s.blocked_on.is_empty() {
+                "-".to_owned()
+            } else {
+                s.blocked_on.join(",")
+            }
+        )?;
+    }
+    if let Some(cursor) = &resp.next_cursor {
+        writeln!(out, "next_cursor: {cursor}")?;
+    }
+    Ok(())
+}
+
+fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::Result<()> {
+    writeln!(out, "shard: {}", info.shard)?;
+    writeln!(out, "applied_slot: {}", info.applied_slot)?;
+    writeln!(out, "registry_time_ms: {}", info.registry_time_ms)?;
+    writeln!(
+        out,
+        "current: {}",
+        match (&info.current_generation, info.current_epoch) {
+            (Some(g), Some(e)) => format!("{g}/{e}"),
+            _ => "-".to_owned(),
+        }
+    )?;
+    writeln!(
+        out,
+        "high_water: {}",
+        info.high_water
+            .map_or_else(|| "-".to_owned(), |e| e.to_string())
+    )?;
+    writeln!(out, "trim: {}", info.trim.as_deref().unwrap_or("-"))?;
+    writeln!(
+        out,
+        "store_gate: {}",
+        info.store_gate
+            .map_or_else(|| "-".to_owned(), |g| g.to_string())
+    )?;
+    writeln!(out, "id_ready: {}", info.id_ready)?;
+    writeln!(out, "stalled: {}", info.stalled)?;
+    if let Some(cap) = &info.write_cap {
+        writeln!(
+            out,
+            "write_cap: since_ms={} used_bytes={}",
+            cap.since_ms,
+            cap.used_bytes
+                .map_or_else(|| "unknown".to_owned(), |b| b.to_string())
+        )?;
+    }
+    if let Some(hold) = &info.id_hold {
+        writeln!(
+            out,
+            "id_hold: since_slot={} base_ms={} window_ms={}",
+            hold.since_slot,
+            hold.base_ms
+                .map_or_else(|| "-".to_owned(), |b| b.to_string()),
+            hold.window_ms
+        )?;
+    }
+    for ep in &info.epochs {
+        writeln!(
+            out,
+            "epoch {}/{}: phase={} seq={} replicas=[{}] committed={} durable={} repair_from={} stopped={} fenced=[{}]",
+            ep.generation,
+            ep.epoch,
+            ep.phase,
+            ep.sequencer,
+            ep.replicas.join(","),
+            ep.committed_prefix,
+            ep.durable_prefix,
+            ep.repair_from,
+            ep.stopped,
+            join_u64(&ep.fenced),
+        )?;
+        if let Some(dec) = &ep.decision {
+            let losses: Vec<String> = dec
+                .losses
+                .iter()
+                .map(|l| match l.last {
+                    Some(last) => format!("{}:{last}", l.first),
+                    None => format!("{}:end", l.first),
+                })
+                .collect();
+            writeln!(
+                out,
+                "  decision: slot={} version={} end={} retained_bytes={} losses=[{}]",
+                dec.decided_at_slot,
+                dec.version,
+                dec.end,
+                dec.retained_bytes,
+                losses.join(",")
+            )?;
+        }
+        if !ep.repair_ranges.is_empty() {
+            let ranges: Vec<String> = ep
+                .repair_ranges
+                .iter()
+                .map(|r| format!("{}:{}", r.first, r.last))
+                .collect();
+            writeln!(out, "  repair_ranges: {}", ranges.join(","))?;
+        }
+        if !ep.blocked_on.is_empty() {
+            writeln!(out, "  blocked_on: {}", ep.blocked_on.join(","))?;
+        }
+    }
+    Ok(())
+}
+
+fn join_u32(values: &[u32]) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn join_u64(values: &[u64]) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn report_client_error(cmd: &str, err: ClientError) -> u8 {

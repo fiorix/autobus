@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use autobus_core::id::{ClientKey, Permissions};
+use autobus_core::id::{ClientKey, Permissions, ShardId};
 use autobus_core::ingress::{Backend, InvalidPublish, Publish, ReadError};
 use autobus_core::peer::FRAME_BYTES;
 use autobus_core::queue::{QueueName, QueueNameError};
@@ -37,7 +37,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
-use crate::admin::{TokenCreateRequest, TokenCreateResponse, roles_to_strings};
+use crate::admin::{
+    AdminBuildError, NodeListRequest, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
+    TokenCreateResponse, build_cluster_info, build_node_list, build_shard_info, build_shard_list,
+    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request, roles_to_strings,
+};
 use crate::envelope::{
     ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload, invalid_publish_envelope,
 };
@@ -56,6 +60,11 @@ use crate::proto::{
 
 const API_PUB_INFO_PREFIX: &str = "$AB.API.PUB.INFO.";
 const API_READ_PREFIX: &str = "$AB.API.READ.";
+const API_INFO: &str = "$AB.API.INFO";
+const API_NODE_LIST: &str = "$AB.API.NODE.LIST";
+const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
+const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
+const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_PREFIX: &str = "$AB.API.";
 
@@ -1451,6 +1460,286 @@ fn handle_publish_op<B: Backend>(
         return DispatchResult::Continue;
     }
 
+    // $AB.API.INFO
+    if subject == API_INFO {
+        if !perms.contains(Permissions::READ) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        if let Err(msg) = parse_empty_json_request(&payload) {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            let env = ErrorEnvelope::invalid_request(msg);
+            return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+        }
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.inflight.spawn(async move {
+            let body = match backend.registry().await {
+                Ok(view) => {
+                    let bytes = serde_json::to_vec(&build_cluster_info(&view))
+                        .expect("ClusterInfoResponse serialization cannot fail");
+                    if bytes.len() > max_payload {
+                        ErrorEnvelope::too_large(
+                            "cluster info reply exceeds max_payload",
+                            bytes.len() as u64,
+                        )
+                        .to_json_bytes()
+                    } else {
+                        bytes
+                    }
+                }
+                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.NODE.LIST
+    if subject == API_NODE_LIST {
+        if !perms.contains(Permissions::READ) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: NodeListRequest = match parse_optional_json_request(&payload) {
+            Ok(req) => req,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.inflight.spawn(async move {
+            let body = match backend.registry().await {
+                Ok(view) => match build_node_list(&view, &req, max_payload) {
+                    Ok(resp) => serde_json::to_vec(&resp)
+                        .expect("NodeListResponse serialization cannot fail"),
+                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
+                },
+                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.SHARD.LIST
+    if subject == API_SHARD_LIST {
+        if !perms.contains(Permissions::READ) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: ShardListRequest = match parse_optional_json_request(&payload) {
+            Ok(req) => req,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.inflight.spawn(async move {
+            let body = match backend.registry().await {
+                Ok(view) => match build_shard_list(&view, &req, max_payload) {
+                    Ok(resp) => serde_json::to_vec(&resp)
+                        .expect("ShardListResponse serialization cannot fail"),
+                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
+                },
+                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.SHARD.INFO and $AB.API.SHARD.INFO.<shard>
+    if subject == API_SHARD_INFO || subject.starts_with(API_SHARD_INFO_PREFIX) {
+        if !perms.contains(Permissions::READ) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let shard_res = if let Some(suffix) = subject.strip_prefix(API_SHARD_INFO_PREFIX) {
+            match parse_canonical_u32(suffix) {
+                Some(id) => {
+                    if payload.iter().all(u8::is_ascii_whitespace) {
+                        Ok(ShardId(id))
+                    } else {
+                        match serde_json::from_slice::<ShardInfoRequest>(&payload) {
+                            Ok(req) if req.shard == id => Ok(ShardId(id)),
+                            Ok(_) => Err("payload shard does not match subject shard".to_owned()),
+                            Err(e) => Err(format!("invalid shard info payload: {e}")),
+                        }
+                    }
+                }
+                None => Err(format!("invalid shard identifier {suffix:?}")),
+            }
+        } else {
+            serde_json::from_slice::<ShardInfoRequest>(&payload)
+                .map(|req| ShardId(req.shard))
+                .map_err(|e| format!("invalid shard info payload: {e}"))
+        };
+        let shard_id = match shard_res {
+            Ok(id) => id,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.inflight.spawn(async move {
+            let body = match backend.registry().await {
+                Ok(view) => match build_shard_info(&view, shard_id) {
+                    Ok(resp) => {
+                        let bytes = serde_json::to_vec(&resp)
+                            .expect("ShardInfoResponse serialization cannot fail");
+                        if bytes.len() > max_payload {
+                            ErrorEnvelope::too_large(
+                                "shard info reply exceeds max_payload",
+                                bytes.len() as u64,
+                            )
+                            .to_json_bytes()
+                        } else {
+                            bytes
+                        }
+                    }
+                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
+                },
+                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
     // $AB.API.TOKEN.CREATE
     if subject == API_TOKEN_CREATE {
         if !perms.contains(Permissions::ADMIN) {
@@ -1659,6 +1948,16 @@ fn handle_publish_op<B: Backend>(
         });
     }
     DispatchResult::Continue
+}
+
+fn admin_build_error_envelope(err: AdminBuildError) -> ErrorEnvelope {
+    match err {
+        AdminBuildError::InvalidRequest(msg) => ErrorEnvelope::invalid_request(msg),
+        AdminBuildError::NotFound(msg) => ErrorEnvelope::not_found(msg),
+        AdminBuildError::TooLarge { required_bytes } => {
+            ErrorEnvelope::too_large(err.to_string(), required_bytes)
+        }
+    }
 }
 
 fn reconstruct_pub_op(

@@ -1,0 +1,605 @@
+//! Integration tests for `$AB.API.INFO`, `$AB.API.NODE.LIST`,
+//! `$AB.API.SHARD.LIST`, and `$AB.API.SHARD.INFO` over the NATS WebSocket edge.
+
+#[path = "common/stub.rs"]
+mod stub;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use autobus_core::id::{
+    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset, Paths,
+    Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
+};
+use autobus_core::position::Position;
+use autobus_core::range::{LossRange, OffsetRange};
+use autobus_core::registry::{
+    ClusterView, Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase, RegistryView,
+    Settings, ShardView, Suspicion, TokenView, VoterChange, WriteCap,
+};
+use autobus_nats::envelope::{ERR_CODE_INVALID_REQUEST, ERR_CODE_UNSUPPORTED};
+use autobus_nats::proto::{
+    ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
+};
+use autobus_nats::{
+    Client, ClientConfig, ClientError, ErrorEnvelope, NKeySeed, NodeListRequest, Server,
+    ServerConfig, ShardInfoResponse, ShardListRequest,
+};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use stub::StubBackend;
+
+const CLUSTER: ClusterId = ClusterId([0x41; 16]);
+const GEN1: GenerationId = GenerationId([0x11; 16]);
+const GEN2: GenerationId = GenerationId([0x22; 16]);
+
+fn build_rich_view() -> Arc<RegistryView> {
+    let mut nodes = BTreeMap::new();
+    for id in 1u64..=6 {
+        let mut suspected_by = BTreeMap::new();
+        if id == 4 {
+            suspected_by.insert(
+                NodeId(1),
+                Suspicion {
+                    reporter: Incarnation {
+                        generation: GEN2,
+                        node: NodeId(1),
+                        boot_slot: Slot(11),
+                    },
+                    seq: 7,
+                    failed: Paths::HEARTBEAT.union(Paths::FRESH_DIAL),
+                },
+            );
+        }
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("wss://node-{id}.cluster.example.com:7422"),
+                zone: Some(format!("az-{}", (id % 3) + 1)),
+                roles: if id == 6 { Roles::STORAGE } else { Roles::ALL },
+                weight: 10,
+                state: match id {
+                    5 => NodeState::Draining,
+                    6 => NodeState::Blocked,
+                    _ => NodeState::Active,
+                },
+                up: id != 4 && id != 6,
+                boot: if id == 6 { None } else { Some(Slot(10 + id)) },
+                stopped: id == 6,
+                suspected_by,
+            },
+        );
+    }
+
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    let mut shards = Vec::new();
+
+    // Shard 0: healthy.
+    let k0 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    shards.push(Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(k0),
+        epochs: vec![Arc::new(EpochView {
+            key: k0,
+            sequencer: inc(1, 11),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(50),
+            durable: vec![off(50), off(50), off(50)],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: Position::new(GEN2, Epoch::FIRST, off(10)),
+        store_gate: Some(Slot(20)),
+        write_cap: None,
+        id_hold: None,
+    }));
+
+    // Shard 1: stalled with decided epoch 1 needing sequencer stop + repair.
+    let k1_1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(1),
+        epoch: Epoch::FIRST,
+    };
+    let k1_2 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(1),
+        epoch: Epoch::new(2).expect("epoch 2"),
+    };
+    shards.push(Arc::new(ShardView {
+        shard: ShardId(1),
+        current: Some(k1_2),
+        epochs: vec![
+            Arc::new(EpochView {
+                key: k1_1,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(30)),
+                phase: Phase::Decided,
+                last_transition_ms: 15_000,
+                fenced: vec![NodeId(1), NodeId(2)],
+                committed_prefix: off(200),
+                durable: vec![off(200), off(120), off(120)],
+                decision: Some(Decision {
+                    decided_at: Slot(32),
+                    version: 2,
+                    end: off(200),
+                    losses: vec![LossRange::bounded(
+                        OffsetRange::new(off(140), off(149)).expect("loss"),
+                    )],
+                    sources: vec![Location {
+                        node: NodeId(1),
+                        range: OffsetRange::new(off(1), off(200)).expect("src"),
+                    }],
+                    retained_bytes: 16_384,
+                }),
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+            }),
+            Arc::new(EpochView {
+                key: k1_2,
+                sequencer: inc(2, 12),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(30),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 15_000,
+                fenced: Vec::new(),
+                committed_prefix: off(8),
+                durable: vec![off(8), off(8), off(8)],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+            }),
+        ],
+        high_water: Epoch::new(2),
+        trim: None,
+        store_gate: Some(Slot(32)),
+        write_cap: Some(WriteCap {
+            since_ms: 15_000,
+            used_bytes: Some(4_096),
+        }),
+        id_hold: Some(IdHold {
+            since: Slot(32),
+            base_ms: Some(16_000),
+            window_ms: 120_000,
+        }),
+    }));
+
+    // Shard 2: healthy.
+    let k2 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(2),
+        epoch: Epoch::FIRST,
+    };
+    shards.push(Arc::new(ShardView {
+        shard: ShardId(2),
+        current: Some(k2),
+        epochs: vec![Arc::new(EpochView {
+            key: k2,
+            sequencer: inc(2, 12),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(10),
+            durable: vec![off(10), off(10), off(10)],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        store_gate: Some(Slot(20)),
+        write_cap: None,
+        id_hold: None,
+    }));
+
+    // Shard 3: unassigned (stalled).
+    shards.push(Arc::new(ShardView {
+        shard: ShardId(3),
+        current: None,
+        epochs: Vec::new(),
+        high_water: None,
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    }));
+
+    let mut tokens = BTreeMap::new();
+    tokens.insert(
+        TokenId([0x99; 16]),
+        TokenView {
+            secret_sha256: [0xaa; 32],
+            expires_ms: 500_000,
+            uses_left: 3,
+            roles: Roles::ALL,
+        },
+    );
+
+    Arc::new(RegistryView {
+        applied: Slot(50),
+        time_ms: 90_000,
+        tick_seq: 17,
+        cluster: Arc::new(ClusterView {
+            cluster_id: CLUSTER,
+            cluster_version: 1,
+            generations: vec![GEN1, GEN2],
+            shard_count: 4,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            change: Some(VoterChange {
+                requested: Slot(45),
+                voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(5)],
+                effective: None,
+            }),
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(tokens),
+        shards,
+    })
+}
+
+async fn next_op(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    parser: &mut ServerParser,
+) -> ServerOp {
+    loop {
+        if let Some(op) = parser.next_op().expect("parse op") {
+            return op;
+        }
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("ws timeout")
+            .expect("ws stream")
+            .expect("ws frame");
+        if let Message::Binary(data) = msg {
+            parser.feed(&data);
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permissions() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let read_seed = NKeySeed::generate_user();
+    let pub_only_seed = NKeySeed::generate_user();
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(pub_only_seed.client_key(), Permissions::PUBLISH);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let read_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: read_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("read connect");
+
+    // 1. Before a registry view is available, all four read APIs return retryable 503.
+    let err_info = read_client
+        .cluster_info()
+        .await
+        .expect_err("not ready info");
+    assert!(
+        matches!(err_info, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
+    );
+    let err_nodes = read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect_err("not ready nodes");
+    assert!(
+        matches!(err_nodes, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
+    );
+    let err_shards = read_client
+        .shard_list(&ShardListRequest::default())
+        .await
+        .expect_err("not ready shards");
+    assert!(
+        matches!(err_shards, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
+    );
+    let err_shard = read_client
+        .shard_info(ShardId(0))
+        .await
+        .expect_err("not ready shard info");
+    assert!(
+        matches!(err_shard, ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable)
+    );
+
+    // Install applied registry view.
+    backend.set_registry_view(Some(build_rich_view()));
+
+    // 2. PUBLISH-only key is refused with 403 on all four read endpoints.
+    let pub_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: pub_only_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("pub connect");
+    assert!(matches!(
+        pub_client.cluster_info().await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        pub_client.node_list(&NodeListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        pub_client.shard_list(&ShardListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        pub_client.shard_info(ShardId(0)).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    pub_client.close().await;
+
+    // 3. $AB.API.INFO returns cluster state, generations, voters, change, settings.
+    let info = read_client.cluster_info().await.expect("cluster info");
+    assert_eq!(info.cluster_id, CLUSTER.to_string());
+    assert_eq!(
+        info.active_generation.as_deref(),
+        Some(GEN2.to_string().as_str())
+    );
+    assert_eq!(info.generations.len(), 2);
+    assert_eq!(info.applied_slot, 50);
+    assert_eq!(info.registry_time_ms, 90_000);
+    assert_eq!(info.shard_count, 4);
+    assert_eq!(info.voters, vec![1, 2, 3]);
+    assert_eq!(info.voter_nodes, vec![1, 2, 3]);
+    assert_eq!(info.node_count, 6);
+    assert_eq!(info.active_tokens, 1);
+    let vc = info.voter_change.expect("pending voter change");
+    assert_eq!(vc.requested_slot, 45);
+    assert_eq!(vc.voters, vec![1, 2, 5]);
+    assert_eq!(vc.effective_slot, None);
+
+    // 4. $AB.API.NODE.LIST paginates cleanly by explicit limit.
+    let mut seen_nodes = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = read_client
+            .node_list(&NodeListRequest {
+                after: cursor,
+                limit: Some(2),
+            })
+            .await
+            .expect("node page");
+        pages += 1;
+        assert!(page.nodes.len() <= 2);
+        seen_nodes.extend(page.nodes);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        seen_nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(seen_nodes[3].suspected_by.len(), 1);
+    assert_eq!(
+        seen_nodes[3].suspected_by[0].failed_paths,
+        vec!["heartbeat", "fresh_dial"]
+    );
+    assert_eq!(seen_nodes[4].state, "draining");
+    assert_eq!(seen_nodes[5].state, "blocked");
+    assert_eq!(seen_nodes[5].boot_slot, None);
+
+    // 5. $AB.API.SHARD.LIST with --stalled filters healthy shards and paginates.
+    let all_shards = read_client
+        .shard_list(&ShardListRequest::default())
+        .await
+        .expect("all shards");
+    assert_eq!(all_shards.shards.len(), 4);
+    assert_eq!(all_shards.next_cursor, None);
+
+    let st_p1 = read_client
+        .shard_list(&ShardListRequest {
+            after: None,
+            limit: Some(1),
+            stalled: true,
+        })
+        .await
+        .expect("stalled p1");
+    assert_eq!(st_p1.shards.len(), 1);
+    assert_eq!(st_p1.shards[0].shard, 1);
+    assert_eq!(st_p1.next_cursor.as_deref(), Some("1"));
+
+    let st_p2 = read_client
+        .shard_list(&ShardListRequest {
+            after: st_p1.next_cursor,
+            limit: Some(1),
+            stalled: true,
+        })
+        .await
+        .expect("stalled p2");
+    assert_eq!(st_p2.shards.len(), 1);
+    assert_eq!(st_p2.shards[0].shard, 3);
+    assert_eq!(st_p2.next_cursor, None);
+
+    // 6. $AB.API.SHARD.INFO returns full epoch evidence, repair stretches around
+    //    loss ranges, and 404 for unknown shard.
+    let s1 = read_client.shard_info(ShardId(1)).await.expect("shard 1");
+    assert_eq!(s1.shard, 1);
+    assert_eq!(s1.epochs.len(), 2);
+    let ep1 = &s1.epochs[0];
+    assert_eq!(ep1.phase, "decided");
+    assert_eq!(ep1.repair_from, 120);
+    // (120, 200] minus loss [140, 149] yields [121..=139] and [150..=200].
+    assert_eq!(ep1.repair_ranges.len(), 2);
+    assert_eq!(
+        (ep1.repair_ranges[0].first, ep1.repair_ranges[0].last),
+        (121, 139)
+    );
+    assert_eq!(
+        (ep1.repair_ranges[1].first, ep1.repair_ranges[1].last),
+        (150, 200)
+    );
+    assert_eq!(
+        ep1.blocked_on,
+        vec!["sequencer_stop", "repair:121:139", "repair:150:200"]
+    );
+
+    let missing = read_client
+        .shard_info(ShardId(99))
+        .await
+        .expect_err("unknown shard");
+    assert!(matches!(missing, ClientError::Server(ref env) if env.error.code == 404));
+
+    // 7. Raw wire checks: $AB.API.SHARD.INFO.<N> subject form, invalid cursor
+    //    400, malformed INFO payload 400, and unsupported $AB.API.NODE.PROMOTE 501.
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("raw ws");
+    let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+    let ServerOp::Info(wire_info) = next_op(&mut ws, &mut parser).await else {
+        panic!("expected INFO");
+    };
+    let nonce = wire_info.nonce.expect("nonce");
+    let connect = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(read_seed.public_key()),
+        sig: Some(read_seed.sign_nonce(&nonce).expect("sig")),
+        protocol: Some(1),
+        headers: true,
+        ..ConnectInfo::default()
+    };
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&encode_connect(&connect));
+    batch.extend_from_slice(&encode_sub("_INBOX.adm.*", "1"));
+    batch.extend_from_slice(&encode_pub(
+        "$AB.API.SHARD.INFO.1",
+        Some("_INBOX.adm.1"),
+        b"",
+    ));
+    batch.extend_from_slice(&encode_pub(
+        "$AB.API.NODE.LIST",
+        Some("_INBOX.adm.2"),
+        br#"{"after":"01"}"#,
+    ));
+    batch.extend_from_slice(&encode_pub(
+        "$AB.API.INFO",
+        Some("_INBOX.adm.3"),
+        br#"{"unexpected":true}"#,
+    ));
+    batch.extend_from_slice(&encode_pub(
+        "$AB.API.NODE.PROMOTE",
+        Some("_INBOX.adm.4"),
+        b"{}",
+    ));
+    ws.send(Message::Binary(Bytes::from(batch)))
+        .await
+        .expect("send raw batch");
+
+    let mut replies: BTreeMap<String, Bytes> = BTreeMap::new();
+    for _ in 0..4 {
+        let ServerOp::Msg {
+            subject, payload, ..
+        } = next_op(&mut ws, &mut parser).await
+        else {
+            panic!("expected MSG");
+        };
+        replies.insert(subject, payload);
+    }
+
+    let suffix_info: ShardInfoResponse =
+        serde_json::from_slice(&replies["_INBOX.adm.1"]).expect("suffix shard info");
+    assert_eq!(suffix_info, s1);
+
+    let bad_cursor: ErrorEnvelope =
+        serde_json::from_slice(&replies["_INBOX.adm.2"]).expect("bad cursor err");
+    assert_eq!(bad_cursor.error.code, 400);
+    assert_eq!(bad_cursor.error.err_code, ERR_CODE_INVALID_REQUEST);
+
+    let bad_info: ErrorEnvelope =
+        serde_json::from_slice(&replies["_INBOX.adm.3"]).expect("bad info err");
+    assert_eq!(bad_info.error.code, 400);
+
+    let unsupported_promote: ErrorEnvelope =
+        serde_json::from_slice(&replies["_INBOX.adm.4"]).expect("unsupported promote");
+    assert_eq!(unsupported_promote.error.code, 501);
+    assert_eq!(unsupported_promote.error.err_code, ERR_CODE_UNSUPPORTED);
+
+    // 8. Lower max_payload forces multi-page splitting without explicit limit.
+    backend.set_max_payload(900);
+    let mut byte_paginated = Vec::new();
+    let mut next = None;
+    let mut byte_pages = 0;
+    loop {
+        let page = read_client
+            .node_list(&NodeListRequest {
+                after: next,
+                limit: None,
+            })
+            .await
+            .expect("max_payload page");
+        byte_pages += 1;
+        assert!(!page.nodes.is_empty());
+        byte_paginated.extend(page.nodes.into_iter().map(|n| n.node_id));
+        next = page.next_cursor;
+        if next.is_none() {
+            break;
+        }
+    }
+    assert!(byte_pages >= 2, "expected multiple pages under 900B cap");
+    assert_eq!(byte_paginated, vec![1, 2, 3, 4, 5, 6]);
+
+    read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
