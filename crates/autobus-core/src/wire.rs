@@ -314,6 +314,12 @@ pub enum RangeError {
     /// wrong as far as it got. A call that allows longer gets further;
     /// one that allows the same may end the same way, for ever.
     OutOfTime,
+    /// The node began the work and could not end it, for a reason that
+    /// says nothing of the stretch: the holder it copies from was busy
+    /// or behind, or its own store could take no more. What it read
+    /// before that is not in this answer. [`Busy`](Self::Busy) is for a
+    /// call nothing was done for.
+    Unfinished,
 }
 
 codec_enum!(RangeError {
@@ -330,6 +336,7 @@ codec_enum!(RangeError {
     10 => Io,
     11 => RepairBusy,
     12 => OutOfTime,
+    13 => Unfinished,
 });
 
 /// What a holder did for a [`RangeCall`].
@@ -940,6 +947,7 @@ mod tests {
             RangeError::Io,
             RangeError::RepairBusy,
             RangeError::OutOfTime,
+            RangeError::Unfinished,
         ];
         for (tag, reason) in reasons.into_iter().enumerate() {
             assert_eq!(usize::from(reason.to_bytes()[0]), tag);
