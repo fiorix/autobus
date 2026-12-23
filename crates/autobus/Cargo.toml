@@ -1,0 +1,15 @@
+[package]
+name = "autobus"
+description = "Persistent, replicated, ordered message queue in one binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+autobus-core = { path = "../autobus-core" }
+
+[lints]
+workspace = true

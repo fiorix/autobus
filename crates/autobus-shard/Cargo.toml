@@ -1,0 +1,15 @@
+[package]
+name = "autobus-shard"
+description = "Sans-IO shard protocol for autobus: sequencer, replica and recovery coordinator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+autobus-core = { path = "../autobus-core" }
+
+[lints]
+workspace = true

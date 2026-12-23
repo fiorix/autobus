@@ -1,0 +1,393 @@
+//! The local store seam: what the shard replica and the read path ask of
+//! the storage engine of their own node.
+//!
+//! The store owns the bytes and the durable markers. It refuses a store
+//! after a fence and reports a tail as clean only when its own journal
+//! proves it, whatever its caller believes. The caller owns everything the
+//! registry decides: which member an operation belongs to, which slot must be
+//! applied first, and which ranges a reader may see.
+
+use bytes::Bytes;
+
+use crate::codec_struct;
+use crate::id::{EpochKey, Incarnation, Member, Offset, Slot};
+use crate::queue::QueueName;
+use crate::range::OffsetRange;
+use crate::record::Record;
+use crate::registry::{FenceReceipt, RepairReceipt, TailReport};
+use crate::time::MonoTime;
+
+/// Identifies an operation that completes later.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Ticket(pub u64);
+
+/// How an accepted operation proceeds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Started {
+    /// Finished in memory. No event follows.
+    Ready(StoreReply),
+    /// Needs IO. Exactly one [`StoreEvent::Complete`] with this ticket
+    /// follows.
+    Pending(Ticket),
+}
+
+/// The storage engine of one node, driven by a single owner.
+///
+/// No call blocks on IO. An operation either finishes at once or returns a
+/// ticket, and its result arrives through [`poll`](Self::poll). An engine
+/// that completes work on other threads takes a waker when it is built and
+/// wakes it whenever `poll` would return an event after returning `None`.
+pub trait LocalStore {
+    /// What survived the last run, as verified when the store was opened.
+    fn startup(&self) -> &Startup;
+
+    /// Starts `op`. An `Err` is final: the operation did nothing and no
+    /// event follows.
+    fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started, StoreError>;
+
+    /// The next event, or `None` when there is none yet.
+    fn poll(&mut self) -> Option<StoreEvent>;
+
+    /// Runs the store's timers: buffer swaps, quiescence and block time
+    /// stamps. `registry_ms` is the latest applied registry time; the store
+    /// uses it for diagnostics only and never to expire data.
+    fn advance(&mut self, now: MonoTime, registry_ms: u64);
+}
+
+/// One request to the store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoreOp {
+    /// Starts a journal generation for this process. It must complete
+    /// before any other operation of the boot. Replies [`StoreReply::Done`].
+    BeginBoot(Incarnation),
+    /// Appends records to an open epoch. Replies [`StoreReply::Stored`]
+    /// once every record is in memory and, for the first store of an epoch
+    /// or the first after it quiesced, once its open marker is synced.
+    Append(Append),
+    /// Raises the committed offset the store keeps for a member. In memory.
+    Commit {
+        /// The member.
+        member: Member,
+        /// The committed offset. Lower values are ignored.
+        committed: Offset,
+    },
+    /// Closes admission for a member and syncs the refusal. Replies
+    /// [`StoreReply::Fenced`]. The store fences an epoch it never stored
+    /// into, and a later boot fences on behalf of the member's original
+    /// incarnation. Repeats return the persisted receipt.
+    Fence {
+        /// The member.
+        member: Member,
+        /// The registry slot the node has applied, which covers the slot
+        /// that superseded the epoch.
+        applied: Slot,
+    },
+    /// Flushes the accepted tail of a fenced member and reports it. Replies
+    /// [`StoreReply::Sealed`]. A member that is not fenced is refused.
+    Seal {
+        /// The member.
+        member: Member,
+    },
+    /// Flushes every buffered record now. Replies [`StoreReply::Done`]
+    /// after the sync.
+    Flush,
+    /// Verifies the stored bytes of a range of a decided epoch and syncs a
+    /// completion record bound to the decision. Replies
+    /// [`StoreReply::Verified`].
+    Verify {
+        /// The decided epoch.
+        key: EpochKey,
+        /// The slot that fixed its end.
+        decided_at: Slot,
+        /// The range to verify.
+        range: OffsetRange,
+    },
+    /// Reads one stretch of an epoch. Replies [`StoreReply::Page`].
+    Read(ReadOp),
+    /// Stops accepting appends while fences and seals still run.
+    Drain,
+    /// Flushes, syncs the clean marker of this boot and releases the store.
+    /// Replies [`StoreReply::Done`]. Nothing may follow it.
+    Shutdown,
+}
+
+/// Records to append for one member.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Append {
+    /// The member.
+    pub member: Member,
+    /// The registry slot the replica validated the store against. The
+    /// store records it with the open marker of the epoch, so a restart
+    /// knows how far the registry must be applied before serving.
+    pub required_slot: Slot,
+    /// The records, in offset order. The first continues the stored tail,
+    /// or repeats records already stored, in which case the store compares
+    /// them and appends only what is new.
+    pub records: Vec<Record>,
+    /// The sequencer's committed offset.
+    pub committed: Offset,
+}
+
+/// What an operation produced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoreReply {
+    /// The operation finished and has nothing to report.
+    Done,
+    /// The member holds a contiguous tail through `tail` in memory.
+    Stored {
+        /// The contiguous tail.
+        tail: Offset,
+    },
+    /// The refusal is durable.
+    Fenced(FenceReceipt),
+    /// The tail is flushed and reported.
+    Sealed(TailReport),
+    /// The range is verified and its completion record is durable.
+    Verified(RepairReceipt),
+    /// One page of a read.
+    Page(ReadPage),
+}
+
+/// Something the store reports on its own schedule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoreEvent {
+    /// A pending operation finished.
+    Complete {
+        /// The operation.
+        ticket: Ticket,
+        /// Its result.
+        result: Result<StoreReply, StoreError>,
+    },
+    /// A completed sync covers the contiguous prefix of a member.
+    Durable {
+        /// The member.
+        member: Member,
+        /// The durable offset.
+        through: Offset,
+    },
+    /// The store crossed its space reserve. While `full` it accepts no
+    /// appends.
+    Capacity {
+        /// Whether the store is full.
+        full: bool,
+    },
+    /// A flush failed. The epoch is dirty from here on and cannot become
+    /// clean again.
+    Fault {
+        /// The epoch.
+        key: EpochKey,
+        /// Its last verified durable offset.
+        last_durable: Offset,
+        /// What failed.
+        error: StoreError,
+    },
+}
+
+/// Why the store refused or failed an operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreError {
+    /// Both write buffers are occupied, or the read pool is saturated.
+    /// Retry.
+    Busy,
+    /// A reservation for writes capped during recovery was refused. The
+    /// shard pauses; this is not a timeout.
+    RecoveryStalled,
+    /// The space reserve is reached. No append is accepted until space
+    /// returns.
+    Full,
+    /// The member is fenced.
+    Fenced,
+    /// The operation names a member or boot that is not the current one.
+    Stale,
+    /// The epoch is dirty and accepts nothing further.
+    Dirty,
+    /// The operation reaches below the trim floor.
+    Trimmed {
+        /// The floor.
+        floor: Offset,
+    },
+    /// The append leaves a hole after the stored tail.
+    Hole {
+        /// The next offset the store accepts.
+        expected: Offset,
+    },
+    /// A repeated record differs from the stored one.
+    Conflict,
+    /// The operation is malformed or out of order.
+    Invalid,
+    /// The device failed.
+    Io,
+    /// Stored bytes failed verification.
+    Corrupt(OffsetRange),
+    /// The range is not held here, or not readable now.
+    Unavailable(OffsetRange),
+    /// The next record alone exceeds the byte limit of the read.
+    TooLarge {
+        /// The limit that would fit it.
+        required: u64,
+    },
+}
+
+/// One bounded read of a stretch of an epoch.
+///
+/// The caller resolves generations, gaps and the release limit and passes
+/// the exact stretch it may see. The store never invents a gap.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadOp {
+    /// The epoch.
+    pub key: EpochKey,
+    /// Scan the offsets after this one.
+    pub after: Offset,
+    /// Scan no further than this offset, inclusive.
+    pub through: Offset,
+    /// What to return.
+    pub select: Select,
+    /// Skip records stamped before this time, in milliseconds since the
+    /// Unix epoch.
+    pub start_ms: Option<u64>,
+    /// Return at most this many items.
+    pub max_items: u32,
+    /// Return at most this many bytes, counting each record by
+    /// [`Record::encoded_len`] and each message ID by
+    /// [`IdHit::encoded_len`], with no page framing. A model and an engine
+    /// given the same budget return the same page.
+    pub max_bytes: u64,
+    /// Give up when the local clock passes this reading.
+    pub deadline: MonoTime,
+}
+
+/// What a read returns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Select {
+    /// The records of one queue.
+    Queue(QueueName),
+    /// The message IDs of every queue, for rebuilding the deduplication
+    /// table.
+    Ids,
+}
+
+/// A message ID found in an epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdHit {
+    /// The offset of its record.
+    pub offset: Offset,
+    /// The queue of its record.
+    pub queue: QueueName,
+    /// The message ID.
+    pub msg_id: Bytes,
+}
+
+codec_struct!(IdHit {
+    offset,
+    queue,
+    msg_id
+});
+
+impl IdHit {
+    /// Size of the canonical encoding, the unit a read charges per hit.
+    pub fn encoded_len(&self) -> usize {
+        8 + 4 + self.queue.as_str().len() + 4 + self.msg_id.len()
+    }
+}
+
+/// The items of one page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReadItems {
+    /// Records in offset order. They own their bytes; a slow reader pins no
+    /// write buffer.
+    Records(Vec<Record>),
+    /// Message IDs in offset order.
+    Ids(Vec<IdHit>),
+}
+
+/// One page of a read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadPage {
+    /// The items found.
+    pub items: ReadItems,
+    /// Every offset through this one was either returned or proven not to
+    /// match. The scan stopped here because it reached `through` or a
+    /// limit. A match that was withheld lies after it.
+    pub scanned_through: Offset,
+}
+
+/// What a store found when it was opened.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Startup {
+    /// The incarnation of the previous run, or `None` for a new store.
+    pub last_boot: Option<Incarnation>,
+    /// Whether the previous run ended with a synced clean marker.
+    pub clean_shutdown: bool,
+    /// The highest registry slot any durable marker acted on: the slot of
+    /// each open marker and of each fence. The node applies the registry
+    /// through it before serving.
+    pub highest_slot: Slot,
+    /// Whether the store is at its space reserve. A store that opens full
+    /// emits no crossing event, so the host reads it here.
+    pub full: bool,
+    /// Every epoch with retained data or markers.
+    pub epochs: Vec<Survivor>,
+}
+
+/// The last durable marker of an epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Marker {
+    /// The epoch never opened: no store was ever acknowledged.
+    Empty,
+    /// The epoch was open. After an unclean stop its tail is uncertain.
+    Open,
+    /// The epoch was idle with everything flushed through `tail`.
+    Quiesced {
+        /// The flushed tail.
+        tail: Offset,
+    },
+    /// The epoch was sealed after a fence.
+    Sealed,
+    /// The epoch was flushed through `tail` by a clean shutdown.
+    Clean {
+        /// The flushed tail.
+        tail: Offset,
+    },
+}
+
+/// One epoch as it survived on disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Survivor {
+    /// The epoch.
+    pub key: EpochKey,
+    /// The member this store was in it, or `None` if it holds only copies.
+    pub member: Option<Member>,
+    /// Its last durable marker.
+    pub marker: Marker,
+    /// Whether the journal proves the tail holds every accepted record.
+    pub clean: bool,
+    /// Whether a fence is recorded.
+    pub fenced: bool,
+    /// The verified contiguous durable tail.
+    pub durable: Offset,
+    /// Verified durable ranges above `durable`.
+    pub beyond: Vec<OffsetRange>,
+    /// Ranges above `durable` that a synced marker proves were durable and
+    /// that no longer verify.
+    pub unavailable: Vec<OffsetRange>,
+    /// The highest commit saved for the member, capped at `durable`.
+    pub saved_commit: Offset,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{Decode, Encode};
+
+    #[test]
+    fn an_id_hit_is_charged_by_its_encoding() {
+        let hit = IdHit {
+            offset: Offset::new(42).expect("offset"),
+            queue: QueueName::new("orders").expect("valid"),
+            msg_id: Bytes::from_static(b"m1"),
+        };
+        let encoded = hit.to_bytes();
+        assert_eq!(encoded.len(), hit.encoded_len());
+        assert_eq!(IdHit::from_slice(&encoded), Ok(hit));
+    }
+}

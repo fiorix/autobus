@@ -1,0 +1,23 @@
+[package]
+name = "autobus-core"
+description = "Shared types and contracts for autobus: identifiers, positions, records, canonical encoding and the seams between components."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Reference-counted buffers: a record fans out to R replicas, retries and
+# the write buffer without copying its payload.
+bytes = "1.12"
+# CRC32C with hardware acceleration and a software fallback.
+crc32c = "0.6.9"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Independent XXH64 to check the in-tree implementation against.
+xxhash-rust = { version = "0.8", features = ["xxh64"] }

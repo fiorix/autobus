@@ -1,0 +1,15 @@
+[package]
+name = "autobus-storage"
+description = "Append-only local storage engine for autobus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+autobus-core = { path = "../autobus-core" }
+
+[lints]
+workspace = true
