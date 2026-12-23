@@ -319,4 +319,13 @@ echo "== stop"
 stop 3 TERM 0
 stop 2 TERM 0
 stop 1 TERM 0
+# A node says that it was asked to stop, and that it has. The last one
+# to go also says that it leaves no majority behind.
+for n in 1 2 3; do
+    tail -3 "$DIR/run$n.old" | grep -qx "autobus: stopping" \
+        && [ "$(tail -1 "$DIR/run$n.old")" = "autobus: stopped" ] \
+        || fail "node $n did not say how it ended: $(tail -3 "$DIR/run$n.old")"
+done
+tail -3 "$DIR/run1.old" | grep -q "without a majority of its voters" \
+    || fail "the last voter to stop did not say what that means"
 echo "e2e: ok"
