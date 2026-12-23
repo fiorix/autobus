@@ -45,6 +45,8 @@ struct Log {
     // What the node that is told of a probe's answer then proposes, as a
     // registry does that acts on the answer.
     on_probed: VecDeque<Vec<Command>>,
+    // What every node is told about leading, once a test says so.
+    leads: Option<bool>,
 }
 
 // One node's handle on the shared log.
@@ -58,6 +60,8 @@ struct Voice {
     boot: Option<Incarnation>,
     // The last slot this node was shown.
     seen: Slot,
+    // What this node was last told about leading.
+    told_leads: Option<bool>,
 }
 
 impl RegistryClient for Voice {
@@ -98,6 +102,13 @@ impl RegistryClient for Voice {
         }
         if let Some(question) = self.log.borrow_mut().probes.pop_front() {
             return Some(question);
+        }
+        let leads = self.log.borrow().leads;
+        if leads != self.told_leads {
+            self.told_leads = leads;
+            if let Some(leads) = leads {
+                return Some(RegistryEvent::Leads(leads));
+            }
         }
         if let Some((request, commands)) = self.pending.pop_front() {
             let booting = matches!(commands[..], [Command::Boot { .. }]);
@@ -217,6 +228,7 @@ impl Cluster {
                 probes: VecDeque::new(),
                 probed: Vec::new(),
                 on_probed: VecDeque::new(),
+                leads: None,
             })),
             clock: TestClock::default(),
             members: (0..3)
@@ -255,6 +267,7 @@ impl Cluster {
             process: nonce,
             boot: None,
             seen,
+            told_leads: None,
         };
         let config = Config {
             node: NodeId(node),
@@ -1411,6 +1424,67 @@ fn a_member_that_lost_its_tail_copies_it_back_and_the_epoch_recovers() {
     }
 }
 
+#[test]
+fn an_epoch_is_closed_though_no_node_leads() {
+    let mut cluster = Cluster::new();
+    let (sequencer, member, third) = others(&cluster, "orders");
+    for _ in 0..3 {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+    }
+    // No voter leads, as when one that cannot coordinate keeps the
+    // others from it.
+    cluster.log.borrow_mut().leads = Some(false);
+    cluster.settle();
+    // A member leaves in order. Three replicas need three nodes, so the
+    // shard has no epoch after this one, and nobody acts for it in the
+    // first place.
+    let mut seen = BTreeMap::new();
+    cluster.leave(member, &mut seen);
+    let before = cluster.proposed().len();
+    let since = |cluster: &Cluster, what: &str| {
+        cluster.proposed()[before..]
+            .iter()
+            .filter(|name| **name == what)
+            .count()
+    };
+    // For a while nothing moves: nobody's turn has come.
+    cluster.pass(5_000);
+    assert_eq!(cluster.proposed().len(), before, "{:?}", cluster.proposed());
+    // Then the nodes that stayed step in, one after the other as the
+    // registry's time passes without a transition. The ends of all four
+    // epochs are fixed from what the two of them hold, and the epochs
+    // that hold nothing are closed. The one with records needs its third
+    // holder, and waits for it.
+    for _ in 0..12 {
+        cluster.pass(5_000);
+    }
+    assert_eq!(since(&cluster, "Decided"), 4, "{:?}", cluster.proposed());
+    assert_eq!(since(&cluster, "Recovered"), 3, "{:?}", cluster.proposed());
+    // The member returns. The last epoch is closed, the shard is given a
+    // new one, and nothing that was acknowledged is missing on any node.
+    cluster.start(member);
+    for _ in 0..12 {
+        cluster.pass(5_000);
+    }
+    assert_eq!(since(&cluster, "Recovered"), 4, "{:?}", cluster.proposed());
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged again");
+    // A moment for the commit to reach the members that serve it.
+    cluster.pass(100);
+    for node in [sequencer, member, third] {
+        let read = cluster.read(node, "orders");
+        assert!(
+            read.starts_with(&["1:1".to_owned(), "1:2".to_owned(), "1:3".to_owned()]),
+            "node {node} reads {read:?}"
+        );
+        assert_eq!(read.len(), 4, "node {node} reads {read:?}");
+        assert!(!read.iter().any(|item| item.starts_with("gap")), "{read:?}");
+    }
+}
+
 // A small generator, so that a schedule is the same every time its seed is
 // run.
 struct Dice(u64);
@@ -1878,6 +1952,7 @@ mod hosts {
             process: nonce,
             boot: None,
             seen: cluster.view().applied,
+            told_leads: None,
         };
         let config = Config {
             node: NodeId(node),
@@ -1978,6 +2053,7 @@ mod hosts {
             probes: VecDeque::new(),
             probed: Vec::new(),
             on_probed: VecDeque::new(),
+            leads: None,
         }));
         let shared = Rc::clone(&log);
         let voice = Voice {
@@ -1989,6 +2065,7 @@ mod hosts {
             process: [1; 16],
             boot: None,
             seen,
+            told_leads: None,
         };
         let config = Config {
             node: NodeId(1),
