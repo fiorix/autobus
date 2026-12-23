@@ -17,8 +17,9 @@ use autobus_core::id::{
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
 };
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, Outcome, Phase, Proposal, RegistryView, Settings,
+    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, RegistryView, Settings,
 };
 use autobus_core::store::{LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -163,6 +164,8 @@ struct Rig {
     work: VecDeque<Work>,
     // What clients and the wire saw. It outlives every process.
     oracle: Oracle,
+    // How many losses an operator was asked to declare.
+    forced: u64,
 }
 
 enum Work {
@@ -192,6 +195,7 @@ impl Rig {
             log: Vec::new(),
             work: VecDeque::new(),
             oracle: Oracle::new(Settings::default().dedup_window_ms),
+            forced: 0,
         };
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
@@ -569,6 +573,57 @@ impl Rig {
         self.store.reopen(self.shards, true);
     }
 
+    // An operator declares one retained offset of a recovered epoch lost
+    // for good, naming this node as the holder that is gone. `pick` chooses
+    // among the offsets that qualify. Returns whether the registry took
+    // it: an epoch that recovered without loss has no proof that its
+    // sequencer stopped, and is refused.
+    fn force_loss(&mut self, pick: u64) -> bool {
+        let Some(holder) = self.process.as_ref().map(|process| process.boot) else {
+            return false;
+        };
+        let view = self.view();
+        let mut candidates = Vec::new();
+        for epoch in view.shards.iter().flat_map(|shard| shard.epochs.iter()) {
+            let Some(decision) = &epoch.decision else {
+                continue;
+            };
+            if epoch.phase != Phase::Recovered || !epoch.stopped {
+                continue;
+            }
+            for at in (1..=decision.end.get()).filter_map(Offset::new) {
+                if !decision.losses.iter().any(|loss| loss.contains(at)) {
+                    candidates.push((epoch.key, decision.version, at));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let (key, version, at) = candidates[(pick % candidates.len() as u64) as usize];
+        self.forced += 1;
+        let mut request_id = [0; 16];
+        request_id[..8].copy_from_slice(&self.forced.to_le_bytes());
+        let command = Command::ForceEnd {
+            request_id,
+            by: ClientKey([9; 32]),
+            key,
+            expect: ExpectedState {
+                phase: Phase::Recovered,
+                version: Some(version),
+            },
+            range: OffsetRange::new(at, at),
+            reviewed: None,
+            gone: vec![holder],
+            answers: Vec::new(),
+            accept_loss: true,
+            reason: "declared lost by the schedule".to_owned(),
+        };
+        let outcomes = self.apply(Some(holder), vec![command]);
+        self.settle();
+        matches!(outcomes[..], [Ok(Applied::ForceEnd { .. })])
+    }
+
     // The process dies where it stands.
     fn crash(&mut self) {
         self.process = None;
@@ -944,6 +999,8 @@ struct Coverage {
     resumed_reads: usize,
     // Messages and proposals that were in flight when a process died.
     dropped_in_flight: usize,
+    // Losses an operator declared in a recovered epoch.
+    losses_forced: usize,
 }
 
 const QUEUES: [&str; 3] = ["orders", "invoices", "audit"];
@@ -1025,10 +1082,19 @@ fn random_run(seed: u64, steps: u32, store: Disk) -> Coverage {
                 witness.trace.push("flush, quietly".to_owned());
                 rig.flush_quietly();
             }
-            73..=80 => {
+            73..=78 => {
                 let ms = 1 + rng.below(600);
                 witness.trace.push(format!("pass {ms} ms"));
                 rig.pass(ms);
+            }
+            // An operator gives up one record of history that survived.
+            79..=80 => {
+                let pick = rng.next();
+                let taken = rig.force_loss(pick);
+                witness
+                    .trace
+                    .push(format!("declare a loss, pick {pick}: taken {taken}"));
+                coverage.losses_forced += usize::from(taken);
             }
             // Long enough for a deduplication window to run out.
             81..=84 => {
@@ -1135,6 +1201,7 @@ fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
         total.gaps_read += one.gaps_read;
         total.resumed_reads += one.resumed_reads;
         total.dropped_in_flight += one.dropped_in_flight;
+        total.losses_forced += one.losses_forced;
     }
     total
 }
@@ -1150,6 +1217,7 @@ fn assert_exercised(coverage: &Coverage) {
     assert!(coverage.gaps_read > 20, "{coverage:?}");
     assert!(coverage.resumed_reads > 20, "{coverage:?}");
     assert!(coverage.dropped_in_flight > 20, "{coverage:?}");
+    assert!(coverage.losses_forced > 20, "{coverage:?}");
 }
 
 #[test]
