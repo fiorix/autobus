@@ -38,6 +38,7 @@ name = "autobus-shard"
 version = "0.1.0"
 dependencies = [
  "autobus-core",
+ "autobus-registry",
  "bytes",
 ]
 
