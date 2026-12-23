@@ -100,8 +100,8 @@ impl LocalRegistry {
     /// applies its log. An interrupted last write is discarded. Damage to
     /// anything written before it is refused.
     ///
-    /// If other voters exist, the registry can be behind what it showed
-    /// before it stopped, until a
+    /// If other voters exist or are about to, the registry can be behind
+    /// what it showed before it stopped, until a
     /// [`read_barrier`](RegistryClient::read_barrier) completes. The only
     /// voter has caught up when this returns.
     ///

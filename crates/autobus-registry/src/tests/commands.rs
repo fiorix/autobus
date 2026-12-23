@@ -905,11 +905,6 @@ fn commands_without_rules_are_refused_and_change_nothing() {
             failed: Paths::PROBE,
         },
         Command::Unsuspect { target, seq: 2 },
-        Command::Promote {
-            by: ADMIN,
-            expect: rig.view().cluster.voters.clone(),
-            nodes: vec![NodeId(2)],
-        },
     ] {
         // The rig checks that a rejection leaves no trace.
         assert_eq!(rig.run(command), Err(Rejected::Invalid));

@@ -201,9 +201,8 @@ pub(crate) fn apply(
             state.admit(*token, candidate, changes)
         }
         // The schema has these and this binary has no rules for them.
-        Command::Suspect { .. } | Command::Unsuspect { .. } | Command::Promote { .. } => {
-            Err(Rejected::Invalid)
-        }
+        Command::Suspect { .. } | Command::Unsuspect { .. } => Err(Rejected::Invalid),
+        Command::Promote { by, expect, nodes } => state.promote(slot, by, expect, nodes, changes),
     }
 }
 
@@ -276,6 +275,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
             max_dedup_window_ms: request.max_dedup_window_ms,
             settings: request.settings.clone(),
             voters: vec![FIRST_REPLICA],
+            change: None,
         },
         clock: Clock::default(),
         nodes: BTreeMap::from([(FIRST_NODE, node)]),

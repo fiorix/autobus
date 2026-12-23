@@ -622,15 +622,22 @@ struct Damage {
     installed: AtomicUsize,
     unknown: AtomicUsize,
     slots: AtomicU64,
+    grown: AtomicUsize,
 }
 
 /// Lets a cluster work under bad weather, with cuts and power failures, and
 /// has everyone agree in the end.
-fn storm(seed: u64, others: usize, snapshots: (u64, u64), damage: &Damage) {
+fn storm(seed: u64, kind: Kind, damage: &Damage) {
+    let Kind {
+        voters,
+        others,
+        snapshots,
+    } = kind;
     let mut random = Random(seed);
-    let mut network = cluster(3, others, 4, seed);
+    let mut network = cluster(voters, others, 4, seed);
     network.compact_after(snapshots.0, snapshots.1);
     let nodes = network.nodes().collect::<Vec<_>>();
+    let first = nodes[0];
     let mut history = History::default();
     let mut nonce = 0_u64;
     for _ in 0..200 {
@@ -655,6 +662,23 @@ fn storm(seed: u64, others: usize, snapshots: (u64, u64), damage: &Damage) {
             4 | 5 => {
                 let now = network.now();
                 network.registry(node).expect("running").read_barrier(now);
+            }
+            6 if voters == 1 && network.boot_of(node).is_some() => {
+                let cluster = network.view(node).cluster.clone();
+                let votes = |id: &NodeId| cluster.voters.contains(&ReplicaId(id.0 as u32));
+                let width = if cluster.voters.len() == 1 { 2 } else { 1 };
+                let command = Command::Promote {
+                    by: ADMIN,
+                    expect: cluster.voters.clone(),
+                    nodes: nodes
+                        .iter()
+                        .copied()
+                        .filter(|id| !votes(id))
+                        .take(width)
+                        .collect(),
+                };
+                let request = network.send(node, command.clone());
+                history.open.insert((node, request), command);
             }
             _ => {
                 nonce += 1;
@@ -727,9 +751,19 @@ fn storm(seed: u64, others: usize, snapshots: (u64, u64), damage: &Damage) {
         .fetch_add(history.installed, Ordering::Relaxed);
     damage.unknown.fetch_add(history.unknown, Ordering::Relaxed);
     damage.slots.fetch_add(slots, Ordering::Relaxed);
+    let grown = network.view(first).cluster.voters.len() - voters;
+    damage.grown.fetch_add(grown, Ordering::Relaxed);
 }
 
-fn storms(seeds: std::ops::Range<u64>, others: usize, snapshots: (u64, u64)) -> Damage {
+/// Where a storm begins. A single voter asks for more on the way.
+#[derive(Clone, Copy)]
+struct Kind {
+    voters: usize,
+    others: usize,
+    snapshots: (u64, u64),
+}
+
+fn storms(seeds: std::ops::Range<u64>, kind: Kind) -> Damage {
     let next = AtomicU64::new(seeds.start);
     let damage = Damage::default();
     std::thread::scope(|scope| {
@@ -740,7 +774,7 @@ fn storms(seeds: std::ops::Range<u64>, others: usize, snapshots: (u64, u64)) -> 
                     if seed >= seeds.end {
                         break;
                     }
-                    storm(seed, others, snapshots, &damage);
+                    storm(seed, kind, &damage);
                 }
             });
         }
@@ -765,12 +799,35 @@ fn assert_rough(damage: &Damage, seeds: u64, installs: usize) {
 
 #[test]
 fn nothing_that_was_decided_is_lost_or_changed_in_a_storm() {
-    assert_rough(&storms(0..40, 0, (30, 25)), 40, 0);
+    let kind = Kind {
+        voters: 3,
+        others: 0,
+        snapshots: (30, 25),
+    };
+    assert_rough(&storms(0..40, kind), 40, 0);
 }
 
 #[test]
 fn nor_with_nodes_that_do_not_vote_and_snapshots_on_the_way() {
-    assert_rough(&storms(100..140, 2, (5, 0)), 40, 40);
+    let kind = Kind {
+        voters: 3,
+        others: 2,
+        snapshots: (5, 0),
+    };
+    assert_rough(&storms(100..140, kind), 40, 40);
+}
+
+#[test]
+fn nor_while_nodes_get_a_vote() {
+    let kind = Kind {
+        voters: 1,
+        others: 4,
+        snapshots: (25, 5),
+    };
+    let damage = storms(200..240, kind);
+    assert_rough(&damage, 40, 40);
+    let grown = damage.grown.load(Ordering::Relaxed);
+    assert!(grown > 80, "{grown} nodes got a vote");
 }
 
 #[test]
