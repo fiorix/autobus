@@ -15,19 +15,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Slot};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId};
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
     Command, EpochView, Phase, RegistryView, RepairReceipt, SealAnswer, ShardView, StopEvidence,
 };
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{Reply, Request, Seal, Stop};
+use autobus_core::wire::{
+    DecisionRef, RangeCall, RangeDone, RangeReply, Reply, Request, Seal, Stop,
+};
 
 /// How long the coordinator waits for an answer before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// How long the coordinator waits for a proposal to show in the registry
 /// before it makes it again.
 const PROPOSE_AGAIN: Duration = Duration::from_secs(1);
+/// How long a holder may take to read a stretch back and check it.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the host must do for the coordinator.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,16 +46,14 @@ pub enum Output {
     },
     /// Propose `commands` to the registry as one payload.
     Propose(Vec<Command>),
-    /// Have the local store verify `range` of a decided epoch and report
-    /// the receipt with [`Coordinator::on_verified`].
-    Verify {
-        /// The decided epoch.
-        key: EpochKey,
-        /// The slot that fixed its end.
-        decided_at: Slot,
-        /// The stretch to verify.
-        range: OffsetRange,
-    },
+}
+
+// A verification asked of one holder and not answered yet.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    id: u64,
+    to: Incarnation,
+    at: MonoTime,
 }
 
 // What the coordinator has gathered for one superseded epoch.
@@ -64,16 +66,16 @@ struct Recovery {
     first_receipt_at: Option<MonoTime>,
     // The wait for clean answers has run out or was skipped.
     waited: bool,
-    // When to ask the local store to verify again after it could not.
-    verify_again_at: Option<MonoTime>,
+    // When a holder that could not verify a stretch is asked again.
+    verify_again_at: BTreeMap<(NodeId, OffsetRange), MonoTime>,
     // When the members were last asked to seal, and the old sequencer to
     // stop. Each is repeated on its own schedule.
     seal_asked_at: Option<MonoTime>,
     stop_asked_at: Option<MonoTime>,
     stop: Option<StopEvidence>,
     receipts: Vec<RepairReceipt>,
-    // Stretches the local store was asked to verify.
-    verifying: Vec<OffsetRange>,
+    // The verification asked of each holder for each stretch.
+    verifying: BTreeMap<(NodeId, OffsetRange), Asked>,
     // The last proposal: when, which command led it and on how much
     // evidence.
     proposed: Option<(MonoTime, &'static str, usize)>,
@@ -95,6 +97,8 @@ pub struct Coordinator {
     view: Arc<RegistryView>,
     leads: bool,
     recoveries: BTreeMap<EpochKey, Recovery>,
+    // Numbers this boot's calls to holders.
+    calls: u64,
 }
 
 impl Coordinator {
@@ -105,6 +109,7 @@ impl Coordinator {
             view,
             leads: false,
             recoveries: BTreeMap::new(),
+            calls: 0,
         }
     }
 
@@ -170,28 +175,43 @@ impl Coordinator {
                 sequencer,
                 attested_by,
             } => self.stopped(key, sequencer, StopEvidence::ProcessExited { attested_by }),
+            Reply::Range(reply) => {
+                let RangeReply { call, result } = *reply;
+                let Some(recovery) = self.recoveries.get_mut(&call.key) else {
+                    return;
+                };
+                // Only the answer to the call that is out counts: an
+                // earlier one was given up on, or was for another boot.
+                let asked = (call.to.node, call.range);
+                if recovery
+                    .verifying
+                    .get(&asked)
+                    .is_none_or(|out| out.id != call.id || out.to != call.to)
+                {
+                    return;
+                }
+                recovery.verifying.remove(&asked);
+                match result {
+                    // The statement of the boot that was asked, about the
+                    // epoch it was asked about.
+                    Ok(RangeDone::Verified(receipt))
+                        if receipt.key == call.key && receipt.holder == call.to =>
+                    {
+                        recovery.receipts.push(receipt);
+                    }
+                    // It could not, or it holds less. It is asked again
+                    // after a pause: it may only have been behind or
+                    // busy, and what it lacks for good needs a copy.
+                    _ => {
+                        recovery.verify_again_at.insert(asked, now + ASK_AGAIN);
+                    }
+                }
+            }
             // A peer that is behind answers once it has caught up and is
             // asked again.
             _ => return,
         }
         self.drive(now, out);
-    }
-
-    /// Takes the receipt of a verification the local store completed.
-    pub fn on_verified(&mut self, now: MonoTime, receipt: RepairReceipt, out: &mut Vec<Output>) {
-        if let Some(recovery) = self.recoveries.get_mut(&receipt.key) {
-            recovery.receipts.push(receipt);
-        }
-        self.drive(now, out);
-    }
-
-    /// Notes that the local store could not verify `range`, so it is asked
-    /// again after a pause.
-    pub fn on_verify_failed(&mut self, now: MonoTime, key: EpochKey, range: OffsetRange) {
-        if let Some(recovery) = self.recoveries.get_mut(&key) {
-            recovery.verifying.retain(|r| *r != range);
-            recovery.verify_again_at = Some(now + ASK_AGAIN);
-        }
     }
 
     /// Runs whatever is due at `now`.
@@ -205,11 +225,17 @@ impl Coordinator {
         self.recoveries
             .values()
             .flat_map(|recovery| {
+                let verifying = recovery
+                    .verifying
+                    .values()
+                    .map(|asked| asked.at + VERIFY_TIMEOUT + ASK_AGAIN)
+                    .chain(recovery.verify_again_at.values().copied())
+                    .min();
                 [
                     recovery.seal_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.stop_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.proposed.map(|(at, ..)| at + PROPOSE_AGAIN),
-                    recovery.verify_again_at,
+                    verifying,
                     recovery
                         .first_receipt_at
                         .filter(|_| !recovery.waited)
@@ -371,10 +397,11 @@ impl Coordinator {
         self.propose(now, recovery, vec![command], out);
     }
 
-    // After the end is fixed: have the uncertain stretches verified, prove
-    // the old sequencer stopped if anything was lost, and close the epoch.
+    // After the end is fixed: have every member verify the uncertain
+    // stretches, prove the old sequencer stopped if anything was lost, and
+    // close the epoch.
     fn repair(
-        &self,
+        &mut self,
         now: MonoTime,
         epoch: &EpochView,
         recovery: &mut Recovery,
@@ -389,29 +416,82 @@ impl Coordinator {
         let stop_due = recovery
             .stop_asked_at
             .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN);
-        let verify_due = recovery.verify_again_at.is_none_or(|at| now >= at);
-        if verify_due {
-            recovery.verify_again_at = None;
-        }
         let stretches = retained(epoch.repair_from(), decision.end, &decision.losses);
+        // The boot that holds each member's store now. A receipt counts
+        // only from that boot, so that is the one to ask.
+        let holders: Vec<Incarnation> = epoch
+            .replicas
+            .iter()
+            .map(|member| {
+                let boot = self.view.nodes.get(&member.node).and_then(|node| node.boot);
+                Incarnation {
+                    boot_slot: boot.unwrap_or(member.boot_slot),
+                    ..*member
+                }
+            })
+            .collect();
         // Receipts taken against another decision say nothing about this
-        // one.
+        // one, and neither does the word of a boot that is gone.
+        recovery.receipts.retain(|receipt| {
+            receipt.decided_at == decision.decided_at && holders.contains(&receipt.holder)
+        });
+        recovery.verifying.retain(|(node, stretch), asked| {
+            stretches.contains(stretch)
+                && holders
+                    .iter()
+                    .any(|holder| holder.node == *node && *holder == asked.to)
+        });
         recovery
-            .receipts
-            .retain(|receipt| receipt.decided_at == decision.decided_at);
+            .verify_again_at
+            .retain(|(_, stretch), _| stretches.contains(stretch));
         let mut covered = true;
         for stretch in &stretches {
-            let holders = holders(&recovery.receipts, stretch);
-            if holders >= epoch.replicas.len() {
-                continue;
-            }
-            covered = false;
-            if verify_due && !recovery.verifying.contains(stretch) {
-                recovery.verifying.push(*stretch);
-                out.push(Output::Verify {
-                    key: epoch.key,
-                    decided_at: decision.decided_at,
-                    range: *stretch,
+            for holder in &holders {
+                if holds(&recovery.receipts, holder.node, stretch) {
+                    continue;
+                }
+                covered = false;
+                let asked = (holder.node, *stretch);
+                // An answer may still come, and a refusal is not asked
+                // about again at once.
+                let waiting = recovery
+                    .verifying
+                    .get(&asked)
+                    .is_some_and(|out| now.saturating_since(out.at) < VERIFY_TIMEOUT + ASK_AGAIN);
+                let paused = recovery
+                    .verify_again_at
+                    .get(&asked)
+                    .is_some_and(|at| now < *at);
+                if waiting || paused {
+                    continue;
+                }
+                recovery.verify_again_at.remove(&asked);
+                self.calls += 1;
+                let id = self.calls;
+                recovery.verifying.insert(
+                    asked,
+                    Asked {
+                        id,
+                        to: *holder,
+                        at: now,
+                    },
+                );
+                out.push(Output::Send {
+                    to: holder.node,
+                    request: Request::Verify(RangeCall {
+                        id,
+                        to: *holder,
+                        key: epoch.key,
+                        // The holder must have applied what this node
+                        // goes by, the decision and its losses included.
+                        required_slot: self.view.applied,
+                        decision: Some(DecisionRef {
+                            decided_at: decision.decided_at,
+                            version: decision.version,
+                        }),
+                        range: *stretch,
+                        timeout_ms: VERIFY_TIMEOUT.as_millis() as u64,
+                    }),
                 });
             }
         }
@@ -504,16 +584,29 @@ impl Coordinator {
     }
 }
 
-// Distinct nodes whose receipts cover all of `stretch`.
-fn holders(receipts: &[RepairReceipt], stretch: &OffsetRange) -> usize {
-    let mut nodes: Vec<NodeId> = receipts
+// Whether the receipts of `node` cover all of `stretch` between them. A
+// holder may have verified a stretch in pieces, under an earlier version
+// of the decision or after a copy filled a hole.
+fn holds(receipts: &[RepairReceipt], node: NodeId, stretch: &OffsetRange) -> bool {
+    let mut ranges: Vec<OffsetRange> = receipts
         .iter()
-        .filter(|receipt| receipt.ranges.iter().any(|range| range.covers(stretch)))
-        .map(|receipt| receipt.holder.node)
+        .filter(|receipt| receipt.holder.node == node)
+        .flat_map(|receipt| receipt.ranges.iter().copied())
         .collect();
-    nodes.sort_unstable();
-    nodes.dedup();
-    nodes.len()
+    ranges.sort_unstable();
+    // Sweep the pieces in order: each must start no later than one past
+    // what is covered so far.
+    let mut next = stretch.first().get();
+    for range in ranges {
+        if range.first().get() > next {
+            break;
+        }
+        next = next.max(range.last().get().saturating_add(1));
+        if next > stretch.last().get() {
+            return true;
+        }
+    }
+    false
 }
 
 /// What a node answers when asked to stop a sequencer that an earlier boot
@@ -533,9 +626,10 @@ pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
-    use autobus_core::id::Offset;
+    use autobus_core::id::{Offset, Slot};
     use autobus_core::range::LossRange;
     use autobus_core::registry::{Decision, FenceReceipt, NodeState, NodeView, TailReport};
+    use autobus_core::wire::RangeError;
 
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, view};
@@ -605,6 +699,41 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    // The verifications asked for, in order.
+    fn verifications(out: &[Output]) -> Vec<RangeCall> {
+        out.iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    to,
+                    request: Request::Verify(call),
+                } => {
+                    assert_eq!(call.to.node, *to);
+                    Some(*call)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // The holder's answer that it holds all of what `call` asked.
+    fn verified(call: RangeCall, decided_at: u64) -> Reply {
+        Reply::Range(Box::new(RangeReply {
+            call,
+            result: Ok(RangeDone::Verified(RepairReceipt {
+                key: call.key,
+                decided_at: Slot(decided_at),
+                holder: call.to,
+                ranges: vec![call.range],
+            })),
+        }))
+    }
+
+    // The registry knows node 1 by its current boot, which is the node
+    // under test.
+    fn booted(view: Arc<RegistryView>) -> Arc<RegistryView> {
+        with_nodes(view, &[(1, node_view(true, 20))])
     }
 
     fn proposals(out: &[Output]) -> Vec<Vec<Command>> {
@@ -811,17 +940,30 @@ mod tests {
 
         // The registry fixed the end at 40 with an unknown tail lost.
         let loss = LossRange::unknown_tail(offset(41)).expect("tail");
-        let view = handoff(1, Phase::Decided, 23, decided(40, vec![loss], 38));
+        let view = booted(handoff(1, Phase::Decided, 23, decided(40, vec![loss], 38)));
         out.clear();
         coordinator.on_view(at(20), view, &mut out);
         let stretch = OffsetRange::new(offset(39), offset(40)).expect("range");
+        // The member's store is held by a later boot of its node: that
+        // boot is asked, against the decision as it stands.
+        let call = RangeCall {
+            id: 1,
+            to: me(),
+            key: key(0, 1),
+            required_slot: Slot(23),
+            decision: Some(DecisionRef {
+                decided_at: Slot(23),
+                version: 0,
+            }),
+            range: stretch,
+            timeout_ms: 10_000,
+        };
         assert_eq!(
             out,
             [
-                Output::Verify {
-                    key: key(0, 1),
-                    decided_at: Slot(23),
-                    range: stretch
+                Output::Send {
+                    to: NodeId(1),
+                    request: Request::Verify(call),
                 },
                 Output::Send {
                     to: NodeId(1),
@@ -842,7 +984,7 @@ mod tests {
             holder: me(),
             ranges: vec![stretch],
         };
-        coordinator.on_verified(at(30), receipt.clone(), &mut out);
+        coordinator.on_reply(at(30), verified(call, 23), &mut out);
         assert!(proposals(&out).is_empty());
 
         // A later boot of the sequencer's node attests the old process
@@ -900,34 +1042,88 @@ mod tests {
     #[test]
     fn a_stretch_around_a_declared_loss_is_verified_piece_by_piece() {
         let hole = LossRange::bounded(OffsetRange::new(offset(20), offset(29)).expect("range"));
-        let view = handoff(1, Phase::Decided, 23, decided(40, vec![hole], 10));
+        let view = booted(handoff(1, Phase::Decided, 23, decided(40, vec![hole], 10)));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         coordinator.set_leads(false);
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
-        let ranges: Vec<String> = out
-            .iter()
-            .filter_map(|output| match output {
-                Output::Verify { range, .. } => Some(range.to_string()),
-                _ => None,
-            })
-            .collect();
+        let calls = verifications(&out);
+        let ranges: Vec<String> = calls.iter().map(|call| call.range.to_string()).collect();
         assert_eq!(ranges, ["11:19", "30:40"]);
         // One receipt per piece is not enough for the other piece.
         out.clear();
-        let piece = |first, last| RepairReceipt {
-            key: key(0, 1),
-            decided_at: Slot(23),
-            holder: me(),
-            ranges: vec![OffsetRange::new(offset(first), offset(last)).expect("range")],
-        };
-        coordinator.on_verified(at(1), piece(11, 19), &mut out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
         assert!(proposals(&out).is_empty());
         // A receipt against another decision does not count.
-        let mut stale = piece(30, 40);
-        stale.decided_at = Slot(22);
-        coordinator.on_verified(at(2), stale, &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 22), &mut out);
         assert!(proposals(&out).is_empty());
+    }
+
+    #[test]
+    fn every_member_verifies_and_only_its_own_word_counts() {
+        // Three members, all of them still on the boot they were assigned
+        // with. The end is fixed at 40 and offsets 39 and 40 are in doubt.
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        let asked: Vec<Incarnation> = calls.iter().map(|call| call.to).collect();
+        assert_eq!(asked, old_replicas(3));
+        out.clear();
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "two of three hold it");
+        // A receipt in the third member's name, with another call's
+        // number, is not the answer to what was asked.
+        let mut forged = calls[2];
+        forged.id += 100;
+        coordinator.on_reply(at(3), verified(forged, 23), &mut out);
+        // Nor is a receipt that names another holder than the boot asked.
+        let Reply::Range(mut other) = verified(calls[2], 23) else {
+            unreachable!();
+        };
+        if let Ok(RangeDone::Verified(receipt)) = &mut other.result {
+            receipt.holder = incarnation(3, 99);
+        }
+        coordinator.on_reply(at(4), Reply::Range(other), &mut out);
+        assert!(proposals(&out).is_empty());
+        // That one was an answer, and a wrong one: the member is asked
+        // again after a pause, under a new number.
+        out.clear();
+        coordinator.on_timeout(at(504), &mut out);
+        let again = verifications(&out);
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].to, again[0].range), (calls[2].to, calls[2].range));
+        assert_ne!(again[0].id, calls[2].id);
+        out.clear();
+        coordinator.on_reply(at(505), verified(again[0], 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Recovered { receipts, .. }] = &commands[..] else {
+            panic!("expected Recovered, got {commands:?}");
+        };
+        assert_eq!(receipts.len(), 3);
+    }
+
+    #[test]
+    fn a_holder_that_verified_in_pieces_holds_the_whole() {
+        let piece = |node, first, last| RepairReceipt {
+            key: key(0, 1),
+            decided_at: Slot(23),
+            holder: incarnation(node, 4 + node),
+            ranges: vec![OffsetRange::new(offset(first), offset(last)).expect("range")],
+        };
+        let stretch = OffsetRange::new(offset(11), offset(40)).expect("range");
+        let receipts = [
+            piece(1, 21, 40),
+            piece(1, 11, 20),
+            piece(2, 11, 19),
+            piece(2, 21, 40),
+        ];
+        assert!(holds(&receipts, NodeId(1), &stretch));
+        // Offset 20 is missing from the second holder's pieces.
+        assert!(!holds(&receipts, NodeId(2), &stretch));
+        assert!(!holds(&receipts, NodeId(3), &stretch));
     }
 
     #[test]
@@ -1056,26 +1252,36 @@ mod tests {
 
     #[test]
     fn a_failed_verification_is_asked_again_after_a_pause() {
-        let view = handoff(1, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let view = booted(handoff(1, Phase::Decided, 23, decided(40, Vec::new(), 38)));
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
-        let stretch = OffsetRange::new(offset(39), offset(40)).expect("range");
-        let verify = Output::Verify {
-            key: key(0, 1),
-            decided_at: Slot(23),
-            range: stretch,
+        let [call] = verifications(&out)[..] else {
+            panic!("expected one verification, got {out:?}");
         };
-        assert_eq!(out, std::slice::from_ref(&verify));
         // The store was busy.
-        coordinator.on_verify_failed(at(5), key(0, 1), stretch);
+        let busy = Reply::Range(Box::new(RangeReply {
+            call,
+            result: Err(RangeError::Busy),
+        }));
+        coordinator.on_reply(at(5), busy, &mut out);
         assert_eq!(coordinator.next_deadline(), Some(at(505)));
         out.clear();
         coordinator.on_timeout(at(504), &mut out);
         assert!(out.is_empty());
         coordinator.on_timeout(at(505), &mut out);
-        assert_eq!(out, [verify]);
-        assert_eq!(coordinator.next_deadline(), None);
+        let [again] = verifications(&out)[..] else {
+            panic!("expected one verification, got {out:?}");
+        };
+        assert_eq!((again.to, again.range), (call.to, call.range));
+        // An answer that never comes is given up on after the time the
+        // holder was allowed, and asked for anew.
+        assert_eq!(coordinator.next_deadline(), Some(at(505 + 10_000 + 500)));
+        out.clear();
+        coordinator.on_timeout(at(11_004), &mut out);
+        assert!(out.is_empty());
+        coordinator.on_timeout(at(11_005), &mut out);
+        assert_eq!(verifications(&out).len(), 1);
     }
 
     #[test]
