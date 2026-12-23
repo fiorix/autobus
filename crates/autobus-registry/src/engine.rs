@@ -226,7 +226,9 @@ impl<F: Files> Engine<F> {
         });
         engine
             .call(|replica, now| replica.install_snapshot(now, quepaxa::Slot(applied.0), core))
-            .map_err(|_| OpenError::Corrupt("the snapshot is of another consensus group"))?;
+            .map_err(|_| {
+                OpenError::Corrupt("the snapshot belongs to another cluster or generation")
+            })?;
         engine.advance(&mut Vec::new()).map_err(Failure::refuses)?;
         Ok(engine)
     }
@@ -654,7 +656,7 @@ fn refused(_: Error) -> HaltReason {
 
 fn group(error: Error) -> OpenError {
     OpenError::Corrupt(match error {
-        Error::InvalidConfig(_) => "the log is of another consensus group",
+        Error::InvalidConfig(_) => "the registry belongs to another cluster or generation",
         _ => "a consensus record does not decode",
     })
 }
