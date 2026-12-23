@@ -1,10 +1,13 @@
 //! Tests of the state machine through encoded proposals.
 
 mod canonical;
+mod client;
 mod commands;
+mod durable;
 mod model;
 mod placement;
 mod recovery;
+mod tick;
 
 use std::sync::Arc;
 
