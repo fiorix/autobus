@@ -1,11 +1,12 @@
 //! The log under damage, failed operations and power cuts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use autobus_core::codec::Encode;
+use autobus_core::codec::{Decode, Encode, Reader};
+use autobus_core::hash::xxh64;
 use autobus_core::registry::{HaltReason, RegistryEvent, RequestId};
 
 use super::*;
@@ -23,7 +24,7 @@ enum Unsynced {
     Kept,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Inode {
     live: Vec<u8>,
     durable: Vec<u8>,
@@ -32,7 +33,17 @@ struct Inode {
     poisoned: bool,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+impl Inode {
+    fn synced(content: Vec<u8>) -> Self {
+        Self {
+            live: content.clone(),
+            durable: content,
+            poisoned: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Disk {
     inodes: Vec<Inode>,
     names: BTreeMap<&'static str, usize>,
@@ -89,11 +100,7 @@ impl Disk {
                     content
                 }
             };
-            Inode {
-                live: content.clone(),
-                durable: content,
-                poisoned: false,
-            }
+            Inode::synced(content)
         });
         let names = if names_survive {
             disk.names.clone()
@@ -521,24 +528,149 @@ fn three_records() -> (Disk, Vec<Vec<u8>>) {
 /// one was not acknowledged.
 fn three_records_two_acknowledged() -> (Disk, Vec<Vec<u8>>) {
     let payloads = payloads();
-    let snapshots = snapshots(&payloads);
+    let disk = stopped_in_the_last_slot(&payloads, 2);
+    let disk = disk.after_power_cut(Unsynced::Lost, true);
+    (disk, snapshots(&payloads)[8..].to_vec())
+}
+
+/// The disk after one of the four operations of the last append failed.
+fn stopped_in_the_last_slot(payloads: &[Vec<u8>], operation: usize) -> Disk {
     let memory = Memory::default();
     let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
-    continue_run(&mut engine, &payloads[..10]);
+    continue_run(&mut engine, &payloads[..payloads.len() - 1]);
     {
         let mut disk = memory.disk();
-        disk.fail_at = Some(disk.operations + 2);
+        disk.fail_at = Some(disk.operations + operation);
     }
-    assert_eq!(continue_run(&mut engine, &payloads), (None, true));
-    let disk = memory.disk().after_power_cut(Unsynced::Lost, true);
-    (disk, snapshots[8..].to_vec())
+    assert_eq!(continue_run(&mut engine, payloads), (None, true));
+    memory.disk().clone()
+}
+
+/// The parts that a registry directory is made of. Each is a file, or one
+/// of the two blocks of the boundary.
+#[derive(Default)]
+struct Parts(Vec<Vec<u8>>);
+
+/// The log, the snapshot and both blocks, as indexes into the parts.
+type Image = [usize; 4];
+
+impl Parts {
+    fn index(&mut self, part: &[u8]) -> usize {
+        let known = self.0.iter().position(|known| known == part);
+        known.unwrap_or_else(|| {
+            self.0.push(part.to_vec());
+            self.0.len() - 1
+        })
+    }
+
+    /// Whatever an interrupted write left counts as the same: a block that
+    /// does not verify, or bytes after the last whole record.
+    fn image(&mut self, disk: &Disk) -> Image {
+        let torn = [0; 4_096];
+        let (first, second) = disk.file("boundary").split_at(4_096);
+        let [first, second] = [first, second].map(|block| match checksum(block, 0) {
+            Some(_) => block,
+            None => &torn,
+        });
+        let log = disk.file("log");
+        let log = &log[..whole_frames(log)];
+        [log, disk.file("snapshot"), first, second].map(|part| self.index(part))
+    }
+
+    fn disk(&self, image: Image) -> Disk {
+        let [log, snapshot, first, second] = image.map(|index| self.0[index].as_slice());
+        let contents = [log.to_vec(), snapshot.to_vec(), [first, second].concat()];
+        let names = BTreeMap::from([("log", 0), ("snapshot", 1), ("boundary", 2)]);
+        Disk {
+            inodes: contents.map(Inode::synced).to_vec(),
+            durable_names: names.clone(),
+            names,
+            ..Disk::default()
+        }
+    }
+}
+
+fn pairs(a: &BTreeSet<Image>, b: &BTreeSet<Image>) -> BTreeSet<Image> {
+    let pairs = a.iter().flat_map(|a| b.iter().map(|b| (*a, *b)));
+    pairs.flat_map(|(a, b)| mixtures(a, b)).collect()
+}
+
+/// The checksum of the frame at the front of `bytes`, if it verifies.
+fn checksum(bytes: &[u8], seed: u64) -> Option<u64> {
+    let mut reader = Reader::new(bytes);
+    let len = u32::decode(&mut reader).ok()?;
+    let sum = u64::decode(&mut reader).ok()?;
+    let content = reader.take(len as usize).ok()?;
+    (len > 0 && xxh64(content, seed) == sum).then_some(sum)
+}
+
+/// Where the last frame of `log` ends that verifies like all before it.
+fn whole_frames(log: &[u8]) -> usize {
+    let mut header = Reader::new(&log[12..]);
+    u32::decode(&mut header).expect("format");
+    u64::decode(&mut header).expect("log");
+    Option::<Slot>::decode(&mut header).expect("slot");
+    let mut seed = u64::decode(&mut header).expect("chain");
+    let ends = frame_ends(log);
+    let mut whole = ends[0];
+    for end in &ends[1..] {
+        let Some(sum) = checksum(&log[whole..], seed) else {
+            break;
+        };
+        (seed, whole) = (sum, *end);
+    }
+    whole
+}
+
+/// Every distinct disk that a crash can leave while one of `disks` is
+/// opened, and those that are there afterwards.
+fn left_by_opening(disks: &BTreeSet<Disk>) -> BTreeSet<Disk> {
+    let left_by_one = |disk: &Disk| {
+        let mut left = Vec::new();
+        for fail_at in 0..=12 {
+            let memory = Memory::new(disk.clone());
+            memory.disk().fail_at = Some(fail_at);
+            assert_eq!(Engine::open(memory.clone()).is_ok(), fail_at == 12);
+            left.extend(aftermaths(&memory.disk()).into_iter().map(|(_, disk)| disk));
+        }
+        left
+    };
+    let disks: Vec<_> = disks.iter().collect();
+    let work = |disks: &[&Disk]| {
+        disks
+            .iter()
+            .flat_map(|disk| left_by_one(disk))
+            .collect::<BTreeSet<_>>()
+    };
+    std::thread::scope(|scope| {
+        let chunks = disks.chunks(disks.len().div_ceil(6));
+        let workers: Vec<_> = chunks
+            .map(|disks| scope.spawn(move || work(disks)))
+            .collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined.flat_map(|left| left.expect("opens")).collect()
+    })
+}
+
+/// Every way to take each file from one of two images, and each block of
+/// the boundary from either block of one.
+fn mixtures(a: Image, b: Image) -> impl Iterator<Item = Image> {
+    let blocks = [a[2], a[3], b[2], b[3]];
+    (0..64).map(move |choice| {
+        [
+            [a[0], b[0]][choice & 1],
+            [a[1], b[1]][choice >> 1 & 1],
+            blocks[choice >> 2 & 3],
+            blocks[choice >> 4],
+        ]
+    })
 }
 
 /// Where each frame of `log` ends.
 fn frame_ends(log: &[u8]) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut at = 0;
-    while at < log.len() {
+    while at + 4 <= log.len() {
         let len = u32::from_le_bytes(log[at..at + 4].try_into().expect("four bytes"));
         at += 12 + len as usize;
         ends.push(at);
@@ -631,7 +763,7 @@ fn damage_to_the_boundary_never_hides_a_lost_record() {
     let boundary = disk.file("boundary").to_vec();
     assert_eq!(boundary.len(), 2 * 4_096);
     // What follows a mark in its block means nothing.
-    let marks = (0..36).chain(4_096..4_132);
+    let marks = (0..44).chain(4_096..4_140);
     let mut refusals = 0;
     for index in marks {
         let mut damaged = boundary.clone();
@@ -652,6 +784,126 @@ fn damage_to_the_boundary_never_hides_a_lost_record() {
     let mut without = disk.after_restart();
     without.names.remove("boundary");
     refused(without, "no boundary");
+}
+
+#[test]
+fn a_mark_counts_only_in_its_own_block() {
+    let (disk, snapshots) = three_records();
+    let log = disk.file("log").to_vec();
+    let last = frame_ends(&log)[2];
+    let mut damaged = log.clone();
+    damaged[last + 20] ^= 1;
+    let (first, second) = disk.file("boundary").split_at(4_096);
+    for blocks in [[first, first], [second, second], [second, first]] {
+        let disk = disk.with_file("boundary", &blocks.concat());
+        refused(disk.with_file("log", &log[..last]), "a missing record");
+        refused(disk.with_file("log", &log[..last + 5]), "a cut record");
+        refused(disk.with_file("log", &damaged), "a damaged record");
+        if let Ok(engine) = Engine::open(Memory::new(disk)) {
+            assert!(engine.registry().snapshot() == snapshots[3]);
+        }
+    }
+}
+
+#[test]
+fn an_older_boundary_never_hides_whole_records() {
+    let payloads = payloads();
+    let (disk, snapshots) = three_records();
+    // The log was replaced after slot 8, and slot 11 is the last.
+    for slots in 8..11 {
+        let memory = Memory::default();
+        let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
+        continue_run(&mut engine, &payloads[..slots]);
+        let older = memory.disk().file("boundary").to_vec();
+        let disk = disk.with_file("boundary", &older);
+        if slots == 10 {
+            opens(disk, &snapshots[3], "one record behind");
+        } else {
+            refused(disk, "several records behind");
+        }
+    }
+}
+
+#[test]
+fn files_of_two_moments_open_only_as_a_crash_can_leave_them() {
+    let payloads = payloads();
+    let mut parts = Parts::default();
+    // What the directory holds around every operation after creation.
+    let mut moments = BTreeSet::new();
+    // That, and all that a crash can make of it.
+    let mut disks = BTreeSet::new();
+    for fail_at in 20..=20 + 11 * 4 + 2 * 12 {
+        let memory = Memory::default();
+        memory.disk().fail_at = Some(fail_at);
+        let mut engine = Engine::create(memory.clone(), bootstrap(1, 2)).expect("created");
+        continue_run(&mut engine, &payloads);
+        let disk = memory.disk().after_restart();
+        moments.insert(parts.image(&disk));
+        disks.extend(aftermaths(&disk).into_iter().map(|(_, disk)| disk));
+    }
+    let left = left_by_opening(&disks);
+    let possible = disks.iter().chain(&left).map(|disk| parts.image(disk));
+    let possible = possible.collect();
+    let mixed = pairs(&moments, &moments);
+    assert!(mixed.len() > 1_000);
+    for image in mixed.difference(&possible) {
+        refused(parts.disk(*image), &format!("{image:?}"));
+    }
+}
+
+#[test]
+fn files_of_two_histories_never_open_together() {
+    // Both agree on every synced mark and differ in every record after it.
+    let ours = payloads();
+    let mut theirs = ours.clone();
+    let last = theirs.last_mut().expect("payloads");
+    let mut proposal = decode_proposal(Slot(11), last).expect("canonical");
+    let Command::Boot { nonce, .. } = &mut proposal.commands[0] else {
+        panic!("the last slot is a boot");
+    };
+    *nonce = [0xee; 16];
+    *last = proposal.to_bytes();
+
+    let mut parts = Parts::default();
+    let histories = [(ours, 1), (theirs, 2)].map(|(payloads, base_seq)| {
+        // The record was synced, or a power cut can still take it.
+        let synced = stopped_in_the_last_slot(&payloads, 2);
+        let synced = synced.after_power_cut(Unsynced::Lost, true);
+        let written = stopped_in_the_last_slot(&payloads, 1).after_restart();
+        let once = left_by_opening(&BTreeSet::from([synced, written]));
+        let twice = left_by_opening(&once);
+        // A rejected command takes a slot as well.
+        let command = Command::Tick {
+            base_seq,
+            delta_ms: 1,
+        };
+        let after = Proposal {
+            version: 1,
+            from: None,
+            commands: vec![command],
+        };
+        let mut longer = payloads.clone();
+        longer.push(after.to_bytes());
+        let continued = once.iter().map(|disk| {
+            let memory = Memory::new(disk.clone());
+            let mut engine = Engine::open(memory.clone()).expect("opens");
+            assert_eq!(continue_run(&mut engine, &longer), (Some(12), false));
+            memory.disk().after_restart()
+        });
+        let continued: Vec<_> = continued.collect();
+        let disks = once.iter().chain(&twice).chain(&continued);
+        disks.map(|disk| parts.image(disk)).collect::<BTreeSet<_>>()
+    });
+    let [ours, theirs] = &histories;
+    let mut mixed = pairs(ours, theirs);
+    for images in [ours, theirs] {
+        let own: BTreeSet<_> = images.iter().flatten().collect();
+        mixed.retain(|image| !image.iter().all(|part| own.contains(part)));
+    }
+    assert!(mixed.len() > 100);
+    for image in mixed {
+        refused(parts.disk(image), &format!("{image:?}"));
+    }
 }
 
 #[test]
@@ -697,6 +949,16 @@ fn a_damaged_or_mismatched_snapshot_is_refused() {
         let next = memory.disk().file("snapshot").to_vec();
         refused(disk.with_file("snapshot", &next), what);
     }
+
+    // The first log is whole, but its successor was already announced.
+    let memory = Memory::default();
+    memory.disk().fail_at = Some(16);
+    assert!(Engine::create(memory.clone(), bootstrap(1, 2)).is_err());
+    let created = memory.disk().after_restart();
+    let mut without = created.clone();
+    without.names.remove("snapshot");
+    refused(without, "no first snapshot");
+    Engine::open(Memory::new(created)).expect("only interrupted");
 
     // The new boundary is in place, so the new snapshot has to be.
     let memory = Memory::new(disk.after_restart());

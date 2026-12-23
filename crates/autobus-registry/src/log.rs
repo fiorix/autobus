@@ -15,11 +15,20 @@
 //! the registry refuses to open. Beyond it there is at most one record that
 //! nobody was told about, and an incomplete one is discarded.
 //!
-//! The boundary file holds two marks in separate blocks. Each write
-//! replaces the older one, so an interrupted write leaves the other. A mark
-//! is written only after the record it covers is synced. A mark that does
-//! not verify is therefore an interrupted write only if a complete record
-//! follows the other mark, and damage in any other case.
+//! The boundary file holds the two newest marks in separate blocks. Each
+//! write replaces the older one, so an interrupted write leaves the other.
+//! Marks are numbered across logs, the number decides the block, and both
+//! have to be marks that this log leads to. So a mark in another place or
+//! from another time does not count.
+//!
+//! A mark is written only after the record it covers is synced. A mark that
+//! does not verify is therefore an interrupted write only if a complete
+//! record follows the other mark, and damage in any other case.
+//!
+//! What cannot be told apart is damage that leaves exactly what a crash at
+//! an earlier slot could have left. It takes two faults at least: a mark that
+//! went back to one its block held before, and a log that is cut or damaged
+//! right after that slot.
 
 use std::{fmt, io};
 
@@ -111,16 +120,35 @@ struct Header {
     log: u64,
     /// The slot of the snapshot this log continues.
     after: Option<Slot>,
-    /// The checksum that seeds the first record.
+    /// The checksum of the last record in the snapshot. It seeds the first
+    /// one here.
     chain: u64,
+    /// The newest mark of the log that this one replaces. The snapshot can
+    /// cover one record more.
+    previous: Option<Mark>,
 }
 
 codec_struct!(Header {
     format,
     log,
     after,
-    chain
+    chain,
+    previous
 });
+
+impl Header {
+    /// The frame that starts the log, and the mark behind it.
+    fn start(&self) -> io::Result<(Vec<u8>, Mark)> {
+        let (bytes, _) = frame(&self.to_bytes(), 0)?;
+        let mark = Mark {
+            number: self.previous.map_or(0, |mark| mark.number.wrapping_add(1)),
+            log: self.log,
+            end: bytes.len() as u64,
+            chain: self.chain,
+        };
+        Ok((bytes, mark))
+    }
+}
 
 /// Precedes the state in the snapshot file. The state has no other limit on
 /// its size than this length.
@@ -137,6 +165,8 @@ codec_struct!(SnapshotHeader { log, len, sum });
 /// A synced prefix of one log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Mark {
+    /// One more than that of the mark before, also across logs.
+    number: u64,
     log: u64,
     /// Where the prefix ends, in bytes.
     end: u64,
@@ -144,7 +174,29 @@ struct Mark {
     chain: u64,
 }
 
-codec_struct!(Mark { log, end, chain });
+codec_struct!(Mark {
+    number,
+    log,
+    end,
+    chain
+});
+
+impl Mark {
+    /// The mark behind one more record, which took `len` bytes.
+    fn next(self, len: usize, chain: u64) -> Self {
+        Self {
+            number: self.number.wrapping_add(1),
+            end: self.end + len as u64,
+            chain,
+            ..self
+        }
+    }
+
+    /// Which block of the boundary holds it.
+    fn block(&self) -> usize {
+        usize::from(self.number % 2 == 1)
+    }
+}
 
 /// What a registry directory holds.
 pub(crate) struct Contents {
@@ -156,9 +208,11 @@ pub(crate) struct Contents {
 
 pub(crate) struct Log<F> {
     files: F,
+    /// The newest mark of the log in place.
     mark: Mark,
-    /// Which of the two blocks holds `mark`.
-    block: usize,
+    /// The checksum of the last record the state covers. Right after
+    /// opening, that can be one the mark does not cover.
+    chain: u64,
     records: u64,
     /// Records after which the log counts as long.
     pub max_records: u64,
@@ -176,24 +230,21 @@ impl<F: Files> Log<F> {
             log: 1,
             after: None,
             chain: 0,
+            previous: None,
         };
-        let (mut bytes, _) = frame(&header.to_bytes(), 0)?;
+        let (mut bytes, start) = header.start()?;
         let (record, chain) = frame(first, header.chain)?;
+        let mark = start.next(record.len(), chain);
         bytes.extend(record);
-        let mark = Mark {
-            log: header.log,
-            end: bytes.len() as u64,
-            chain,
-        };
         let mut log = Self {
             files,
             mark,
-            block: 0,
+            chain,
             records: 0,
             max_records: COMPACT_RECORDS,
         };
         // The log comes last: a boundary alone is no registry.
-        log.start_boundary(mark, mark)?;
+        log.replace_boundary(start, mark)?;
         log.replace(LOG_TMP, LOG, &[&bytes])?;
         Ok(log)
     }
@@ -216,6 +267,17 @@ impl<F: Files> Log<F> {
             .read(BOUNDARY)?
             .ok_or(OpenError::Corrupt("the log boundary is missing"))?;
         let marks = [0, 1].map(|block| read_mark(&boundary, block));
+        let misplaced =
+            |(block, mark): (usize, &Option<Mark>)| mark.is_some_and(|mark| mark.block() != block);
+        if marks.iter().enumerate().any(misplaced) {
+            return Err(OpenError::Corrupt("a boundary mark is out of its place"));
+        }
+        let (older, newest) = match marks {
+            [Some(a), Some(b)] if a.number > b.number => (Some(b), a),
+            [a, Some(b)] => (a, b),
+            [Some(a), None] => (None, a),
+            [None, None] => return Err(OpenError::Corrupt("the log boundary does not verify")),
+        };
 
         let (header, _, body) =
             first_frame(&log, 0).ok_or(OpenError::Corrupt("the log header does not verify"))?;
@@ -224,31 +286,56 @@ impl<F: Files> Log<F> {
         if header.format != FORMAT {
             return Err(OpenError::Corrupt("the log format is unknown"));
         }
-        // A new boundary is written before the log it names, so there is
-        // always a mark for the log that is in place.
-        let (block, mark) = marks
-            .iter()
-            .enumerate()
-            .filter_map(|(block, mark)| Some((block, (*mark)?)))
-            .filter(|(_, mark)| mark.log == header.log)
-            .max_by_key(|(_, mark)| mark.end)
-            .ok_or(OpenError::Corrupt("the boundary is for another log"))?;
+        // A new boundary is written before the log it names. In between, the
+        // mark of the log in place is the older one.
+        let (mark, replacement) = if newest.log == header.log {
+            (newest, None)
+        } else {
+            let mark = older.filter(|mark| mark.log == header.log);
+            let mark = mark.ok_or(OpenError::Corrupt("the boundary is for another log"))?;
+            (mark, Some(newest))
+        };
 
-        let (records, chain) = read_records(&log, log.len() - body.len(), &header, mark, &marks)?;
-        let newest = marks.iter().flatten().map(|mark| mark.log).max();
+        let Covered {
+            mut records,
+            before,
+            rest,
+        } = read_covered(body, &header, mark)?;
+        if older.is_some_and(|older| older != mark && Some(older) != before) {
+            return Err(OpenError::Corrupt("the boundary marks do not fit the log"));
+        }
+        let next = match first_frame(rest, mark.chain) {
+            Some((record, chain, [])) => {
+                records.push(record.to_vec());
+                Some(mark.next(rest.len(), chain))
+            }
+            None if older.is_some() && rest.len() <= FRAME_HEADER + MAX_RECORD => None,
+            // Nothing is appended before the boundary covers the last
+            // record, and no mark is written before its record is complete.
+            _ => return Err(OpenError::Corrupt("the log does not match its boundary")),
+        };
+
+        let mut chain = next.unwrap_or(mark).chain;
         let snapshot = match snapshot {
-            None if header.after.is_none() && newest == Some(header.log) => None,
+            None if header.previous.is_none() && replacement.is_none() => None,
             None => return Err(OpenError::Corrupt("the snapshot is missing")),
             Some(file) => {
                 let (of, state) = read_snapshot(file)
                     .ok_or(OpenError::Corrupt("the snapshot does not verify"))?;
-                let current = of == header && newest == Some(header.log);
-                // The log was about to be replaced. If its newest mark was
-                // written and never synced, a power cut can have taken the
-                // mark back, but not the synced record it covered.
-                let next = Some(of.log) == header.log.checked_add(1)
-                    && (of.chain == mark.chain || of.chain == chain);
-                if !(current || next) {
+                let fits = if of == header {
+                    replacement.is_none()
+                } else {
+                    // The log was about to be replaced. What was read then
+                    // was not all synced: a power cut can have taken back
+                    // either the last mark or the record after it.
+                    chain = of.chain;
+                    let (_, start) = of.start()?;
+                    let previous = of.previous;
+                    previous.is_some_and(|previous| previous == mark || Some(previous) == next)
+                        && next.is_none_or(|next| next.chain == of.chain)
+                        && replacement.is_none_or(|replacement| replacement == start)
+                };
+                if !fits {
                     return Err(OpenError::Corrupt(
                         "the snapshot does not belong to the log",
                     ));
@@ -264,7 +351,7 @@ impl<F: Files> Log<F> {
         let log = Self {
             files,
             mark,
-            block,
+            chain,
             records: 0,
             max_records: COMPACT_RECORDS,
         };
@@ -275,13 +362,12 @@ impl<F: Files> Log<F> {
     /// an error the record may or may not be there, and nothing more can be
     /// appended safely.
     pub fn append(&mut self, record: &[u8]) -> io::Result<()> {
-        let (bytes, chain) = frame(record, self.mark.chain)?;
+        let (bytes, chain) = frame(record, self.chain)?;
         self.files.append(LOG, &bytes)?;
         self.files.sync(LOG)?;
-        self.mark.end += bytes.len() as u64;
-        self.mark.chain = chain;
-        self.block = 1 - self.block;
-        let at = (self.block * MARK_BLOCK) as u64;
+        self.mark = self.mark.next(bytes.len(), chain);
+        self.chain = chain;
+        let at = (self.mark.block() * MARK_BLOCK) as u64;
         self.files.write_at(BOUNDARY, at, &mark_block(self.mark)?)?;
         self.files.sync(BOUNDARY)?;
         self.records += 1;
@@ -301,7 +387,8 @@ impl<F: Files> Log<F> {
             format: FORMAT,
             log: log.ok_or_else(|| io::Error::other("no log number is left"))?,
             after: Some(slot),
-            chain: self.mark.chain,
+            chain: self.chain,
+            previous: Some(self.mark),
         };
         let covering = SnapshotHeader {
             log: header,
@@ -311,22 +398,18 @@ impl<F: Files> Log<F> {
         let (covering, _) = frame(&covering.to_bytes(), 0)?;
         self.replace(SNAPSHOT_TMP, SNAPSHOT, &[&covering, snapshot])?;
 
-        let (bytes, _) = frame(&header.to_bytes(), 0)?;
-        let mark = Mark {
-            log: header.log,
-            end: bytes.len() as u64,
-            chain: header.chain,
-        };
+        let (bytes, mark) = header.start()?;
         // Until the log is replaced, the old one needs its mark.
-        self.start_boundary(mark, self.mark)?;
+        self.replace_boundary(self.mark, mark)?;
         self.replace(LOG_TMP, LOG, &[&bytes])?;
         self.mark = mark;
-        self.block = 0;
         self.records = 0;
         Ok(())
     }
 
-    fn start_boundary(&mut self, first: Mark, second: Mark) -> io::Result<()> {
+    /// Starts a boundary with two marks, of which `b` follows `a`.
+    fn replace_boundary(&mut self, a: Mark, b: Mark) -> io::Result<()> {
+        let [first, second] = if a.block() == 0 { [a, b] } else { [b, a] };
         let blocks = [mark_block(first)?, mark_block(second)?];
         self.replace(BOUNDARY_TMP, BOUNDARY, &[&blocks[0], &blocks[1]])
     }
@@ -344,40 +427,42 @@ impl<F: Files> Log<F> {
     }
 }
 
-/// The records of `log` from byte `start` on and the checksum of the last.
-/// Everything `mark` covers has to verify.
-fn read_records(
-    log: &[u8],
-    start: usize,
+/// What a mark covers.
+struct Covered<'a> {
+    records: Vec<Vec<u8>>,
+    /// The mark before.
+    before: Option<Mark>,
+    /// The bytes that follow.
+    rest: &'a [u8],
+}
+
+/// Reads the log of `header` up to `mark`. Everything there has to verify
+/// and to lead to exactly this mark.
+fn read_covered<'a>(
+    mut body: &'a [u8],
     header: &Header,
     mark: Mark,
-    marks: &[Option<Mark>],
-) -> Result<(Vec<Vec<u8>>, u64), OpenError> {
-    let damaged = OpenError::Corrupt("a synced log record does not verify");
-    let end = usize::try_from(mark.end).unwrap_or(usize::MAX);
-    let Some(mut rest) = log.get(start..end) else {
-        return Err(OpenError::Corrupt("a synced log record is missing"));
-    };
+) -> Result<Covered<'a>, OpenError> {
     let mut records = Vec::new();
-    let mut chain = header.chain;
-    while !rest.is_empty() {
-        let Some((record, sum, after)) = first_frame(rest, chain) else {
-            return Err(damaged);
-        };
+    let mut before = header.previous;
+    let (_, mut at) = header.start()?;
+    while at.end < mark.end {
+        let (record, chain, rest) = first_frame(body, at.chain).ok_or(OpenError::Corrupt(
+            "a synced log record is missing or does not verify",
+        ))?;
         records.push(record.to_vec());
-        (chain, rest) = (sum, after);
+        before = Some(at);
+        at = at.next(body.len() - rest.len(), chain);
+        body = rest;
     }
-    if chain != mark.chain {
-        return Err(damaged);
+    if at != mark {
+        return Err(OpenError::Corrupt("the log does not lead to its boundary"));
     }
-    let beyond = &log[end..];
-    if let Some((record, sum, [])) = first_frame(beyond, chain) {
-        records.push(record.to_vec());
-        chain = sum;
-    } else if marks.contains(&None) || beyond.len() > FRAME_HEADER + MAX_RECORD {
-        return Err(OpenError::Corrupt("the log does not match its boundary"));
-    }
-    Ok((records, chain))
+    Ok(Covered {
+        records,
+        before,
+        rest: body,
+    })
 }
 
 /// A frame with `record`: its length as `u32`, its XXH64 under `seed`, and
@@ -415,6 +500,7 @@ fn mark_block(mark: Mark) -> io::Result<Vec<u8>> {
     Ok(block)
 }
 
+/// The mark in `block`, if it verifies.
 fn read_mark(boundary: &[u8], block: usize) -> Option<Mark> {
     let bytes = boundary.get(block * MARK_BLOCK..)?;
     let (mark, _, _) = first_frame(bytes, 0)?;
@@ -447,6 +533,7 @@ mod tests {
             log: 2,
             after: Some(Slot(1)),
             chain: 3,
+            previous: None,
         };
         let file = |len: u64, state: &[u8]| {
             let covering = SnapshotHeader {
