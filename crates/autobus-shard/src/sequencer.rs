@@ -28,8 +28,11 @@ const LAG_RETRY: Duration = Duration::from_millis(50);
 /// How long the sequencer waits before it repeats a store that a member
 /// could not reserve space for. The shard is paused, not failing.
 const STALLED_RETRY: Duration = Duration::from_millis(500);
-/// How long after the last store a commit is sent on its own.
+/// How long after a commit advances it is sent on its own, unless a store
+/// carried it first.
 const COMMIT_IDLE: Duration = Duration::from_millis(20);
+/// Retries of one message ID that may wait on the append in flight.
+const MAX_JOINED: usize = 64;
 
 /// Identifies one publish to its caller.
 pub type Token = u64;
@@ -89,14 +92,15 @@ pub enum Output {
     },
 }
 
-/// Whether the sequencer may admit publishes that carry a message ID.
+/// What the sequencer knows of message IDs from before its epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdReadiness {
-    /// The table holds every ID that could still be inside its window.
+    /// Nothing came before: the table is complete as it stands.
     Ready,
-    /// History could not be examined in full. IDs are admitted once the
-    /// local clock reaches this reading, a full window after recovery.
-    WaitUntil(MonoTime),
+    /// Earlier epochs may hold IDs still inside their window. Until they
+    /// are loaded with [`Sequencer::load_ids`], publishes with a message ID
+    /// wait a full window from the moment every earlier epoch is recovered.
+    Incomplete,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,14 +131,20 @@ enum IdState {
 struct IdEntry {
     position: Position,
     state: IdState,
+    // The window of the epoch that appended it. A later epoch with a
+    // shorter window does not shorten it.
+    window: Duration,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct MemberState {
     // Highest contiguous tail the member reported.
     tail: Offset,
-    // Highest offset sent to the member.
+    // Highest offset ever sent to the member.
     sent: Offset,
+    // Send again from after this offset: the member answered that it did
+    // not take what was sent.
+    resend_from: Option<Offset>,
     // Highest commit sent to the member.
     commit_sent: Offset,
     durable: Option<Offset>,
@@ -144,8 +154,17 @@ struct MemberState {
     lag_since: Option<MonoTime>,
     // When to repeat a store after a lag reply.
     retry_at: Option<MonoTime>,
+    // The member could not reserve space for a capped write.
+    stalled: bool,
     // The member said it will not store for this epoch.
     refused: bool,
+}
+
+impl MemberState {
+    fn clear_failure_timers(&mut self) {
+        self.awaiting_since = None;
+        self.lag_since = None;
+    }
 }
 
 /// The sequencer of one epoch.
@@ -167,13 +186,21 @@ pub struct Sequencer {
     admitted_bytes: u64,
     last_timestamp_ms: u64,
     ids: BTreeMap<(QueueName, Bytes), IdEntry>,
-    id_readiness: IdReadiness,
+    // Whether the table holds every ID of earlier epochs that could still
+    // be inside its window.
+    ids_complete: bool,
+    // When this sequencer first saw every earlier epoch recovered. The wait
+    // for an incomplete table starts here, not when the sequencer started:
+    // a record recovery accepts later would otherwise escape it.
+    recovered_at: Option<MonoTime>,
     // The registry hold currently honoured, by the slot that started it,
     // and when it ends on the local clock.
     id_hold: Option<(Slot, MonoTime)>,
-    // The slot members must have applied before they store.
+    // The slot members must have applied before they store: the highest
+    // registry state any admission so far relied on.
     required_slot: Slot,
-    last_store_at: Option<MonoTime>,
+    // When to send the commit on its own.
+    commit_due: Option<MonoTime>,
     reseat_at: Option<MonoTime>,
 }
 
@@ -212,10 +239,11 @@ impl Sequencer {
             admitted_bytes: 0,
             last_timestamp_ms: 0,
             ids: BTreeMap::new(),
-            id_readiness,
+            ids_complete: id_readiness == IdReadiness::Ready,
+            recovered_at: None,
             id_hold: None,
             required_slot: epoch.created,
-            last_store_at: None,
+            commit_due: None,
             reseat_at: None,
         };
         let mut out = Vec::new();
@@ -243,21 +271,50 @@ impl Sequencer {
         self.admitted_bytes
     }
 
-    /// Loads message IDs recovered from earlier epochs and marks the table
-    /// complete. Their windows restart now: when each was committed is not
-    /// known, and a longer wait is always safe.
+    /// Loads the message IDs that survive in earlier epochs, in history
+    /// order, each with the window of the epoch that appended it, and marks
+    /// the table complete.
+    ///
+    /// A later position of the same ID replaces an earlier one. Entries of
+    /// this epoch are kept. The windows restart now: when each record was
+    /// committed is not known, and a longer wait is always safe.
+    ///
+    /// Returns `false` and loads nothing if an earlier epoch is not
+    /// recovered yet, or if the IDs do not fit the table. The sequencer
+    /// then keeps waiting out a full window instead.
     pub fn load_ids(
         &mut self,
-        ids: impl IntoIterator<Item = (QueueName, Bytes, Position)>,
+        ids: impl IntoIterator<Item = (QueueName, Bytes, Position, u64)>,
         now: MonoTime,
-    ) {
-        for (queue, msg_id, position) in ids {
-            self.ids.entry((queue, msg_id)).or_insert(IdEntry {
-                position,
-                state: IdState::Committed { at: now },
-            });
+    ) -> bool {
+        if self.recovered_at.is_none() {
+            return false;
         }
-        self.id_readiness = IdReadiness::Ready;
+        let mut loaded: BTreeMap<(QueueName, Bytes), IdEntry> = BTreeMap::new();
+        for (queue, msg_id, position, window_ms) in ids {
+            loaded.insert(
+                (queue, msg_id),
+                IdEntry {
+                    position,
+                    state: IdState::Committed { at: now },
+                    window: Duration::from_millis(window_ms),
+                },
+            );
+        }
+        let new = loaded
+            .keys()
+            .filter(|key| !self.ids.contains_key(*key))
+            .count();
+        if self.ids.len() + new > self.limits.max_ids {
+            return false;
+        }
+        for (key, entry) in loaded {
+            // What this epoch appended or has in flight is newer than
+            // anything history holds.
+            self.ids.entry(key).or_insert(entry);
+        }
+        self.ids_complete = true;
+        true
     }
 
     /// Adopts a newer applied registry state.
@@ -278,6 +335,9 @@ impl Sequencer {
         }
         if let Some(gate) = shard.store_gate {
             self.required_slot = self.required_slot.max(gate);
+        }
+        if self.recovered_at.is_none() && shard.unresolved().next().is_none() {
+            self.recovered_at = Some(now);
         }
         // A hold is measured on the local clock from the moment it is
         // applied here. A registry tick could carry time from before it.
@@ -303,6 +363,30 @@ impl Sequencer {
             Ok(()) => {}
             Err(result) => out.push(Output::Ack { token, result }),
         }
+    }
+
+    // Whether publishes with a message ID may be admitted now.
+    fn ids_ready(&self, now: MonoTime) -> bool {
+        let Some(recovered_at) = self.recovered_at else {
+            return false;
+        };
+        if self.id_hold.is_some_and(|(_, until)| now < until) {
+            return false;
+        }
+        if self.ids_complete {
+            return true;
+        }
+        // Earlier epochs may have had a longer window than this one.
+        let longest = self
+            .view
+            .shard(self.key.shard)
+            .into_iter()
+            .flat_map(|shard| shard.epochs.iter())
+            .map(|epoch| epoch.dedup_window_ms)
+            .max()
+            .map_or(self.dedup_window, Duration::from_millis)
+            .max(self.dedup_window);
+        now.saturating_since(recovered_at) >= longest
     }
 
     // `Err` carries an immediate outcome: a refusal, or the position of an
@@ -339,13 +423,7 @@ impl Sequencer {
             return Err(Err(PublishError::RecoveryInProgress));
         }
         if let Some(msg_id) = &publish.msg_id {
-            let ready = shard.unresolved().next().is_none()
-                && self.id_hold.is_none_or(|(_, until)| now >= until)
-                && match self.id_readiness {
-                    IdReadiness::Ready => true,
-                    IdReadiness::WaitUntil(until) => now >= until,
-                };
-            if !ready {
+            if !self.ids_ready(now) {
                 return Err(Err(PublishError::IdNotReady));
             }
             let id_key = (publish.queue.clone(), msg_id.clone());
@@ -354,16 +432,21 @@ impl Sequencer {
                     // The retry joins the append in flight and learns its
                     // outcome with it.
                     let position = entry.position;
-                    let Some(record) = self.pending_at(position.offset()) else {
-                        return Err(Err(PublishError::UnknownOutcome));
+                    return match self.pending_at(position.offset()) {
+                        Some(record) if record.tokens.len() < MAX_JOINED => {
+                            record.tokens.push(token);
+                            Ok(())
+                        }
+                        // The append is in flight and this retry cannot
+                        // wait on it: its outcome is not known here.
+                        _ => Err(Err(PublishError::UnknownOutcome)),
                     };
-                    record.tokens.push(token);
-                    return Ok(());
                 }
                 Some(IdEntry {
                     position,
                     state: IdState::Committed { at },
-                }) if now.saturating_since(*at) < self.dedup_window => {
+                    window,
+                }) if now.saturating_since(*at) < *window => {
                     return Err(Ok(PublishAck {
                         shard: self.key.shard,
                         position: *position,
@@ -376,6 +459,11 @@ impl Sequencer {
             if self.ids.len() >= self.limits.max_ids {
                 return Err(Err(PublishError::CapacityExhausted));
             }
+        }
+        // A member that could not reserve space pauses the whole shard: no
+        // position is issued past a blocked store.
+        if self.progress.iter().any(|progress| progress.stalled) {
+            return Err(Err(PublishError::WriteCapReached));
         }
         let Some(offset) = self.next_offset() else {
             // The epoch is out of offsets. A new one is needed and nobody
@@ -416,6 +504,10 @@ impl Sequencer {
                 return Err(Err(PublishError::WriteCapReached));
             }
         }
+        // The admission relied on this view: an open gate, and perhaps a
+        // lifted budget or hold. A member must have applied as much before
+        // it stores the record.
+        self.required_slot = self.required_slot.max(view.applied);
         self.last_timestamp_ms = timestamp_ms;
         self.pending_bytes += bytes;
         self.admitted_bytes += bytes;
@@ -425,6 +517,7 @@ impl Sequencer {
                 IdEntry {
                     position,
                     state: IdState::Pending,
+                    window: self.dedup_window,
                 },
             );
         }
@@ -485,53 +578,75 @@ impl Sequencer {
                 }
                 progress.tail = tail;
                 progress.lag_since = None;
-                progress.retry_at = None;
-                progress.awaiting_since = (progress.tail < progress.sent).then_some(now);
+                progress.stalled = false;
+                if progress.resend_from.is_some_and(|from| tail > from) {
+                    progress.resend_from = Some(tail);
+                }
+                if tail >= progress.sent {
+                    // Nothing is outstanding: no retry or timeout is owed.
+                    progress.resend_from = None;
+                    progress.retry_at = None;
+                    progress.awaiting_since = None;
+                } else if progress.awaiting_since.is_some() {
+                    progress.awaiting_since = Some(now);
+                }
                 self.advance_commit(now, out);
             }
             StoreAnswer::Lag(lag) => {
+                let active = self.state == State::Active;
                 let progress = &mut self.progress[index];
-                // Rewind so the retry carries everything unanswered.
-                progress.sent = progress.tail;
+                // A late answer to a store the member has since taken.
+                if progress.tail >= progress.sent {
+                    return;
+                }
+                progress.resend_from = Some(progress.tail);
                 progress.awaiting_since = None;
                 let delay = match lag {
                     // A paused shard is not a failing member: this spends
                     // no budget and asks for no reseat.
-                    Lag::RecoveryStalled => STALLED_RETRY,
+                    Lag::RecoveryStalled => {
+                        progress.stalled = true;
+                        progress.lag_since = None;
+                        STALLED_RETRY
+                    }
                     Lag::Behind { .. } | Lag::Busy => {
-                        progress.lag_since.get_or_insert(now);
+                        if active && !progress.stalled {
+                            progress.lag_since.get_or_insert(now);
+                        }
                         LAG_RETRY
                     }
                 };
                 progress.retry_at = Some(now + delay);
             }
             StoreAnswer::Refused(Refusal::Hole { expected }) => {
-                // The member lost track of where it was. Resend from what
-                // it expects, if those records are still held here.
                 let floor = Offset::new(expected.get().saturating_sub(1)).unwrap_or(Offset::ZERO);
-                if floor >= self.committed {
-                    let progress = &mut self.progress[index];
-                    progress.sent = floor;
-                    progress.tail = progress.tail.min(floor);
-                    self.send_from(now, index, out);
-                } else {
-                    self.refused(now, index, out);
+                let progress = &mut self.progress[index];
+                // A late answer: the member has since reported more than
+                // it says it lacks.
+                if floor < progress.tail || progress.tail >= progress.sent {
+                    return;
                 }
+                // The member lost track of where it was. Resend from what
+                // it expects.
+                progress.resend_from = Some(floor);
+                progress.retry_at = None;
+                self.send_from(now, index, out);
             }
             // Someone sealed the epoch: it is superseded and a reseat would
             // be rejected.
             StoreAnswer::Refused(Refusal::Fenced) => {
-                self.progress[index].refused = true;
+                let progress = &mut self.progress[index];
+                progress.refused = true;
+                progress.retry_at = None;
+                progress.clear_failure_timers();
                 self.close();
             }
-            StoreAnswer::Refused(_) => self.refused(now, index, out),
+            StoreAnswer::Refused(_) => {
+                self.progress[index].refused = true;
+                let node = self.members[index].replica.node;
+                self.request_reseat(now, vec![node], out);
+            }
         }
-    }
-
-    fn refused(&mut self, now: MonoTime, index: usize, out: &mut Vec<Output>) {
-        self.progress[index].refused = true;
-        let node = self.members[index].replica.node;
-        self.request_reseat(now, vec![node], out);
     }
 
     /// Handles a request to stop for good, which arrived from `from`.
@@ -551,6 +666,15 @@ impl Sequencer {
                     applied: self.view.applied,
                 },
             });
+            return;
+        }
+        // Only a superseded sequencer is stopped. One that still runs the
+        // current epoch does not freeze on a peer's word.
+        let superseded = self
+            .view
+            .epoch(self.key)
+            .is_none_or(|epoch| epoch.superseded.is_some());
+        if !superseded {
             return;
         }
         self.freeze(out);
@@ -591,11 +715,8 @@ impl Sequencer {
         if !failed.is_empty() || self.reseat_at.is_some_and(|at| now >= at) {
             self.request_reseat(now, failed, out);
         }
-        if self
-            .last_store_at
-            .is_some_and(|at| now.saturating_since(at) >= COMMIT_IDLE)
-        {
-            self.last_store_at = None;
+        if self.commit_due.is_some_and(|at| now >= at) {
+            self.commit_due = None;
             for index in 0..self.members.len() {
                 let progress = &mut self.progress[index];
                 if progress.commit_sent < self.committed && !progress.refused {
@@ -627,11 +748,10 @@ impl Sequencer {
                 progress.retry_at,
             ]
         });
-        let commit = self
-            .last_store_at
-            .filter(|_| self.progress.iter().any(|p| p.commit_sent < self.committed))
-            .map(|at| at + COMMIT_IDLE);
-        per_member.chain([commit, self.reseat_at]).flatten().min()
+        per_member
+            .chain([self.commit_due, self.reseat_at])
+            .flatten()
+            .min()
     }
 
     fn next_offset(&self) -> Option<Offset> {
@@ -643,13 +763,21 @@ impl Sequencer {
         self.pending.get_mut(usize::try_from(index).ok()?)
     }
 
-    // Sends member `index` every record it has not been sent yet.
+    // Sends member `index` every record it has not been sent yet, or again
+    // from where it said it stands.
     fn send_from(&mut self, now: MonoTime, index: usize, out: &mut Vec<Output>) {
+        let active = self.state == State::Active;
+        let committed = self.committed;
         let progress = &mut self.progress[index];
         if progress.refused || progress.retry_at.is_some() {
             return;
         }
-        let skip = (progress.sent.get() - self.committed.get().min(progress.sent.get())) as usize;
+        let after = progress
+            .resend_from
+            .take()
+            .unwrap_or(progress.sent)
+            .max(committed);
+        let skip = (after.get() - committed.get()) as usize;
         let records: Vec<Record> = self
             .pending
             .iter()
@@ -659,19 +787,31 @@ impl Sequencer {
         let Some(last) = records.last() else {
             return;
         };
-        progress.sent = last.position().offset();
-        progress.commit_sent = self.committed;
-        progress.awaiting_since.get_or_insert(now);
-        self.last_store_at = Some(now);
+        progress.sent = progress.sent.max(last.position().offset());
+        progress.commit_sent = committed;
+        // A superseded sequencer cannot ask for a reseat, so it keeps no
+        // failure timers.
+        if active {
+            progress.awaiting_since.get_or_insert(now);
+        }
         out.push(Output::Send {
             to: self.members[index].replica.node,
             request: Request::Store(Store {
                 member: self.members[index],
                 required_slot: self.required_slot,
-                committed: self.committed,
+                committed,
                 records,
             }),
         });
+        // The store carried the commit. If every member now has it, no
+        // commit of its own is owed.
+        if self
+            .progress
+            .iter()
+            .all(|progress| progress.refused || progress.commit_sent >= committed)
+        {
+            self.commit_due = None;
+        }
     }
 
     fn advance_commit(&mut self, now: MonoTime, out: &mut Vec<Output>) {
@@ -681,6 +821,7 @@ impl Sequencer {
             .map(|progress| progress.tail)
             .min()
             .unwrap_or(Offset::ZERO);
+        let before = self.committed;
         while self.committed < committed {
             let Some(done) = self.pending.pop_front() else {
                 break;
@@ -707,23 +848,38 @@ impl Sequencer {
                 });
             }
         }
+        // Members learn the commit from the next store, or from a commit
+        // of its own if no store follows soon.
+        if self.committed > before {
+            self.commit_due.get_or_insert(now + COMMIT_IDLE);
+        }
     }
 
     fn expire_ids(&mut self, now: MonoTime) {
         if self.ids.len() < self.limits.max_ids {
             return;
         }
-        let window = self.dedup_window;
         self.ids.retain(|_, entry| match entry.state {
             IdState::Pending => true,
-            IdState::Committed { at } => now.saturating_since(at) < window,
+            IdState::Committed { at } => now.saturating_since(at) < entry.window,
         });
     }
 
-    // Stops issuing positions. Records already sent can still commit.
+    // Stops issuing positions. Records already sent can still commit, but
+    // no member is timed out any more: there is nothing left to ask for.
     fn close(&mut self) {
         if self.state == State::Active {
             self.state = State::Closed;
+        }
+        let superseded = self
+            .view
+            .epoch(self.key)
+            .is_none_or(|epoch| epoch.superseded.is_some());
+        if superseded {
+            self.reseat_at = None;
+            for progress in &mut self.progress {
+                progress.clear_failure_timers();
+            }
         }
     }
 
@@ -735,6 +891,7 @@ impl Sequencer {
         }
         self.state = State::Stopped;
         self.reseat_at = None;
+        self.commit_due = None;
         for pending in self.pending.drain(..) {
             for token in pending.tokens {
                 out.push(Output::Ack {
@@ -752,13 +909,12 @@ impl Sequencer {
     // request is repeated while this epoch stays current, since its fate
     // may never be reported back.
     fn request_reseat(&mut self, now: MonoTime, timed_out: Vec<NodeId>, out: &mut Vec<Output>) {
+        self.close();
         let superseded = self
             .view
             .epoch(self.key)
             .is_none_or(|epoch| epoch.superseded.is_some());
-        self.close();
         if superseded {
-            self.reseat_at = None;
             return;
         }
         let mut timed_out = timed_out;
@@ -770,9 +926,8 @@ impl Sequencer {
             // fire again.
             if timed_out.contains(&member.replica.node) {
                 progress.refused = true;
-                progress.awaiting_since = None;
-                progress.lag_since = None;
                 progress.retry_at = None;
+                progress.clear_failure_timers();
             }
         }
         timed_out.sort_unstable();
@@ -900,8 +1055,10 @@ mod tests {
             .collect()
     }
 
-    fn answer(
+    // A member of `epoch` answers a store.
+    fn answer_in(
         seq: &mut Sequencer,
+        epoch: u32,
         now: MonoTime,
         node: u64,
         answer: StoreAnswer,
@@ -912,7 +1069,7 @@ mod tests {
             now,
             Reply::Store {
                 member: Member {
-                    key: key(0, 1),
+                    key: key(0, epoch),
                     sequencer: me(),
                     replica,
                 },
@@ -921,6 +1078,16 @@ mod tests {
             },
             out,
         );
+    }
+
+    fn answer(
+        seq: &mut Sequencer,
+        now: MonoTime,
+        node: u64,
+        answer: StoreAnswer,
+        out: &mut Vec<Output>,
+    ) {
+        answer_in(seq, 1, now, node, answer, out);
     }
 
     fn stored(seq: &mut Sequencer, now: MonoTime, node: u64, tail: u64, out: &mut Vec<Output>) {
@@ -976,7 +1143,8 @@ mod tests {
             panic!("expected a store");
         };
         assert_eq!(store.records[0].timestamp_ms(), WALL);
-        assert_eq!(store.required_slot, Slot(8));
+        // The view the admission relied on was applied through slot 10.
+        assert_eq!(store.required_slot, Slot(10));
     }
 
     #[test]
@@ -1202,7 +1370,7 @@ mod tests {
     #[test]
     fn an_incomplete_id_table_waits_out_a_window_and_a_loaded_one_does_not() {
         let view = successor_view(Phase::Recovered, 13, |_| {});
-        let mut seq = successor(Arc::clone(&view), IdReadiness::WaitUntil(at(120_000)));
+        let mut seq = successor(Arc::clone(&view), IdReadiness::Incomplete);
         let mut out = Vec::new();
         seq.publish(
             at(119_999),
@@ -1224,9 +1392,13 @@ mod tests {
 
         // A table rebuilt from the earlier epoch answers a retry of an ID
         // that recovery kept, with its original position.
-        let mut seq = successor(view, IdReadiness::WaitUntil(at(120_000)));
+        let mut seq = successor(view, IdReadiness::Incomplete);
         let kept = Position::new(generation(), key(0, 1).epoch, offset(3)).expect("position");
-        seq.load_ids([(queue("orders"), Bytes::from_static(b"m1"), kept)], at(10));
+        let loaded = seq.load_ids(
+            [(queue("orders"), Bytes::from_static(b"m1"), kept, 120_000)],
+            at(10),
+        );
+        assert!(loaded);
         out.clear();
         seq.publish(at(11), WALL, 3, message("orders", Some("m1")), &mut out);
         let Output::Ack {
@@ -1583,10 +1755,10 @@ mod tests {
             stored(&mut seq, at(1), node, 1, &mut out);
         }
         out.clear();
-        assert_eq!(seq.next_deadline(), Some(at(20)));
-        seq.on_timeout(at(19), &mut out);
-        assert!(out.is_empty());
+        assert_eq!(seq.next_deadline(), Some(at(21)));
         seq.on_timeout(at(20), &mut out);
+        assert!(out.is_empty());
+        seq.on_timeout(at(21), &mut out);
         let commits: Vec<(u64, u64)> = out
             .iter()
             .filter_map(|output| match output {
@@ -1619,5 +1791,359 @@ mod tests {
         stored(&mut seq, at(1), 1, 2, &mut out);
         seq.publish(at(2), WALL, 4, message("orders", None), &mut out);
         assert_eq!(stores(&out), [(1, vec![3], 2)]);
+    }
+
+    // Epoch 2 with its own window, open after a recovered epoch 1.
+    fn short_window_successor() -> Sequencer {
+        let mut old = epoch_view(1, incarnation(3, 7), &replicas(1), 8, Phase::Recovered);
+        old.decision = Some(Decision {
+            decided_at: Slot(12),
+            version: 0,
+            end: offset(9),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: 0,
+        });
+        let mut new = epoch_view(2, me(), &replicas(1), 9, Phase::Open);
+        new.dedup_window_ms = 10_000;
+        successor(view(13, vec![old, new]), IdReadiness::Incomplete)
+    }
+
+    #[test]
+    fn a_loaded_id_keeps_its_own_window_and_its_latest_position() {
+        let mut seq = short_window_successor();
+        let position =
+            |at: u64| Position::new(generation(), key(0, 1).epoch, offset(at)).expect("position");
+        // The same ID survives twice in history; the later append is the
+        // one a retry must be told about.
+        let loaded = seq.load_ids(
+            [
+                (
+                    queue("orders"),
+                    Bytes::from_static(b"x"),
+                    position(3),
+                    120_000,
+                ),
+                (
+                    queue("orders"),
+                    Bytes::from_static(b"x"),
+                    position(8),
+                    120_000,
+                ),
+            ],
+            at(0),
+        );
+        assert!(loaded);
+        // The new epoch's window is 10 s. The ID came from one of 120 s.
+        let mut out = Vec::new();
+        seq.publish(at(11_000), WALL, 1, message("orders", Some("x")), &mut out);
+        let Output::Ack {
+            result: Ok(ack), ..
+        } = &out[0]
+        else {
+            panic!("expected a duplicate, got {out:?}");
+        };
+        assert!(ack.duplicate);
+        assert_eq!(ack.position, position(8));
+        // An ID appended here expires on this epoch's own window.
+        out.clear();
+        seq.publish(at(11_000), WALL, 2, message("orders", Some("y")), &mut out);
+        let stored = StoreAnswer::Stored { tail: offset(1) };
+        answer_in(&mut seq, 2, at(11_001), 1, stored, &mut out);
+        assert_eq!(seq.committed(), offset(1));
+        out.clear();
+        seq.publish(at(21_001), WALL, 3, message("orders", Some("y")), &mut out);
+        assert_eq!(stores(&out), [(1, vec![2], 1)]);
+    }
+
+    #[test]
+    fn ids_that_do_not_fit_are_not_loaded_and_the_wait_stays() {
+        let mut old = epoch_view(1, incarnation(3, 7), &replicas(1), 8, Phase::Recovered);
+        old.decision = Some(Decision {
+            decided_at: Slot(12),
+            version: 0,
+            end: offset(9),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: 0,
+        });
+        let view = view(
+            13,
+            vec![old, epoch_view(2, me(), &replicas(1), 9, Phase::Open)],
+        );
+        let epoch = view.epoch(key(0, 2)).expect("epoch").clone();
+        let limits = Limits {
+            max_ids: 2,
+            ..Limits::default()
+        };
+        let mut seq = Sequencer::new(&epoch, me(), view, limits, IdReadiness::Incomplete, at(0));
+        let position =
+            |at: u64| Position::new(generation(), key(0, 1).epoch, offset(at)).expect("position");
+        let ids = (1..=3).map(|n| {
+            (
+                queue("orders"),
+                Bytes::from(format!("id{n}")),
+                position(n),
+                120_000,
+            )
+        });
+        assert!(!seq.load_ids(ids, at(0)));
+        let mut out = Vec::new();
+        seq.publish(at(1), WALL, 1, message("orders", Some("id1")), &mut out);
+        assert_eq!(acks(&out), [(1, Err(PublishError::IdNotReady))]);
+    }
+
+    #[test]
+    fn the_wait_for_an_incomplete_table_starts_when_the_last_epoch_recovers() {
+        // The successor starts while its predecessor is only decided.
+        let mut seq = successor(
+            successor_view(Phase::Decided, 12, |_| {}),
+            IdReadiness::Incomplete,
+        );
+        let mut out = Vec::new();
+        // Nothing may be loaded before recovery either.
+        assert!(!seq.load_ids([], at(1)));
+        // Recovery completes three minutes later and may have accepted a
+        // record whose ID is not in the table.
+        seq.on_view(
+            at(180_000),
+            successor_view(Phase::Recovered, 13, |_| {}),
+            &mut out,
+        );
+        seq.publish(at(181_000), WALL, 1, message("orders", Some("x")), &mut out);
+        seq.publish(at(299_999), WALL, 2, message("orders", Some("x")), &mut out);
+        assert_eq!(
+            acks(&out),
+            [
+                (1, Err(PublishError::IdNotReady)),
+                (2, Err(PublishError::IdNotReady)),
+            ]
+        );
+        out.clear();
+        seq.publish(at(300_000), WALL, 3, message("orders", Some("x")), &mut out);
+        assert_eq!(stores(&out), [(1, vec![1], 0)]);
+    }
+
+    fn required_slots(out: &[Output]) -> Vec<u64> {
+        out.iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    request: Request::Store(store),
+                    ..
+                } => Some(store.required_slot.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_store_requires_every_slot_its_admission_relied_on() {
+        let mut seq = successor(
+            successor_view(Phase::Decided, 12, |_| {}),
+            IdReadiness::Ready,
+        );
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        assert_eq!(required_slots(&out), [12]);
+        // Recovery at slot 13 lifts the hold on message IDs. A record
+        // admitted on that must not be stored by a member still at 12.
+        out.clear();
+        seq.on_view(
+            at(1),
+            successor_view(Phase::Recovered, 13, |_| {}),
+            &mut out,
+        );
+        seq.publish(at(2), WALL, 2, message("orders", Some("m")), &mut out);
+        assert_eq!(required_slots(&out), [13]);
+        // A resend carries the high-water mark too.
+        out.clear();
+        answer_in(&mut seq, 2, at(3), 1, StoreAnswer::Lag(Lag::Busy), &mut out);
+        seq.on_timeout(at(53), &mut out);
+        assert_eq!(stores(&out), [(1, vec![1, 2], 0)]);
+        assert_eq!(required_slots(&out), [13]);
+    }
+
+    #[test]
+    fn a_stalled_member_pauses_the_shard_and_spends_no_lag_budget() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        stored(&mut seq, at(1), 1, 1, &mut out);
+        stored(&mut seq, at(1), 2, 1, &mut out);
+        // Member 3 is busy first, then cannot reserve space.
+        answer(&mut seq, at(1), 3, StoreAnswer::Lag(Lag::Busy), &mut out);
+        seq.on_timeout(at(51), &mut out);
+        answer(
+            &mut seq,
+            at(52),
+            3,
+            StoreAnswer::Lag(Lag::RecoveryStalled),
+            &mut out,
+        );
+        // No position is issued past the blocked store.
+        out.clear();
+        seq.publish(at(60), WALL, 2, message("orders", None), &mut out);
+        assert_eq!(acks(&out), [(2, Err(PublishError::WriteCapReached))]);
+        // The stall outlasts the lag budget without a reseat.
+        for ms in (552..30_000).step_by(500) {
+            seq.on_timeout(at(ms), &mut out);
+            answer(
+                &mut seq,
+                at(ms + 1),
+                3,
+                StoreAnswer::Lag(Lag::RecoveryStalled),
+                &mut out,
+            );
+        }
+        assert!(reseats(&out).is_empty());
+        assert!(seq.is_active());
+        // Space returns: the record commits and publishes resume.
+        out.clear();
+        stored(&mut seq, at(30_100), 3, 1, &mut out);
+        assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+        out.clear();
+        seq.publish(at(30_101), WALL, 3, message("orders", None), &mut out);
+        assert_eq!(stores(&out).len(), 3);
+    }
+
+    #[test]
+    fn a_late_lag_or_hole_reply_for_records_since_stored_is_ignored() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        for token in 1..=3 {
+            seq.publish(at(0), WALL, token, message("orders", None), &mut out);
+        }
+        // The member was syncing its open marker and answered busy to the
+        // second store. The refill succeeds.
+        answer(&mut seq, at(1), 1, StoreAnswer::Lag(Lag::Busy), &mut out);
+        out.clear();
+        seq.on_timeout(at(51), &mut out);
+        assert_eq!(stores(&out), [(1, vec![1, 2, 3], 0)]);
+        stored(&mut seq, at(52), 1, 3, &mut out);
+        assert_eq!(seq.committed(), offset(3));
+        // The busy reply to the third store arrives only now, and so does
+        // a hole reported for it.
+        out.clear();
+        answer(&mut seq, at(53), 1, StoreAnswer::Lag(Lag::Busy), &mut out);
+        answer(
+            &mut seq,
+            at(53),
+            1,
+            StoreAnswer::Refused(Refusal::Hole {
+                expected: offset(2),
+            }),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        // Only the trailing commit is owed: no retry, no lag budget.
+        assert_eq!(seq.next_deadline(), Some(at(72)));
+        seq.on_timeout(at(60_000), &mut out);
+        assert!(reseats(&out).is_empty());
+        assert!(seq.is_active());
+    }
+
+    #[test]
+    fn a_superseded_sequencer_keeps_no_timer_it_cannot_act_on() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        answer(&mut seq, at(1), 2, StoreAnswer::Lag(Lag::Busy), &mut out);
+        let closing = view(
+            11,
+            vec![epoch_view(1, me(), &replicas(3), 8, Phase::Closing)],
+        );
+        seq.on_view(at(2), closing, &mut out);
+        // The retry of the lagging member is still owed; nothing else is.
+        assert_eq!(seq.next_deadline(), Some(at(51)));
+        out.clear();
+        seq.on_timeout(at(51), &mut out);
+        assert_eq!(stores(&out), [(2, vec![1], 0)]);
+        assert_eq!(seq.next_deadline(), None);
+        seq.on_timeout(at(60_000), &mut out);
+        assert!(reseats(&out).is_empty());
+        // A fence reply leaves nothing armed either.
+        let mut seq = sequencer(3);
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        answer(
+            &mut seq,
+            at(1),
+            2,
+            StoreAnswer::Refused(Refusal::Fenced),
+            &mut out,
+        );
+        let closing = view(
+            11,
+            vec![epoch_view(1, me(), &replicas(3), 8, Phase::Closing)],
+        );
+        seq.on_view(at(2), closing, &mut out);
+        assert_eq!(seq.next_deadline(), None);
+    }
+
+    #[test]
+    fn every_commit_advance_reaches_an_idle_member() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        seq.publish(at(0), WALL, 2, message("orders", None), &mut out);
+        stored(&mut seq, at(10), 1, 1, &mut out);
+        out.clear();
+        seq.on_timeout(at(30), &mut out);
+        let commits = |out: &[Output]| -> Vec<u64> {
+            out.iter()
+                .filter_map(|output| match output {
+                    Output::Send {
+                        request: Request::Commit(commit),
+                        ..
+                    } => Some(commit.committed.get()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(commits(&out), [1]);
+        // The second record is stored after that commit went out.
+        out.clear();
+        stored(&mut seq, at(31), 1, 2, &mut out);
+        assert_eq!(seq.next_deadline(), Some(at(51)));
+        seq.on_timeout(at(51), &mut out);
+        assert_eq!(commits(&out), [2]);
+        assert_eq!(seq.next_deadline(), None);
+    }
+
+    #[test]
+    fn retries_of_one_message_id_wait_on_it_only_up_to_a_bound() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        for token in 0..=MAX_JOINED as u64 {
+            seq.publish(at(0), WALL, token, message("orders", Some("m")), &mut out);
+        }
+        // The append is in flight, so the retry that cannot wait on it
+        // does not know its outcome.
+        assert_eq!(
+            acks(&out),
+            [(MAX_JOINED as u64, Err(PublishError::UnknownOutcome))]
+        );
+        out.clear();
+        stored(&mut seq, at(1), 1, 1, &mut out);
+        assert_eq!(acks(&out).len(), MAX_JOINED);
+    }
+
+    #[test]
+    fn a_stop_is_obeyed_only_once_the_epoch_is_superseded() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        out.clear();
+        // The sequencer has applied the slot named, and still runs the
+        // current epoch.
+        let stop = Stop {
+            key: key(0, 1),
+            sequencer: me(),
+            required_slot: Slot(10),
+        };
+        seq.on_stop(NodeId(9), stop, &mut out);
+        assert!(out.is_empty());
+        assert!(seq.is_active());
+        stored(&mut seq, at(1), 1, 1, &mut out);
+        assert_eq!(acks(&out), [(1, Ok((1, false)))]);
     }
 }
