@@ -115,7 +115,8 @@ impl Replica {
             }),
             // Capacity and faults concern the host and the sequencer's
             // next store, which the store itself will refuse.
-            StoreEvent::Capacity { .. } | StoreEvent::Fault { .. } => {}
+            // The host acts on these: it pauses admission, or stops.
+            StoreEvent::Capacity { .. } | StoreEvent::Fault { .. } | StoreEvent::Halted => {}
         }
     }
 
