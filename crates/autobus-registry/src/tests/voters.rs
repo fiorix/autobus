@@ -446,16 +446,25 @@ fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     let mut network = cluster(3, 2, 4, 5);
     network.boot_all();
     let (second, third) = (NodeId(2), NodeId(3));
+    let silence = |network: &mut Cluster| {
+        for other in [2, 3, 4, 5].map(NodeId) {
+            network.cut(FIRST, other);
+        }
+    };
     // Nobody hears the first voter, so that the second one leads.
-    for other in [2, 3, 4, 5].map(NodeId) {
-        network.cut(FIRST, other);
-    }
+    silence(&mut network);
     for _ in 0..20 {
         let command = network.tick(second);
         network.submit(second, command).expect("applies");
         network.pass(SECOND);
     }
-    hold_change(&mut network, 1_000 * LONG);
+    // It has to be up in the last state that it sees. One that is down
+    // leaves the lead to the others.
+    network.heal();
+    let up = |network: &mut Cluster| network.view(FIRST).nodes[&FIRST].up;
+    assert!(network.wait(LONG, up));
+    silence(&mut network);
+    hold_change(&mut network, &[1, 2, 3], 1_000 * LONG);
     // The leader sends out the request by itself. What the third voter
     // hands to it is known by reference, and the first voter hears that it
     // is decided and never what it is.
@@ -472,17 +481,24 @@ fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     (network, requested, missing)
 }
 
-fn hold_change(network: &mut Cluster, time: Duration) {
+fn hold_change(network: &mut Cluster, voters: &[u64], time: Duration) {
     let until = network.now() + time;
-    for voter in [1, 2, 3].map(NodeId) {
+    for voter in voters.iter().copied().map(NodeId) {
         network.hold_change(voter, until);
     }
 }
 
-/// Lets the first voter hear the others and lead again. It still shows the
-/// change as one that nobody has made.
-fn first_returns(network: &mut Cluster, requested: Slot, missing: Slot) {
+/// Lets the first voter hear the others and lead again, while `cuts` stay.
+/// It still shows the change as one that nobody has made.
+fn first_returns(
+    network: &mut Cluster,
+    (requested, missing): (Slot, Slot),
+    cuts: &[(NodeId, NodeId)],
+) {
     network.heal();
+    for (from, to) in cuts {
+        network.cut(*from, *to);
+    }
     network.pass(10 * SECOND);
     let recorded = VoterChange {
         requested,
@@ -490,19 +506,22 @@ fn first_returns(network: &mut Cluster, requested: Slot, missing: Slot) {
         effective: None,
     };
     assert_eq!(network.state(FIRST).applied(), Some(Slot(missing.0 - 1)));
-    assert_eq!(network.view(FIRST).cluster.change, Some(recorded));
+    let view = network.view(FIRST);
+    assert_eq!(view.cluster.change, Some(recorded));
+    assert!(view.nodes[&FIRST].up);
 }
 
 #[test]
 fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
     let (mut network, requested, missing) = requested_without_the_first();
     let third = NodeId(3);
-    hold_change(&mut network, Duration::ZERO);
+    hold_change(&mut network, &[2, 3], Duration::ZERO);
     settle(&mut network, third);
     let voters = ids(&[1, 2, 3, 4, 5]);
     assert_eq!(change(&mut network, third, &[5]), voters);
 
-    first_returns(&mut network, requested, missing);
+    first_returns(&mut network, (requested, missing), &[]);
+    hold_change(&mut network, &[1], Duration::ZERO);
     for _ in 0..3 {
         for node in [2, 3, 4, 5].map(NodeId) {
             let command = network.tick(node);
@@ -523,31 +542,49 @@ fn a_voter_that_cannot_apply_what_it_knows_changes_no_voters() {
 fn a_voter_that_cannot_apply_what_it_knows_adds_no_node_that_went_down() {
     let (mut network, requested, missing) = requested_without_the_first();
     let (third, fourth) = (NodeId(3), NodeId(4));
-    let boot_slot = network.boot_of(fourth).expect("booted");
-    let incarnation = Incarnation {
-        generation: GENERATION,
-        node: fourth,
-        boot_slot,
-    };
-    let down = network.submit(fourth, Command::Down { incarnation });
-    down.expect("its own word");
+    let cuts = [(fourth, NodeId(2)), (fourth, third)];
+    for (from, to) in cuts {
+        network.cut(from, to);
+    }
+    let down = |network: &mut Cluster| !network.view(third).nodes[&fourth].up;
+    assert!(network.wait(LONG, down));
 
     // For the first voter the node is up, and it hears from it.
-    first_returns(&mut network, requested, missing);
+    first_returns(&mut network, (requested, missing), &cuts);
     assert!(network.view(FIRST).nodes[&fourth].up);
-    assert!(!network.view(third).nodes[&fourth].up);
-    hold_change(&mut network, Duration::ZERO);
+    hold_change(&mut network, &[1, 2, 3], Duration::ZERO);
     for _ in 0..3 {
         for node in [2, 3, 5].map(NodeId) {
             let command = network.tick(node);
             network.send(node, command);
         }
         network.pass(SECOND);
+        assert!(down(&mut network));
         let cluster = network.view(third).cluster.clone();
         assert_eq!(cluster.voters, ids(&[1, 2, 3]));
         let change = cluster.change.as_ref().expect("recorded");
         assert_eq!(change.effective, None);
     }
+}
+
+#[test]
+fn a_change_waits_for_a_node_that_is_up_and_behind() {
+    let mut network = cluster(3, 2, 4, 13);
+    network.boot_all();
+    let fourth = NodeId(4);
+    network.lose_if(move |to, _, _, bytes| to == fourth && has_mark(bytes));
+    // It takes a slot, whatever comes of it.
+    let large = network.submit(FIRST, marked(10_000));
+    large.expect_err("nothing takes this much");
+    let requested = network.submit(FIRST, promote(&[1, 2, 3], &[4]));
+    requested.expect("recorded");
+    network.pass(LONG);
+    let view = network.view(FIRST);
+    assert!(view.nodes[&fourth].up);
+    assert_eq!(view.cluster.change.as_ref().expect("open").effective, None);
+    network.lose_if(|_, _, _, _| false);
+    let decided = decided_change(&mut network, FIRST);
+    assert!(decided.effective.is_some());
 }
 
 /// The change that `node` shows as decided, once it does.
@@ -851,7 +888,7 @@ fn a_new_voter_comes_back_from_any_failed_operation() {
 }
 
 /// The only voter of a cluster in which two more nodes run.
-fn lone_voter() -> (Memory, Rig) {
+pub(super) fn lone_voter() -> (Memory, Rig) {
     let memory = Memory::default();
     let mut engine = create(&memory, bootstrap(1, 2)).expect("created");
     let mut rig = Rig::cold(bootstrap(1, 2), Vec::new());
@@ -882,13 +919,13 @@ fn lone_voter() -> (Memory, Rig) {
 }
 
 /// The engine of the only voter, in the midst of nodes that are well.
-struct Lone {
+pub(super) struct Lone {
     engine: Engine<Memory>,
-    sent: Sent,
+    pub sent: Sent,
 }
 
 impl Lone {
-    fn open(memory: Memory, seed: u8) -> Result<Self, OpenError> {
+    pub fn open(memory: Memory, seed: u8) -> Result<Self, OpenError> {
         let sent = Sent::default();
         let seat = Seat {
             outbox: Box::new(sent.clone()),
@@ -943,13 +980,13 @@ impl Lone {
     }
 
     /// Takes a turn in which no time passes.
-    fn go_on(&mut self) -> Result<(), HaltReason> {
+    pub fn go_on(&mut self) -> Result<(), HaltReason> {
         let now = self.engine.now();
         self.engine.run(now, &mut Vec::new())
     }
 
     /// Lets time pass. Returns whether the disk is still good.
-    fn pass(&mut self, time: Duration) -> bool {
+    pub fn pass(&mut self, time: Duration) -> bool {
         let end = self.engine.now() + time;
         for _ in 0..10_000 {
             self.answer();

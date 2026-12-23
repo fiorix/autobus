@@ -100,3 +100,16 @@ fn every_difference_is_told_once() {
     digests.report(NodeId(3), &theirs);
     assert_eq!(digests.news(&own, NodeId(3)).len(), 2);
 }
+
+#[test]
+fn no_more_digests_are_looked_at_than_a_node_keeps() {
+    let voter = NodeId(2);
+    let own = [digest(5_119, 0)];
+    let mut theirs: Vec<_> = (1..=4).map(|n| digest(n * 1_024 - 1, 0)).collect();
+    theirs.push(digest(5_119, 1));
+    let mut digests = Digests::default();
+    digests.report(voter, &theirs);
+    assert_eq!(digests.news(&own, voter), []);
+    digests.report(voter, &theirs[1..]);
+    assert_eq!(digests.news(&own, voter), [(own[0], theirs[4])]);
+}

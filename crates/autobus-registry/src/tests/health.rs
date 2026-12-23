@@ -1,13 +1,17 @@
 //! Nodes that fall silent in a running cluster, and what the others make of
 //! it.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use autobus_core::id::Paths;
+use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryEvent};
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{Health, RegistryMessage};
 
 use super::cluster::{Cluster, LONG, cluster};
+use super::voters::{Lone, lone_voter};
 use super::*;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -337,4 +341,129 @@ fn a_node_that_differs_from_most_voters_stops_and_otherwise_goes_on() {
     assert_eq!(differences(&mut network, 1), (vec![], None));
     let command = network.tick(FIRST);
     network.submit(FIRST, command).expect("two voters go on");
+}
+
+#[test]
+fn a_node_is_answered_only_when_it_speaks_for_itself() {
+    let (memory, rig) = lone_voter();
+    let mut engine = Lone::open(memory, 2).expect("opens");
+    assert!(engine.pass(SECOND / 2));
+    let third = rig.incarnation(3);
+    let earlier = Incarnation {
+        boot_slot: Slot(third.boot_slot.0 - 1),
+        ..third
+    };
+    let origin = Origin {
+        peer: PeerId {
+            node: third.node,
+            boot: Some(third.boot_slot),
+        },
+        class: LinkClass::Control,
+        dialed: false,
+        link: 0,
+    };
+    for (from, expected) in [
+        (third, &["heartbeat 77", "probe 77"][..]),
+        (rig.incarnation(2), &[]),
+        (earlier, &[]),
+    ] {
+        engine.sent.clear();
+        for message in [RegistryMessage::Heartbeat, RegistryMessage::Probe] {
+            let health = Health {
+                from,
+                round: 77,
+                applied: Slot(0),
+                digests: Vec::new(),
+            };
+            let now = engine.now();
+            engine.deliver(now, origin, message(health));
+        }
+        engine.go_on().expect("goes on");
+        let sent = engine.sent.of(third.node).into_iter();
+        let answers = sent.filter_map(|message| match message {
+            RegistryMessage::HeartbeatSeen(health) => Some(format!("heartbeat {}", health.round)),
+            RegistryMessage::ProbeSeen(health) => Some(format!("probe {}", health.round)),
+            _ => None,
+        });
+        assert_eq!(answers.collect::<Vec<_>>(), expected, "{from:?}");
+    }
+}
+
+#[test]
+fn only_voters_ask_and_only_they_are_told() {
+    let mut network = healthy(2, 10);
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let log = sent.clone();
+    network.lose_if(move |to, origin, message, _| {
+        let kind = match message {
+            RegistryMessage::Heartbeat(_) => "heartbeat",
+            RegistryMessage::HeartbeatSeen(_) => "heartbeat seen",
+            RegistryMessage::Probe(_) => "probe",
+            RegistryMessage::ProbeSeen(_) => "probe seen",
+            _ => "other",
+        };
+        log.borrow_mut().push((kind, origin.peer.node.0, to.0));
+        false
+    });
+    network.pass(10 * SECOND);
+    let sent = sent.borrow();
+    let count = |kind, from, to| sent.iter().filter(|s| **s == (kind, from, to)).count();
+    for (from, to) in (1..=5).flat_map(|from| (1..=5).map(move |to| (from, to))) {
+        let to_voter = if from != to && to <= 3 { 9..=11 } else { 0..=0 };
+        let by_voter = if from != to && from <= 3 {
+            9..=11
+        } else {
+            0..=0
+        };
+        for (kind, back, expected) in [
+            ("heartbeat", "heartbeat seen", to_voter),
+            ("probe", "probe seen", by_voter),
+        ] {
+            for sent in [count(kind, from, to), count(back, to, from)] {
+                assert!(expected.contains(&sent), "{kind} {from} to {to}: {sent}");
+            }
+        }
+    }
+    // A node without a vote only answers the leader, as the voters do that
+    // do not lead. A question in each round would come on top.
+    let others = |from| {
+        sent.iter()
+            .filter(|s| s.0 == "other" && s.1 == from)
+            .count()
+    };
+    assert!(others(4) <= others(2) && others(5) <= others(2));
+}
+
+#[test]
+fn nobody_votes_who_is_down_although_the_leader_hears_it() {
+    let mut network = healthy(2, 11);
+    for voter in [1, 2, 3].map(NodeId) {
+        let later = network.now() + 10 * LONG;
+        network.hold_change(voter, later);
+    }
+    let command = Command::Promote {
+        by: ADMIN,
+        expect: [1, 2, 3].map(ReplicaId).to_vec(),
+        nodes: vec![OTHER],
+    };
+    network.submit(FIRST, command).expect("recorded");
+    for voter in [2, 3].map(NodeId) {
+        network.cut(OTHER, voter);
+    }
+    until(&mut network, OTHER, false);
+    for voter in [1, 2, 3].map(NodeId) {
+        let now = network.now();
+        network.hold_change(voter, now);
+    }
+    let effective = |network: &mut Cluster| {
+        let view = network.view(FIRST);
+        let change = view.cluster.change.as_ref();
+        change.map(|change| change.effective.is_some())
+    };
+    network.pass(LONG);
+    assert_eq!(effective(&mut network), Some(false));
+    network.heal();
+    until(&mut network, OTHER, true);
+    network.pass(2 * SECOND);
+    assert_eq!(effective(&mut network), Some(true));
 }
