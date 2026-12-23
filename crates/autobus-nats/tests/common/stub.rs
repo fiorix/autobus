@@ -797,6 +797,19 @@ impl Backend for StubBackend {
         }
         match command {
             Command::TokenCreate { .. } => Ok(Ok(Applied::TokenCreate)),
+            Command::Promote { expect, nodes, .. } => {
+                let mut voters = expect;
+                if let Some(ref view) = s.registry_view {
+                    for id in nodes {
+                        if let Some(nv) = view.nodes.get(&id)
+                            && !voters.contains(&nv.replica)
+                        {
+                            voters.push(nv.replica);
+                        }
+                    }
+                }
+                Ok(Ok(Applied::Promote { voters }))
+            }
             _ => Err(AdminError::NotAdmin),
         }
     }

@@ -15,16 +15,16 @@ use autobus_core::id::{
 use autobus_core::position::Position;
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
-    ClusterView, Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase, RegistryView,
-    Settings, ShardView, Suspicion, TokenView, VoterChange, WriteCap,
+    ClusterView, Command, Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase,
+    RegistryView, Rejected, Settings, ShardView, Suspicion, TokenView, VoterChange, WriteCap,
 };
-use autobus_nats::envelope::{ERR_CODE_INVALID_REQUEST, ERR_CODE_UNSUPPORTED};
+use autobus_nats::envelope::{ERR_CODE_CONFLICT, ERR_CODE_INVALID_REQUEST, ERR_CODE_UNSUPPORTED};
 use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ErrorEnvelope, NKeySeed, NodeListRequest, Server,
-    ServerConfig, ShardInfoResponse, ShardListRequest,
+    Client, ClientConfig, ClientError, ErrorEnvelope, NKeySeed, NodeListRequest,
+    NodePromoteRequest, Server, ServerConfig, ShardInfoResponse, ShardListRequest,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -503,7 +503,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert!(matches!(missing, ClientError::Server(ref env) if env.error.code == 404));
 
     // 7. Raw wire checks: $AB.API.SHARD.INFO.<N> subject form, invalid cursor
-    //    400, malformed INFO payload 400, and unsupported $AB.API.NODE.PROMOTE 501.
+    //    400, malformed INFO payload 400, and unsupported $AB.API.CONFIG.SET 501.
     let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("raw ws");
     let mut parser = ServerParser::new(64 * 1024, 1 << 20);
     let ServerOp::Info(wire_info) = next_op(&mut ws, &mut parser).await else {
@@ -538,7 +538,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         br#"{"unexpected":true}"#,
     ));
     batch.extend_from_slice(&encode_pub(
-        "$AB.API.NODE.PROMOTE",
+        "$AB.API.CONFIG.SET",
         Some("_INBOX.adm.4"),
         b"{}",
     ));
@@ -570,12 +570,106 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         serde_json::from_slice(&replies["_INBOX.adm.3"]).expect("bad info err");
     assert_eq!(bad_info.error.code, 400);
 
-    let unsupported_promote: ErrorEnvelope =
-        serde_json::from_slice(&replies["_INBOX.adm.4"]).expect("unsupported promote");
-    assert_eq!(unsupported_promote.error.code, 501);
-    assert_eq!(unsupported_promote.error.err_code, ERR_CODE_UNSUPPORTED);
+    let unsupported_cfg: ErrorEnvelope =
+        serde_json::from_slice(&replies["_INBOX.adm.4"]).expect("unsupported config set");
+    assert_eq!(unsupported_cfg.error.code, 501);
+    assert_eq!(unsupported_cfg.error.err_code, ERR_CODE_UNSUPPORTED);
 
-    // 8. Lower max_payload forces multi-page splitting without explicit limit.
+    // 8. $AB.API.NODE.PROMOTE: requires ADMIN permission, reads expect from
+    //    Backend::registry(), sorts node IDs ascending, and returns registry
+    //    refusals verbatim.
+    let non_admin_promote = read_client
+        .promote_nodes(&NodePromoteRequest {
+            nodes: vec![4],
+            expect: None,
+        })
+        .await
+        .expect_err("read-only cannot promote");
+    assert!(matches!(non_admin_promote, ClientError::Server(ref env) if env.error.code == 403));
+
+    let admin_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: admin_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+
+    assert!(matches!(
+        admin_client
+            .promote_nodes(&NodePromoteRequest {
+                nodes: Vec::new(),
+                expect: None,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+    assert!(matches!(
+        admin_client
+            .promote_nodes(&NodePromoteRequest {
+                nodes: vec![4, 4],
+                expect: None,
+            })
+            .await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let promoted = admin_client
+        .promote_nodes(&NodePromoteRequest {
+            nodes: vec![5, 4],
+            expect: None,
+        })
+        .await
+        .expect("promote ok");
+    assert_eq!(promoted.voters, vec![1, 2, 3, 4, 5]);
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0],
+        (
+            admin_seed.client_key(),
+            Command::Promote {
+                by: admin_seed.client_key(),
+                expect: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                nodes: vec![NodeId(4), NodeId(5)],
+            }
+        )
+    );
+
+    backend.script_admin(Ok(Err(Rejected::ChangePending)));
+    let pending_err = admin_client
+        .promote_nodes(&NodePromoteRequest {
+            nodes: vec![4],
+            expect: None,
+        })
+        .await
+        .expect_err("change pending");
+    assert!(matches!(
+        pending_err,
+        ClientError::Server(ref env)
+            if env.error.code == 409 && env.error.err_code == ERR_CODE_CONFLICT
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::NotReady { node: NodeId(4) })));
+    let not_ready_err = admin_client
+        .promote_nodes(&NodePromoteRequest {
+            nodes: vec![4],
+            expect: None,
+        })
+        .await
+        .expect_err("not ready");
+    assert!(matches!(
+        not_ready_err,
+        ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable
+    ));
+    admin_client.close().await;
+
+    // 9. Lower max_payload forces multi-page splitting without explicit limit.
     backend.set_max_payload(900);
     let mut byte_paginated = Vec::new();
     let mut next = None;

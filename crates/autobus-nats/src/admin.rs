@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use autobus_core::id::{JoinToken, NodeId, Paths, Roles, ShardId, TokenId};
+use autobus_core::id::{JoinToken, NodeId, Paths, ReplicaId, Roles, ShardId, TokenId};
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
     Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase, RegistryView, Settings,
@@ -312,6 +312,56 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
         settings: ClusterSettingsInfo::from(&view.cluster.settings),
         node_count: view.nodes.len(),
         active_tokens: view.tokens.len(),
+    }
+}
+
+/// JSON request payload for `$AB.API.NODE.PROMOTE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePromoteRequest {
+    /// One or more permanent node IDs to add to the consensus voter set.
+    pub nodes: Vec<u64>,
+    /// Optional expected current voter consensus replica IDs; when omitted,
+    /// the edge reads `view.cluster.voters` from `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Vec<u32>>,
+}
+
+/// Validated fields extracted from [`NodePromoteRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedNodePromote {
+    /// Deduplicated node IDs in ascending order (at least one).
+    pub nodes: Vec<NodeId>,
+    /// Optional caller-supplied expected voters.
+    pub expect: Option<Vec<ReplicaId>>,
+}
+
+/// JSON reply payload for `$AB.API.NODE.PROMOTE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodePromoteResponse {
+    /// Consensus replica IDs that will vote once the recorded change activates.
+    pub voters: Vec<u32>,
+}
+
+impl NodePromoteRequest {
+    /// Validates and canonicalizes the node list (non-empty, unique, ascending)
+    /// without imposing voter-count width policy (which belongs to the registry).
+    pub fn parse_and_validate(&self) -> Result<ParsedNodePromote, String> {
+        if self.nodes.is_empty() {
+            return Err("at least one node id is required".into());
+        }
+        let mut nodes: Vec<NodeId> = self.nodes.iter().copied().map(NodeId).collect();
+        nodes.sort_unstable();
+        for pair in nodes.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(format!("duplicate node id {}", pair[0]));
+            }
+        }
+        let expect = self
+            .expect
+            .as_ref()
+            .map(|ids| ids.iter().copied().map(ReplicaId).collect());
+        Ok(ParsedNodePromote { nodes, expect })
     }
 }
 
@@ -1511,6 +1561,29 @@ mod tests {
         assert_eq!(parsed.ttl_ms, 3_600_000);
         assert_eq!(parsed.uses, 2);
         assert_eq!(parsed.roles, Roles::ALL);
+    }
+
+    #[test]
+    fn node_promote_request_validates_and_sorts_ascending() {
+        let req = NodePromoteRequest {
+            nodes: vec![3, 2],
+            expect: None,
+        };
+        let parsed = req.parse_and_validate().expect("valid");
+        assert_eq!(parsed.nodes, vec![NodeId(2), NodeId(3)]);
+        assert_eq!(parsed.expect, None);
+
+        let empty = NodePromoteRequest {
+            nodes: Vec::new(),
+            expect: None,
+        };
+        assert!(empty.parse_and_validate().is_err());
+
+        let dup = NodePromoteRequest {
+            nodes: vec![2, 3, 2],
+            expect: None,
+        };
+        assert!(dup.parse_and_validate().is_err());
     }
 
     #[test]

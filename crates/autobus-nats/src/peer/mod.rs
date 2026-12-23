@@ -22,7 +22,7 @@ use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::RegistryView;
 use autobus_core::wire::{JoinAnswer, JoinRequest};
 use hyper_util::rt::TokioIo;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::client::build_tls_config;
@@ -36,7 +36,9 @@ pub use crate::peer::link::{
     HandshakeError, JoinError, JoinLink, JoinOutcome, ProbeError, ProbeResult,
 };
 pub use crate::peer::manager::PeerRunner as PeerTransportRunner;
-pub use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
+pub use crate::peer::proto::{
+    HandshakeReject, MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, peer_endpoint_url,
+};
 pub use crate::peer::signer::{NodeSigner, verify_node_signature};
 
 /// Boxed future returned by [`PeerCatchUp`].
@@ -53,6 +55,10 @@ pub struct PeerLimits {
     /// Maximum concurrent accepted `/_autobus/peer` connections, isolated from
     /// the client WebSocket connection limit.
     pub max_peer_connections: usize,
+    /// Maximum unauthenticated `/_autobus/peer` handshakes in flight at once,
+    /// so stalled unauthenticated dials cannot consume all established peer
+    /// connection slots.
+    pub max_concurrent_handshakes: usize,
     /// Upper bound for completing the 3-step peer handshake (including catch-up).
     pub handshake_timeout: Duration,
     /// Upper bound for the seed to process a [`PeerEvent::Join`] request
@@ -90,6 +96,7 @@ impl Default for PeerLimits {
     fn default() -> Self {
         Self {
             max_peer_connections: 256,
+            max_concurrent_handshakes: 32,
             handshake_timeout: Duration::from_secs(5),
             join_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(3),
@@ -110,6 +117,34 @@ impl Default for PeerLimits {
 }
 
 impl PeerLimits {
+    /// Clamps degenerate values so timer creation and queue bounds cannot panic
+    /// or make links unusable.
+    pub(crate) fn sanitized(mut self) -> Self {
+        self.max_peer_connections = self.max_peer_connections.max(1);
+        self.max_concurrent_handshakes = self
+            .max_concurrent_handshakes
+            .max(1)
+            .min(self.max_peer_connections);
+        self.handshake_timeout = self.handshake_timeout.max(Duration::from_millis(50));
+        self.join_timeout = self.join_timeout.max(Duration::from_millis(50));
+        self.write_timeout = self.write_timeout.max(Duration::from_millis(10));
+        self.keepalive_interval = self.keepalive_interval.max(Duration::from_millis(10));
+        self.idle_timeout = self
+            .idle_timeout
+            .max(self.keepalive_interval + Duration::from_millis(10));
+        self.control_queue_bytes = self.control_queue_bytes.max(1);
+        self.control_queue_msgs = self.control_queue_msgs.max(1);
+        self.data_queue_bytes = self.data_queue_bytes.max(1);
+        self.data_queue_msgs = self.data_queue_msgs.max(1);
+        self.bulk_queue_bytes = self.bulk_queue_bytes.max(1);
+        self.bulk_queue_msgs = self.bulk_queue_msgs.max(1);
+        self.event_channel_capacity = self.event_channel_capacity.max(1);
+        self.reconnect_base = self.reconnect_base.max(Duration::from_millis(1));
+        self.reconnect_max = self.reconnect_max.max(self.reconnect_base);
+        self.shutdown_timeout = self.shutdown_timeout.max(Duration::from_millis(10));
+        self
+    }
+
     pub(crate) fn queue_bounds(&self, class: LinkClass) -> (usize, usize) {
         match class {
             LinkClass::Control => (self.control_queue_bytes, self.control_queue_msgs),
@@ -119,7 +154,7 @@ impl PeerLimits {
     }
 }
 
-/// Configuration for building a [`PeerTransport`].
+/// Configuration for building a peer transport via [`peer_transport`].
 #[derive(Clone)]
 pub struct PeerConfig {
     /// Local node's Ed25519 signer (loaded by the node from `META/node.key`).
@@ -227,7 +262,7 @@ pub enum DisconnectReason {
     LocalBootChanged,
     /// Replaced by a newer authenticated link for the same peer and class.
     Replaced,
-    /// Local transport is shutting down.
+    /// Local transport or listener is shutting down.
     Shutdown,
 }
 
@@ -265,6 +300,22 @@ pub enum PeerEvent {
         /// Signed join request carrying the token secret and node metadata.
         request: JoinRequest,
     },
+    /// A peer link handshake failed before reaching [`PeerEvent::Up`].
+    ///
+    /// Delivered best-effort without blocking on [`PeerReceivers::control`] so
+    /// operators and host loops can observe rejections (including both
+    /// recovery generations on mismatch) without allowing unauthenticated
+    /// floods to backpressure live traffic.
+    HandshakeFailed {
+        /// Remote node ID when known.
+        node: Option<NodeId>,
+        /// Link class when known.
+        class: Option<LinkClass>,
+        /// Whether this node initiated the connection.
+        dialed: bool,
+        /// Structured handshake failure reason.
+        error: HandshakeError,
+    },
 }
 
 /// Per-class bounded event receivers so the node loop can prioritize `control`
@@ -286,14 +337,15 @@ pub struct PeerHandle {
 }
 
 impl PeerHandle {
-    /// Sends `message` on the outbound link this node dialed to `(to, class)`.
-    /// Never blocks; returns [`PeerSendError::Full`] if the link queue is full.
+    /// Sends `message` on the outbound link this node dialed to `(to, class)`
+    /// and returns the [`Origin`] of the connection that accepted it. Never
+    /// blocks; returns [`PeerSendError::Full`] if the link queue is full.
     pub fn try_send(
         &self,
         to: NodeId,
         class: LinkClass,
         message: PeerMessage,
-    ) -> Result<(), PeerSendError> {
+    ) -> Result<Origin, PeerSendError> {
         self.state.try_send(to, class, message)
     }
 
@@ -308,6 +360,12 @@ impl PeerHandle {
     /// triggers redials for updated URLs or local boot changes.
     pub fn update(&self, view: Arc<RegistryView>, local: PeerId) {
         self.state.update(view, local);
+    }
+
+    /// Returns the most recent handshake failure recorded for `(node, class)`,
+    /// if any, cleared once a link for that `(node, class)` reaches `Up`.
+    pub fn last_handshake_error(&self, node: NodeId, class: LinkClass) -> Option<HandshakeError> {
+        self.state.last_handshake_error(node, class)
     }
 
     /// Opens a fresh connection to `url` (`/_autobus/peer`), verifying TLS
@@ -374,6 +432,7 @@ enum AcceptorMode {
     ProbeOnly {
         signer: Arc<NodeSigner>,
         max_peer_connections: usize,
+        handshake_limit: Arc<Semaphore>,
         timeout: Duration,
     },
 }
@@ -391,10 +450,12 @@ impl PeerAcceptor {
     /// `peer: None` (used by a node before admission, such as during `join`
     /// dial-back).
     pub fn probe_only(signer: NodeSigner, max_peer_connections: usize) -> Self {
+        let cap = max_peer_connections.max(1);
         Self {
             mode: AcceptorMode::ProbeOnly {
                 signer: Arc::new(signer),
-                max_peer_connections: max_peer_connections.max(1),
+                max_peer_connections: cap,
+                handshake_limit: Arc::new(Semaphore::new(cap.min(32))),
                 timeout: Duration::from_secs(5),
             },
         }
@@ -410,6 +471,15 @@ impl PeerAcceptor {
         }
     }
 
+    pub(crate) fn try_acquire_handshake(&self) -> Option<OwnedSemaphorePermit> {
+        match &self.mode {
+            AcceptorMode::Full(state) => state.try_acquire_handshake(),
+            AcceptorMode::ProbeOnly {
+                handshake_limit, ..
+            } => Arc::clone(handshake_limit).try_acquire_owned().ok(),
+        }
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         match &self.mode {
             AcceptorMode::Full(state) => state.is_shutting_down(),
@@ -417,12 +487,23 @@ impl PeerAcceptor {
         }
     }
 
-    pub(crate) async fn accept_ws(&self, ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) {
+    pub(crate) async fn accept_ws(
+        &self,
+        ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+        server_shutdown_rx: watch::Receiver<bool>,
+        handshake_permit: OwnedSemaphorePermit,
+    ) {
         match &self.mode {
-            AcceptorMode::Full(state) => run_inbound_connection(ws, Arc::clone(state)).await,
+            AcceptorMode::Full(state) => {
+                run_inbound_connection(ws, Arc::clone(state), server_shutdown_rx, handshake_permit)
+                    .await;
+            }
             AcceptorMode::ProbeOnly {
                 signer, timeout, ..
-            } => run_probe_only_connection(ws, (**signer).clone(), *timeout).await,
+            } => {
+                let _hs = handshake_permit;
+                run_probe_only_connection(ws, (**signer).clone(), *timeout).await;
+            }
         }
     }
 }
@@ -432,8 +513,11 @@ impl PeerAcceptor {
 /// - [`PeerHandle`]: passed to the node host loop for sends, probes, and topology updates.
 /// - [`PeerReceivers`]: per-class bounded event receivers polled by the host loop.
 /// - [`PeerAcceptor`]: attached to [`crate::ServerConfig::peer`] to serve `/_autobus/peer`.
-pub fn peer_transport(config: PeerConfig) -> (PeerRunner, PeerHandle, PeerReceivers, PeerAcceptor) {
-    let cap = config.limits.event_channel_capacity.max(1);
+pub fn peer_transport(
+    mut config: PeerConfig,
+) -> (PeerRunner, PeerHandle, PeerReceivers, PeerAcceptor) {
+    config.limits = config.limits.sanitized();
+    let cap = config.limits.event_channel_capacity;
     let (ctrl_tx, ctrl_rx) = mpsc::channel(cap);
     let (data_tx, data_rx) = mpsc::channel(cap);
     let (bulk_tx, bulk_rx) = mpsc::channel(cap);

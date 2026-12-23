@@ -38,9 +38,10 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
-    AdminBuildError, NodeListRequest, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
-    TokenCreateResponse, build_cluster_info, build_node_list, build_shard_info, build_shard_list,
-    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request, roles_to_strings,
+    AdminBuildError, NodeListRequest, NodePromoteRequest, NodePromoteResponse, ShardInfoRequest,
+    ShardListRequest, TokenCreateRequest, TokenCreateResponse, build_cluster_info, build_node_list,
+    build_shard_info, build_shard_list, parse_canonical_u32, parse_empty_json_request,
+    parse_optional_json_request, roles_to_strings,
 };
 use crate::envelope::{
     ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload, invalid_publish_envelope,
@@ -62,6 +63,7 @@ const API_PUB_INFO_PREFIX: &str = "$AB.API.PUB.INFO.";
 const API_READ_PREFIX: &str = "$AB.API.READ.";
 const API_INFO: &str = "$AB.API.INFO";
 const API_NODE_LIST: &str = "$AB.API.NODE.LIST";
+const API_NODE_PROMOTE: &str = "$AB.API.NODE.PROMOTE";
 const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
@@ -109,6 +111,7 @@ struct SharedState<B: Backend> {
     client_limit: Arc<Semaphore>,
     peer_limit: Option<Arc<Semaphore>>,
     control_tx: broadcast::Sender<ControlEvent>,
+    server_shutdown_rx: watch::Receiver<bool>,
     shutting_down: AtomicBool,
     connect_urls_override: Mutex<Option<Vec<String>>>,
     ws_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -250,6 +253,7 @@ impl<B: Backend> Server<B> {
             client_limit,
             peer_limit,
             control_tx: control_tx.clone(),
+            server_shutdown_rx: shutdown_rx.clone(),
             shutting_down: AtomicBool::new(false),
             connect_urls_override: Mutex::new(None),
             ws_tasks: Mutex::new(Vec::new()),
@@ -548,6 +552,12 @@ fn handle_peer_upgrade<B: Backend>(
     let Some(ref peer_limit) = shared.peer_limit else {
         return Ok(plain_response(StatusCode::NOT_FOUND, b"not found\n"));
     };
+    let Some(handshake_permit) = peer_acceptor.try_acquire_handshake() else {
+        return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"peer handshake limit reached\n",
+        ));
+    };
     let Ok(peer_permit) = Arc::clone(peer_limit).try_acquire_owned() else {
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -559,6 +569,7 @@ fn handle_peer_upgrade<B: Backend>(
     let on_upgrade = hyper::upgrade::on(req);
     let acceptor = peer_acceptor.clone();
     let upgrade_timeout = shared.limits.auth_timeout;
+    let server_shutdown_rx = shared.server_shutdown_rx.clone();
     let handle = tokio::spawn(async move {
         let _permit = peer_permit;
         let Ok(upgraded) = tokio::time::timeout(upgrade_timeout, on_upgrade).await else {
@@ -573,7 +584,9 @@ fn handle_peer_upgrade<B: Backend>(
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg))
                 .await;
-        acceptor.accept_ws(ws).await;
+        acceptor
+            .accept_ws(ws, server_shutdown_rx, handshake_permit)
+            .await;
     });
     shared.register_ws_task(handle);
 
@@ -1730,6 +1743,103 @@ fn handle_publish_op<B: Backend>(
                     Err(err) => admin_build_error_envelope(err).to_json_bytes(),
                 },
                 Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.NODE.PROMOTE
+    if subject == API_NODE_PROMOTE {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: NodePromoteRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env =
+                    ErrorEnvelope::invalid_request(format!("invalid node promote payload: {err}"));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let parsed = match req.parse_and_validate() {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let expect = match parsed.expect {
+                Some(voters) => voters,
+                None => match backend.registry().await {
+                    Ok(view) => view.cluster.voters.clone(),
+                    Err(_) => {
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(
+                                ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                            ))],
+                        };
+                    }
+                },
+            };
+            let cmd = Command::Promote {
+                by: caller,
+                expect,
+                nodes: parsed.nodes,
+            };
+            let body = match backend.admin(caller, cmd).await {
+                Ok(Ok(Applied::Promote { voters })) => serde_json::to_vec(&NodePromoteResponse {
+                    voters: voters.into_iter().map(|r| r.0).collect(),
+                })
+                .expect("NodePromoteResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for Promote: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
             };
             CompletedOp {
                 reply: reply_subj,

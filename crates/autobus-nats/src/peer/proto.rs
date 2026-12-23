@@ -20,6 +20,14 @@ pub const WIRE_VERSION_MAX: u16 = 1;
 /// Local capability flags advertised during peer handshakes.
 pub const LOCAL_CAPABILITIES: u64 = 0;
 
+/// Maximum byte length accepted for `dialed_url` in any unauthenticated
+/// handshake, probe, or join hello before signing or catch-up.
+pub const MAX_DIALED_URL_BYTES: usize = 2048;
+
+/// Maximum binary WebSocket frame length accepted during any unauthenticated
+/// peer handshake or probe exchange.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
+
 /// Domain separation tag for peer link handshake transcripts.
 const LINK_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-peer-v1\0";
 /// Domain separation tag for peer identity probe transcripts.
@@ -911,5 +919,389 @@ mod tests {
             Ok("wss://n1.example.com/_autobus/peer")
         );
         assert!(peer_endpoint_url("http://127.0.0.1:7422").is_err());
+        assert!(peer_endpoint_url("ws://127.0.0.1:7422?a=b").is_err());
+    }
+
+    #[test]
+    fn link_transcript_changes_when_any_of_the_fifteen_inputs_changes() {
+        let dn = [0x11u8; 32];
+        let an = [0x22u8; 32];
+        let base_cluster = ClusterId([0xaa; 16]);
+        let base_gen = GenerationId([0xbb; 16]);
+        let base_url = "wss://n2.example.com:7422/_autobus/peer";
+
+        let base_input = || TranscriptInput {
+            cluster_id: base_cluster,
+            recovery_generation: base_gen,
+            version: 1,
+            capabilities: 0,
+            dialer_node: NodeId(1),
+            acceptor_node: NodeId(2),
+            dialer_boot: Some(Slot(5)),
+            acceptor_boot: Some(Slot(6)),
+            dialer_nonce: &dn,
+            acceptor_nonce: &an,
+            dialed_url: base_url,
+            class: LinkClass::Control,
+            dialer_slot: Slot(10),
+            acceptor_slot: Slot(11),
+            role: HandshakeRole::Dialer,
+        };
+        let baseline = build_link_transcript(&base_input());
+        assert!(baseline.starts_with(LINK_TRANSCRIPT_DOMAIN));
+        assert_eq!(
+            baseline.len(),
+            LINK_TRANSCRIPT_DOMAIN.len()
+                + 16
+                + 16
+                + 2
+                + 8
+                + 8
+                + 8
+                + 9
+                + 9
+                + 32
+                + 32
+                + 4
+                + base_url.len()
+                + 1
+                + 8
+                + 8
+                + 1
+        );
+
+        let dn_alt = [0x12u8; 32];
+        let an_alt = [0x23u8; 32];
+        let variants: Vec<(&str, Vec<u8>)> = vec![
+            ("cluster_id", {
+                let mut t = base_input();
+                t.cluster_id = ClusterId([0xa0; 16]);
+                build_link_transcript(&t)
+            }),
+            ("recovery_generation", {
+                let mut t = base_input();
+                t.recovery_generation = GenerationId([0xb0; 16]);
+                build_link_transcript(&t)
+            }),
+            ("version", {
+                let mut t = base_input();
+                t.version = 2;
+                build_link_transcript(&t)
+            }),
+            ("capabilities", {
+                let mut t = base_input();
+                t.capabilities = 1;
+                build_link_transcript(&t)
+            }),
+            ("dialer_node", {
+                let mut t = base_input();
+                t.dialer_node = NodeId(9);
+                build_link_transcript(&t)
+            }),
+            ("acceptor_node", {
+                let mut t = base_input();
+                t.acceptor_node = NodeId(9);
+                build_link_transcript(&t)
+            }),
+            ("dialer_boot", {
+                let mut t = base_input();
+                t.dialer_boot = None;
+                build_link_transcript(&t)
+            }),
+            ("acceptor_boot", {
+                let mut t = base_input();
+                t.acceptor_boot = Some(Slot(7));
+                build_link_transcript(&t)
+            }),
+            ("dialer_nonce", {
+                let mut t = base_input();
+                t.dialer_nonce = &dn_alt;
+                build_link_transcript(&t)
+            }),
+            ("acceptor_nonce", {
+                let mut t = base_input();
+                t.acceptor_nonce = &an_alt;
+                build_link_transcript(&t)
+            }),
+            ("dialed_url", {
+                let mut t = base_input();
+                t.dialed_url = "wss://other.example.com:7422/_autobus/peer";
+                build_link_transcript(&t)
+            }),
+            ("class", {
+                let mut t = base_input();
+                t.class = LinkClass::Data;
+                build_link_transcript(&t)
+            }),
+            ("dialer_slot", {
+                let mut t = base_input();
+                t.dialer_slot = Slot(12);
+                build_link_transcript(&t)
+            }),
+            ("acceptor_slot", {
+                let mut t = base_input();
+                t.acceptor_slot = Slot(12);
+                build_link_transcript(&t)
+            }),
+            ("role", {
+                let mut t = base_input();
+                t.role = HandshakeRole::Acceptor;
+                build_link_transcript(&t)
+            }),
+        ];
+        assert_eq!(variants.len(), 15);
+        for (field, bytes) in variants {
+            assert_ne!(
+                bytes, baseline,
+                "mutating {field} must change the link transcript"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_and_encoder_enforce_all_frame_bounds_and_edge_cases() {
+        use autobus_core::wire::RegistryMessage;
+
+        let msg_of_len = |target_len: usize| -> PeerMessage {
+            let payload_len = target_len - 6;
+            let msg = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![
+                0x3c;
+                payload_len
+            ])));
+            assert_eq!(msg.to_bytes().len(), target_len);
+            msg
+        };
+
+        let mut sid = 1;
+        let exact_unchunked = msg_of_len(MAX_UNCHUNKED);
+        let frames_u = encode_message_frames(LinkClass::Control, &exact_unchunked, &mut sid)
+            .expect("MAX_UNCHUNKED fits Control");
+        assert_eq!(frames_u.len(), 1);
+        assert!(frames_u[0].len() <= FRAME_BYTES);
+
+        let one_over_unchunked = msg_of_len(MAX_UNCHUNKED + 1);
+        assert!(encode_message_frames(LinkClass::Control, &one_over_unchunked, &mut sid).is_err());
+        let frames_2 = encode_message_frames(LinkClass::Data, &one_over_unchunked, &mut sid)
+            .expect("MAX_UNCHUNKED + 1 chunks into 2 frames on Data");
+        assert_eq!(frames_2.len(), 2);
+        let mut dec = FrameDecoder::new(LinkClass::Data);
+        assert_eq!(dec.feed(&frames_2[0]), Ok(DecodedFrame::Partial));
+        assert_eq!(
+            dec.feed(&frames_2[1]),
+            Ok(DecodedFrame::Message(one_over_unchunked))
+        );
+
+        let exact_chunked = msg_of_len(MAX_CHUNKED);
+        let frames_max = encode_message_frames(LinkClass::Data, &exact_chunked, &mut sid)
+            .expect("MAX_CHUNKED fits Data");
+        for f in &frames_max {
+            assert!(f.len() <= FRAME_BYTES);
+        }
+        let mut dec_max = FrameDecoder::new(LinkClass::Data);
+        for (i, f) in frames_max.iter().enumerate() {
+            let res = dec_max.feed(f).expect("decode max chunked");
+            if i + 1 < frames_max.len() {
+                assert_eq!(res, DecodedFrame::Partial);
+            } else {
+                assert_eq!(res, DecodedFrame::Message(exact_chunked.clone()));
+            }
+        }
+
+        let one_over_chunked = msg_of_len(MAX_CHUNKED + 1);
+        assert_eq!(
+            encode_message_frames(LinkClass::Data, &one_over_chunked, &mut sid),
+            Err(FrameTooLarge {
+                len: MAX_CHUNKED + 1,
+                limit: MAX_CHUNKED,
+            })
+        );
+
+        let mut d = FrameDecoder::new(LinkClass::Data);
+        assert_eq!(
+            d.feed(&vec![0u8; FRAME_BYTES + 1]),
+            Err(FrameError::OversizedFrame(FRAME_BYTES + 1))
+        );
+        assert!(matches!(d.feed(&[]), Err(FrameError::Codec(_))));
+        assert!(matches!(d.feed(&[0xff]), Err(FrameError::Codec(_))));
+
+        let mut with_trailing = frames_u[0].to_vec();
+        with_trailing.push(0x00);
+        assert!(matches!(d.feed(&with_trailing), Err(FrameError::Codec(_))));
+
+        let mut inner_trailing =
+            PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 }).to_bytes();
+        inner_trailing.push(0x00);
+        let single_inner_trailing = PeerFrame::Single(Bytes::from(inner_trailing)).to_bytes();
+        assert!(matches!(
+            d.feed(&single_inner_trailing),
+            Err(FrameError::Codec(_))
+        ));
+
+        let over_single = PeerFrame::Single(Bytes::from(vec![0u8; MAX_UNCHUNKED + 1])).to_bytes();
+        assert!(over_single.len() <= FRAME_BYTES);
+        assert_eq!(d.feed(&over_single), Err(FrameError::InvalidChunkBounds));
+
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 10,
+                    total_len: MAX_UNCHUNKED as u32,
+                    data: Bytes::from_static(b"a"),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkBounds)
+        );
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 11,
+                    total_len: (MAX_UNCHUNKED + 10) as u32,
+                    data: Bytes::new(),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkBounds)
+        );
+        let whole_start = PeerFrame::ChunkStart {
+            stream_id: 12,
+            total_len: (MAX_UNCHUNKED + 1) as u32,
+            data: Bytes::from(vec![1u8; MAX_UNCHUNKED + 1]),
+        }
+        .to_bytes();
+        assert!(whole_start.len() <= FRAME_BYTES);
+        assert_eq!(d.feed(&whole_start), Err(FrameError::InvalidChunkBounds));
+
+        let mut ctrl = FrameDecoder::new(LinkClass::Control);
+        assert_eq!(
+            ctrl.feed(
+                &PeerFrame::ChunkData {
+                    stream_id: 1,
+                    seq: 1,
+                    is_last: true,
+                    data: Bytes::from_static(b"a"),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::ChunkOnControlLink)
+        );
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkData {
+                    stream_id: 999,
+                    seq: 1,
+                    is_last: true,
+                    data: Bytes::from_static(b"a"),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkSequence)
+        );
+
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 20,
+                    total_len: (MAX_UNCHUNKED + 10) as u32,
+                    data: Bytes::from(vec![0u8; MAX_UNCHUNKED]),
+                }
+                .to_bytes()
+            ),
+            Ok(DecodedFrame::Partial)
+        );
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 20,
+                    total_len: (MAX_UNCHUNKED + 10) as u32,
+                    data: Bytes::from_static(b"x"),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkSequence)
+        );
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkData {
+                    stream_id: 20,
+                    seq: 1,
+                    is_last: false,
+                    data: Bytes::new(),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkSequence)
+        );
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkData {
+                    stream_id: 20,
+                    seq: 1,
+                    is_last: true,
+                    data: Bytes::from(vec![0u8; 11]),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkBounds)
+        );
+        assert_eq!(
+            d.feed(
+                &PeerFrame::ChunkData {
+                    stream_id: 20,
+                    seq: 1,
+                    is_last: false,
+                    data: Bytes::from(vec![0u8; 10]),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkBounds)
+        );
+
+        let mut d2 = FrameDecoder::new(LinkClass::Data);
+        assert_eq!(
+            d2.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 1,
+                    total_len: (MAX_UNCHUNKED + 10) as u32,
+                    data: Bytes::from(vec![0u8; 100]),
+                }
+                .to_bytes()
+            ),
+            Ok(DecodedFrame::Partial)
+        );
+        assert_eq!(
+            d2.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 2,
+                    total_len: (MAX_UNCHUNKED + 10) as u32,
+                    data: Bytes::from(vec![0u8; 100]),
+                }
+                .to_bytes()
+            ),
+            Ok(DecodedFrame::Partial)
+        );
+        assert_eq!(
+            d2.feed(
+                &PeerFrame::ChunkStart {
+                    stream_id: 3,
+                    total_len: (MAX_UNCHUNKED + 10) as u32,
+                    data: Bytes::from(vec![0u8; 100]),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::TooManyReassemblies)
+        );
+        assert_eq!(
+            d2.feed(
+                &PeerFrame::ChunkData {
+                    stream_id: 1,
+                    seq: 1,
+                    is_last: true,
+                    data: Bytes::from(vec![0u8; 10]),
+                }
+                .to_bytes()
+            ),
+            Err(FrameError::InvalidChunkBounds)
+        );
     }
 }

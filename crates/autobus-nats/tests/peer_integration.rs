@@ -106,8 +106,14 @@ impl TestNode {
     async fn stop(self) {
         self.peers.shutdown();
         self.ingress.shutdown();
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.peer_task).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.server_task).await;
+        tokio::time::timeout(Duration::from_secs(3), self.peer_task)
+            .await
+            .expect("peer runner must stop within bound")
+            .expect("peer runner task panicked");
+        tokio::time::timeout(Duration::from_secs(3), self.server_task)
+            .await
+            .expect("server must stop within bound")
+            .expect("server task panicked");
     }
 }
 
@@ -311,9 +317,11 @@ async fn two_listeners_exchange_store_max_payload_on_data_and_seal_on_control() 
         Err(PeerSendError::TooLarge { limit, .. }) if limit == MAX_UNCHUNKED
     ));
 
-    n1.peers
+    let sent_data_origin = n1
+        .peers
         .try_send(NodeId(2), LinkClass::Data, store_msg.clone())
         .expect("send max-payload store on data");
+    assert_eq!(sent_data_origin, data_out);
 
     let (inbound_data_origin, received_store) = wait_for_message(&mut n2.rx.data).await;
     assert!(!inbound_data_origin.dialed);
@@ -341,9 +349,11 @@ async fn two_listeners_exchange_store_max_payload_on_data_and_seal_on_control() 
         member,
         required_slot: Slot(10),
     }));
-    n1.peers
+    let sent_ctrl_origin = n1
+        .peers
         .try_send(NodeId(2), LinkClass::Control, seal_msg.clone())
         .expect("send seal on control");
+    assert_eq!(sent_ctrl_origin, ctrl_out);
 
     let (inbound_ctrl_origin, received_seal) = wait_for_message(&mut n2.rx.control).await;
     assert!(!inbound_ctrl_origin.dialed);
@@ -862,7 +872,7 @@ async fn handshake_matrix_rejects_bad_peers_enforces_pre_boot_and_catches_up() {
     assert_eq!(pre_origin.peer.boot, None);
 
     // Allowed message before boot passes through.
-    let reg_msg = PeerMessage::Registry(RegistryMessage::SnapshotGone);
+    let reg_msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1 });
     ws_pre
         .send(Message::Binary(Bytes::from(
             PeerFrame::Single(Bytes::from(reg_msg.to_bytes())).to_bytes(),
@@ -1058,10 +1068,17 @@ async fn full_queue_returns_full_drop_discards_inflight_and_redial_plus_block_wo
 
     // Send one fresh message and confirm only that fresh message arrives (none
     // of the old link's dropped burst was replayed).
-    let fresh = PeerMessage::Registry(RegistryMessage::SnapshotGone);
-    n1.peers
+    let fresh = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 2 });
+    let sent_fresh_origin = n1
+        .peers
         .try_send(NodeId(2), LinkClass::Data, fresh.clone())
         .expect("send fresh");
+    assert_eq!(sent_fresh_origin, data_origin2);
+    // Reply to the old Origin must still fail even while a new link to node 2 is up.
+    assert_eq!(
+        n1.peers.reply(data_origin1, small_msg.clone()),
+        Err(PeerSendError::Disconnected)
+    );
     let (_, got_fresh) = wait_for_message(&mut n2_new.rx.data).await;
     assert_eq!(got_fresh, fresh);
 
@@ -1148,19 +1165,24 @@ async fn bulk_links_carry_chunked_snapshot_and_fetch_and_allow_pre_boot_registry
     let bulk_pre = wait_for_up(&mut n1.rx.bulk, NodeId(2), true).await;
     assert_eq!(bulk_pre.class, LinkClass::Bulk);
     let snap_req = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+        read: 1,
         through: None,
         at_least: Slot(10),
         offset: 0,
+        max_bytes: 2 << 20,
     });
-    n1.peers
+    let sent_bulk_pre = n1
+        .peers
         .try_send(NodeId(2), LinkClass::Bulk, snap_req.clone())
         .expect("send snapshot read before boot");
+    assert_eq!(sent_bulk_pre, bulk_pre);
     let (in_bulk_pre, got_req) = wait_for_message(&mut n2.rx.bulk).await;
     assert_eq!(in_bulk_pre.peer.boot, None);
     assert_eq!(got_req, snap_req);
 
     // Reply with a 1.5 MiB SnapshotPart that chunks cleanly over Bulk.
     let big_part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+        read: 1,
         through: Slot(10),
         total: (3 << 19) as u64,
         sha256: [0x33; 32],
@@ -1566,10 +1588,12 @@ async fn wss_peer_links_and_probe_verify_custom_ca_reject_untrusted_and_answer_p
     assert_eq!(data_up.peer.node, NodeId(2));
     assert_eq!(bulk_up.peer.node, NodeId(2));
 
-    let msg = PeerMessage::Registry(RegistryMessage::SnapshotGone);
-    n1.peers
+    let msg = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 3 });
+    let sent_wss_origin = n1
+        .peers
         .try_send(NodeId(2), LinkClass::Control, msg.clone())
         .expect("send over wss");
+    assert_eq!(sent_wss_origin, ctrl_up);
     let (_, got) = wait_for_message(&mut n2.rx.control).await;
     assert_eq!(got, msg);
 
@@ -1848,9 +1872,11 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
 
     // Exchange SnapshotRead and a >1 MiB chunked SnapshotPart on the same link.
     let snap_read = PeerMessage::Registry(RegistryMessage::SnapshotRead {
+        read: 7,
         through: None,
         at_least: Slot(10),
         offset: 0,
+        max_bytes: 2 << 20,
     });
     link.send(snap_read.clone(), Duration::from_secs(3))
         .await
@@ -1860,6 +1886,7 @@ async fn join_link_proves_unadmitted_key_promotes_to_bulk_and_exchanges_chunked_
     assert_eq!(got_snap_read, snap_read);
 
     let chunked_part = PeerMessage::Registry(RegistryMessage::SnapshotPart {
+        read: 7,
         through: Slot(10),
         total: (3 << 19) as u64,
         sha256: [0xaa; 32],

@@ -5,29 +5,50 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use autobus_core::id::{NodeId, NodeKey, Slot};
+use autobus_core::id::{GenerationId, NodeId, NodeKey, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{NodeState, RegistryView};
 use autobus_core::wire::JoinAnswer;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::client::build_tls_config;
 use crate::peer::link::{
-    LinkOutbound, ProbeError, ProbeResult, run_outbound_connection, run_probe,
+    HandshakeError, LinkOutbound, ProbeError, ProbeResult, run_outbound_connection, run_probe,
+    validate_peer_in_view,
 };
-use crate::peer::proto::peer_endpoint_url;
+use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
 use crate::peer::signer::NodeSigner;
 use crate::peer::{
     DisconnectReason, PeerCatchUp, PeerConfig, PeerEvent, PeerLimits, PeerSendError,
 };
 
+/// Admission metadata captured during a handshake and re-validated under the
+/// `links` lock at registration time so registry updates racing the handshake
+/// are never lost.
+pub(crate) struct LinkAdmission {
+    /// Local [`PeerId`] bound into the handshake transcript.
+    pub(crate) local: PeerId,
+    /// Active recovery generation bound into the handshake transcript, or `None`
+    /// for a promoted pre-boot join link.
+    pub(crate) generation: Option<GenerationId>,
+    /// Normalized `/_autobus/peer` URL dialed for an outbound link (`origin.dialed == true`).
+    pub(crate) dialed_url: Option<String>,
+    /// Fresher view returned by the catch-up hook during this handshake, if any.
+    pub(crate) catch_up_view: Option<Arc<RegistryView>>,
+    /// True when promoting a freshly admitted join connection directly to `Bulk`.
+    pub(crate) from_join: bool,
+}
+
 struct RegisteredLink {
     origin: Origin,
     outbound: LinkOutbound,
     close_tx: watch::Sender<Option<DisconnectReason>>,
+    dialed_url: Option<String>,
+    generation: Option<GenerationId>,
+    peer_boot_at_register: Option<Slot>,
 }
 
 #[derive(Default)]
@@ -35,6 +56,20 @@ struct ActiveLinks {
     by_link_id: HashMap<u64, RegisteredLink>,
     outbound_index: HashMap<(NodeId, LinkClass), u64>,
     inbound_index: HashMap<(NodeId, LinkClass), u64>,
+}
+
+type CatchUpWatchRx = watch::Receiver<Option<Option<Arc<RegistryView>>>>;
+
+struct CatchUpSlotGuard<'a> {
+    slot: &'a Mutex<Option<CatchUpWatchRx>>,
+}
+
+impl Drop for CatchUpSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
 }
 
 pub(crate) struct EventSenders {
@@ -49,6 +84,8 @@ pub(crate) struct PeerState {
     pub(crate) min_version: u16,
     pub(crate) max_version: u16,
     catch_up: Option<PeerCatchUp>,
+    catch_up_inflight: Mutex<Option<CatchUpWatchRx>>,
+    handshake_limit: Arc<Semaphore>,
     view: Mutex<Arc<RegistryView>>,
     local: Mutex<PeerId>,
     next_link_id: AtomicU64,
@@ -58,6 +95,7 @@ pub(crate) struct PeerState {
     topology_tx: watch::Sender<u64>,
     links: Mutex<ActiveLinks>,
     pending_joins: Mutex<HashMap<u64, oneshot::Sender<JoinAnswer>>>,
+    last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass), HandshakeError>>,
     events: EventSenders,
     tls_config: Result<Arc<rustls::ClientConfig>, String>,
     dial_bulk: bool,
@@ -72,12 +110,15 @@ impl PeerState {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (topology_tx, topology_rx) = watch::channel(0u64);
         let tls_config = build_tls_config(config.ca_pem.as_deref()).map_err(|e| e.to_string());
+        let handshake_cap = config.limits.max_concurrent_handshakes.max(1);
         let state = Arc::new(Self {
             signer: config.signer,
             limits: config.limits,
             min_version: config.min_version,
             max_version: config.max_version,
             catch_up: config.catch_up,
+            catch_up_inflight: Mutex::new(None),
+            handshake_limit: Arc::new(Semaphore::new(handshake_cap)),
             view: Mutex::new(config.view),
             local: Mutex::new(config.local),
             next_link_id: AtomicU64::new(1),
@@ -87,11 +128,16 @@ impl PeerState {
             topology_tx,
             links: Mutex::new(ActiveLinks::default()),
             pending_joins: Mutex::new(HashMap::new()),
+            last_handshake_failures: Mutex::new(HashMap::new()),
             events,
             tls_config,
             dial_bulk,
         });
         (state, topology_rx, shutdown_rx)
+    }
+
+    pub(crate) fn try_acquire_handshake(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.handshake_limit).try_acquire_owned().ok()
     }
 
     pub(crate) fn register_pending_join(&self, link: u64, tx: oneshot::Sender<JoinAnswer>) -> bool {
@@ -168,36 +214,209 @@ impl PeerState {
         }
     }
 
+    pub(crate) fn record_handshake_failure(
+        &self,
+        node: Option<NodeId>,
+        class: Option<LinkClass>,
+        dialed: bool,
+        error: HandshakeError,
+    ) {
+        if let (Some(n), Some(c)) = (node, class) {
+            let track = dialed
+                || self
+                    .view
+                    .lock()
+                    .expect("peer view lock poisoned")
+                    .nodes
+                    .contains_key(&n);
+            if track {
+                self.last_handshake_failures
+                    .lock()
+                    .expect("last_handshake_failures lock poisoned")
+                    .insert((n, c), error.clone());
+            }
+        }
+        let _ = self.events.control.try_send(PeerEvent::HandshakeFailed {
+            node,
+            class,
+            dialed,
+            error,
+        });
+    }
+
+    pub(crate) fn clear_handshake_failure(&self, node: NodeId, class: LinkClass) {
+        self.last_handshake_failures
+            .lock()
+            .expect("last_handshake_failures lock poisoned")
+            .remove(&(node, class));
+    }
+
+    pub(crate) fn last_handshake_error(
+        &self,
+        node: NodeId,
+        class: LinkClass,
+    ) -> Option<HandshakeError> {
+        self.last_handshake_failures
+            .lock()
+            .expect("last_handshake_failures lock poisoned")
+            .get(&(node, class))
+            .cloned()
+    }
+
+    /// Runs at most one catch-up hook invocation in flight across all
+    /// concurrent handshakes without mutating `self.view` (which stays driven
+    /// strictly by host `update()` calls so URL/state transitions are never
+    /// masked).
     pub(crate) async fn run_catch_up(
         &self,
         target_slot: Slot,
         timeout: Duration,
     ) -> Option<Arc<RegistryView>> {
         let hook = self.catch_up.as_ref()?;
-        let fut = hook(target_slot);
-        let refreshed = tokio::time::timeout(timeout, fut).await.ok().flatten()?;
-        {
-            let mut guard = self.view.lock().expect("peer view lock poisoned");
-            if refreshed.applied > guard.applied {
-                *guard = Arc::clone(&refreshed);
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+
+            let existing_or_tx = {
+                let mut guard = self
+                    .catch_up_inflight
+                    .lock()
+                    .expect("catch_up_inflight lock poisoned");
+                if let Some(rx) = guard.as_ref() {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    *guard = Some(rx);
+                    Ok(tx)
+                }
+            };
+
+            match existing_or_tx {
+                Ok(tx) => {
+                    let _slot_guard = CatchUpSlotGuard {
+                        slot: &self.catch_up_inflight,
+                    };
+                    let refreshed = tokio::time::timeout(rem, hook(target_slot))
+                        .await
+                        .ok()
+                        .flatten();
+                    let _ = tx.send(Some(refreshed.clone()));
+                    return refreshed;
+                }
+                Err(mut rx) => {
+                    if let Some(result) = rx.borrow().clone() {
+                        return result;
+                    }
+                    match tokio::time::timeout(rem, rx.changed()).await {
+                        Ok(Ok(())) => {
+                            if let Some(result) = rx.borrow().clone() {
+                                return result;
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            // If the leader sent a result right before dropping
+                            // `tx`, consume it instead of starting a second run.
+                            if let Some(result) = rx.borrow().clone() {
+                                return result;
+                            }
+                            // Otherwise the leading handshake timed out or was
+                            // cancelled; retry within our remaining deadline.
+                            continue;
+                        }
+                        Err(_) => return None,
+                    }
+                }
             }
         }
-        Some(refreshed)
     }
 
+    /// Atomically re-validates admission against the latest `(view, local)`
+    /// under the `links` lock and registers the link.
+    ///
+    /// Lock order is `links` -> `view` -> `local` (matching `try_send`), while
+    /// `update` swaps `view`/`local` and drops them before locking `links`, so
+    /// either `update` sees this link or `register_link` sees the updated view.
     pub(crate) fn register_link(
         &self,
         origin: Origin,
         outbound: LinkOutbound,
         close_tx: watch::Sender<Option<DisconnectReason>>,
-    ) -> bool {
+        admission: &LinkAdmission,
+    ) -> Result<(), HandshakeReject> {
         if self.is_shutting_down() {
-            return false;
+            return Err(HandshakeReject::Protocol("transport shutting down".into()));
         }
         let mut links = self.links.lock().expect("peer links lock poisoned");
         if self.is_shutting_down() {
-            return false;
+            return Err(HandshakeReject::Protocol("transport shutting down".into()));
         }
+
+        let peer_boot_at_register = {
+            let view = self.view.lock().expect("peer view lock poisoned");
+            let current_local = *self.local.lock().expect("peer local lock poisoned");
+
+            if admission.from_join {
+                if let Some(node_view) = view.nodes.get(&origin.peer.node) {
+                    if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
+                        return Err(HandshakeReject::NodeNotAllowed);
+                    }
+                    if let Some(current) = node_view.boot {
+                        return Err(HandshakeReject::StaleBoot { current });
+                    }
+                }
+                None
+            } else {
+                if current_local != admission.local {
+                    return Err(HandshakeReject::Protocol(
+                        "local node identity changed during handshake".into(),
+                    ));
+                }
+                let effective_view: &RegistryView = match admission.catch_up_view.as_deref() {
+                    Some(cv) if cv.applied > view.applied => cv,
+                    _ => &view,
+                };
+                if let Some(bound_gen) = admission.generation
+                    && effective_view.active_generation() != Some(bound_gen)
+                {
+                    if let Some(local_gen) = effective_view.active_generation() {
+                        return Err(HandshakeReject::GenerationMismatch {
+                            local: local_gen,
+                            remote: bound_gen,
+                        });
+                    }
+                    return Err(HandshakeReject::Protocol(
+                        "active generation changed during handshake".into(),
+                    ));
+                }
+
+                validate_peer_in_view(
+                    effective_view,
+                    current_local,
+                    origin.peer.node,
+                    origin.peer.boot,
+                    origin.class,
+                )?;
+
+                let node_view = effective_view
+                    .nodes
+                    .get(&origin.peer.node)
+                    .expect("validate_peer_in_view proved node exists");
+                if origin.dialed {
+                    let current_url = peer_endpoint_url(&node_view.url).ok();
+                    if current_url != admission.dialed_url {
+                        return Err(HandshakeReject::Protocol(
+                            "peer url changed during handshake".into(),
+                        ));
+                    }
+                }
+                node_view.boot
+            }
+        };
+
         let key = (origin.peer.node, origin.class);
         let replaced_id = if origin.dialed {
             links.outbound_index.insert(key, origin.link)
@@ -215,9 +434,14 @@ impl PeerState {
                 origin,
                 outbound,
                 close_tx,
+                dialed_url: admission.dialed_url.clone(),
+                generation: admission.generation,
+                peer_boot_at_register,
             },
         );
-        true
+        drop(links);
+        self.clear_handshake_failure(origin.peer.node, origin.class);
+        Ok(())
     }
 
     pub(crate) fn unregister_link(&self, origin: Origin) {
@@ -239,8 +463,8 @@ impl PeerState {
         to: NodeId,
         class: LinkClass,
         message: PeerMessage,
-    ) -> Result<(), PeerSendError> {
-        let outbound = {
+    ) -> Result<Origin, PeerSendError> {
+        let (origin, outbound) = {
             let links = self.links.lock().expect("peer links lock poisoned");
             let Some(&link_id) = links.outbound_index.get(&(to, class)) else {
                 let view = self.view.lock().expect("peer view lock poisoned");
@@ -249,12 +473,13 @@ impl PeerState {
                 }
                 return Err(PeerSendError::Disconnected);
             };
-            links.by_link_id.get(&link_id).map(|r| r.outbound.clone())
+            match links.by_link_id.get(&link_id) {
+                Some(r) => (r.origin, r.outbound.clone()),
+                None => return Err(PeerSendError::Disconnected),
+            }
         };
-        match outbound {
-            Some(sender) => sender.try_send(message),
-            None => Err(PeerSendError::Disconnected),
-        }
+        outbound.try_send(message)?;
+        Ok(origin)
     }
 
     pub(crate) fn reply(&self, origin: Origin, message: PeerMessage) -> Result<(), PeerSendError> {
@@ -263,6 +488,7 @@ impl PeerState {
             links
                 .by_link_id
                 .get(&origin.link)
+                .filter(|r| r.origin == origin)
                 .map(|r| r.outbound.clone())
         };
         match outbound {
@@ -272,23 +498,29 @@ impl PeerState {
     }
 
     pub(crate) fn update(&self, new_view: Arc<RegistryView>, new_local: PeerId) {
-        let (old_view, old_local) = {
+        let old_local = {
             let mut vg = self.view.lock().expect("peer view lock poisoned");
             let mut lg = self.local.lock().expect("peer local lock poisoned");
-            let prev_v = std::mem::replace(&mut *vg, Arc::clone(&new_view));
-            let prev_l = std::mem::replace(&mut *lg, new_local);
-            (prev_v, prev_l)
+            *vg = Arc::clone(&new_view);
+            std::mem::replace(&mut *lg, new_local)
         };
 
         // Close any active links invalidated by the new registry state or our
-        // own boot transition (a link's NodeId and boot_slot remain fixed for
-        // its lifetime).
+        // own boot transition (a link's NodeId, generation, and boot_slot remain
+        // fixed for its lifetime).
         let local_boot_changed = old_local != new_local;
+        let new_gen = new_view.active_generation();
         {
             let links = self.links.lock().expect("peer links lock poisoned");
             for reg in links.by_link_id.values() {
                 if local_boot_changed {
                     let _ = reg.close_tx.send(Some(DisconnectReason::LocalBootChanged));
+                    continue;
+                }
+                if reg.generation.is_some() && reg.generation != new_gen {
+                    let _ = reg.close_tx.send(Some(DisconnectReason::ProtocolError(
+                        "active generation changed".into(),
+                    )));
                     continue;
                 }
                 let peer_node = reg.origin.peer.node;
@@ -301,20 +533,17 @@ impl PeerState {
                             let _ = reg.close_tx.send(Some(DisconnectReason::Blocked));
                             continue;
                         }
-                        if let (Some(link_boot), Some(cur_boot)) =
-                            (reg.origin.peer.boot, node_view.boot)
-                            && link_boot < cur_boot
-                        {
-                            let _ = reg
-                                .close_tx
-                                .send(Some(DisconnectReason::Superseded { by: cur_boot }));
-                            continue;
+                        if let Some(cur_boot) = node_view.boot {
+                            let effective_boot = reg.origin.peer.boot.or(reg.peer_boot_at_register);
+                            if effective_boot.is_none_or(|b| cur_boot > b) {
+                                let _ = reg
+                                    .close_tx
+                                    .send(Some(DisconnectReason::Superseded { by: cur_boot }));
+                                continue;
+                            }
                         }
                         if reg.origin.dialed
-                            && old_view
-                                .nodes
-                                .get(&peer_node)
-                                .is_some_and(|old_n| old_n.url != node_view.url)
+                            && peer_endpoint_url(&node_view.url).ok() != reg.dialed_url
                         {
                             let _ = reg.close_tx.send(Some(DisconnectReason::UrlChanged));
                         }
@@ -350,7 +579,7 @@ impl PeerState {
             .map(|n| n.url.clone())
     }
 
-    fn desired_outbound_targets(&self) -> HashMap<(NodeId, LinkClass), String> {
+    fn desired_outbound_targets(&self) -> HashMap<(NodeId, LinkClass), DialerTarget> {
         let (view, local) = self.snapshot();
         let mut out = HashMap::new();
         for (&node_id, node_view) in view.nodes.iter() {
@@ -360,19 +589,32 @@ impl PeerState {
             if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
                 continue;
             }
-            out.insert((node_id, LinkClass::Control), node_view.url.clone());
+            let target = DialerTarget {
+                url: node_view.url.clone(),
+                peer_boot: node_view.boot,
+                local,
+            };
+            out.insert((node_id, LinkClass::Control), target.clone());
             if local.boot.is_some() && node_view.boot.is_some() {
-                out.insert((node_id, LinkClass::Data), node_view.url.clone());
+                out.insert((node_id, LinkClass::Data), target.clone());
             }
             if self.dial_bulk {
-                out.insert((node_id, LinkClass::Bulk), node_view.url.clone());
+                out.insert((node_id, LinkClass::Bulk), target);
             }
         }
         out
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DialerTarget {
+    url: String,
+    peer_boot: Option<Slot>,
+    local: PeerId,
+}
+
 struct DialerWorker {
+    target: DialerTarget,
     nudge_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
@@ -457,11 +699,9 @@ fn reconcile_dialers(
     let active_keys: HashSet<(NodeId, LinkClass)> = workers.keys().copied().collect();
 
     for key in active_keys {
-        if !desired.contains_key(&key)
-            && let Some(worker) = workers.remove(&key)
-        {
-            // Signal graceful stop and let the active link finish teardown and
-            // emit PeerEvent::Down rather than aborting it mid-cleanup.
+        let should_remove = !desired.contains_key(&key)
+            || workers.get(&key).is_some_and(|w| w.handle.is_finished());
+        if should_remove && let Some(worker) = workers.remove(&key) {
             let _ = worker.stop_tx.send(true);
             let handle = worker.handle;
             draining.spawn(async move {
@@ -470,9 +710,12 @@ fn reconcile_dialers(
         }
     }
 
-    for (key, _url) in desired {
-        if let Some(worker) = workers.get(&key) {
-            let _ = worker.nudge_tx.send(seq);
+    for (key, target) in desired {
+        if let Some(worker) = workers.get_mut(&key) {
+            if worker.target != target {
+                worker.target = target;
+                let _ = worker.nudge_tx.send(seq);
+            }
         } else {
             let (nudge_tx, nudge_rx) = watch::channel(seq);
             let (stop_tx, stop_rx) = watch::channel(false);
@@ -481,6 +724,7 @@ fn reconcile_dialers(
             workers.insert(
                 key,
                 DialerWorker {
+                    target,
                     nudge_tx,
                     stop_tx,
                     handle,
@@ -504,7 +748,11 @@ async fn dialer_loop(
             break;
         }
         let Some(raw_url) = state.peer_url(target_node) else {
-            break;
+            if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+                break;
+            }
+            attempt = 0;
+            continue;
         };
         let Ok(ws_url) = peer_endpoint_url(&raw_url) else {
             if wait_backoff(&state.limits, &mut attempt, &mut nudge_rx, &mut stop_rx).await {
@@ -514,7 +762,11 @@ async fn dialer_loop(
         };
 
         let Ok(tls) = state.tls_config() else {
-            break;
+            if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+                break;
+            }
+            attempt = 0;
+            continue;
         };
 
         let mut ws_cfg = WebSocketConfig::default();
@@ -522,6 +774,7 @@ async fn dialer_loop(
         ws_cfg.max_frame_size = Some(FRAME_BYTES);
 
         let dial_res = tokio::select! {
+            biased;
             _ = stop_rx.changed() => break,
             res = tokio::time::timeout(
                 state.limits.handshake_timeout,
@@ -534,36 +787,92 @@ async fn dialer_loop(
             ) => res,
         };
 
-        if let Ok(Ok((ws, _))) = dial_res
-            && let Ok(reason) =
-                run_outbound_connection(ws, Arc::clone(&state), target_node, class, ws_url).await
-        {
-            attempt = 0;
-            if matches!(
-                reason,
-                DisconnectReason::Shutdown | DisconnectReason::Blocked
-            ) {
-                break;
+        match dial_res {
+            Ok(Ok((ws, _))) => {
+                match run_outbound_connection(
+                    ws,
+                    Arc::clone(&state),
+                    target_node,
+                    class,
+                    ws_url,
+                    stop_rx.clone(),
+                )
+                .await
+                {
+                    Ok(reason) => {
+                        attempt = 0;
+                        if matches!(reason, DisconnectReason::Shutdown) {
+                            break;
+                        }
+                        if matches!(reason, DisconnectReason::Blocked) {
+                            // If a peer flipped Blocked -> Active in one batch,
+                            // peer_url() is already Some again and we redial
+                            // right away; otherwise wait quietly for a nudge.
+                            if state.peer_url(target_node).is_some() {
+                                continue;
+                            }
+                            if !wait_for_nudge_or_stop(&mut nudge_rx, &mut stop_rx).await {
+                                break;
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            reason,
+                            DisconnectReason::UrlChanged
+                                | DisconnectReason::Superseded { .. }
+                                | DisconnectReason::LocalBootChanged
+                        ) {
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        state.record_handshake_failure(Some(target_node), Some(class), true, err);
+                    }
+                }
             }
-            if matches!(
-                reason,
-                DisconnectReason::UrlChanged
-                    | DisconnectReason::Superseded { .. }
-                    | DisconnectReason::LocalBootChanged
-            ) {
-                // Immediate redial when topology explicitly moved.
-                continue;
+            Ok(Err(err)) => {
+                state.record_handshake_failure(
+                    Some(target_node),
+                    Some(class),
+                    true,
+                    HandshakeError::Transport(err.to_string()),
+                );
+            }
+            Err(_) => {
+                state.record_handshake_failure(
+                    Some(target_node),
+                    Some(class),
+                    true,
+                    HandshakeError::Timeout,
+                );
             }
         }
 
+        if nudge_rx.has_changed().unwrap_or(false) {
+            let _ = nudge_rx.borrow_and_update();
+            attempt = 0;
+            continue;
+        }
         if !wait_backoff(&state.limits, &mut attempt, &mut nudge_rx, &mut stop_rx).await {
             break;
         }
     }
 }
 
+async fn wait_for_nudge_or_stop(
+    nudge_rx: &mut watch::Receiver<u64>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        changed = stop_rx.changed() => changed.is_ok() && !*stop_rx.borrow(),
+        changed = nudge_rx.changed() => changed.is_ok(),
+    }
+}
+
 /// Sleeps for a jittered exponential backoff interval, returning `false` if
-/// stopped or `true` if ready to dial again (waking early if topology changed).
+/// stopped or `true` if ready to dial again (waking early if this peer's
+/// target changed).
 async fn wait_backoff(
     limits: &PeerLimits,
     attempt: &mut u32,
@@ -573,7 +882,8 @@ async fn wait_backoff(
     *attempt = attempt.saturating_add(1);
     let delay = jittered_backoff(limits.reconnect_base, limits.reconnect_max, *attempt);
     tokio::select! {
-        _ = stop_rx.changed() => !*stop_rx.borrow(),
+        biased;
+        changed = stop_rx.changed() => changed.is_ok() && !*stop_rx.borrow(),
         changed = nudge_rx.changed() => {
             if changed.is_err() {
                 return false;
@@ -585,7 +895,7 @@ async fn wait_backoff(
     }
 }
 
-fn jittered_backoff(base: Duration, max: Duration, attempt: u32) -> Duration {
+pub(crate) fn jittered_backoff(base: Duration, max: Duration, attempt: u32) -> Duration {
     let base_ms = u64::try_from(base.as_millis()).unwrap_or(50).max(1);
     let max_ms = u64::try_from(max.as_millis()).unwrap_or(1_000).max(base_ms);
     let shift = attempt.saturating_sub(1).min(10);
@@ -598,4 +908,26 @@ fn jittered_backoff(base: Duration, max: Duration, attempt: u32) -> Duration {
         ceiling / 2
     };
     Duration::from_millis(jitter_ms.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jittered_backoff_stays_within_bounded_exponential_ceiling() {
+        let base = Duration::from_millis(50);
+        let max = Duration::from_millis(1_000);
+        for attempt in 1..=20 {
+            let expected_cap = base
+                .as_millis()
+                .saturating_mul(1u128 << (attempt - 1).min(10))
+                .min(max.as_millis()) as u64;
+            for _ in 0..64 {
+                let d = jittered_backoff(base, max, attempt);
+                assert!(d >= Duration::from_millis(1));
+                assert!(d <= Duration::from_millis(expected_cap));
+            }
+        }
+    }
 }

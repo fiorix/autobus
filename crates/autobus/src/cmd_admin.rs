@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use autobus_core::id::{ClusterId, JoinToken, ShardId, TokenId};
 use autobus_nats::{
     Client, ClientError, ClusterInfoResponse, NodeInfo, NodeListRequest, NodeListResponse,
-    ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary, TokenCreateRequest,
-    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
+    NodePromoteRequest, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
+    TokenCreateRequest, parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles,
+    roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -32,6 +33,16 @@ pub struct NodeArgs {
 enum NodeCommand {
     /// List registered cluster nodes and their liveness state.
     List(NodeListArgs),
+    /// Promote one or more nodes into the consensus voter set.
+    Promote(NodePromoteArgs),
+}
+
+/// Arguments for `autobus node promote`.
+#[derive(Args, Debug)]
+pub struct NodePromoteArgs {
+    /// One or more numeric node IDs to add to the voter set.
+    #[arg(required = true, num_args = 1.., value_name = "NODE")]
+    pub nodes: Vec<u64>,
 }
 
 /// Arguments for `autobus node list`.
@@ -173,7 +184,57 @@ pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
 pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
     match args.command {
         NodeCommand::List(list) => run_node_list(global, list).await,
+        NodeCommand::Promote(promote) => run_node_promote(global, promote).await,
     }
+}
+
+async fn run_node_promote(global: &GlobalOpts, args: NodePromoteArgs) -> u8 {
+    let req = NodePromoteRequest {
+        nodes: args.nodes,
+        expect: None,
+    };
+    if let Err(msg) = req.parse_and_validate() {
+        eprintln!("autobus node promote: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "node promote").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.promote_nodes(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "node promote",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("node promote", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            writeln!(out, "voters: {}", join_u32(&resp.voters))
+        }
+    })
 }
 
 async fn run_node_list(global: &GlobalOpts, args: NodeListArgs) -> u8 {

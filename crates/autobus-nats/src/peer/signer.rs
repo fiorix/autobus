@@ -80,8 +80,9 @@ impl NodeSigner {
         self.node_key
     }
 
-    /// Encodes this signer's `SN...` seed string.
-    pub fn seed_string(&self) -> String {
+    /// Encodes this signer's `SN...` seed string (tests only).
+    #[cfg(test)]
+    pub(crate) fn seed_string(&self) -> String {
         self.keypair
             .seed()
             .expect("NodeSigner always holds a private seed")

@@ -25,8 +25,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
-    ClusterInfoResponse, NodeListRequest, NodeListResponse, ShardInfoRequest, ShardInfoResponse,
-    ShardListRequest, ShardListResponse, TokenCreateRequest, TokenCreateResponse,
+    ClusterInfoResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    NodePromoteResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse,
+    TokenCreateRequest, TokenCreateResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -370,6 +371,24 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<NodeListResponse>(&payload)
+    }
+
+    /// Promotes one or more nodes into the consensus voter set via
+    /// `$AB.API.NODE.PROMOTE` (admin permission).
+    pub async fn promote_nodes(
+        &self,
+        req: &NodePromoteRequest,
+    ) -> Result<NodePromoteResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodePromoteRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.PROMOTE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodePromoteResponse>(&payload)
     }
 
     /// Fetches one page of shard summaries via `$AB.API.SHARD.LIST` (read permission).

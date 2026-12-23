@@ -2,8 +2,8 @@
 //! keepalive, and bounded teardown.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
@@ -14,7 +14,8 @@ use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -22,14 +23,15 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 
-use crate::peer::manager::PeerState;
+use crate::peer::manager::{LinkAdmission, PeerState};
 use crate::peer::proto::{
     ClientAuth, ClientHello, ConnectHello, DecodedFrame, FrameDecoder, HandshakeReject,
-    HandshakeRole, JoinHello, JoinServerHello, JoinSubmit, LOCAL_CAPABILITIES, PeerFrame,
-    ProbeHello, ProbeReply, ServerAuthAck, ServerHandshakeMsg, ServerHello, TranscriptInput,
-    WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_join_challenge_transcript,
-    build_join_submit_transcript, build_link_transcript, build_probe_transcript,
-    encode_message_frames, negotiate_version, peer_endpoint_url,
+    HandshakeRole, JoinHello, JoinServerHello, JoinSubmit, LOCAL_CAPABILITIES,
+    MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, PeerFrame, ProbeHello, ProbeReply,
+    ServerAuthAck, ServerHandshakeMsg, ServerHello, TranscriptInput, WIRE_VERSION_MAX,
+    WIRE_VERSION_MIN, build_join_challenge_transcript, build_join_submit_transcript,
+    build_link_transcript, build_probe_transcript, encode_message_frames, negotiate_version,
+    peer_endpoint_url,
 };
 use crate::peer::signer::{NodeSigner, verify_node_signature};
 use crate::peer::{DisconnectReason, PeerEvent, PeerSendError};
@@ -62,41 +64,58 @@ impl fmt::Display for HandshakeError {
     }
 }
 
-enum OutboundItem {
-    Frames { frames: Vec<Bytes>, bytes: usize },
-    Control(Bytes),
-    WsPong(Bytes),
-    Close,
+struct OutboundFrames {
+    frames: Vec<Bytes>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ControlSlots {
+    ping: Option<u64>,
+    pong: Option<u64>,
+    closed: bool,
 }
 
 /// Non-blocking bounded sender for one active peer link.
+///
+/// Data frames travel through a bounded `mpsc::Sender` additionally gated by
+/// byte and message limits; keepalive pings, pongs, and close notifications
+/// occupy single replaceable slots so a flood of peer pings can never grow
+/// memory without bound.
 #[derive(Clone)]
 pub(crate) struct LinkOutbound {
     class: LinkClass,
-    tx: mpsc::UnboundedSender<OutboundItem>,
+    tx: mpsc::Sender<OutboundFrames>,
     queued_bytes: Arc<AtomicUsize>,
     queued_msgs: Arc<AtomicUsize>,
     max_bytes: usize,
     max_msgs: usize,
     next_stream_id: Arc<AtomicU32>,
+    control: Arc<Mutex<ControlSlots>>,
+    control_notify: Arc<Notify>,
+}
+
+struct OutboundPair {
+    outbound: LinkOutbound,
+    rx: mpsc::Receiver<OutboundFrames>,
 }
 
 impl LinkOutbound {
-    fn new(
-        class: LinkClass,
-        tx: mpsc::UnboundedSender<OutboundItem>,
-        max_bytes: usize,
-        max_msgs: usize,
-    ) -> Self {
-        Self {
+    fn create(class: LinkClass, max_bytes: usize, max_msgs: usize) -> OutboundPair {
+        let cap = max_msgs.max(1);
+        let (tx, rx) = mpsc::channel(cap);
+        let outbound = Self {
             class,
             tx,
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             queued_msgs: Arc::new(AtomicUsize::new(0)),
-            max_bytes,
-            max_msgs,
+            max_bytes: max_bytes.max(1),
+            max_msgs: cap,
             next_stream_id: Arc::new(AtomicU32::new(1)),
-        }
+            control: Arc::new(Mutex::new(ControlSlots::default())),
+            control_notify: Arc::new(Notify::new()),
+        };
+        OutboundPair { outbound, rx }
     }
 
     pub(crate) fn try_send(&self, message: PeerMessage) -> Result<(), PeerSendError> {
@@ -127,28 +146,106 @@ impl LinkOutbound {
             });
         }
 
-        if self
-            .tx
-            .send(OutboundItem::Frames { frames, bytes })
-            .is_err()
-        {
-            self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
-            self.queued_msgs.fetch_sub(1, Ordering::AcqRel);
-            return Err(PeerSendError::Disconnected);
+        match self.tx.try_send(OutboundFrames { frames, bytes }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                self.queued_msgs.fetch_sub(1, Ordering::AcqRel);
+                Err(PeerSendError::Full {
+                    class: self.class,
+                    queued_bytes: self.queued_bytes.load(Ordering::Acquire),
+                })
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                self.queued_msgs.fetch_sub(1, Ordering::AcqRel);
+                Err(PeerSendError::Disconnected)
+            }
         }
-        Ok(())
     }
 
-    fn send_control(&self, frame: Bytes) -> bool {
-        self.tx.send(OutboundItem::Control(frame)).is_ok()
+    fn set_ping(&self, seq: u64) -> bool {
+        if self.tx.is_closed() {
+            return false;
+        }
+        {
+            let mut c = self.control.lock().expect("control lock poisoned");
+            if c.closed {
+                return false;
+            }
+            c.ping = Some(seq);
+        }
+        self.control_notify.notify_one();
+        true
     }
 
-    fn send_ws_pong(&self, data: Bytes) -> bool {
-        self.tx.send(OutboundItem::WsPong(data)).is_ok()
+    fn set_pong(&self, seq: u64) -> bool {
+        if self.tx.is_closed() {
+            return false;
+        }
+        {
+            let mut c = self.control.lock().expect("control lock poisoned");
+            if c.closed {
+                return false;
+            }
+            c.pong = Some(seq);
+        }
+        self.control_notify.notify_one();
+        true
     }
 
     fn close(&self) {
-        let _ = self.tx.send(OutboundItem::Close);
+        {
+            let mut c = self.control.lock().expect("control lock poisoned");
+            c.closed = true;
+        }
+        self.control_notify.notify_one();
+    }
+}
+
+/// Ensures an admitted link is always unregistered and its writer task stopped
+/// even if the connection task is cancelled or aborted externally.
+struct ActiveLinkGuard {
+    state: Arc<PeerState>,
+    origin: Origin,
+    outbound: LinkOutbound,
+    writer_handle: Option<JoinHandle<()>>,
+    disarmed: bool,
+}
+
+impl ActiveLinkGuard {
+    fn new(state: Arc<PeerState>, origin: Origin, outbound: LinkOutbound) -> Self {
+        Self {
+            state,
+            origin,
+            outbound,
+            writer_handle: None,
+            disarmed: false,
+        }
+    }
+
+    fn attach_writer(&mut self, handle: JoinHandle<()>) {
+        self.writer_handle = Some(handle);
+    }
+
+    fn take_writer(&mut self) -> Option<JoinHandle<()>> {
+        self.writer_handle.take()
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ActiveLinkGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.state.unregister_link(self.origin);
+            self.outbound.close();
+            if let Some(handle) = self.writer_handle.take() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -158,7 +255,7 @@ fn random_nonce_32() -> Result<[u8; 32], HandshakeError> {
     Ok(nonce)
 }
 
-async fn recv_binary_frame<S>(ws_rx: &mut S, deadline: Instant) -> Result<Bytes, HandshakeError>
+async fn recv_handshake_frame<S>(ws_rx: &mut S, deadline: Instant) -> Result<Bytes, HandshakeError>
 where
     S: Stream<Item = Result<Message, WsError>> + Unpin,
 {
@@ -176,7 +273,7 @@ where
         let frame = frame_res.map_err(|e| HandshakeError::Transport(e.to_string()))?;
         match frame {
             Message::Binary(data) => {
-                if data.len() > FRAME_BYTES {
+                if data.len() > MAX_HANDSHAKE_FRAME_BYTES {
                     return Err(HandshakeError::LocalReject(HandshakeReject::Protocol(
                         "handshake frame exceeds limit".into(),
                     )));
@@ -221,7 +318,7 @@ async fn maybe_catch_up(
     remote_boot: Option<Slot>,
     remote_slot: Slot,
     deadline: Instant,
-) -> Arc<RegistryView> {
+) -> (Arc<RegistryView>, Option<Arc<RegistryView>>) {
     let needs_catchup = match view.nodes.get(&remote_node) {
         None => true,
         Some(node) => {
@@ -231,26 +328,33 @@ async fn maybe_catch_up(
         }
     };
     if !needs_catchup {
-        return view;
+        return (view, None);
     }
     let target = remote_slot.max(remote_boot.unwrap_or(Slot(0)));
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
-        return view;
+        return (view, None);
     }
-    if let Some(refreshed) = state.run_catch_up(target, rem).await {
-        return refreshed;
+    if let Some(refreshed) = state.run_catch_up(target, rem).await
+        && refreshed.applied > view.applied
+    {
+        return (Arc::clone(&refreshed), Some(refreshed));
     }
-    state.snapshot().0
+    let latest = state.snapshot().0;
+    if latest.applied > view.applied {
+        (latest, None)
+    } else {
+        (view, None)
+    }
 }
 
-fn validate_peer_in_view(
+pub(crate) fn validate_peer_in_view(
     view: &RegistryView,
     local: PeerId,
     remote_node: NodeId,
     remote_boot: Option<Slot>,
     class: LinkClass,
-) -> Result<autobus_core::id::NodeKey, HandshakeReject> {
+) -> Result<NodeKey, HandshakeReject> {
     if remote_node == local.node {
         return Err(HandshakeReject::Protocol("self peer connection".into()));
     }
@@ -263,10 +367,20 @@ fn validate_peer_in_view(
     if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
         return Err(HandshakeReject::NodeNotAllowed);
     }
-    if let (Some(claimed), Some(current)) = (remote_boot, node_view.boot)
-        && claimed < current
-    {
-        return Err(HandshakeReject::StaleBoot { current });
+    if let Some(claimed) = remote_boot {
+        if let Some(current) = node_view.boot
+            && claimed < current
+        {
+            return Err(HandshakeReject::StaleBoot { current });
+        }
+        // Reject a claimed boot slot that the local applied view already
+        // covers without recording that boot for this node.
+        if view.applied >= claimed && node_view.boot != Some(claimed) {
+            return Err(HandshakeReject::Protocol(format!(
+                "claimed boot slot {claimed} is refuted by applied slot {}",
+                view.applied
+            )));
+        }
     }
     Ok(node_view.key)
 }
@@ -333,6 +447,9 @@ pub(crate) async fn run_probe(
     timeout: Duration,
 ) -> Result<ProbeResult, ProbeError> {
     let ws_url = peer_endpoint_url(url).map_err(ProbeError::Config)?;
+    if ws_url.len() > MAX_DIALED_URL_BYTES {
+        return Err(ProbeError::Config("peer URL exceeds maximum length".into()));
+    }
     let deadline = Instant::now() + timeout;
 
     let mut ws_cfg = WebSocketConfig::default();
@@ -366,7 +483,7 @@ pub(crate) async fn run_probe(
         .await
         .map_err(map_handshake_to_probe_err)?;
 
-    let raw_reply = recv_binary_frame(&mut ws_rx, deadline)
+    let raw_reply = recv_handshake_frame(&mut ws_rx, deadline)
         .await
         .map_err(map_handshake_to_probe_err)?;
     let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
@@ -410,8 +527,9 @@ where
 {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let deadline = Instant::now() + timeout;
-    if let Ok(first) = recv_binary_frame(&mut ws_rx, deadline).await
+    if let Ok(first) = recv_handshake_frame(&mut ws_rx, deadline).await
         && let Ok(ConnectHello::Probe(probe)) = ConnectHello::from_slice(&first)
+        && probe.dialed_url.len() <= MAX_DIALED_URL_BYTES
     {
         let _ = answer_probe(&mut ws_tx, &signer, None, &probe, deadline).await;
     }
@@ -429,6 +547,11 @@ async fn answer_probe<Tx>(
 where
     Tx: Sink<Message, Error = WsError> + Unpin,
 {
+    if probe.dialed_url.len() > MAX_DIALED_URL_BYTES {
+        return Err(HandshakeError::LocalReject(HandshakeReject::Protocol(
+            "probe dialed_url exceeds limit".into(),
+        )));
+    }
     let key = signer.node_key();
     let transcript = build_probe_transcript(&probe.nonce, &probe.dialed_url, key, local_peer);
     let signature = signer
@@ -572,14 +695,7 @@ impl JoinLink {
                     }
                     Err(err) => return Err(JoinError::Protocol(err.to_string())),
                 },
-                Message::Ping(data) => {
-                    let _ = tokio::time::timeout(
-                        WRITER_FLUSH_GRACE,
-                        self.inner.ws_tx.send(Message::Pong(data)),
-                    )
-                    .await;
-                }
-                Message::Pong(_) => {}
+                Message::Ping(_) | Message::Pong(_) => {}
                 Message::Close(_) => {
                     return Err(JoinError::Transport("seed closed join link".into()));
                 }
@@ -632,6 +748,9 @@ pub(crate) async fn run_dial_join(
     timeout: Duration,
 ) -> Result<JoinOutcome, JoinError> {
     let ws_url = peer_endpoint_url(seed_url).map_err(JoinError::Config)?;
+    if ws_url.len() > MAX_DIALED_URL_BYTES {
+        return Err(JoinError::Config("seed URL exceeds maximum length".into()));
+    }
     let deadline = Instant::now() + timeout;
 
     let mut ws_cfg = WebSocketConfig::default();
@@ -669,7 +788,7 @@ pub(crate) async fn run_dial_join(
         .await
         .map_err(map_handshake_to_join_err)?;
 
-    let raw_challenge = recv_binary_frame(&mut ws_rx, deadline)
+    let raw_challenge = recv_handshake_frame(&mut ws_rx, deadline)
         .await
         .map_err(map_handshake_to_join_err)?;
     let (version, cluster_id, seed_key, seed_nonce) =
@@ -690,6 +809,12 @@ pub(crate) async fn run_dial_join(
                         actual: cluster_id,
                     });
                 }
+                if !(WIRE_VERSION_MIN..=WIRE_VERSION_MAX).contains(&version) {
+                    return Err(JoinError::Rejected(HandshakeReject::IncompatibleVersion {
+                        local_min: WIRE_VERSION_MIN,
+                        local_max: WIRE_VERSION_MAX,
+                    }));
+                }
                 let transcript = build_join_challenge_transcript(
                     cluster_id,
                     version,
@@ -699,13 +824,16 @@ pub(crate) async fn run_dial_join(
                     &nonce,
                     &ws_url,
                 );
-                if verify_node_signature(seed_key, &transcript, &signature).is_err() {
-                    return Err(JoinError::BadSignature);
-                }
+                verify_node_signature(seed_key, &transcript, &signature)
+                    .map_err(|_| JoinError::BadSignature)?;
                 (version, cluster_id, seed_key, nonce)
             }
             Ok(JoinServerHello::Reject(reason)) => return Err(JoinError::Rejected(reason)),
-            Err(err) => return Err(JoinError::Protocol(err.to_string())),
+            Err(err) => {
+                return Err(JoinError::Protocol(format!(
+                    "invalid JoinServerHello: {err}"
+                )));
+            }
         };
 
     let submit_transcript = build_join_submit_transcript(
@@ -729,7 +857,7 @@ pub(crate) async fn run_dial_join(
         .await
         .map_err(map_handshake_to_join_err)?;
 
-    let raw_answer = recv_binary_frame(&mut ws_rx, deadline)
+    let raw_answer = recv_handshake_frame(&mut ws_rx, deadline)
         .await
         .map_err(map_handshake_to_join_err)?;
     let answer = JoinAnswer::from_slice(&raw_answer)
@@ -778,10 +906,25 @@ async fn run_inbound_join<Tx, Rx>(
     state: Arc<PeerState>,
     hello: JoinHello,
     handshake_deadline: Instant,
+    mut server_shutdown_rx: watch::Receiver<bool>,
+    handshake_permit: OwnedSemaphorePermit,
 ) where
     Tx: Sink<Message, Error = WsError> + Send + Unpin + 'static,
     Rx: Stream<Item = Result<Message, WsError>> + Unpin,
 {
+    if hello.dialed_url.len() > MAX_DIALED_URL_BYTES {
+        let reject = HandshakeReject::Protocol("join dialed_url exceeds limit".into());
+        let _ = send_binary_frame(
+            &mut ws_tx,
+            JoinServerHello::Reject(reject).to_bytes(),
+            handshake_deadline,
+        )
+        .await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        return;
+    }
+
     let Some(version) = negotiate_version(
         state.min_version,
         state.max_version,
@@ -803,7 +946,7 @@ async fn run_inbound_join<Tx, Rx>(
         return;
     };
 
-    let (view, _) = state.snapshot();
+    let (view, local) = state.snapshot();
     let cluster_id = view.cluster.cluster_id;
     let seed_key = state.signer.node_key();
     let Ok(seed_nonce) = random_nonce_32() else {
@@ -835,7 +978,7 @@ async fn run_inbound_join<Tx, Rx>(
         return;
     }
 
-    let Ok(raw_submit) = recv_binary_frame(&mut ws_rx, handshake_deadline).await else {
+    let Ok(raw_submit) = recv_handshake_frame(&mut ws_rx, handshake_deadline).await else {
         return;
     };
     let Ok(submit) = JoinSubmit::from_slice(&raw_submit) else {
@@ -882,6 +1025,19 @@ async fn run_inbound_join<Tx, Rx>(
     tokio::pin!(join_deadline);
 
     let answer = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => {
+            state.remove_pending_join(link_id);
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
+        _ = server_shutdown_rx.changed() => {
+            state.remove_pending_join(link_id);
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+            return;
+        }
         res = answer_rx => match res {
             Ok(ans) => ans,
             Err(_) => {
@@ -891,12 +1047,6 @@ async fn run_inbound_join<Tx, Rx>(
             }
         },
         _ = &mut join_deadline => {
-            state.remove_pending_join(link_id);
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
-            let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
-            return;
-        }
-        _ = shutdown_rx.changed() => {
             state.remove_pending_join(link_id);
             let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
             let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
@@ -927,7 +1077,36 @@ async fn run_inbound_join<Tx, Rx>(
                 dialed: false,
                 link: link_id,
             };
-            run_active_link(ws_tx, ws_rx, state, origin).await;
+            let admission = LinkAdmission {
+                local,
+                generation: None,
+                dialed_url: None,
+                catch_up_view: None,
+                from_join: true,
+            };
+            let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
+            let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
+            let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
+            if state
+                .register_link(origin, pair.outbound.clone(), close_tx, &admission)
+                .is_err()
+            {
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None)))
+                    .await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+                return;
+            }
+            drop(handshake_permit);
+            run_active_link_registered(
+                ws_tx,
+                ws_rx,
+                state,
+                origin,
+                pair,
+                close_rx,
+                server_shutdown_rx,
+            )
+            .await;
         }
         JoinAnswer::Refused(_) => {
             let _ =
@@ -940,16 +1119,21 @@ async fn run_inbound_join<Tx, Rx>(
 /// Runs an accepted `/_autobus/peer` WebSocket connection through a `Probe`
 /// response, a `Join` admission link, or the 3-step link handshake and active
 /// message loop.
-pub(crate) async fn run_inbound_connection<S>(ws: S, state: Arc<PeerState>)
-where
+pub(crate) async fn run_inbound_connection<S>(
+    ws: S,
+    state: Arc<PeerState>,
+    server_shutdown_rx: watch::Receiver<bool>,
+    handshake_permit: OwnedSemaphorePermit,
+) where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
 {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let deadline = Instant::now() + state.limits.handshake_timeout;
 
-    let first = match recv_binary_frame(&mut ws_rx, deadline).await {
+    let first = match recv_handshake_frame(&mut ws_rx, deadline).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) => {
+            state.record_handshake_failure(None, None, false, err);
             let _ =
                 tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
             let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
@@ -967,12 +1151,27 @@ where
             return;
         }
         Ok(ConnectHello::Join(join_hello)) => {
-            run_inbound_join(ws_tx, ws_rx, state, join_hello, deadline).await;
+            run_inbound_join(
+                ws_tx,
+                ws_rx,
+                state,
+                join_hello,
+                deadline,
+                server_shutdown_rx,
+                handshake_permit,
+            )
+            .await;
             return;
         }
         Ok(ConnectHello::Link(hello)) => hello,
         Err(err) => {
             let reject = HandshakeReject::Protocol(err.to_string());
+            state.record_handshake_failure(
+                None,
+                None,
+                false,
+                HandshakeError::LocalReject(reject.clone()),
+            );
             let _ = send_binary_frame(
                 &mut ws_tx,
                 ServerHandshakeMsg::Reject(reject).to_bytes(),
@@ -986,9 +1185,12 @@ where
         }
     };
 
+    let claimed_node = hello.node;
+    let claimed_class = hello.class;
     let admitted = match handshake_inbound(&mut ws_tx, &mut ws_rx, &state, hello, deadline).await {
         Ok(admitted) => admitted,
-        Err(_) => {
+        Err(err) => {
+            state.record_handshake_failure(Some(claimed_node), Some(claimed_class), false, err);
             let _ =
                 tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
             let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
@@ -1003,7 +1205,56 @@ where
         dialed: false,
         link: link_id,
     };
-    run_active_link(ws_tx, ws_rx, state, origin).await;
+    let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
+    let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
+    let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
+
+    // Register atomically under the links lock BEFORE answering ServerAuthAck::Ok
+    // so any block, removal, supersede, or local boot change applied while the
+    // handshake was parked rejects the link instead of admitting it.
+    if let Err(reject) =
+        state.register_link(origin, pair.outbound.clone(), close_tx, &admitted.admission)
+    {
+        state.record_handshake_failure(
+            Some(origin.peer.node),
+            Some(origin.class),
+            false,
+            HandshakeError::LocalReject(reject.clone()),
+        );
+        let _ = send_binary_frame(
+            &mut ws_tx,
+            ServerAuthAck::Reject(reject).to_bytes(),
+            deadline,
+        )
+        .await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        return;
+    }
+
+    let mut guard = ActiveLinkGuard::new(Arc::clone(&state), origin, pair.outbound.clone());
+    if let Err(err) = send_binary_frame(&mut ws_tx, ServerAuthAck::Ok.to_bytes(), deadline).await {
+        state.record_handshake_failure(Some(origin.peer.node), Some(origin.class), false, err);
+        drop(guard);
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        return;
+    }
+
+    // Handshake finished; release the concurrency permit before entering the
+    // long-lived active link loop.
+    drop(handshake_permit);
+    guard.disarm();
+    run_active_link_registered(
+        ws_tx,
+        ws_rx,
+        state,
+        origin,
+        pair,
+        close_rx,
+        server_shutdown_rx,
+    )
+    .await;
 }
 
 /// Runs a dialed `/_autobus/peer` WebSocket connection through the 3-step
@@ -1015,6 +1266,7 @@ pub(crate) async fn run_outbound_connection<S>(
     target_node: NodeId,
     class: LinkClass,
     dialed_url: String,
+    stop_rx: watch::Receiver<bool>,
 ) -> Result<DisconnectReason, HandshakeError>
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Send + 'static,
@@ -1049,13 +1301,27 @@ where
         dialed: true,
         link: link_id,
     };
-    let reason = run_active_link(ws_tx, ws_rx, state, origin).await;
+    let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
+    let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
+    let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
+
+    if let Err(reject) =
+        state.register_link(origin, pair.outbound.clone(), close_tx, &admitted.admission)
+    {
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
+        let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+        return Err(HandshakeError::LocalReject(reject));
+    }
+
+    let reason =
+        run_active_link_registered(ws_tx, ws_rx, state, origin, pair, close_rx, stop_rx).await;
     Ok(reason)
 }
 
 struct AdmittedPeer {
     peer: PeerId,
     class: LinkClass,
+    admission: LinkAdmission,
 }
 
 async fn handshake_inbound<Tx, Rx>(
@@ -1069,6 +1335,17 @@ where
     Tx: Sink<Message, Error = WsError> + Unpin,
     Rx: Stream<Item = Result<Message, WsError>> + Unpin,
 {
+    if hello.dialed_url.len() > MAX_DIALED_URL_BYTES {
+        let reject = HandshakeReject::Protocol("dialed_url exceeds maximum length".into());
+        let _ = send_binary_frame(
+            ws_tx,
+            ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
+            deadline,
+        )
+        .await;
+        return Err(HandshakeError::LocalReject(reject));
+    }
+
     let (view, local) = state.snapshot();
     if hello.cluster_id != view.cluster.cluster_id {
         let reject = HandshakeReject::ClusterMismatch;
@@ -1125,7 +1402,7 @@ where
     };
     let capabilities = LOCAL_CAPABILITIES & hello.capabilities;
 
-    let view = maybe_catch_up(
+    let (view, catch_up_view) = maybe_catch_up(
         state,
         view,
         hello.node,
@@ -1134,6 +1411,31 @@ where
         deadline,
     )
     .await;
+    // Re-check active generation if catch-up returned a newer view.
+    let Some(effective_gen) = view.active_generation() else {
+        let reject = HandshakeReject::Protocol("local node has no active generation".into());
+        let _ = send_binary_frame(
+            ws_tx,
+            ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
+            deadline,
+        )
+        .await;
+        return Err(HandshakeError::LocalReject(reject));
+    };
+    if hello.recovery_generation != effective_gen {
+        let reject = HandshakeReject::GenerationMismatch {
+            local: effective_gen,
+            remote: hello.recovery_generation,
+        };
+        let _ = send_binary_frame(
+            ws_tx,
+            ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
+            deadline,
+        )
+        .await;
+        return Err(HandshakeError::LocalReject(reject));
+    }
+
     let peer_key =
         match validate_peer_in_view(&view, local, hello.node, hello.boot_slot, hello.class) {
             Ok(key) => key,
@@ -1152,7 +1454,7 @@ where
     let acceptor_slot = view.applied;
     let server_transcript = build_link_transcript(&TranscriptInput {
         cluster_id: view.cluster.cluster_id,
-        recovery_generation: local_gen,
+        recovery_generation: effective_gen,
         version,
         capabilities,
         dialer_node: hello.node,
@@ -1175,7 +1477,7 @@ where
     let server_hello = ServerHello {
         version,
         capabilities,
-        recovery_generation: local_gen,
+        recovery_generation: effective_gen,
         node: local.node,
         boot_slot: local.boot,
         nonce: acceptor_nonce,
@@ -1189,7 +1491,7 @@ where
     )
     .await?;
 
-    let third = recv_binary_frame(ws_rx, deadline).await?;
+    let third = recv_handshake_frame(ws_rx, deadline).await?;
     let auth = match ClientAuth::from_slice(&third) {
         Ok(auth) => auth,
         Err(err) => {
@@ -1206,7 +1508,7 @@ where
 
     let dialer_transcript = build_link_transcript(&TranscriptInput {
         cluster_id: view.cluster.cluster_id,
-        recovery_generation: local_gen,
+        recovery_generation: effective_gen,
         version,
         capabilities,
         dialer_node: hello.node,
@@ -1232,14 +1534,19 @@ where
         return Err(HandshakeError::LocalReject(reject));
     }
 
-    send_binary_frame(ws_tx, ServerAuthAck::Ok.to_bytes(), deadline).await?;
-
     Ok(AdmittedPeer {
         peer: PeerId {
             node: hello.node,
             boot: hello.boot_slot,
         },
         class: hello.class,
+        admission: LinkAdmission {
+            local,
+            generation: Some(effective_gen),
+            dialed_url: None,
+            catch_up_view,
+            from_join: false,
+        },
     })
 }
 
@@ -1279,7 +1586,7 @@ where
     };
     send_binary_frame(ws_tx, ConnectHello::Link(hello).to_bytes(), deadline).await?;
 
-    let second = recv_binary_frame(ws_rx, deadline).await?;
+    let second = recv_handshake_frame(ws_rx, deadline).await?;
     let server_hello = match ServerHandshakeMsg::from_slice(&second) {
         Ok(ServerHandshakeMsg::Hello(h)) => *h,
         Ok(ServerHandshakeMsg::Reject(reason)) => return Err(HandshakeError::Rejected(reason)),
@@ -1314,24 +1621,11 @@ where
             },
         ));
     }
-
-    let view = maybe_catch_up(
-        state,
-        view,
-        server_hello.node,
-        server_hello.boot_slot,
-        server_hello.registry_slot,
-        deadline,
-    )
-    .await;
-    let peer_key = validate_peer_in_view(
-        &view,
-        local,
-        server_hello.node,
-        server_hello.boot_slot,
-        class,
-    )
-    .map_err(HandshakeError::LocalReject)?;
+    if server_hello.capabilities & !LOCAL_CAPABILITIES != 0 {
+        return Err(HandshakeError::LocalReject(HandshakeReject::Protocol(
+            "acceptor negotiated unoffered capability bits".into(),
+        )));
+    }
 
     let server_transcript = build_link_transcript(&TranscriptInput {
         cluster_id: view.cluster.cluster_id,
@@ -1350,7 +1644,40 @@ where
         acceptor_slot: server_hello.registry_slot,
         role: HandshakeRole::Acceptor,
     });
-    if verify_node_signature(peer_key, &server_transcript, &server_hello.signature).is_err() {
+
+    // If the target node is already pinned in our view, verify its signature
+    // before triggering catch-up so an unauthenticated listener cannot trigger
+    // registry catch-up work by claiming a high boot slot.
+    let mut verified_with_key: Option<NodeKey> = None;
+    if let Some(existing) = view.nodes.get(&server_hello.node) {
+        if verify_node_signature(existing.key, &server_transcript, &server_hello.signature).is_err()
+        {
+            return Err(HandshakeError::LocalReject(HandshakeReject::BadSignature));
+        }
+        verified_with_key = Some(existing.key);
+    }
+
+    let (view, catch_up_view) = maybe_catch_up(
+        state,
+        view,
+        server_hello.node,
+        server_hello.boot_slot,
+        server_hello.registry_slot,
+        deadline,
+    )
+    .await;
+    let peer_key = validate_peer_in_view(
+        &view,
+        local,
+        server_hello.node,
+        server_hello.boot_slot,
+        class,
+    )
+    .map_err(HandshakeError::LocalReject)?;
+
+    if verified_with_key != Some(peer_key)
+        && verify_node_signature(peer_key, &server_transcript, &server_hello.signature).is_err()
+    {
         return Err(HandshakeError::LocalReject(HandshakeReject::BadSignature));
     }
 
@@ -1385,7 +1712,7 @@ where
     )
     .await?;
 
-    let ack_bytes = recv_binary_frame(ws_rx, deadline).await?;
+    let ack_bytes = recv_handshake_frame(ws_rx, deadline).await?;
     match ServerAuthAck::from_slice(&ack_bytes) {
         Ok(ServerAuthAck::Ok) => Ok(AdmittedPeer {
             peer: PeerId {
@@ -1393,6 +1720,13 @@ where
                 boot: server_hello.boot_slot,
             },
             class,
+            admission: LinkAdmission {
+                local,
+                generation: Some(local_gen),
+                dialed_url: Some(dialed_url.to_owned()),
+                catch_up_view,
+                from_join: false,
+            },
         }),
         Ok(ServerAuthAck::Reject(reason)) => Err(HandshakeError::Rejected(reason)),
         Err(err) => Err(HandshakeError::LocalReject(HandshakeReject::Protocol(
@@ -1401,31 +1735,94 @@ where
     }
 }
 
-async fn run_active_link<Tx, Rx>(
+async fn run_active_link_registered<Tx, Rx>(
     mut ws_tx: Tx,
     mut ws_rx: Rx,
     state: Arc<PeerState>,
     origin: Origin,
+    pair: OutboundPair,
+    mut close_rx: watch::Receiver<Option<DisconnectReason>>,
+    mut extra_stop_rx: watch::Receiver<bool>,
 ) -> DisconnectReason
 where
     Tx: Sink<Message, Error = WsError> + Send + Unpin + 'static,
     Rx: Stream<Item = Result<Message, WsError>> + Unpin,
 {
-    let (max_bytes, max_msgs) = state.limits.queue_bounds(origin.class);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundItem>();
-    let outbound = LinkOutbound::new(origin.class, out_tx, max_bytes, max_msgs);
+    let OutboundPair {
+        outbound,
+        rx: mut out_rx,
+    } = pair;
+    let mut guard = ActiveLinkGuard::new(Arc::clone(&state), origin, outbound.clone());
+
     let writer_bytes = Arc::clone(&outbound.queued_bytes);
     let writer_msgs = Arc::clone(&outbound.queued_msgs);
+    let writer_control = Arc::clone(&outbound.control);
+    let writer_notify = Arc::clone(&outbound.control_notify);
     let write_timeout = state.limits.write_timeout;
 
     let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<DisconnectReason>();
     let writer_handle = tokio::spawn(async move {
         let mut exit_reason = DisconnectReason::PeerClosed;
-        while let Some(item) = out_rx.recv().await {
-            match item {
-                OutboundItem::Frames { frames, bytes } => {
+        loop {
+            let (pong, ping, is_closed) = {
+                let mut c = writer_control.lock().expect("control lock poisoned");
+                (c.pong.take(), c.ping.take(), c.closed)
+            };
+            if let Some(seq) = pong {
+                let frame = Bytes::from(PeerFrame::Pong { seq }.to_bytes());
+                match tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(frame))).await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(err)) => {
+                        exit_reason = DisconnectReason::IoError(err.to_string());
+                        break;
+                    }
+                    Err(_) => {
+                        exit_reason = DisconnectReason::WriteTimeout;
+                        break;
+                    }
+                }
+            }
+            if let Some(seq) = ping {
+                let frame = Bytes::from(PeerFrame::Ping { seq }.to_bytes());
+                match tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(frame))).await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(err)) => {
+                        exit_reason = DisconnectReason::IoError(err.to_string());
+                        break;
+                    }
+                    Err(_) => {
+                        exit_reason = DisconnectReason::WriteTimeout;
+                        break;
+                    }
+                }
+            }
+            if is_closed {
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None)))
+                    .await;
+                let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
+                break;
+            }
+
+            let notified = writer_notify.notified();
+            tokio::pin!(notified);
+            {
+                let c = writer_control.lock().expect("control lock poisoned");
+                if c.pong.is_some() || c.ping.is_some() || c.closed {
+                    continue;
+                }
+            }
+
+            tokio::select! {
+                biased;
+                () = &mut notified => continue,
+                item = out_rx.recv() => {
+                    let Some(item) = item else {
+                        break;
+                    };
                     let mut failed = false;
-                    for frame in frames {
+                    for frame in item.frames {
                         match tokio::time::timeout(
                             write_timeout,
                             ws_tx.send(Message::Binary(frame)),
@@ -1445,63 +1842,22 @@ where
                             }
                         }
                     }
-                    writer_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    writer_bytes.fetch_sub(item.bytes, Ordering::AcqRel);
                     writer_msgs.fetch_sub(1, Ordering::AcqRel);
                     if failed {
                         break;
                     }
                 }
-                OutboundItem::Control(frame) => {
-                    match tokio::time::timeout(write_timeout, ws_tx.send(Message::Binary(frame)))
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            exit_reason = DisconnectReason::IoError(err.to_string());
-                            break;
-                        }
-                        Err(_) => {
-                            exit_reason = DisconnectReason::WriteTimeout;
-                            break;
-                        }
-                    }
-                }
-                OutboundItem::WsPong(data) => {
-                    match tokio::time::timeout(write_timeout, ws_tx.send(Message::Pong(data))).await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            exit_reason = DisconnectReason::IoError(err.to_string());
-                            break;
-                        }
-                        Err(_) => {
-                            exit_reason = DisconnectReason::WriteTimeout;
-                            break;
-                        }
-                    }
-                }
-                OutboundItem::Close => {
-                    let _ =
-                        tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None)))
-                            .await;
-                    let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
-                    break;
-                }
             }
         }
         let _ = writer_done_tx.send(exit_reason);
     });
+    guard.attach_writer(writer_handle);
 
-    let (close_tx, mut close_rx) = watch::channel::<Option<DisconnectReason>>(None);
     let mut shutdown_rx = state.subscribe_shutdown();
-    if !state.register_link(origin, outbound.clone(), close_tx) {
-        outbound.close();
-        finish_writer(outbound, writer_handle).await;
-        return DisconnectReason::Shutdown;
-    }
-
     let event_tx = state.event_sender(origin.class);
-    let _ = event_tx.send(PeerEvent::Up { origin }).await;
+    let mut pending_event: Option<PeerEvent> = Some(PeerEvent::Up { origin });
+    let mut up_sent = false;
 
     let mut decoder = FrameDecoder::new(origin.class);
     let mut ping_seq: u64 = 0;
@@ -1513,9 +1869,25 @@ where
     keepalive_tick.tick().await;
 
     let reason = loop {
+        // Check pre-existing stop/close flags before entering select so a
+        // signal that arrived between registration and loop entry takes effect
+        // immediately without delivering any message.
+        if *shutdown_rx.borrow() || *extra_stop_rx.borrow() {
+            break DisconnectReason::Shutdown;
+        }
+        if let Some(reason) = close_rx.borrow().clone() {
+            break reason;
+        }
+
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
+                    break DisconnectReason::Shutdown;
+                }
+            }
+            changed = extra_stop_rx.changed() => {
+                if changed.is_err() || *extra_stop_rx.borrow() {
                     break DisconnectReason::Shutdown;
                 }
             }
@@ -1530,17 +1902,31 @@ where
             writer_res = &mut writer_done_rx => {
                 break writer_res.unwrap_or(DisconnectReason::PeerClosed);
             }
+            permit = event_tx.reserve(), if pending_event.is_some() => {
+                let Ok(permit) = permit else {
+                    break DisconnectReason::Shutdown;
+                };
+                if let Some(ev) = pending_event.take() {
+                    if matches!(ev, PeerEvent::Up { .. }) {
+                        up_sent = true;
+                    }
+                    permit.send(ev);
+                    // Reset idle clock after draining backpressure so unread
+                    // socket frames waiting during channel congestion do not
+                    // immediately trip IdleTimeout.
+                    last_rx = Instant::now();
+                }
+            }
             _ = keepalive_tick.tick() => {
-                if last_rx.elapsed() >= idle_timeout {
+                if pending_event.is_none() && last_rx.elapsed() >= idle_timeout {
                     break DisconnectReason::IdleTimeout;
                 }
                 ping_seq = ping_seq.wrapping_add(1);
-                let ping_bytes = Bytes::from(PeerFrame::Ping { seq: ping_seq }.to_bytes());
-                if !outbound.send_control(ping_bytes) {
+                if !outbound.set_ping(ping_seq) {
                     break DisconnectReason::PeerClosed;
                 }
             }
-            frame = ws_rx.next() => {
+            frame = ws_rx.next(), if pending_event.is_none() => {
                 let Some(frame_res) = frame else {
                     break DisconnectReason::PeerClosed;
                 };
@@ -1558,17 +1944,11 @@ where
                                         "message not allowed before peer boot".into(),
                                     );
                                 }
-                                // Bounded send pauses ws_rx polling when the class
-                                // receiver is full, applying TCP backpressure only
-                                // to this link class.
-                                if event_tx.send(PeerEvent::Message { origin, message }).await.is_err() {
-                                    break DisconnectReason::Shutdown;
-                                }
+                                pending_event = Some(PeerEvent::Message { origin, message });
                             }
                             Ok(DecodedFrame::Partial) => {}
                             Ok(DecodedFrame::Ping(seq)) => {
-                                let pong = Bytes::from(PeerFrame::Pong { seq }.to_bytes());
-                                if !outbound.send_control(pong) {
+                                if !outbound.set_pong(seq) {
                                     break DisconnectReason::PeerClosed;
                                 }
                             }
@@ -1578,12 +1958,9 @@ where
                             }
                         }
                     }
-                    Message::Ping(data) => {
-                        if !outbound.send_ws_pong(data) {
-                            break DisconnectReason::PeerClosed;
-                        }
-                    }
-                    Message::Pong(_) => {}
+                    // WebSocket-level Ping frames are answered by tungstenite's
+                    // own single replaceable pong slot.
+                    Message::Ping(_) | Message::Pong(_) => {}
                     Message::Close(_) => {
                         break DisconnectReason::PeerClosed;
                     }
@@ -1599,17 +1976,22 @@ where
 
     state.unregister_link(origin);
     outbound.close();
-    finish_writer(outbound, writer_handle).await;
-    let _ = event_tx
-        .send(PeerEvent::Down {
+    let writer_handle = guard.take_writer();
+    guard.disarm();
+    if let Some(handle) = writer_handle {
+        finish_writer(outbound, handle).await;
+    }
+    if up_sent {
+        let down = PeerEvent::Down {
             origin,
             reason: reason.clone(),
-        })
-        .await;
+        };
+        let _ = tokio::time::timeout(state.limits.shutdown_timeout, event_tx.send(down)).await;
+    }
     reason
 }
 
-async fn finish_writer(outbound: LinkOutbound, mut writer_handle: tokio::task::JoinHandle<()>) {
+async fn finish_writer(outbound: LinkOutbound, mut writer_handle: JoinHandle<()>) {
     drop(outbound);
     if tokio::time::timeout(WRITER_FLUSH_GRACE, &mut writer_handle)
         .await

@@ -167,26 +167,86 @@ impl ErrorEnvelope {
 
     /// Builds an envelope from a registry [`Rejected`] outcome.
     pub fn from_rejected(rejected: Rejected) -> Self {
-        let (code, err_code, retryable, reason) = match rejected {
-            Rejected::NotPermitted => (403, ERR_CODE_PERMISSION_DENIED, false, "permission_denied"),
-            Rejected::Invalid => (400, ERR_CODE_INVALID_REQUEST, false, "invalid_request"),
-            Rejected::TokenRefused => (403, ERR_CODE_PERMISSION_DENIED, false, "token_refused"),
-            Rejected::RetryAfter { .. } | Rejected::NotReady { .. } => (
+        let (code, err_code, retryable, reason, description) = match rejected {
+            Rejected::NotPermitted => (
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                false,
+                "permission_denied",
+                "command not permitted by registry".to_owned(),
+            ),
+            Rejected::Invalid => (
+                400,
+                ERR_CODE_INVALID_REQUEST,
+                false,
+                "invalid_request",
+                "registry rejected command as invalid".to_owned(),
+            ),
+            Rejected::TokenRefused => (
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                false,
+                "token_refused",
+                "join token refused".to_owned(),
+            ),
+            Rejected::RetryAfter { registry_ms } => (
                 503,
                 ERR_CODE_TEMPORARY_UNAVAILABLE,
                 true,
                 "temporarily_unavailable",
+                format!("retry after registry time {registry_ms} ms"),
             ),
-            Rejected::UnknownNode | Rejected::UnknownEpoch => {
-                (404, ERR_CODE_INVALID_REQUEST, false, "not_found")
+            Rejected::NotReady { node } => (
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                true,
+                "node_not_ready",
+                format!("node {node} is not up and ready"),
+            ),
+            Rejected::UnknownNode => (
+                404,
+                ERR_CODE_INVALID_REQUEST,
+                false,
+                "not_found",
+                "unknown node".to_owned(),
+            ),
+            Rejected::UnknownEpoch => (
+                404,
+                ERR_CODE_INVALID_REQUEST,
+                false,
+                "not_found",
+                "unknown epoch".to_owned(),
+            ),
+            Rejected::ChangePending => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "change_pending",
+                "a voter reconfiguration is already pending".to_owned(),
+            ),
+            Rejected::VotersChanged { voters } => {
+                let ids: Vec<String> = voters.iter().map(|v| v.0.to_string()).collect();
+                (
+                    409,
+                    ERR_CODE_CONFLICT,
+                    false,
+                    "voters_changed",
+                    format!("voter set changed (current voters: [{}])", ids.join(",")),
+                )
             }
-            _ => (409, ERR_CODE_CONFLICT, false, "conflict"),
+            other => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "conflict",
+                format!("registry rejected command: {other:?}"),
+            ),
         };
         Self {
             error: ErrorBody {
                 code,
                 err_code,
-                description: format!("registry rejected command: {rejected:?}"),
+                description,
                 retryable,
                 reason: reason.to_owned(),
                 required_bytes: None,
