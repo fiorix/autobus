@@ -137,6 +137,43 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
 }
 
 #[test]
+fn an_init_that_was_interrupted_is_finished_by_the_next_one() {
+    let dir = scratch("interrupted");
+    let data = dir.join("data");
+    let key = dir.join("admin.nk");
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let first_node_key = fs::read(data.join("node.key")).expect("a node key");
+    // The node file is published last. Without it the run before never
+    // finished: the store, the node key and the registry it left belong
+    // to a cluster that never came to be, and so does its admin key.
+    fs::remove_file(data.join("node.json")).expect("removed");
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("never written over"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!data.join("node.json").exists());
+    // With the stale key out of the way the directory is finished, under
+    // a new identity, and nothing of the earlier attempt is kept.
+    fs::remove_file(&key).expect("removed");
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(data.join("node.json").is_file());
+    assert!(!data.join("node.json.tmp").exists());
+    assert_ne!(
+        fs::read(data.join("node.key")).expect("a node key"),
+        first_node_key
+    );
+    // A finished directory is not initialised again.
+    let out = init(&data, &dir.join("other.nk"), &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_leaves_a_directory_that_was_never_initialised_alone() {
     let dir = scratch("uninitialised");
     let data = dir.join("data");
