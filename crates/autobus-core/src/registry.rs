@@ -18,6 +18,13 @@ use crate::range::{LossRange, OffsetRange};
 use crate::time::MonoTime;
 use crate::{codec_enum, codec_struct};
 
+/// The largest `max_payload` a cluster can be created with. A record of
+/// such a message, with the longest queue name and message ID, is the
+/// largest a link carries in one message
+/// ([`MAX_RECORD_BYTES`](crate::peer::MAX_RECORD_BYTES)).
+pub const MAX_PAYLOAD: u32 =
+    (crate::peer::MAX_RECORD_BYTES - crate::record::Record::max_encoded_len(0)) as u32;
+
 /// The most shards a cluster can be created with. Every node holds state
 /// per shard, so the count is bounded where it is fixed.
 pub const MAX_SHARDS: u32 = 65_536;
@@ -403,7 +410,7 @@ pub struct Bootstrap {
     /// the cluster.
     pub shard_count: u32,
     /// Largest client message, headers and payload together, fixed for the
-    /// life of the cluster.
+    /// life of the cluster. At most [`MAX_PAYLOAD`].
     pub max_payload: u32,
     /// Largest deduplication window the cluster can ever configure.
     pub max_dedup_window_ms: u64,
@@ -1371,6 +1378,13 @@ pub enum SubmitError {
     NotBooted,
     /// The handle has halted.
     Halted,
+    /// A boot was asked for while the node's current boot still answers at
+    /// its registered address. No voter proposed it. The process that
+    /// asked gets in once the original is gone, so it asks again.
+    Running {
+        /// The slot of the boot that answered.
+        boot: Slot,
+    },
 }
 
 /// What a [`RegistryClient`] reports, in order.

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
-use autobus_core::ingress::{Publish, PublishAck, PublishError};
+use autobus_core::ingress::{InvalidPublish, MAX_MSG_ID_BYTES, Publish, PublishAck, PublishError};
 use autobus_core::peer::{MAX_CHUNKED, STORE_ENVELOPE};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
@@ -426,6 +426,20 @@ impl Sequencer {
     ) -> Result<(), Result<PublishAck, PublishError>> {
         if self.state != State::Active {
             return Err(Err(PublishError::ShardUnavailable));
+        }
+        // The edge that took the publish has checked its size. It may be
+        // another node's edge, and what is stored here has to fit a link
+        // whoever let it in.
+        let payload = publish.headers.len() + publish.payload.len();
+        if payload > self.view.cluster.max_payload as usize {
+            return Err(Err(PublishError::Invalid(InvalidPublish::TooLarge)));
+        }
+        if publish
+            .msg_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > MAX_MSG_ID_BYTES)
+        {
+            return Err(Err(PublishError::Invalid(InvalidPublish::MsgId)));
         }
         if let Some(expected) = publish.expected_generation
             && expected != self.key.generation
@@ -1277,6 +1291,37 @@ mod tests {
             &mut out,
         );
         assert_eq!(stores(&out), [(1, vec![3], 2)]);
+    }
+
+    #[test]
+    fn a_publish_too_large_for_the_cluster_is_refused_whoever_let_it_in() {
+        let mut seq = sequencer(1);
+        let mut out = Vec::new();
+        // One byte more than the cluster's largest message, headers and
+        // payload together.
+        let mut large = message("orders", None);
+        large.headers = Bytes::from_static(b"K: v\r\n");
+        large.payload = Bytes::from(vec![0; (1 << 20) - 5]);
+        seq.publish(at(0), WALL, 1, large.clone(), &mut out);
+        assert_eq!(
+            acks(&out),
+            [(1, Err(PublishError::Invalid(InvalidPublish::TooLarge)))]
+        );
+        assert!(stores(&out).is_empty());
+        // Exactly the largest is taken.
+        out.clear();
+        large.payload = Bytes::from(vec![0; (1 << 20) - 6]);
+        seq.publish(at(0), WALL, 2, large, &mut out);
+        assert_eq!(stores(&out).len(), 1);
+        // A message ID is neither empty nor longer than the seam allows.
+        for id in [String::new(), "i".repeat(MAX_MSG_ID_BYTES + 1)] {
+            out.clear();
+            seq.publish(at(0), WALL, 3, message("orders", Some(&id)), &mut out);
+            assert_eq!(
+                acks(&out),
+                [(3, Err(PublishError::Invalid(InvalidPublish::MsgId)))]
+            );
+        }
     }
 
     #[test]
