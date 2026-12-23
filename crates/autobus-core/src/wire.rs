@@ -298,6 +298,33 @@ codec_enum!(RangeError {
     10 => Io,
 });
 
+/// What a holder did for a [`RangeCall`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RangeDone {
+    /// The whole stretch is held, verified and synced on the boot the
+    /// call named. The statement is in the form the registry takes.
+    Verified(RepairReceipt),
+    /// One page of the stretch.
+    Page(ReadPage),
+}
+
+codec_enum!(RangeDone {
+    0 => Verified(receipt),
+    1 => Page(page),
+});
+
+/// The answer to a [`RangeCall`]. It repeats the call, the boot asked
+/// included, so the asker needs nothing else to place it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RangeReply {
+    /// The call.
+    pub call: RangeCall,
+    /// What the holder did, or why it did nothing.
+    pub result: Result<RangeDone, RangeError>,
+}
+
+codec_struct!(RangeReply { call, result });
+
 /// A request between peers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
@@ -404,28 +431,9 @@ pub enum Reply {
         /// The attesting boot.
         attested_by: Incarnation,
     },
-    /// Holder to coordinator, answering a [`Request::Verify`]: the whole
-    /// stretch is held, verified and synced on the boot the call named.
-    Verified {
-        /// The call.
-        call: RangeCall,
-        /// The holder's statement, as the registry takes it.
-        receipt: RepairReceipt,
-    },
-    /// Holder to asker, answering a [`Request::Fetch`].
-    Page {
-        /// The call.
-        call: RangeCall,
-        /// The page.
-        page: ReadPage,
-    },
-    /// Holder to asker: the call was not carried out.
-    RangeFailed {
-        /// The call.
-        call: RangeCall,
-        /// Why.
-        reason: RangeError,
-    },
+    /// Holder to asker, answering a [`Request::Verify`] or a
+    /// [`Request::Fetch`].
+    Range(Box<RangeReply>),
 }
 
 codec_enum!(Reply {
@@ -437,9 +445,7 @@ codec_enum!(Reply {
     5 => StopBehind { key, sequencer, applied },
     6 => Stopped { key, sequencer, committed },
     7 => Exited { key, sequencer, attested_by },
-    8 => Verified { call, receipt },
-    9 => Page { call, page },
-    10 => RangeFailed { call, reason },
+    8 => Range(reply),
 });
 
 /// What a node says of itself on a liveness path.
@@ -816,34 +822,25 @@ mod tests {
     #[test]
     fn range_answers_round_trip_and_repeat_their_call() {
         let range = OffsetRange::new(offset(41), offset(42)).expect("range");
-        let mut replies = vec![
-            Reply::Verified {
-                call: call(7),
-                receipt: RepairReceipt {
-                    key: member().key,
-                    decided_at: Slot(44),
-                    holder: incarnation(2, 6),
-                    ranges: vec![call(7).range],
-                },
-            },
-            Reply::Page {
-                call: call(8),
-                page: ReadPage {
-                    items: ReadItems::Records(vec![record(40), record(41)]),
-                    scanned_through: offset(41),
-                },
-            },
-            Reply::Page {
-                call: call(9),
-                page: ReadPage {
-                    items: ReadItems::Ids(vec![IdHit {
-                        offset: offset(40),
-                        queue: QueueName::new("orders").expect("valid"),
-                        msg_id: Bytes::from_static(b"m-1"),
-                    }]),
-                    scanned_through: offset(43),
-                },
-            },
+        let mut results = vec![
+            Ok(RangeDone::Verified(RepairReceipt {
+                key: member().key,
+                decided_at: Slot(44),
+                holder: incarnation(2, 6),
+                ranges: vec![call(7).range],
+            })),
+            Ok(RangeDone::Page(ReadPage {
+                items: ReadItems::Records(vec![record(40), record(41)]),
+                scanned_through: offset(41),
+            })),
+            Ok(RangeDone::Page(ReadPage {
+                items: ReadItems::Ids(vec![IdHit {
+                    offset: offset(40),
+                    queue: QueueName::new("orders").expect("valid"),
+                    msg_id: Bytes::from_static(b"m-1"),
+                }]),
+                scanned_through: offset(43),
+            })),
         ];
         let reasons = [
             RangeError::Behind { applied: Slot(40) },
@@ -860,14 +857,15 @@ mod tests {
         ];
         for (tag, reason) in reasons.into_iter().enumerate() {
             assert_eq!(usize::from(reason.to_bytes()[0]), tag);
-            replies.push(Reply::RangeFailed {
-                call: call(7),
-                reason,
-            });
+            results.push(Err(reason));
         }
-        for reply in replies {
+        for result in results {
+            let reply = Reply::Range(Box::new(RangeReply {
+                call: call(7),
+                result,
+            }));
             let encoded = reply.to_bytes();
-            assert!((8..=10).contains(&encoded[0]));
+            assert_eq!(encoded[0], 8);
             assert_eq!(Reply::from_slice(&encoded), Ok(reply));
         }
     }
