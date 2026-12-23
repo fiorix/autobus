@@ -272,7 +272,7 @@ impl Registry {
         }
         let mut changes = Changes::default();
         match &mut self.state {
-            Some(state) => state.cluster.enter(slot, voters, &mut changes)?,
+            Some(state) => state.enter(slot, voters, &mut changes)?,
             None if voters.is_some() => return Err(ApplyError::UnknownVoters),
             None => {}
         }

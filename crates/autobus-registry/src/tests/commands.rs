@@ -1,8 +1,6 @@
 //! Cluster, clock, node and assignment commands, and every rejection.
 
-use autobus_core::id::{
-    ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Paths, ShardId, Slot,
-};
+use autobus_core::id::{ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, ShardId, Slot};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, ExpectedState, HaltReason, MAX_PAYLOAD, Phase, Proposal, Rejected,
     Settings, StopEvidence,
@@ -68,7 +66,7 @@ fn bootstrap_creates_the_cluster_once() {
 #[test]
 fn bootstrap_refuses_values_outside_their_bounds() {
     type Edit = fn(&mut Bootstrap);
-    let edits: [Edit; 19] = [
+    let edits: [Edit; 20] = [
         |b| b.cluster_version = 0,
         |b| b.cluster_version = 2,
         |b| b.shard_count = 0,
@@ -84,6 +82,7 @@ fn bootstrap_refuses_values_outside_their_bounds() {
         |b| b.settings.tick_interval_ms = 0,
         |b| b.settings.max_tick_delta_ms = 0,
         |b| b.settings.store_timeout_ms = b.settings.node_timeout_ms,
+        |b| b.settings.liveness_interval_ms = b.settings.node_timeout_ms / 2 + 1,
         |b| b.settings.dedup_window_ms = 3,
         |b| b.settings.dedup_window_ms = b.max_dedup_window_ms + 1,
         |b| b.settings.retention_ms = b.max_dedup_window_ms,
@@ -986,21 +985,4 @@ fn a_snapshot_of_a_newer_cluster_is_not_served() {
         Registry::from_snapshot(&rig.registry.snapshot()).err(),
         Some(SnapshotError::Unsupported { needed: 2 })
     );
-}
-
-#[test]
-fn commands_without_rules_are_refused_and_change_nothing() {
-    let mut rig = Rig::new(1, 1, 2);
-    let target = rig.incarnation(2);
-    for command in [
-        Command::Suspect {
-            target,
-            seq: 1,
-            failed: Paths::PROBE,
-        },
-        Command::Unsuspect { target, seq: 2 },
-    ] {
-        // The rig checks that a rejection leaves no trace.
-        assert_eq!(rig.run(command), Err(Rejected::Invalid));
-    }
 }

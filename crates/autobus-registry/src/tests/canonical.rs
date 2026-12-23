@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use autobus_core::id::{ShardId, TokenId};
+use autobus_core::id::{Paths, ShardId, TokenId};
 use autobus_core::registry::{Applied, Changed, Command, ExpectedState, Phase, StopEvidence};
 
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::record::Record;
+use crate::reports::Report;
 use crate::{Settled, SnapshotError};
 
 fn hex(bytes: &[u8]) -> String {
@@ -199,6 +201,17 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         nodes: vec![NodeId(5)],
     };
     run(&mut rig, 3, command).expect("recorded");
+    let (target, failed) = (rig.incarnation(5), Paths::PROBE);
+    for node in [2, 3] {
+        let command = Command::Suspect {
+            target,
+            seq: 1,
+            failed,
+        };
+        run(&mut rig, node, command).expect("reported");
+    }
+    let command = Command::Unsuspect { target, seq: 2 };
+    run(&mut rig, 2, command).expect("taken back");
     let base_seq = rig.view().tick_seq;
     run(
         &mut rig,
@@ -222,7 +235,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16]);
+    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 }
 
 #[test]
@@ -362,22 +375,22 @@ fn a_fixed_snapshot_has_fixed_bytes() {
     assert_eq!(hex(&rig.registry.digest()), SNAPSHOT_DIGEST);
 }
 
-const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c101000000010000001111\
-    11111111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d401\
-    0000000000e803000000000000e8030000000000008813000000000000b80b0000000000003075000000\
-    000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
-    00000000001027000000000000f40100000000000008000000080000000000000400000000c027090000\
-    000000010000000100000000000000000000000000000000000000000100000001000000000000000100\
-    000001010101010101010101010101010101010101010101010101010101010101011300000068747470\
-    733a2f2f6e6f64652d312e74657374000301000000000101010000000000000000010000000000000001\
-    0000000000000005000000302e312e300100000000000000000000000200000000000000020000000100\
-    0000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad0700000000000000\
-    000001000000010100000001000000111111111111111111111111111111110000000001000000111111\
-    111111111111111111111111110100000000000000010000000000000001000000111111111111111111\
-    111111111111110100000000000000010000000000000000000000000000000000c0d401000000000001\
-    000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "65a12b92480baefee40ab0e2462504d3f800acf10a836295f77843b8e38fee9c";
+const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c10100000001000000111\
+    111111111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d40\
+    10000000000e803000000000000e8030000000000008813000000000000b80b000000000000307500000\
+    0000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea0\
+    000000000001027000000000000f40100000000000008000000080000000000000400000000c02709000\
+    000000001000000010000000000000000000000000000000000000000010000000100000000000000010\
+    000000101010101010101010101010101010101010101010101010101010101010101130000006874747\
+    0733a2f2f6e6f64652d312e7465737400030100000000010101000000000000000001000000000000000\
+    10000000000000005000000302e312e30010000000000000000000000000000000002000000000000000\
+    200000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000\
+    000000000000000010000000101000000010000001111111111111111111111111111111100000000010\
+    000001111111111111111111111111111111101000000000000000100000000000000010000001111111\
+    11111111111111111111111110100000000000000010000000000000000000000000000000000c0d4010\
+    000000000010000000000000000000000000000000000000000000000000000000000000000000000000\
+    00000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "2428af7b64a47b587973b777a3db80f4403a4fff9e36a829f60d8cc896926ac8";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -421,9 +434,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "e9ce44776b26e98dc9b42b83e8b52bada25b1d3a4ef64289e16d7b71ce0156da",
-    "65826cf33a25a34b74f84e908875ffffeca21edd2173aa63ede0085ace639379",
-    "7a54eb04d48e17fdc98e3b5fe55a830b26b99aa3b0897d03078a1b77b501eb79",
+    "304bedb78809916ed97f831f2ece670c71ea9d2901a558e8c2e45ab10f0568bd",
+    "7ca50cf2366ef4ac9e97b1614e2f0d096b4edd2af619775d500c3d043fbd46ad",
+    "b4cf102edae9a7aecf7cfead7c574ad7d1172503bf8f39435ade723043ba0e22",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -508,6 +521,17 @@ fn record_in(state: &mut crate::state::State, slot: Slot) {
     node_of(state).record.settle(&proposal, settled);
 }
 
+/// Lets the voter `node` have reported the first node, in its boot at
+/// `slot`.
+fn report_in(state: &mut crate::state::State, node: u64, slot: u64) {
+    let report = Report {
+        boot: Slot(slot),
+        seq: 1,
+        failed: Paths::PROBE,
+    };
+    node_of(state).reports.insert(NodeId(node), report);
+}
+
 fn change_of(state: &mut crate::state::State) -> &mut crate::voters::Change {
     state.cluster.change.as_mut().expect("recorded")
 }
@@ -519,7 +543,7 @@ fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 30] = [
+    let edits: [Edit; 36] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
@@ -552,6 +576,16 @@ fn impossible_states_are_refused() {
         |s| record_in(s, Slot(1_000)),
         |s| record_in(s, Slot(0)),
         |s| node_of(s).boot = None,
+        |s| node_of(s).up = false,
+        |s| node_of(s).stopped = true,
+        |s| report_in(s, 1, 0),
+        |s| report_in(s, 2, 1_000),
+        |s| report_in(s, 9, 0),
+        |s| {
+            node_of(s).boot = None;
+            node_of(s).record = Record::default();
+            (node_of(s).up, node_of(s).stopped) = (false, true);
+        },
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

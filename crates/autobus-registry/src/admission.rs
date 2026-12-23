@@ -1,13 +1,10 @@
 //! How further nodes come in: join tokens and the identities they grant.
 
-use std::collections::BTreeSet;
-
 use autobus_core::id::{ClientKey, ClusterId, NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
-use autobus_core::registry::{Applied, Genesis, NodeState, Outcome, Rejected};
+use autobus_core::registry::{Applied, Genesis, Outcome, Rejected};
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, describes_node};
-use crate::record::Record;
 use crate::state::{Node, State, Token};
 
 /// The hash under which the registry knows the secret of a join token, as
@@ -150,19 +147,14 @@ impl State {
         token.uses_left -= 1;
         self.next_node = NodeId(after_node);
         self.next_replica = ReplicaId(after_replica);
-        let admitted = Node {
+        let admitted = Node::new(
             replica,
-            key: candidate.key,
-            url: candidate.url.to_owned(),
-            zone: candidate.zone.cloned(),
-            roles: candidate.roles,
-            weight: candidate.weight,
-            state: NodeState::Active,
-            up: false,
-            boot: None,
-            used_nonces: BTreeSet::new(),
-            record: Record::default(),
-        };
+            candidate.key,
+            candidate.url.to_owned(),
+            candidate.zone.cloned(),
+            candidate.roles,
+            candidate.weight,
+        );
         self.nodes.insert(node, admitted);
         changes.tokens = true;
         changes.nodes.insert(node);

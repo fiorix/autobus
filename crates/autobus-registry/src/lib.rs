@@ -25,6 +25,7 @@ mod placement;
 mod record;
 mod recovery;
 mod relay;
+mod reports;
 mod state;
 #[cfg(any(test, feature = "testing"))]
 mod testing;

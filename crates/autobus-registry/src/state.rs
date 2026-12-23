@@ -15,6 +15,7 @@ use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
 
 use crate::record::Record;
+use crate::reports::Report;
 use crate::voters::Change;
 
 /// The version of the snapshot schema and of the newest command schema this
@@ -142,8 +143,13 @@ pub(crate) struct Node {
     pub roles: Roles,
     pub weight: u32,
     pub state: NodeState,
+    /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
+    /// Whether the current boot has reported its own end.
+    pub stopped: bool,
+    /// What the voters last said about the current boot.
+    pub reports: BTreeMap<NodeId, Report>,
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
@@ -161,11 +167,39 @@ codec_struct!(Node {
     state,
     up,
     boot,
+    stopped,
+    reports,
     used_nonces,
     record
 });
 
 impl Node {
+    /// A node that was entered and never ran.
+    pub fn new(
+        replica: ReplicaId,
+        key: NodeKey,
+        url: String,
+        zone: Option<String>,
+        roles: Roles,
+        weight: u32,
+    ) -> Self {
+        Self {
+            replica,
+            key,
+            url,
+            zone,
+            roles,
+            weight,
+            state: NodeState::Active,
+            up: false,
+            boot: None,
+            stopped: false,
+            reports: BTreeMap::new(),
+            used_nonces: BTreeSet::new(),
+            record: Record::default(),
+        }
+    }
+
     pub fn boot_slot(&self) -> Option<Slot> {
         self.boot.as_ref().map(|boot| boot.slot)
     }
@@ -556,6 +590,25 @@ impl State {
                 .values()
                 .all(|n| n.record.is_valid(n.boot_slot(), applied)),
             "a proposal that cannot have applied",
+        )?;
+        ensure(
+            self.nodes
+                .values()
+                .all(|node| node.boot.is_some() || !node.stopped && node.reports.is_empty()),
+            "a node that never ran and ended",
+        )?;
+        ensure(
+            self.nodes.iter().all(|(id, node)| {
+                node.reports.iter().all(|(reporter, report)| {
+                    let boot = self.nodes.get(reporter).and_then(Node::boot_slot);
+                    reporter != id && boot >= Some(report.boot)
+                })
+            }),
+            "a report that nobody can have made",
+        )?;
+        ensure(
+            self.nodes.values().all(|node| node.up == self.is_up(node)),
+            "a node is up or down for no reason",
         )?;
         let keys = self.nodes.values().map(|node| node.key);
         ensure(

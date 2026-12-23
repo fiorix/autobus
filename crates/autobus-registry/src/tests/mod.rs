@@ -12,6 +12,7 @@ mod network;
 mod peers;
 mod placement;
 mod recovery;
+mod reports;
 mod tick;
 mod transfer;
 mod voters;

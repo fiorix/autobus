@@ -107,19 +107,34 @@ impl State {
         changes.cluster = true;
         Ok(Applied::Promote { voters })
     }
-}
 
-impl Cluster {
-    /// Begins `slot`: the voters that decide it are the ones that count in
-    /// it. `decided` is the change that was decided with it. If nobody asked
-    /// for that one, consensus and the registry no longer agree on who
-    /// votes, and this fails.
+    /// Begins `slot`, before any of its commands. Whether a node is up
+    /// depends on who votes.
     pub(crate) fn enter(
         &mut self,
         slot: Slot,
         decided: Option<&Decided>,
         changes: &mut Changes,
     ) -> Result<(), ApplyError> {
+        if self.cluster.enter(slot, decided, changes)? {
+            let all: Vec<_> = self.nodes.keys().copied().collect();
+            self.count_reports(slot, &all, changes);
+        }
+        Ok(())
+    }
+}
+
+impl Cluster {
+    /// Begins `slot`: the voters that decide it are the ones that count in
+    /// it. `decided` is the change that was decided with it. If nobody asked
+    /// for that one, consensus and the registry no longer agree on who
+    /// votes, and this fails. Returns whether other voters begin.
+    fn enter(
+        &mut self,
+        slot: Slot,
+        decided: Option<&Decided>,
+        changes: &mut Changes,
+    ) -> Result<bool, ApplyError> {
         if let Some(Decided { voters, from }) = decided {
             let mut voters = voters.clone();
             voters.sort_unstable();
@@ -133,10 +148,12 @@ impl Cluster {
             changes.cluster = true;
         }
         let due = |change: &mut Change| change.effective.is_some_and(|from| from <= slot);
-        if let Some(change) = self.change.take_if(due) {
+        let begins = self.change.take_if(due);
+        let begin = begins.is_some();
+        if let Some(change) = begins {
             self.voters = change.voters;
             changes.cluster = true;
         }
-        Ok(())
+        Ok(begin)
     }
 }
