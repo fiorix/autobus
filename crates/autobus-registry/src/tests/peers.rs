@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autobus_core::peer::{LinkClass, Origin, PeerId};
-use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent};
+use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, SubmitError};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 
@@ -258,8 +258,12 @@ fn a_boot_is_refused_while_the_process_it_replaces_still_answers() {
         let command = network.boot_command(node, 9);
         let (asked, request) = (network.now(), network.send(node, command.clone()));
         let answer = network.answer(node, request);
+        let running = |reason: &SubmitError| match reason {
+            SubmitError::Running { boot } => Some(*boot) == first,
+            _ => false,
+        };
         assert!(
-            matches!(answer, Some(RegistryEvent::Unknown { .. })),
+            matches!(&answer, Some(RegistryEvent::Refused { reason, .. }) if running(reason)),
             "{node}: {answer:?}"
         );
         let took = network.now().saturating_since(asked);

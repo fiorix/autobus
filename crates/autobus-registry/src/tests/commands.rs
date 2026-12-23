@@ -4,8 +4,8 @@ use autobus_core::id::{
     ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Paths, ShardId, Slot, TokenId,
 };
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, ExpectedState, HaltReason, Phase, Proposal, Rejected, Settings,
-    StopEvidence,
+    Applied, Bootstrap, Command, ExpectedState, HaltReason, MAX_PAYLOAD, Phase, Proposal, Rejected,
+    Settings, StopEvidence,
 };
 
 use super::*;
@@ -60,12 +60,13 @@ fn bootstrap_creates_the_cluster_once() {
 #[test]
 fn bootstrap_refuses_values_outside_their_bounds() {
     type Edit = fn(&mut Bootstrap);
-    let edits: [Edit; 18] = [
+    let edits: [Edit; 19] = [
         |b| b.cluster_version = 0,
         |b| b.cluster_version = 2,
         |b| b.shard_count = 0,
         |b| b.shard_count = 65_537,
         |b| b.max_payload = 0,
+        |b| b.max_payload = MAX_PAYLOAD + 1,
         |b| b.url = String::new(),
         |b| b.url = "u".repeat(2_049),
         |b| b.zone = Some(String::new()),
@@ -91,6 +92,10 @@ fn bootstrap_refuses_values_outside_their_bounds() {
         );
         assert!(registry.view().is_none());
     }
+    let mut largest = bootstrap(1, 1);
+    largest.max_payload = MAX_PAYLOAD;
+    let created = single(&mut Registry::new(), Command::Bootstrap(Box::new(largest)));
+    assert!(created.is_ok(), "{created:?}");
 }
 
 #[test]

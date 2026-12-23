@@ -34,6 +34,8 @@ struct Errand {
     round: VecDeque<NodeId>,
     /// Everyone who was asked and may have proposed it.
     asked: Vec<NodeId>,
+    /// How often it was sent and nobody refused it for that.
+    pending: u32,
     /// When the next voter is asked, or `None` once one has decided it.
     next: Option<MonoTime>,
 }
@@ -43,8 +45,11 @@ struct Errand {
 pub(crate) enum Verdict {
     /// It is in the log, which this node has yet to read that far.
     Decided,
-    /// The process that the booting one replaces still runs.
-    Running,
+    /// The process that the booting one replaces still runs, and nobody
+    /// proposed this.
+    Running { boot: Slot },
+    /// The same, but somebody else may have proposed this.
+    Unclear,
     /// This binary is too old for the cluster.
     TooOld { need: u32 },
 }
@@ -55,6 +60,7 @@ impl Errands {
             payload,
             round: VecDeque::new(),
             asked: Vec::new(),
+            pending: 0,
             next: Some(now),
         };
         self.0.insert(id, errand);
@@ -101,6 +107,7 @@ impl Errands {
             }
             while let Some(voter) = errand.round.pop_front() {
                 if send(voter, *id, errand.payload.clone()) {
+                    errand.pending += 1;
                     if !errand.asked.contains(&voter) {
                         errand.asked.push(voter);
                     }
@@ -119,7 +126,8 @@ impl Errands {
         result: Result<Slot, RelayRefusal>,
     ) -> Option<Verdict> {
         let errand = self.0.get_mut(id)?;
-        if !errand.asked.contains(&voter) {
+        // Once it is decided nothing else that is said can be true.
+        if !errand.asked.contains(&voter) || errand.next.is_none() {
             return None;
         }
         match result {
@@ -127,13 +135,18 @@ impl Errands {
                 errand.next = None;
                 Some(Verdict::Decided)
             }
-            Err(RelayRefusal::Running { .. }) => Some(Verdict::Running),
+            Err(RelayRefusal::Running { boot }) => Some(if errand.pending == 1 {
+                Verdict::Running { boot }
+            } else {
+                Verdict::Unclear
+            }),
             Err(RelayRefusal::VersionTooOld { need }) => Some(Verdict::TooOld { need }),
             // It did not propose this. The others are asked at once, and
             // after the last of them there is a pause.
             Err(RelayRefusal::NotVoter | RelayRefusal::Busy | RelayRefusal::WrongSender) => {
                 errand.asked.retain(|asked| *asked != voter);
-                if errand.next.is_some() && !errand.round.is_empty() {
+                errand.pending -= 1;
+                if !errand.round.is_empty() {
                     errand.next = Some(now);
                 }
                 None

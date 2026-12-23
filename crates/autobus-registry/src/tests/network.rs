@@ -1050,7 +1050,7 @@ fn a_snapshot_covers_what_was_decided_in_the_same_turn() {
 #[test]
 fn a_node_that_boots_another_stays_itself() {
     let mut network = three(10);
-    network.boot(NODES[0], 1);
+    let own = network.boot(NODES[0], 1).boot_slot;
     let command = network.boot_command(NODES[1], 2);
     // The boot is not alone, so this node proposes it itself.
     let tick = network.tick(NODES[0]);
@@ -1062,6 +1062,5 @@ fn a_node_that_boots_another_stays_itself() {
             if outcomes.iter().all(Result::is_ok)),
         "{answer:?}"
     );
-    let command = network.tick(NODES[0]);
-    network.submit(NODES[0], command).expect("still node 1");
+    assert_eq!(network.boot_of(NODES[0]), Some(own));
 }

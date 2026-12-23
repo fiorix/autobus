@@ -6,6 +6,7 @@ use autobus_core::id::{NodeId, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
     Changed, Command, HaltReason, NodeView, Proposal, ProposalId, RegistryEvent, RegistryView,
+    SubmitError,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
@@ -164,7 +165,14 @@ impl<F: Files> Engine<F> {
             Some(Verdict::Decided) => {
                 let _ = self.call(|replica, now| replica.read_barrier(now));
             }
-            Some(Verdict::Running) => self.give_up(id, events),
+            Some(Verdict::Running { boot }) => {
+                self.errands.remove(id);
+                events.extend(self.open.remove(id).map(|open| RegistryEvent::Refused {
+                    request: open.request,
+                    reason: SubmitError::Running { boot },
+                }));
+            }
+            Some(Verdict::Unclear) => self.give_up(id, events),
             Some(Verdict::TooOld { need }) => {
                 return Err(HaltReason::UnsupportedVersion { needed: need });
             }

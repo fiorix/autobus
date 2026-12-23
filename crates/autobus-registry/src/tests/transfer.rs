@@ -266,6 +266,44 @@ fn an_errand_asks_one_voter_after_the_other() {
 }
 
 #[test]
+fn a_boot_is_called_refused_only_if_nobody_can_have_proposed_it() {
+    let voters = [1, 2, 3].map(NodeId);
+    let running = Err(RelayRefusal::Running { boot: Slot(7) });
+    let asked = |times: u64| {
+        let mut errands = Errands::default();
+        errands.add(at(0), name(1), Bytes::from_static(b"p"));
+        for second in 0..times {
+            errands.run(at(second), &voters, |_, _, _| true);
+        }
+        errands
+    };
+    let refused = Some(Verdict::Running { boot: Slot(7) });
+    let mut errands = asked(1);
+    let verdict = errands.answered(at(0), NodeId(1), &name(1), running);
+    assert_eq!(verdict, refused);
+
+    // The first one refused in time, or said nothing.
+    let mut errands = asked(1);
+    let busy = Err(RelayRefusal::Busy);
+    assert_eq!(errands.answered(at(0), NodeId(1), &name(1), busy), None);
+    errands.run(at(0), &voters, |_, _, _| true);
+    let verdict = errands.answered(at(0), NodeId(2), &name(1), running);
+    assert_eq!(verdict, refused);
+    let verdict = asked(2).answered(at(1), NodeId(2), &name(1), running);
+    assert_eq!(verdict, Some(Verdict::Unclear));
+    // Nor is one that was asked twice sure to remember the first time.
+    let verdict = asked(4).answered(at(3), NodeId(1), &name(1), running);
+    assert_eq!(verdict, Some(Verdict::Unclear));
+
+    let mut errands = asked(2);
+    let decided = Ok(Slot(9));
+    let verdict = errands.answered(at(1), NodeId(1), &name(1), decided);
+    assert_eq!(verdict, Some(Verdict::Decided));
+    let verdict = errands.answered(at(1), NodeId(2), &name(1), running);
+    assert_eq!(verdict, None);
+}
+
+#[test]
 fn a_voter_carries_only_so_many_and_forgets_the_oldest_answers() {
     let origin = |link| Origin {
         peer: PeerId {

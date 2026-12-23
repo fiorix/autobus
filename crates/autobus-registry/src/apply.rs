@@ -13,8 +13,8 @@ use autobus_core::id::{
     ShardId, Slot,
 };
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, DurableReport, MAX_SHARDS, NodeState, Outcome, Phase, Rejected,
-    Settings,
+    Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, NodeState, Outcome, Phase,
+    Rejected, Settings,
 };
 
 use crate::placement::{Vacancy, can_place, place};
@@ -207,7 +207,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
     let valid = request.cluster_version > 0
         && request.cluster_version == version
         && (1..=MAX_SHARDS).contains(&request.shard_count)
-        && request.max_payload > 0
+        && (1..=MAX_PAYLOAD).contains(&request.max_payload)
         && settings_are_valid(&request.settings, request.max_dedup_window_ms)
         && is_text(&request.url, MAX_URL)
         && request.zone.as_ref().is_none_or(|z| is_text(z, MAX_ZONE))

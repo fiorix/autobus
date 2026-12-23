@@ -603,9 +603,10 @@ fn messages_do_not_pile_up_behind_a_disk_that_hangs() {
     for _ in 0..100 {
         assert!(sender.send(NodeId(1), LinkClass::Control, message()));
     }
-    // Not one of them went beyond the limit.
-    assert!((31 << 20..=32 << 20).contains(&inbox.waiting_bytes()));
+    let waiting = inbox.waiting_bytes();
     memory.pause(false);
+    // Not one of them went beyond the limit.
+    assert!((31 << 20..=32 << 20).contains(&waiting), "{waiting}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while inbox.waiting_bytes() > 0 {
         assert!(Instant::now() < deadline, "never taken in");
