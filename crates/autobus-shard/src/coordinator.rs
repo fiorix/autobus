@@ -57,9 +57,15 @@ pub enum Output {
 // What the coordinator has gathered for one superseded epoch.
 #[derive(Debug, Default)]
 struct Recovery {
+    // The phase the epoch was last seen in.
+    phase: Option<Phase>,
     // The latest answer of each original member, by node.
     answers: BTreeMap<NodeId, SealAnswer>,
     first_receipt_at: Option<MonoTime>,
+    // The wait for clean answers has run out or was skipped.
+    waited: bool,
+    // When to ask the local store to verify again after it could not.
+    verify_again_at: Option<MonoTime>,
     // When the members were last asked to seal, and the old sequencer to
     // stop. Each is repeated on its own schedule.
     seal_asked_at: Option<MonoTime>,
@@ -132,7 +138,18 @@ impl Coordinator {
             Reply::Sealed(answer) => {
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     recovery.first_receipt_at.get_or_insert(now);
-                    recovery.answers.insert(answer.fence.member.node, answer);
+                    let node = answer.fence.member.node;
+                    // A member that reported dirty never becomes clean. A
+                    // clean report that arrives later was sent earlier.
+                    let known_dirty = recovery
+                        .answers
+                        .get(&node)
+                        .and_then(|known| known.tail.as_ref())
+                        .is_some_and(|tail| !tail.clean);
+                    let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
+                    if !(known_dirty && clean) {
+                        recovery.answers.insert(node, answer);
+                    }
                 }
             }
             Reply::Stopped {
@@ -161,10 +178,11 @@ impl Coordinator {
     }
 
     /// Notes that the local store could not verify `range`, so it is asked
-    /// again later.
-    pub fn on_verify_failed(&mut self, key: EpochKey, range: OffsetRange) {
+    /// again after a pause.
+    pub fn on_verify_failed(&mut self, now: MonoTime, key: EpochKey, range: OffsetRange) {
         if let Some(recovery) = self.recoveries.get_mut(&key) {
             recovery.verifying.retain(|r| *r != range);
+            recovery.verify_again_at = Some(now + ASK_AGAIN);
         }
     }
 
@@ -183,9 +201,10 @@ impl Coordinator {
                     recovery.seal_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.stop_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.proposed.map(|(at, ..)| at + PROPOSE_AGAIN),
+                    recovery.verify_again_at,
                     recovery
                         .first_receipt_at
-                        .filter(|_| recovery.proposed.is_none())
+                        .filter(|_| !recovery.waited)
                         .map(|at| at + seal_wait),
                 ]
             })
@@ -199,7 +218,11 @@ impl Coordinator {
             .epoch(key)
             .is_some_and(|epoch| epoch.sequencer == sequencer);
         if let Some(recovery) = self.recoveries.get_mut(&key).filter(|_| ours) {
-            recovery.stop.get_or_insert(evidence);
+            // A receipt from the sequencer itself carries its frozen commit
+            // and is kept. An attestation is replaced by a newer one.
+            if !matches!(recovery.stop, Some(StopEvidence::Stopped { .. })) {
+                recovery.stop = Some(evidence);
+            }
         }
     }
 
@@ -224,6 +247,12 @@ impl Coordinator {
             for epoch in shard.unresolved() {
                 live.push(epoch.key);
                 let mut recovery = self.recoveries.remove(&epoch.key).unwrap_or_default();
+                if recovery.phase != Some(epoch.phase) {
+                    // A proposal made in an earlier phase has had its
+                    // answer: the phase moved.
+                    recovery.phase = Some(epoch.phase);
+                    recovery.proposed = None;
+                }
                 match epoch.phase {
                     Phase::Closing | Phase::Fenced => self.seal(now, epoch, &mut recovery, out),
                     Phase::Decided => self.repair(now, epoch, &mut recovery, out),
@@ -292,22 +321,14 @@ impl Coordinator {
                 return;
             };
             // Give the remaining members a moment to answer clean, unless
-            // that can no longer happen.
+            // one already answered dirty. A member the registry counts as
+            // down may be stopping gracefully and still answer, and the
+            // view does not say which, so the wait is kept: it is short.
             let seal_wait = Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
-            // A member that sent its receipt is flushing and will answer,
-            // even if it has reported a graceful stop. Only a silent member
-            // that the registry counts as down is not worth the wait.
-            let member_down = epoch.replicas.iter().any(|replica| {
-                !recovery.answers.contains_key(&replica.node)
-                    && self
-                        .view
-                        .nodes
-                        .get(&replica.node)
-                        .is_some_and(|node| !node.up)
-            });
-            if !any_dirty && !member_down && now.saturating_since(first) < seal_wait {
+            if !any_dirty && now.saturating_since(first) < seal_wait {
                 return;
             }
+            recovery.waited = true;
             if any_clean || all_answered {
                 // One clean tail supplies the end. So do R dirty ones: the
                 // longest verified prefix, with the rest declared lost.
@@ -344,9 +365,14 @@ impl Coordinator {
         };
         // Nobody is asked to seal any more.
         recovery.seal_asked_at = None;
+        recovery.waited = true;
         let stop_due = recovery
             .stop_asked_at
             .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN);
+        let verify_due = recovery.verify_again_at.is_none_or(|at| now >= at);
+        if verify_due {
+            recovery.verify_again_at = None;
+        }
         let stretches = retained(epoch.repair_from(), decision.end, &decision.losses);
         // Receipts taken against another decision say nothing about this
         // one.
@@ -360,13 +386,26 @@ impl Coordinator {
                 continue;
             }
             covered = false;
-            if !recovery.verifying.contains(stretch) {
+            if verify_due && !recovery.verifying.contains(stretch) {
                 recovery.verifying.push(*stretch);
                 out.push(Output::Verify {
                     key: epoch.key,
                     decided_at: decision.decided_at,
                     range: *stretch,
                 });
+            }
+        }
+        // An attestation holds only while the boot that made it is the
+        // node's current one. The registry refuses it otherwise, so a stale
+        // one is dropped and asked for again.
+        if let Some(StopEvidence::ProcessExited { attested_by }) = recovery.stop {
+            let superseded_boot = self
+                .view
+                .nodes
+                .get(&attested_by.node)
+                .is_some_and(|node| node.boot != Some(attested_by.boot_slot));
+            if superseded_boot {
+                recovery.stop = None;
             }
         }
         let needs_stop = !decision.losses.is_empty() && !epoch.stopped;
@@ -384,7 +423,20 @@ impl Coordinator {
         if !needs_stop || recovery.stop.is_some() {
             recovery.stop_asked_at = None;
         }
-        if !covered || (needs_stop && recovery.stop.is_none()) {
+        if needs_stop && recovery.stop.is_none() {
+            return;
+        }
+        if !covered {
+            // The stop does not wait for the copies: recording it can
+            // itself shrink what needs copying.
+            if needs_stop && let Some(evidence) = recovery.stop.clone() {
+                let stop = Command::StopSequencer {
+                    key: epoch.key,
+                    sequencer: epoch.sequencer,
+                    evidence,
+                };
+                self.propose(now, recovery, vec![stop], out);
+            }
             return;
         }
         let mut commands = Vec::new();
@@ -414,10 +466,11 @@ impl Coordinator {
         commands: Vec<Command>,
         out: &mut Vec<Output>,
     ) {
-        let kind = match commands.first() {
-            Some(Command::SealClean { .. }) => "seal-clean",
-            Some(Command::Decided { .. }) => "decided",
-            Some(Command::Fenced { .. }) => "fenced",
+        let kind = match &commands[..] {
+            [Command::SealClean { .. }] => "seal-clean",
+            [Command::Decided { .. }] => "decided",
+            [Command::Fenced { .. }] => "fenced",
+            [Command::StopSequencer { .. }] => "stop",
             _ => "recovered",
         };
         let evidence = recovery.evidence();
@@ -600,8 +653,33 @@ mod tests {
         assert_eq!(seals(&out), [(2, 9), (3, 9)]);
     }
 
+    fn node_view(up: bool, boot: u64) -> NodeView {
+        NodeView {
+            replica: autobus_core::id::ReplicaId(1),
+            key: autobus_core::id::NodeKey([0; 32]),
+            url: String::new(),
+            zone: None,
+            roles: autobus_core::id::Roles::ALL,
+            weight: 1,
+            state: NodeState::Active,
+            up,
+            boot: Some(Slot(boot)),
+        }
+    }
+
+    fn with_nodes(view: Arc<RegistryView>, nodes: &[(u64, NodeView)]) -> Arc<RegistryView> {
+        let mut edited = (*view).clone();
+        edited.nodes = Arc::new(
+            nodes
+                .iter()
+                .map(|(id, node)| (NodeId(*id), node.clone()))
+                .collect(),
+        );
+        Arc::new(edited)
+    }
+
     #[test]
-    fn a_dirty_answer_or_a_member_that_is_down_skips_the_wait() {
+    fn a_dirty_answer_skips_the_wait_and_a_member_counted_down_does_not() {
         // A dirty answer: no clean handoff is possible any more. Without a
         // clean tail or all R answers there is no end yet, only a fence.
         let view = handoff(3, Phase::Closing, 22, |_| {});
@@ -616,33 +694,48 @@ mod tests {
             "{commands:?}"
         );
 
-        // A member the registry counts as down: the first clean tail is
-        // proposed as the end at once.
-        let base = handoff(3, Phase::Closing, 22, |_| {});
-        let mut with_down = (*base).clone();
-        let down = NodeView {
-            replica: autobus_core::id::ReplicaId(3),
-            key: autobus_core::id::NodeKey([0; 32]),
-            url: String::new(),
-            zone: None,
-            roles: autobus_core::id::Roles::ALL,
-            weight: 1,
-            state: NodeState::Active,
-            up: false,
-            boot: None,
-        };
-        with_down.nodes = Arc::new(BTreeMap::from([(NodeId(3), down)]));
-        let view = Arc::new(with_down);
+        // A member the registry counts as down may be stopping gracefully
+        // and about to answer clean. The short wait is kept.
+        let view = with_nodes(
+            handoff(3, Phase::Closing, 22, |_| {}),
+            &[(3, node_view(false, 7))],
+        );
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
         out.clear();
         coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 100)), &mut out);
+        assert!(proposals(&out).is_empty());
+        coordinator.on_reply(at(11), Reply::Sealed(answer(2, true, 100)), &mut out);
+        coordinator.on_reply(at(12), Reply::Sealed(answer(3, true, 100)), &mut out);
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(
-            matches!(&commands[..], [Command::Decided { .. }]),
+            matches!(&commands[..], [Command::SealClean { .. }]),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn a_late_clean_answer_does_not_replace_a_dirty_one() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        // Member 1 restarted, found damage and answered dirty. Its clean
+        // answer from before the restart arrives afterwards.
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, false, 40)), &mut out);
+        coordinator.on_reply(at(11), Reply::Sealed(answer(1, true, 100)), &mut out);
+        out.clear();
+        coordinator.on_reply(at(12), Reply::Sealed(answer(2, true, 100)), &mut out);
+        coordinator.on_reply(at(13), Reply::Sealed(answer(3, true, 100)), &mut out);
+        for commands in proposals(&out) {
+            let [Command::Decided { answers, .. }] = &commands[..] else {
+                panic!("expected Decided, got {commands:?}");
+            };
+            let first = answers[0].tail.as_ref().expect("a tail");
+            assert!(!first.clean, "the dirty report of member 1 is kept");
+        }
+        assert!(!proposals(&out).is_empty());
     }
 
     #[test]
@@ -857,5 +950,126 @@ mod tests {
         );
         assert!(exited(me(), &stop(incarnation(1, 21))).is_none());
         assert!(exited(me(), &stop(incarnation(2, 5))).is_none());
+    }
+
+    #[test]
+    fn the_stop_is_recorded_without_waiting_for_the_copies() {
+        let loss = LossRange::unknown_tail(offset(41)).expect("tail");
+        let view = handoff(1, Phase::Decided, 23, decided(40, vec![loss], 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        out.clear();
+        let stop = Stop {
+            key: key(0, 1),
+            sequencer: old_sequencer(),
+            required_slot: Slot(9),
+        };
+        coordinator.on_reply(at(1), exited(me(), &stop).expect("earlier boot"), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::StopSequencer { .. }]),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn an_attestation_by_a_boot_that_was_superseded_is_dropped_and_asked_for_again() {
+        let loss = LossRange::unknown_tail(offset(41)).expect("tail");
+        // The node of the old sequencer is on boot 30 by now.
+        let build = |applied| {
+            with_nodes(
+                handoff(1, Phase::Decided, applied, decided(40, vec![loss], 40)),
+                &[(1, node_view(true, 30))],
+            )
+        };
+        let mut coordinator = Coordinator::new(me(), build(23));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), build(23), &mut out);
+        out.clear();
+        // Boot 20 attests, but it is no longer the node's current boot.
+        let stale = Reply::Exited {
+            key: key(0, 1),
+            sequencer: old_sequencer(),
+            attested_by: incarnation(1, 20),
+        };
+        coordinator.on_reply(at(600), stale, &mut out);
+        assert!(proposals(&out).is_empty());
+        let stops = out
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::Send {
+                        request: Request::Stop(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(stops, 1, "the stop is asked for again: {out:?}");
+        // The current boot attests: that one is used.
+        out.clear();
+        let fresh = Reply::Exited {
+            key: key(0, 1),
+            sequencer: old_sequencer(),
+            attested_by: incarnation(1, 30),
+        };
+        coordinator.on_reply(at(601), fresh, &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [
+            Command::StopSequencer { evidence, .. },
+            Command::Recovered { .. },
+        ] = &commands[..]
+        else {
+            panic!("expected StopSequencer and Recovered, got {commands:?}");
+        };
+        assert_eq!(
+            *evidence,
+            StopEvidence::ProcessExited {
+                attested_by: incarnation(1, 30)
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_verification_is_asked_again_after_a_pause() {
+        let view = handoff(1, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let stretch = OffsetRange::new(offset(39), offset(40)).expect("range");
+        let verify = Output::Verify {
+            key: key(0, 1),
+            decided_at: Slot(23),
+            range: stretch,
+        };
+        assert_eq!(out, std::slice::from_ref(&verify));
+        // The store was busy.
+        coordinator.on_verify_failed(at(5), key(0, 1), stretch);
+        assert_eq!(coordinator.next_deadline(), Some(at(505)));
+        out.clear();
+        coordinator.on_timeout(at(504), &mut out);
+        assert!(out.is_empty());
+        coordinator.on_timeout(at(505), &mut out);
+        assert_eq!(out, [verify]);
+        assert_eq!(coordinator.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_fenced_epoch_with_silent_members_leaves_only_the_next_ask_due() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
+        // The fence is recorded; the other two members stay silent.
+        coordinator.on_view(at(20), handoff(3, Phase::Fenced, 23, |_| {}), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(10_000), &mut out);
+        assert!(proposals(&out).is_empty());
+        assert_eq!(seals(&out), [(1, 9), (3, 9)]);
+        // Nothing but the next round of asking is due.
+        assert_eq!(coordinator.next_deadline(), Some(at(10_500)));
     }
 }

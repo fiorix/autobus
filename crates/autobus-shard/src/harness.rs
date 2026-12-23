@@ -413,11 +413,7 @@ fn an_unclean_restart_of_a_single_node_ends_in_an_explicit_loss_gap() {
             store,
         },
     );
-    world.sequence(
-        &closing,
-        2,
-        IdReadiness::WaitUntil(MonoTime::from_millis(120_000)),
-    );
+    world.sequence(&closing, 2, IdReadiness::Incomplete);
     // No end is fixed yet: the successor admits nothing.
     world.publish(10, "orders", None);
     assert_eq!(world.acks, [(10, Err(PublishError::RecoveryInProgress))]);

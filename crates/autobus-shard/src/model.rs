@@ -38,7 +38,10 @@ struct ModelEpoch {
     synced: usize,
     marker: Marker,
     slot: Slot,
+    // The commit the sequencer last named, and the part of it that a sync
+    // has covered. Only the latter survives a crash.
     commit: Offset,
+    commit_synced: Offset,
     fence: Option<FenceReceipt>,
     fencing: bool,
     dirty: bool,
@@ -55,6 +58,7 @@ impl ModelEpoch {
             marker: Marker::Empty,
             slot: Slot(0),
             commit: Offset::ZERO,
+            commit_synced: Offset::ZERO,
             fence: None,
             fencing: false,
             dirty: false,
@@ -167,7 +171,7 @@ impl ModelStore {
         let mut survivors = Vec::new();
         for (key, epoch) in &mut self.epochs {
             epoch.records.truncate(epoch.synced);
-            epoch.commit = epoch.commit.min(epoch.tail());
+            epoch.commit = epoch.commit_synced.min(epoch.tail());
             epoch.fencing = false;
             if !clean {
                 epoch.dirty |= match epoch.marker {
@@ -240,6 +244,7 @@ impl ModelStore {
                 epoch.dirty |= failed;
                 if !epoch.dirty {
                     epoch.synced = epoch.records.len();
+                    epoch.commit_synced = epoch.commit;
                     epoch.marker = Marker::Sealed;
                 }
                 let tail = offset(epoch.synced as u64);
@@ -249,7 +254,9 @@ impl ModelStore {
                     tail,
                     beyond: Vec::new(),
                     unavailable: Vec::new(),
-                    committed: epoch.commit.min(tail),
+                    // What the sequencer said, also when it is more than
+                    // survived here: that is evidence of what was lost.
+                    committed: epoch.commit,
                     retained_bytes: retained_bytes(&epoch.records[..epoch.synced]),
                 };
                 epoch.report = Some(report.clone());
@@ -271,6 +278,7 @@ impl ModelStore {
                         continue;
                     }
                     epoch.synced = epoch.records.len();
+                    epoch.commit_synced = epoch.commit;
                     if let Some(member) = epoch.member {
                         self.events.push_back(StoreEvent::Durable {
                             member,
@@ -290,11 +298,15 @@ impl ModelStore {
                 range,
             } => {
                 let holder = self.boot.ok_or(StoreError::Invalid)?;
-                let held = self
-                    .epochs
-                    .get(&key)
-                    .is_some_and(|epoch| range.last().get() <= epoch.synced as u64);
-                if !held {
+                let Some(epoch) = self.epochs.get(&key) else {
+                    return Err(StoreError::Unavailable(range));
+                };
+                // Only a member that refuses further stores can vouch for
+                // what it holds.
+                if epoch.fence.is_none() {
+                    return Err(StoreError::Invalid);
+                }
+                if range.last().get() > epoch.synced as u64 {
                     return Err(StoreError::Unavailable(range));
                 }
                 Ok(StoreReply::Verified(RepairReceipt {
@@ -306,8 +318,13 @@ impl ModelStore {
             }
             Io::Shutdown => {
                 for epoch in self.epochs.values_mut() {
-                    if !epoch.dirty && epoch.fence.is_none() && epoch.marker == Marker::Open {
-                        epoch.synced = epoch.records.len();
+                    if epoch.dirty {
+                        continue;
+                    }
+                    // Everything accepted reaches the disk, fenced or not.
+                    epoch.synced = epoch.records.len();
+                    epoch.commit_synced = epoch.commit;
+                    if epoch.fence.is_none() && epoch.marker == Marker::Open {
                         epoch.marker = Marker::Clean { tail: epoch.tail() };
                     }
                 }
@@ -404,6 +421,7 @@ impl ModelStore {
         let mut ids = Vec::new();
         let mut bytes = 0u64;
         let mut scanned = op.after;
+        let mut delivered = op.after;
         let last = op.through.get().min(epoch.records.len() as u64);
         for at in op.after.get() + 1..=last {
             let record = &epoch.records[at as usize - 1];
@@ -427,9 +445,12 @@ impl ModelStore {
                     if count == 0 {
                         return Err(StoreError::TooLarge { required: cost });
                     }
+                    // A page that hit a limit ends at its last item.
+                    scanned = delivered;
                     break;
                 }
                 bytes += cost;
+                delivered = offset(at);
                 match &op.select {
                     Select::Queue(_) => records.push(record.clone()),
                     Select::Ids => ids.push(IdHit {
@@ -493,7 +514,12 @@ impl LocalStore for ModelStore {
                 let Some(epoch) = self.epochs.get_mut(&member.key) else {
                     return Err(StoreError::Stale);
                 };
-                if epoch.member != Some(member) || epoch.fence.is_some() || epoch.fencing {
+                let current = self.boot == Some(member.replica);
+                if !current
+                    || epoch.member != Some(member)
+                    || epoch.fence.is_some()
+                    || epoch.fencing
+                {
                     return Err(StoreError::Stale);
                 }
                 epoch.commit = epoch.commit.max(committed.min(epoch.tail()));
@@ -509,6 +535,10 @@ impl LocalStore for ModelStore {
                     .or_insert_with(ModelEpoch::new);
                 if let Some(receipt) = epoch.fence {
                     return Ok(Started::Ready(StoreReply::Fenced(receipt)));
+                }
+                // One fence at a time: the first is still being synced.
+                if epoch.fencing {
+                    return Err(StoreError::Busy);
                 }
                 // Admission closes now. The receipt exists once it is synced.
                 epoch.fencing = true;
