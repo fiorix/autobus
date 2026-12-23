@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
-use autobus_core::codec::Encode;
+use autobus_core::codec::{Decode, Encode};
+#[cfg(test)]
+use autobus_core::id::Slot;
 use autobus_core::id::{NodeId, ReplicaId};
 use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Bootstrap, Genesis, RegistryClient, RegistryView, Rejected};
@@ -14,13 +16,17 @@ use autobus_core::wire::RegistryMessage;
 use bytes::Bytes;
 use quepaxa::{Action, Input, Outbound, Replica};
 
+#[cfg(test)]
+use super::Trail;
 use super::disk::{Memory, Unsynced};
 use super::{Random, TestNode};
 use crate::client::{Handle, Worker, connect};
 use crate::consensus::{config, genesis, member, mono_time, timestamp};
-use crate::engine::{Engine, Seat};
+use crate::engine::{Engine, Pace, Seat};
 use crate::log::OpenError;
 use crate::machine::{Registry, founding};
+#[cfg(test)]
+use crate::peer::Inbox;
 use crate::peer::Outbox;
 
 /// What the network between the nodes does to a message.
@@ -62,11 +68,16 @@ pub struct Network {
     /// By arrival, then by the order they were sent in.
     flights: BTreeMap<(MonoTime, u64), Flight>,
     sent: u64,
+    /// How many processes were started. Each has links of its own.
+    starts: u64,
     /// Directions that let nothing through.
     cuts: BTreeSet<(NodeId, NodeId)>,
     weather: Weather,
-    /// Slots from one snapshot to the next, and until it counts.
-    snapshots: Option<(u64, u64)>,
+    pace: Pace,
+    #[cfg(test)]
+    trail: Trail,
+    #[cfg(test)]
+    largest: usize,
 }
 
 struct Host {
@@ -78,12 +89,14 @@ struct Host {
 struct Process {
     handle: Handle,
     worker: Worker<Memory>,
+    /// Which of all processes it is.
+    start: u64,
     /// When it started, by the clock of the network and by its own.
     started: (MonoTime, MonoTime),
     outbox: Tray,
     /// Something arrived that it did not take in yet.
     waiting: bool,
-    /// The requests it has taken in.
+    /// The requests and answers it has taken in.
     asked: u64,
     halted: bool,
 }
@@ -126,19 +139,30 @@ impl Outbox for Tray {
 }
 
 impl Network {
-    /// The cluster that `bootstrap` creates, with `others` as nodes 2, 3
-    /// and so on. All of them vote, all run, and none has booted.
-    pub fn new(bootstrap: Bootstrap, others: Vec<TestNode>, seed: u64) -> Result<Self, Rejected> {
-        let (group, state) = Group::found(bootstrap, others)?;
+    /// The cluster that `bootstrap` creates, with `voters` as nodes 2, 3
+    /// and so on, and after them `others`, which do not vote. All of them
+    /// run, and none has booted.
+    pub fn new(
+        bootstrap: Bootstrap,
+        voters: Vec<TestNode>,
+        others: Vec<TestNode>,
+        seed: u64,
+    ) -> Result<Self, Rejected> {
+        let (group, state) = Group::found(bootstrap, voters, others)?;
         let mut network = Self {
             now: MonoTime::ZERO,
             random: Random(seed),
             nodes: BTreeMap::new(),
             flights: BTreeMap::new(),
             sent: 0,
+            starts: 0,
             cuts: BTreeSet::new(),
             weather: Weather::default(),
-            snapshots: None,
+            pace: Pace::default(),
+            #[cfg(test)]
+            trail: Trail::new(),
+            #[cfg(test)]
+            largest: 0,
             genesis: group.genesis.clone(),
         };
         for (id, node) in state.nodes.iter() {
@@ -268,10 +292,14 @@ impl Network {
 
     /// Has every node take a snapshot each `slots`, which replaces its log
     /// `lag` slots later. Holds for processes started from now on, too.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slots` is 0.
     pub fn compact_after(&mut self, slots: u64, lag: u64) {
-        self.snapshots = Some((slots, lag));
+        self.pace = Pace::of_slots(slots, lag);
         for process in self.nodes.values_mut().filter_map(|h| h.process.as_mut()) {
-            process.worker.compact_after(slots, lag);
+            process.worker.set_pace(self.pace);
         }
     }
 
@@ -281,12 +309,13 @@ impl Network {
         for part in seed.chunks_mut(8) {
             part.copy_from_slice(&self.random.next().to_le_bytes());
         }
-        let seat = Seat {
-            genesis: self.genesis.clone(),
-            replica,
-            seed,
-            outbox: Box::new(outbox.clone()),
-        };
+        let genesis = self.genesis.clone();
+        let mut seat = Seat::new(genesis, replica, seed, Box::new(outbox.clone()));
+        seat.pace = self.pace;
+        #[cfg(test)]
+        {
+            seat.trail = self.trail.clone();
+        }
         (seat, outbox)
     }
 
@@ -297,14 +326,13 @@ impl Network {
         outbox: Tray,
     ) -> Result<(), OpenError> {
         let started = (self.now, engine.now());
-        let (handle, mut worker) = connect(engine, Waker::noop().clone())?;
-        if let Some((slots, lag)) = self.snapshots {
-            worker.compact_after(slots, lag);
-        }
+        let (handle, worker) = connect(engine, Waker::noop().clone())?;
+        self.starts += 1;
         if let Some(host) = self.nodes.get_mut(&node) {
             host.process = Some(Process {
                 handle,
                 worker,
+                start: self.starts,
                 started,
                 outbox,
                 waiting: true,
@@ -330,7 +358,7 @@ impl Network {
             process.asked = process.handle.asked();
             process.halted = !process.worker.turn(None, now);
         }
-        let boot = process.handle.boot();
+        let (boot, start) = (process.handle.boot(), process.start);
         for letter in process.outbox.take() {
             let (to, origin, message) = match letter {
                 Letter::New(to, class, message) => {
@@ -340,7 +368,7 @@ impl Network {
                         class,
                         dialed: false,
                         // One link for each class in each direction.
-                        link: node.0 << 32 | to.0 << 8 | class as u64,
+                        link: start << 32 | to.0 << 8 | class as u64,
                     };
                     (to, origin, message)
                 }
@@ -358,12 +386,16 @@ impl Network {
     }
 
     fn post(&mut self, to: NodeId, origin: Origin, message: RegistryMessage) {
-        let size = PeerMessage::Registry(message.clone()).to_bytes().len();
-        assert!(
-            size <= origin.class.max_message(),
-            "a message of {size} bytes on a {:?} link, which takes {MAX_UNCHUNKED} in one frame",
-            origin.class
-        );
+        let encoded = Bytes::from(PeerMessage::Registry(message).to_bytes());
+        let size = encoded.len();
+        assert!(size <= MAX_UNCHUNKED, "{size} bytes do not fit one frame");
+        #[cfg(test)]
+        {
+            self.largest = self.largest.max(size);
+        }
+        let Ok(PeerMessage::Registry(message)) = PeerMessage::from_bytes(&encoded) else {
+            unreachable!("it was encoded just now");
+        };
         if self.cuts.contains(&(origin.peer.node, to)) {
             return;
         }
@@ -424,15 +456,47 @@ impl Network {
         host.disk = Memory::new(disk);
     }
 
-    /// Whether the running process of `node` has seen its own boot.
-    pub(crate) fn has_booted(&self, node: NodeId) -> bool {
-        let process = self.nodes[&node].process.as_ref().expect("running");
-        process.handle.boot().is_some()
+    /// The boot that the running process of `node` has seen applied.
+    pub(crate) fn boot_of(&self, node: NodeId) -> Option<Slot> {
+        self.nodes[&node].process.as_ref()?.handle.boot()
+    }
+
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.keys().copied()
+    }
+
+    /// Who has part of a snapshot on its way to somebody.
+    pub(crate) fn snapshot_from(&self) -> Option<NodeId> {
+        let mut flights = self.flights.values();
+        let is_part = |message: &_| matches!(message, RegistryMessage::SnapshotPart { .. });
+        let part = flights.find(|flight| is_part(&flight.message))?;
+        Some(part.origin.peer.node)
     }
 
     pub(crate) fn state(&self, node: NodeId) -> &Registry {
         let process = self.nodes[&node].process.as_ref().expect("running");
         process.worker.registry()
+    }
+
+    /// How many slots were decided. Every process that applied one of them
+    /// or read it back held the same in it and got to the same state.
+    pub(crate) fn decided(&self) -> usize {
+        self.trail.len()
+    }
+
+    /// Loses whatever `node` sent and nobody received yet.
+    pub(crate) fn lose_from(&mut self, node: NodeId) {
+        self.flights.retain(|_, f| f.origin.peer.node != node);
+    }
+
+    pub(crate) fn inbox(&self, node: NodeId) -> Inbox {
+        let process = self.nodes[&node].process.as_ref();
+        process.expect("running").handle.inbox()
+    }
+
+    /// The size of the largest message so far.
+    pub(crate) fn largest(&self) -> usize {
+        self.largest
     }
 }
 
@@ -444,13 +508,15 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// The cluster that `bootstrap` creates, in which `others` vote as well.
+    /// The cluster that `bootstrap` creates, in which `voters` vote as well
+    /// and `others` do not.
     pub fn found(
         bootstrap: Bootstrap,
+        voters: Vec<TestNode>,
         others: Vec<TestNode>,
     ) -> Result<(Self, Arc<RegistryView>), Rejected> {
         let mut genesis = genesis(bootstrap.generation, ReplicaId(1));
-        let registry = Registry::with_nodes(bootstrap.clone(), others)?;
+        let registry = Registry::with_voters_and_others(bootstrap.clone(), voters, others)?;
         let view = registry.view().ok_or(Rejected::Invalid)?;
         genesis.voters.clone_from(&view.cluster.voters);
         genesis.leader_order.clone_from(&view.cluster.voters);
@@ -477,7 +543,7 @@ fn decide_first(genesis: &Genesis, payload: Bytes) -> Option<Bytes> {
     let mut now = MonoTime::ZERO;
     let mut replicas = BTreeMap::new();
     for id in genesis.voters.iter().copied().chain([OUTSIDER]) {
-        let config = config(genesis, id, [id.0 as u8; 32]);
+        let config = config(genesis, id, [id.0 as u8; 32], 1_000);
         replicas.insert(member(id), Replica::bootstrap(config, timestamp(now)).ok()?);
     }
     let mut actions = Vec::new();

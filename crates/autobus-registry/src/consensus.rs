@@ -1,7 +1,9 @@
 //! How the registry uses its consensus crate: limits, configuration and
 //! what is stored for it.
 
-use autobus_core::codec_struct;
+use std::time::Duration;
+
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::id::{GenerationId, ReplicaId};
 use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME};
 use autobus_core::registry::Genesis;
@@ -30,13 +32,20 @@ pub fn genesis(generation: GenerationId, first: ReplicaId) -> Genesis {
     }
 }
 
+/// Whether the largest message of the group crosses every link whole. The
+/// crate checks that its other limits fit this one.
+pub(crate) fn fits_links(genesis: &Genesis) -> bool {
+    genesis.max_message_bytes as usize <= MAX_CONSENSUS_FRAME
+}
+
 /// The largest proposal that an entry holds, in bytes.
 pub(crate) fn max_payload(genesis: &Genesis) -> u32 {
     genesis.max_entry_bytes.saturating_sub(ENTRY_FRAMING)
 }
 
-/// `seed` has to be fresh and unpredictable at every start.
-pub(crate) fn config(genesis: &Genesis, replica: ReplicaId, seed: [u8; 32]) -> Config {
+/// `seed` has to be fresh and unpredictable at every start. A replica that
+/// does not vote asks a voter for news every `follow` milliseconds.
+pub(crate) fn config(genesis: &Genesis, replica: ReplicaId, seed: [u8; 32], follow: u64) -> Config {
     let members = |ids: &[ReplicaId]| ids.iter().copied().map(member).collect();
     let mut config = Config::new(
         genesis.generation.0,
@@ -47,6 +56,7 @@ pub(crate) fn config(genesis: &Genesis, replica: ReplicaId, seed: [u8; 32]) -> C
     config.leader_order = members(&genesis.leader_order);
     config.max_batch_bytes = genesis.max_entry_bytes;
     config.max_message_bytes = genesis.max_message_bytes;
+    config.follow_interval = Some(Duration::from_millis(follow));
     // The handle bounds what is open, so the crate has to take all of it.
     config.max_outstanding_bytes = Some(genesis.max_entry_bytes.saturating_mul(MAX_OPEN as u32));
     config
@@ -73,7 +83,7 @@ pub(crate) fn link_class(class: OutboundClass) -> LinkClass {
 
 /// What the snapshot file of a registry holds: a state, and what a replica
 /// needs to go on from there.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Checkpoint {
     /// The snapshot of the registry.
     pub state: Bytes,
@@ -83,8 +93,26 @@ pub(crate) struct Checkpoint {
     pub records: Vec<Bytes>,
 }
 
-codec_struct!(Checkpoint {
-    state,
-    core,
-    records
-});
+impl Checkpoint {
+    /// The state comes last and has no length of its own. A large cluster
+    /// has more of it than the length of a byte string can tell.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.state.len());
+        self.core.encode(&mut out);
+        self.records.encode(&mut out);
+        out.extend_from_slice(&self.state);
+        out
+    }
+
+    pub fn from_bytes(bytes: &Bytes) -> Result<Self, DecodeError> {
+        let mut reader = Reader::shared(bytes);
+        let core = Bytes::decode(&mut reader)?;
+        let records = Vec::decode(&mut reader)?;
+        let state = bytes.slice(bytes.len() - reader.remaining()..);
+        Ok(Self {
+            state,
+            core,
+            records,
+        })
+    }
+}

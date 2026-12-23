@@ -63,10 +63,12 @@ impl Inbox {
     /// the registry is gone.
     pub fn deliver(&self, origin: Origin, message: RegistryMessage) {
         let size = size(&message);
+        let with_it = |waiting: usize| Some(waiting + size).filter(|sum| *sum <= MAX_WAITING);
         // The count orders nothing else, so no ordering is needed.
-        let before = self.waiting.0.fetch_add(size, Ordering::Relaxed);
-        let taken = before < MAX_WAITING && self.inputs.send(Input::Peer(origin, message)).is_ok();
-        if !taken {
+        let (set, fetch) = (Ordering::Relaxed, Ordering::Relaxed);
+        if self.waiting.0.fetch_update(set, fetch, with_it).is_ok()
+            && self.inputs.send(Input::Peer(origin, message)).is_err()
+        {
             self.waiting.0.fetch_sub(size, Ordering::Relaxed);
         }
     }

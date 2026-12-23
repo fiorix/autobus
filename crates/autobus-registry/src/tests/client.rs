@@ -176,14 +176,28 @@ fn a_registry_survives_restarts_on_a_real_directory() {
     assert_eq!(view.nodes[&NodeId(1)].boot, Some(first.boot_slot));
 
     // The old incarnation is on record, but this process has not booted.
-    let request = registry.submit(vec![tick(&registry)]);
-    assert!(matches!(
-        answer(&mut registry, request),
-        RegistryEvent::Refused {
-            reason: SubmitError::NotBooted,
-            ..
-        }
-    ));
+    // Until then it asks for its own boot and for nothing else.
+    let mut other = boot(view.nodes[&NodeId(1)].boot, 2);
+    if let Command::Boot { node, .. } = &mut other {
+        *node = NodeId(2);
+    }
+    let own = boot(view.nodes[&NodeId(1)].boot, 2);
+    for commands in [
+        vec![tick(&registry)],
+        vec![other],
+        vec![own, tick(&registry)],
+        vec![Command::Bootstrap(Box::new(bootstrap(1, 4)))],
+        Vec::new(),
+    ] {
+        let request = registry.submit(commands);
+        assert!(matches!(
+            answer(&mut registry, request),
+            RegistryEvent::Refused {
+                reason: SubmitError::NotBooted,
+                ..
+            }
+        ));
+    }
     let second = booted(&mut registry, 2);
     assert!(second.boot_slot > first.boot_slot);
     let request = registry.submit(vec![tick(&registry)]);
@@ -512,17 +526,14 @@ impl Outbox for Sender {
 /// A handle on a thread of its own for each of three voters.
 fn three_threads(post: &Post) -> Vec<(Memory, LocalRegistry)> {
     let others = vec![plain_node(), plain_node()];
-    let (group, view) = Group::found(bootstrap(3, 1), others).expect("valid");
+    let (group, view) = Group::found(bootstrap(3, 1), others, Vec::new()).expect("valid");
     let start = |(node, state): (&NodeId, &NodeView)| {
-        let seat = Seat {
-            genesis: group.genesis.clone(),
-            replica: state.replica,
-            seed: [node.0 as u8; 32],
-            outbox: Box::new(Sender {
-                from: *node,
-                post: post.clone(),
-            }),
-        };
+        let outbox = Box::new(Sender {
+            from: *node,
+            post: post.clone(),
+        });
+        let seed = [node.0 as u8; 32];
+        let seat = Seat::new(group.genesis.clone(), state.replica, seed, outbox);
         let memory = Memory::default();
         let engine = group.join(memory.clone(), seat).expect("joined");
         let registry = LocalRegistry::start(engine, waker()).expect("started");
@@ -577,10 +588,12 @@ fn three_handles_agree_on_threads_of_their_own() {
 #[test]
 fn messages_do_not_pile_up_behind_a_disk_that_hangs() {
     let post = Post::default();
-    let nodes = three_threads(&post);
-    let (memory, registry) = &nodes[0];
+    let mut nodes = three_threads(&post);
+    let (memory, registry) = &mut nodes[0];
     memory.pause(true);
-    // Whatever it does next hangs in a sync.
+    // The others decide its boot, and it hangs in the sync of what it hears.
+    registry.submit(vec![boot(None, 1)]);
+    memory.wait_until_hanging();
     let sender = Sender {
         from: NodeId(9),
         post: post.clone(),
@@ -590,8 +603,10 @@ fn messages_do_not_pile_up_behind_a_disk_that_hangs() {
     for _ in 0..100 {
         assert!(sender.send(NodeId(1), LinkClass::Control, message()));
     }
-    assert!(inbox.waiting_bytes() < 34 << 20);
+    let waiting = inbox.waiting_bytes();
     memory.pause(false);
+    // Not one of them went beyond the limit.
+    assert!((31 << 20..=32 << 20).contains(&waiting), "{waiting}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while inbox.waiting_bytes() > 0 {
         assert!(Instant::now() < deadline, "never taken in");

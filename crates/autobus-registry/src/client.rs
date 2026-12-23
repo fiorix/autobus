@@ -12,8 +12,8 @@ use std::time::Instant;
 use autobus_core::codec::Encode;
 #[cfg(any(test, feature = "testing"))]
 use autobus_core::id::Slot;
-use autobus_core::id::{Incarnation, ReplicaId};
-use autobus_core::peer::Origin;
+use autobus_core::id::{Incarnation, NodeId, ReplicaId};
+use autobus_core::peer::{Origin, PeerId};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryClient,
     RegistryEvent, RegistryView, Rejected, RequestId, SubmitError,
@@ -22,7 +22,10 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::RegistryMessage;
 use bytes::Bytes;
 
+#[cfg(any(test, feature = "testing"))]
+use crate::engine::Pace;
 use crate::engine::{Engine, Request, Seat};
+use crate::events::join_applied;
 use crate::files::{Directory, Files};
 use crate::log::OpenError;
 use crate::peer::{Inbox, Outbox, Waiting};
@@ -44,7 +47,13 @@ const MAX_TURN: usize = 1_024;
 ///
 /// Submissions carry the incarnation of the boot this handle submitted
 /// last, from the moment `poll` returned its completion. Before that only
-/// `Boot` is accepted.
+/// the boot of this node is accepted, with nothing beside it.
+///
+/// States that nobody polled in time are announced as one, with everything
+/// that changed on the way.
+///
+/// A request that is not decided within `node_timeout`, or a boot within
+/// twice that, ends as unknown. It may still be decided later.
 ///
 /// A request counts as open until its answer has been polled. With 256 open
 /// requests the next one is refused as busy.
@@ -130,12 +139,7 @@ impl LocalRegistry {
 fn seat(genesis: Genesis, replica: ReplicaId, outbox: Box<dyn Outbox>) -> Result<Seat, OpenError> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(io::Error::other)?;
-    Ok(Seat {
-        genesis,
-        replica,
-        seed,
-        outbox,
-    })
+    Ok(Seat::new(genesis, replica, seed, outbox))
 }
 
 impl RegistryClient for LocalRegistry {
@@ -154,6 +158,10 @@ impl RegistryClient for LocalRegistry {
     fn poll(&mut self) -> Option<RegistryEvent> {
         self.handle.poll()
     }
+
+    fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
+        self.handle.probed(probe, answer);
+    }
 }
 
 impl Drop for LocalRegistry {
@@ -171,6 +179,7 @@ impl Drop for LocalRegistry {
 pub(crate) enum Input {
     Request(Request),
     Peer(Origin, RegistryMessage),
+    Probed(u64, Option<PeerId>),
     /// Nothing that follows counts.
     Stop,
 }
@@ -181,8 +190,13 @@ pub(crate) struct Handle {
     shared: Arc<Shared>,
     inputs: Sender<Input>,
     waiting: Waiting,
+    /// The node that this process runs.
+    node: NodeId,
     max_payload: u32,
     next_request: u64,
+    /// How many probes it has answered.
+    #[cfg(any(test, feature = "testing"))]
+    probed: u64,
     /// The nonce of the last boot submitted, which names this process in
     /// its proposals.
     process: [u8; 16],
@@ -195,6 +209,8 @@ pub(crate) struct Worker<F> {
     inputs: Receiver<Input>,
     waiting: Waiting,
     shared: Arc<Shared>,
+    /// Only a turn changes it.
+    deadline: Option<MonoTime>,
 }
 
 /// Splits `engine` into the side that asks and the side that works.
@@ -206,6 +222,9 @@ pub(crate) fn connect<F: Files>(
         .registry()
         .view()
         .ok_or(OpenError::Corrupt("the log has no cluster"))?;
+    let node = engine
+        .node()
+        .ok_or(OpenError::Corrupt("the registry does not know its node"))?;
     let shared = Arc::new(Shared {
         published: Mutex::new(Published {
             view,
@@ -222,12 +241,16 @@ pub(crate) fn connect<F: Files>(
         shared: shared.clone(),
         inputs: sender,
         waiting: waiting.clone(),
+        node,
         max_payload: engine.max_payload(),
         next_request: 0,
+        #[cfg(any(test, feature = "testing"))]
+        probed: 0,
         process: [0; 16],
         incarnation: None,
     };
     let worker = Worker {
+        deadline: engine.deadline(),
         engine,
         inputs,
         waiting,
@@ -258,10 +281,10 @@ impl Handle {
         Inbox::new(self.inputs.clone(), self.waiting.clone())
     }
 
-    /// How many requests it has made.
+    /// Counts what it has given the worker to do.
     #[cfg(any(test, feature = "testing"))]
     pub fn asked(&self) -> u64 {
-        self.next_request
+        self.next_request + self.probed
     }
 
     /// The slot of the boot that this process speaks for.
@@ -294,8 +317,10 @@ impl Handle {
     /// Encodes `commands` within the limits, so that nothing oversized
     /// waits in memory for its refusal.
     fn encode(&self, id: RequestId, commands: Vec<Command>) -> Result<Request, SubmitError> {
-        let precedes_boot = |c: &Command| matches!(c, Command::Boot { .. } | Command::Bootstrap(_));
-        if self.incarnation.is_none() && !commands.iter().all(precedes_boot) {
+        // Without a boot nothing in a proposal says who it is from.
+        let boots = |c: &Command| matches!(c, Command::Boot { node, .. } if *node == self.node);
+        let boots_alone = commands.len() == 1 && commands.iter().all(boots);
+        if self.incarnation.is_none() && !boots_alone {
             return Err(SubmitError::NotBooted);
         }
         let proposal = Proposal {
@@ -316,6 +341,7 @@ impl Handle {
             id,
             proposal: proposal.id,
             payload,
+            boots: boots_alone,
         })
     }
 
@@ -365,12 +391,23 @@ impl RegistryClient for Handle {
         };
         if let RegistryEvent::Completed { outcomes, .. } = &event {
             for outcome in outcomes {
-                if let Ok(Applied::Boot { incarnation }) = outcome {
+                if let Ok(Applied::Boot { incarnation }) = outcome
+                    && incarnation.node == self.node
+                {
                     self.incarnation = Some(*incarnation);
                 }
             }
         }
         Some(event)
+    }
+
+    fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.probed += 1;
+        }
+        // Nobody waits for it once the registry has halted.
+        let _ = self.inputs.send(Input::Probed(probe, answer));
     }
 }
 
@@ -443,6 +480,16 @@ impl Published {
             self.view = view;
         }
         for event in events {
+            let event = match event {
+                RegistryEvent::Applied { view, changed } => {
+                    let announced = self.events.iter_mut().rev();
+                    let Some((view, changed)) = join_applied(announced, view, changed) else {
+                        continue;
+                    };
+                    RegistryEvent::Applied { view, changed }
+                }
+                event => event,
+            };
             if let RegistryEvent::Completed { request, .. }
             | RegistryEvent::Barrier { request, .. }
             | RegistryEvent::Unknown { request }
@@ -470,8 +517,8 @@ fn is_answer(event: &RegistryEvent) -> bool {
 
 impl<F: Files> Worker<F> {
     #[cfg(any(test, feature = "testing"))]
-    pub fn compact_after(&mut self, slots: u64, lag: u64) {
-        self.engine.compact_after(slots, lag);
+    pub fn set_pace(&mut self, pace: Pace) {
+        self.engine.set_pace(pace);
     }
 
     #[cfg(test)]
@@ -481,7 +528,7 @@ impl<F: Files> Worker<F> {
 
     /// When it has to take a turn if nothing arrives.
     pub fn deadline(&self) -> Option<MonoTime> {
-        self.engine.deadline()
+        self.deadline
     }
 
     /// Takes in `first` and what else waits, carries it out together with
@@ -490,15 +537,18 @@ impl<F: Files> Worker<F> {
     pub fn turn(&mut self, first: Option<Input>, now: MonoTime) -> bool {
         let mut events = Vec::new();
         let mut stops = false;
+        let mut taken = 0;
         // Everything that arrived during the last sync shares the next one.
         let waiting = first.into_iter().chain(self.inputs.try_iter());
         for input in waiting.take(MAX_TURN) {
+            taken += 1;
             match input {
                 Input::Request(request) => self.engine.request(now, request, &mut events),
                 Input::Peer(origin, message) => {
                     self.waiting.took(&message);
                     self.engine.deliver(now, origin, message);
                 }
+                Input::Probed(probe, answer) => self.engine.probed(now, probe, answer),
                 Input::Stop => {
                     stops = true;
                     break;
@@ -506,6 +556,12 @@ impl<F: Files> Worker<F> {
             }
         }
         let result = self.engine.run(now, &mut events);
+        self.deadline = if taken < MAX_TURN {
+            self.engine.deadline()
+        } else {
+            // More may wait, and nothing says so again.
+            Some(self.engine.now())
+        };
         let view = self.engine.registry().view();
         if let Err(reason) = result {
             // The engine answered what it was given. The others never

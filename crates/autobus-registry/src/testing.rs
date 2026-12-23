@@ -1,7 +1,13 @@
 //! Clusters for deterministic tests.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(test)]
+use autobus_core::hash::xxh64;
 use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
 use autobus_core::registry::{Bootstrap, NodeState, Rejected};
 
@@ -32,14 +38,32 @@ impl Registry {
     /// This stands in for admission, so the state is not reachable from the
     /// log alone. Restore it from a snapshot, not by replay.
     pub fn with_nodes(bootstrap: Bootstrap, nodes: Vec<TestNode>) -> Result<Self, Rejected> {
+        Self::with_voters_and_others(bootstrap, nodes, Vec::new())
+    }
+
+    /// As [`with_nodes`](Self::with_nodes), with nodes after those that have
+    /// no vote.
+    pub(crate) fn with_voters_and_others(
+        bootstrap: Bootstrap,
+        voters: Vec<TestNode>,
+        others: Vec<TestNode>,
+    ) -> Result<Self, Rejected> {
+        let vote = voters
+            .iter()
+            .map(|_| true)
+            .chain(others.iter().map(|_| false));
+        let votes = vote.collect::<Vec<_>>();
+        let nodes = voters.into_iter().chain(others).zip(votes);
         let mut registry = Self::new();
         let entry = registry
             .apply(Slot(0), &founding(bootstrap))
             .map_err(|_| Rejected::Invalid)?;
         entry.outcomes.into_iter().collect::<Result<Vec<_>, _>>()?;
         registry.edit(|state| {
-            for (node, id) in nodes.into_iter().zip(2_u8..) {
-                state.cluster.voters.push(ReplicaId(u32::from(id)));
+            for ((node, votes), id) in nodes.zip(2_u8..) {
+                if votes {
+                    state.cluster.voters.push(ReplicaId(u32::from(id)));
+                }
                 state.nodes.insert(
                     NodeId(u64::from(id)),
                     Node {
@@ -58,6 +82,57 @@ impl Registry {
             }
         });
         Ok(registry)
+    }
+}
+
+/// What was decided in each slot and what it led to, as told by every
+/// process that applied the slot or read it back. Clones share it.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Trail(Option<Arc<Mutex<Steps>>>);
+
+#[cfg(test)]
+#[derive(Default)]
+struct Steps {
+    decided: BTreeMap<Slot, u64>,
+    digests: BTreeMap<Slot, [u8; 32]>,
+}
+
+#[cfg(test)]
+impl Trail {
+    /// One that keeps what it is told. The default one does not.
+    pub fn new() -> Self {
+        Self(Some(Arc::default()))
+    }
+
+    fn steps(&self) -> Option<MutexGuard<'_, Steps>> {
+        self.0.as_ref().map(|steps| steps.lock().expect("steps"))
+    }
+
+    pub fn decided(&self, slot: Slot, entries: &[quepaxa::Entry]) {
+        if let Some(mut steps) = self.steps() {
+            let content = entries.iter().fold(0, |before, entry| {
+                let payload = xxh64(&entry.payload, before);
+                let origin = u64::from(entry.origin.0);
+                let name = [origin, entry.incarnation, entry.id.0];
+                xxh64(&name.map(u64::to_le_bytes).concat(), payload)
+            });
+            let first = *steps.decided.entry(slot).or_insert(content);
+            assert_eq!(first, content, "slot {slot} was decided twice");
+        }
+    }
+
+    pub fn applied(&self, registry: &Registry) {
+        if let (Some(mut steps), Some(slot)) = (self.steps(), registry.applied()) {
+            let digest = registry.digest();
+            let first = *steps.digests.entry(slot).or_insert(digest);
+            assert_eq!(first, digest, "slot {slot} led to two states");
+        }
+    }
+
+    /// How many slots were decided.
+    pub fn len(&self) -> usize {
+        self.steps().map_or(0, |steps| steps.decided.len())
     }
 }
 

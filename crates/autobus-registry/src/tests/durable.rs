@@ -8,19 +8,19 @@ use autobus_core::codec::Encode;
 use autobus_core::registry::{HaltReason, RegistryEvent, RequestId};
 use autobus_core::time::MonoTime;
 
+use super::network::proposal_of;
 use super::*;
 use crate::OpenError;
-use crate::engine::{Engine, Request, Seat};
+use crate::consensus::{Checkpoint, max_payload};
+use crate::engine::{Engine, Pace, Request, Seat};
+use crate::log::{Log, MAX_RECORD};
+use crate::testing::Trail;
 use crate::testing::disk::{Disk, Memory, aftermaths};
 
 /// The first replica of the cluster that [`bootstrap`] describes.
 pub(super) fn seat(seed: u8) -> Seat {
-    Seat {
-        genesis: crate::genesis(GENERATION, ReplicaId(1)),
-        replica: ReplicaId(1),
-        seed: [seed; 32],
-        outbox: Box::new(()),
-    }
+    let genesis = crate::genesis(GENERATION, ReplicaId(1));
+    Seat::new(genesis, ReplicaId(1), [seed; 32], Box::new(()))
 }
 
 pub(super) fn create(memory: &Memory, bootstrap: Bootstrap) -> Result<Engine<Memory>, OpenError> {
@@ -77,7 +77,7 @@ fn snapshots(proposals: &[Proposal]) -> Vec<Vec<u8>> {
 /// until something fails. Returns the last slot whose completion was
 /// reported, if any was, and whether a request ended as unknown.
 fn continue_run(engine: &mut Engine<Memory>, proposals: &[Proposal]) -> (Option<u64>, bool) {
-    engine.compact_after(4, 0);
+    engine.set_pace(Pace::of_slots(4, 0));
     let mut completed = None;
     loop {
         let next = engine.registry().next_slot().0;
@@ -110,6 +110,7 @@ fn submit(request: u64, proposal: &Proposal) -> Request {
         id: RequestId(request),
         proposal: proposal.id,
         payload: proposal.to_bytes().into(),
+        boots: false,
     }
 }
 
@@ -238,7 +239,8 @@ fn a_registry_is_created_once_and_only_from_a_valid_bootstrap() {
     let invalid = |created| matches!(created, Err(OpenError::Rejected(Rejected::Invalid)));
     assert!(invalid(create(&memory, bootstrap(2, 1))));
     // The group has to be the one that the cluster begins with.
-    let mut seats = [seat(1), seat(1), seat(1)];
+    let mut seats = [seat(1), seat(1), seat(1), seat(1)];
+    seats[3].genesis.max_message_bytes += 1;
     seats[0].genesis.generation = GenerationId([0x12; 16]);
     seats[1].replica = ReplicaId(2);
     seats[2].genesis.voters.push(ReplicaId(2));
@@ -263,7 +265,8 @@ fn a_registry_is_created_once_and_only_from_a_valid_bootstrap() {
     ));
 
     // A log is read only as the member that wrote it.
-    let mut seats = [seat(2), seat(2), seat(2)];
+    let mut seats = [seat(2), seat(2), seat(2), seat(2)];
+    seats[3].genesis.max_message_bytes += 1;
     seats[0].genesis.generation = GenerationId([0x12; 16]);
     seats[1].replica = ReplicaId(2);
     seats[2].genesis.max_entry_bytes -= 1;
@@ -333,4 +336,148 @@ fn a_snapshot_replaces_everything_it_covers() {
     open(&memory).expect("opens");
     assert!(covered.iter().all(gone));
     assert!(later.iter().all(|p| holds("snapshot", p)));
+}
+
+#[test]
+fn a_log_never_applies_behind_the_snapshot_of_another_registry() {
+    let made = |generation: u8, reopened: bool| {
+        let memory = Memory::default();
+        let mut seat = seat(1);
+        seat.genesis.generation = GenerationId([generation; 16]);
+        let mut bootstrap = bootstrap(1, 2);
+        bootstrap.generation = seat.genesis.generation;
+        let genesis = seat.genesis.clone();
+        let mut engine = Engine::create(memory.clone(), seat, bootstrap).expect("created");
+        if reopened {
+            let seat = Seat::new(genesis.clone(), ReplicaId(1), [2; 32], Box::new(()));
+            engine = Engine::open(memory.clone(), seat).expect("opens");
+        }
+        (memory, engine, genesis)
+    };
+    for reopened in [false, true] {
+        let (ours, _, genesis) = made(1, reopened);
+        let (theirs, mut engine, _) = made(2, reopened);
+        let mut events = Vec::new();
+        let proposal = &proposals()[0];
+        engine.request(MonoTime::ZERO, submit(1, proposal), &mut events);
+        engine.run(MonoTime::ZERO, &mut events).expect("goes on");
+        assert_eq!(engine.registry().applied(), Some(Slot(1)));
+        let mut mixed = ours.disk().clone();
+        for name in ["log", "boundary"] {
+            mixed = mixed.with_file(name, theirs.disk().file(name));
+        }
+        let seat = Seat::new(genesis, ReplicaId(1), [3; 32], Box::new(()));
+        let opened = Engine::open(Memory::new(mixed), seat).err();
+        assert!(matches!(opened, Some(OpenError::Corrupt(_))), "{opened:?}");
+    }
+}
+
+/// The last slot that the snapshot on `memory` covers.
+fn floor(memory: &Memory) -> u64 {
+    let (_, contents) = Log::open(memory.clone()).expect("opens");
+    let checkpoint = Checkpoint::from_bytes(&contents.snapshot.into()).expect("decodes");
+    let registry = Registry::from_snapshot(&checkpoint.state).expect("decodes");
+    registry.applied().expect("a slot").0
+}
+
+#[test]
+fn the_log_is_replaced_however_short_each_run_is() {
+    let memory = Memory::default();
+    drop(create(&memory, bootstrap(1, 2)).expect("created"));
+    let mut slot = 0;
+    for run in 1..=20 {
+        let mut seat = seat(run);
+        // No run is as long as either of the two.
+        seat.pace = Pace::of_slots(10, 5);
+        let mut engine = Engine::open(memory.clone(), seat).expect("opens");
+        assert_eq!(engine.registry().applied(), Some(Slot(slot)));
+        let behind = slot - floor(&memory);
+        assert!(behind < 10 + 5, "run {run}: {behind} slots are kept");
+        for _ in 0..4 {
+            slot += 1;
+            let empty = Proposal {
+                version: 1,
+                id: ProposalId { seq: slot, ..ID },
+                from: None,
+                commands: Vec::new(),
+            };
+            let mut events = Vec::new();
+            engine.request(engine.now(), submit(slot, &empty), &mut events);
+            engine.run(engine.now(), &mut events).expect("goes on");
+        }
+    }
+    assert!(floor(&memory) > 60);
+}
+
+#[test]
+fn a_write_of_several_records_can_stop_after_each() {
+    const COUNT: u64 = 10;
+    let largest = max_payload(&seat(1).genesis) as usize;
+    let trail = Trail::new();
+    let seat = |seed| Seat {
+        trail: trail.clone(),
+        ..seat(seed)
+    };
+    // As much as it takes at once, and more than one append holds.
+    let run = |fail_at: Option<usize>| {
+        let memory = Memory::default();
+        let mut engine = Engine::create(memory.clone(), seat(1), bootstrap(1, 1)).expect("created");
+        let created = memory.disk().operations;
+        memory.disk().fail_at = fail_at.map(|at| created + at);
+        let mut events = Vec::new();
+        for seq in 1..=COUNT {
+            let proposal = proposal_of(largest, seq);
+            engine.request(MonoTime::ZERO, submit(seq, &proposal), &mut events);
+        }
+        let result = engine.run(MonoTime::ZERO, &mut events);
+        assert_eq!(result.is_ok(), fail_at.is_none());
+        let completed = |event: &RegistryEvent| match event {
+            RegistryEvent::Completed { slot, .. } => slot.0,
+            _ => 0,
+        };
+        let told = events.iter().map(completed).max();
+        let operations = memory.disk().operations - created;
+        (memory, told.unwrap_or(0), operations)
+    };
+    let (memory, told, operations) = run(None);
+    assert_eq!(told, COUNT);
+    let full = frames(&memory.content("log"))
+        .iter()
+        .filter(|len| **len > MAX_RECORD - largest - 1_000)
+        .count();
+    assert!(full > 0, "no write took more than one append");
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                loop {
+                    let fail_at = next.fetch_add(1, Ordering::Relaxed);
+                    if fail_at >= operations {
+                        break;
+                    }
+                    let (memory, told, _) = run(Some(fail_at));
+                    let left = aftermaths(&memory.disk());
+                    for (what, disk) in left {
+                        let opened = Engine::open(Memory::new(disk), seat(2));
+                        let engine = opened.unwrap_or_else(|e| panic!("{fail_at}, {what}: {e}"));
+                        let applied = engine.registry().applied().expect("a slot").0;
+                        assert!(applied >= told, "{fail_at}, {what}: {applied} of {told}");
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(trail.len() as u64, 1 + COUNT);
+}
+
+/// How long the records in `log` are.
+fn frames(log: &[u8]) -> Vec<usize> {
+    let mut lengths = Vec::new();
+    let mut rest = log;
+    while let Some((len, _)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        lengths.push(len);
+        rest = &rest[12 + len..];
+    }
+    lengths
 }

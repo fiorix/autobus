@@ -16,26 +16,39 @@ use crate::testing::disk::{Disk, Inode, Memory, Unsynced, aftermaths};
 struct Journal {
     log: Log<Memory>,
     held: Vec<Vec<u8>>,
+    /// Makes every snapshot differ from the one before.
+    salt: u64,
     since_snapshot: usize,
 }
 
 impl Journal {
     fn create(memory: Memory) -> Result<Self, OpenError> {
-        Self::replacing(Log::create(memory)?, Vec::new())
+        Self::create_with(memory, 0)
+    }
+
+    fn create_with(memory: Memory, salt: u64) -> Result<Self, OpenError> {
+        Self::replacing(Log::create(memory)?, Vec::new(), salt)
     }
 
     fn open(memory: Memory) -> Result<Self, OpenError> {
-        let (log, contents) = Log::open(memory)?;
-        let mut held = Vec::<Vec<u8>>::from_slice(&contents.snapshot)
-            .map_err(|_| OpenError::Corrupt("another history"))?;
-        held.extend(contents.records);
-        Self::replacing(log, held)
+        Self::open_with(memory, 0)
     }
 
-    fn replacing(log: Log<Memory>, held: Vec<Vec<u8>>) -> Result<Self, OpenError> {
+    /// As [`open`](Self::open), going on with another snapshot.
+    fn open_with(memory: Memory, more_salt: u64) -> Result<Self, OpenError> {
+        let (log, contents) = Log::open(memory)?;
+        let mut reader = Reader::new(&contents.snapshot);
+        let salt = u64::decode(&mut reader).expect("a salt");
+        let mut held = Vec::<Vec<u8>>::decode(&mut reader).expect("records");
+        held.extend(contents.records);
+        Self::replacing(log, held, salt + more_salt)
+    }
+
+    fn replacing(log: Log<Memory>, held: Vec<Vec<u8>>, salt: u64) -> Result<Self, OpenError> {
         let mut journal = Self {
             log,
             held,
+            salt,
             since_snapshot: 0,
         };
         journal.replace()?;
@@ -44,7 +57,10 @@ impl Journal {
 
     fn replace(&mut self) -> io::Result<()> {
         self.since_snapshot = 0;
-        self.log.replace(&self.held.to_bytes())
+        self.salt += 1;
+        let mut snapshot = self.salt.to_bytes();
+        self.held.encode(&mut snapshot);
+        self.log.replace(&snapshot)
     }
 
     /// Appends what it does not hold yet and replaces the log after every
@@ -597,4 +613,145 @@ fn a_damaged_or_mismatched_snapshot_is_refused() {
         "the snapshot before",
     );
     Journal::open(Memory::new(halfway)).expect("only interrupted");
+}
+
+#[test]
+fn a_log_goes_with_no_snapshot_but_its_own() {
+    // They hold the same records, at the same places, behind snapshots that
+    // differ.
+    let made = |salt| {
+        let memory = Memory::default();
+        Journal::create_with(memory.clone(), salt).expect("created");
+        memory.disk().clone()
+    };
+    let opened = |disk: &Disk, salt| {
+        let memory = Memory::new(disk.after_restart());
+        Journal::open_with(memory.clone(), salt).expect("opens");
+        memory.disk().clone()
+    };
+    let appended = |disk: &Disk, count: usize| {
+        let memory = Memory::new(disk.after_restart());
+        let (mut log, _) = Log::open(memory.clone()).expect("opens");
+        for record in &records()[..count] {
+            log.append(record).expect("appended");
+        }
+        memory.disk().clone()
+    };
+    let first = [1, 2].map(|salt| made(salt * 10));
+    let empty = first.clone().map(|disk| opened(&disk, 0));
+    // Both begin with one and the same log.
+    let common = appended(&made(0), 3);
+    let again = [1, 2].map(|salt| opened(&common, salt * 10));
+    for (what, [ours, theirs]) in [
+        ("created", first),
+        ("opened again", empty),
+        ("opened once from the same log", again),
+    ] {
+        for count in 0..4 {
+            let [ours, theirs] = [&ours, &theirs].map(|disk| appended(disk, count));
+            let what = format!("{what}, {count} records");
+            Journal::open(Memory::new(ours.after_restart())).expect("ours");
+            for name in ["snapshot", "log", "boundary"] {
+                let mixed = ours.with_file(name, theirs.file(name));
+                refused(mixed, &format!("{what}, another {name}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_replacement_that_stops_halfway_goes_with_no_other_one() {
+    let before = three_records();
+    let halfway = |salt: u64, fail_at| {
+        let memory = Memory::new(before.after_restart());
+        memory.disk().fail_at = Some(fail_at);
+        let opened = Journal::open_with(memory.clone(), salt * 10);
+        assert_eq!(opened.is_ok(), fail_at == REPLACE);
+        memory.disk().after_restart()
+    };
+    // Those of its operations after which the new snapshot is there.
+    for (ours_at, theirs_at) in (3..=REPLACE).flat_map(|a| (3..=REPLACE).map(move |b| (a, b))) {
+        let (ours, theirs) = (halfway(1, ours_at), halfway(2, theirs_at));
+        let marked = |disk: &Disk| disk.file("boundary") != before.file("boundary");
+        let mixed = ours.with_file("snapshot", theirs.file("snapshot"));
+        if marked(&ours) {
+            refused(mixed, &format!("{ours_at} and {theirs_at}"));
+        } else {
+            // Nothing but the snapshot is new, so this is all theirs.
+            opens(mixed, 11, "theirs");
+        }
+    }
+}
+
+#[test]
+fn opening_can_be_interrupted_any_number_of_times() {
+    let first = three_records();
+    let names = ["log", "snapshot", "boundary"];
+    let mut disks = BTreeSet::from([first.clone()]);
+    for round in 0..4 {
+        let left = left_by_opening(&disks);
+        // Whatever else is there is written anew before it counts. Of those
+        // that differ, some stopped before the new log was in place.
+        let differ: BTreeMap<_, _> = left
+            .iter()
+            .map(|disk| (names.map(|name| disk.file(name)), disk))
+            .collect();
+        for disk in differ.values() {
+            opens((*disk).clone(), 11, &format!("round {round}"));
+        }
+        let same_log = |disk: &&Disk| disk.file("log") == first.file("log");
+        disks = differ.into_values().filter(same_log).cloned().collect();
+        assert!(disks.len() >= 3, "round {round}: {}", disks.len());
+    }
+}
+
+#[test]
+fn a_first_log_that_went_missing_is_not_a_fresh_start() {
+    let without_log = |records: usize| {
+        let memory = Memory::default();
+        let mut journal = Journal::create(memory.clone()).expect("created");
+        journal.go_on(&self::records()[..records]);
+        let mut disk = memory.disk().after_restart();
+        disk.names.remove("log");
+        disk
+    };
+    // Creation stopped right before its end leaves the same.
+    let opened = Journal::open(Memory::new(without_log(0)));
+    assert!(matches!(opened, Err(OpenError::Missing)));
+    Journal::create(Memory::new(without_log(0))).expect("nothing is lost");
+    for records in 1..6 {
+        refused(without_log(records), &format!("{records} records"));
+        let created = Journal::create(Memory::new(without_log(records)));
+        assert!(matches!(created, Err(OpenError::Exists)), "{records}");
+    }
+}
+
+#[test]
+fn a_log_of_another_format_is_refused_as_such() {
+    // What came right behind the format has changed more than once.
+    let frame = |content: &[u8]| {
+        let mut frame = (content.len() as u32).to_bytes();
+        xxh64(content, 0).encode(&mut frame);
+        frame.extend_from_slice(content);
+        frame
+    };
+    let first = [&1_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 10]].concat();
+    let second = [&2_u32.to_bytes()[..], &1_u64.to_bytes(), &[0; 40]].concat();
+    for header in [&first, &second] {
+        let whole = three_records().with_file("log", &frame(header));
+        let mut alone = whole.clone();
+        alone.names.retain(|name, _| *name == "log");
+        for disk in [whole, alone] {
+            let opened = Journal::open(Memory::new(disk.clone())).err();
+            assert!(
+                matches!(
+                    opened,
+                    Some(OpenError::Corrupt("another version wrote the log"))
+                ),
+                "{opened:?}"
+            );
+            let created = Journal::create(Memory::new(disk));
+            assert!(matches!(created, Err(OpenError::Exists)));
+        }
+    }
 }

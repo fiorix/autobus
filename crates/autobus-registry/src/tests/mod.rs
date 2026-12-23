@@ -2,14 +2,17 @@
 
 mod canonical;
 mod client;
+mod cluster;
 mod commands;
 mod durable;
 mod log;
 mod model;
 mod network;
+mod peers;
 mod placement;
 mod recovery;
 mod tick;
+mod transfer;
 
 use std::sync::Arc;
 
