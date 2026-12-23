@@ -40,7 +40,7 @@ impl Replica {
         for pull in std::mem::take(&mut self.pulls).into_values() {
             pull.work.answer(Err(RangeError::Io), out);
         }
-        for work in self.alternates.drain(..) {
+        for work in self.alternates.drain(..).chain(self.rechecks.drain(..)) {
             work.answer(Err(RangeError::Io), out);
         }
     }
@@ -112,9 +112,15 @@ impl Replica {
         work.answer(result, out);
         // The next caller may have learned of damage after this read
         // but before its receipt synced. It needs its own observation.
-        if work.source.is_some()
-            && let Some(next) = self.next_source(work.call.key, now, out)
-        {
+        let next = if work.source.is_some() {
+            self.next_source(work.call.key, now, out)
+        } else {
+            self.rechecks
+                .iter()
+                .position(|w| work.same_check(w))
+                .map(|index| self.rechecks.swap_remove(index))
+        };
+        if let Some(next) = next {
             self.on_verify(store, now, next.origin, next.call, next.source, out);
         }
     }

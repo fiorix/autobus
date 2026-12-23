@@ -624,11 +624,114 @@ fn a_slow_flush_leaves_time_to_verify_on_the_longer_retry() {
 }
 
 #[test]
+fn only_the_newest_waiting_check_runs_and_it_reads_for_itself() {
+    let (_, mut store) = recorder();
+    let to = boot(4, 8);
+    let mut replica = Replica::new(to, view(decided(), 11));
+    let mut out = Vec::new();
+    let call = |id| RangeCall {
+        id,
+        to,
+        ..decided_call(span(1, 3))
+    };
+    let link = |id| origin(LinkClass::Control, id);
+    // A retry can arrive on a new connection before a lower-numbered
+    // request reaches the replica.
+    for id in [1, 2, 4, 4, 3] {
+        replica.on_request(
+            &mut store,
+            NOW,
+            link(id),
+            Request::Verify(call(id)),
+            &mut out,
+        );
+    }
+    assert_eq!(store.ops.len(), 1);
+    assert_eq!(out.len(), 2);
+    for (reply, id) in out.drain(..).zip([2, 3]) {
+        assert!(
+            matches!(reply, Output::Reply { origin, reply: Reply::Range(r) }
+            if origin == link(id) && r.call == call(id) && r.result == Err(RangeError::Busy))
+        );
+    }
+    let late = MonoTime::from_millis(700_000);
+    let receipt = RepairReceipt {
+        key: call(1).key,
+        holder: to,
+        decided_at: Slot(10),
+        ranges: vec![call(1).range],
+    };
+    store.complete(
+        &mut replica,
+        late,
+        1,
+        Ok(StoreReply::Verified(receipt)),
+        &mut out,
+    );
+    assert!(
+        matches!(out.pop(), Some(Output::Reply { origin, reply: Reply::Range(r) })
+        if origin == link(1) && r.call == call(1) && matches!(r.result, Ok(RangeDone::Verified(_))))
+    );
+    assert!(matches!(
+        store.ops.as_slice(),
+        [StoreOp::Verify { .. }, StoreOp::Verify { .. }]
+    ));
+    let bad = call(4).range;
+    store.complete(
+        &mut replica,
+        late,
+        2,
+        Err(StoreError::Corrupt(bad)),
+        &mut out,
+    );
+    assert!(
+        matches!(out.pop(), Some(Output::Reply { origin, reply: Reply::Range(r) })
+        if origin == link(4) && r.call == call(4) && r.result == Err(RangeError::Corrupt(bad)))
+    );
+    assert!(out.is_empty() && replica.pending.is_empty());
+}
+
+#[test]
+fn a_waiting_check_is_revalidated_before_starting() {
+    let (mut replica, mut store) = recorder();
+    let mut out = Vec::new();
+    for id in [1, 2] {
+        let call = RangeCall {
+            id,
+            ..decided_call(span(1, 3))
+        };
+        replica.on_request(
+            &mut store,
+            NOW,
+            origin(LinkClass::Control, id),
+            Request::Verify(call),
+            &mut out,
+        );
+    }
+    let mut epoch = decided();
+    epoch.decision.as_mut().unwrap().version += 1;
+    replica.on_view(view(epoch, 12));
+    store.complete(&mut replica, NOW, 1, Err(StoreError::Busy), &mut out);
+    assert_eq!(store.ops.len(), 1);
+    assert_eq!(out.len(), 2);
+    for (reply, id) in out.into_iter().zip([1, 2]) {
+        assert!(matches!(reply, Output::Reply { reply: Reply::Range(r), .. }
+            if r.call.id == id && r.result == Err(RangeError::Stale)));
+    }
+}
+
+#[test]
 fn concurrent_calls_are_bounded_and_halt_releases_each_waiter_once() {
     let (mut replica, mut store) = recorder();
     let mut out = Vec::new();
-    let call = decided_call(span(1, 3));
+    let mut epoch = decided();
+    epoch.decision.as_mut().unwrap().end = offset(65);
+    replica.on_view(view(epoch, 12));
     for id in 1..=65 {
+        let call = RangeCall {
+            id,
+            ..decided_call(span(id, id))
+        };
         replica.on_request(
             &mut store,
             NOW,
@@ -641,8 +744,20 @@ fn concurrent_calls_are_bounded_and_halt_releases_each_waiter_once() {
     assert!(
         matches!(out.pop(),Some(Output::Reply{reply:Reply::Range(r),..}) if r.result==Err(RangeError::Busy))
     );
+    let retry = RangeCall {
+        id: 66,
+        ..decided_call(span(1, 1))
+    };
+    replica.on_request(
+        &mut store,
+        NOW,
+        origin(LinkClass::Control, 65),
+        Request::Verify(retry),
+        &mut out,
+    );
+    assert!(out.is_empty());
     replica.on_store_event(&mut store, NOW, StoreEvent::Halted, &mut out);
-    assert_eq!(out.len(), 64);
+    assert_eq!(out.len(), 65);
     for (i, answer) in out.iter().enumerate() {
         assert!(
             matches!(answer,Output::Reply{origin,reply:Reply::Range(r)} if origin.link==1+i as u64 && r.result==Err(RangeError::Io))
