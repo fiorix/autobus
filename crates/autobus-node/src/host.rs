@@ -37,7 +37,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use autobus_core::wire::{JoinRequest, RegistryMessage};
 
-use crate::core::{Answer, Clock, Core, Outbound, Probe};
+use crate::core::{Alert, Answer, Clock, Core, Outbound, Probe};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -85,6 +85,8 @@ struct Shared {
     stopping: AtomicBool,
     view: Mutex<Option<Arc<RegistryView>>>,
     info: Mutex<ServerInfo>,
+    // What whoever runs the node has yet to be told.
+    alerts: Mutex<Vec<Alert>>,
 }
 
 /// Wakes the host loop. The registry handle and the store are built with
@@ -129,6 +131,17 @@ impl Handle {
 }
 
 impl Handle {
+    /// What whoever runs the node has to be told, since the last call.
+    pub fn take_alerts(&self) -> Vec<Alert> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .alerts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     /// The registry state the loop last made visible, if it has run.
     pub fn view(&self) -> Option<Arc<RegistryView>> {
         self.shared
@@ -141,13 +154,14 @@ impl Handle {
     /// Proposes the admission of a node that joins through this one,
     /// under the key its link proved, and waits for what the registry
     /// made of it. The caller has checked the token's secret, whose hash
-    /// is `secret_sha256`, and reached the node at the address it asks
-    /// to be known by.
+    /// is `secret_sha256`, against a token that expires at `expires_ms`,
+    /// and reached the node at the address it asks to be known by.
     pub fn admit(
         &self,
         key: NodeKey,
         request: JoinRequest,
         secret_sha256: [u8; 32],
+        expires_ms: u64,
         weight: u32,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
         self.ask(
@@ -155,6 +169,7 @@ impl Handle {
             Command::Admit {
                 token: request.token,
                 secret_sha256,
+                expires_ms,
                 key,
                 url: request.url,
                 zone: request.zone,
@@ -453,6 +468,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             stopping: AtomicBool::new(false),
             view: Mutex::new(None),
             info: Mutex::new(info.clone()),
+            alerts: Mutex::new(Vec::new()),
         });
         let handle = Handle {
             calls: sender,
@@ -731,6 +747,14 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
 
     // Makes the latest view and readiness visible to the edge.
     fn publish_state(&mut self) {
+        let alerts = self.core.take_alerts();
+        if !alerts.is_empty() {
+            self.shared
+                .alerts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(alerts);
+        }
         let view = Arc::clone(self.core.view());
         self.shared
             .ready
