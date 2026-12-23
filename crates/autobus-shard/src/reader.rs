@@ -28,9 +28,11 @@ const MAX_RESTARTS: u8 = 3;
 /// The batch then ends where the scan stands, and the watermark carries
 /// the progress to the next read.
 ///
-/// A read that is still looking for its starting time is not cut: the
-/// watermark of an empty batch would let the next read start before that
-/// time, and a time newer than every record must report the released tip.
+/// A read that is still looking for its starting time is not cut before it
+/// has searched what was released when it began: the watermark of an empty
+/// batch would let the next read start before that time, and a time newer
+/// than every record must report the released tip. Past that tip the bound
+/// applies again, or the search could chase a tip that keeps moving.
 const MAX_PAGES: u32 = 64;
 
 /// What the host does next for a read.
@@ -66,6 +68,9 @@ pub struct Reader {
     // Where the read began, to begin again from.
     start: Cursor,
     start_since_ms: Option<u64>,
+    // The released tip when a read by time began: how far its search for
+    // the starting time may run without counting pages.
+    seek_until: Option<Cursor>,
     // What the batch drew from each epoch, and under which decision.
     seen: BTreeMap<EpochKey, Drawn>,
     restarts: u8,
@@ -143,6 +148,7 @@ impl Reader {
         if request.max_items == 0 {
             return Err(ReadError::InvalidRequest);
         }
+        let seek_until = since_ms.and_then(|_| release_tip(shard, open_committed));
         Ok(Self {
             request,
             at,
@@ -154,6 +160,7 @@ impl Reader {
             local: BTreeMap::new(),
             start: at,
             start_since_ms: since_ms,
+            seek_until,
             seen: BTreeMap::new(),
             restarts: 0,
             pages: 0,
@@ -256,7 +263,7 @@ impl Reader {
                     if self.stalled {
                         return Step::Idle;
                     }
-                    if self.pages >= MAX_PAGES && self.since_ms.is_none() {
+                    if self.pages >= MAX_PAGES && !self.seeking(shard) {
                         return Step::Done(Ok(self.batch()));
                     }
                     return Step::Read(ReadOp {
@@ -271,6 +278,25 @@ impl Reader {
                     });
                 }
             }
+        }
+    }
+
+    /// Lets the scan go on past the page bound. For a read that waits: a
+    /// batch that ended empty at the bound has nothing to deliver, and the
+    /// wait continues from where the scan stands.
+    pub fn more_pages(&mut self) {
+        self.pages = 0;
+    }
+
+    // Whether the read is still searching for its starting time within
+    // what was released when it began.
+    fn seeking(&self, shard: &ShardView) -> bool {
+        let (Some(_), Some(tip)) = (self.since_ms, self.seek_until) else {
+            return false;
+        };
+        match (place(shard, self.at), place(shard, tip)) {
+            (Some(at), Some(tip)) => at < tip,
+            _ => false,
         }
     }
 
@@ -480,6 +506,28 @@ fn decision_of(epoch: &EpochView) -> Option<(Slot, u32)> {
         .decision
         .as_ref()
         .map(|decision| (decision.decided_at, decision.version))
+}
+
+// Where a cursor stands in the history of `shard`, for comparing two of
+// them: the index of its epoch and its offset, the end of an epoch last.
+fn place(shard: &ShardView, cursor: Cursor) -> Option<(usize, u64)> {
+    match cursor {
+        Cursor::At {
+            generation,
+            epoch,
+            offset,
+        } => Some((position(shard, generation, epoch)?, offset.get())),
+        Cursor::GenerationStart(generation) => {
+            let first = shard
+                .epochs
+                .iter()
+                .position(|e| e.key.generation == generation)?;
+            Some((first, 0))
+        }
+        Cursor::EpochEnd { generation, epoch } => {
+            Some((position(shard, generation, epoch)?, u64::MAX))
+        }
+    }
 }
 
 // The epoch a cursor stands in, the offset it stands after, and the same
@@ -1614,5 +1662,44 @@ mod tests {
         )
         .expect("batch");
         assert_eq!(shape(&batch), (vec![], format!("{}:0", EPOCHS + 1)));
+    }
+
+    #[test]
+    fn a_time_seek_does_not_chase_a_tip_that_keeps_moving() {
+        let mut store = booted();
+        fill(&mut store, 1, 200);
+        let state = open(9);
+        let shard = state.shard(autobus_core::id::ShardId(0)).expect("shard");
+        // A time newer than every record, on a queue with nothing in it,
+        // while the commit moves on by one record after every page.
+        let request = ReadRequest {
+            queue: queue("nothing"),
+            ..request(ReadStart::Time(1_900_000_000_000), 100)
+        };
+        let mut reader = Reader::new(request, &state, shard, offset(1)).expect("valid");
+        let mut committed = 1;
+        let mut pages = 0;
+        let batch = loop {
+            match reader.step(shard, offset(committed), MonoTime::ZERO) {
+                Step::Read(op) => {
+                    pages += 1;
+                    let (op, page) = page_for(&mut store, Step::Read(op));
+                    reader.on_page(shard, offset(committed), &op, page);
+                    committed += 1;
+                }
+                Step::Done(result) => break result.expect("batch"),
+                Step::Idle => panic!("the read went idle with more committed"),
+            }
+        };
+        // What was released when the read began is one record. Past it the
+        // page bound holds, and the watermark is where the search stands.
+        assert_eq!(pages, MAX_PAGES);
+        assert_eq!(shape(&batch), (vec![], format!("1:{MAX_PAGES}")));
+        // A read that waits may ask to go on from there.
+        reader.more_pages();
+        assert!(matches!(
+            reader.step(shard, offset(committed), MonoTime::ZERO),
+            Step::Read(_)
+        ));
     }
 }
