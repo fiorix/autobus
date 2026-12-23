@@ -7,7 +7,7 @@ use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
     Changed, Command, HaltReason, NodeView, Proposal, ProposalId, RegistryEvent, RegistryView,
-    SubmitError,
+    SubmitError, VoterChange,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
@@ -209,14 +209,19 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    /// The voters after the change that this voter has to put to consensus,
-    /// if there is one. It waits until every new one is up: without them it
+    /// The change of the voters that this voter has to put to consensus, if
+    /// there is one. It waits until every new one is up: without them it
     /// could not be undone.
-    pub(super) fn new_voters(&self) -> Option<Vec<quepaxa::NodeId>> {
+    pub(super) fn new_voters(&self) -> Option<VoterChange> {
         let view = self.registry.view()?;
         let change = view.cluster.change.as_ref()?;
         let leads = self.leads_from().is_some_and(|at| at <= self.now);
-        if !leads || self.driving.is_some() || change.effective.is_some() {
+        let is_open = change.effective.is_none() && self.impossible != Some(change.requested);
+        // Consensus takes a change for one of the voters that it knows by
+        // then, so one that only an old state shows as open could undo what
+        // came after it.
+        let is_current = self.is_level() && self.agrees_on_voters();
+        if !leads || !is_open || self.driving.is_some() || !is_current {
             return None;
         }
         let is_ready = |voter: &ReplicaId| {
@@ -224,7 +229,7 @@ impl<F: Files> Engine<F> {
                 || view.nodes.values().any(|n| n.replica == *voter && n.up)
         };
         let ready = change.voters.iter().all(is_ready);
-        ready.then(|| change.voters.iter().copied().map(member).collect())
+        ready.then(|| change.clone())
     }
 
     /// Puts the recorded change of the voters to consensus. If something
@@ -233,12 +238,15 @@ impl<F: Files> Engine<F> {
         if self.drive_from > self.now {
             return;
         }
-        let Some(voters) = self.new_voters() else {
+        let Some(change) = self.new_voters() else {
             return;
         };
+        let voters: Vec<_> = change.voters.iter().copied().map(member).collect();
         let order = voters.clone();
         match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
             Ok(id) => self.driving = Some(id),
+            // Apply records nothing of the kind.
+            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.requested),
             Err(_) => self.drive_from = self.now + DRIVE_AGAIN,
         }
     }
@@ -346,11 +354,15 @@ impl<F: Files> Engine<F> {
         let installed = self
             .call(|replica, now| replica.install_snapshot(now, through, core))
             .map_err(refused)?;
-        if installed {
-            Ok(())
-        } else {
-            Err(HaltReason::Storage.into())
+        if !installed {
+            return Err(HaltReason::Storage.into());
         }
+        // Nothing of it is written yet.
+        if self.is_level() && !self.agrees_on_voters() {
+            let slot = Slot(through.0);
+            return Err(HaltReason::Corrupt { slot }.into());
+        }
+        Ok(())
     }
 
     /// Whether `other`, which is to end at `through`, is a later state of

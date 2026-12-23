@@ -9,7 +9,7 @@ use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, Genesis, HaltReason, NodeState, Proposal, ProposalId,
-    RegistryEvent, Rejected, RequestId, SubmitError, VoterChange,
+    RegistryEvent, Rejected, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
@@ -283,6 +283,8 @@ pub(crate) struct Engine<F> {
     driving: Option<quepaxa::ProposalId>,
     /// When it may try again, if it could not.
     drive_from: MonoTime,
+    /// The slot that recorded a change which consensus can never accept.
+    impossible: Option<Slot>,
     #[cfg(test)]
     trail: Trail,
 }
@@ -418,22 +420,16 @@ impl<F: Files> Engine<F> {
         // What it promised to others or was granted by them would be
         // forgotten here.
         ensure(node.boot.is_none(), "the node has run before")?;
-        let next = self.registry.next_slot();
-        let change = cluster.change.as_ref();
-        let is_due = |change: &&VoterChange| change.effective.is_some_and(|from| from <= next);
-        let voters = change
-            .filter(is_due)
-            .map_or(&cluster.voters, |change| &change.voters);
-        let elected = change.is_some_and(|change| change.voters.contains(&admitted.replica));
-        ensure(
-            !elected && !voters.contains(&admitted.replica),
-            "the node votes",
-        )?;
+        let elected = cluster
+            .change
+            .iter()
+            .flat_map(|change| &change.voters)
+            .chain(&cluster.voters)
+            .any(|voter| *voter == admitted.replica);
+        ensure(!elected, "the node votes")?;
         // Whoever decides the next slot is all that both parts tell.
-        let expected: BTreeSet<_> = voters.iter().map(|voter| member(*voter)).collect();
-        let members: BTreeSet<_> = self.replica.members().iter().map(|m| m.id).collect();
         ensure(
-            members == expected,
+            self.agrees_on_voters(),
             "the consensus state is of another registry",
         )
     }
@@ -475,6 +471,9 @@ impl<F: Files> Engine<F> {
             .map_err(|reason| Failure::Halt(reason).refuses())?;
         if engine.replica.emitted_index() != engine.registry.next_slot().0 {
             return Err(OpenError::Corrupt("the log does not continue the snapshot"));
+        }
+        if engine.is_level() && !engine.agrees_on_voters() {
+            return Err(OpenError::Corrupt("the log is of other voters"));
         }
         // A snapshot that waits for its lag is lost with the process. If
         // none ever lasted that long, the log would grow for ever.
@@ -534,9 +533,16 @@ impl<F: Files> Engine<F> {
             elected: None,
             driving: None,
             drive_from: MonoTime::ZERO,
+            impossible: None,
             #[cfg(test)]
             trail: seat.trail,
         }
+    }
+
+    /// Changes the state behind the back of the log.
+    #[cfg(test)]
+    pub fn edit(&mut self, change: impl FnOnce(&mut crate::state::State)) {
+        self.registry.edit(change);
     }
 
     pub fn registry(&self) -> &Registry {
@@ -861,6 +867,28 @@ impl<F: Files> Engine<F> {
             self.call(|replica, now| replica.handle_timeout(now))
                 .map_err(refused)?;
         }
+    }
+
+    /// Whether the registry has applied everything that is decided as far as
+    /// this replica knows. Consensus can be far ahead while the content of a
+    /// slot is missing.
+    fn is_level(&self) -> bool {
+        self.replica.commit_index() == self.registry.next_slot().0
+    }
+
+    /// Whether the registry and consensus name the same voters for the next
+    /// slot. That tells something only while they are level.
+    fn agrees_on_voters(&self) -> bool {
+        let Some(view) = self.registry.view() else {
+            return false;
+        };
+        let next = self.registry.next_slot();
+        let change = view.cluster.change.as_ref();
+        let due = change.filter(|change| change.effective.is_some_and(|from| from <= next));
+        let voters = due.map_or(&view.cluster.voters, |change| &change.voters);
+        let known: BTreeSet<_> = voters.iter().map(|voter| member(*voter)).collect();
+        let members = self.replica.members();
+        known == members.iter().map(|member| member.id).collect()
     }
 
     /// Whether this replica makes a majority without any other.

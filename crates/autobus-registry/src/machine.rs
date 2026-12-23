@@ -91,6 +91,9 @@ pub enum ApplyError {
     Malformed,
     /// The last slot is never applied, because none could follow it.
     Exhausted,
+    /// Consensus changed the voters in a way that the registry has not
+    /// recorded.
+    UnknownVoters,
 }
 
 impl fmt::Display for ApplyError {
@@ -102,6 +105,7 @@ impl fmt::Display for ApplyError {
             }
             Self::Malformed => f.write_str("entry names schema version 0"),
             Self::Exhausted => f.write_str("no slot is left"),
+            Self::UnknownVoters => f.write_str("nobody asked for these voters"),
         }
     }
 }
@@ -113,7 +117,7 @@ impl ApplyError {
     pub(crate) fn halts(self, slot: Slot) -> HaltReason {
         match self {
             Self::Unsupported { needed } => HaltReason::UnsupportedVersion { needed },
-            Self::OutOfOrder { .. } | Self::Malformed | Self::Exhausted => {
+            Self::OutOfOrder { .. } | Self::Malformed | Self::Exhausted | Self::UnknownVoters => {
                 HaltReason::Corrupt { slot }
             }
         }
@@ -267,8 +271,10 @@ impl Registry {
             check_version(proposal.version)?;
         }
         let mut changes = Changes::default();
-        if let Some(state) = &mut self.state {
-            state.cluster.enter(slot, voters, &mut changes);
+        match &mut self.state {
+            Some(state) => state.cluster.enter(slot, voters, &mut changes)?,
+            None if voters.is_some() => return Err(ApplyError::UnknownVoters),
+            None => {}
         }
         let settled = proposals
             .iter()
