@@ -682,13 +682,39 @@ fn an_unclean_restart_reports_what_was_lost() {
 }
 
 #[test]
-fn what_a_publisher_is_told_about_message_ids_is_what_admission_does() {
+fn message_ids_are_known_again_after_a_clean_restart() {
     let mut machine = Machine::init();
-    machine.publish(1, "orders", None).expect("acknowledged");
+    assert_eq!(machine.publish(1, "orders", Some("m")), Ok((1, 1, false)));
     machine.stop();
     // A clean restart: nothing is unrecovered and no loss is on record.
-    // The sequencer still waits out a window for the history it could not
-    // load, and the node says so instead of guessing from the registry.
+    // The new sequencer reads the message IDs of the epoch before from
+    // the node's own store, and takes publishes with IDs at once.
+    machine.start();
+    let info = machine.core().publish_info(&queue("orders")).expect("info");
+    assert!(info.ready && info.id_ready);
+    // A retry from before the restart finds the record it made.
+    assert_eq!(machine.publish(2, "orders", Some("m")), Ok((1, 1, true)));
+    assert_eq!(machine.publish(3, "orders", Some("n")), Ok((2, 1, false)));
+    // And across a second restart, both epochs are read.
+    machine.stop();
+    machine.start();
+    assert_eq!(machine.publish(4, "orders", Some("m")), Ok((1, 1, true)));
+    assert_eq!(machine.publish(5, "orders", Some("n")), Ok((2, 1, true)));
+    let batch = machine.read("orders", 0).expect("a batch");
+    assert_eq!(delivered(&batch), ["1:1", "2:1"]);
+}
+
+#[test]
+fn what_a_publisher_is_told_about_message_ids_is_what_admission_does() {
+    let mut machine = Machine::init();
+    machine
+        .publish(1, "orders", Some("m"))
+        .expect("acknowledged");
+    // The process dies with the record unsynced. The epoch ends with a
+    // loss, and after a loss message IDs wait: what was lost may have
+    // carried one. The node says so instead of guessing from what the
+    // scan of its store found.
+    machine.crash();
     machine.start();
     let info = machine.core().publish_info(&queue("orders")).expect("info");
     assert!(info.ready && !info.id_ready);
@@ -1104,13 +1130,30 @@ fn a_success_nobody_took_is_not_handed_over_after_a_halt() {
 #[test]
 fn a_refusal_made_before_a_halt_is_still_delivered() {
     let mut machine = Machine::init();
-    machine.stop();
-    machine.start();
-    // Refused for a reason that stays true whatever happens next.
-    machine.submit(1, "orders", Some("m"));
+    // Refused for a reason that stays true whatever happens next: the
+    // publisher asks for a longer window than the cluster has.
+    machine.core().publish(
+        1,
+        Publish {
+            queue: queue("orders"),
+            msg_id: Some(Bytes::from_static(b"m")),
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"payload"),
+            expected_generation: None,
+            min_dedup_ms: Some(u64::MAX),
+        },
+    );
     machine.store().inject = Some(StoreEvent::Halted);
     machine.poll();
-    assert_eq!(machine.acks(), [(1, Err(PublishError::IdNotReady))]);
+    assert_eq!(
+        machine.acks(),
+        [(
+            1,
+            Err(PublishError::DedupWindowTooShort {
+                effective_ms: 120_000
+            })
+        )]
+    );
 }
 
 #[test]

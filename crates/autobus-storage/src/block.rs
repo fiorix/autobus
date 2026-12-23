@@ -5,7 +5,7 @@ use std::io;
 
 use autobus_core::codec::{Decode, Encode, Reader};
 use autobus_core::codec_struct;
-use autobus_core::id::{EpochKey, Offset};
+use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
@@ -15,6 +15,7 @@ use crc32c::crc32c;
 use crate::io::invalid;
 
 const MAGIC: [u8; 8] = *b"ABDATA01";
+const COPY_MAGIC: [u8; 8] = *b"ABCOPY02";
 const END: [u8; 8] = *b"ABEND001";
 const PREFIX: usize = 16;
 
@@ -68,6 +69,18 @@ codec_struct!(Header {
     summary_crc
 });
 
+// Copies use their own block version. The stamp is under the header CRC
+// and survives even when the completion frame did not reach the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub decided_at: Slot,
+    pub required_slot: Slot,
+}
+codec_struct!(Stamp {
+    decided_at,
+    required_slot
+});
+
 pub(crate) struct Encoded {
     pub header: Header,
     pub bytes: Vec<u8>,
@@ -86,6 +99,7 @@ pub(crate) fn encode(
     estimate: u64,
     records: &[Keyed],
     commits: &BTreeMap<EpochKey, Offset>,
+    stamp: Option<Stamp>,
     alignment: usize,
 ) -> Encoded {
     let mut groups = Groups::new();
@@ -140,15 +154,20 @@ pub(crate) fn encode(
         summary_len: summary.len() as u32,
         summary_crc: crc32c(&summary),
     };
-    let mut body = header.to_bytes();
+    let mut body = Vec::new();
+    if let Some(copy) = stamp {
+        copy.encode(&mut body);
+    }
+    let prefix = body.len();
+    header.encode(&mut body);
     let len = (PREFIX + body.len() + payload.len() + summary.len() + END.len())
         .next_multiple_of(alignment);
     address.len = len as u32;
     header.address = address;
-    body.clear();
+    body.truncate(prefix);
     header.encode(&mut body);
     let mut bytes = Vec::with_capacity(len);
-    MAGIC.encode(&mut bytes);
+    if stamp.is_some() { COPY_MAGIC } else { MAGIC }.encode(&mut bytes);
     (body.len() as u32).encode(&mut bytes);
     crc32c(&body).encode(&mut bytes);
     bytes.extend_from_slice(&body);
@@ -160,21 +179,41 @@ pub(crate) fn encode(
 }
 
 pub(crate) fn header_len(data: &[u8]) -> Option<usize> {
-    if data.len() < PREFIX || data[..8] != MAGIC {
+    if data.len() < PREFIX || (data[..8] != MAGIC && data[..8] != COPY_MAGIC) {
         return None;
     }
     PREFIX.checked_add(u32::from_le_bytes(data[8..12].try_into().ok()?) as usize)
 }
 
 pub(crate) fn header(data: &[u8]) -> Option<Header> {
+    parse_header(data).map(|(header, _)| header)
+}
+
+fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
     let bytes = data.get(PREFIX..header_len(data)?)?;
     if crc32c(bytes).to_le_bytes() != data[12..16] {
         return None;
     }
-    Header::from_slice(bytes).ok()
+    let mut reader = Reader::new(bytes);
+    let stamp = if data[..8] == COPY_MAGIC {
+        let stamp = Stamp::decode(&mut reader).ok()?;
+        if stamp.required_slot < stamp.decided_at {
+            return None;
+        }
+        Some(stamp)
+    } else {
+        None
+    };
+    let header = Header::decode(&mut reader).ok()?;
+    reader.finish().ok()?;
+    if stamp.is_some() && header.ranges.len() != 1 {
+        return None;
+    }
+    Some((header, stamp))
 }
 
 pub(crate) struct Decoded {
+    pub stamp: Option<Stamp>,
     pub header: Header,
     pub records: Vec<Keyed>,
     pub bad: Vec<(EpochKey, Offset)>,
@@ -201,7 +240,7 @@ fn decode_chunk(desc: &Chunk, bytes: &[u8]) -> Option<Vec<Record>> {
 }
 
 pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
-    let h = header(data).ok_or_else(|| invalid("bad block header"))?;
+    let (h, stamp) = parse_header(data).ok_or_else(|| invalid("bad block header"))?;
     if h.address != expected || expected.len as usize != data.len() || !data.ends_with(&END) {
         return Err(invalid("wrong block address or incomplete write"));
     }
@@ -260,6 +299,7 @@ pub(crate) fn decode(data: &[u8], expected: Address) -> io::Result<Decoded> {
     let rebuilt = crc32c(summary) != h.summary_crc || ids.to_bytes() != summary;
     records.sort_unstable_by_key(|(k, r)| (*k, r.position().offset()));
     Ok(Decoded {
+        stamp,
         header: h,
         records,
         bad,

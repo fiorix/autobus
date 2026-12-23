@@ -16,6 +16,13 @@
 //! to finish, then flushes and records the clean marker. Drop the store
 //! to join the workers and release their references to the locks.
 //!
+//! A copied block records the decision and the required registry slot.
+//! An install compares overlaps, writes missing offsets, syncs and reads
+//! them back before journaling completion. Startup verifies both block
+//! formats. Only original blocks contribute to a member's tail. Apply
+//! the registry through the reported highest slot before using copies,
+//! and obtain new receipts on the current boot.
+//!
 //! A live checksum error withdraws the affected seal. A repeated Seal
 //! returns Corrupt until a restart has checked the whole prefix and
 //! reconstructed the unavailable ranges. Stop serving on

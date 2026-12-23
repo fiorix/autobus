@@ -17,12 +17,15 @@ use autobus_core::ingress::{
     Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError, ReadRequest,
 };
 use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
+use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
+use autobus_core::range::retained;
 use autobus_core::registry::{
-    Applied, Command, HaltReason, RegistryClient, RegistryEvent, RegistryView, RequestId,
+    Applied, Command, HaltReason, RegistryClient, RegistryEvent, RegistryView, RequestId, ShardView,
 };
 use autobus_core::store::{
-    LocalStore, ReadOp, Started, StoreError, StoreEvent, StoreOp, StoreReply, Ticket,
+    IdHit, LocalStore, ReadItems, ReadOp, ReadPage, Select, Started, StoreError, StoreEvent,
+    StoreOp, StoreReply, Ticket,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Reply, Request};
@@ -68,8 +71,38 @@ const STORE_READ_BUDGET: Duration = Duration::from_secs(5);
 /// asked again.
 const BOOT_RETRY: Duration = Duration::from_secs(1);
 
+/// How much of the history one page of a message ID scan returns.
+const ID_PAGE_ITEMS: u32 = 4_096;
+const ID_PAGE_BYTES: u64 = 1 << 20;
+
+/// How long a scan waits before it asks a busy store again.
+const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
+
+// The message IDs of earlier epochs, being read from this node's own
+// store for a sequencer that started without them. With them it knows
+// every ID still inside its window and takes publishes with IDs at once.
+// Without them it waits out a whole window, which is always safe, so
+// whatever goes wrong with a scan simply ends it.
+struct IdScan {
+    // The history the scan was planned from: each earlier epoch with the
+    // slot that recovered it and the version of its decision. A scan of a
+    // history that has changed since is thrown away.
+    plan: Vec<(EpochKey, Slot, u32)>,
+    // What is left to read, in history order: the epoch, its window, and
+    // the offsets after one and through another.
+    todo: VecDeque<(EpochKey, u64, Offset, Offset)>,
+    reading: Option<(Ticket, ReadOp, u64)>,
+    // Each ID found, with its epoch and that epoch's window.
+    found: Vec<(IdHit, EpochKey, u64)>,
+    retry_at: Option<MonoTime>,
+}
+
 /// Names the node's link to itself, which no connection ever has.
 const LOCAL_LINK: u64 = 0;
+
+/// Marks the range calls a replica makes itself, when it copies a stretch
+/// from a holder. Every other caller numbers its calls below it.
+const REPLICA_CALLS: u64 = 1 << 63;
 
 /// Marks the token of a publish that another node handed over. The host
 /// counts its own tokens up from one and never reaches it.
@@ -203,6 +236,9 @@ pub struct Core<S, R, C> {
     // under here: where the outcome goes back to.
     taken: BTreeMap<Token, (Origin, u64)>,
     taken_seq: u64,
+    // The scans of earlier message IDs, by the epoch whose sequencer they
+    // are for.
+    id_scans: BTreeMap<EpochKey, IdScan>,
     // The highest registry slot a peer named that this node has not
     // applied, the barrier asked for it, and when to ask again.
     catch_up_to: Slot,
@@ -280,6 +316,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             forward_seq: 0,
             taken: BTreeMap::new(),
             taken_seq: 0,
+            id_scans: BTreeMap::new(),
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
@@ -307,6 +344,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// Whether the node admits clients: it is running and its store has
     /// room.
+    /// The identity the registry gave this node.
+    pub fn node(&self) -> NodeId {
+        self.config.node
+    }
+
     pub fn is_ready(&self) -> bool {
         self.status == Status::Running && !self.full
     }
@@ -362,7 +404,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .sequencers
                 .values()
                 .map(Sequencer::next_deadline)
-                .chain([process.coordinator.next_deadline()])
+                .chain([
+                    process.coordinator.next_deadline(),
+                    process.replica.next_deadline(),
+                ])
         });
         // A read whose store page is out ends when the page arrives. Its
         // wait may be long over, and counting it would have the host call
@@ -374,9 +419,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|read| Some(read.deadline));
         let grace = self.down.as_ref().and_then(|down| down.until);
         let forwards = self.forwards.values().map(|forward| Some(forward.until));
+        let scans = self.id_scans.values().map(|scan| scan.retry_at);
         machines
             .chain(reads)
             .chain(forwards)
+            .chain(scans)
             .chain([
                 tick,
                 self.boot_retry_at,
@@ -568,13 +615,31 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // A durability report travels on a link its sender
                 // dialed. Everything else answers a request of this
                 // node, on the link this node dialed for it.
-                let report = matches!(reply, Reply::Durable { .. });
-                let placed = if report {
-                    !origin.dialed && origin.class == LinkClass::Data
-                } else {
-                    origin.dialed
+                // Each on the class of link its request went out on.
+                let placed = match &reply {
+                    Reply::Durable { .. } => !origin.dialed && origin.class == LinkClass::Data,
+                    Reply::Store { .. } => origin.dialed && origin.class == LinkClass::Data,
+                    Reply::Range(answer) if answer.call.id & REPLICA_CALLS != 0 => {
+                        origin.dialed && origin.class == LinkClass::Bulk
+                    }
+                    _ => origin.dialed && origin.class == LinkClass::Control,
                 };
                 if !placed || !speaks_for(sender, &reply) {
+                    return;
+                }
+                // The replica numbers its own calls apart from everybody
+                // else's, and takes their answers itself.
+                if let Reply::Range(answer) = &reply
+                    && answer.call.id & REPLICA_CALLS != 0
+                {
+                    let mut out = Vec::new();
+                    if let Some(process) = &mut self.process {
+                        process
+                            .replica
+                            .on_reply(&mut self.store, now, origin, reply, &mut out);
+                    }
+                    self.route_replica(out);
+                    self.settle();
                     return;
                 }
                 self.work.push_back(match reply {
@@ -847,6 +912,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // A refusal stays true and is delivered.
     fn abandon(&mut self) {
         self.work.clear();
+        self.id_scans.clear();
         self.down = None;
         // A publish that left for another node may have been appended
         // there. One that never left was not. One that came from another
@@ -1171,6 +1237,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         }
                         _ => self.halt(HaltReason::Storage),
                     }
+                } else if let Some(key) = self
+                    .id_scans
+                    .iter()
+                    .find(|(_, scan)| scan.reading.as_ref().is_some_and(|(t, ..)| *t == ticket))
+                    .map(|(key, _)| *key)
+                {
+                    self.on_id_page(key, result);
                 } else if let Some(id) = self
                     .reads
                     .iter()
@@ -1318,10 +1391,178 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .is_some_and(|epoch| epoch.recovered.is_none())
         });
         let mut recovery = Vec::new();
-        process.coordinator.on_view(now, view, &mut recovery);
+        process
+            .coordinator
+            .on_view(now, Arc::clone(&view), &mut recovery);
+        // A sequencer that lacks the message IDs of earlier epochs gets
+        // them from this node's store, once every one of those epochs is
+        // recovered. A history that changed under a scan starts it anew.
+        let mut wanted = BTreeMap::new();
+        for (key, sequencer) in &process.sequencers {
+            if !sequencer.is_active() || sequencer.ids_complete() {
+                continue;
+            }
+            if let Some(plan) = view
+                .shard(key.shard)
+                .and_then(|shard| id_history(shard, *key))
+            {
+                wanted.insert(*key, plan);
+            }
+        }
+        self.id_scans
+            .retain(|key, scan| wanted.get(key).is_some_and(|(plan, _)| *plan == scan.plan));
+        for (key, (plan, todo)) in wanted {
+            self.id_scans.entry(key).or_insert(IdScan {
+                plan,
+                todo,
+                reading: None,
+                found: Vec::new(),
+                retry_at: None,
+            });
+        }
         self.route_sequencer(out);
         self.route_coordinator(recovery);
+        self.scan_ids();
         self.wake_reads();
+    }
+
+    // Moves every scan that is not waiting for the store.
+    fn scan_ids(&mut self) {
+        let now = self.now;
+        let idle: Vec<EpochKey> = self
+            .id_scans
+            .iter()
+            .filter(|(_, scan)| scan.reading.is_none() && scan.retry_at.is_none_or(|at| now >= at))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in idle {
+            self.scan_on(key);
+        }
+    }
+
+    // Reads on for one scan until the store keeps it waiting, the scan is
+    // through, or something ends it.
+    fn scan_on(&mut self, key: EpochKey) {
+        let now = self.now;
+        loop {
+            let Some(scan) = self.id_scans.get_mut(&key) else {
+                return;
+            };
+            scan.retry_at = None;
+            let Some((epoch, window_ms, after, through)) = scan.todo.pop_front() else {
+                // Everything is read. The sequencer takes it if its
+                // epoch still stands as the scan found it.
+                let Some(scan) = self.id_scans.remove(&key) else {
+                    return;
+                };
+                if let Some(sequencer) = self
+                    .process
+                    .as_mut()
+                    .and_then(|process| process.sequencers.get_mut(&key))
+                {
+                    let ids = scan
+                        .found
+                        .into_iter()
+                        .filter_map(|(hit, epoch, window_ms)| {
+                            let position =
+                                Position::new(epoch.generation, epoch.epoch, hit.offset)?;
+                            Some((hit.queue, hit.msg_id, position, window_ms))
+                        });
+                    sequencer.load_ids(ids, now);
+                }
+                return;
+            };
+            let op = ReadOp {
+                key: epoch,
+                after,
+                through,
+                select: Select::Ids,
+                start_ms: None,
+                max_items: ID_PAGE_ITEMS,
+                max_bytes: ID_PAGE_BYTES,
+                deadline: now + STORE_READ_BUDGET,
+            };
+            match self.store.submit(StoreOp::Read(op.clone()), now) {
+                Ok(Started::Ready(StoreReply::Page(page))) => {
+                    if !self.take_ids(key, &op, window_ms, page) {
+                        return;
+                    }
+                }
+                Ok(Started::Pending(ticket)) => {
+                    if let Some(scan) = self.id_scans.get_mut(&key) {
+                        scan.reading = Some((ticket, op, window_ms));
+                    }
+                    return;
+                }
+                // The store has no reader free. The same stretch is asked
+                // for again after a pause.
+                Err(StoreError::Busy) => {
+                    if let Some(scan) = self.id_scans.get_mut(&key) {
+                        scan.todo.push_front((epoch, window_ms, after, through));
+                        scan.retry_at = Some(now + ID_SCAN_RETRY);
+                    }
+                    return;
+                }
+                // This store does not hold the stretch, or cannot read
+                // it. The sequencer waits out its window instead.
+                _ => {
+                    self.id_scans.remove(&key);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Takes one page of a scan. Returns whether the scan goes on.
+    fn take_ids(&mut self, key: EpochKey, op: &ReadOp, window_ms: u64, page: ReadPage) -> bool {
+        let limit = self.config.limits.max_ids;
+        let Some(scan) = self.id_scans.get_mut(&key) else {
+            return false;
+        };
+        let ReadItems::Ids(hits) = page.items else {
+            self.id_scans.remove(&key);
+            return false;
+        };
+        scan.found
+            .extend(hits.into_iter().map(|hit| (hit, op.key, window_ms)));
+        // More than the table holds cannot be loaded. The window is
+        // waited out instead.
+        if scan.found.len() > limit || page.scanned_through <= op.after {
+            self.id_scans.remove(&key);
+            return false;
+        }
+        if page.scanned_through < op.through {
+            scan.todo
+                .push_front((op.key, window_ms, page.scanned_through, op.through));
+        }
+        true
+    }
+
+    fn on_id_page(&mut self, key: EpochKey, result: Result<StoreReply, StoreError>) {
+        let Some((_, op, window_ms)) = self
+            .id_scans
+            .get_mut(&key)
+            .and_then(|scan| scan.reading.take())
+        else {
+            return;
+        };
+        match result {
+            Ok(StoreReply::Page(page)) => {
+                if self.take_ids(key, &op, window_ms, page) {
+                    self.scan_on(key);
+                }
+            }
+            Err(StoreError::Busy) => {
+                if let Some(scan) = self.id_scans.get_mut(&key) {
+                    scan.todo
+                        .push_front((op.key, window_ms, op.after, op.through));
+                    scan.retry_at = Some(self.now + ID_SCAN_RETRY);
+                }
+            }
+            _ => {
+                self.id_scans.remove(&key);
+            }
+        }
     }
 
     fn route_sequencer(&mut self, out: Vec<sequencer::Output>) {
@@ -1391,6 +1632,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     class: LinkClass::Data,
                     message: PeerMessage::Reply(reply),
                 }),
+                // The replica asks a holder for a page of what it copies.
+                replica::Output::Ask { to, request } if to == self.config.node => {
+                    self.work.push_back(Work::Request(request));
+                }
+                replica::Output::Ask { to, request } => self.outbound.push(Outbound::To {
+                    to,
+                    class: request.class(),
+                    message: PeerMessage::Request(request),
+                }),
                 replica::Output::CatchUp { through } => self.catch_up(through),
             }
         }
@@ -1409,8 +1659,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             let mut recovery = Vec::new();
             process.coordinator.on_timeout(now, &mut recovery);
+            let mut copies = Vec::new();
+            process.replica.on_timeout(now, &mut copies);
             self.route_sequencer(out);
             self.route_coordinator(recovery);
+            self.route_replica(copies);
         }
         // A publish that went to another node and was never answered.
         let overdue: Vec<u64> = self
@@ -1420,10 +1673,30 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|(id, _)| *id)
             .collect();
         for id in overdue {
-            if let Some(forward) = self.forwards.remove(&id) {
-                self.ack(forward.token, Err(PublishError::UnknownOutcome));
-            }
+            let Some(forward) = self.forwards.remove(&id) else {
+                continue;
+            };
+            let outcome = match forward.link {
+                // It left, and may have been appended.
+                Some(_) => PublishError::UnknownOutcome,
+                // It never left, and now it never will: its message is
+                // taken back before anybody sends it.
+                None => {
+                    self.outbound.retain(|outbound| {
+                        !matches!(
+                            outbound,
+                            Outbound::To {
+                                message: PeerMessage::Forward(Forward { id: queued, .. }),
+                                ..
+                            } if *queued == id
+                        )
+                    });
+                    PublishError::ShardUnavailable
+                }
+            };
+            self.ack(forward.token, Err(outcome));
         }
+        self.scan_ids();
         if self.catch_up_at.is_some_and(|at| now >= at) {
             self.catch_up_at = None;
             self.ask_barrier();
@@ -1630,4 +1903,36 @@ pub(crate) fn speaks_for(sender: Incarnation, reply: &Reply) -> bool {
             Err(_) => same_node(reply.call.to),
         },
     }
+}
+
+// What a scan for the message IDs of earlier epochs has to read, for the
+// sequencer of `current`: every stretch an earlier epoch of the shard
+// retains, in history order. `None` while one of them is not recovered:
+// its end, and what it lost, can still change.
+#[allow(clippy::type_complexity)]
+fn id_history(
+    shard: &ShardView,
+    current: EpochKey,
+) -> Option<(
+    Vec<(EpochKey, Slot, u32)>,
+    VecDeque<(EpochKey, u64, Offset, Offset)>,
+)> {
+    let mut plan = Vec::new();
+    let mut todo = VecDeque::new();
+    for epoch in shard.epochs.iter().filter(|epoch| epoch.key != current) {
+        let (Some(recovered), Some(decision)) = (epoch.recovered, &epoch.decision) else {
+            return None;
+        };
+        plan.push((epoch.key, recovered, decision.version));
+        // Below the trim floor nothing is retained.
+        let floor = match shard.trim {
+            Some(trim) if trim.epoch() == epoch.key.epoch => trim.offset(),
+            _ => Offset::ZERO,
+        };
+        for stretch in retained(floor, decision.end, &decision.losses) {
+            let after = Offset::new(stretch.first().get() - 1).unwrap_or(Offset::ZERO);
+            todo.push_back((epoch.key, epoch.dedup_window_ms, after, stretch.last()));
+        }
+    }
+    Some((plan, todo))
 }

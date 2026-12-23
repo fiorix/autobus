@@ -42,6 +42,16 @@ pub const MAX_CHUNKED: usize = 4 << 20;
 /// to this and keeps the sum within [`MAX_CHUNKED`].
 pub const STORE_ENVELOPE: usize = 110;
 
+/// What a page of records costs on a link beside its records: the tags
+/// that wrap it as the answer to a call, the call with its decision, the
+/// scan mark and the record count.
+pub const PAGE_ENVELOPE: usize = 126;
+
+/// The largest encoded record a cluster can hold. One such record still
+/// crosses a link in one message, alone in a store or alone in a page,
+/// so a holder can always hand on what it was given.
+pub const MAX_RECORD_BYTES: usize = MAX_CHUNKED - PAGE_ENVELOPE;
+
 /// The class of a link. Each class has its own connection and its own
 /// send queue, so that one kind of traffic cannot hold up another.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -373,6 +383,51 @@ mod tests {
         assert_eq!(
             store(vec![record.clone(), record]).to_bytes().len(),
             STORE_ENVELOPE + 2 * len
+        );
+    }
+
+    #[test]
+    fn a_page_costs_its_envelope_and_the_largest_record_fits_either_way() {
+        use crate::range::OffsetRange;
+        use crate::store::{ReadItems, ReadPage};
+        use crate::wire::{DecisionRef, RangeCall, RangeDone, RangeReply, Reply};
+
+        let key = EpochKey {
+            generation: generation(),
+            shard: ShardId(3),
+            epoch: Epoch::new(2).expect("an epoch"),
+        };
+        let offset = |at| Offset::new(at).expect("an offset");
+        let page = PeerMessage::Reply(Reply::Range(Box::new(RangeReply {
+            call: RangeCall {
+                id: 1 << 63,
+                to: incarnation(2, 6),
+                key,
+                required_slot: Slot(44),
+                decision: Some(DecisionRef {
+                    decided_at: Slot(44),
+                    version: 1,
+                }),
+                range: OffsetRange::new(offset(1), offset(9)).expect("a range"),
+                timeout_ms: 1_000,
+            },
+            result: Ok(RangeDone::Page(ReadPage {
+                items: ReadItems::Records(Vec::new()),
+                scanned_through: offset(9),
+            })),
+        })));
+        assert_eq!(page.to_bytes().len(), PAGE_ENVELOPE);
+        // A store's envelope is the smaller of the two, so what fits a
+        // page fits a store.
+        const { assert!(STORE_ENVELOPE <= PAGE_ENVELOPE) };
+        assert_eq!(MAX_RECORD_BYTES + PAGE_ENVELOPE, MAX_CHUNKED);
+        // The largest client message a cluster can be created with makes
+        // a record of exactly that size, with the longest queue name and
+        // message ID.
+        let largest = crate::registry::MAX_PAYLOAD as usize;
+        assert_eq!(
+            crate::record::Record::max_encoded_len(largest),
+            MAX_RECORD_BYTES
         );
     }
 

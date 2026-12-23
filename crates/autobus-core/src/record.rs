@@ -129,6 +129,13 @@ impl Record {
         self.crc
     }
 
+    /// The largest canonical encoding of a record whose headers and
+    /// payload together take `payload` bytes: with the longest queue name
+    /// and the longest message ID.
+    pub const fn max_encoded_len(payload: usize) -> usize {
+        FIXED_LEN + QueueName::MAX_BYTES + 4 + crate::ingress::MAX_MSG_ID_BYTES + payload
+    }
+
     /// Size of the canonical encoding, the unit of every logical byte
     /// budget.
     pub fn encoded_len(&self) -> usize {
