@@ -351,15 +351,16 @@ impl Coordinator {
                     }
                     (None, None) => Kind::Unknown,
                 };
-                // Two refusals are given before anything is done: the
-                // node was making another copy, or had not caught up.
-                // Every other answer is the end of a call that ran,
+                // Three refusals are given before anything is done: the
+                // node was making another copy, had not caught up, or
+                // had no reader or room for the call. Every other
+                // answer is the end of a call that ran,
                 // whether or not anybody still waited for it, and
                 // whatever else was concluded when it was given up on:
                 // the node may have gone on working after that.
                 let ran = !matches!(
                     result,
-                    Err(RangeError::RepairBusy | RangeError::Behind { .. })
+                    Err(RangeError::RepairBusy | RangeError::Behind { .. } | RangeError::Busy)
                 );
                 let well = matches!(&result, Ok(RangeDone::Verified(receipt)) if proves(receipt));
                 match kind {
@@ -520,11 +521,12 @@ impl Coordinator {
                     // It could not: behind, busy, or a copy that failed.
                     // It is asked again after a pause. A copy that was
                     // never started, because the holder was making
-                    // another, names the same source again: several
-                    // nodes that ask in turn would otherwise each move
-                    // on from a source nobody had tried.
+                    // another or had no room for this one, names the
+                    // same source again: several nodes that ask in turn
+                    // would otherwise each move on from a source nobody
+                    // had tried.
                     other => {
-                        if matches!(other, Err(RangeError::RepairBusy))
+                        if matches!(other, Err(RangeError::RepairBusy | RangeError::Busy))
                             && let Some(source) = out_now.and_then(|asked| asked.source)
                         {
                             recovery.same_source.insert(held, source.node);
@@ -2552,7 +2554,7 @@ mod tests {
         // stretch that was asked of it.
         let refused = Reply::Range(Box::new(RangeReply {
             call: copy.call,
-            result: Err(RangeError::Busy),
+            result: Err(RangeError::Unfinished),
         }));
         coordinator.on_reply(at(2), refused, &mut out);
         let upper = "30:40".to_owned();
@@ -2576,7 +2578,7 @@ mod tests {
         // be made. The source is asked once more.
         let refused = Reply::Range(Box::new(RangeReply {
             call: copy.call,
-            result: Err(RangeError::Busy),
+            result: Err(RangeError::Unfinished),
         }));
         out.clear();
         coordinator.on_reply(at(62_050), refused, &mut out);
@@ -2602,7 +2604,7 @@ mod tests {
         let refused = |call| {
             Reply::Range(Box::new(RangeReply {
                 call,
-                result: Err(RangeError::Busy),
+                result: Err(RangeError::Unfinished),
             }))
         };
         // The copy is given up on after its minute, and the third member
@@ -2649,6 +2651,35 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_was_busy_did_nothing_and_takes_nothing_back() {
+        let busy = |call| {
+            Reply::Range(Box::new(RangeReply {
+                call,
+                result: Err(RangeError::Busy),
+            }))
+        };
+        // The third member has no room for the copy it is told to make.
+        // Nothing was asked of its source, which stays counted, and the
+        // copy is asked for again of the same source.
+        let (mut coordinator, _, copy) = the_third_copies_from_the_first();
+        let mut out = Vec::new();
+        coordinator.on_reply(at(4), busy(copy.call), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        coordinator.on_timeout(at(504), &mut out);
+        let [again] = repairs(&out)[..] else {
+            panic!("expected the copy again, got {out:?}");
+        };
+        assert_eq!(again.source, copy.source);
+        // The same refusal from a call nobody remembers says as little:
+        // whatever it was, nothing was done for it.
+        let (mut coordinator, _, fresh) = two_hold_and_the_third_booted_again();
+        let mut out = Vec::new();
+        let forgotten = RangeCall { id: 903, ..fresh };
+        coordinator.on_reply(at(5), busy(forgotten), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
     fn a_refusal_by_a_call_nobody_remembers_puts_the_other_members_in_doubt() {
         let (mut coordinator, calls, fresh) = two_hold_and_the_third_booted_again();
         let mut out = Vec::new();
@@ -2658,7 +2689,7 @@ mod tests {
         let forgotten = RangeCall { id: 901, ..fresh };
         let refused = Reply::Range(Box::new(RangeReply {
             call: forgotten,
-            result: Err(RangeError::Busy),
+            result: Err(RangeError::Unfinished),
         }));
         coordinator.on_reply(at(5), refused, &mut out);
         let asked: Vec<u64> = verifications(&out)
@@ -3331,7 +3362,7 @@ mod tests {
         // It cannot reach that holder, which is asked anew for what it
         // might have said. The next attempt names the other.
         out.clear();
-        coordinator.on_reply(at(4), fails(first.call, RangeError::Busy), &mut out);
+        coordinator.on_reply(at(4), fails(first.call, RangeError::Unfinished), &mut out);
         let [first_again] = verifications(&out)[..] else {
             panic!("expected the first source to be asked anew, got {out:?}");
         };
@@ -3733,7 +3764,7 @@ mod tests {
         // asked anew, and no copy is asked of anybody meanwhile.
         let failed = Reply::Range(Box::new(RangeReply {
             call: first.call,
-            result: Err(RangeError::Busy),
+            result: Err(RangeError::Unfinished),
         }));
         out.clear();
         coordinator.on_reply(at(3), failed, &mut out);
