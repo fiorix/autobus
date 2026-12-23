@@ -282,7 +282,14 @@ impl Rig {
 
     // Gives every machine the latest view and runs until nothing moves.
     fn settle(&mut self) {
-        loop {
+        self.run_work(usize::MAX);
+    }
+
+    // The same for at most `limit` pieces of work: messages delivered,
+    // proposals applied, verifications run. What is left stays in flight,
+    // where a crash can find it.
+    fn run_work(&mut self, limit: usize) {
+        for _ in 0..limit {
             self.show_view();
             let Some(work) = self.work.pop_front() else {
                 return;
@@ -503,6 +510,13 @@ impl Rig {
     }
 
     fn publish(&mut self, token: Token, queue_name: &str, msg_id: Option<&str>) {
+        self.submit(token, queue_name, msg_id);
+        self.settle();
+    }
+
+    // Hands a publish to its sequencer and delivers nothing of what follows:
+    // the stores, their replies and the acknowledgement stay in flight.
+    fn submit(&mut self, token: Token, queue_name: &str, msg_id: Option<&str>) {
         let view = self.view();
         let shard = shard_of(&queue(queue_name), view.cluster.shard_count);
         let publish = Publish {
@@ -526,7 +540,12 @@ impl Rig {
             }),
         }
         self.route_sequencer(out);
-        self.settle();
+    }
+
+    // Has the store write what it holds, and tells nobody yet.
+    fn flush_quietly(&mut self) {
+        let flushed = self.call(StoreOp::Flush);
+        assert_eq!(flushed, Ok(StoreReply::Done), "{}", self.store.name());
     }
 
     fn flush(&mut self) {
@@ -571,10 +590,22 @@ impl Rig {
             self.route_sequencer(out);
             self.route_coordinator(recovery);
         }
+        // The store has timers of its own: it flushes on an interval and
+        // marks an idle epoch quiesced.
+        let registry_ms = self.view().time_ms;
+        self.store.local().advance(now, registry_ms);
+        self.pump(Vec::new());
         self.settle();
     }
 
     fn read(&mut self, queue_name: &str) -> Vec<String> {
+        self.read_by(queue_name, 1_000)
+    }
+
+    // Reads `queue_name` from its oldest record in batches of at most
+    // `step` items, each resuming from the watermark of the one before, as
+    // a client does. The oracle judges the batches taken together.
+    fn read_by(&mut self, queue_name: &str, step: u32) -> Vec<String> {
         let view = self.view();
         let name = queue(queue_name);
         let shard = view
@@ -586,35 +617,49 @@ impl Rig {
             .and_then(|p| p.sequencers.get(&shard.shard))
             .filter(|sequencer| shard.current == Some(sequencer.key()))
             .map_or(Offset::ZERO, Sequencer::committed);
-        let request_queue = name.clone();
-        let request = ReadRequest {
-            queue: name,
-            start: ReadStart::Oldest,
-            max_items: 1_000,
-            max_bytes: 1 << 20,
-            wait_ms: 0,
-        };
-        let mut reader = Reader::new(request, &view, shard, committed).expect("valid read");
         // The store gives up on a read whose deadline has passed.
         let deadline = self.now + Duration::from_secs(5);
-        let (batch, idle): (ReadBatch, bool) = loop {
-            match reader.step(shard, committed, deadline) {
-                Step::Read(op) => match self.call(StoreOp::Read(op.clone())) {
-                    Ok(StoreReply::Page(page)) => reader.on_page(shard, committed, &op, page),
-                    Ok(other) => panic!("unexpected {other:?}"),
-                    Err(error) => reader.on_error(error),
-                },
-                Step::Idle => break (reader.finish().expect("batch"), true),
-                Step::Done(result) => break (result.expect("batch"), false),
+        let mut items = Vec::new();
+        let mut start = ReadStart::Oldest;
+        let (next_after, idle) = loop {
+            let request = ReadRequest {
+                queue: name.clone(),
+                start,
+                max_items: step,
+                max_bytes: 1 << 20,
+                wait_ms: 0,
+            };
+            let mut reader = Reader::new(request, &view, shard, committed).expect("valid read");
+            let (batch, idle): (ReadBatch, bool) = loop {
+                match reader.step(shard, committed, deadline) {
+                    Step::Read(op) => match self.call(StoreOp::Read(op.clone())) {
+                        Ok(StoreReply::Page(page)) => {
+                            reader.on_page(shard, committed, &op, page);
+                        }
+                        Ok(other) => panic!("unexpected {other:?}"),
+                        Err(error) => reader.on_error(error),
+                    },
+                    Step::Idle => break (reader.finish().expect("batch"), true),
+                    Step::Done(result) => break (result.expect("batch"), false),
+                }
+            };
+            let moved = !matches!(start, ReadStart::After(from) if from == batch.next_after);
+            assert!(
+                idle || moved || !batch.items.is_empty(),
+                "a batch ended early with nothing and without moving"
+            );
+            items.extend(batch.items);
+            if idle {
+                break (batch.next_after, idle);
             }
+            start = ReadStart::After(batch.next_after);
         };
+        let batch = ReadBatch { items, next_after };
         // With every earlier epoch recovered, this node holds all that is
         // released, so a read that went idle must have delivered it all.
         // Short of that, the only copy of a proven record may be gone.
         let complete = idle && shard.unresolved().next().is_none();
-        let verdict = self
-            .oracle
-            .read(shard, &request_queue, committed, &batch, complete);
+        let verdict = self.oracle.read(shard, &name, committed, &batch, complete);
         hold(verdict);
         batch
             .items
@@ -895,6 +940,10 @@ struct Coverage {
     epochs_with_loss: usize,
     epochs_recovered: usize,
     gaps_read: usize,
+    // Reads made in several batches, each resumed from a watermark.
+    resumed_reads: usize,
+    // Messages and proposals that were in flight when a process died.
+    dropped_in_flight: usize,
 }
 
 const QUEUES: [&str; 3] = ["orders", "invoices", "audit"];
@@ -914,13 +963,13 @@ fn random_run(seed: u64, steps: u32, store: Disk) -> Coverage {
     let mut token = 0;
     for _ in 0..steps {
         match rng.below(100) {
-            0..=41 => {
+            0..=33 => {
                 token += 1;
                 let queue_name = rng.pick(&QUEUES);
                 witness.trace.push(format!("publish {token} {queue_name}"));
                 rig.publish(token, queue_name, None);
             }
-            42..=63 => {
+            34..=51 => {
                 token += 1;
                 let (queue_name, id) = (rng.pick(&QUEUES), rng.pick(&IDS));
                 witness
@@ -928,25 +977,78 @@ fn random_run(seed: u64, steps: u32, store: Disk) -> Coverage {
                     .push(format!("publish {token} {queue_name} id {id}"));
                 rig.publish(token, queue_name, Some(id));
             }
-            64..=73 => {
+            // A publish whose stores, replies and acknowledgement stay in
+            // flight until something else moves them, or a crash drops
+            // them.
+            52..=54 => {
+                token += 1;
+                let queue_name = rng.pick(&QUEUES);
+                let id = (rng.below(2) == 0).then(|| rng.pick(&IDS));
+                let label = id.map_or(String::new(), |id| format!(" id {id}"));
+                witness
+                    .trace
+                    .push(format!("publish {token} {queue_name}{label}, held"));
+                rig.submit(token, queue_name, id);
+            }
+            // The process dies with a publish part of the way through: the
+            // record may be nowhere, in memory, or on disk with no reply.
+            55..=57 => {
+                token += 1;
+                let queue_name = rng.pick(&QUEUES);
+                let id = (rng.below(2) == 0).then(|| rng.pick(&IDS));
+                let label = id.map_or(String::new(), |id| format!(" id {id}"));
+                let pieces = rng.below(4) as usize;
+                let flushed = rng.below(3) == 0;
+                witness.trace.push(format!(
+                    "publish {token} {queue_name}{label}, deliver {pieces}, flush {flushed}, crash, boot"
+                ));
+                rig.submit(token, queue_name, id);
+                rig.run_work(pieces);
+                if flushed {
+                    rig.flush_quietly();
+                }
+                coverage.dropped_in_flight += rig.work.len();
+                rig.crash();
+                rig.boot();
+                coverage.restarts += 1;
+            }
+            58..=61 => {
+                let pieces = 1 + rng.below(4) as usize;
+                witness.trace.push(format!("deliver {pieces}"));
+                rig.run_work(pieces);
+            }
+            62..=69 => {
                 witness.trace.push("flush".to_owned());
                 rig.flush();
             }
-            74..=81 => {
+            70..=72 => {
+                witness.trace.push("flush, quietly".to_owned());
+                rig.flush_quietly();
+            }
+            73..=80 => {
                 let ms = 1 + rng.below(600);
                 witness.trace.push(format!("pass {ms} ms"));
                 rig.pass(ms);
             }
             // Long enough for a deduplication window to run out.
-            82..=85 => {
+            81..=84 => {
                 witness.trace.push("pass 125 s".to_owned());
                 rig.pass(125_000);
             }
-            86..=92 => {
+            85..=89 => {
                 let queue_name = rng.pick(&QUEUES);
                 witness.trace.push(format!("read {queue_name}"));
                 let read = rig.read(queue_name);
                 coverage.gaps_read += read.iter().filter(|item| item.starts_with("gap")).count();
+            }
+            // The same read as a client with a small batch size makes it.
+            90..=92 => {
+                let queue_name = rng.pick(&QUEUES);
+                let step = 1 + rng.below(3) as u32;
+                witness.trace.push(format!("read {queue_name} by {step}"));
+                let read = rig.read_by(queue_name, step);
+                coverage.gaps_read += read.iter().filter(|item| item.starts_with("gap")).count();
+                coverage.resumed_reads += 1;
             }
             93..=95 => {
                 witness.trace.push("stop and boot".to_owned());
@@ -957,6 +1059,7 @@ fn random_run(seed: u64, steps: u32, store: Disk) -> Coverage {
             _ => {
                 let ms = rng.below(2_000);
                 witness.trace.push(format!("crash, {ms} ms, boot"));
+                coverage.dropped_in_flight += rig.work.len();
                 rig.crash();
                 rig.now = rig.now + Duration::from_millis(ms);
                 rig.boot();
@@ -1030,6 +1133,8 @@ fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
         total.epochs_with_loss += one.epochs_with_loss;
         total.epochs_recovered += one.epochs_recovered;
         total.gaps_read += one.gaps_read;
+        total.resumed_reads += one.resumed_reads;
+        total.dropped_in_flight += one.dropped_in_flight;
     }
     total
 }
@@ -1043,6 +1148,8 @@ fn assert_exercised(coverage: &Coverage) {
     assert!(coverage.epochs_with_loss > 20, "{coverage:?}");
     assert!(coverage.epochs_recovered > 200, "{coverage:?}");
     assert!(coverage.gaps_read > 20, "{coverage:?}");
+    assert!(coverage.resumed_reads > 20, "{coverage:?}");
+    assert!(coverage.dropped_in_flight > 20, "{coverage:?}");
 }
 
 #[test]
