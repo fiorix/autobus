@@ -68,8 +68,9 @@ struct Recovery {
     receipts: Vec<RepairReceipt>,
     // Stretches the local store was asked to verify.
     verifying: Vec<OffsetRange>,
-    // The last proposal: when, in which phase and on how much evidence.
-    proposed: Option<(MonoTime, Phase, usize)>,
+    // The last proposal: when, which command led it and on how much
+    // evidence.
+    proposed: Option<(MonoTime, &'static str, usize)>,
 }
 
 impl Recovery {
@@ -293,11 +294,16 @@ impl Coordinator {
             // Give the remaining members a moment to answer clean, unless
             // that can no longer happen.
             let seal_wait = Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
+            // A member that sent its receipt is flushing and will answer,
+            // even if it has reported a graceful stop. Only a silent member
+            // that the registry counts as down is not worth the wait.
             let member_down = epoch.replicas.iter().any(|replica| {
-                self.view
-                    .nodes
-                    .get(&replica.node)
-                    .is_some_and(|node| !node.up)
+                !recovery.answers.contains_key(&replica.node)
+                    && self
+                        .view
+                        .nodes
+                        .get(&replica.node)
+                        .is_some_and(|node| !node.up)
             });
             if !any_dirty && !member_down && now.saturating_since(first) < seal_wait {
                 return;
@@ -321,7 +327,7 @@ impl Coordinator {
                 return;
             }
         };
-        self.propose(now, epoch.phase, recovery, vec![command], out);
+        self.propose(now, recovery, vec![command], out);
     }
 
     // After the end is fixed: have the uncertain stretches verified, prove
@@ -395,25 +401,31 @@ impl Coordinator {
             version: decision.version,
             receipts: recovery.receipts.clone(),
         });
-        self.propose(now, epoch.phase, recovery, commands, out);
+        self.propose(now, recovery, commands, out);
     }
 
-    // Proposes unless the same evidence was proposed in this phase a moment
-    // ago and the registry may simply not have applied it yet.
+    // Proposes unless the same command was proposed on the same evidence a
+    // moment ago: the registry may simply not have applied it yet, and the
+    // view can change for other reasons in between.
     fn propose(
         &self,
         now: MonoTime,
-        phase: Phase,
         recovery: &mut Recovery,
         commands: Vec<Command>,
         out: &mut Vec<Output>,
     ) {
+        let kind = match commands.first() {
+            Some(Command::SealClean { .. }) => "seal-clean",
+            Some(Command::Decided { .. }) => "decided",
+            Some(Command::Fenced { .. }) => "fenced",
+            _ => "recovered",
+        };
         let evidence = recovery.evidence();
-        let repeat = recovery.proposed.is_some_and(|(at, in_phase, on)| {
-            in_phase == phase && on == evidence && now.saturating_since(at) < PROPOSE_AGAIN
+        let repeat = recovery.proposed.is_some_and(|(at, last, on)| {
+            last == kind && on == evidence && now.saturating_since(at) < PROPOSE_AGAIN
         });
         if !repeat {
-            recovery.proposed = Some((now, phase, evidence));
+            recovery.proposed = Some((now, kind, evidence));
             out.push(Output::Propose(commands));
         }
     }
