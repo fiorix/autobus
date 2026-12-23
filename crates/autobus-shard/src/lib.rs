@@ -8,6 +8,7 @@
 //! harness.
 
 pub mod replica;
+pub mod sequencer;
 
 #[cfg(test)]
 mod model;
