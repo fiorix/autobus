@@ -120,8 +120,8 @@ fn apply(
         state.require_current(from)?;
     }
     // A booting process has no incarnation yet. Its request is checked
-    // against the boot the registry holds instead. Nobody else can ask for
-    // it, and whoever handed it on has checked nothing but a single boot.
+    // against the boot the registry holds instead. It stands alone, because
+    // whether the old process still runs is asked for one boot at a time.
     if let Command::Boot {
         generation,
         node,
