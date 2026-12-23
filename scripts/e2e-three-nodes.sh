@@ -3,11 +3,13 @@
 # per epoch: one node creates the cluster, two join with a token, one of
 # them through a node without a vote, and both are made voters. Then a
 # record published through any node is read from every node, a graceful
-# restart of one node loses nothing, and a node that is killed comes back
-# and the cluster recovers what it held.
+# restart of one node loses nothing, a node that is killed comes back and
+# the cluster recovers what it held, and a node left without a majority
+# of the voters turns clients away until the others return.
 #
 # The data directories must be on a filesystem the store accepts, so they
-# are created under target/ and not under /tmp.
+# are created under target/ and not under /tmp. Needs curl, for the two
+# paths a proxy would look at.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -35,6 +37,11 @@ fail() {
 
 url() {
     echo "ws://127.0.0.1:$((BASE + $1))"
+}
+
+# The status node $1 answers with on its health or readiness path.
+http() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((BASE + $1))/_autobus/$2" || true
 }
 
 expect() {
@@ -248,6 +255,32 @@ served invoices "bill-1 bill-2 bill-3 "
 for n in 1 2 3; do
     OUT=$(client "$n" pub orders "three-$n")
 done
+served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
+
+echo "== a node that loses the majority turns clients away"
+expect "$(http 1 ready)" 200 "readiness of a node in contact"
+stop 2 KILL 137
+stop 3 KILL 137
+# One voter of three is left. For as long as its last proof of contact
+# holds it still answers, then it admits no client: what it would say may
+# be old. It keeps running, and stays reachable for the other nodes.
+for _ in $(seq 1 150); do
+    [ "$(http 1 ready)" = 503 ] && break
+    sleep 0.1
+done
+expect "$(http 1 ready)" 503 "readiness of a node without a majority"
+expect "$(http 1 health)" 200 "health of a node without a majority"
+# The command would go on to the other nodes it was told of, which are
+# dead: whatever it reports last, it is served nothing.
+if "$BIN" --server "$(url 1)" read orders --timeout 1s > /dev/null 2>&1; then
+    fail "a node without a majority served a client"
+fi
+kill -0 "$(cat "$DIR/pid1")" 2>/dev/null || fail "the lone node did not keep running"
+# The others return, and everything is served again.
+start 2
+start 3
+shards_open 1
+expect "$(http 1 ready)" 200 "readiness once the majority is back"
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 
 echo "== stop"

@@ -69,6 +69,8 @@ const FIRST_NODE: NodeId = NodeId(1);
 const FIRST_REPLICA: ReplicaId = ReplicaId(1);
 /// How long clients are given to notice a graceful stop.
 const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
+/// How often the daemon looks whether the node still admits clients.
+const READY_LOOK: Duration = Duration::from_millis(50);
 /// How long the client edge is given to end after it is told to.
 const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 /// How long a failed node waits for its store and registry to close.
@@ -1218,6 +1220,23 @@ pub async fn run(
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());
     let mut dialing = tokio::spawn(dialer.run());
+    // A node that stops admitting clients lets go of the ones it has: it
+    // may be cut off from the cluster, and they are better served
+    // elsewhere. Peers keep their links.
+    let watching = tokio::spawn({
+        let (handle, ingress) = (handle.clone(), ingress.clone());
+        async move {
+            let mut was_ready = false;
+            loop {
+                tokio::time::sleep(READY_LOOK).await;
+                let ready = handle.is_ready();
+                if was_ready && !ready {
+                    ingress.close_all_clients(CLIENT_CLOSE_JITTER);
+                }
+                was_ready = ready;
+            }
+        }
+    });
 
     // The node runs until it is asked to stop, stops by itself, or loses
     // its client edge. Whatever is still up is then brought down in order.
@@ -1251,6 +1270,7 @@ pub async fn run(
             (running.await, Some(edge))
         }
     };
+    watching.abort();
     // The links go once the node has stopped: a graceful stop hands its
     // epochs over through them.
     peer.shutdown();

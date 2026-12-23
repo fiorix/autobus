@@ -36,8 +36,9 @@ use crate::{Config, Core, Outbound, Status};
 struct Log {
     registry: Registry,
     applied: Vec<(Command, Outcome)>,
-    // How often a node asked for a barrier.
+    // How often a node asked for a barrier, in all and by process.
     barriers: u64,
+    barriers_by: BTreeMap<[u8; 16], u64>,
     // Questions the registry puts to whichever node looks next, and the
     // answers it got.
     probes: VecDeque<RegistryEvent>,
@@ -80,7 +81,9 @@ impl RegistryClient for Voice {
         self.requests += 1;
         let request = RequestId(self.requests);
         self.barriers.push_back((request, now));
-        self.log.borrow_mut().barriers += 1;
+        let mut log = self.log.borrow_mut();
+        log.barriers += 1;
+        *log.barriers_by.entry(self.process).or_default() += 1;
         request
     }
 
@@ -225,6 +228,7 @@ impl Cluster {
                 registry,
                 applied: Vec::new(),
                 barriers: 0,
+                barriers_by: BTreeMap::new(),
                 probes: VecDeque::new(),
                 probed: Vec::new(),
                 on_probed: VecDeque::new(),
@@ -1143,7 +1147,7 @@ fn a_read_waiting_on_a_member_wakes_when_the_commit_arrives() {
 #[test]
 fn a_peer_naming_far_slots_costs_one_barrier_at_a_time() {
     let mut cluster = Cluster::new();
-    let (sequencer, member, _) = others(&cluster, "orders");
+    let (sequencer, member, third) = others(&cluster, "orders");
     cluster
         .publish(sequencer, "orders", None)
         .expect("acknowledged");
@@ -1168,18 +1172,33 @@ fn a_peer_naming_far_slots_costs_one_barrier_at_a_time() {
         link: 9_000,
         ..link_of(&cluster, member, sequencer, LinkClass::Data, false)
     };
-    let before = cluster.log.borrow().barriers;
+    // Every running node also asks for a barrier each second, to prove
+    // it is in contact. The third node does that and nothing else, at the
+    // same moments as the member: what the member asks beyond it is what
+    // the far slot cost.
+    let asked = |cluster: &Cluster, node: u64| {
+        let process = [node as u8 * 16 + 1; 16];
+        cluster
+            .log
+            .borrow()
+            .barriers_by
+            .get(&process)
+            .copied()
+            .unwrap_or(0)
+    };
+    let extra = |cluster: &Cluster| asked(cluster, member) as i64 - asked(cluster, third) as i64;
+    let before = extra(&cluster);
     for _ in 0..5 {
         cluster.core(member).peer(origin, seal.clone());
     }
     // The first makes the node ask the registry. That proves the slot is
     // not decided yet, and for a while the others only repeat it.
-    assert_eq!(cluster.log.borrow().barriers - before, 1);
+    assert_eq!(extra(&cluster) - before, 1);
     cluster.pass(100);
-    assert_eq!(cluster.log.borrow().barriers - before, 2);
+    assert_eq!(extra(&cluster) - before, 2);
     // Nobody names the slot any more, and the node stops asking.
     cluster.pass(1_000);
-    assert_eq!(cluster.log.borrow().barriers - before, 2);
+    assert_eq!(extra(&cluster) - before, 2);
 }
 
 #[test]
@@ -2097,6 +2116,7 @@ mod hosts {
             registry,
             applied: Vec::new(),
             barriers: 0,
+            barriers_by: BTreeMap::new(),
             probes: VecDeque::new(),
             probed: Vec::new(),
             on_probed: VecDeque::new(),
