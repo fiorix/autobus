@@ -6,7 +6,7 @@ use std::path::Path;
 
 use autobus_core::id::ClientKey;
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use nkeys::{KeyPair, KeyPairType};
 
 /// Length of an Ed25519 signature in bytes.
@@ -70,11 +70,13 @@ impl UserPublicKey {
         self.client_key
     }
 
-    /// Verifies an unpadded URL-safe base64 Ed25519 signature over `nonce`.
+    /// Verifies a base64-encoded Ed25519 signature over `nonce`.
+    ///
+    /// Accepts both unpadded URL-safe base64 (sent by `nats.go` and the
+    /// `autobus` CLI) and standard padded base64 (sent by `nats.js` 3.5.0 via
+    /// `btoa`), matching `nats-server`.
     pub fn verify_nonce(&self, nonce: &str, sig_b64: &str) -> Result<(), NKeyError> {
-        let sig = URL_SAFE_NO_PAD
-            .decode(sig_b64.as_bytes())
-            .map_err(|_| NKeyError::InvalidSignature)?;
+        let sig = decode_signature_b64(sig_b64).ok_or(NKeyError::InvalidSignature)?;
         if sig.len() != SIGNATURE_LEN {
             return Err(NKeyError::InvalidSignature);
         }
@@ -134,8 +136,21 @@ impl NKeySeed {
         })
     }
 
-    /// Loads a user NKey seed from `path`.
+    /// Loads a user NKey seed from `path`. On Unix, warns on stderr if the
+    /// file permissions expose the seed to group or other users.
     pub fn from_file(path: &Path) -> Result<Self, NKeyError> {
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "autobus: warning: NKey seed file {} has mode {:04o}; recommend 0600",
+                    path.display(),
+                    mode
+                );
+            }
+        }
         let content = fs::read_to_string(path)
             .map_err(|e| NKeyError::Io(format!("{}: {e}", path.display())))?;
         Self::parse(&content)
@@ -167,6 +182,16 @@ impl NKeySeed {
             .map_err(|e| NKeyError::InvalidKey(e.to_string()))?;
         Ok(URL_SAFE_NO_PAD.encode(sig))
     }
+}
+
+fn decode_signature_b64(encoded: &str) -> Option<Vec<u8>> {
+    let bytes = encoded.as_bytes();
+    URL_SAFE_NO_PAD
+        .decode(bytes)
+        .or_else(|_| STANDARD.decode(bytes))
+        .or_else(|_| URL_SAFE.decode(bytes))
+        .or_else(|_| STANDARD_NO_PAD.decode(bytes))
+        .ok()
 }
 
 /// Generates a fresh per-connection authentication nonce (32 random bytes,
@@ -205,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn non_user_nkeys_and_padded_signatures_are_rejected() {
+    fn non_user_nkeys_rejected_and_both_go_and_js_sig_encodings_accepted() {
         let account = KeyPair::new_account();
         assert!(UserPublicKey::parse(&account.public_key()).is_err());
         assert!(NKeySeed::parse(&account.seed().expect("seed")).is_err());
@@ -213,10 +238,20 @@ mod tests {
         let seed = NKeySeed::generate_user();
         let public = UserPublicKey::parse(&seed.public_key()).expect("valid");
         let nonce = "test-nonce";
-        let sig = seed.sign_nonce(nonce).expect("sign");
-        let padded = format!("{sig}==");
+        // Unpadded URL-safe base64 (nats.go).
+        let url_sig = seed.sign_nonce(nonce).expect("sign");
+        assert_eq!(public.verify_nonce(nonce, &url_sig), Ok(()));
+        // Standard padded base64 (nats.js 3.5.0 btoa).
+        let raw_sig = URL_SAFE_NO_PAD.decode(&url_sig).expect("raw sig");
+        let std_sig = STANDARD.encode(&raw_sig);
+        assert_eq!(public.verify_nonce(nonce, &std_sig), Ok(()));
+        // Truncated or corrupted base64 fails.
         assert_eq!(
-            public.verify_nonce(nonce, &padded),
+            public.verify_nonce(nonce, &url_sig[..10]),
+            Err(NKeyError::InvalidSignature)
+        );
+        assert_eq!(
+            public.verify_nonce(nonce, "!!!not-base64!!!"),
             Err(NKeyError::InvalidSignature)
         );
     }

@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -59,8 +59,14 @@ struct StubState {
 pub struct StubBackend {
     ready: AtomicBool,
     authorize_not_ready: AtomicBool,
+    budget_by_encoded_len: AtomicBool,
     state: Mutex<StubState>,
     notify: Notify,
+    read_waiting: Notify,
+    read_wait_count: AtomicUsize,
+    publish_delay: Mutex<Duration>,
+    accept_then_err: Mutex<VecDeque<PublishError>>,
+    accept_then_delay: Mutex<VecDeque<Duration>>,
 }
 
 impl StubBackend {
@@ -71,6 +77,7 @@ impl StubBackend {
         Arc::new(Self {
             ready: AtomicBool::new(true),
             authorize_not_ready: AtomicBool::new(false),
+            budget_by_encoded_len: AtomicBool::new(false),
             state: Mutex::new(StubState {
                 server_info: ServerInfo {
                     server_id: "node-1".into(),
@@ -97,7 +104,77 @@ impl StubBackend {
                 next_timestamp_ms: now_ms,
             }),
             notify: Notify::new(),
+            read_waiting: Notify::new(),
+            read_wait_count: AtomicUsize::new(0),
+            publish_delay: Mutex::new(Duration::ZERO),
+            accept_then_err: Mutex::new(VecDeque::new()),
+            accept_then_delay: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Makes `read()` budget by `Record::encoded_len()` and count zero for
+    /// gaps, matching the real shard reader contract.
+    pub fn set_budget_by_encoded_len(&self, enabled: bool) {
+        self.budget_by_encoded_len
+            .store(enabled, AtomicOrdering::Release);
+    }
+
+    /// Delays every non-scripted `publish()` call by `delay` before appending.
+    pub fn set_publish_delay(&self, delay: Duration) {
+        *self.publish_delay.lock().expect("delay lock") = delay;
+    }
+
+    /// Appends the next publish to the in-memory log and dedup table, then
+    /// returns `err` to the caller (simulating a committed write whose reply
+    /// was lost).
+    pub fn script_accept_then_err(&self, err: PublishError) {
+        self.accept_then_err
+            .lock()
+            .expect("accept_then_err lock")
+            .push_back(err);
+    }
+
+    /// Appends the next publish to the in-memory log and dedup table, then
+    /// delays its reply by `delay` (simulating a committed write whose reply
+    /// times out on the client).
+    pub fn script_accept_then_delay(&self, delay: Duration) {
+        self.accept_then_delay
+            .lock()
+            .expect("accept_then_delay lock")
+            .push_back(delay);
+    }
+
+    /// Waits until a follow `read()` call is parked awaiting new records.
+    pub async fn wait_for_read_waiting(&self) {
+        let target = self.read_wait_count.load(AtomicOrdering::Acquire) + 1;
+        self.wait_for_read_waits(target).await;
+    }
+
+    /// Waits until at least `target` follow `read()` calls have parked waiting.
+    pub async fn wait_for_read_waits(&self, target: usize) {
+        loop {
+            let notified = self.read_waiting.notified();
+            if self.read_wait_count.load(AtomicOrdering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until `queue` has at least `target` stored records.
+    pub async fn wait_for_record_count(&self, queue: &str, target: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            if self.record_count(queue) >= target {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return;
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        }
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -252,6 +329,14 @@ impl StubBackend {
         s.publish_scripts.clear();
         s.publish_info_scripts.clear();
         s.read_scripts.clear();
+        self.accept_then_err
+            .lock()
+            .expect("accept_then_err lock")
+            .clear();
+        self.accept_then_delay
+            .lock()
+            .expect("accept_then_delay lock")
+            .clear();
     }
 
     pub fn record_count(&self, queue: &str) -> usize {
@@ -365,7 +450,14 @@ impl StubBackend {
                 continue;
             }
 
-            let item_bytes = read_item_wire_bytes(&entry.item);
+            let item_bytes = if self.budget_by_encoded_len.load(AtomicOrdering::Acquire) {
+                match &entry.item {
+                    ReadItem::Record(r) => r.encoded_len() as u64,
+                    ReadItem::Gap(_) => 0,
+                }
+            } else {
+                read_item_wire_bytes(&entry.item)
+            };
             if items.is_empty() && item_bytes > request.max_bytes {
                 return Err(ReadError::TooLarge {
                     required: item_bytes,
@@ -436,74 +528,97 @@ impl Backend for StubBackend {
             return script.result;
         }
 
-        let mut s = self.state.lock().expect("stub lock");
-        if let Some(expected_gen) = publish.expected_generation
-            && expected_gen != s.generation
-        {
-            return Err(PublishError::GenerationChanged {
-                active: s.generation,
-            });
+        let delay = *self.publish_delay.lock().expect("delay lock");
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
-        if let Some(min_dedup) = publish.min_dedup_ms
-            && s.dedup_window_ms < min_dedup
-        {
-            return Err(PublishError::DedupWindowTooShort {
-                effective_ms: s.dedup_window_ms,
-            });
-        }
-        if !s.shard_ready {
-            return Err(PublishError::ShardUnavailable);
-        }
-        if publish.msg_id.is_some() && !s.id_ready {
-            return Err(PublishError::IdNotReady);
-        }
-        let Some(epoch) = s.epoch else {
-            return Err(PublishError::ShardUnavailable);
-        };
 
-        if let Some(ref msg_id) = publish.msg_id {
-            let dedup_key = (publish.queue.as_str().to_owned(), msg_id.clone());
-            if let Some(existing) = s.dedup.get(&dedup_key).copied() {
-                return Ok(PublishAck {
-                    duplicate: true,
-                    ..existing
+        let ack = {
+            let mut s = self.state.lock().expect("stub lock");
+            if let Some(expected_gen) = publish.expected_generation
+                && expected_gen != s.generation
+            {
+                return Err(PublishError::GenerationChanged {
+                    active: s.generation,
                 });
             }
-        }
+            if let Some(min_dedup) = publish.min_dedup_ms
+                && s.dedup_window_ms < min_dedup
+            {
+                return Err(PublishError::DedupWindowTooShort {
+                    effective_ms: s.dedup_window_ms,
+                });
+            }
+            if !s.shard_ready {
+                return Err(PublishError::ShardUnavailable);
+            }
+            if publish.msg_id.is_some() && !s.id_ready {
+                return Err(PublishError::IdNotReady);
+            }
+            let Some(epoch) = s.epoch else {
+                return Err(PublishError::ShardUnavailable);
+            };
 
-        let offset = Offset::new(s.next_offset).ok_or(PublishError::CapacityExhausted)?;
-        let position =
-            Position::new(s.generation, epoch, offset).ok_or(PublishError::CapacityExhausted)?;
-        s.next_offset += 1;
+            if let Some(ref msg_id) = publish.msg_id {
+                let dedup_key = (publish.queue.as_str().to_owned(), msg_id.clone());
+                if let Some(existing) = s.dedup.get(&dedup_key).copied() {
+                    return Ok(PublishAck {
+                        duplicate: true,
+                        ..existing
+                    });
+                }
+            }
 
-        let ts = s.next_timestamp_ms;
-        s.next_timestamp_ms += 1;
+            let offset = Offset::new(s.next_offset).ok_or(PublishError::CapacityExhausted)?;
+            let position = Position::new(s.generation, epoch, offset)
+                .ok_or(PublishError::CapacityExhausted)?;
+            s.next_offset += 1;
 
-        let shard: ShardId = shard_of(&publish.queue, 256);
-        let record = Record::new(RecordFields {
-            position,
-            queue: publish.queue.clone(),
-            timestamp_ms: ts,
-            msg_id: publish.msg_id.clone(),
-            headers: publish.headers,
-            payload: publish.payload,
-        });
-        s.entries.push(StoredEntry {
-            queue: Some(publish.queue.clone()),
-            item: ReadItem::Record(record),
-        });
+            let ts = s.next_timestamp_ms;
+            s.next_timestamp_ms += 1;
 
-        let ack = PublishAck {
-            shard,
-            position,
-            duplicate: false,
+            let shard: ShardId = shard_of(&publish.queue, 256);
+            let record = Record::new(RecordFields {
+                position,
+                queue: publish.queue.clone(),
+                timestamp_ms: ts,
+                msg_id: publish.msg_id.clone(),
+                headers: publish.headers,
+                payload: publish.payload,
+            });
+            s.entries.push(StoredEntry {
+                queue: Some(publish.queue.clone()),
+                item: ReadItem::Record(record),
+            });
+
+            let ack = PublishAck {
+                shard,
+                position,
+                duplicate: false,
+            };
+            if let Some(msg_id) = publish.msg_id {
+                s.dedup
+                    .insert((publish.queue.as_str().to_owned(), msg_id), ack);
+            }
+            ack
         };
-        if let Some(msg_id) = publish.msg_id {
-            s.dedup
-                .insert((publish.queue.as_str().to_owned(), msg_id), ack);
-        }
-        drop(s);
         self.notify.notify_waiters();
+        let after_delay = self
+            .accept_then_delay
+            .lock()
+            .expect("accept_then_delay lock")
+            .pop_front();
+        if let Some(after_delay) = after_delay {
+            tokio::time::sleep(after_delay).await;
+        }
+        let after_err = self
+            .accept_then_err
+            .lock()
+            .expect("accept_then_err lock")
+            .pop_front();
+        if let Some(err) = after_err {
+            return Err(err);
+        }
         Ok(ack)
     }
 
@@ -531,6 +646,8 @@ impl Backend for StubBackend {
             if let Some(batch) = self.try_read_once(&request)? {
                 return Ok(batch);
             }
+            self.read_wait_count.fetch_add(1, AtomicOrdering::AcqRel);
+            self.read_waiting.notify_waiters();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 let mut req_now = request;

@@ -19,9 +19,10 @@ pub use envelope::{
     ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload,
 };
 pub use headers::{
-    ParsedPublishHeaders, WireHeaders, encode_eob_headers, encode_gap_headers,
-    encode_publish_headers, encode_record_headers, format_rfc3339_ms, parse_publish_headers,
-    parse_rfc3339_ceil_ms, parse_wire_headers, read_item_wire_bytes, validate_user_header,
+    FramedItem, FramedReadBatch, MAX_RECORD_DELIVERY_OVERHEAD, ParsedPublishHeaders, WireHeaders,
+    encode_eob_headers, encode_gap_headers, encode_publish_headers, encode_record_headers,
+    format_rfc3339_ms, frame_read_batch, parse_publish_headers, parse_rfc3339_ceil_ms,
+    parse_wire_headers, read_item_wire_bytes, validate_user_header,
 };
 pub use inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
 pub use nkey::{NKeyError, NKeySeed, UserPublicKey, generate_nonce, generate_token};

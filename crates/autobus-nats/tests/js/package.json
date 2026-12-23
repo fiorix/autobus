@@ -1,0 +1,9 @@
+{
+  "name": "autobus-nats-interop-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/nats-core": "3.5.0"
+  }
+}

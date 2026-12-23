@@ -126,7 +126,7 @@ pub fn build_client_config(global: &GlobalOpts) -> Result<ClientConfig, (u8, Str
             "missing --key FILE (or AUTOBUS_KEY)".into(),
         )
     })?;
-    let seed = NKeySeed::from_file(key_path).map_err(|e| (EXIT_AUTH, e.to_string()))?;
+    let seed = NKeySeed::from_file(key_path).map_err(|e| (EXIT_INVALID_ARG, e.to_string()))?;
 
     let ca_pem = match &global.ca {
         Some(path) => Some(fs::read(path).map_err(|e| {

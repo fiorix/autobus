@@ -77,8 +77,10 @@ pub struct ErrorBody {
     /// Human-readable description.
     pub description: String,
     /// Whether retrying the request unchanged may succeed.
+    #[serde(default)]
     pub retryable: bool,
     /// Stable snake_case reason token.
+    #[serde(default)]
     pub reason: String,
     /// Present on read size errors to report the required `max_bytes` limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,6 +399,13 @@ mod tests {
         let too_big = ErrorEnvelope::from_read_error(ReadError::TooLarge { required: 4096 });
         assert_eq!(too_big.error.code, 413);
         assert_eq!(too_big.error.required_bytes, Some(4096));
+
+        // Minimal JetStream error without an Autobus reason field still parses.
+        let minimal = r#"{"error":{"code":503,"err_code":10008,"description":"recovery in progress","retryable":true}}"#;
+        let parsed: ErrorEnvelope = serde_json::from_str(minimal).expect("minimal envelope");
+        assert_eq!(parsed.error.err_code, 10008);
+        assert!(parsed.error.retryable);
+        assert!(parsed.error.reason.is_empty());
     }
 
     #[test]

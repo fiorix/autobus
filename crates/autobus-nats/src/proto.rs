@@ -27,8 +27,22 @@ pub struct EdgeLimits {
     /// Maximum queued outbound bytes per connection before closing as a slow
     /// consumer.
     pub max_outbound_bytes_per_conn: usize,
+    /// Maximum concurrent TCP/WebSocket connections accepted by the listener.
+    pub max_connections: usize,
+    /// Maximum time allowed for an HTTP/1.1 peer to finish sending request
+    /// headers.
+    pub http_header_timeout: Duration,
     /// Time allowed for a client to send `CONNECT` after `INFO`.
     pub auth_timeout: Duration,
+    /// Deadline for writing a single WebSocket frame to a peer before treating
+    /// it as stalled.
+    pub write_timeout: Duration,
+    /// Grace window for in-flight no-reply publishes to finish on connection
+    /// teardown.
+    pub noreply_drain_timeout: Duration,
+    /// Maximum time [`crate::Server::run`] waits for active tasks after
+    /// shutdown is requested before aborting stragglers.
+    pub shutdown_timeout: Duration,
     /// Interval between server keepalive `PING`s.
     pub ping_interval: Duration,
     /// Unanswered `PING`s before closing as a stale connection.
@@ -55,7 +69,12 @@ impl Default for EdgeLimits {
             max_inflight_msgs_per_conn: 256,
             max_inflight_bytes_per_conn: 16 * 1024 * 1024,
             max_outbound_bytes_per_conn: 16 * 1024 * 1024,
+            max_connections: 1024,
+            http_header_timeout: Duration::from_secs(10),
             auth_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+            noreply_drain_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_secs(1),
             ping_interval: Duration::from_secs(30),
             max_pings_out: 2,
             default_read_batch: 100,
@@ -330,6 +349,11 @@ impl ClientParser {
         self.buf.extend_from_slice(bytes);
     }
 
+    /// Returns whether unparsed bytes remain in the parser buffer.
+    pub fn has_buffered_bytes(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
     /// Parses the next complete [`ClientOp`], or `Ok(None)` if more bytes are
     /// needed.
     pub fn next_op(&mut self) -> Result<Option<ClientOp>, ProtoError> {
@@ -551,6 +575,11 @@ impl ServerParser {
     /// Appends raw bytes from a WebSocket frame into the parser buffer.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// Returns whether unparsed bytes remain in the parser buffer.
+    pub fn has_buffered_bytes(&self) -> bool {
+        !self.buf.is_empty()
     }
 
     /// Parses the next complete [`ServerOp`], or `Ok(None)` if more bytes are
