@@ -15,6 +15,7 @@ use crate::block;
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
 use crate::partition::{Batch, Block, Flush, Partitions, data_path};
+use crate::pins::Update;
 use crate::read::{self, Scan};
 use autobus_core::time::MonoTime;
 
@@ -35,11 +36,11 @@ pub(crate) enum Job {
 }
 
 pub(crate) enum Output {
-    Written(io::Result<Vec<Arc<Block>>>, bool),
+    Written(io::Result<Vec<Arc<Block>>>, bool, Update),
     Rejected(StoreError),
     Fatal(io::Error),
     Read(Ticket, read::Result),
-    Capacity(io::Result<bool>),
+    Capacity(io::Result<bool>, Update),
 }
 
 pub(crate) struct Installation {
@@ -120,13 +121,13 @@ impl Writer {
             },
             other => other,
         };
+        let mut closing = false;
         let result = match job {
             Job::Install(_) => unreachable!("installation prepared above"),
             Job::Journal(entries) => {
-                if entries.iter().any(|e| matches!(e, Entry::Clean(..)))
-                    && let Err(e) = self.files.close(d).await
-                {
-                    return Output::Written(Err(e), self.full);
+                closing = entries.iter().any(|e| matches!(e, Entry::Clean(..)));
+                if closing && let Err(e) = self.files.close(d).await {
+                    return Output::Written(Err(e), self.full, self.files.changes(d, true).await);
                 }
                 self.journal.append(d, entries).await.map(|()| Vec::new())
             }
@@ -150,12 +151,12 @@ impl Writer {
                         return Output::Fatal(error);
                     }
                     self.full = true;
-                    return Output::Capacity(Err(e));
+                    return Output::Capacity(Err(e), self.files.changes(d, false).await);
                 }
                 step().await;
                 let full = d.full(0, self.full);
                 self.full = full.as_ref().copied().unwrap_or(true);
-                return Output::Capacity(full);
+                return Output::Capacity(full, self.files.changes(d, false).await);
             }
         };
         if result
@@ -164,7 +165,7 @@ impl Writer {
         {
             self.full = true;
         }
-        Output::Written(result, self.full)
+        Output::Written(result, self.full, self.files.changes(d, closing).await)
     }
 }
 

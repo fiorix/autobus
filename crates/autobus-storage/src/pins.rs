@@ -1,0 +1,342 @@
+//! Charge a partition and its index once, regardless of how many
+//! unresolved epochs or readers hold it. Only the writer and startup
+//! inspect the filesystem. Admission runs on the last completed write.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use autobus_core::id::{EpochKey, ShardId, Slot};
+use autobus_core::record::Record;
+use autobus_core::store::{StoreError, Ticket};
+use autobus_core::time::MonoTime;
+
+use crate::block::{self, Keyed};
+use crate::io::{Device, step};
+use crate::{Config, index, partition};
+
+/// Physical file usage through the last completed writer operation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PinUsage {
+    /// All payload and index allocation, including unpinned files.
+    pub allocated_bytes: u64,
+    /// Allocation held by recovery or outstanding disk reads.
+    pub pinned_partition_bytes: u64,
+    /// Further growth and files reserved for buffered or flushing writes.
+    pub reserved_bytes: u64,
+    /// Recovery or a reader can hold more than the allowance. Further
+    /// capped writes must wait while this is true.
+    pub over_budget: bool,
+    /// Allocation held by each shard. A shared file counts once for
+    /// each contributing shard, so these values need not sum to the total.
+    pub by_shard: BTreeMap<ShardId, u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct File {
+    pub keys: BTreeSet<EpochKey>,
+    // An unreadable header leaves the file's owners uncertain.
+    pub unknown: bool,
+    data: u64,
+    index: u64,
+}
+
+impl File {
+    pub async fn measure(&mut self, d: &Device, part: u64) {
+        async fn bytes(d: &Device, path: String) -> u64 {
+            step().await;
+            match d.allocated(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                Err(e) => {
+                    // An unknown allocation blocks capped writes without
+                    // invalidating the sync or stopping recovery.
+                    eprintln!("measure {path}: {e}");
+                    u64::MAX
+                }
+            }
+        }
+        self.data = bytes(d, partition::data_path(part)).await;
+        self.index = bytes(d, index::path(part)).await;
+    }
+}
+
+pub(crate) type Files = BTreeMap<u64, File>;
+
+pub(crate) struct Window {
+    pub part: u64,
+    pub room: u64,
+    pub opened: MonoTime,
+}
+
+#[derive(Default)]
+pub(crate) struct Update {
+    pub files: Files,
+    pub open: Option<Window>,
+}
+
+// The writer can rotate between blocks, never inside one. Hold a full
+// file pair per block containing pinned records until placement is known.
+#[derive(Clone, Copy, Default)]
+struct Plan {
+    blocks: usize,
+    pinned: u64,
+    tail_bytes: usize,
+    tail_pinned: bool,
+    shared: Option<MonoTime>,
+}
+
+impl Plan {
+    fn push(&mut self, record: &Record, pinned: bool, segment: usize) {
+        let cost = block::charge(record);
+        if self.tail_bytes == 0 || self.tail_bytes + cost > segment {
+            self.blocks += 1;
+            self.tail_bytes = block::ENVELOPE;
+            self.tail_pinned = false;
+        }
+        if pinned && !self.tail_pinned {
+            self.tail_pinned = true;
+            self.pinned += 1;
+        }
+        self.tail_bytes += cost;
+    }
+
+    fn files(&self, shared: bool) -> u64 {
+        self.pinned
+            .saturating_sub(u64::from(shared && self.shared.is_some()))
+    }
+}
+
+#[derive(Default, Eq, PartialEq)]
+struct View {
+    applied: Slot,
+    unresolved: BTreeSet<EpochKey>,
+    capped: BTreeSet<EpochKey>,
+}
+
+impl View {
+    fn pins(&self, key: &EpochKey) -> bool {
+        self.unresolved.contains(key) || self.capped.contains(key)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Pins {
+    view: Option<View>,
+    files: Files,
+    open: Option<Window>,
+    readers: BTreeMap<Ticket, (ShardId, BTreeSet<u64>)>,
+    buffer: Plan,
+    flushing: Plan,
+    // Cache only the disk part of the charge. The two pending write
+    // buffers change on the hot path and cost constant time to add.
+    disk_charge: Option<u128>,
+}
+
+impl Pins {
+    pub fn new(files: Files) -> Self {
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+
+    pub fn replace(
+        &mut self,
+        applied: Slot,
+        unresolved: Vec<EpochKey>,
+        capped: Vec<EpochKey>,
+    ) -> Result<(), StoreError> {
+        let view = View {
+            applied,
+            unresolved: unresolved.into_iter().collect(),
+            capped: capped.into_iter().collect(),
+        };
+        if let Some(prev) = &self.view
+            && (applied < prev.applied || (applied == prev.applied && *prev != view))
+        {
+            return Err(StoreError::Stale);
+        }
+        self.view = Some(view);
+        self.disk_charge = None;
+        Ok(())
+    }
+
+    pub fn update(&mut self, delta: Update) {
+        if delta.files.is_empty() {
+            return;
+        }
+        self.open = delta.open;
+        self.disk_charge = None;
+        for (part, mut file) in delta.files {
+            if let Some(old) = self.files.get_mut(&part) {
+                old.keys.append(&mut file.keys);
+                old.data = file.data;
+                old.index = file.index;
+            } else {
+                self.files.insert(part, file);
+            }
+        }
+    }
+
+    pub fn hold(&mut self, ticket: Ticket, key: EpochKey, parts: impl Iterator<Item = u64>) {
+        self.readers.insert(ticket, (key.shard, parts.collect()));
+        self.disk_charge = None;
+    }
+
+    pub fn release(&mut self, ticket: Ticket) {
+        self.readers.remove(&ticket);
+        self.disk_charge = None;
+    }
+
+    fn held(&self, file: &File) -> bool {
+        self.view.as_ref().is_some_and(|v| {
+            file.keys.iter().any(|key| v.pins(key))
+                || (file.unknown && (!v.unresolved.is_empty() || !v.capped.is_empty()))
+        })
+    }
+
+    fn open_pinned(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|w| self.held(&self.files[&w.part]))
+    }
+
+    fn disk_usage(&self, cfg: &Config) -> PinUsage {
+        let mut usage = PinUsage::default();
+        for (&part, file) in &self.files {
+            let bytes = file.data.saturating_add(file.index);
+            usage.allocated_bytes = usage.allocated_bytes.saturating_add(bytes);
+            let mut shards = BTreeSet::new();
+            if let Some(v) = &self.view {
+                if file.unknown {
+                    shards.extend(v.unresolved.iter().chain(&v.capped).map(|k| k.shard));
+                } else {
+                    shards.extend(file.keys.iter().filter(|k| v.pins(k)).map(|k| k.shard));
+                }
+            }
+            for (shard, parts) in self.readers.values() {
+                if parts.contains(&part) {
+                    shards.insert(*shard);
+                }
+            }
+            if shards.is_empty() {
+                continue;
+            }
+            for shard in shards {
+                let total = usage.by_shard.entry(shard).or_default();
+                *total = total.saturating_add(bytes);
+            }
+            usage.pinned_partition_bytes = usage.pinned_partition_bytes.saturating_add(bytes);
+            if self.open.as_ref().is_some_and(|w| w.part == part) && self.held(file) {
+                usage.reserved_bytes = cfg
+                    .partition_bytes
+                    .saturating_sub(file.data)
+                    .saturating_add(cfg.index_bytes.saturating_sub(file.index));
+            }
+        }
+        usage
+    }
+
+    fn pending(&self, cfg: &Config, buffer: Plan) -> u128 {
+        let shared = self.open_pinned();
+        let files = buffer.files(shared) + self.flushing.files(shared);
+        u128::from(files) * u128::from(cfg.partition_bytes + cfg.index_bytes)
+    }
+
+    pub fn usage(&self, cfg: &Config) -> PinUsage {
+        let mut usage = self.disk_usage(cfg);
+        let reserved = u128::from(usage.reserved_bytes) + self.pending(cfg, self.buffer);
+        usage.over_budget = u128::from(usage.pinned_partition_bytes) + reserved
+            > u128::from(cfg.max_pinned_partition_bytes);
+        usage.reserved_bytes = reserved.try_into().unwrap_or(u64::MAX);
+        usage
+    }
+
+    pub fn rebuild(&mut self, buffer: &[Keyed], active: &[Keyed], cfg: &Config) {
+        for (plan, records) in [(&mut self.buffer, buffer), (&mut self.flushing, active)] {
+            *plan = Plan {
+                shared: plan.shared,
+                ..Plan::default()
+            };
+            for (key, record) in records {
+                let pinned = self.view.as_ref().is_some_and(|v| v.pins(key));
+                plan.push(record, pinned, cfg.segment_bytes);
+            }
+        }
+    }
+
+    pub fn shared_at(&self) -> Option<MonoTime> {
+        self.buffer.shared
+    }
+
+    pub fn start_flush(&mut self) {
+        self.flushing = std::mem::take(&mut self.buffer);
+    }
+
+    pub fn end_flush(&mut self) {
+        self.flushing = Plan::default();
+    }
+
+    pub fn reserve(
+        &mut self,
+        cfg: &Config,
+        key: EpochKey,
+        records: &[Record],
+        now: MonoTime,
+        idle: bool,
+        alignment: usize,
+    ) -> Result<(), StoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if self.shared_at().is_some() {
+            return Err(StoreError::Busy);
+        }
+        let Some(view) = &self.view else {
+            return Ok(());
+        };
+        if view.capped.is_empty() && view.unresolved.is_empty() {
+            return Ok(());
+        }
+        let pinned = view.pins(&key);
+        let mut plan = self.buffer;
+        for record in records {
+            plan.push(record, pinned, cfg.segment_bytes);
+        }
+        if view.capped.contains(&key) {
+            if cfg.max_pinned_partition_bytes == 0 {
+                return Err(StoreError::RecoveryStalled);
+            }
+            let limit = u128::from(cfg.max_pinned_partition_bytes);
+            let disk = match self.disk_charge {
+                Some(bytes) => bytes,
+                None => {
+                    let usage = self.disk_usage(cfg);
+                    let bytes =
+                        u128::from(usage.pinned_partition_bytes) + u128::from(usage.reserved_bytes);
+                    self.disk_charge = Some(bytes);
+                    bytes
+                }
+            };
+            if disk + self.pending(cfg, plan) > limit {
+                // When room is tight the next block can use the already
+                // reserved file. Freeze its size and rotation time, and
+                // send it before any other work can move that file.
+                if !idle
+                    || plan.blocks != 1
+                    || !self.open_pinned()
+                    || disk > limit
+                    || !self.open.as_ref().is_some_and(|w| {
+                        now.saturating_since(w.opened) < cfg.partition_age
+                            && plan.tail_bytes.next_multiple_of(alignment) as u64 <= w.room
+                    })
+                {
+                    return Err(StoreError::RecoveryStalled);
+                }
+                plan.shared = Some(now);
+            }
+        }
+        self.buffer = plan;
+        Ok(())
+    }
+}

@@ -10,6 +10,7 @@ use crate::Config;
 use crate::block::{self, Address, Header, Keyed};
 use crate::io::{Device, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
+use crate::pins::{Files, Update, Window};
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
@@ -81,9 +82,30 @@ pub(crate) struct Partitions {
     allocated: u64,
     opened: MonoTime,
     index: Option<Index>,
+    changed: Files,
 }
 
 impl Partitions {
+    fn room(&self, alignment: usize) -> u64 {
+        let remaining = self.config.partition_bytes - self.offset;
+        self.index.as_ref().map_or(remaining, |index| {
+            remaining.min(index.room(self.config.index_bytes, alignment))
+        })
+    }
+
+    pub async fn changes(&mut self, d: &Device, closing: bool) -> Update {
+        let mut files = std::mem::take(&mut self.changed);
+        for (&part, file) in &mut files {
+            file.measure(d, part).await;
+        }
+        let open = (!closing && self.offset > 0).then(|| Window {
+            part: self.part,
+            opened: self.opened,
+            room: self.room(d.alignment()),
+        });
+        Update { files, open }
+    }
+
     fn rotate(&mut self, now: MonoTime) -> io::Result<()> {
         self.part = self
             .part
@@ -132,6 +154,7 @@ impl Partitions {
         if self.offset == 0 {
             return Ok(());
         }
+        self.changed.entry(self.part).or_default();
         let path = data_path(self.part);
         step().await;
         d.sync_data(&path)?;
@@ -155,9 +178,12 @@ impl Partitions {
             self.close(d).await?;
             self.rotate(now)?;
         } else if let Some(index) = &mut self.index
-            && let Err(e) = index.tick(d, now).await
+            && self.offset > 0
         {
-            self.disable_index(d, e);
+            self.changed.entry(self.part).or_default();
+            if let Err(e) = index.tick(d, now).await {
+                self.disable_index(d, e);
+            }
         }
         Ok(())
     }
@@ -234,10 +260,7 @@ impl Partitions {
             rest = next;
             let bound = size.next_multiple_of(d.alignment()) as u64;
             if self.offset != 0
-                && (self.config.partition_bytes - self.offset < bound
-                    || self.index.as_ref().is_some_and(|index| {
-                        !index.fits(self.config.index_bytes, bound, d.alignment())
-                    })
+                && (self.room(d.alignment()) < bound
                     || flush.now.saturating_since(self.opened) >= self.config.partition_age)
             {
                 self.close(d).await?;
@@ -258,6 +281,11 @@ impl Partitions {
                 d.alignment(),
             );
             let path = data_path(self.part);
+            self.changed
+                .entry(self.part)
+                .or_default()
+                .keys
+                .extend(block.header.ranges.keys());
             let end = self.offset + block.bytes.len() as u64;
             if end > self.allocated {
                 let target = end
@@ -489,6 +517,7 @@ fn merge_copies(mut copies: Vec<CopyRange>) -> Vec<CopyRange> {
 
 pub(crate) struct Recovery {
     pub files: Partitions,
+    pub allocations: Files,
     pub startup: Startup,
     pub blocks: Vec<Arc<Block>>,
     pub coverage: BTreeMap<EpochKey, Verified>,
@@ -510,7 +539,9 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     let mut blocks = Vec::new();
     let mut last = state.confirmed.keys().next_back().copied().unwrap_or(0);
     let alignment = d.alignment();
+    let mut allocations = Files::new();
     for part in d.partitions()? {
+        let file = allocations.entry(part).or_default();
         last = last.max(part);
         let path = data_path(part);
         let len = d.len(&path)?;
@@ -566,6 +597,8 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                 offset += alignment as u64;
                 continue;
             };
+            file.unknown |= resync;
+            file.keys.extend(head.ranges.keys());
             let addr = head.address;
             let data = d.probe(&path, offset, addr.len as usize)?;
             offset += addr.len as u64;
@@ -659,6 +692,8 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         if valid_end > confirmed {
             ends.push((part, valid_end));
         }
+        file.unknown |= unreadable || (resync && end > valid_end);
+        finish(file.measure(d, part));
     }
     let mut epochs = Vec::new();
     for (&key, v) in &coverage {
@@ -702,9 +737,11 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         allocated: 0,
         opened: MonoTime::ZERO,
         index: Some(Index::default()),
+        changed: Files::new(),
     };
     Ok(Recovery {
         files,
+        allocations,
         startup,
         blocks,
         coverage,
