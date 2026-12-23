@@ -11,5 +11,8 @@ publish.workspace = true
 [dependencies]
 autobus-core = { path = "../autobus-core" }
 
+[dev-dependencies]
+autobus-storage = { path = "../autobus-storage" }
+
 [lints]
 workspace = true

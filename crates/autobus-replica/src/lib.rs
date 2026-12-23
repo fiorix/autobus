@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autobus_core::id::{Incarnation, Member, NodeId, Slot};
+use autobus_core::peer::Origin;
 use autobus_core::registry::{FenceReceipt, Phase, RegistryView, SealAnswer};
 use autobus_core::store::{
     Append, LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply, Ticket,
@@ -21,9 +22,17 @@ use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Seal, Store, Stor
 /// What the host must do for the replica.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Output {
-    /// Send `reply` to `to`.
-    Send {
-        /// The peer.
+    /// Answer on the exact link that delivered the request. Drop the
+    /// answer if that link has gone away.
+    Reply {
+        /// Where the request arrived.
+        origin: Origin,
+        /// The answer.
+        reply: Reply,
+    },
+    /// Send a durability report on a data link this node dialed.
+    Report {
+        /// The sequencer.
         to: NodeId,
         /// The message.
         reply: Reply,
@@ -39,9 +48,9 @@ pub enum Output {
 // Work handed to the store whose completion produces a reply.
 #[derive(Clone, Debug)]
 enum Pending {
-    Store { member: Member },
-    Fence { member: Member, from: NodeId },
-    Seal { fence: FenceReceipt, from: NodeId },
+    Store { member: Member, origin: Origin },
+    Fence { member: Member, origin: Origin },
+    Seal { fence: FenceReceipt, origin: Origin },
 }
 
 /// The storage replica of one node incarnation.
@@ -70,27 +79,34 @@ impl Replica {
         }
     }
 
-    /// Handles a request that arrived from `from`. Replies go back to that
-    /// peer. A `Stop` is for a sequencer and is ignored here.
+    /// Handles a request on an authenticated incoming link in this
+    /// generation. For local calls supply a synthetic incoming origin
+    /// with the local boot and the request's class. Stops go to the
+    /// sequencer.
     pub fn on_request(
         &mut self,
         store: &mut dyn LocalStore,
         now: MonoTime,
-        from: NodeId,
+        origin: Origin,
         request: Request,
         out: &mut Vec<Output>,
     ) {
+        if origin.dialed || origin.class != request.class() || origin.peer.boot.is_none() {
+            return;
+        }
         match request {
-            Request::Store(request) => self.on_store(store, now, from, request, out),
+            Request::Store(request) => self.on_store(store, now, origin, request, out),
             Request::Commit(Commit { member, committed }) => {
-                // Only the sequencer of the epoch speaks for its commit. A
-                // commit for a member this boot does not hold is stale
-                // news, and the store refuses it by itself.
-                if from == member.sequencer.node {
+                if self.is_sequencer(origin, member)
+                    && member.replica == self.boot
+                    && self.view.epoch(member.key).is_some_and(|epoch| {
+                        epoch.sequencer == member.sequencer && epoch.replicas.contains(&self.boot)
+                    })
+                {
                     let _ = store.submit(StoreOp::Commit { member, committed }, now);
                 }
             }
-            Request::Seal(request) => self.on_seal(store, now, from, request, out),
+            Request::Seal(request) => self.on_seal(store, now, origin, request, out),
             Request::Stop(_) => {}
             // Not served here. The asker hears nothing, its wait runs
             // out, and it turns to another holder.
@@ -112,7 +128,7 @@ impl Replica {
                     self.finish(store, now, pending, result, out);
                 }
             }
-            StoreEvent::Durable { member, through } => out.push(Output::Send {
+            StoreEvent::Durable { member, through } => out.push(Output::Report {
                 to: member.sequencer.node,
                 reply: Reply::Durable { member, through },
             }),
@@ -127,48 +143,40 @@ impl Replica {
         &mut self,
         store: &mut dyn LocalStore,
         now: MonoTime,
-        from: NodeId,
+        origin: Origin,
         request: Store,
         out: &mut Vec<Output>,
     ) {
         let member = request.member;
-        let answer = match self.check_store(from, &request) {
-            Err(answer) => {
-                if matches!(answer, StoreAnswer::Lag(Lag::Behind { .. })) {
-                    out.push(Output::CatchUp {
-                        through: request.required_slot,
-                    });
-                }
-                answer
-            }
-            Ok(()) => {
-                let op = StoreOp::Append(Append {
-                    member,
-                    required_slot: request.required_slot,
-                    records: request.records,
-                    committed: request.committed,
+        if let Err(answer) = self.check_store(origin, &request) {
+            if matches!(answer, StoreAnswer::Lag(Lag::Behind { .. })) {
+                out.push(Output::CatchUp {
+                    through: request.required_slot,
                 });
-                match store.submit(op, now) {
-                    Ok(Started::Ready(StoreReply::Stored { tail })) => StoreAnswer::Stored { tail },
-                    Ok(Started::Ready(_)) => StoreAnswer::Refused(Refusal::Invalid),
-                    Ok(Started::Pending(ticket)) => {
-                        self.pending.insert(ticket, Pending::Store { member });
-                        return;
-                    }
-                    Err(error) => store_answer(error),
-                }
             }
-        };
-        out.push(self.store_reply(from, member, answer));
+            out.push(self.store_reply(origin, member, answer));
+            return;
+        }
+        let op = StoreOp::Append(Append {
+            member,
+            required_slot: request.required_slot,
+            records: request.records,
+            committed: request.committed,
+        });
+        self.start(store, now, op, Pending::Store { member, origin }, out);
+    }
+
+    fn is_sequencer(&self, origin: Origin, member: Member) -> bool {
+        origin.peer.incarnation(self.boot.generation) == Some(member.sequencer)
     }
 
     // Everything the registry decides about a store. The store checks the
     // rest: its own fence, contiguity, conflicts and capacity.
-    fn check_store(&self, from: NodeId, request: &Store) -> Result<(), StoreAnswer> {
+    fn check_store(&self, origin: Origin, request: &Store) -> Result<(), StoreAnswer> {
         let member = request.member;
         // A store comes from the node that sequences the epoch, over the
         // link that authenticated it.
-        if from != member.sequencer.node {
+        if !self.is_sequencer(origin, member) {
             return Err(StoreAnswer::Refused(Refusal::Stale));
         }
         if self.view.applied < request.required_slot {
@@ -229,7 +237,7 @@ impl Replica {
         &mut self,
         store: &mut dyn LocalStore,
         now: MonoTime,
-        from: NodeId,
+        origin: Origin,
         request: Seal,
         out: &mut Vec<Output>,
     ) {
@@ -238,8 +246,8 @@ impl Replica {
             out.push(Output::CatchUp {
                 through: request.required_slot,
             });
-            out.push(Output::Send {
-                to: from,
+            out.push(Output::Reply {
+                origin,
                 reply: Reply::SealBehind {
                     member,
                     applied: self.view.applied,
@@ -264,7 +272,7 @@ impl Replica {
             member,
             applied: self.view.applied,
         };
-        self.start(store, now, op, Pending::Fence { member, from }, out);
+        self.start(store, now, op, Pending::Fence { member, origin }, out);
     }
 
     // Submits `op` and either finishes it at once or remembers it.
@@ -294,27 +302,27 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         match (pending, result) {
-            (Pending::Store { member }, result) => {
+            (Pending::Store { member, origin }, result) => {
                 let answer = match result {
                     Ok(StoreReply::Stored { tail }) => StoreAnswer::Stored { tail },
                     Ok(_) => StoreAnswer::Refused(Refusal::Invalid),
                     Err(error) => store_answer(error),
                 };
-                out.push(self.store_reply(member.sequencer.node, member, answer));
+                out.push(self.store_reply(origin, member, answer));
             }
-            (Pending::Fence { member, from }, Ok(StoreReply::Fenced(fence))) => {
+            (Pending::Fence { member, origin }, Ok(StoreReply::Fenced(fence))) => {
                 // The refusal is durable: say so before the tail is flushed,
                 // so the coordinator can record the fence without waiting.
-                out.push(Output::Send {
-                    to: from,
+                out.push(Output::Reply {
+                    origin,
                     reply: Reply::Fenced(fence),
                 });
                 let op = StoreOp::Seal { member };
-                self.start(store, now, op, Pending::Seal { fence, from }, out);
+                self.start(store, now, op, Pending::Seal { fence, origin }, out);
             }
-            (Pending::Seal { fence, from }, Ok(StoreReply::Sealed(tail))) => {
-                out.push(Output::Send {
-                    to: from,
+            (Pending::Seal { fence, origin }, Ok(StoreReply::Sealed(tail))) => {
+                out.push(Output::Reply {
+                    origin,
                     reply: Reply::Sealed(SealAnswer {
                         fence,
                         tail: Some(tail),
@@ -328,9 +336,9 @@ impl Replica {
         }
     }
 
-    fn store_reply(&self, to: NodeId, member: Member, answer: StoreAnswer) -> Output {
-        Output::Send {
-            to,
+    fn store_reply(&self, origin: Origin, member: Member, answer: StoreAnswer) -> Output {
+        Output::Reply {
+            origin,
             reply: Reply::Store {
                 member,
                 responder: self.boot,
@@ -359,3 +367,6 @@ fn store_answer(error: StoreError) -> StoreAnswer {
         | StoreError::TooLarge { .. } => StoreAnswer::Refused(Refusal::Invalid),
     }
 }
+
+#[cfg(test)]
+mod tests;
