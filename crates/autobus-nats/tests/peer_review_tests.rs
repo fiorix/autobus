@@ -2290,7 +2290,7 @@ async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
     let mut cfg = PeerConfig::new(s1, view, local1);
     cfg.limits.max_peer_connections = 64;
     cfg.limits.max_concurrent_handshakes = 4;
-    cfg.limits.handshake_timeout = Duration::from_secs(2);
+    cfg.limits.handshake_timeout = Duration::from_secs(5);
     cfg.limits.event_channel_capacity = 8;
     let mut node = spawn_node(listener, cfg).await;
 
@@ -2389,71 +2389,20 @@ async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
     );
     let mut cfg_full = PeerConfig::new(s_full, build_view(Slot(10), full_nodes), local1);
     cfg_full.limits.event_channel_capacity = 1;
-    cfg_full.limits.handshake_timeout = Duration::from_millis(300);
+    cfg_full.limits.handshake_timeout = Duration::from_secs(1);
     cfg_full.limits.join_timeout = Duration::from_secs(30);
     let mut node_full = spawn_node(l_full, cfg_full).await;
 
-    // Fill node_full's 1-slot control queue by letting node 2 connect (its Up
-    // stays unconsumed in rx.control).
-    let full_peer_url = peer_endpoint_url(&url_full).expect("peer url");
-    let (mut ws_fill, _) = connect_async(&full_peer_url).await.expect("fill conn");
-    let dn_f = [0x32u8; 32];
-    let hello_f = ClientHello {
-        min_version: WIRE_VERSION_MIN,
-        max_version: WIRE_VERSION_MAX,
-        capabilities: LOCAL_CAPABILITIES,
-        cluster_id: CLUSTER,
-        recovery_generation: GEN,
-        node: NodeId(2),
-        boot_slot: Some(Slot(6)),
-        nonce: dn_f,
-        dialed_url: full_peer_url.clone(),
-        class: LinkClass::Control,
-        registry_slot: Slot(10),
-    };
-    ws_fill
-        .send(Message::Binary(Bytes::from(
-            ConnectHello::Link(hello_f).to_bytes(),
-        )))
-        .await
-        .expect("fill hello");
-    let ServerHandshakeMsg::Hello(sh_f) =
-        ServerHandshakeMsg::from_slice(&recv_bin(&mut ws_fill).await).expect("sh_f")
-    else {
-        panic!("expected ServerHello");
-    };
-    let tf = build_link_transcript(&TranscriptInput {
-        cluster_id: CLUSTER,
-        recovery_generation: GEN,
-        version: sh_f.version,
-        capabilities: sh_f.capabilities,
-        dialer_node: NodeId(2),
-        acceptor_node: sh_f.node,
-        dialer_boot: Some(Slot(6)),
-        acceptor_boot: sh_f.boot_slot,
-        dialer_nonce: &dn_f,
-        acceptor_nonce: &sh_f.nonce,
-        dialed_url: &full_peer_url,
-        class: LinkClass::Control,
-        dialer_slot: Slot(10),
-        acceptor_slot: sh_f.registry_slot,
-        role: HandshakeRole::Dialer,
-    });
-    ws_fill
-        .send(Message::Binary(Bytes::from(
-            ClientAuth {
-                signature: s2.sign(&tf).expect("sign f"),
-            }
-            .to_bytes(),
-        )))
-        .await
-        .expect("fill auth");
-    assert_eq!(
-        ServerAuthAck::from_slice(&recv_bin(&mut ws_fill).await).expect("ack f"),
-        ServerAuthAck::Ok
-    );
-    // Wait briefly so Up occupies the 1-slot control channel.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait deterministically until node_full's outbound dial failure to NodeId(2)
+    // occupies the 1-slot control queue without racing a short-timeout setup
+    // handshake under CPU load.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while node_full.rx.control.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("control queue filled by outbound HandshakeFailed");
 
     let req = JoinRequest {
         cluster: CLUSTER,
@@ -2463,20 +2412,25 @@ async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
         zone: None,
         roles: Roles::ALL,
     };
-    // Join must fail within handshake_timeout (300ms), nowhere near join_timeout (30s).
+    // Join must fail within handshake_timeout (1s), nowhere near join_timeout (30s).
     let join_res = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         dial_join(
             &url_full,
             &joiner_signer,
             req.clone(),
             None,
-            Duration::from_secs(10),
+            Duration::from_secs(15),
         ),
     )
     .await
     .expect("join must be bounded by handshake_timeout when control queue is full");
     assert!(join_res.is_err(), "expected join error, got {join_res:?}");
+    assert!(matches!(
+        node_full.rx.control.try_recv(),
+        Ok(PeerEvent::HandshakeFailed { .. })
+    ));
+    assert!(node_full.rx.control.try_recv().is_err());
 
     // Part C: A pending Join waiting for host answer_join releases its
     // handshake slot immediately so honest peer handshakes still proceed when
@@ -2519,7 +2473,7 @@ async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
     });
     // Wait until PeerEvent::Join arrives on control (so handshake_permit has
     // been dropped while join awaits answer_join).
-    let join_link_id = tokio::time::timeout(Duration::from_secs(3), async {
+    let join_link_id = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(ev) = node_pend.rx.control.recv().await {
             if let PeerEvent::Join { link, .. } = ev {
                 return link;
@@ -2593,11 +2547,9 @@ async fn handshake_pool_evicts_silent_upgrades_and_bounds_join_holds() {
         join_link_id,
         autobus_core::wire::JoinAnswer::Refused(autobus_core::wire::JoinRefusal::Token),
     );
-    let _ = tokio::time::timeout(Duration::from_secs(3), pending_join_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), pending_join_task).await;
     node_pend.stop().await;
 
-    drop(ws_fill);
-    let _ = node_full.rx.control.try_recv();
     node_full.stop().await;
     node.stop().await;
 }
@@ -2827,24 +2779,26 @@ async fn handshake_error_hygiene_refuted_future_boot_ingress_drop_config_errors_
         // Wait deterministically for the first Control dial failure, then let
         // several backoff intervals pass and assert no duplicate Control
         // HandshakeFailed events are emitted for the unchanged error.
-        let recorded_outbound = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(ev) = node.rx.control.recv().await {
-                if let PeerEvent::HandshakeFailed {
-                    node: Some(n),
-                    class: Some(LinkClass::Control),
-                    dialed: true,
-                    error,
-                } = ev
-                {
-                    assert_eq!(n, NodeId(2));
-                    return error;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(ev) = node.rx.control.recv().await {
+                    if let PeerEvent::HandshakeFailed {
+                        node: Some(n),
+                        class: Some(LinkClass::Control),
+                        dialed: true,
+                        error,
+                    } = ev
+                    {
+                        assert_eq!(n, NodeId(2));
+                        return error;
+                    }
                 }
-            }
-            panic!("control closed before outbound HandshakeFailed");
-        })
-        .await
-        .expect("expected outbound HandshakeFailed");
-        assert!(matches!(recorded_outbound, HandshakeError::Transport(_)));
+                panic!("control closed before outbound HandshakeFailed");
+            })
+            .await
+            .expect("expected outbound HandshakeFailed"),
+            HandshakeError::Transport(_)
+        ));
         tokio::time::sleep(Duration::from_millis(120)).await;
         while let Ok(ev) = node.rx.control.try_recv() {
             assert!(
@@ -3006,7 +2960,6 @@ async fn handshake_error_hygiene_refuted_future_boot_ingress_drop_config_errors_
         let in_origin = wait_for_up(&mut node.rx.control, NodeId(2), false).await;
 
         // Inbound Up must NOT clear outbound dial failure for NodeId(2).
-        let _ = recorded_outbound;
         assert!(matches!(
             node.peers
                 .last_handshake_error(NodeId(2), LinkClass::Control),

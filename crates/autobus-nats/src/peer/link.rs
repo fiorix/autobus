@@ -1064,32 +1064,33 @@ async fn run_inbound_join<S>(
 
     let control_tx = state.event_sender(LinkClass::Control);
     let rem = handshake_deadline.saturating_duration_since(Instant::now());
-    let join_sent = if rem.is_zero() {
-        false
+    let control_permit = if rem.is_zero() {
+        None
     } else {
-        let join_ev = PeerEvent::Join {
-            link: link_id,
-            key: hello.key,
-            request: submit.request,
-        };
         tokio::select! {
             biased;
-            _ = handshake_permit.wait_evicted() => false,
-            _ = wait_for_true(&mut shutdown_rx) => false,
-            _ = wait_for_true(&mut server_shutdown_rx) => false,
-            res = tokio::time::timeout(rem, control_tx.send(join_ev)) => matches!(res, Ok(Ok(()))),
+            _ = handshake_permit.wait_evicted() => None,
+            _ = wait_for_true(&mut shutdown_rx) => None,
+            _ = wait_for_true(&mut server_shutdown_rx) => None,
+            res = tokio::time::timeout(rem, control_tx.reserve()) => res.ok().and_then(Result::ok),
         }
     };
-    if !join_sent {
+    let Some(control_permit) = control_permit else {
         state.remove_pending_join(link_id);
         let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
         let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
-    }
+    };
 
-    // Release the handshake slot before waiting up to join_timeout for the
-    // host's admission decision so pending joins never starve honest dials.
+    // Release the handshake slot before delivering PeerEvent::Join so the slot
+    // is already free the moment the host observes the event and awaits
+    // admission.
     drop(handshake_permit);
+    control_permit.send(PeerEvent::Join {
+        link: link_id,
+        key: hello.key,
+        request: submit.request,
+    });
 
     let join_deadline = tokio::time::sleep(state.limits.join_timeout);
     tokio::pin!(join_deadline);
