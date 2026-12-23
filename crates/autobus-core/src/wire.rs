@@ -6,9 +6,16 @@
 //! receiver that is behind catches up and says so instead of guessing.
 //! Framing, the peer handshake and link classes are layered on top.
 
-use crate::id::{EpochKey, Incarnation, Member, Offset, Slot};
+use bytes::Bytes;
+
+use crate::id::{
+    ClusterId, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, ReplicaId, Roles, Slot,
+    TokenId,
+};
+use crate::range::OffsetRange;
 use crate::record::Record;
-use crate::registry::{FenceReceipt, SealAnswer};
+use crate::registry::{FenceReceipt, Genesis, ProposalId, RepairReceipt, SealAnswer};
+use crate::store::{ReadPage, Select};
 use crate::{codec_enum, codec_struct};
 
 /// A sequencer asks a replica to store records.
@@ -160,6 +167,137 @@ codec_enum!(StoreAnswer {
     2 => Refused(refusal),
 });
 
+/// Names one operation on a stretch of an epoch that one node asks of
+/// another. The answer repeats it, so that the asker can tell which of
+/// its questions is answered and by which boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RangeCall {
+    /// Names the call among those of the asking boot.
+    pub id: u64,
+    /// The boot that is asked. Another boot of the same node refuses.
+    pub to: Incarnation,
+    /// The epoch.
+    pub key: EpochKey,
+    /// The registry slot everything the asker relied on is applied
+    /// through. A node that is behind it says so and catches up.
+    pub required_slot: Slot,
+    /// The decision the call is bound to. `None` only for a read of an
+    /// epoch that has no fixed end yet.
+    pub decision: Option<DecisionRef>,
+    /// The stretch.
+    pub range: OffsetRange,
+    /// How long the asked node may work on it, in milliseconds on its
+    /// own clock. The asker keeps its own deadline.
+    pub timeout_ms: u64,
+}
+
+codec_struct!(RangeCall {
+    id,
+    to,
+    key,
+    required_slot,
+    decision,
+    range,
+    timeout_ms
+});
+
+/// Which decision of an epoch a call relies on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecisionRef {
+    /// The slot that fixed the end. It identifies the decision.
+    pub decided_at: Slot,
+    /// The decision's version: it counts the losses declared since. A
+    /// node that holds another version refuses the call as stale.
+    pub version: u32,
+}
+
+codec_struct!(DecisionRef {
+    decided_at,
+    version
+});
+
+/// One page of a stretch of an epoch, read from a node that holds it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Fetch {
+    /// The stretch and what it is bound to. The page covers the offsets
+    /// of its range in order, from the first.
+    pub call: RangeCall,
+    /// What to return.
+    pub select: Select,
+    /// Skip records stamped before this time, in milliseconds since the
+    /// Unix epoch. Only a read of one queue may set it.
+    pub start_ms: Option<u64>,
+    /// Return at most this many items.
+    pub max_items: u32,
+    /// Return at most this many bytes, counted as a local read counts
+    /// them. The asker has this much room for the answer: the page is its
+    /// credit.
+    pub max_bytes: u64,
+}
+
+codec_struct!(Fetch {
+    call,
+    select,
+    start_ms,
+    max_items,
+    max_bytes
+});
+
+/// Why a node did not carry out a [`RangeCall`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeError {
+    /// The node has not applied the slot the call requires. It is
+    /// catching up; ask again.
+    Behind {
+        /// The slot it has applied.
+        applied: Slot,
+    },
+    /// The node is short of a buffer or a reader. Ask again.
+    Busy,
+    /// The call names another boot, another decision or a superseded
+    /// version.
+    Stale,
+    /// The call is malformed.
+    Invalid,
+    /// The node has no room for the work.
+    Full,
+    /// Bytes the node holds differ from bytes it was given for the same
+    /// offsets.
+    Conflict,
+    /// The stretch reaches below the trim floor.
+    Trimmed {
+        /// The floor.
+        floor: Offset,
+    },
+    /// The node does not hold this part of the stretch. Another holder
+    /// may.
+    Unavailable(OffsetRange),
+    /// This part of the stretch failed verification. Another holder may
+    /// have it intact.
+    Corrupt(OffsetRange),
+    /// The next record alone exceeds the byte limit of the call.
+    TooLarge {
+        /// The limit that would fit it.
+        required: u64,
+    },
+    /// The device failed.
+    Io,
+}
+
+codec_enum!(RangeError {
+    0 => Behind { applied },
+    1 => Busy,
+    2 => Stale,
+    3 => Invalid,
+    4 => Full,
+    5 => Conflict,
+    6 => Trimmed { floor },
+    7 => Unavailable(range),
+    8 => Corrupt(range),
+    9 => TooLarge { required },
+    10 => Io,
+});
+
 /// A request between peers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
@@ -171,6 +309,12 @@ pub enum Request {
     Seal(Seal),
     /// Coordinator to superseded sequencer.
     Stop(Stop),
+    /// Coordinator to a holder of a decided epoch: read the stretch back
+    /// from the device, check it and sync a statement that it is held.
+    Verify(RangeCall),
+    /// Reader, coordinator or sequencer to a holder: one page of a
+    /// stretch.
+    Fetch(Fetch),
 }
 
 codec_enum!(Request {
@@ -178,7 +322,21 @@ codec_enum!(Request {
     1 => Commit(commit),
     2 => Seal(seal),
     3 => Stop(stop),
+    4 => Verify(call),
+    5 => Fetch(fetch),
 });
+
+impl Request {
+    /// The class of link a request travels on.
+    pub fn class(&self) -> crate::peer::LinkClass {
+        use crate::peer::LinkClass;
+        match self {
+            Self::Store(_) | Self::Commit(_) => LinkClass::Data,
+            Self::Seal(_) | Self::Stop(_) | Self::Verify(_) => LinkClass::Control,
+            Self::Fetch(_) => LinkClass::Bulk,
+        }
+    }
+}
 
 /// A reply or report between peers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -246,6 +404,28 @@ pub enum Reply {
         /// The attesting boot.
         attested_by: Incarnation,
     },
+    /// Holder to coordinator, answering a [`Request::Verify`]: the whole
+    /// stretch is held, verified and synced on the boot the call named.
+    Verified {
+        /// The call.
+        call: RangeCall,
+        /// The holder's statement, as the registry takes it.
+        receipt: RepairReceipt,
+    },
+    /// Holder to asker, answering a [`Request::Fetch`].
+    Page {
+        /// The call.
+        call: RangeCall,
+        /// The page.
+        page: ReadPage,
+    },
+    /// Holder to asker: the call was not carried out.
+    RangeFailed {
+        /// The call.
+        call: RangeCall,
+        /// Why.
+        reason: RangeError,
+    },
 }
 
 codec_enum!(Reply {
@@ -257,6 +437,244 @@ codec_enum!(Reply {
     5 => StopBehind { key, sequencer, applied },
     6 => Stopped { key, sequencer, committed },
     7 => Exited { key, sequencer, attested_by },
+    8 => Verified { call, receipt },
+    9 => Page { call, page },
+    10 => RangeFailed { call, reason },
+});
+
+/// What a node says of itself on a liveness path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Health {
+    /// The boot that speaks.
+    pub from: Incarnation,
+    /// The registry slot it has applied.
+    pub applied: Slot,
+    /// Its latest state digests.
+    pub digests: Vec<Digest>,
+}
+
+codec_struct!(Health {
+    from,
+    applied,
+    digests
+});
+
+/// A digest of the applied registry state at one slot. Two digests are
+/// compared only when generation, slot and schema are all equal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Digest {
+    /// The generation.
+    pub generation: GenerationId,
+    /// The slot the state is applied through.
+    pub through: Slot,
+    /// The schema the state was encoded with.
+    pub schema: u32,
+    /// SHA-256 of the canonical state.
+    pub sha256: [u8; 32],
+}
+
+codec_struct!(Digest {
+    generation,
+    through,
+    schema,
+    sha256
+});
+
+/// Why a voter did not propose what another node handed it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayRefusal {
+    /// The node asked is no voter. Ask another.
+    NotVoter,
+    /// The voter has too much in flight. Ask again.
+    Busy,
+    /// The proposal names another sender than the link it arrived on.
+    WrongSender,
+    /// A boot is asked for a node whose current boot still answers at
+    /// its registered address.
+    Running {
+        /// The slot of the boot that answered.
+        boot: Slot,
+    },
+    /// The booting binary is older than the cluster allows.
+    VersionTooOld {
+        /// The cluster version it would need.
+        need: u32,
+    },
+    /// The voter does not know what became of it. It may still apply.
+    Unknown,
+}
+
+codec_enum!(RelayRefusal {
+    0 => NotVoter,
+    1 => Busy,
+    2 => WrongSender,
+    3 => Running { boot },
+    4 => VersionTooOld { need },
+    5 => Unknown,
+});
+
+/// A message between the registry handles of two nodes. Every one may be
+/// lost, repeated or late: none is retransmitted by the link.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RegistryMessage {
+    /// A frame of the consensus protocol, opaque here.
+    Consensus(Bytes),
+    /// A proposal for the voter at the other end to put to consensus.
+    Relay {
+        /// The submission.
+        id: ProposalId,
+        /// The encoded proposal.
+        proposal: Bytes,
+    },
+    /// What the voter did with a relayed proposal. The outcome itself is
+    /// read from the log.
+    Relayed {
+        /// The submission.
+        id: ProposalId,
+        /// The slot that decided it, or why it was not proposed.
+        result: Result<Slot, RelayRefusal>,
+    },
+    /// A node to a voter, on the link the node dialed.
+    Heartbeat(Health),
+    /// The voter's answer, on the same link.
+    HeartbeatSeen(Health),
+    /// A voter to a node, on the link the voter dialed.
+    Probe(Health),
+    /// The node's answer, on the same link.
+    ProbeSeen(Health),
+    /// Asks for part of a snapshot of the registry.
+    SnapshotRead {
+        /// The snapshot a read already in progress is of, or `None` for
+        /// the latest.
+        through: Option<Slot>,
+        /// The snapshot must cover this slot.
+        at_least: Slot,
+        /// Where the part starts.
+        offset: u64,
+    },
+    /// Part of a snapshot.
+    SnapshotPart {
+        /// The slot the snapshot covers.
+        through: Slot,
+        /// The size of the whole snapshot.
+        total: u64,
+        /// SHA-256 of the whole snapshot.
+        sha256: [u8; 32],
+        /// Where this part starts.
+        offset: u64,
+        /// The part.
+        bytes: Bytes,
+    },
+    /// The node has no such snapshot any more, or none that recent. Ask
+    /// another node, or start over.
+    SnapshotGone,
+}
+
+codec_enum!(RegistryMessage {
+    0 => Consensus(frame),
+    1 => Relay { id, proposal },
+    2 => Relayed { id, result },
+    3 => Heartbeat(health),
+    4 => HeartbeatSeen(health),
+    5 => Probe(health),
+    6 => ProbeSeen(health),
+    7 => SnapshotRead { through, at_least, offset },
+    8 => SnapshotPart { through, total, sha256, offset, bytes },
+    9 => SnapshotGone,
+});
+
+/// What a new node sends the seed it joins through, on a link that proved
+/// only its key. The key is the link's.
+#[derive(Clone, Eq, PartialEq)]
+pub struct JoinRequest {
+    /// The cluster the token is for.
+    pub cluster: ClusterId,
+    /// The token's name.
+    pub token: TokenId,
+    /// The token's secret.
+    pub secret: [u8; 32],
+    /// The URL the node advertises. The seed dials it and expects the
+    /// same key to answer.
+    pub url: String,
+    /// Its zone.
+    pub zone: Option<String>,
+    /// The roles it asks for.
+    pub roles: Roles,
+}
+
+codec_struct!(JoinRequest {
+    cluster,
+    token,
+    secret,
+    url,
+    zone,
+    roles
+});
+
+// The secret stays out of logs and panic messages.
+impl std::fmt::Debug for JoinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinRequest")
+            .field("cluster", &self.cluster)
+            .field("token", &self.token)
+            .field("url", &self.url)
+            .field("zone", &self.zone)
+            .field("roles", &self.roles)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The seed's answer to a [`JoinRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JoinAnswer {
+    /// The node is admitted. From here on the link is the link of that
+    /// node before its first boot, and the node reads a registry snapshot
+    /// over it that covers `through`.
+    Admitted {
+        /// Its permanent identity.
+        node: NodeId,
+        /// Its consensus member id.
+        replica: ReplicaId,
+        /// The consensus configuration of the active generation.
+        genesis: Genesis,
+        /// The slot that admitted it.
+        through: Slot,
+    },
+    /// The node is not admitted.
+    Refused(JoinRefusal),
+}
+
+codec_enum!(JoinAnswer {
+    0 => Admitted { node, replica, genesis, through },
+    1 => Refused(refusal),
+});
+
+/// Why a seed did not admit a node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JoinRefusal {
+    /// The token is unknown, expired or used up, its secret is wrong, or
+    /// it does not allow the roles asked for.
+    Token,
+    /// The token is for another cluster.
+    WrongCluster,
+    /// The seed did not reach the same key at the advertised URL.
+    NotReachable {
+        /// The URL it dialed.
+        url: String,
+    },
+    /// The key is banned.
+    Blocked,
+    /// The seed cannot reach the registry now. Ask again, here or at
+    /// another node.
+    Retry,
+}
+
+codec_enum!(JoinRefusal {
+    0 => Token,
+    1 => WrongCluster,
+    2 => NotReachable { url },
+    3 => Blocked,
+    4 => Retry,
 });
 
 #[cfg(test)]
@@ -266,10 +684,12 @@ mod tests {
     use super::*;
     use crate::codec::{Decode, Encode};
     use crate::id::{Epoch, GenerationId, NodeId, ShardId};
+    use crate::peer::LinkClass;
     use crate::position::Position;
     use crate::queue::QueueName;
     use crate::record::RecordFields;
     use crate::registry::TailReport;
+    use crate::store::{IdHit, ReadItems};
 
     fn generation() -> GenerationId {
         GenerationId([0x11; 16])
@@ -311,6 +731,31 @@ mod tests {
         })
     }
 
+    fn call(id: u64) -> RangeCall {
+        RangeCall {
+            id,
+            to: incarnation(2, 6),
+            key: member().key,
+            required_slot: Slot(44),
+            decision: Some(DecisionRef {
+                decided_at: Slot(44),
+                version: 1,
+            }),
+            range: OffsetRange::new(offset(40), offset(43)).expect("range"),
+            timeout_ms: 3_000,
+        }
+    }
+
+    fn fetch(select: Select) -> Fetch {
+        Fetch {
+            call: call(8),
+            select,
+            start_ms: None,
+            max_items: 64,
+            max_bytes: 65_536,
+        }
+    }
+
     fn receipt() -> FenceReceipt {
         FenceReceipt {
             key: member().key,
@@ -342,11 +787,200 @@ mod tests {
                 sequencer: incarnation(1, 5),
                 required_slot: Slot(41),
             }),
+            Request::Verify(call(7)),
+            Request::Fetch(fetch(Select::Queue(
+                QueueName::new("orders").expect("valid"),
+            ))),
         ];
+        let classes: Vec<LinkClass> = requests.iter().map(Request::class).collect();
+        assert_eq!(
+            classes,
+            [
+                LinkClass::Data,
+                LinkClass::Data,
+                LinkClass::Control,
+                LinkClass::Control,
+                LinkClass::Control,
+                LinkClass::Bulk
+            ]
+        );
         for (tag, request) in requests.into_iter().enumerate() {
             let encoded = request.to_bytes();
             assert_eq!(usize::from(encoded[0]), tag);
             assert_eq!(Request::from_slice(&encoded), Ok(request));
+        }
+        let ids = Request::Fetch(fetch(Select::Ids));
+        assert_eq!(Request::from_slice(&ids.to_bytes()), Ok(ids));
+    }
+
+    #[test]
+    fn range_answers_round_trip_and_repeat_their_call() {
+        let range = OffsetRange::new(offset(41), offset(42)).expect("range");
+        let mut replies = vec![
+            Reply::Verified {
+                call: call(7),
+                receipt: RepairReceipt {
+                    key: member().key,
+                    decided_at: Slot(44),
+                    holder: incarnation(2, 6),
+                    ranges: vec![call(7).range],
+                },
+            },
+            Reply::Page {
+                call: call(8),
+                page: ReadPage {
+                    items: ReadItems::Records(vec![record(40), record(41)]),
+                    scanned_through: offset(41),
+                },
+            },
+            Reply::Page {
+                call: call(9),
+                page: ReadPage {
+                    items: ReadItems::Ids(vec![IdHit {
+                        offset: offset(40),
+                        queue: QueueName::new("orders").expect("valid"),
+                        msg_id: Bytes::from_static(b"m-1"),
+                    }]),
+                    scanned_through: offset(43),
+                },
+            },
+        ];
+        let reasons = [
+            RangeError::Behind { applied: Slot(40) },
+            RangeError::Busy,
+            RangeError::Stale,
+            RangeError::Invalid,
+            RangeError::Full,
+            RangeError::Conflict,
+            RangeError::Trimmed { floor: offset(10) },
+            RangeError::Unavailable(range),
+            RangeError::Corrupt(range),
+            RangeError::TooLarge { required: 1 << 20 },
+            RangeError::Io,
+        ];
+        for (tag, reason) in reasons.into_iter().enumerate() {
+            assert_eq!(usize::from(reason.to_bytes()[0]), tag);
+            replies.push(Reply::RangeFailed {
+                call: call(7),
+                reason,
+            });
+        }
+        for reply in replies {
+            let encoded = reply.to_bytes();
+            assert!((8..=10).contains(&encoded[0]));
+            assert_eq!(Reply::from_slice(&encoded), Ok(reply));
+        }
+    }
+
+    #[test]
+    fn registry_messages_round_trip_under_their_tags() {
+        let id = ProposalId {
+            process: [0x55; 16],
+            seq: 3,
+        };
+        let health = Health {
+            from: incarnation(2, 6),
+            applied: Slot(2_048),
+            digests: vec![Digest {
+                generation: generation(),
+                through: Slot(2_048),
+                schema: 1,
+                sha256: [0xaa; 32],
+            }],
+        };
+        let messages = [
+            RegistryMessage::Consensus(Bytes::from_static(b"opaque")),
+            RegistryMessage::Relay {
+                id,
+                proposal: Bytes::from_static(b"encoded"),
+            },
+            RegistryMessage::Relayed {
+                id,
+                result: Ok(Slot(77)),
+            },
+            RegistryMessage::Heartbeat(health.clone()),
+            RegistryMessage::HeartbeatSeen(health.clone()),
+            RegistryMessage::Probe(health.clone()),
+            RegistryMessage::ProbeSeen(health),
+            RegistryMessage::SnapshotRead {
+                through: None,
+                at_least: Slot(70),
+                offset: 0,
+            },
+            RegistryMessage::SnapshotPart {
+                through: Slot(77),
+                total: 9,
+                sha256: [0xbb; 32],
+                offset: 4,
+                bytes: Bytes::from_static(b"part"),
+            },
+            RegistryMessage::SnapshotGone,
+        ];
+        for (tag, message) in messages.into_iter().enumerate() {
+            let encoded = message.to_bytes();
+            assert_eq!(usize::from(encoded[0]), tag, "{message:?}");
+            assert_eq!(RegistryMessage::from_slice(&encoded), Ok(message));
+        }
+        let refusals = [
+            RelayRefusal::NotVoter,
+            RelayRefusal::Busy,
+            RelayRefusal::WrongSender,
+            RelayRefusal::Running { boot: Slot(6) },
+            RelayRefusal::VersionTooOld { need: 2 },
+            RelayRefusal::Unknown,
+        ];
+        for (tag, refusal) in refusals.into_iter().enumerate() {
+            let message = RegistryMessage::Relayed {
+                id,
+                result: Err(refusal),
+            };
+            let encoded = message.to_bytes();
+            assert_eq!(usize::from(refusal.to_bytes()[0]), tag);
+            assert_eq!(RegistryMessage::from_slice(&encoded), Ok(message));
+        }
+    }
+
+    #[test]
+    fn a_join_crosses_a_link_and_keeps_its_secret_out_of_debug_output() {
+        let request = JoinRequest {
+            cluster: ClusterId([0x22; 16]),
+            token: TokenId([0x77; 16]),
+            secret: [0xcd; 32],
+            url: "wss://n2.example.com".to_owned(),
+            zone: Some("b".to_owned()),
+            roles: Roles::ALL,
+        };
+        assert_eq!(
+            JoinRequest::from_slice(&request.to_bytes()),
+            Ok(request.clone())
+        );
+        let shown = format!("{request:?}");
+        assert!(shown.contains("n2.example.com"));
+        assert!(!shown.contains("cd") && !shown.contains("205"), "{shown}");
+
+        let answers = [
+            JoinAnswer::Admitted {
+                node: NodeId(2),
+                replica: ReplicaId(2),
+                genesis: Genesis {
+                    generation: generation(),
+                    voters: vec![ReplicaId(1)],
+                    leader_order: vec![ReplicaId(1)],
+                    max_entry_bytes: 523_264,
+                    max_message_bytes: 1_047_552,
+                },
+                through: Slot(70),
+            },
+            JoinAnswer::Refused(JoinRefusal::Token),
+            JoinAnswer::Refused(JoinRefusal::WrongCluster),
+            JoinAnswer::Refused(JoinRefusal::NotReachable {
+                url: "wss://n2.example.com".to_owned(),
+            }),
+            JoinAnswer::Refused(JoinRefusal::Blocked),
+            JoinAnswer::Refused(JoinRefusal::Retry),
+        ];
+        for answer in answers {
+            assert_eq!(JoinAnswer::from_slice(&answer.to_bytes()), Ok(answer));
         }
     }
 

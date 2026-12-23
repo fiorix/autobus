@@ -9,13 +9,13 @@
 
 use bytes::Bytes;
 
-use crate::codec_struct;
 use crate::id::{EpochKey, Incarnation, Member, Offset, Slot};
 use crate::queue::QueueName;
 use crate::range::OffsetRange;
 use crate::record::Record;
 use crate::registry::{FenceReceipt, RepairReceipt, TailReport};
 use crate::time::MonoTime;
+use crate::{codec_enum, codec_struct};
 
 /// Identifies an operation that completes later.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -274,6 +274,11 @@ pub enum Select {
     Ids,
 }
 
+codec_enum!(Select {
+    0 => Queue(queue),
+    1 => Ids,
+});
+
 /// A message ID found in an epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IdHit {
@@ -308,6 +313,11 @@ pub enum ReadItems {
     Ids(Vec<IdHit>),
 }
 
+codec_enum!(ReadItems {
+    0 => Records(records),
+    1 => Ids(ids),
+});
+
 /// One page of a read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadPage {
@@ -318,6 +328,11 @@ pub struct ReadPage {
     /// limit. A match that was withheld lies after it.
     pub scanned_through: Offset,
 }
+
+codec_struct!(ReadPage {
+    items,
+    scanned_through
+});
 
 /// What a store found when it was opened.
 #[derive(Clone, Debug, Eq, PartialEq)]

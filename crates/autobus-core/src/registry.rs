@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use crate::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey,
-    Offset, Permissions, ReplicaId, Roles, ShardId, Slot,
+    Offset, Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
+use crate::peer::PeerId;
 use crate::position::Position;
 use crate::range::{LossRange, OffsetRange};
 use crate::time::MonoTime;
@@ -360,6 +361,33 @@ pub struct ReviewedEnd {
 
 codec_struct!(ReviewedEnd { end, losses });
 
+/// The consensus configuration every member of a generation starts from.
+/// It is fixed when the generation is created and never changes: a node
+/// that joins later receives the same values and keeps them beside its
+/// identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Genesis {
+    /// The generation.
+    pub generation: GenerationId,
+    /// The first voters.
+    pub voters: Vec<ReplicaId>,
+    /// The order in which the first voters lead.
+    pub leader_order: Vec<ReplicaId>,
+    /// The largest consensus entry, in bytes.
+    pub max_entry_bytes: u32,
+    /// The largest consensus message, in bytes. It fits one unchunked peer
+    /// message, [`MAX_UNCHUNKED`](crate::peer::MAX_UNCHUNKED).
+    pub max_message_bytes: u32,
+}
+
+codec_struct!(Genesis {
+    generation,
+    voters,
+    leader_order,
+    max_entry_bytes,
+    max_message_bytes
+});
+
 /// The first command of a cluster: its fixed and initial settings, its
 /// first node and its first admin key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -548,6 +576,92 @@ pub enum Command {
         /// The operator's stated reason.
         reason: String,
     },
+    /// Creates a join token. Repeated with the same fields it changes
+    /// nothing.
+    TokenCreate {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The token's name.
+        token: TokenId,
+        /// SHA-256 over the 16 bytes `autobus-token-v1`, one zero byte, the
+        /// cluster id, the token id and the 32 bytes of the secret. The
+        /// secret itself never enters the registry.
+        secret_sha256: [u8; 32],
+        /// How long the token admits, in registry time from the slot that
+        /// applies this command.
+        ttl_ms: u64,
+        /// How many nodes it admits.
+        uses: u32,
+        /// The roles a node may ask for with it.
+        roles: Roles,
+    },
+    /// Admits a node: pins its key to a new node id and a new consensus
+    /// member id. The seed the node joined through proposes it, after it
+    /// checked the token's secret and reached the node at `url` under the
+    /// same key. A key the token already admitted gets its first answer
+    /// again, and no further use is taken.
+    Admit {
+        /// The token the node presented.
+        token: TokenId,
+        /// The node's public key.
+        key: NodeKey,
+        /// The URL the node advertises.
+        url: String,
+        /// Its zone.
+        zone: Option<String>,
+        /// The roles it asks for.
+        roles: Roles,
+        /// Its placement weight, 1 through 64.
+        weight: u32,
+    },
+    /// A voter reports that it cannot reach a node. The proposer is the
+    /// reporter. A node is down once more than half of the effective
+    /// voters hold such a report for its current boot.
+    Suspect {
+        /// The boot that is silent.
+        target: Incarnation,
+        /// Orders the reports of one reporter about one target. Only the
+        /// latest counts.
+        seq: u64,
+        /// The paths that failed, at least one.
+        failed: Paths,
+    },
+    /// A voter withdraws its report: every path works again for the same
+    /// boot.
+    Unsuspect {
+        /// The boot that answers again.
+        target: Incarnation,
+        /// Orders this against the reporter's earlier reports.
+        seq: u64,
+    },
+    /// Records that these nodes are to vote as well. The registry only
+    /// records the change here. The leading voter then drives it through
+    /// consensus, and the voters change at the slot consensus fixes for
+    /// it.
+    Promote {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The voters the admin saw. Apply rejects the command when they
+        /// have changed.
+        expect: Vec<ReplicaId>,
+        /// The nodes to add, in ascending order, at least one.
+        nodes: Vec<NodeId>,
+    },
+}
+
+impl Command {
+    /// The client key a command names as its author, for the commands an
+    /// admin issues. A node relays such a command only for the client that
+    /// authenticated as this key, and apply checks the key's permission
+    /// again.
+    pub fn admin_key(&self) -> Option<ClientKey> {
+        match self {
+            Self::ForceEnd { by, .. } | Self::TokenCreate { by, .. } | Self::Promote { by, .. } => {
+                Some(*by)
+            }
+            _ => None,
+        }
+    }
 }
 
 codec_enum!(Command {
@@ -574,7 +688,25 @@ codec_enum!(Command {
         accept_loss,
         reason
     },
+    12 => TokenCreate { by, token, secret_sha256, ttl_ms, uses, roles },
+    13 => Admit { token, key, url, zone, roles, weight },
+    14 => Suspect { target, seq, failed },
+    15 => Unsuspect { target, seq },
+    16 => Promote { by, expect, nodes },
 });
+
+/// Names one submission across its retries and across the voters it is
+/// sent through. A node that hands a proposal to another node's voter
+/// recognises it by this name when it applies.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ProposalId {
+    /// The nonce of the process start that submitted it.
+    pub process: [u8; 16],
+    /// Counts the submissions of that process.
+    pub seq: u64,
+}
+
+codec_struct!(ProposalId { process, seq });
 
 /// One consensus payload: commands from one proposer, applied in order and
 /// independently of each other.
@@ -584,8 +716,13 @@ pub struct Proposal {
     /// the first field, so a binary that cannot decode the rest can still
     /// name the version it would need.
     pub version: u32,
+    /// The submission. The same proposal can reach the log through two
+    /// voters; the first occurrence supplies the outcome.
+    pub id: ProposalId,
     /// The authenticated incarnation the commands come from. `None` only
-    /// for `Bootstrap` and `Boot`, which precede any incarnation.
+    /// for `Bootstrap` and `Boot`, which precede any incarnation. For a
+    /// proposal that reached the log through another node's voter, that
+    /// voter checked it against the link the proposal arrived on.
     pub from: Option<Incarnation>,
     /// The commands.
     pub commands: Vec<Command>,
@@ -593,6 +730,7 @@ pub struct Proposal {
 
 codec_struct!(Proposal {
     version,
+    id,
     from,
     commands
 });
@@ -679,6 +817,30 @@ pub enum Applied {
         /// Every loss range of the epoch afterwards.
         losses: Vec<LossRange>,
     },
+    /// The token exists.
+    TokenCreate,
+    /// The node is admitted.
+    Admit {
+        /// Its permanent identity.
+        node: NodeId,
+        /// Its consensus member id.
+        replica: ReplicaId,
+    },
+    /// The report is recorded.
+    Suspect {
+        /// Whether the target still counts as up.
+        up: bool,
+    },
+    /// The report is withdrawn.
+    Unsuspect {
+        /// Whether the target counts as up.
+        up: bool,
+    },
+    /// The change is recorded.
+    Promote {
+        /// The voters once it is in effect.
+        voters: Vec<ReplicaId>,
+    },
 }
 
 codec_enum!(Applied {
@@ -694,6 +856,11 @@ codec_enum!(Applied {
     9 => StopSequencer,
     10 => Recovered { all_recovered },
     11 => ForceEnd { version, losses },
+    12 => TokenCreate,
+    13 => Admit { node, replica },
+    14 => Suspect { up },
+    15 => Unsuspect { up },
+    16 => Promote { voters },
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -782,6 +949,27 @@ pub enum Rejected {
         /// The end the registry derives now.
         end: Offset,
     },
+    /// The token is unknown, expired or used up, or it does not allow the
+    /// roles asked for.
+    TokenRefused,
+    /// A change of the voters is recorded and not yet in effect. Changes
+    /// never overlap.
+    ChangePending,
+    /// The voters are not the ones the command expected.
+    VotersChanged {
+        /// The voters now.
+        voters: Vec<ReplicaId>,
+    },
+    /// A node to promote is not up.
+    NotReady {
+        /// The node.
+        node: NodeId,
+    },
+    /// The reporter has a later report about the same target.
+    StaleReport {
+        /// The sequence of that report.
+        seq: u64,
+    },
 }
 
 codec_enum!(Rejected {
@@ -805,6 +993,11 @@ codec_enum!(Rejected {
     17 => Invalid,
     18 => Exhausted,
     19 => ReviewChanged { end },
+    20 => TokenRefused,
+    21 => ChangePending,
+    22 => VotersChanged { voters },
+    23 => NotReady { node },
+    24 => StaleReport { seq },
 });
 
 /// The result of applying one command.
@@ -828,6 +1021,8 @@ pub struct RegistryView {
     pub nodes: Arc<BTreeMap<NodeId, NodeView>>,
     /// Active client keys and what each may do.
     pub keys: Arc<BTreeMap<ClientKey, Permissions>>,
+    /// The join tokens that still admit.
+    pub tokens: Arc<BTreeMap<TokenId, TokenView>>,
     /// Every shard, indexed by [`ShardId`].
     pub shards: Vec<Arc<ShardView>>,
 }
@@ -873,6 +1068,43 @@ pub struct ClusterView {
     pub settings: Settings,
     /// The consensus members that currently vote.
     pub voters: Vec<ReplicaId>,
+    /// A change of the voters that is recorded and not yet in effect.
+    pub change: Option<VoterChange>,
+}
+
+/// A recorded change of the voters on its way into effect.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoterChange {
+    /// The slot that recorded it.
+    pub requested: Slot,
+    /// The voters once it is in effect.
+    pub voters: Vec<ReplicaId>,
+    /// The slot at which it takes effect, once consensus has fixed one.
+    pub effective: Option<Slot>,
+}
+
+/// A join token as the registry holds it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenView {
+    /// The hash of its secret, as [`Command::TokenCreate`] defines it.
+    pub secret_sha256: [u8; 32],
+    /// The registry time at which it stops admitting.
+    pub expires_ms: u64,
+    /// How many more nodes it admits.
+    pub uses_left: u32,
+    /// The roles a node may ask for with it.
+    pub roles: Roles,
+}
+
+/// One voter's standing report that a node is silent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Suspicion {
+    /// The boot of the voter that reported.
+    pub reporter: Incarnation,
+    /// The sequence of the report.
+    pub seq: u64,
+    /// The paths that failed.
+    pub failed: Paths,
 }
 
 /// One node as the registry sees it.
@@ -896,6 +1128,11 @@ pub struct NodeView {
     pub up: bool,
     /// The slot of its current boot, or `None` before its first.
     pub boot: Option<Slot>,
+    /// Whether its current boot reported its own shutdown. Such a node
+    /// stays down until it boots again, whatever voters report.
+    pub stopped: bool,
+    /// The standing reports about its current boot, by reporting node.
+    pub suspected_by: BTreeMap<NodeId, Suspicion>,
 }
 
 /// One shard as the registry sees it.
@@ -1176,6 +1413,24 @@ pub enum RegistryEvent {
         /// Why.
         reason: SubmitError,
     },
+    /// Whether this node's voter is now the one that should propose what
+    /// one voter proposes for all: ticks and the work of a coordinator
+    /// that leads. A node that is no voter never leads.
+    Leads(bool),
+    /// The handle needs to know who answers at `url` before it lets a
+    /// boot of `node` through: a live original refuses the boot. The
+    /// consumer opens a new connection there and answers with
+    /// [`RegistryClient::probed`].
+    ProbeNode {
+        /// Names the question.
+        probe: u64,
+        /// The node whose boot is asked for.
+        node: NodeId,
+        /// Its registered URL.
+        url: String,
+        /// Its pinned key.
+        key: NodeKey,
+    },
     /// The handle stopped serving for good.
     Halted(HaltReason),
 }
@@ -1210,6 +1465,13 @@ pub trait RegistryClient {
 
     /// The next event, or `None` when there is none yet.
     fn poll(&mut self) -> Option<RegistryEvent>;
+
+    /// Answers [`RegistryEvent::ProbeNode`]: who answered under the
+    /// node's key, or `None` when nobody did or another key answered. A
+    /// handle that never asks has nothing to do here.
+    fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
+        let _ = (probe, answer);
+    }
 }
 
 #[cfg(test)]
@@ -1376,7 +1638,47 @@ mod tests {
                 accept_loss: true,
                 reason: "disk destroyed".to_owned(),
             },
+            Command::TokenCreate {
+                by: ClientKey([0x44; 32]),
+                token: TokenId([0x77; 16]),
+                secret_sha256: [0x88; 32],
+                ttl_ms: 3_600_000,
+                uses: 2,
+                roles: Roles::ALL,
+            },
+            Command::Admit {
+                token: TokenId([0x77; 16]),
+                key: NodeKey([0x99; 32]),
+                url: "wss://n2.example.com".to_owned(),
+                zone: Some("b".to_owned()),
+                roles: Roles::STORAGE,
+                weight: 1,
+            },
+            Command::Suspect {
+                target: incarnation(2, 6),
+                seq: 3,
+                failed: Paths::HEARTBEAT.union(Paths::PROBE),
+            },
+            Command::Unsuspect {
+                target: incarnation(2, 6),
+                seq: 4,
+            },
+            Command::Promote {
+                by: ClientKey([0x44; 32]),
+                expect: vec![ReplicaId(1)],
+                nodes: vec![NodeId(2), NodeId(3)],
+            },
         ]
+    }
+
+    #[test]
+    fn only_an_admin_command_names_its_author() {
+        let authors: Vec<bool> = commands()
+            .iter()
+            .map(|command| command.admin_key().is_some())
+            .collect();
+        let expected: Vec<bool> = (0..17).map(|tag| matches!(tag, 11 | 12 | 16)).collect();
+        assert_eq!(authors, expected);
     }
 
     #[test]
@@ -1444,18 +1746,23 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[12]),
+            Command::from_slice(&[17]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 12
+                tag: 17
             })
         );
     }
 
     #[test]
     fn a_proposal_carries_its_proposer_and_commands_in_order() {
+        let id = ProposalId {
+            process: [0x55; 16],
+            seq: 2,
+        };
         let proposal = Proposal {
             version: 1,
+            id,
             from: Some(incarnation(1, 5)),
             commands: commands(),
         };
@@ -1464,14 +1771,19 @@ mod tests {
 
         let first_boot = Proposal {
             version: 3,
+            id,
             from: None,
             commands: vec![Command::Tick {
                 base_seq: 0,
                 delta_ms: 1,
             }],
         };
-        // Version first, no proposer, one command, tag 1, two u64 fields.
-        let mut expected = vec![3, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        // Version first, then the submission, no proposer, one command,
+        // tag 1, two u64 fields.
+        let mut expected = vec![3, 0, 0, 0];
+        expected.extend_from_slice(&[0x55; 16]);
+        expected.extend_from_slice(&2_u64.to_le_bytes());
+        expected.extend_from_slice(&[0, 1, 0, 0, 0, 1]);
         expected.extend_from_slice(&0_u64.to_le_bytes());
         expected.extend_from_slice(&1_u64.to_le_bytes());
         assert_eq!(first_boot.to_bytes(), expected);
@@ -1539,6 +1851,16 @@ mod tests {
                 version: 1,
                 losses: vec![LossRange::bounded(range)],
             },
+            Applied::TokenCreate,
+            Applied::Admit {
+                node: NodeId(2),
+                replica: ReplicaId(2),
+            },
+            Applied::Suspect { up: false },
+            Applied::Unsuspect { up: true },
+            Applied::Promote {
+                voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            },
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -1580,6 +1902,13 @@ mod tests {
             Rejected::Invalid,
             Rejected::Exhausted,
             Rejected::ReviewChanged { end: offset(30) },
+            Rejected::TokenRefused,
+            Rejected::ChangePending,
+            Rejected::VotersChanged {
+                voters: vec![ReplicaId(1)],
+            },
+            Rejected::NotReady { node: NodeId(3) },
+            Rejected::StaleReport { seq: 9 },
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -1669,9 +1998,11 @@ mod tests {
                 max_dedup_window_ms: 120_000,
                 settings: Settings::default(),
                 voters: vec![ReplicaId(1)],
+                change: None,
             }),
             nodes: Arc::new(BTreeMap::new()),
             keys: Arc::new(BTreeMap::from([(admin, Permissions::ALL)])),
+            tokens: Arc::new(BTreeMap::new()),
             shards: vec![Arc::new(shard)],
         };
         assert_eq!(view.active_generation(), Some(generation()));

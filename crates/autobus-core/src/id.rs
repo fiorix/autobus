@@ -292,6 +292,61 @@ byte_id! {
     ClientKey(32)
 }
 
+byte_id! {
+    /// Names a join token. It is public: the registry holds it beside the
+    /// hash of the token's secret.
+    TokenId(16)
+}
+
+/// A join token as an admin hands it to a new node: the cluster it is
+/// for, the token's name and its secret.
+///
+/// The text form is the three values in lowercase hexadecimal, joined by
+/// dots. Only the hash of the secret ever enters the registry.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct JoinToken {
+    /// The cluster the token admits to.
+    pub cluster: ClusterId,
+    /// The token's name.
+    pub token: TokenId,
+    /// The secret, 32 random bytes.
+    pub secret: [u8; 32],
+}
+
+impl fmt::Display for JoinToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.", self.cluster, self.token)?;
+        write_lower_hex(&self.secret, f)
+    }
+}
+
+// The secret stays out of logs and panic messages.
+impl fmt::Debug for JoinToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JoinToken({}.{}.<secret>)", self.cluster, self.token)
+    }
+}
+
+impl FromStr for JoinToken {
+    type Err = ParseIdError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const ERROR: ParseIdError =
+            ParseIdError("a join token is <cluster id>.<token id>.<secret> in lowercase hex");
+        let mut parts = text.split('.');
+        let (Some(cluster), Some(token), Some(secret), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(ERROR);
+        };
+        Ok(Self {
+            cluster: ClusterId(parse_lower_hex(cluster).ok_or(ERROR)?),
+            token: TokenId(parse_lower_hex(token).ok_or(ERROR)?),
+            secret: parse_lower_hex(secret).ok_or(ERROR)?,
+        })
+    }
+}
+
 macro_rules! bit_set {
     (
         $(#[$doc:meta])* $name:ident: $what:literal {
@@ -368,6 +423,19 @@ bit_set! {
         STORAGE = 1,
         /// Sequence shard epochs.
         SEQUENCER = 2,
+    }
+}
+
+bit_set! {
+    /// The ways a voter and a node reach each other. A report of a silent
+    /// node names the ones that failed.
+    Paths: "paths" {
+        /// The link the node dialed, which carries its heartbeats.
+        HEARTBEAT = 1,
+        /// The link the voter dialed, which carries its probes.
+        PROBE = 2,
+        /// A new connection with a new handshake.
+        FRESH_DIAL = 4,
     }
 }
 
@@ -476,6 +544,46 @@ impl FromStr for Incarnation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_token_is_three_hex_values_and_hides_its_secret() {
+        let token = JoinToken {
+            cluster: ClusterId([0x22; 16]),
+            token: TokenId([0x77; 16]),
+            secret: [0xcd; 32],
+        };
+        let text = token.to_string();
+        assert_eq!(
+            text,
+            format!(
+                "{}.{}.{}",
+                "22".repeat(16),
+                "77".repeat(16),
+                "cd".repeat(32)
+            )
+        );
+        assert_eq!(text.parse(), Ok(token));
+        assert!(!format!("{token:?}").contains("cdcd"));
+        for bad in [
+            "",
+            "22.77.cd",
+            &text[..text.len() - 2],
+            &format!("{text}.00"),
+            &text.to_uppercase(),
+            &text.replace('.', ":"),
+        ] {
+            assert!(bad.parse::<JoinToken>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn liveness_paths_are_a_closed_set() {
+        let both = Paths::HEARTBEAT.union(Paths::PROBE);
+        assert!(both.contains(Paths::PROBE) && !both.contains(Paths::FRESH_DIAL));
+        assert_eq!(Paths::from_slice(&both.to_bytes()), Ok(both));
+        assert_eq!(Paths::ALL.bits(), 7);
+        assert!(Paths::from_slice(&[8]).is_err());
+    }
 
     const GENERATION: &str = "7d91aa3f8e6d4920b65a741ac5500cef";
 

@@ -11,6 +11,7 @@ pub mod codec;
 pub mod hash;
 pub mod id;
 pub mod ingress;
+pub mod peer;
 pub mod position;
 pub mod queue;
 pub mod range;

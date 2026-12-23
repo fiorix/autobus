@@ -319,6 +319,34 @@ impl<T: Decode> Decode for Option<T> {
     }
 }
 
+impl<T: Encode, E: Encode> Encode for Result<T, E> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Ok(value) => {
+                out.push(0);
+                value.encode(out);
+            }
+            Err(error) => {
+                out.push(1);
+                error.encode(out);
+            }
+        }
+    }
+}
+
+impl<T: Decode, E: Decode> Decode for Result<T, E> {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match reader.u8()? {
+            0 => Ok(Ok(T::decode(reader)?)),
+            1 => Ok(Err(E::decode(reader)?)),
+            tag => Err(DecodeError::InvalidTag {
+                type_name: "Result",
+                tag,
+            }),
+        }
+    }
+}
+
 impl<T: Encode> Encode for [T] {
     fn encode(&self, out: &mut Vec<u8>) {
         encode_count(self.len(), out);
@@ -597,6 +625,15 @@ mod tests {
         assert_eq!(bool::from_slice(&[2]), Err(DecodeError::InvalidBool(2)));
         round_trip(Some(7u8), &[1, 7]);
         round_trip(None::<u8>, &[0]);
+        round_trip(Ok::<u8, bool>(7), &[0, 7]);
+        round_trip(Err::<u8, bool>(true), &[1, 1]);
+        assert_eq!(
+            <Result<u8, bool>>::from_slice(&[2, 0]),
+            Err(DecodeError::InvalidTag {
+                type_name: "Result",
+                tag: 2
+            })
+        );
         assert_eq!(
             Option::<u8>::from_slice(&[2, 7]),
             Err(DecodeError::InvalidTag {

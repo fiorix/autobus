@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -14,6 +15,8 @@ use crate::id::{ClientKey, ClusterId, Epoch, GenerationId, Permissions, ShardId}
 use crate::position::{Cursor, Position, stream_name};
 use crate::queue::QueueName;
 use crate::record::Record;
+use crate::registry::{Command, Outcome, RegistryView};
+use crate::{codec_enum, codec_struct};
 
 /// The longest message ID a publish may carry, in bytes.
 pub const MAX_MSG_ID_BYTES: usize = 255;
@@ -36,6 +39,15 @@ pub struct Publish {
     pub min_dedup_ms: Option<u64>,
 }
 
+codec_struct!(Publish {
+    queue,
+    msg_id,
+    headers,
+    payload,
+    expected_generation,
+    min_dedup_ms
+});
+
 /// A successful publish: where the record sits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublishAck {
@@ -47,6 +59,12 @@ pub struct PublishAck {
     /// position is that of the original.
     pub duplicate: bool,
 }
+
+codec_struct!(PublishAck {
+    shard,
+    position,
+    duplicate
+});
 
 impl PublishAck {
     /// The stream name that scopes [`seq`](Self::seq).
@@ -79,6 +97,14 @@ pub enum InvalidPublish {
     /// The publish carries a condition this cluster does not support.
     UnsupportedCondition,
 }
+
+codec_enum!(InvalidPublish {
+    0 => Subject,
+    1 => TooLarge,
+    2 => Headers,
+    3 => MsgId,
+    4 => UnsupportedCondition,
+});
 
 /// Why a publish did not produce an acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +144,18 @@ pub enum PublishError {
     /// conditions, inside the deduplication window, is safe.
     UnknownOutcome,
 }
+
+codec_enum!(PublishError {
+    0 => Invalid(reason),
+    1 => GenerationChanged { active },
+    2 => DedupWindowTooShort { effective_ms },
+    3 => ShardUnavailable,
+    4 => RecoveryInProgress,
+    5 => IdNotReady,
+    6 => WriteCapReached,
+    7 => CapacityExhausted,
+    8 => UnknownOutcome,
+});
 
 impl PublishError {
     /// Whether nothing was appended and the same publish may succeed if
@@ -430,7 +468,59 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         request: ReadRequest,
     ) -> impl Future<Output = Result<ReadBatch, ReadError>> + Send;
+
+    /// The applied registry state, for the questions an operator asks.
+    /// The node first proves that it has applied everything decided
+    /// before the call, so an answer never predates a command the same
+    /// client saw succeed. A backend without a registry is not ready.
+    fn registry(&self) -> impl Future<Output = Result<Arc<RegistryView>, NotReady>> + Send {
+        async { Err(NotReady) }
+    }
+
+    /// Proposes one command an admin issues and waits for what the
+    /// registry made of it. `caller` is the key the client authenticated
+    /// with. The node refuses a command that names no author or another
+    /// one ([`Command::admin_key`]); the registry checks the key's
+    /// permission again when it applies the command.
+    fn admin(
+        &self,
+        caller: ClientKey,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
+        let _ = (caller, command);
+        async { Err(AdminError::NotReady) }
+    }
 }
+
+/// Why an admin command has no outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdminError {
+    /// The node cannot reach the registry now. Nothing was proposed.
+    NotReady,
+    /// The command is not one a client may issue, or it names another
+    /// author than the caller. Nothing was proposed.
+    NotAdmin,
+    /// The command is larger than one registry entry. Nothing was
+    /// proposed.
+    TooLarge,
+    /// The command was proposed and its outcome never arrived. It may
+    /// have applied. Every admin command is safe to repeat: the registry
+    /// rejects what no longer holds.
+    UnknownOutcome,
+}
+
+impl fmt::Display for AdminError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotReady => "node is not ready",
+            Self::NotAdmin => "not an admin command of this client",
+            Self::TooLarge => "command exceeds one registry entry",
+            Self::UnknownOutcome => "outcome unknown",
+        })
+    }
+}
+
+impl std::error::Error for AdminError {}
 
 #[cfg(test)]
 mod tests {
