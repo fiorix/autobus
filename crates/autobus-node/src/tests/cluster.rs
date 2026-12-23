@@ -473,6 +473,38 @@ impl Cluster {
         self.acked(node, token).expect("an outcome")
     }
 
+    // What `node` serves of a queue: each record's position with its
+    // payload, and each gap.
+    fn read_whole(&mut self, node: u64, name: &str) -> Vec<(String, String)> {
+        self.core(node).read(
+            1,
+            ReadRequest {
+                queue: QueueName::new(name).expect("valid"),
+                start: ReadStart::Oldest,
+                max_items: 100_000,
+                max_bytes: 1 << 30,
+                wait_ms: 0,
+            },
+        );
+        self.settle();
+        let mut reads = self.core(node).take_reads();
+        let (_, result) = reads.pop().expect("a batch");
+        let batch = result.expect("readable");
+        delivered(&batch)
+            .into_iter()
+            .zip(&batch.items)
+            .map(|(place, item)| {
+                let payload = match item {
+                    autobus_core::ingress::ReadItem::Record(record) => {
+                        String::from_utf8_lossy(record.payload()).into_owned()
+                    }
+                    autobus_core::ingress::ReadItem::Gap(_) => String::new(),
+                };
+                (place, payload)
+            })
+            .collect()
+    }
+
     fn read(&mut self, node: u64, name: &str) -> Vec<String> {
         self.core(node).read(
             1,
@@ -1500,29 +1532,92 @@ fn run_schedule(seed: u64) -> Covered {
             "seed {seed}: publish {token} never got an outcome"
         );
     }
-    // Every node serves the same queue.
-    let reads: Vec<Vec<String>> = (1..=3).map(|node| cluster.read(node, "orders")).collect();
+    // At rest every node runs, and the shard takes a publish and serves
+    // it: whatever recovery was owed is done.
+    for node in 1..=3 {
+        assert_eq!(cluster.core(node).status(), Status::Running, "seed {seed}");
+    }
+    let last = cluster.submit(1, "orders", None);
+    seen.insert(last, Seen::Waiting(1));
+    cluster.settle();
+    // And a moment for its commit to reach the members that serve it.
+    cluster.pass(100);
+    cluster.collect(&mut seen);
+    assert!(
+        matches!(seen.get(&last), Some(Seen::Acked(_, _, false))),
+        "seed {seed}: at rest a publish ends as {:?}",
+        seen.get(&last)
+    );
+    // Every node serves the same queue, record for record.
+    let reads: Vec<Vec<(String, String)>> = (1..=3)
+        .map(|node| cluster.read_whole(node, "orders"))
+        .collect();
     assert_eq!(reads[0], reads[1], "seed {seed}");
     assert_eq!(reads[0], reads[2], "seed {seed}");
     let read = &reads[0];
-    // Two publishes never share a position, and what was acknowledged is
-    // served, or lies where a gap says something was lost.
+    // Nothing is served twice, and positions only go up.
+    let places: Vec<&String> = read
+        .iter()
+        .map(|(place, _)| place)
+        .filter(|place| !place.starts_with("gap"))
+        .collect();
+    let order = |place: &str| -> (u32, u64) {
+        let (epoch, offset) = place.split_once(':').expect("epoch:offset");
+        (
+            epoch.parse().expect("an epoch"),
+            offset.parse().expect("an offset"),
+        )
+    };
+    assert!(
+        places
+            .windows(2)
+            .all(|pair| order(pair[0]) < order(pair[1])),
+        "seed {seed}: {places:?}"
+    );
+    // Two publishes never share a position. What was acknowledged is
+    // served with the payload its publisher sent, or lies in an epoch
+    // where a gap says something was lost.
     let mut positions = BTreeSet::new();
-    let lost = read.iter().any(|item| item.starts_with("gap"));
     for (token, outcome) in &seen {
         let Seen::Acked(epoch, offset, duplicate) = outcome else {
             continue;
         };
+        let place = format!("{epoch}:{offset}");
         if !duplicate {
             assert!(
                 positions.insert((*epoch, *offset)),
-                "seed {seed}: publish {token} shares {epoch}:{offset}"
+                "seed {seed}: publish {token} shares {place}"
             );
         }
-        assert!(
-            lost || read.contains(&format!("{epoch}:{offset}")),
-            "seed {seed}: publish {token} was acknowledged at {epoch}:{offset} and is not served: {read:?}"
-        );
+        match read.iter().find(|(served, _)| *served == place) {
+            Some((_, payload)) if !duplicate => assert_eq!(
+                payload,
+                &format!("payload-{token}"),
+                "seed {seed}: {place} holds another publish's payload"
+            ),
+            Some(_) => {}
+            None => {
+                let lost_there = read
+                    .iter()
+                    .any(|(served, _)| served.starts_with(&format!("gap>{epoch}:")));
+                assert!(
+                    lost_there,
+                    "seed {seed}: publish {token} was acknowledged at {place} and is neither served nor in an epoch with a loss: {read:?}"
+                );
+            }
+        }
+    }
+    // A publish that was refused outright left nothing behind.
+    for (token, outcome) in &seen {
+        if let Seen::Refused(error) = outcome
+            && *error != PublishError::UnknownOutcome
+        {
+            let payload = format!("payload-{token}");
+            assert!(
+                !read.iter().any(|(_, served)| *served == payload),
+                "seed {seed}: publish {token} was refused with {error:?} and is served"
+            );
+        }
     }
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
@@ -1551,7 +1646,10 @@ fn run_schedule(seed: u64) -> Covered {
         .iter()
         .filter(|name| **name == "Decided")
         .count() as u64;
-    covered.gaps = read.iter().filter(|item| item.starts_with("gap")).count() as u64;
+    covered.gaps = read
+        .iter()
+        .filter(|(place, _)| place.starts_with("gap"))
+        .count() as u64;
     covered
 }
 
