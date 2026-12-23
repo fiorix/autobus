@@ -187,10 +187,11 @@ impl Desk {
             return refused(JoinRefusal::Retry);
         };
         // The registry admits a new key only against a token that holds
-        // this hash, so the admission cannot spend a token that was made
-        // later under the same name.
+        // this hash and this expiry, so the admission cannot spend a
+        // token that was made later under the same name, also not one
+        // with the same secret.
         let hash = token_hash(self.cluster, request.token, &request.secret);
-        match view.nodes.values().find(|node| node.key == key) {
+        let expires_ms = match view.nodes.values().find(|node| node.key == key) {
             // The key is pinned already. One that never booted is a join
             // that was interrupted: it gets its identity again, with no
             // token and no further use. One that booted has its registry
@@ -205,14 +206,15 @@ impl Desk {
                 if let Some(pinned) = differs(known, &request) {
                     return refused(pinned);
                 }
+                // A known key gets its first answer whatever token the
+                // command names.
+                0
             }
-            None => {
-                let held = view.tokens.get(&request.token);
-                if held.is_none_or(|token| token.secret_sha256 != hash) {
-                    return refused(JoinRefusal::Token);
-                }
-            }
-        }
+            None => match view.tokens.get(&request.token) {
+                Some(token) if token.secret_sha256 == hash => token.expires_ms,
+                _ => return refused(JoinRefusal::Token),
+            },
+        };
         // The newcomer has to answer at the address it wants to be known
         // by, under the key it joins with.
         let reached = self
@@ -224,7 +226,8 @@ impl Desk {
             return refused(JoinRefusal::NotReachable { url: request.url });
         }
         let described = request.clone();
-        let (node, replica) = match self.handle.admit(key, request, hash, WEIGHT).await {
+        let admitted = self.handle.admit(key, request, hash, expires_ms, WEIGHT);
+        let (node, replica) = match admitted.await {
             Ok(Ok(Applied::Admit { node, replica })) => (node, replica),
             Ok(Err(Rejected::TokenRefused)) => return refused(JoinRefusal::Token),
             // Refused for another reason, not proposed, or nobody knows:

@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles, TokenId,
+    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles, Slot,
+    TokenId,
 };
 use autobus_core::ingress::{
     AdminError, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -28,12 +29,13 @@ use autobus_core::store::{
     StoreOp, StoreReply, Ticket,
 };
 use autobus_core::time::MonoTime;
+use autobus_core::wire::Digest;
 use autobus_registry::{Registry, SCHEMA_VERSION};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 
-use crate::{Clock, Config, Core, ReadId, Status};
+use crate::{Alert, Clock, Config, Core, ReadId, Status};
 
 mod cluster;
 
@@ -90,6 +92,9 @@ struct Durable {
     answer_next: Option<Answer>,
     // The registry halts instead of applying anything further.
     halt: bool,
+    // The registry says that another node's state differs from this
+    // one's, and goes on.
+    differs: Option<(NodeId, Digest, Digest)>,
     // Proposals of somebody else, which the handle only sees applied.
     foreign: VecDeque<Vec<Command>>,
     // How many barriers were asked for.
@@ -181,6 +186,9 @@ impl RegistryClient for Handle {
             self.durable.borrow_mut().halt = false;
             self.pending.clear();
             return Some(RegistryEvent::Halted(HaltReason::Storage));
+        }
+        if let Some((node, own, theirs)) = self.durable.borrow_mut().differs.take() {
+            return Some(RegistryEvent::DigestDiffers { node, own, theirs });
         }
         loop {
             let Some(commands) = self.durable.borrow_mut().foreign.pop_front() else {
@@ -673,6 +681,32 @@ fn delivered(batch: &ReadBatch) -> Vec<String> {
 
 fn queue(name: &str) -> QueueName {
     QueueName::new(name).expect("valid")
+}
+
+#[test]
+fn a_registry_state_that_differs_from_another_nodes_is_an_alert_and_no_stop() {
+    let mut machine = Machine::init();
+    assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
+    let digest = |sha256| Digest {
+        generation: GENERATION,
+        through: Slot(7),
+        schema: SCHEMA_VERSION,
+        sha256,
+    };
+    let (own, theirs) = (digest([1; 32]), digest([2; 32]));
+    machine.durable.borrow_mut().differs = Some((NodeId(2), own, theirs));
+    machine.poll();
+    // Whoever runs the node is told, once, with both digests.
+    let expected = Alert::DigestDiffers {
+        node: NodeId(2),
+        own,
+        theirs,
+    };
+    assert_eq!(machine.core().take_alerts(), [expected]);
+    assert!(machine.core().take_alerts().is_empty());
+    // The node goes on: too few voters are against it.
+    assert_eq!(machine.core().status(), Status::Running);
+    assert_eq!(machine.publish(2, "orders", None), Ok((1, 2, false)));
 }
 
 #[test]

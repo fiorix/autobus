@@ -38,7 +38,7 @@ use autobus_shard::sequencer::Limits;
 use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
 
-use crate::core::{Config, Core, Status};
+use crate::core::{Alert, Config, Core, Status};
 use crate::host::{Host, SystemClock, Wakeup};
 use crate::peers::{self, Wire};
 
@@ -1261,6 +1261,9 @@ pub async fn run(
                 if was_ready != ready {
                     let _ = ready_notices.try_send(Notice::Ready(ready));
                 }
+                for alert in handle.take_alerts() {
+                    let _ = ready_notices.try_send(Notice::StateDiffers(alert));
+                }
                 was_ready = ready;
             }
         }
@@ -1428,6 +1431,10 @@ pub enum Notice {
         /// Whether it came up.
         up: bool,
     },
+    /// The registry state of another node differs from this node's at
+    /// the same slot, and this node was not stopped for it. One of the
+    /// two is wrong, and nothing in the cluster can tell which.
+    StateDiffers(Alert),
     /// The node began to admit clients, or stopped: it can no longer
     /// show that it is in contact with a majority of the voters, is
     /// full, or is on its way down.

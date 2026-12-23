@@ -543,9 +543,7 @@ impl State {
         ensure(are_nodes(&self.cluster.voters), "voters")?;
         ensure(
             self.cluster.change.as_ref().is_none_or(|change| {
-                are_nodes(&change.voters)
-                    && change.requested <= applied
-                    && change.effective.is_none_or(|from| from > applied)
+                are_nodes(&change.voters) && change.is_valid(&self.cluster.voters, applied)
             }),
             "change of the voters",
         )?;

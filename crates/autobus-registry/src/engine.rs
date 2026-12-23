@@ -9,7 +9,7 @@ use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, Genesis, HaltReason, NodeState, Proposal, ProposalId,
-    RegistryEvent, Rejected, RequestId, SubmitError, VoterChange,
+    RegistryEvent, Rejected, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
@@ -283,6 +283,8 @@ pub(crate) struct Engine<F> {
     driving: Option<quepaxa::ProposalId>,
     /// When it may try again, if it could not.
     drive_from: MonoTime,
+    /// The slot that recorded a change which consensus can never accept.
+    impossible: Option<Slot>,
     #[cfg(test)]
     trail: Trail,
 }
@@ -310,7 +312,7 @@ impl<F: Files> Engine<F> {
         }
         let log = Log::create(files)?;
         let follow = bootstrap.settings.follow_interval_ms;
-        let mut engine = Self::start(seat, Registry::new(), log, follow)?;
+        let mut engine = Self::start(seat, Registry::new(), log, follow).map_err(group)?;
         engine
             .found(proposal.to_bytes().into())
             .map_err(Failure::refuses)?;
@@ -376,7 +378,8 @@ impl<F: Files> Engine<F> {
         }
         let log = Log::create(files)?;
         let follow = follow_interval(&registry);
-        let mut engine = Self::start(seat, registry, log, follow)?;
+        let mut engine = Self::start(seat, registry, log, follow)
+            .map_err(|_| OpenError::Unfit("no consensus group can begin like this"))?;
         let core = snapshot.core.clone();
         engine.replacement = Some(snapshot);
         engine
@@ -418,22 +421,17 @@ impl<F: Files> Engine<F> {
         // What it promised to others or was granted by them would be
         // forgotten here.
         ensure(node.boot.is_none(), "the node has run before")?;
-        let next = self.registry.next_slot();
-        let change = cluster.change.as_ref();
-        let is_due = |change: &&VoterChange| change.effective.is_some_and(|from| from <= next);
-        let voters = change
-            .filter(is_due)
-            .map_or(&cluster.voters, |change| &change.voters);
-        let elected = change.is_some_and(|change| change.voters.contains(&admitted.replica));
+        let elected = cluster
+            .change
+            .iter()
+            .flat_map(|change| &change.voters)
+            .chain(&cluster.voters)
+            .any(|voter| *voter == admitted.replica);
+        ensure(!elected, "the node votes")?;
+        // Whoever decides the next slot is all that both parts tell. If they
+        // differ in a change to come, this halts when that begins.
         ensure(
-            !elected && !voters.contains(&admitted.replica),
-            "the node votes",
-        )?;
-        // Whoever decides the next slot is all that both parts tell.
-        let expected: BTreeSet<_> = voters.iter().map(|voter| member(*voter)).collect();
-        let members: BTreeSet<_> = self.replica.members().iter().map(|m| m.id).collect();
-        ensure(
-            members == expected,
+            self.agrees_on_voters(),
             "the consensus state is of another registry",
         )
     }
@@ -495,9 +493,9 @@ impl<F: Files> Engine<F> {
     }
 
     /// An engine whose replica has never run before.
-    fn start(seat: Seat, registry: Registry, log: Log<F>, follow: u64) -> Result<Self, OpenError> {
+    fn start(seat: Seat, registry: Registry, log: Log<F>, follow: u64) -> Result<Self, Error> {
         let config = config(&seat.genesis, seat.replica, seat.seed, follow);
-        let replica = Replica::bootstrap(config, timestamp(MonoTime::ZERO)).map_err(group)?;
+        let replica = Replica::bootstrap(config, timestamp(MonoTime::ZERO))?;
         Ok(Self::new(seat, replica, registry, log))
     }
 
@@ -534,9 +532,16 @@ impl<F: Files> Engine<F> {
             elected: None,
             driving: None,
             drive_from: MonoTime::ZERO,
+            impossible: None,
             #[cfg(test)]
             trail: seat.trail,
         }
+    }
+
+    /// Changes the state behind the back of the log.
+    #[cfg(test)]
+    pub fn edit(&mut self, change: impl FnOnce(&mut crate::state::State)) {
+        self.registry.edit(change);
     }
 
     pub fn registry(&self) -> &Registry {
@@ -863,6 +868,28 @@ impl<F: Files> Engine<F> {
         }
     }
 
+    /// Whether the registry has applied everything that is decided as far as
+    /// this replica knows. Consensus can be far ahead while the content of a
+    /// slot is missing.
+    fn is_level(&self) -> bool {
+        self.replica.commit_index() == self.registry.next_slot().0
+    }
+
+    /// Whether the registry and consensus name the same voters for the next
+    /// slot. That tells something only while they are level.
+    fn agrees_on_voters(&self) -> bool {
+        let Some(view) = self.registry.view() else {
+            return false;
+        };
+        let next = self.registry.next_slot();
+        let change = view.cluster.change.as_ref();
+        let due = change.filter(|change| change.effective.is_some_and(|from| from <= next));
+        let voters = due.map_or(&view.cluster.voters, |change| &change.voters);
+        let known: BTreeSet<_> = voters.iter().map(|voter| member(*voter)).collect();
+        let members = self.replica.members();
+        known == members.iter().map(|member| member.id).collect()
+    }
+
     /// Whether this replica makes a majority without any other.
     fn is_alone(&self) -> bool {
         let members = self.replica.members();
@@ -886,9 +913,11 @@ impl<F: Files> Engine<F> {
     fn advance(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
         loop {
             self.carry_out_all(events)?;
-            if self.replica.is_fenced() {
-                // Nobody reported a failed write to it, so it cannot decode
-                // what was decided.
+            // Nobody reported a failed write to it, so a fenced replica
+            // cannot decode what was decided. And with other voters than
+            // consensus has, the registry is not what the log led to.
+            let differs = self.is_level() && !self.agrees_on_voters();
+            if self.replica.is_fenced() || differs {
                 let slot = self.registry.next_slot();
                 return Err(HaltReason::Corrupt { slot }.into());
             }

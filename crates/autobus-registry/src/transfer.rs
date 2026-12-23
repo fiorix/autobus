@@ -26,6 +26,11 @@ const KEPT: Duration = Duration::from_secs(30);
 
 /// A registry at one slot, as another node sent it, whole and checked
 /// against its hash.
+///
+/// Its two parts, the state and what consensus needs to go on, were captured
+/// together, and the hash covers both. Parts of two captures can agree on
+/// who decides the next slot and differ on a change of the voters to come.
+/// Whoever starts from such a pair halts when that change begins.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub(crate) through: Slot,

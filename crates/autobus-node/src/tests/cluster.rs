@@ -2622,7 +2622,9 @@ mod hosts {
                 roles: Roles::STORAGE,
             };
             assert!(matches!(
-                handle.admit(NodeKey([2; 32]), asks, [3; 32], 1).await,
+                handle
+                    .admit(NodeKey([2; 32]), asks, [3; 32], u64::MAX, 1)
+                    .await,
                 Ok(Ok(Applied::Admit { .. }))
             ));
             // A node that was told to stop answers neither.

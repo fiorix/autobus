@@ -80,7 +80,14 @@ pub struct Network {
     trail: Trail,
     #[cfg(test)]
     largest: usize,
+    #[cfg(test)]
+    sieve: Option<Sieve>,
 }
+
+/// Tells of a message, with its encoding and who is to get it, whether it
+/// gets lost.
+#[cfg(test)]
+type Sieve = Box<dyn FnMut(NodeId, Origin, &RegistryMessage, &[u8]) -> bool>;
 
 struct Host {
     replica: ReplicaId,
@@ -176,6 +183,8 @@ impl Network {
             trail: Trail::new(),
             #[cfg(test)]
             largest: 0,
+            #[cfg(test)]
+            sieve: None,
             genesis: group.genesis.clone(),
         };
         for (id, node) in state.nodes.iter() {
@@ -359,6 +368,15 @@ impl Network {
         self.cuts.insert((from, to));
     }
 
+    /// Loses every message for which `sieve` says so, until the next call.
+    #[cfg(test)]
+    pub(crate) fn lose_if(
+        &mut self,
+        sieve: impl FnMut(NodeId, Origin, &RegistryMessage, &[u8]) -> bool + 'static,
+    ) {
+        self.sieve = Some(Box::new(sieve));
+    }
+
     /// Ends every cut.
     pub fn heal(&mut self) {
         self.cuts.clear();
@@ -478,6 +496,12 @@ impl Network {
         if self.cuts.contains(&(origin.peer.node, to)) {
             return;
         }
+        #[cfg(test)]
+        if let Some(sieve) = &mut self.sieve
+            && sieve(to, origin, &message, &encoded)
+        {
+            return;
+        }
         let copies = match self.random.below(100) as u32 {
             roll if roll < self.weather.lost => 0,
             roll if roll < self.weather.lost + self.weather.repeated => 2,
@@ -567,6 +591,16 @@ impl Network {
     /// or read it back held the same in it and got to the same state.
     pub(crate) fn decided(&self) -> usize {
         self.trail.len()
+    }
+
+    /// How many slots hold `payload`.
+    pub(crate) fn times_decided(&self, payload: &[u8]) -> usize {
+        self.trail.times(payload)
+    }
+
+    /// Compares no process that starts from now on with the others.
+    pub(crate) fn compare_no_more(&mut self) {
+        self.trail = Trail::default();
     }
 
     /// Loses whatever `node` sent and nobody received yet.

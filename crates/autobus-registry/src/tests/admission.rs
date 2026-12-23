@@ -31,10 +31,16 @@ pub(super) fn token(expires_ms: u64, uses: u32, roles: Roles) -> Command {
     }
 }
 
+/// Asks for a node with `key`, with a token that expires at 5,000 ms.
 pub(super) fn admit(key: u8, roles: Roles) -> Command {
+    admit_until(5_000, key, roles)
+}
+
+pub(super) fn admit_until(expires_ms: u64, key: u8, roles: Roles) -> Command {
     Command::Admit {
         token: TOKEN,
         secret_sha256: hash(&SECRET),
+        expires_ms,
         key: NodeKey([key; 32]),
         url: format!("https://key-{key}.test"),
         zone: Some("z1".to_owned()),
@@ -181,37 +187,56 @@ fn a_token_admits_as_many_nodes_as_it_says_until_it_expires() {
     assert!(rig.view().tokens.is_empty());
     rig.run(token(10_000, 1, Roles::ALL)).expect("a new one");
     rig.elapse(4_999);
-    assert_eq!(rig.run(admit(4, Roles::ALL)), identity(4), "just in time");
+    assert_eq!(
+        rig.run(admit_until(10_000, 4, Roles::ALL)),
+        identity(4),
+        "just in time"
+    );
     rig.elapse(1);
-    assert_eq!(rig.run(admit(5, Roles::ALL)), refused, "expired");
+    assert_eq!(
+        rig.run(admit_until(10_000, 5, Roles::ALL)),
+        refused,
+        "expired"
+    );
 }
 
 #[test]
 fn an_admission_spends_only_the_token_that_was_checked() {
-    let mut rig = Rig::new(1, 1, 1);
-    rig.run(token(5_000, 1, Roles::ALL)).expect("created");
-    // Its seed checked the first token. It is on its way while that expires
-    // and another one takes the name.
-    let late = admit(2, Roles::ALL);
-    rig.elapse(5_000);
-    let (mut other, mut checked) = (token(9_000, 1, Roles::ALL), admit(3, Roles::ALL));
-    if let (
-        Command::TokenCreate { secret_sha256, .. },
-        Command::Admit {
-            secret_sha256: presented,
-            ..
-        },
-    ) = (&mut other, &mut checked)
-    {
-        *secret_sha256 = hash(&[0x5f; 32]);
-        *presented = *secret_sha256;
+    for secret in [[0x5f; 32], SECRET] {
+        let mut rig = Rig::new(1, 1, 1);
+        rig.run(token(5_000, 1, Roles::ALL)).expect("created");
+        // Its seed checked the first token. It is on its way while that
+        // expires and another one takes the name.
+        let late = admit(2, Roles::ALL);
+        let mut other_secret = late.clone();
+        if let Command::Admit { secret_sha256, .. } = &mut other_secret {
+            *secret_sha256 = hash(&[0x5f; 32]);
+        }
+        assert_eq!(rig.run(other_secret), Err(Rejected::TokenRefused));
+        rig.elapse(5_000);
+        let mut other = token(9_000, 1, Roles::ALL);
+        let mut checked = admit_until(9_000, 3, Roles::ALL);
+        if let (
+            Command::TokenCreate { secret_sha256, .. },
+            Command::Admit {
+                secret_sha256: presented,
+                ..
+            },
+        ) = (&mut other, &mut checked)
+        {
+            *secret_sha256 = hash(&secret);
+            *presented = *secret_sha256;
+        }
+        rig.run(other).expect("created");
+        let before = rig.state_bytes();
+        assert_eq!(rig.run(late.clone()), Err(Rejected::TokenRefused));
+        assert_eq!(rig.state_bytes(), before);
+        assert_eq!(rig.view().tokens[&TOKEN].uses_left, 1);
+        assert_eq!(rig.run(checked), identity(2));
+        assert_eq!(rig.run(late), Err(Rejected::TokenRefused));
+        // Whoever is in already gets its answer whatever was checked.
+        assert_eq!(rig.run(admit_until(1, 3, Roles::ALL)), identity(2));
     }
-    rig.run(other).expect("created");
-    let before = rig.state_bytes();
-    assert_eq!(rig.run(late.clone()), Err(Rejected::TokenRefused));
-    assert_eq!(rig.state_bytes(), before);
-    assert_eq!(rig.run(checked), identity(2));
-    assert_eq!(rig.run(late), Err(Rejected::TokenRefused));
 }
 
 #[test]
@@ -265,7 +290,7 @@ fn a_late_creation_admits_nobody_whoever_brings_it() {
     let created = network.submit(first, create.clone());
     assert_eq!(created, Ok(Applied::TokenCreate));
     network
-        .submit(first, admit(9, Roles::ALL))
+        .submit(first, admit_until(start + 3_000, 9, Roles::ALL))
         .expect("the only one");
     while network.view(first).time_ms < start + 3_000 {
         network.pass(LONG / 10);
@@ -280,7 +305,10 @@ fn a_late_creation_admits_nobody_whoever_brings_it() {
     network.catch_up(third);
     network.boot(third, 33);
     assert_eq!(network.submit(third, create), refused);
-    assert_eq!(network.submit(third, admit(8, Roles::ALL)), refused);
+    assert_eq!(
+        network.submit(third, admit_until(start + 3_000, 8, Roles::ALL)),
+        refused
+    );
     network.level();
     for node in [first, second, third] {
         assert!(network.view(node).tokens.is_empty());
@@ -382,7 +410,10 @@ fn an_admitted_node_takes_part_once_it_boots() {
     rig.boot(1);
     rig.run(token(60_000, 2, Roles::ALL)).expect("created");
     for (key, node) in [(2, 2), (3, 3)] {
-        assert_eq!(rig.run(admit(key, Roles::ALL)), identity(node));
+        assert_eq!(
+            rig.run(admit_until(60_000, key, Roles::ALL)),
+            identity(node)
+        );
         assert!(rig.view().shards.iter().all(|s| s.current.is_none()));
         rig.boot(u64::from(node));
     }
@@ -415,7 +446,7 @@ fn admitted_all(keys: &[u8]) -> (Memory, Vec<Snapshot>) {
     let mut engine = create(&memory, bootstrap(1, 2)).expect("created");
     let mut rig = Rig::cold(bootstrap(1, 2), Vec::new());
     let mut commands = vec![rig.boot_command(1), token(60_000, 9, Roles::ALL)];
-    commands.extend(keys.iter().map(|key| admit(*key, Roles::ALL)));
+    commands.extend(keys.iter().map(|key| admit_until(60_000, *key, Roles::ALL)));
     let mut snapshots = Vec::new();
     for (seq, command) in (1..).zip(commands) {
         let from = (seq > 1).then(|| rig.incarnation(1));
@@ -562,7 +593,10 @@ fn a_node_joins_only_as_itself() {
         joined.expect("either is in it");
     }
     type Edit = fn(&mut Admitted, &Admitted);
-    let edits: [(&str, Edit); 7] = [
+    let edits: [(&str, Edit); 8] = [
+        ("no consensus group", |own, _| {
+            own.genesis.voters.push(ReplicaId(1));
+        }),
         ("another replica", |own, other| own.replica = other.replica),
         ("another key", |own, other| own.node = other.node),
         ("another key", |own, other| own.key = other.key),
@@ -702,7 +736,7 @@ fn only_a_node_that_never_ran_can_join() {
 
 /// Admits a node with `key` through `seed` and starts it there.
 fn join(network: &mut Cluster, seed: NodeId, key: u8) -> NodeId {
-    let request = network.send(seed, admit(key, Roles::ALL));
+    let request = network.send(seed, admit_until(3_600_000, key, Roles::ALL));
     let answer = network.answer(seed, request);
     let Some(RegistryEvent::Completed { slot, outcomes, .. }) = answer else {
         panic!("{answer:?}");
@@ -770,7 +804,7 @@ fn a_read_that_nobody_answers_ends() {
         .submit(NodeId(1), token(60_000, 1, Roles::ALL))
         .expect("created");
     network
-        .submit(NodeId(1), admit(2, Roles::ALL))
+        .submit(NodeId(1), admit_until(60_000, 2, Roles::ALL))
         .expect("admitted");
     let (node, seed) = (NodeId(2), NodeId(1));
     network.cut(seed, node);

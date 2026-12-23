@@ -16,6 +16,7 @@ use crate::peer::PeerId;
 use crate::position::Position;
 use crate::range::{LossRange, OffsetRange};
 use crate::time::MonoTime;
+use crate::wire::Digest;
 use crate::{codec_enum, codec_struct};
 
 /// The largest `max_payload` a cluster can be created with. A record of
@@ -622,6 +623,11 @@ pub enum Command {
         /// never spends a token that was created later under the same
         /// name. The secret itself never enters the registry.
         secret_sha256: [u8; 32],
+        /// The expiry of the token the seed checked. A token made again
+        /// under the same name with the same secret has a later one, so
+        /// hash and expiry together name one creation, and an admission
+        /// that was held up never spends a later one.
+        expires_ms: u64,
         /// The node's public key.
         key: NodeKey,
         /// The URL the node advertises.
@@ -708,7 +714,7 @@ codec_enum!(Command {
         reason
     },
     12 => TokenCreate { by, token, secret_sha256, expires_ms, uses, roles },
-    13 => Admit { token, secret_sha256, key, url, zone, roles, weight },
+    13 => Admit { token, secret_sha256, expires_ms, key, url, zone, roles, weight },
     14 => Suspect { target, seq, failed },
     15 => Unsuspect { target, seq },
     16 => Promote { by, expect, nodes },
@@ -969,8 +975,9 @@ pub enum Rejected {
         end: Offset,
     },
     /// The token is unknown, expired or used up, it holds another secret
-    /// than the one the seed checked, or it does not allow the roles asked
-    /// for. Also the answer to a creation at or after its own expiry.
+    /// or another expiry than the one the seed checked, or it does not
+    /// allow the roles asked for. Also the answer to a creation at or
+    /// after its own expiry.
     TokenRefused,
     /// A change of the voters is recorded and not yet in effect. Changes
     /// never overlap.
@@ -1469,6 +1476,19 @@ pub enum RegistryEvent {
         /// Its pinned key.
         key: NodeKey,
     },
+    /// The state digest of `node` differs from the one of this node at
+    /// the same slot, and too few voters are against this node for it
+    /// to stop. One of the two holds a state the other does not: an
+    /// operator has to look at both. Comes once for each pair. The node
+    /// keeps serving.
+    DigestDiffers {
+        /// The other node.
+        node: NodeId,
+        /// What this node computed.
+        own: Digest,
+        /// What the other one reported, for the same slot.
+        theirs: Digest,
+    },
     /// The handle stopped serving for good.
     Halted(HaltReason),
 }
@@ -1687,6 +1707,7 @@ mod tests {
             Command::Admit {
                 token: TokenId([0x77; 16]),
                 secret_sha256: [0x88; 32],
+                expires_ms: 1_800_003_600_000,
                 key: NodeKey([0x99; 32]),
                 url: "wss://n2.example.com".to_owned(),
                 zone: Some("b".to_owned()),
