@@ -1000,7 +1000,12 @@ mod ext4 {
         let meta = data.join(FILE).metadata().unwrap();
         assert_eq!(meta.len(), 4096);
         assert!(meta.blocks() * 512 >= 8192);
-        s.set_pins(Slot(12), vec![member().key], vec![]).unwrap();
+        let pins = StoreOp::SetPins {
+            applied: Slot(12),
+            unresolved: vec![member().key],
+            capped: vec![],
+        };
+        assert_eq!(s.submit(pins, NOW), Ok(Started::Ready(StoreReply::Done)));
         let allocation = || {
             [FILE.to_string(), index::path(1)]
                 .iter()

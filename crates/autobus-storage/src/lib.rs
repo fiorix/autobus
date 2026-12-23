@@ -10,8 +10,9 @@
 //! and call `start` with those expected IDs and the event loop's waker.
 //! Apply the registry through the startup report's highest slot before
 //! serving. Submit BeginBoot and wait for its completion first.
-//! Supply the applied recovery state with [`Store::set_pins`] before
-//! serving capped writes and update it even when no appends arrive.
+//! Supply the applied recovery state with
+//! [`SetPins`](autobus_core::store::StoreOp::SetPins) before serving
+//! capped writes and update it even when no appends arrive.
 //! [`Store::pin_usage`] reports disk allocation and pending growth.
 //!
 //! Poll until empty after submissions and on wakeup. Call advance even

@@ -1065,6 +1065,14 @@ impl Store {
             }
             StoreOp::Read(op) => return self.read(op, t),
             StoreOp::Install(request) => return self.install(request, boot, t),
+            StoreOp::SetPins {
+                applied,
+                unresolved,
+                capped,
+            } => {
+                self.set_pins(applied, unresolved, capped)?;
+                return Ok(Started::Ready(StoreReply::Done));
+            }
             StoreOp::Drain => {
                 self.draining = true;
                 return Ok(Started::Ready(StoreReply::Done));
