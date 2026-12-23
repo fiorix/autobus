@@ -1,0 +1,249 @@
+# Autobus
+
+Autobus is a persistent, replicated, ordered message queue designed to ship as a single static binary. Clients connect over WebSocket using a NATS-compatible protocol, any node can accept publishes and reads, HTTPS reverse proxies own TLS, and consensus stays strictly off the data path.
+
+Status: frozen v8 design specification ([design.md](design.md)) and deterministic protocol simulator ([sim/README.md](sim/README.md)). The daemon implementation has not started yet.
+
+## Why Autobus
+
+- **One binary, every role:** `autobus` runs the node daemon, bootstraps or joins clusters, publishes and reads queues, administers nodes/keys/tokens and performs offline disaster recovery.
+- **No consensus per record:** a small voter quorum (1, 3 or 5 nodes using QuePaxa) replicates only cluster metadata (nodes, keys, tokens, shard epochs and recovery decisions). Queue data replicates directly from a shard's sequencer to its R storage nodes (R is 1 or 3).
+- **Predictable writes under read storms:** storage uses one sequential append-only direct-IO write stream per node with fixed, preallocated memory pools (no embedded LSM/RocksDB and no background compaction). Under load, cold disk reads shed before hot writes degrade.
+- **Explicit durability and loss semantics:** publishes acknowledge once all R replicas hold the record in memory and flush asynchronously in the background. Unflushed data lost in a correlated crash is never silently skipped; readers receive an explicit `loss` gap, and expired data produces a `trimmed` gap.
+- **WAN and proxy friendly:** nodes speak binary WebSocket behind standard HTTPS proxies (such as Caddy) and authenticate peers with pinned Ed25519 keys.
+
+## Single-node cluster (R = 1)
+
+A single node runs the full stack in one process: a 1-voter registry, client ingress, shard sequencers and local append-only storage. This setup is useful for development, edge workloads or single-host durable queues (with R = 1, an unclean crash can lose up to one flush interval, surfaced as an explicit loss gap on restart).
+
+### Block view
+
+```mermaid
+flowchart LR
+    Client["Client (autobus CLI / NATS SDK)"]
+    Proxy["HTTPS Proxy (Caddy TLS)"]
+
+    subgraph Node1["Node 1 (autobus single binary)"]
+        Ingress["Client Ingress (NATS over WS)"]
+        Seq["Shard Sequencers (256 shards)"]
+        Buf["Double Write Buffer + Tail Cache"]
+        Disk["Append-Only Partitions (O_DIRECT)"]
+        Reg["Embedded Registry (1 Voter)"]
+        Metrics["Loopback /metrics (unproxied)"]
+    end
+
+    Client -->|"wss:// (NATS WS)"| Proxy
+    Proxy -->|"ws:// 127.0.0.1:7422"| Ingress
+    Ingress --> Seq
+    Seq --> Buf
+    Buf -->|"async flush"| Disk
+    Reg -.->|"shard epochs & keys"| Ingress
+    Reg -.->|"shard epochs"| Seq
+    Metrics -.->|"127.0.0.1:9100"| Node1
+```
+
+### Publish and read flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N as Node 1 (Ingress + Sequencer + Store)
+    participant D as Local Disk (Partitions)
+
+    Note over C,N: Publish (NATS PUB / HPUB with reply inbox)
+    C->>N: HPUB orders _INBOX.1 (Nats-Msg-Id: m1)
+    N->>N: Hash "orders" -> shard 17, dedup check, assign offset 42
+    N->>N: Append to write buffer in RAM
+    N-->>C: {"stream":"shard-17-g1","seq":...,"cursor":"g1:1:42"}
+    N-)D: Background flush block (aligned direct IO + fdatasync)
+
+    Note over C,N: Read (cursor-based batched pull)
+    C->>N: PUB $AB.API.READ.orders _INBOX.2 {"after":"g1:1:41","batch":100}
+    N-->>C: HMSG _INBOX.2 (Autobus-Cursor: g1:1:42, payload)
+    N-->>C: HMSG _INBOX.2 (NATS/1.0 204 EOB, Autobus-Next-After, Autobus-Batch-Count: 1)
+    C->>C: Verify count == 1 before advancing cursor
+```
+
+### Starting and using a single node
+
+```sh
+# 1. Bootstrap data dir and initial admin NKey
+autobus init --data /var/lib/autobus --advertise wss://n1.example.com \
+  --admin-key-out /etc/autobus/admin.nk --replication 1
+
+# 2. Run the daemon
+autobus run --data /var/lib/autobus --metrics-listen 127.0.0.1:9100
+
+# 3. Publish and tail a queue from anywhere with the same binary
+export AUTOBUS_SERVER=wss://n1.example.com
+export AUTOBUS_KEY=/etc/autobus/admin.nk
+autobus pub orders '{"id":101}'
+autobus read orders --follow --cursor-file ./orders.cursor
+```
+
+## 3-node cluster (R = 3)
+
+In a 3-node cluster spread across three failure zones, all three nodes act as QuePaxa voters (tolerating 1 lost voter) and serve client ingress, sequencing and storage. Every pair of nodes maintains three WebSocket link classes (`control`, `data`, `bulk`) so heavy read backfills cannot stall consensus or live writes.
+
+Note on failover capacity: 3 storage nodes give you 3 replicas per write (`R = 3`) and 3-voter quorum, while losing a storage node stalls new writes until it returns. Adding a 4th storage node gives every shard a spare so a failed node reseats automatically without stopping writes.
+
+### Cluster topology
+
+```mermaid
+flowchart TB
+    Clients["Clients (connect to any node, discover all via INFO.connect_urls)"]
+
+    subgraph ZoneA["Zone A"]
+        P1["HTTPS Proxy n1"]
+        N1["Node 1 (Voter + Sequencer + Storage)"]
+        P1 --> N1
+    end
+
+    subgraph ZoneB["Zone B"]
+        P2["HTTPS Proxy n2"]
+        N2["Node 2 (Voter + Sequencer + Storage)"]
+        P2 --> N2
+    end
+
+    subgraph ZoneC["Zone C"]
+        P3["HTTPS Proxy n3"]
+        N3["Node 3 (Voter + Sequencer + Storage)"]
+        P3 --> N3
+    end
+
+    Clients --> P1
+    Clients --> P2
+    Clients --> P3
+
+    N1 <-->|"WS peer links: control / data / bulk"| N2
+    N2 <-->|"WS peer links: control / data / bulk"| N3
+    N1 <-->|"WS peer links: control / data / bulk"| N3
+```
+
+### Replicated write path (R = 3)
+
+Any node can receive a publish. The ingress node hashes the queue name to a shard, forwards the publish to that shard's current sequencer, and the sequencer replicates it to all R replicas of the active epoch before acknowledging.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N1 as Node 1 (Ingress + Replica)
+    participant N2 as Node 2 (Shard 17 Sequencer + Replica)
+    participant N3 as Node 3 (Replica)
+
+    C->>N1: HPUB orders _INBOX.1 (Nats-Msg-Id: m1)
+    N1->>N2: Forward publish (data link)
+    N2->>N2: Check epoch gates & dedup, assign offset 42, buffer locally
+    par Replicate to all R = 3 replicas
+        N2->>N1: STORE (shard 17, epoch 7, offset 42)
+        N2->>N3: STORE (shard 17, epoch 7, offset 42)
+    end
+    N1-->>N2: STORED (tail 42)
+    N3-->>N2: STORED (tail 42)
+    N2->>N2: All R = 3 confirmed -> committed = 42
+    N2-->>N1: Ack (cursor g1:7:42)
+    N1-->>C: {"stream":"shard-17-g1","seq":...,"cursor":"g1:7:42"}
+    Note over N1,N3: Background direct-IO flush + piggybacked COMMIT / durability reports
+```
+
+### Forming a 3-node cluster
+
+```sh
+# On Node 1: bootstrap with R = 3
+autobus init --data /var/lib/autobus --advertise wss://n1.example.com \
+  --admin-key-out /etc/autobus/admin.nk --zone zone-a --replication 3 --run
+
+# Mint join tokens (secret generated client-side; only hash enters the registry)
+autobus token create --ttl 1h --uses 2
+
+# On Node 2 and Node 3: join via Node 1 as seed (token passed via file or env)
+autobus join --data /var/lib/autobus --seed wss://n1.example.com \
+  --advertise wss://n2.example.com --token-file /run/join.tok --zone zone-b --run
+
+# Promote Node 2 and Node 3 to voters (one at a time)
+autobus node promote n2
+autobus node promote n3
+```
+
+## Scaling to ~100 nodes
+
+Autobus scales without putting data traffic through consensus or growing the voter quorum. A ~100-node cluster keeps a **5-voter QuePaxa control plane** (tolerating 2 lost voters) while the remaining **~95 nodes run as observers**. Observers follow decided registry slots over control links, validate client ingress freshness via read barriers, and share sequencing, storage and read traffic across hundreds or thousands of shards (for example, 1,024 or 4,096 shards).
+
+Each shard epoch pins just 1 sequencer and 3 storage replicas across distinct zones via weighted rendezvous hashing. When a node fails or restarts, only the shards placed on that node advance epochs; the rest of the cluster is untouched. Reads prefer a local-zone replica so backfill traffic stays inside the zone whenever possible.
+
+### ~100-node topology
+
+```mermaid
+flowchart TB
+    subgraph CP["Control Plane: 5 Voters across 3+ Zones (QuePaxa metadata only)"]
+        V1["V1 (Zone A)"] <--> V2["V2 (Zone B)"]
+        V2 <--> V3["V3 (Zone C)"]
+        V3 <--> V4["V4 (Zone A)"]
+        V4 <--> V5["V5 (Zone B)"]
+    end
+
+    subgraph DP["Data Plane: ~95 Observers across 1,024+ Shards (Ingress, Sequencers, Storage)"]
+        subgraph ZA["Zone A (~33 nodes)"]
+            A1["A-01 (Shard 42 Store)"]
+            A2["A-02..33 (Shard 108 Store)"]
+            A1 ~~~ A2
+        end
+        subgraph ZB["Zone B (~33 nodes)"]
+            B1["B-01 (Shard 42 Seq + Store)"]
+            B2["B-02..33 (Shard 108 Seq + Store)"]
+            B1 ~~~ B2
+        end
+        subgraph ZC["Zone C (~34 nodes)"]
+            C1["C-01 (Shard 42 Store)"]
+            C2["C-02..34 (Shard 108 Store)"]
+            C1 ~~~ C2
+        end
+    end
+
+    V1 -.->|"follow slots & barriers"| A1
+    V3 -.->|"follow slots & barriers"| B1
+    V5 -.->|"follow slots & barriers"| C1
+
+    A1 ===|"STORE"| B1
+    B1 ===|"STORE"| C1
+    A2 ===|"STORE"| B2
+    B2 ===|"STORE"| C2
+
+    A2 -->|"local-zone read"| CA["Zone A Clients"]
+    B2 -->|"local-zone read"| CB["Zone B Clients"]
+    C2 -->|"local-zone read"| CC["Zone C Clients"]
+```
+
+### Shard epoch handoff lifecycle
+
+Because every shard is independent, failover is a deterministic per-shard state machine ordered by the registry. Successor stores wait until every predecessor has an immutable end (`Decided`), preventing stale-writer ordering inversions, while graceful handoffs (`Drain`, rolling upgrades, `Rebalance`) collapse into a single `SealClean` round.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Writing: Assign epoch e (1 sequencer + R replicas)
+    Writing --> Closing: Failure, Reseat, Drain, Boot or Rebalance
+    Closing --> Recovered: SealClean (all R clean, 1 round)
+    Closing --> Fenced: First original member durably syncs Fence
+    Closing --> Recovered: AbandonEpoch (break-glass if all R destroyed)
+    Fenced --> Recovered: SealClean (all R clean before Decided)
+    Fenced --> Decided: First clean tail, all dirty, or ForceEnd
+    Decided --> Recovered: Repair uncertain tail and dirty gaps to R durable copies
+    Recovered --> [*]: Release crosses boundary and IDs rebuild
+```
+
+## Protocol simulator
+
+Before building the daemon and storage engine, the repository includes a zero-dependency deterministic simulator in [sim/](sim/) that validates the v8 epoch, fencing, repair, deduplication, release-checkpoint and disaster-recovery rules across exhaustive handoff interleavings and seeded fault runs.
+
+```sh
+cd sim
+cargo test --locked --offline
+cargo run --release --locked --offline -- witness
+cargo run --release --locked --offline -- check 100000
+```
+
+## Documentation
+
+- [design.md](design.md): full v8 architecture, protocol guarantees, storage layout, platform IO abstraction, CLI specification, validation plan and upstream references.
+- [sim/README.md](sim/README.md): simulator architecture, oracle checks, model boundaries and replay instructions.
+- [LICENSE](LICENSE): Apache License 2.0.
