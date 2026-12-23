@@ -112,6 +112,10 @@ struct Recovery {
     // tries another, so that one unreachable source does not stand in the
     // way of the others.
     last_source: BTreeMap<Held, NodeId>,
+    // The source a copy names again at its next attempt: the holder was
+    // making another copy and never started this one, so the source was
+    // not tried and nothing speaks against it.
+    same_source: BTreeMap<Held, NodeId>,
     // How long the next verification is given, where one ran out of time.
     patience: BTreeMap<Held, Duration>,
     // What the calls that are out rely on, the decision's version and the
@@ -295,8 +299,17 @@ impl Coordinator {
                         }
                     }
                     // It could not: behind, busy, or a copy that failed.
-                    // It is asked again after a pause.
-                    _ => {
+                    // It is asked again after a pause. A copy that was
+                    // never started, because the holder was making
+                    // another, names the same source again: several
+                    // nodes that ask in turn would otherwise each move
+                    // on from a source nobody had tried.
+                    other => {
+                        if matches!(other, Err(RangeError::RepairBusy))
+                            && let Some(source) = out_now.and_then(|asked| asked.source)
+                        {
+                            recovery.same_source.insert(held, source.node);
+                        }
                         recovery.verifying.remove(&held);
                         recovery.verify_again_at.insert(held, now + ASK_AGAIN);
                     }
@@ -639,6 +652,7 @@ impl Coordinator {
         recovery.verify_again_at.retain(|held, _| current(held));
         recovery.lacking.retain(current);
         recovery.last_source.retain(|held, _| current(held));
+        recovery.same_source.retain(|held, _| current(held));
         recovery.patience.retain(|held, _| current(held));
         // What has run out is retired before anything is decided on it,
         // so that nothing stays due once it is over.
@@ -693,9 +707,14 @@ impl Coordinator {
                         other.node != holder.node && holds(&recovery.receipts, other.node, stretch)
                     });
                     let last = recovery.last_source.get(&held).copied();
-                    let next = sources
-                        .clone()
-                        .find(|other| last.is_none_or(|last| other.node > last))
+                    let again = recovery.same_source.remove(&held);
+                    let next = again
+                        .and_then(|node| sources.clone().find(|other| other.node == node))
+                        .or_else(|| {
+                            sources
+                                .clone()
+                                .find(|other| last.is_none_or(|last| other.node > last))
+                        })
                         .or_else(|| sources.next());
                     let Some(source) = next else {
                         continue;
@@ -1561,6 +1580,21 @@ mod tests {
             panic!("expected the copy again, got {out:?}");
         };
         assert_eq!(second.source, calls[1].to);
+        // The member was making another copy and did not start this one:
+        // the source was never tried, and is named again.
+        out.clear();
+        coordinator.on_reply(
+            at(505),
+            fails(second.call, RangeError::RepairBusy),
+            &mut out,
+        );
+        coordinator.on_timeout(at(1_005), &mut out);
+        let [again] = copies(&out)[..] else {
+            panic!("expected the copy again, got {out:?}");
+        };
+        assert_eq!(again.source, calls[1].to);
+        assert_ne!(again.call.id, second.call.id);
+        let second = again;
         // That one turns out not to hold what it said. Its word no longer
         // counts until it has verified again, which it is asked to do.
         out.clear();
