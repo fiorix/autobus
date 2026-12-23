@@ -1082,9 +1082,9 @@ fn nobody_goes_on_with_other_voters_than_consensus() {
 
 /// A node joins from a state and a consensus state that were taken apart,
 /// which `edit` stands for. They agree on the voters of the next slot and
-/// not on the ones that are to come. Returns why the node halts, and the
-/// first slot of the new voters.
-fn joins_from_two_captures(edit: fn(&mut Change)) -> (Option<HaltReason>, Slot) {
+/// not on the ones that are to come. A `late` one joins only after those have
+/// begun. Returns why the node halts, and the first slot of the new voters.
+fn joins_from_two_captures(late: bool, edit: fn(&mut Change)) -> (Option<HaltReason>, Slot) {
     let mut network = cluster(3, 2, 4, 12);
     network.boot_all();
     let (second_voter, third, new) = (NodeId(2), NodeId(3), NodeId(6));
@@ -1126,12 +1126,19 @@ fn joins_from_two_captures(edit: fn(&mut Change)) -> (Option<HaltReason>, Slot) 
         ..second()
     };
     network.compare_no_more();
-    network
-        .join(admitted, snapshot)
-        .expect("nothing to see yet");
+    let mut join = Some((admitted, snapshot));
+    if !late {
+        let (admitted, snapshot) = join.take().expect("once");
+        let joined = network.join(admitted, snapshot);
+        joined.expect("nothing to see yet");
+    }
     network.restart(second_voter).expect("opens");
     network.restart(third).expect("opens");
     settle(&mut network, FIRST);
+    if let Some((admitted, snapshot)) = join {
+        let joined = network.join(admitted, snapshot);
+        joined.expect("nothing to see yet");
+    }
     network.pass(10 * SECOND);
     let events = network.events(new);
     let halted = events.iter().find_map(|event| match event {
@@ -1144,8 +1151,10 @@ fn joins_from_two_captures(edit: fn(&mut Change)) -> (Option<HaltReason>, Slot) 
 
 #[test]
 fn parts_of_two_captures_go_no_further_than_the_new_voters() {
-    let (halted, _) = joins_from_two_captures(|_| {});
-    assert_eq!(halted, None);
+    for late in [false, true] {
+        let (halted, _) = joins_from_two_captures(late, |_| {});
+        assert_eq!(halted, None, "late: {late}");
+    }
     type Edit = fn(&mut Change);
     let edits: [(&str, Edit); 3] = [
         ("no change", |change| change.voters.clear()),
@@ -1154,9 +1163,19 @@ fn parts_of_two_captures_go_no_further_than_the_new_voters() {
             change.effective = change.effective.map(|from| Slot(from.0 + 1));
         }),
     ];
-    for (what, edit) in edits {
-        let (halted, slot) = joins_from_two_captures(edit);
+    for (what, edit) in &edits {
+        let (halted, slot) = joins_from_two_captures(false, *edit);
         assert_eq!(halted, Some(HaltReason::Corrupt { slot }), "{what}");
+    }
+    // One that comes late gets many slots at once and looks only after
+    // them. By then a difference in a single slot is over, and one that
+    // stays shows.
+    for (what, edit) in &edits[..2] {
+        let (halted, from) = joins_from_two_captures(true, *edit);
+        let Some(HaltReason::Corrupt { slot }) = halted else {
+            panic!("{what}: {halted:?}");
+        };
+        assert!(slot > from, "{what}: {slot} is not past {from}");
     }
 }
 
