@@ -181,6 +181,14 @@ pub enum StoreEvent {
         /// What failed.
         error: StoreError,
     },
+    /// The store can take no further work: its journal or its writer
+    /// failed for good. It is reported once. Every later submission is
+    /// refused, and nothing that was pending completes any more, so the
+    /// process stops serving and exits. A halt is not a [`Fault`]: epochs
+    /// that were sealed or clean before it stay so across the restart.
+    ///
+    /// [`Fault`]: StoreEvent::Fault
+    Halted,
 }
 
 /// Why the store refused or failed an operation.

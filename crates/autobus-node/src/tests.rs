@@ -92,8 +92,9 @@ impl RegistryClient for Handle {
 }
 
 // The engine with its workers run whenever it has nothing to report, so
-// IO completes as soon as it is asked for.
-struct Stepped(Store);
+// IO completes as soon as it is asked for. The second field is an event a
+// test has the store report next.
+struct Stepped(Store, Option<StoreEvent>);
 
 impl LocalStore for Stepped {
     fn startup(&self) -> &Startup {
@@ -105,6 +106,9 @@ impl LocalStore for Stepped {
     }
 
     fn poll(&mut self) -> Option<StoreEvent> {
+        if let Some(event) = self.1.take() {
+            return Some(event);
+        }
         loop {
             if let Some(event) = self.0.poll() {
                 return Some(event);
@@ -193,7 +197,7 @@ impl Machine {
     fn start(&mut self) {
         assert!(self.core.is_none(), "one process at a time");
         self.starts += 1;
-        let store = Stepped(self.disk.open(storage_config()).expect("opens"));
+        let store = Stepped(self.disk.open(storage_config()).expect("opens"), None);
         let handle = Handle {
             durable: Rc::clone(&self.durable),
             events: VecDeque::new(),
@@ -485,4 +489,17 @@ fn a_read_that_waits_returns_on_its_queue_or_at_its_deadline() {
     machine.pass(1);
     let batch = machine.finished().expect("a batch");
     assert!(batch.items.is_empty());
+}
+
+#[test]
+fn a_store_that_halts_stops_the_node() {
+    let mut machine = Machine::init();
+    assert_eq!(machine.publish(1, "orders", None), Ok((1, 1, false)));
+    machine.core().store_mut().1 = Some(StoreEvent::Halted);
+    machine.poll();
+    assert_eq!(
+        machine.core().status(),
+        Status::Halted(autobus_core::registry::HaltReason::Storage)
+    );
+    assert!(!machine.core().is_ready());
 }

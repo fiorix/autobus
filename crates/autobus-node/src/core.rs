@@ -478,6 +478,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                 self.full = full;
                 self.replica_event(StoreEvent::Capacity { full });
             }
+            // The store takes no further work, so neither does the node.
+            // Whatever was in flight ends as its caller's unknown outcome.
+            StoreEvent::Halted => self.status = Status::Halted(HaltReason::Storage),
             other => self.replica_event(other),
         }
     }
