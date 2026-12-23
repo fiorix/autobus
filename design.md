@@ -1,6 +1,6 @@
-# Autobus design v7
+# Autobus design
 
-Frozen prototype specification for a persistent, replicated message log. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Report counterexamples against this version and record proposed changes separately. See [references](references.md) for source revisions and implementation constraints.
+Frozen v8 prototype specification for a persistent, replicated message log. The [validation plan](#validation) distinguishes protocol simulation from storage, client and cluster testing. Defaults are starting values for measurement. Report counterexamples against this version and record proposed changes separately. See [References](#references) for source revisions and implementation constraints.
 
 ## Goals
 
@@ -92,7 +92,7 @@ Memory acknowledgements expose unflushed data to loss if every copy disappears. 
 ### QuePaxa
 
 - Keep the application boundary small. The registry needs ordered proposals, deterministic apply, a read barrier, membership changes, `recover_new_cluster` and snapshot install. A deterministic implementation of that interface can drive protocol tests.
-- The proposed backend is the sans-IO `quepaxa` crate, version `1.0.0-rc.3`. The host supplies transport, timers, the write-ahead log and snapshots. It persists state before sending anything dependent on it. Verify the adapter against the [pinned source](references.md#quepaxa) before deployment.
+- The proposed backend is the sans-IO `quepaxa` crate, version `1.0.0-rc.3`. The host supplies transport, timers, the write-ahead log and snapshots. It persists state before sending anything dependent on it. Verify the adapter against the [pinned source](#quepaxa-sources) before deployment.
 - Decouple permanent `NodeId` (used for storage, shard assignments, epoch history and fences) from `quepaxa_replica_id` (used for consensus membership) via a registry mapping. A pre-1.0 `quepaxa` record format change, or a lost or corrupt `registry/` directory, requires rejoining consensus under a fresh `quepaxa_replica_id`. [Replica rebind](#replica-rebind) does that while the node keeps its `NodeId`, key, journal and stored partitions.
 - Each node embeds one replica. Target 1, 3 or 5 voters. Other nodes follow decided slots using `follow_interval` and can request a linearizable registry read through `read_barrier`. A majority of current voters is needed for registry progress. Effective voters at slot s are exactly the consensus members authorized to vote for s, including any change whose activation slot has arrived. Count suspicion reports only from that set. Ignore retired reporters and stale target incarnations.
 - At join, each replica receives the original `Config` for the current generation. Init or cluster recovery fixes the genesis voters, leader order and message limits.
@@ -111,6 +111,7 @@ Memory acknowledgements expose unflushed data to loss if every copy disappears. 
 | clock | registry time in ms and a tick sequence number, advanced by bounded `Tick` deltas |
 | nodes | `NodeId`, `quepaxa_replica_id`, key, advertised URL, zone, roles, weight, `binary_version`, `max_cluster_version`, state, boot slot, last boot and rebind operations, banned incarnations, capacity and per-voter liveness reports (heartbeat, probe, fresh dial) |
 | client keys | key, permissions (`publish`, `read`, `admin`) and state |
+| node grants | consumed `(NodeId, grant_id)` identifiers from `NodeGrant` so each local grant applies at most once |
 | tokens | id, secret hash, expiry, uses left and allowed roles |
 | admin dedup | bounded ring of recent admin `request_id` results for idempotent relay retries |
 | reconfig | pending voter reconfiguration and effective activation slot |
@@ -140,9 +141,9 @@ Snapshots preserve the format and cluster versions, generation order and discont
 | `ForceEnd` | admin | explicitly abandon unrecoverable data under a verified fence |
 | `AbandonEpoch` | admin | break-glass abandonment of an unfencable dead epoch, permanently banning its incarnations |
 | `TrimThrough` | current leader voter | advance the trim position from evidence of release and elapsed registry time, then prune eligible history |
-| `UpgradeFinalize` | admin | advance `cluster_version` after verifying every non-removed node, up or down, advertises `max_cluster_version >= target` |
+| `UpgradeFinalize` | admin | advance `cluster_version` after verifying every non-removed, non-blocked node, up or down, advertises `max_cluster_version >= target` |
 | `Rebind` | seed for an active observer | conditionally replace the expected consensus replica ID and retain the store and `NodeId` |
-| `NodeGrant` | voter node, from `local add-admin-key` | add an admin key on the authority of an active voter's node key and record the granting `NodeId` |
+| `NodeGrant` | voter node, from `local add-admin-key` | add an admin key at most once per unique `grant_id` on the authority of an active voter's node key and record the granting `NodeId` |
 | `TokenCreate`, `TokenRevoke`, `KeyAdd`, `KeyRevoke`, `SetConfig`, `Rebalance` | admin or leader (trickle) | manage credentials, bounded configuration and paced placement changes |
 
 - Apply is deterministic. A `Tick` carries the latest applied tick's `base_seq` and the proposer's whole elapsed monotonic milliseconds since local application of that base. After a restart without that instant, measure from catch-up. Reject zero or negative deltas and stale bases. Cap a positive delta at `max_tick_delta_ms`. A base can advance once. Each subsequent interval starts only after its predecessor is applied, so time can lag during outages and cannot run ahead beyond monotonic clock drift. [Retention and capacity](#retention-and-capacity) defines which ticks can start an expiry interval.
@@ -234,7 +235,7 @@ Within a generation a later `Boot` supersedes the prior slot. A process that app
 - A banned key stays banned until `Unblock`. A new join token cannot readmit it. Incarnations banned by `AbandonEpoch` stay rejected permanently.
 - `Drain` prevents new assignments and starts paced moves. Serve existing assignments until superseded and keep serving peer recovery and historical reads. `Undrain` restores active status, removes only queued drain reasons and rechecks eligibility. It never reverses an applied epoch, cancels an in-flight move or unblocks a banned node. `Remove` waits for retirement from voting and expiry or replacement of required data and recovery references.
 - `Drain`, `Block`, `Demote`, `Remove`, `SetRoles` and `NodeUpdate` (weight = 0 or zone collapse) run preflight checks in the registry. Reject actions that would drop eligible storage nodes below R, drop live voters below majority or overlap a pending voter reconfiguration unless `--force` is explicitly provided. Warn (and require `--force` on `Block`/`Remove`) when the target node holds the sole surviving durable copy of any retained shard range.
-- `KeyRevoke` always refuses to revoke the last active admin key, even with `--force`. If every admin key file is lost, an operator on a stopped voter runs `autobus local add-admin-key`. The tool stores a grant signed by the node key in the metadata directory. On its next start the voter proposes `NodeGrant`. Apply requires an active voter at that slot and records the granting `NodeId` with the new admin key.
+- `KeyRevoke` always refuses to revoke the last active admin key, even with `--force`. If every admin key file is lost, an operator on a stopped voter runs `autobus local add-admin-key`. The tool stores a grant with a unique `grant_id`, signed by the node key, in the metadata directory. On its next start the voter proposes `NodeGrant`. Apply requires an active voter at that slot, rejects any already-consumed `(NodeId, grant_id)`, records the granting `NodeId` and `grant_id` with the new admin key, and the voter unlinks the local grant file on apply so a crash or restart can never re-add a key revoked later.
 - Key revocation closes client connections as nodes apply the change. Heartbeats advertise the latest registry slot. `follow_interval` is a polling interval. Partitions and backlog can delay enforcement.
 
 ## Transport
@@ -294,7 +295,7 @@ node1.example.com {
 - Ordering, fencing and recovery use positions and registry decisions. Retention uses registry time. Record timestamps come from local wall clocks. Use local monotonic elapsed time for durations and restart a wait conservatively when elapsed time is unknown.
 - Keep rolling upgrades compatible across successive versions.
   1. Upgrade observer/storage binaries one at a time using graceful shutdown, then upgrade voters one at a time while preserving majority. Upgraded binaries advertise `binary_version` and `max_cluster_version` in `Boot` and heartbeats, but continue emitting only commands and formats valid for the active `cluster_version`.
-  2. Once every non-removed node, up or down, advertises `max_cluster_version >= target`, an admin runs `autobus cluster upgrade-finalize` (`UpgradeFinalize`) to activate new registry commands and on-disk features cluster-wide. Remove a dead node first if it will not return. Maintain N and N+1 compatibility across wire protocol, journal, partition and snapshot formats.
+  2. Once every non-removed, non-blocked node, up or down, advertises `max_cluster_version >= target`, an admin runs `autobus cluster upgrade-finalize` (`UpgradeFinalize`) to activate new registry commands and on-disk features cluster-wide. Blocked nodes are excluded because peer handshakes already refuse them and they cannot rejoin without `Unblock` and a compatible binary; block or remove a permanently dead node first if it will not return before retention expires. Maintain N and N+1 compatibility across wire protocol, journal, partition and snapshot formats.
   3. A binary that meets a registry entry, snapshot or `cluster_version` newer than it supports stops applying and exits with an error naming the version it needs. It never skips an entry. A voter does not propose `Boot` for a binary whose `max_cluster_version` is below the active `cluster_version`.
 - Pin the QuePaxa crate version per cluster. Mixed-version rolling upgrades require demonstrated wire, snapshot and persisted-state compatibility, or compatible wire and snapshot formats with one-at-a-time observer rebinds after demotion. If the [compatibility spike](#risks-and-pre-implementation-verifications) fails, there is no supported in-place crate upgrade. Keep the pinned crate until an explicit migration is tested. Disaster recovery is not an upgrade tool.
 
@@ -409,9 +410,9 @@ Use `(queue, Nats-Msg-Id)` as the key. A sequencer reserves an entry before assi
 
 - Measure a minimum window from commit on the sequencer's monotonic clock. An in-flight record first accepted by recovery starts its window at `Recovered` or `SealClean`. Preserve its original epoch's window. Conservative expiry can suppress retries longer than the configured window.
 - Keep active and pending IDs in bounded RAM and include a compact ID summary in every flush block. A summary locates candidates. Validate its coverage against verified data before using it. The block's flush timestamp says nothing about when the record became committed.
-- During handoff hold ID-bearing publishes until all predecessors are recovered. Rebuild from retained summaries, verified repair ranges and any live buffers. Exclude records above the canonical end, below or at the trim position or inside a loss range. Keep the latest surviving position per key.
+- During handoff hold ID-bearing publishes until all predecessors are recovered. Rebuild from retained summaries, verified repair ranges and any live buffers. Exclude records above the canonical end, below or at the trim position or inside a loss range, but never discard surviving IDs reconstructed from healthy ranges in other epochs just because one epoch had a loss. Keep the latest surviving position per key.
 - On recovery, inspect the entire previously uncertain suffix through the selected end, even on `SealClean` and even when its blocks are older than the window. For later handoffs and entries in the committed prefix, skip an ID only with positive evidence that the window elapsed after commit. A [release checkpoint](#release-checkpoints) old enough for the applicable window suffices. Aged blocks without expiry evidence still require examination.
-- Restart included entries' timers conservatively. If coverage is incomplete, rebuilding exceeds budget or a loss makes history uncertain, withhold ID-bearing publishes for a full applicable window from the later of recovery and the loss declaration. After `AbandonEpoch` apply the same rule. After offline cluster recovery wait the immutable cluster maximum window because the missing history can include a configuration change. Restart waits after a sequencer change unless elapsed time is proved.
+- Restart included entries' timers conservatively. If coverage is incomplete, rebuilding exceeds budget or any predecessor epoch in the unresolved chain had a loss making history uncertain, withhold ID-bearing publishes for a full applicable window from the later of full predecessor recovery (when all predecessors of the active epoch are `Recovered` and the shard becomes ID-rebuild eligible) and any later post-recovery loss declaration. After `AbandonEpoch` apply the same rule. After offline cluster recovery wait the immutable cluster maximum window because the missing history can include a configuration change. Restart waits after a sequencer change unless elapsed time is proved.
 - Window changes apply to new epochs. Honor older windows, use the longest applicable one for a wait and reject settings above the maximum fixed at init or incompatible with retention. Preserve the current epoch's live and pending entries. On exhaustion reject new IDs with a retryable error.
 - For example, all members flush X at time 0 and the sequencer dies before commit. `SealClean` selects X at 180 seconds. With a 120-second window a retry at 181 seconds must return X's original position or wait. Its summary is three minutes old.
 
@@ -629,7 +630,7 @@ Use a fresh inbox per attempt. Save the input cursor and buffer all messages wit
 
 For example, a batch contains offsets 11, 25 and 49. Receiving only 11 and 49 followed by count 3 leaves the input cursor untouched. Retrying after 49 would skip 25. When starting at the tail, first resolve the tip with a watermark-only request and reuse that exact cursor across retries. Resolve relative times once.
 
-The server owns the delivery metadata. Deliver gaps in order, including a gap at the end of an otherwise empty batch. A terminal error never advances the cursor. The format borrows from [JetStream batched direct get](references.md#nats-and-jetstream). The subject and cursor contract belong to autobus.
+The server owns the delivery metadata. Deliver gaps in order, including a gap at the end of an otherwise empty batch. A terminal error never advances the cursor. The format borrows from [JetStream batched direct get](#nats-and-jetstream-sources). The subject and cursor contract belong to autobus.
 
 ### Admin API
 
@@ -640,7 +641,7 @@ Requests use JSON bodies and a reply subject. Mutations accept `request_id` for 
 | `$AB.API.INFO` | read | cluster settings, active generation, version, voter set, pending reconfiguration and registry slot |
 | `$AB.API.PUB.INFO.<queue>` | publish | generation, effective shard epoch and dedup window, readiness, payload and admission limits only |
 | `$AB.API.CONFIG.SET` | admin | update mutable cluster settings with bounds and impact guards |
-| `$AB.API.CLUSTER.UPGRADE_FINALIZE` | admin | advance `cluster_version` once every non-removed node supports the target version |
+| `$AB.API.CLUSTER.UPGRADE_FINALIZE` | admin | advance `cluster_version` once every non-removed, non-blocked node supports the target version |
 | `$AB.API.NODE.LIST` | read | paginated peers with ids, addresses, zones, roles, weight, versions, state, voter and probe liveness |
 | `$AB.API.NODE.{UPDATE,BLOCK,UNBLOCK,DRAIN,UNDRAIN,REMOVE,PROMOTE,DEMOTE,ROLES}` | admin | node lifecycle and dial-back-verified metadata updates |
 | `$AB.API.TOKEN.{CREATE,LIST,REVOKE}` | admin | join tokens (`CREATE` takes client-computed secret hash + `token_id`) |
@@ -725,7 +726,7 @@ autobus pub QUEUE [--lines] [--delimiter SEP] [--header K=V]... \
 
 - With DATA, `--file` or `--stdin`, publish one record and print the full `generation:epoch:offset` string on acknowledgement. JSON output includes `stream`, `cursor`, `seq` and `duplicate`. In line mode generate a unique `Nats-Msg-Id` for each logical line and reuse it across retries. Reject `--id` in line mode with exit code 2.
 - `--concurrency` defaults to `1`, preserving input line order under Guarantee 1. Setting `--concurrency > 1` pipelines overlapping publishes for higher throughput, which can reorder lines across partial retries because Guarantee 1 orders only sequentially invoked publishes.
-- Retry explicit transient refusals with jittered backoff up to `--retry-timeout` (default 30 s). After an uncertain send use only the same ID and original publish conditions. Count the safe window from the first attempt using local monotonic time, including reconnect delay. If generation or window safety is uncertain or the deadline expires, return the ID and ambiguous outcome on `stderr` and exit 5. Delayed delivery beyond the server's dedup window remains outside the guarantee.
+- Retry explicit transient refusals with jittered backoff up to `--retry-timeout` (default 30 s). After an uncertain send use only the same ID and original publish conditions. Count the safe window from the first attempt using local monotonic time, including reconnect delay. If generation or window safety is uncertain or the deadline expires, return the ID and ambiguous outcome on `stderr` and exit 5. In streaming mode, if a lowered `dedup_window` causes `Autobus-Min-Dedup-Ms` rejection on a fresh unsent line, refresh `$AB.API.PUB.INFO.<queue>` and continue rather than wedging the stream; retries of an already-sent uncertain line still fail as ambiguous (exit 5). Delayed delivery beyond the server's dedup window remains outside the guarantee.
 - `--no-ack` sends `PUB`/`HPUB` without a reply subject and emits no cursor. Errors are limited to local framing/disconnect failures.
 
 ### Reading with `autobus read`
@@ -810,7 +811,7 @@ autobus local add-admin-key --data DIR --pubkey PUBKEY
 
 - Follow [disaster recovery](#disaster-recovery-for-voter-majority-loss) by running `prepare` once and `install` on each survivor with the same bundle.
 - `rebind-registry` is the one `local` command that opens a connection, to the seed. See [Replica rebind](#replica-rebind).
-- `add-admin-key` runs on a voter. It writes a pending grant signed by the node key. The key becomes active when that voter next starts and its `NodeGrant` applies.
+- `add-admin-key` runs on a voter. It writes a pending grant carrying a unique `grant_id`, signed by the node key. The key becomes active once when that voter next starts and its `NodeGrant` applies, after which the voter unlinks the grant file so a later restart can never resurrect a revoked key.
 
 ## Configuration
 
@@ -962,7 +963,11 @@ Start with one shard, four storage nodes, R = 3 and a deterministic registry. Ad
 | unchanged snapshot and command trace, shuffled input map order | identical placements, transition results and canonical digests across architectures |
 | lost boot and rebind replies, retry via another voter and after later boots | one assignment per operation, stale attempts cannot replace a newer incarnation |
 | delayed barrier, partition and restored quorum | ingress closes by the freshness deadline plus jitter, peer recovery continues, reopening requires a fresh barrier |
-| crash after fence sync, or IO error during seal flush | refusal survives, incomplete or errored flush stays dirty, never clean |
+| crash after fence sync, normal flush IO error or IO error during seal flush | refusal survives, any flush or seal IO error leaves the epoch dirty, never clean |
+| out-of-order recovery where a later epoch recovers with loss before an earlier epoch recovers a pending ID | surviving ID from the earlier healthy epoch is retained in rebuild and the loss hold covers completion of all predecessors |
+| post-recovery `ForceEnd` after permanent loss of all copies of a recovered range | adds an explicit loss range without changing the decided end and starts a fresh dedup window hold |
+| disaster recovery preserving a resolved prefix (`forgotten_from > 0`) | surviving prefix stays readable before the generation boundary while forgotten epochs emit the recovery discontinuity |
+| release checkpoint oracle across all fault seeds | `registry_time - checkpoint_reg_time <= monotonic_now - first_released_at(pos)` never ages faster than elapsed time since release |
 | coordinator partitioned while two takeover timers expire | duplicate proposals converge to one decision and repair plan |
 | all dirty, different disk tails, reader cursor beyond surviving data | verified ranges become readable, reader sees loss boundary, IDs wait a full window |
 | no durable fence from any original member | ordinary cutover and `ForceEnd` fail, externally confirmed `AbandonEpoch` records loss and triggers the ID wait |
@@ -1014,4 +1019,45 @@ Exercise `autobus init`, `join` (interrupted resume and immediate post-token joi
 
 Use the verified QuePaxa adapter in place of the deterministic registry. Exercise join retry, snapshots, voter replacement, storage-node rebind, positive duplicate probes, external fencing of a relocated original, asymmetric faults, expired certificates, admin revocation, idempotent relay, partitions, zone failures, disk stalls and Caddy reloads. Compare traces against simulation. Measure time to resume ordinary writes, released reads and ID-bearing publishes separately.
 
-Once ordinary recovery passes, exercise majority destruction with an observer ahead of a surviving voter, repeat installation after an interrupted bundle install, and bring back an offline node on both compatible and divergent histories. Test rolling upgrades including `UpgradeFinalize` and refusal by an old binary.
+Once ordinary recovery passes, exercise majority destruction with an observer ahead of a surviving voter, repeat installation after an interrupted bundle install, and bring back an offline node on both compatible and divergent histories. Test rolling upgrades including `UpgradeFinalize` (with and without a blocked dead node) and refusal by an old binary, plus `NodeGrant` crash-before-unlink replay protection after `KeyRevoke`.
+
+## References
+
+These references identify the upstream mechanisms this specification builds on and the interoperability targets for testing. A source revision identifies a comparison point. It does not certify compatibility.
+
+### QuePaxa sources
+
+Autobus uses consensus to order registry changes. The proposed adapter targets [quepaxa 1.0.0-rc.3](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/README.md), an independent Rust implementation of the protocol described in [QuePaxa, SOSP 2023](https://doi.org/10.1145/3600006.3613150).
+
+- [Driving the replica](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/driving.md) describes the host loop. The host owns storage, clocks and networking and must persist dependent state before sending messages.
+- [Membership](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/membership.md) covers observers, promotion, delayed activation and retirement. Compare the voter set effective at a slot with the [registry rules](#quepaxa).
+- [Read barriers](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/docs/reads.md) inform the freshness requirement for ingress and release checkpoints. The [transport boundary](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/docs/transport.md) explains the frame classes mapped onto peer links.
+- [Configuration](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/api/config.rs), [initialization](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/init.rs) and [snapshots](https://github.com/dyxushuai/quepaxa/blob/707c1ba887abe1568fa2b5305939aab6bdbdfe67/crates/quepaxa/src/replica/snapshot.rs) are the starting points for testing observer rebind and offline recovery. The [adapter checks](#risks-and-pre-implementation-verifications) require progress under failure as well as successful construction.
+
+### LogDevice sources
+
+The archived LogDevice implementation is the basis for separating sequencing, replication and release. Autobus uses a fixed replica set per shard epoch. Its write-all rule, registry decisions, ID reconstruction and recovery gates are specific to Autobus.
+
+- [Consistency](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/consistency.md) and [write path](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Write_path.md) explain the epoch store, sequencer, storage replies and release pointer.
+- [Recovery](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Recovery.md), [replication](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Replication.md) and [read path](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/ReadPath.md) describe sealing, reconciling incomplete appends and reporting gaps. Compare [Autobus epoch changes](#epoch-change) and [repair](#repair-and-release).
+- [LogsDB](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/LogsDB.md) describes time partitioning and dirty state for asynchronous durability. Autobus instead indexes append-only payload files and bounds memory for cold reads. [Storage benchmarks](#storage-benchmarks) specify how to measure the resulting interference.
+- [Rebuilding](https://github.com/facebookarchive/LogDevice/blob/ce7726050edc49a1e15d9160e81c890736b779e2/docs/Rebuilding.md) covers recovery of historical redundancy. Rebuilding an entire failed member remains outside the prototype.
+
+### NATS and JetStream sources
+
+Autobus targets a subset of the [NATS client protocol](https://github.com/nats-io/nats.docs/blob/f115becf6563e3bbe16bb94cbf87bfceb84199c1/reference/nats-protocol/nats-protocol/README.md) and [binary WebSocket framing](https://github.com/nats-io/nats.docs/blob/f115becf6563e3bbe16bb94cbf87bfceb84199c1/running-a-nats-service/configuration/websocket/README.md). The [client contract](#client-protocol) defines the supported operations and Autobus extensions.
+
+| Interoperability target | Relevant source |
+|---|---|
+| Server discovery and errors | NATS Server v2.15.4 [WebSocket discovery](https://github.com/nats-io/nats-server/blob/0045630c9d65e23d6173642b071d4c5d78d0de87/server/client.go#L2640-L2656) and [JetStream errors](https://github.com/nats-io/nats-server/blob/0045630c9d65e23d6173642b071d4c5d78d0de87/server/jetstream_errors_generated.go#L641-L644). Error 10008 indicates temporary unavailability. |
+| Client connection | nats.go v1.56.0 [discovery](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L4182-L4253), [nonce signatures](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L3053-L3065) and [WebSocket transport](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/ws.go). |
+| Reply subscriptions | nats.go [request multiplexer](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L4886-L4893), [asynchronous publish](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/jetstream/publish.go#L407-L418) and [pending limits](https://github.com/nats-io/nats.go/blob/d18c9e7a4d9fb75371669402abaf0c1ca38e0f5a/nats.go#L5740-L5744). A missing reply invalidates a read batch. |
+| JavaScript client | nats.js v3.5.0 [publish types](https://github.com/nats-io/nats.js/blob/9ee1cd4b73bb5f2996564c2250dae42958de36d3/jetstream/src/types.ts), [error envelopes](https://github.com/nats-io/nats.js/blob/9ee1cd4b73bb5f2996564c2250dae42958de36d3/jetstream/src/jsbaseclient_api.ts) and [permission errors](https://github.com/nats-io/nats.js/blob/9ee1cd4b73bb5f2996564c2250dae42958de36d3/core/src/errors.ts). Preserve string cursors beyond the [safe integer range](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER). |
+
+[JetStream headers](https://github.com/nats-io/nats.docs/blob/f115becf6563e3bbe16bb94cbf87bfceb84199c1/nats-concepts/jetstream/headers.md) define message IDs and publish conditions. ADR-31, JetStream direct get, in the [NATS architecture and design collection](https://github.com/nats-io/nats-architecture-and-design) describes batched responses and the end-of-batch marker. Autobus defines its own request subjects, gap messages, count verification and cursor semantics.
+
+### Operations and storage sources
+
+- [Caddy reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) documents WebSocket upgrades and the effect of configuration reloads, including `stream_close_delay`. Test proxy reloads separately from peer failures.
+- [Linux fallocate](https://man7.org/linux/man-pages/man2/fallocate.2.html) distinguishes allocated space from logical file length. Measure both under slow ingest and during repair.
+- [Linux open](https://man7.org/linux/man-pages/man2/open.2.html), [vectored IO](https://man7.org/linux/man-pages/man2/pwritev2.2.html) and [fsync](https://man7.org/linux/man-pages/man2/fsync.2.html) describe direct IO alignment, torn-write protection and persistence. Each target platform needs its own crash and filesystem tests.
