@@ -399,8 +399,10 @@ impl PeerState {
     }
 
     /// Records a handshake failure for an outbound dial or an authenticated
-    /// inbound node, emitting `PeerEvent::HandshakeFailed` only when the
-    /// recorded error changes for `(node, class, dialed)`.
+    /// inbound node. Updates `last_handshake_error` to the latest details, but
+    /// emits `PeerEvent::HandshakeFailed` only when the failure kind changes
+    /// for `(node, class, dialed)` (treating consecutive `Transport(_)` errors
+    /// as the same kind so a closing or flapping socket does not spam events).
     pub(crate) fn record_handshake_failure(
         &self,
         node: NodeId,
@@ -408,23 +410,26 @@ impl PeerState {
         dialed: bool,
         error: HandshakeError,
     ) {
-        {
+        let should_emit = {
             let mut map = self
                 .last_handshake_failures
                 .lock()
                 .expect("last_handshake_failures lock poisoned");
             let key = (node, class, dialed);
-            if map.get(&key) == Some(&error) {
-                return;
-            }
+            let same = map
+                .get(&key)
+                .is_some_and(|prev| same_handshake_error_kind(prev, &error));
             map.insert(key, error.clone());
+            !same
+        };
+        if should_emit {
+            let _ = self.events.control.try_send(PeerEvent::HandshakeFailed {
+                node: Some(node),
+                class: Some(class),
+                dialed,
+                error,
+            });
         }
-        let _ = self.events.control.try_send(PeerEvent::HandshakeFailed {
-            node: Some(node),
-            class: Some(class),
-            dialed,
-            error,
-        });
     }
 
     pub(crate) fn clear_handshake_failure(&self, node: NodeId, class: LinkClass, dialed: bool) {
@@ -1159,6 +1164,13 @@ async fn wait_for_nudge_or_stop(
     }
 }
 
+fn same_handshake_error_kind(a: &HandshakeError, b: &HandshakeError) -> bool {
+    match (a, b) {
+        (HandshakeError::Transport(_), HandshakeError::Transport(_)) => true,
+        _ => a == b,
+    }
+}
+
 pub(crate) async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
@@ -1414,5 +1426,73 @@ mod tests {
         state2.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), dialer_handle).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
+    }
+
+    #[tokio::test]
+    async fn handshake_failure_dedup_groups_transport_errors_and_emits_on_kind_change() {
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let view = test_view(
+            Slot(10),
+            &s1,
+            "ws://127.0.0.1:1".into(),
+            &s2,
+            "ws://127.0.0.1:2".into(),
+            NodeState::Active,
+        );
+        let local1 = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let (data_tx, _data_rx) = mpsc::channel(16);
+        let (bulk_tx, _bulk_rx) = mpsc::channel(16);
+        let (state, _topo_rx, _shut_rx) = PeerState::new(
+            PeerConfig::new(s1, view, local1),
+            EventSenders {
+                control: ctrl_tx,
+                data: data_tx,
+                bulk: bulk_tx,
+            },
+            false,
+        );
+
+        let e1 = HandshakeError::Transport("Connection reset by peer (os error 104)".into());
+        let e2 = HandshakeError::Transport("Connection refused (os error 111)".into());
+        let e3 = HandshakeError::Timeout;
+
+        state.record_handshake_failure(NodeId(2), LinkClass::Control, true, e1.clone());
+        state.record_handshake_failure(NodeId(2), LinkClass::Control, true, e2.clone());
+        // Latest transport detail is recorded, but only one event was emitted.
+        assert_eq!(
+            state.last_handshake_error(NodeId(2), LinkClass::Control),
+            Some(e2)
+        );
+        assert_eq!(
+            ctrl_rx.try_recv().ok(),
+            Some(PeerEvent::HandshakeFailed {
+                node: Some(NodeId(2)),
+                class: Some(LinkClass::Control),
+                dialed: true,
+                error: e1,
+            })
+        );
+        assert!(ctrl_rx.try_recv().is_err());
+
+        // Switching to a different kind emits a new event.
+        state.record_handshake_failure(NodeId(2), LinkClass::Control, true, e3.clone());
+        assert_eq!(
+            state.last_handshake_error(NodeId(2), LinkClass::Control),
+            Some(e3.clone())
+        );
+        assert_eq!(
+            ctrl_rx.try_recv().ok(),
+            Some(PeerEvent::HandshakeFailed {
+                node: Some(NodeId(2)),
+                class: Some(LinkClass::Control),
+                dialed: true,
+                error: e3,
+            })
+        );
     }
 }

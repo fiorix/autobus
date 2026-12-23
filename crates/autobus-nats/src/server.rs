@@ -37,10 +37,11 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
-    AdminBuildError, NodeListRequest, NodePromoteRequest, NodePromoteResponse, ShardInfoRequest,
-    ShardListRequest, TokenCreateRequest, TokenCreateResponse, build_cluster_info, build_node_list,
-    build_shard_info, build_shard_list, parse_canonical_u32, parse_empty_json_request,
-    parse_optional_json_request, roles_to_strings,
+    AdminBuildError, KeyListRequest, NodeListRequest, NodePromoteRequest, NodePromoteResponse,
+    ShardInfoRequest, ShardListRequest, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
+    build_cluster_info, build_key_list, build_node_list, build_shard_info, build_shard_list,
+    build_token_list, parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
+    roles_to_strings,
 };
 use crate::envelope::{
     ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload, invalid_publish_envelope,
@@ -69,6 +70,8 @@ const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
+const API_TOKEN_LIST: &str = "$AB.API.TOKEN.LIST";
+const API_KEY_LIST: &str = "$AB.API.KEY.LIST";
 const API_PREFIX: &str = "$AB.API.";
 
 /// Grace given to the outbound WebSocket writer task to flush final `-ERR` or
@@ -1934,6 +1937,128 @@ fn handle_publish_op<B: Backend>(
                 }
                 Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
                 Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.TOKEN.LIST
+    if subject == API_TOKEN_LIST {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: TokenListRequest = match parse_optional_json_request(&payload) {
+            Ok(req) => req,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.inflight.spawn(async move {
+            let body = match backend.registry().await {
+                Ok(view) => match build_token_list(&view, &req, max_payload) {
+                    Ok(resp) => serde_json::to_vec(&resp)
+                        .expect("TokenListResponse serialization cannot fail"),
+                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
+                },
+                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.KEY.LIST
+    if subject == API_KEY_LIST {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: KeyListRequest = match parse_optional_json_request(&payload) {
+            Ok(req) => req,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        rt.inflight.spawn(async move {
+            let body = match backend.registry().await {
+                Ok(view) => match build_key_list(&view, &req, max_payload) {
+                    Ok(resp) => serde_json::to_vec(&resp)
+                        .expect("KeyListResponse serialization cannot fail"),
+                    Err(err) => admin_build_error_envelope(err).to_json_bytes(),
+                },
+                Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
             };
             CompletedOp {
                 reply: reply_subj,

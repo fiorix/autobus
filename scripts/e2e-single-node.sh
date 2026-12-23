@@ -1,7 +1,8 @@
 #!/bin/sh
 # End-to-end check of one node with the real binary: init, run, publish and
-# read, a graceful restart that loses nothing, and an unclean restart that
-# ends in an explicit loss gap.
+# read, a graceful restart that loses nothing, an unclean restart that
+# ends in an explicit loss gap, and a cluster created and run in one
+# step.
 #
 # The data directory must be on a filesystem the store accepts, so it is
 # created under target/ and not under /tmp.
@@ -32,6 +33,11 @@ fail() {
 start() {
     "$BIN" run --data "$DIR/data" > "$DIR/run.log" 2>&1 &
     NODE=$!
+    serving
+}
+
+# Waits until the node that was just started serves.
+serving() {
     for _ in $(seq 1 100); do
         if grep -q "listening on" "$DIR/run.log" \
             && "$BIN" read e2e-probe > /dev/null 2>&1; then
@@ -123,5 +129,21 @@ OUT=$(client read orders)
 expect "$(joined "$OUT")" "${RECORDS}five " "read past the gap"
 
 echo "== stop"
+stop TERM 0
+
+echo "== a cluster created and run in one step"
+# For a container or a first try: the same as init followed by run. What
+# init was told is what the cluster then says of itself.
+export AUTOBUS_KEY="$DIR/one.nk"
+"$BIN" init --data "$DIR/one" --advertise "ws://127.0.0.1:$PORT" \
+    --admin-key-out "$DIR/one.nk" --listen "127.0.0.1:$PORT" --shards 2 --replication 1 \
+    --roles storage,sequencer --max-dedup-window 10m --run > "$DIR/run.log" 2>&1 &
+NODE=$!
+serving
+OUT=$(client info)
+echo "$OUT" | grep -qx "max_dedup_window_ms: 600000" || fail "the largest window: $OUT"
+OUT=$(client pub orders once)
+OUT=$(client read orders)
+expect "$(joined "$OUT")" "once " "read from the node that init ran"
 stop TERM 0
 echo "e2e: ok"

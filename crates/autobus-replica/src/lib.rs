@@ -10,7 +10,7 @@
 
 mod range;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, ShardId, Slot};
@@ -85,9 +85,13 @@ pub struct Replica {
     commits: BTreeMap<ShardId, (EpochKey, Offset)>,
     faults: BTreeSet<EpochKey>,
     range_count: usize,
+    // At most one waiting retry per active verification. It occupies
+    // no reader until the first request has finished.
+    rechecks: Vec<range::Work>,
     halted: bool,
     pull_seq: u64,
     pulls: BTreeMap<u64, range::Pull>,
+    alternates: VecDeque<range::Work>,
 }
 
 impl Replica {
@@ -101,9 +105,11 @@ impl Replica {
             commits: BTreeMap::new(),
             faults: BTreeSet::new(),
             range_count: 0,
+            rechecks: Vec::new(),
             halted: false,
             pull_seq: 1 << 63,
             pulls: BTreeMap::new(),
+            alternates: VecDeque::new(),
         }
     }
 

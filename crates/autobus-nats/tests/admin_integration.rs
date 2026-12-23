@@ -1,5 +1,6 @@
 //! Integration tests for `$AB.API.INFO`, `$AB.API.NODE.LIST`,
-//! `$AB.API.SHARD.LIST`, and `$AB.API.SHARD.INFO` over the NATS WebSocket edge.
+//! `$AB.API.NODE.PROMOTE`, `$AB.API.SHARD.LIST`, `$AB.API.SHARD.INFO`,
+//! `$AB.API.TOKEN.LIST`, and `$AB.API.KEY.LIST` over the NATS WebSocket edge.
 
 #[path = "common/stub.rs"]
 mod stub;
@@ -9,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{
-    ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset, Paths,
-    Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
+    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
+    Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
 use autobus_core::position::Position;
 use autobus_core::range::{LossRange, OffsetRange};
@@ -23,8 +24,9 @@ use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ErrorEnvelope, NKeySeed, NodeListRequest,
+    Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, NKeySeed, NodeListRequest,
     NodePromoteRequest, Server, ServerConfig, ShardInfoResponse, ShardListRequest,
+    TokenListRequest, encode_lower_hex, encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -242,15 +244,34 @@ fn build_rich_view() -> Arc<RegistryView> {
     }));
 
     let mut tokens = BTreeMap::new();
-    tokens.insert(
-        TokenId([0x99; 16]),
-        TokenView {
-            secret_sha256: [0xaa; 32],
-            expires_ms: 500_000,
-            uses_left: 3,
-            roles: Roles::ALL,
-        },
-    );
+    for (idx, uses_left, roles) in [
+        (0x11u8, 3, Roles::ALL),
+        (0x22u8, 1, Roles::STORAGE),
+        (0x33u8, 0, Roles::SEQUENCER),
+        (0x44u8, 2, Roles::ALL),
+        (0x99u8, 3, Roles::ALL),
+    ] {
+        tokens.insert(
+            TokenId([idx; 16]),
+            TokenView {
+                secret_sha256: [idx.wrapping_add(0x55); 32],
+                expires_ms: 500_000 + u64::from(idx),
+                uses_left,
+                roles,
+            },
+        );
+    }
+
+    let mut keys = BTreeMap::new();
+    for (idx, perms) in [
+        (0x10u8, Permissions::ALL),
+        (0x20u8, Permissions::PUBLISH),
+        (0x30u8, Permissions::READ),
+        (0x40u8, Permissions::PUBLISH.union(Permissions::READ)),
+        (0x50u8, Permissions::ADMIN),
+    ] {
+        keys.insert(ClientKey([idx; 32]), perms);
+    }
 
     Arc::new(RegistryView {
         applied: Slot(50),
@@ -272,7 +293,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             }),
         }),
         nodes: Arc::new(nodes),
-        keys: Arc::new(BTreeMap::new()),
+        keys: Arc::new(keys),
         tokens: Arc::new(tokens),
         shards,
     })
@@ -401,7 +422,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert_eq!(info.voters, vec![1, 2, 3]);
     assert_eq!(info.voter_nodes, vec![1, 2, 3]);
     assert_eq!(info.node_count, 6);
-    assert_eq!(info.active_tokens, 1);
+    assert_eq!(info.active_tokens, 5);
     let vc = info.voter_change.expect("pending voter change");
     assert_eq!(vc.requested_slot, 45);
     assert_eq!(vc.voters, vec![1, 2, 5]);
@@ -667,6 +688,179 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         not_ready_err,
         ClientError::Server(ref env) if env.error.code == 503 && env.error.retryable
     ));
+
+    // 8b. $AB.API.TOKEN.LIST and $AB.API.KEY.LIST require ADMIN permission
+    //     (READ-only is refused with 403), return 503 when view is absent,
+    //     paginate by explicit limit and max_payload, reject invalid cursors
+    //     with 400, and never expose token secrets or secret hashes.
+    assert!(matches!(
+        read_client.token_list(&TokenListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+    assert!(matches!(
+        read_client.key_list(&KeyListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 403
+    ));
+
+    // Explicit limit pagination for $AB.API.TOKEN.LIST.
+    let expected_token_ids: Vec<String> = [0x11u8, 0x22, 0x33, 0x44, 0x99]
+        .into_iter()
+        .map(|b| TokenId([b; 16]).to_string())
+        .collect();
+    let mut seen_tokens = Vec::new();
+    let mut t_cursor = None;
+    let mut t_pages = 0;
+    loop {
+        let page = admin_client
+            .token_list(&TokenListRequest {
+                after: t_cursor,
+                limit: Some(2),
+            })
+            .await
+            .expect("token page");
+        t_pages += 1;
+        let wire = serde_json::to_string(&page).expect("token page json");
+        assert!(!wire.contains("secret"));
+        for b in [0x11u8, 0x22, 0x33, 0x44, 0x99] {
+            assert!(!wire.contains(&encode_lower_hex(&[b.wrapping_add(0x55); 32])));
+        }
+        assert!(page.tokens.len() <= 2);
+        seen_tokens.extend(page.tokens);
+        t_cursor = page.next_cursor;
+        if t_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(t_pages, 3);
+    assert_eq!(
+        seen_tokens
+            .iter()
+            .map(|t| t.token_id.clone())
+            .collect::<Vec<_>>(),
+        expected_token_ids
+    );
+    assert_eq!(seen_tokens[0].uses_left, 3);
+    assert_eq!(seen_tokens[1].roles, vec!["storage"]);
+    assert_eq!(seen_tokens[2].uses_left, 0);
+    assert_eq!(seen_tokens[2].roles, vec!["sequencer"]);
+
+    // Explicit limit pagination for $AB.API.KEY.LIST.
+    let expected_keys: Vec<String> = [0x10u8, 0x20, 0x30, 0x40, 0x50]
+        .into_iter()
+        .map(|b| encode_user_public_key(ClientKey([b; 32])))
+        .collect();
+    let mut seen_keys = Vec::new();
+    let mut k_cursor = None;
+    let mut k_pages = 0;
+    loop {
+        let page = admin_client
+            .key_list(&KeyListRequest {
+                after: k_cursor,
+                limit: Some(2),
+            })
+            .await
+            .expect("key page");
+        k_pages += 1;
+        assert!(page.keys.len() <= 2);
+        seen_keys.extend(page.keys);
+        k_cursor = page.next_cursor;
+        if k_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(k_pages, 3);
+    assert_eq!(
+        seen_keys.iter().map(|k| k.key.clone()).collect::<Vec<_>>(),
+        expected_keys
+    );
+    assert_eq!(seen_keys[0].permissions, vec!["publish", "read", "admin"]);
+    assert_eq!(seen_keys[1].permissions, vec!["publish"]);
+    assert_eq!(seen_keys[2].permissions, vec!["read"]);
+    assert_eq!(seen_keys[3].permissions, vec!["publish", "read"]);
+    assert_eq!(seen_keys[4].permissions, vec!["admin"]);
+
+    // Invalid cursors and zero limits return 400.
+    assert!(matches!(
+        admin_client
+            .token_list(&TokenListRequest {
+                after: Some("not-hex".into()),
+                limit: None,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 400 && env.error.err_code == ERR_CODE_INVALID_REQUEST
+    ));
+    assert!(matches!(
+        admin_client
+            .key_list(&KeyListRequest {
+                after: Some("not-an-nkey".into()),
+                limit: None,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 400 && env.error.err_code == ERR_CODE_INVALID_REQUEST
+    ));
+
+    // Byte-budget pagination under tight max_payload for TOKEN.LIST and KEY.LIST.
+    backend.set_max_payload(340);
+    let mut byte_tokens = Vec::new();
+    let mut next_tok = None;
+    let mut tok_byte_pages = 0;
+    loop {
+        let page = admin_client
+            .token_list(&TokenListRequest {
+                after: next_tok,
+                limit: None,
+            })
+            .await
+            .expect("token max_payload page");
+        tok_byte_pages += 1;
+        assert!(!page.tokens.is_empty());
+        byte_tokens.extend(page.tokens.into_iter().map(|t| t.token_id));
+        next_tok = page.next_cursor;
+        if next_tok.is_none() {
+            break;
+        }
+    }
+    assert!(tok_byte_pages >= 2);
+    assert_eq!(byte_tokens, expected_token_ids);
+
+    let mut byte_keys = Vec::new();
+    let mut next_key = None;
+    let mut key_byte_pages = 0;
+    loop {
+        let page = admin_client
+            .key_list(&KeyListRequest {
+                after: next_key,
+                limit: None,
+            })
+            .await
+            .expect("key max_payload page");
+        key_byte_pages += 1;
+        assert!(!page.keys.is_empty());
+        byte_keys.extend(page.keys.into_iter().map(|k| k.key));
+        next_key = page.next_cursor;
+        if next_key.is_none() {
+            break;
+        }
+    }
+    assert!(key_byte_pages >= 2);
+    assert_eq!(byte_keys, expected_keys);
+    backend.set_max_payload(1 << 20);
+
+    // When the registry view is unavailable, both return retryable 503.
+    let saved_view = backend.registry_view_snapshot();
+    backend.set_registry_view(None);
+    assert!(matches!(
+        admin_client.token_list(&TokenListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 503 && env.error.retryable
+    ));
+    assert!(matches!(
+        admin_client.key_list(&KeyListRequest::default()).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 503 && env.error.retryable
+    ));
+    backend.set_registry_view(saved_view);
+
     admin_client.close().await;
 
     // 9. Lower max_payload forces multi-page splitting without explicit limit.

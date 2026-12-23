@@ -77,6 +77,8 @@ struct Durable {
     hold: bool,
     // While set, barriers wait instead of being proved.
     hold_barriers: bool,
+    // How many barriers are proved all the same while they are held.
+    let_through: u32,
     // While set, nobody says what becomes of a boot that is submitted.
     lose_boots: bool,
     // How many of the next barriers end without proof.
@@ -211,7 +213,19 @@ impl RegistryClient for Handle {
                 self.apply(request, commands);
             }
         }
-        if !self.durable.borrow().hold_barriers {
+        let through = {
+            let mut durable = self.durable.borrow_mut();
+            let through = !durable.hold_barriers || durable.let_through > 0;
+            if durable.hold_barriers
+                && through
+                && self.events.is_empty()
+                && !self.barriers.is_empty()
+            {
+                durable.let_through -= 1;
+            }
+            through
+        };
+        if through {
             // One barrier is proved at a time, as each is a round of its
             // own with the other voters. What the handle had not seen is
             // applied before the proof.
@@ -913,6 +927,9 @@ fn a_proposal_that_was_lost_or_refused_says_which() {
 #[test]
 fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
     let mut machine = Machine::init();
+    // The node's own proof of contact is asked for and given first, so
+    // that the barriers counted below are the ones the questions cost.
+    machine.poll();
     let asked = machine.durable.borrow().barriers;
     // The registry does not answer for now, and a command is on its way
     // through it.
@@ -949,6 +966,9 @@ fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
 #[test]
 fn a_barrier_without_proof_fails_only_the_questions_it_covered() {
     let mut machine = Machine::init();
+    // The node's own proof of contact is asked for and given first, so
+    // that the barriers lost below are the ones the questions ask for.
+    machine.poll();
     // Two barriers in a row prove nothing. Each question is told so, and
     // none is left waiting.
     machine.durable.borrow_mut().lose_barriers = 2;
@@ -1020,6 +1040,56 @@ fn a_node_that_halts_answers_what_was_still_asked() {
             (4, format!("{:?}", Err::<Outcome, _>(AdminError::NotReady))),
         ]
     );
+}
+
+#[test]
+fn a_node_that_cannot_prove_contact_turns_clients_away() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    // The registry stops answering barriers, as for a node that is cut
+    // off from the other voters. The last proof was asked for at zero
+    // and holds for the node timeout.
+    machine.durable.borrow_mut().hold_barriers = true;
+    let timeout = machine.core().view().cluster.settings.node_timeout_ms;
+    machine.pass(timeout - 1);
+    assert!(machine.core().is_ready());
+    machine
+        .publish(2, "orders", None)
+        .expect("still in contact");
+    // The proof runs out. The node may be the only one that thinks its
+    // view is current: it takes no publish and serves no read from a
+    // client, and says it is not ready.
+    machine.pass(1);
+    assert!(!machine.core().is_ready());
+    assert_eq!(machine.core().status(), Status::Running);
+    assert_eq!(
+        machine.publish(3, "orders", None),
+        Err(PublishError::ShardUnavailable)
+    );
+    let refused = machine.read_as(7, "orders", 0);
+    assert!(
+        matches!(refused[..], [(7, Err(ReadError::Unavailable))]),
+        "{refused:?}"
+    );
+    // Something is due, so a host comes back to look.
+    assert!(machine.core().next_deadline().is_some());
+    // The barrier that was asked for before the proof ran out is
+    // answered at last, a whole timeout later. It proves contact as of
+    // the moment it was asked for, which is too long ago by now: the
+    // node stays as it is and asks afresh.
+    machine.pass(timeout);
+    machine.durable.borrow_mut().let_through = 1;
+    machine.poll();
+    assert!(!machine.core().is_ready());
+    // The fresh one is answered, and the node serves again.
+    machine.durable.borrow_mut().hold_barriers = false;
+    machine.poll();
+    assert!(machine.core().is_ready());
+    machine
+        .publish(4, "orders", None)
+        .expect("in contact again");
+    let batch = machine.read("orders", 0).expect("a batch");
+    assert_eq!(delivered(&batch).len(), 3);
 }
 
 #[test]
@@ -1575,6 +1645,9 @@ fn a_commit_is_dated_when_it_happens_not_when_the_poll_began() {
     // 120,039 ms after that poll began, and less than a window after the
     // commit: a retry is still a duplicate.
     machine.set_ms(120_039);
+    // The host calls, as it does all the time, and the node proves that
+    // it is still in contact before it takes a client's publish.
+    machine.poll();
     assert_eq!(machine.publish(2, "orders", Some("m")), Ok((1, 1, true)));
 }
 

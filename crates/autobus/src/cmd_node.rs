@@ -5,11 +5,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use autobus_core::id::JoinToken;
+use autobus_core::peer::LinkClass;
 use autobus_nats::parse_roles;
 use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+use crate::duration::parse_duration;
 use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, GlobalOpts};
 
 /// Arguments of `autobus init`.
@@ -40,6 +42,22 @@ pub struct InitArgs {
     /// The zone of this node.
     #[arg(long, value_name = "Z")]
     zone: Option<String>,
+    /// Comma-separated roles of this node (`storage`, `sequencer`).
+    #[arg(
+        long,
+        default_value = "storage,sequencer",
+        value_delimiter = ',',
+        value_name = "ROLES"
+    )]
+    roles: Vec<String>,
+    /// The largest deduplication window the cluster can ever be set to
+    /// (e.g. `10m`), fixed for its life. Without it, the window the
+    /// cluster starts with.
+    #[arg(long, value_name = "DUR")]
+    max_dedup_window: Option<String>,
+    /// Run the node once the cluster is created, as `run` would.
+    #[arg(long)]
+    run: bool,
     /// Accept a filesystem the store would otherwise refuse. For
     /// development and tests.
     #[arg(long)]
@@ -91,6 +109,9 @@ pub struct JoinArgs {
         value_name = "ROLES"
     )]
     roles: Vec<String>,
+    /// Run the node once it has joined, as `run` would.
+    #[arg(long)]
+    run: bool,
     /// Accept a filesystem the store would otherwise refuse. For
     /// development and tests.
     #[arg(long)]
@@ -116,8 +137,23 @@ pub struct RunArgs {
     allow_unsafe_fs: bool,
 }
 
-/// Creates a cluster of one node.
-pub fn init(args: &InitArgs) -> u8 {
+/// Creates a cluster of one node, and runs the node if asked to.
+pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
+    let roles = match parse_roles(&args.roles) {
+        Ok(roles) => roles,
+        Err(error) => {
+            eprintln!("autobus: init: {error}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+    let max_dedup_window_ms = match args.max_dedup_window.as_deref().map(parse_duration) {
+        None => None,
+        Some(Ok(window)) => Some(u64::try_from(window.as_millis()).unwrap_or(u64::MAX)),
+        Some(Err(error)) => {
+            eprintln!("autobus: init: --max-dedup-window: {error}");
+            return EXIT_INVALID_ARG;
+        }
+    };
     let options = InitOptions {
         data: args.data.clone(),
         meta: args.meta_dir.clone(),
@@ -127,6 +163,8 @@ pub fn init(args: &InitArgs) -> u8 {
         shards: args.shards,
         replication: args.replication,
         zone: args.zone.clone(),
+        roles,
+        max_dedup_window_ms,
         allow_unsafe_fs: args.allow_unsafe_fs,
     };
     match daemon::init(&options) {
@@ -136,7 +174,16 @@ pub fn init(args: &InitArgs) -> u8 {
                 args.data.display(),
                 args.admin_key_out.display()
             );
-            EXIT_OK
+            if !args.run {
+                return EXIT_OK;
+            }
+            let then = RunArgs {
+                data: args.data,
+                meta_dir: args.meta_dir,
+                listen: Some(args.listen),
+                allow_unsafe_fs: args.allow_unsafe_fs,
+            };
+            run(global, then).await
         }
         // Nothing was created: the request itself was at fault.
         Err(error) if error.is_usage() => {
@@ -199,7 +246,16 @@ pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
                 options.token.cluster,
                 args.data.display()
             );
-            EXIT_OK
+            if !args.run {
+                return EXIT_OK;
+            }
+            let then = RunArgs {
+                data: args.data,
+                meta_dir: options.meta,
+                listen: Some(options.listen),
+                allow_unsafe_fs: args.allow_unsafe_fs,
+            };
+            run(global, then).await
         }
         Err(error) if error.is_usage() => {
             eprintln!("autobus: join: {error}");
@@ -262,6 +318,22 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             "autobus: this stop leaves the registry without a majority of its voters: \
              nothing can be decided until enough of them run again"
         ),
+        Notice::LinkFailed {
+            node,
+            class,
+            dialed,
+            reason,
+        } => {
+            let class = match class {
+                Some(LinkClass::Control) => "control ",
+                Some(LinkClass::Data) => "data ",
+                Some(LinkClass::Bulk) => "bulk ",
+                None => "",
+            };
+            let way = if dialed { "to" } else { "from" };
+            eprintln!("autobus: no {class}link {way} node {node}: {reason}");
+        }
+        Notice::LinkUp(node) => eprintln!("autobus: linked with node {node} again"),
     };
     match daemon::run(options, signals.received(), notify).await {
         Ok(()) => EXIT_OK,

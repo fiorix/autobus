@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
-use autobus_core::peer::{MAX_RECORD_BYTES, Origin};
+use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{EpochView, Location, NodeState, Phase, RepairReceipt, ShardView};
 use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
@@ -84,6 +84,18 @@ impl Work {
             && receipt.ranges == [range]
     }
 
+    // A reconnect can change the link while the same boot waits for
+    // the same bytes. Repairs have their own source queue.
+    fn same_check(&self, check: &Self) -> bool {
+        self.origin.class == LinkClass::Control
+            && self.source.is_none()
+            && self.origin.peer == check.origin.peer
+            && self.call.key == check.call.key
+            && self.call.to == check.call.to
+            && self.call.decision == check.call.decision
+            && self.call.range == check.call.range
+    }
+
     fn answer(self, result: Result<RangeDone, RangeError>, out: &mut Vec<Output>) {
         if matches!(result, Err(RangeError::Behind { .. })) {
             out.push(Output::CatchUp {
@@ -101,6 +113,36 @@ impl Work {
 }
 
 impl Replica {
+    fn wait_for_check(&mut self, work: Work, out: &mut Vec<Output>) -> bool {
+        let Some(active) = self.pending.values().find_map(|pending| match pending {
+            Pending::Range(active) if active.same_check(&work) => Some(active),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let repeated = |other: &Work| other.origin == work.origin && other.call == work.call;
+        if repeated(active) {
+            return true;
+        }
+        // Keep the running check for its observation and its timing.
+        // Only the newest retry can still prove anything to this caller.
+        if work.call.id <= active.call.id {
+            work.answer(Err(RangeError::Busy), out);
+        } else if let Some(waiting) = self.rechecks.iter_mut().find(|w| w.same_check(&work)) {
+            if !repeated(waiting) {
+                let skipped = if work.call.id > waiting.call.id {
+                    std::mem::replace(waiting, work)
+                } else {
+                    work
+                };
+                skipped.answer(Err(RangeError::Busy), out);
+            }
+        } else {
+            self.rechecks.push(work);
+        }
+        true
+    }
+
     pub(super) fn on_verify(
         &mut self,
         store: &mut dyn LocalStore,
@@ -112,17 +154,23 @@ impl Replica {
     ) {
         let mut work = Work::new(origin, call, now, Step::Fence);
         work.source = source;
-        let epoch = match self.check_range(store.startup(), &work) {
-            Ok(epoch) => epoch,
+        let member = match self.check_call(&work) {
+            Ok((_, epoch)) => epoch.replica(self.boot.node).map(|replica| Member {
+                key: call.key,
+                sequencer: epoch.sequencer,
+                replica,
+            }),
             Err(error) => return work.answer(Err(error), out),
         };
-        if source.is_some() && self.repair_busy(&work, out) {
-            return;
+        match source {
+            Some(_) if self.repair_busy(work, out) => return,
+            None if self.wait_for_check(work, out) => return,
+            _ => {}
         }
         if self.range_count + self.pulls.len() >= MAX_RANGES {
             return work.answer(Err(RangeError::Busy), out);
         }
-        let Some(replica) = epoch.replica(self.boot.node) else {
+        let Some(member) = member else {
             // A spare holds no original assignment to fence. Ask the
             // store for evidence first, even on a retry after a crash.
             let op = work.verify();
@@ -131,11 +179,6 @@ impl Replica {
         // Another member may have supplied the decision before this one
         // ever saw a seal request. Close admission and settle its accepted
         // tail before asking the disk for evidence.
-        let member = Member {
-            key: epoch.key,
-            sequencer: epoch.sequencer,
-            replica,
-        };
         let op = StoreOp::Fence {
             member,
             applied: self.view.applied,
@@ -177,6 +220,16 @@ impl Replica {
     }
 
     fn check_range(&self, startup: &Startup, work: &Work) -> Result<&EpochView, RangeError> {
+        let (shard, epoch) = self.check_call(work)?;
+        if let Step::Page { ids } = work.step {
+            self.check_page(startup, shard, epoch, &work.call, ids)?;
+        }
+        Ok(epoch)
+    }
+
+    // Copy requests can change sources on a timer. All their admission
+    // checks depend only on the applied view.
+    fn check_call(&self, work: &Work) -> Result<(&ShardView, &EpochView), RangeError> {
         let call = work.call;
         let current = |node, boot| {
             self.view.nodes.get(&node).is_some_and(|entry| {
@@ -240,9 +293,7 @@ impl Replica {
                 check_limit(call.range, d.end)?;
             }
         }
-        if let Step::Page { ids } = work.step {
-            self.check_page(startup, shard, epoch, &call, ids)?;
-        } else {
+        if !matches!(work.step, Step::Page { .. }) {
             if decision.is_none() {
                 return Err(RangeError::Invalid);
             }
@@ -271,7 +322,7 @@ impl Replica {
                 }
             }
         }
-        Ok(epoch)
+        Ok((shard, epoch))
     }
 
     fn check_trim(&self, shard: &ShardView, call: &RangeCall) -> Result<(), RangeError> {
@@ -371,7 +422,7 @@ impl Replica {
     ) {
         let epoch = match self.check_range(store.startup(), &work) {
             Ok(epoch) => epoch,
-            Err(error) => return work.answer(Err(error), out),
+            Err(error) => return self.end_range(store, now, work, Err(error), out),
         };
         let call = work.call;
         let (op, step) = match (work.step, result) {
@@ -392,7 +443,7 @@ impl Replica {
             (Step::Verify, Ok(StoreReply::Verified(receipt)))
                 if work.proves(&receipt, call.range) =>
             {
-                return work.answer(Ok(RangeDone::Verified(receipt)), out);
+                return self.end_range(store, now, work, Ok(RangeDone::Verified(receipt)), out);
             }
             (Step::Verify, Err(StoreError::Unavailable(gap) | StoreError::Corrupt(gap)))
                 if work.source.is_some() =>
@@ -401,7 +452,7 @@ impl Replica {
                     call.range.first().max(gap.first()),
                     call.range.last().min(gap.last()),
                 ) else {
-                    return work.answer(Err(RangeError::Invalid), out);
+                    return self.end_range(store, now, work, Err(RangeError::Invalid), out);
                 };
                 return self.ask(work, missing, now, out);
             }
@@ -409,7 +460,7 @@ impl Replica {
                 if work.proves(&receipt, page) =>
             {
                 if page == call.range {
-                    return work.answer(Ok(RangeDone::Verified(receipt)), out);
+                    return self.end_range(store, now, work, Ok(RangeDone::Verified(receipt)), out);
                 }
                 if let Some(more) = OffsetRange::after(page.last(), through) {
                     return self.ask(work, more, now, out);
@@ -419,15 +470,17 @@ impl Replica {
                 (work.verify(), Step::Verify)
             }
             (Step::Page { .. } | Step::Copy, Ok(StoreReply::Page(page))) => {
-                return work.answer(Ok(RangeDone::Page(page)), out);
+                return self.end_range(store, now, work, Ok(RangeDone::Page(page)), out);
             }
-            (_, Err(error)) => return work.answer(Err(range_error(error, call.range)), out),
-            _ => return work.answer(Err(RangeError::Invalid), out),
+            (_, Err(error)) => {
+                return self.end_range(store, now, work, Err(range_error(error, call.range)), out);
+            }
+            _ => return self.end_range(store, now, work, Err(RangeError::Invalid), out),
         };
         // Expiry prevents another operation. A final result already
         // on disk remains useful if its binding still holds.
         if now >= work.deadline {
-            return work.answer(Err(RangeError::Busy), out);
+            return self.end_range(store, now, work, Err(RangeError::OutOfTime), out);
         }
         work.step = step;
         self.start(store, now, op, Pending::Range(work), out);

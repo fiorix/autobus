@@ -9,10 +9,11 @@
 //! through this one, which waits on the registry and on a connection to
 //! the newcomer and so runs beside the loop, never in it.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use autobus_core::id::{ClusterId, NodeKey};
+use autobus_core::id::{ClusterId, NodeId, NodeKey};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
@@ -23,6 +24,7 @@ use autobus_registry::{Inbox, Outbox, token_hash};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::core::Probe;
+use crate::daemon::Notice;
 use crate::host::{Handle, LinkEvent, LinkEvents, Links, SystemClock};
 
 /// How long a probe of another node's address may take. A voter holds a
@@ -125,7 +127,7 @@ impl Links for NodeLinks {
 
 /// Admits the nodes that ask to join through this one.
 #[derive(Clone)]
-struct Desk {
+pub(crate) struct Desk {
     handle: Handle,
     peer: PeerHandle,
     cluster: ClusterId,
@@ -134,6 +136,23 @@ struct Desk {
 }
 
 impl Desk {
+    /// The desk of a node of `cluster`, whose registry began with
+    /// `genesis`.
+    pub(crate) fn new(
+        handle: Handle,
+        peer: PeerHandle,
+        cluster: ClusterId,
+        genesis: Genesis,
+    ) -> Self {
+        Self {
+            handle,
+            peer,
+            cluster,
+            genesis,
+            permits: Arc::new(Semaphore::new(ADMISSIONS)),
+        }
+    }
+
     // Takes one request. Its answer goes back on the connection it came
     // on, whenever it is ready.
     fn take(&self, link: u64, key: NodeKey, request: JoinRequest) {
@@ -253,25 +272,99 @@ fn differs(known: &autobus_core::registry::NodeView, request: &JoinRequest) -> O
     })
 }
 
+// What the node says about its links, kept for the three classes
+// together. The transport keeps dialing a node that does not answer, on
+// every class. Whoever runs this node is told once, again when the
+// reason changes, and once more when every link that failed is up:
+// saying it at every attempt would bury everything else.
+struct Voice {
+    troubles: Mutex<Troubles>,
+    notices: mpsc::Sender<Notice>,
+}
+
+impl Voice {
+    fn failed(&self, node: NodeId, class: Option<LinkClass>, dialed: bool, reason: String) {
+        let notice = self.troubles().failed(node, class, dialed, reason);
+        self.say(notice);
+    }
+
+    fn up(&self, origin: Origin) {
+        let notice = self.troubles().up(origin.peer.node, origin.class);
+        self.say(notice);
+    }
+
+    fn troubles(&self) -> std::sync::MutexGuard<'_, Troubles> {
+        // Nothing can fail while the lock is held, so it is never found
+        // poisoned by anything but a bug that has already ended a task.
+        self.troubles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Nobody waits for a notice. One that does not fit is dropped.
+    fn say(&self, notice: Option<Notice>) {
+        if let Some(notice) = notice {
+            let _ = self.notices.try_send(notice);
+        }
+    }
+}
+
+// The nodes no link could be made to: the classes that failed and are
+// not up since, and the reasons said since.
+#[derive(Default)]
+struct Troubles {
+    failing: BTreeMap<NodeId, (BTreeSet<LinkClass>, BTreeSet<String>)>,
+}
+
+// How many reasons are said of one node before it is linked again. A
+// node that goes away fails in a few ways in turn, refused on one class
+// and cut off on another; past that, more of them tell nothing new.
+const REASONS: usize = 8;
+
+impl Troubles {
+    fn failed(
+        &mut self,
+        node: NodeId,
+        class: Option<LinkClass>,
+        dialed: bool,
+        reason: String,
+    ) -> Option<Notice> {
+        let (classes, said) = self.failing.entry(node).or_default();
+        classes.extend(class);
+        if said.len() >= REASONS || !said.insert(reason.clone()) {
+            return None;
+        }
+        Some(Notice::LinkFailed {
+            node,
+            class,
+            dialed,
+            reason,
+        })
+    }
+
+    fn up(&mut self, node: NodeId, class: LinkClass) -> Option<Notice> {
+        let (classes, _) = self.failing.get_mut(&node)?;
+        classes.remove(&class);
+        if !classes.is_empty() {
+            return None;
+        }
+        self.failing.remove(&node);
+        Some(Notice::LinkUp(node))
+    }
+}
+
 /// Fits the transport to the node: the links for the host loop, and the
-/// queues its events arrive on. Must be called inside the runtime that
-/// runs the loop.
+/// queues its events arrive on. Requests to join go to `desk`, and what
+/// goes wrong with a link is said on `notices`. Must be called inside the
+/// runtime that runs the loop.
 pub(crate) fn fit(
     peer: PeerHandle,
     receivers: PeerReceivers,
     inbox: Inbox,
-    handle: Handle,
+    desk: Desk,
     clock: SystemClock,
-    cluster: ClusterId,
-    genesis: Genesis,
+    notices: mpsc::Sender<Notice>,
 ) -> (NodeLinks, LinkEvents) {
-    let desk = Desk {
-        handle,
-        peer: peer.clone(),
-        cluster,
-        genesis,
-        permits: Arc::new(Semaphore::new(ADMISSIONS)),
-    };
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
     let (bulk, bulk_events) = mpsc::channel(EVENTS);
@@ -280,12 +373,16 @@ pub(crate) fn fit(
         inbox,
         answers: control.clone(),
     };
+    let voice = Arc::new(Voice {
+        troubles: Mutex::default(),
+        notices,
+    });
     for (from, to) in [
         (receivers.control, control),
         (receivers.data, data),
         (receivers.bulk, bulk),
     ] {
-        tokio::spawn(pump(from, to, clock, desk.clone()));
+        tokio::spawn(pump(from, to, clock, desk.clone(), Arc::clone(&voice)));
     }
     let events = LinkEvents {
         control: control_events,
@@ -303,6 +400,7 @@ async fn pump(
     to: mpsc::Sender<LinkEvent>,
     clock: SystemClock,
     desk: Desk,
+    voice: Arc<Voice>,
 ) {
     loop {
         // The loop may end while this side is idle. Without a look at
@@ -316,7 +414,10 @@ async fn pump(
             return;
         };
         let event = match event {
-            PeerEvent::Up { origin } => LinkEvent::Up(origin),
+            PeerEvent::Up { origin } => {
+                voice.up(origin);
+                LinkEvent::Up(origin)
+            }
             PeerEvent::Down { origin, .. } => LinkEvent::Down(origin),
             // The transport says when the message arrived. On the node's
             // clock that is now, less what has passed since: the time
@@ -336,11 +437,71 @@ async fn pump(
                 continue;
             }
             // A link that did not come up is dialed again by the
-            // transport. The loop has nothing to do about it.
-            PeerEvent::HandshakeFailed { .. } => continue,
+            // transport. The loop has nothing to do about it; whoever
+            // runs the node may have.
+            PeerEvent::HandshakeFailed {
+                node,
+                class,
+                dialed,
+                error,
+            } => {
+                if let Some(node) = node {
+                    voice.failed(node, class, dialed, error.to_string());
+                }
+                continue;
+            }
         };
         if to.send(event).await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Whether the failure of a link this node dialed is said.
+    fn said(troubles: &mut Troubles, node: u64, class: LinkClass, reason: &str) -> bool {
+        let notice = troubles.failed(NodeId(node), Some(class), true, reason.to_owned());
+        notice.is_some()
+    }
+
+    #[test]
+    fn a_node_that_cannot_be_reached_is_named_once_until_something_changes() {
+        use LinkClass::{Bulk, Control, Data};
+        let mut troubles = Troubles::default();
+        let refused = "connection refused";
+        let notice = troubles.failed(NodeId(3), Some(Control), true, refused.to_owned());
+        let expected = Notice::LinkFailed {
+            node: NodeId(3),
+            class: Some(Control),
+            dialed: true,
+            reason: refused.to_owned(),
+        };
+        assert_eq!(notice, Some(expected));
+        // The transport dials again and again, on three classes.
+        assert!(!said(&mut troubles, 3, Data, refused));
+        assert!(!said(&mut troubles, 3, Bulk, refused));
+        assert!(!said(&mut troubles, 3, Control, refused));
+        // Another node is another matter, and so is another reason, once.
+        assert!(said(&mut troubles, 2, Control, refused));
+        assert!(said(&mut troubles, 3, Data, "not allowed before boot"));
+        assert!(!said(&mut troubles, 3, Bulk, refused));
+        assert!(!said(&mut troubles, 3, Data, "not allowed before boot"));
+        // The node is linked again when every class that failed is up,
+        // and that is said once. A node that was never named is not.
+        assert_eq!(troubles.up(NodeId(3), Control), None);
+        assert_eq!(troubles.up(NodeId(3), Data), None);
+        let linked = troubles.up(NodeId(3), Bulk);
+        assert_eq!(linked, Some(Notice::LinkUp(NodeId(3))));
+        assert_eq!(troubles.up(NodeId(3), Bulk), None);
+        assert_eq!(troubles.up(NodeId(1), Control), None);
+        // What fails after that is said anew, up to a few reasons.
+        assert!(said(&mut troubles, 3, Control, refused));
+        let more = (0..20)
+            .filter(|n| said(&mut troubles, 3, Control, &format!("reason {n}")))
+            .count();
+        assert_eq!(more, REASONS - 1);
     }
 }

@@ -38,6 +38,10 @@ fn start(target: &mut Host, repair: Repair) {
 }
 
 fn take_fetch(target: &mut Host) -> Fetch {
+    take_from(target, NodeId(2))
+}
+
+fn take_from(target: &mut Host, node: NodeId) -> Fetch {
     let Output::Ask {
         to,
         request: Request::Fetch(fetch),
@@ -45,12 +49,45 @@ fn take_fetch(target: &mut Host) -> Fetch {
     else {
         panic!("expected a pull")
     };
-    assert_eq!(to, NodeId(2));
+    assert_eq!(to, node);
     assert_eq!(fetch.select, Select::Copy);
     assert_ne!(fetch.call.id >> 63, 0);
     assert_eq!(fetch.call.to.node, to);
     assert!(fetch.start_ms.is_none());
     fetch
+}
+
+fn offer(target: &mut Host, id: u64, source: Incarnation) -> (Origin, Repair) {
+    let alt = Repair {
+        call: RangeCall {
+            id,
+            to: target.replica.boot,
+            ..decided_call(span(1, 3))
+        },
+        source,
+    };
+    let caller = origin(LinkClass::Control, id);
+    target.send(caller, Request::Repair(alt));
+    (caller, alt)
+}
+
+fn answer(target: &mut Host, caller: Origin, repair: Repair) -> Result<RangeDone, RangeError> {
+    let index = target
+        .out
+        .iter()
+        .position(|output| {
+            matches!(output, Output::Reply { origin, reply: Reply::Range(r) }
+            if *origin == caller && r.call == repair.call)
+        })
+        .expect("answer for this caller and repair");
+    let Output::Reply {
+        reply: Reply::Range(reply),
+        ..
+    } = target.out.remove(index)
+    else {
+        unreachable!()
+    };
+    reply.result
 }
 
 fn link(boot: Incarnation, dialed: bool) -> Origin {
@@ -103,6 +140,247 @@ fn done(target: &mut Host, repair: Repair) {
         Ok(RangeDone::Verified(r)) if r.holder == repair.call.to && r.ranges == [repair.call.range])
     );
     assert_eq!(target.replica.next_deadline(), None);
+}
+
+#[test]
+fn a_lost_pull_switches_to_the_waiting_source_and_answers_its_caller() {
+    let dst = Memory::default();
+    let (mut source, mut target) = pair(&Memory::default(), &dst);
+    let mut alternate = request(&source, &target);
+    let first = Repair {
+        source: boot(1, 5),
+        ..alternate
+    };
+    alternate.call.timeout_ms = 35;
+    alternate.call.required_slot = Slot(19);
+    let x = origin(LinkClass::Control, 77);
+    let y = Origin {
+        peer: link(boot(3, 7), false).peer,
+        ..origin(LinkClass::Control, 78)
+    };
+    start(&mut target, first);
+    let lost = take_from(&mut target, NodeId(1));
+    target.now = MonoTime::from_millis(20);
+    // Two coordinators can use the same call number.
+    target.send(y, Request::Repair(alternate));
+    target.send(y, Request::Repair(alternate));
+    assert!(target.out.is_empty(), "{:?}", target.out);
+
+    target.now = target.replica.next_deadline().unwrap();
+    target.replica.on_timeout(target.now, &mut target.out);
+    let fetch = take_fetch(&mut target);
+    assert_ne!(lost.call.id, fetch.call.id);
+    assert_eq!(fetch.call.timeout_ms, alternate.call.timeout_ms);
+    assert_eq!(fetch.call.required_slot, alternate.call.required_slot);
+    assert_eq!(target.receive(x, first.call), Err(RangeError::Busy));
+    target.out.clear();
+    let reply = serve(&mut source, &target, fetch);
+    let from = link(source.replica.boot, true);
+    deliver(&mut target, from, reply);
+    let fetch = take_fetch(&mut target);
+    assert_eq!(fetch.call.range, span(3, 3));
+    let reply = serve(&mut source, &target, fetch);
+    deliver(&mut target, from, reply);
+    assert!(matches!(
+        target.receive(y, alternate.call),
+        Ok(RangeDone::Verified(receipt)) if receipt.ranges == [alternate.call.range]
+    ));
+    assert_eq!(target.replica.next_deadline(), None);
+    drop(target);
+    dst.crash();
+    let reopened = Host::open(&dst, boot(4, 12));
+    assert_eq!(reopened.store.startup().copies[0].range, span(1, 3));
+}
+
+#[test]
+fn only_two_distinct_sources_for_this_stretch_can_wait() {
+    let (source, mut target) = pair(&Memory::default(), &Memory::default());
+    let mut cluster = view(decided(), 21);
+    let nodes = Arc::make_mut(&mut Arc::make_mut(&mut cluster).nodes);
+    let mut extra = nodes[&NodeId(3)].clone();
+    extra.boot = Some(Slot(20));
+    extra.replica = ReplicaId(5);
+    nodes.insert(NodeId(5), extra);
+    target.replica.on_view(cluster);
+
+    let first = request(&source, &target);
+    start(&mut target, first);
+    take_fetch(&mut target);
+    let mut different = first;
+    different.source = boot(3, 7);
+    different.call.range = span(2, 3);
+    let caller = origin(LinkClass::Control, 90);
+    target.send(caller, Request::Repair(different));
+    assert_eq!(
+        answer(&mut target, caller, different),
+        Err(RangeError::RepairBusy)
+    );
+    let (x, duplicate) = offer(&mut target, 1, first.source);
+    assert_eq!(
+        answer(&mut target, x, duplicate),
+        Err(RangeError::RepairBusy)
+    );
+    let (y, second) = offer(&mut target, 2, boot(3, 7));
+    target.send(y, Request::Repair(second));
+    let (z, duplicate) = offer(&mut target, 3, second.source);
+    assert_eq!(
+        answer(&mut target, z, duplicate),
+        Err(RangeError::RepairBusy)
+    );
+    offer(&mut target, 4, boot(1, 5));
+    let (last, overflow) = offer(&mut target, 5, boot(5, 20));
+    assert_eq!(
+        answer(&mut target, last, overflow),
+        Err(RangeError::RepairBusy)
+    );
+    assert!(target.out.is_empty());
+    assert_eq!(target.replica.alternates.len(), 2);
+    assert_eq!(target.replica.pulls.len(), 1);
+    assert_eq!(target.replica.range_count, 0);
+}
+
+#[test]
+fn a_failed_second_page_keeps_the_installed_prefix_and_the_next_sources_in_order() {
+    let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+    let first = request(&source, &target);
+    start(&mut target, first);
+    let page = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, page);
+    // Other coordinators ask while the first page is on disk.
+    target.replica.on_reply(
+        &mut target.store,
+        target.now,
+        link(first.source, true),
+        reply,
+        &mut target.out,
+    );
+    assert_eq!(target.replica.range_count, 1);
+    let (y, second) = offer(&mut target, 2, boot(3, 7));
+    let (z, third) = offer(&mut target, 3, boot(1, 5));
+    target.drive();
+    for (caller, current) in [(origin(LinkClass::Control, 77), first), (y, second)] {
+        let page = take_from(&mut target, current.source.node);
+        assert_eq!(page.call.range, span(3, 3));
+        let failure = RangeError::Unavailable(page.call.range);
+        let reply = Reply::Range(Box::new(RangeReply {
+            call: page.call,
+            result: Err(failure),
+        }));
+        deliver(&mut target, link(current.source, true), reply);
+        assert_eq!(answer(&mut target, caller, current), Err(failure));
+    }
+    let last = take_from(&mut target, third.source.node);
+    assert_eq!(last.call.range, span(3, 3));
+    assert!(target.out.is_empty());
+    assert!(target.replica.alternates.is_empty());
+    target.replica.on_store_event(
+        &mut target.store,
+        target.now,
+        StoreEvent::Halted,
+        &mut target.out,
+    );
+    assert_eq!(answer(&mut target, z, third), Err(RangeError::Io));
+}
+
+#[test]
+fn an_alternate_needs_the_same_decision_and_a_current_boot_at_promotion() {
+    for change_decision in [false, true] {
+        let (source, mut target) = pair(&Memory::default(), &Memory::default());
+        let first = request(&source, &target);
+        start(&mut target, first);
+        take_fetch(&mut target);
+        let (y, second) = offer(&mut target, 2, boot(3, 7));
+        let (z, third) = offer(&mut target, 3, boot(1, 5));
+        let mut epoch = decided();
+        if change_decision {
+            epoch.decision.as_mut().unwrap().version += 1;
+        }
+        target
+            .replica
+            .on_view(with_boot(view(epoch, 21), boot(3, 21)));
+        target.now = target.replica.next_deadline().unwrap();
+        target.replica.on_timeout(target.now, &mut target.out);
+        assert_eq!(
+            answer(&mut target, origin(LinkClass::Control, 77), first),
+            Err(RangeError::Busy)
+        );
+        assert_eq!(answer(&mut target, y, second), Err(RangeError::Stale));
+        if change_decision {
+            assert_eq!(answer(&mut target, z, third), Err(RangeError::Stale));
+            assert_eq!(target.replica.next_deadline(), None);
+        } else {
+            take_from(&mut target, third.source.node);
+        }
+        assert!(target.out.is_empty() && target.replica.alternates.is_empty());
+    }
+}
+
+#[test]
+fn a_source_that_reboots_during_install_leaves_the_next_caller_to_verify() {
+    let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+    let first = request(&source, &target);
+    start(&mut target, first);
+    let page = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, page);
+    target.replica.on_reply(
+        &mut target.store,
+        target.now,
+        link(first.source, true),
+        reply,
+        &mut target.out,
+    );
+    let (y, second) = offer(&mut target, 2, boot(3, 7));
+    target
+        .replica
+        .on_view(with_boot(view(decided(), 21), boot(2, 21)));
+    target.drive();
+    assert_eq!(
+        answer(&mut target, origin(LinkClass::Control, 77), first),
+        Err(RangeError::Stale)
+    );
+    let fetch = take_from(&mut target, second.source.node);
+    assert_eq!(fetch.call.range, span(3, 3));
+    assert!(target.out.is_empty());
+    target.now = target.replica.next_deadline().unwrap();
+    target.replica.on_timeout(target.now, &mut target.out);
+    assert_eq!(answer(&mut target, y, second), Err(RangeError::Busy));
+}
+
+#[test]
+fn waiting_calls_verify_the_synced_copy_or_learn_of_a_halt() {
+    for halt in [false, true] {
+        let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+        let first = request(&source, &target);
+        start(&mut target, first);
+        let (y, second) = offer(&mut target, 2, boot(3, 7));
+        let (z, third) = offer(&mut target, 3, boot(1, 5));
+        target.send(y, Request::Repair(second));
+        if halt {
+            take_fetch(&mut target);
+            target.replica.on_store_event(
+                &mut target.store,
+                target.now,
+                StoreEvent::Halted,
+                &mut target.out,
+            );
+        } else {
+            for _ in 0..2 {
+                let page = take_fetch(&mut target);
+                let reply = serve(&mut source, &target, page);
+                deliver(&mut target, link(first.source, true), reply);
+            }
+        }
+        let result = answer(&mut target, origin(LinkClass::Control, 77), first);
+        if halt {
+            assert_eq!(result, Err(RangeError::Io));
+        } else {
+            assert!(matches!(result, Ok(RangeDone::Verified(_))));
+        }
+        assert_eq!(answer(&mut target, y, second), result);
+        assert_eq!(answer(&mut target, z, third), result);
+        assert!(target.out.is_empty() && target.replica.alternates.is_empty());
+        assert_eq!(target.replica.next_deadline(), None);
+    }
 }
 
 #[test]
@@ -178,8 +456,7 @@ fn both_sides_can_crash_between_pages_and_resume_from_the_first_missing_offset()
     }
 }
 
-#[test]
-fn a_short_original_is_fenced_and_never_promotes_copies_into_its_tail() {
+fn short_original() -> (Host, Host, Member) {
     let mut source = Host::new();
     source.write(3);
     source.flush();
@@ -192,6 +469,46 @@ fn a_short_original_is_fenced_and_never_promotes_copies_into_its_tail() {
     target.send(origin(LinkClass::Data, 1), Request::Store(store));
     target.drive();
     update(&mut source, &mut target);
+    (source, target, member)
+}
+
+#[test]
+fn a_slow_scan_leaves_time_to_fetch_on_the_longer_retry() {
+    let (mut source, mut target, _) = short_original();
+    let mut repair = request(&source, &target);
+    // Fence and seal once so the delayed operation is the scan itself.
+    assert_eq!(
+        target.query(Request::Verify(repair.call)),
+        Err(RangeError::Unavailable(span(2, 3)))
+    );
+    let caller = origin(LinkClass::Control, 77);
+    for timeout in [60_000, 120_000] {
+        repair.call.id += 1;
+        repair.call.timeout_ms = timeout;
+        target.out.clear();
+        target.send(caller, Request::Repair(repair));
+        assert_eq!(target.replica.range_count, 1);
+        target.now = target.now + std::time::Duration::from_millis(60_100);
+        target.drive();
+        if timeout == 60_000 {
+            assert_eq!(
+                answer(&mut target, caller, repair),
+                Err(RangeError::OutOfTime)
+            );
+            assert!(target.out.is_empty() && target.replica.pulls.is_empty());
+        }
+    }
+    let fetch = take_fetch(&mut target);
+    assert_eq!(fetch.call.timeout_ms, 59_900);
+    assert_eq!(fetch.call.range, span(2, 3));
+    let reply = serve(&mut source, &target, fetch);
+    deliver(&mut target, link(repair.source, true), reply);
+    done(&mut target, repair);
+}
+
+#[test]
+fn a_short_original_is_fenced_and_never_promotes_copies_into_its_tail() {
+    let (mut source, mut target, member) = short_original();
     let repair = request(&source, &target);
     start(&mut target, repair);
     let fetch = take_fetch(&mut target);

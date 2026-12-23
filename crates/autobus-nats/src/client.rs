@@ -25,9 +25,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
-    ClusterInfoResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
-    NodePromoteResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse,
-    TokenCreateRequest, TokenCreateResponse,
+    ClusterInfoResponse, KeyListRequest, KeyListResponse, NodeListRequest, NodeListResponse,
+    NodePromoteRequest, NodePromoteResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
+    TokenListResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -356,6 +357,39 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<TokenCreateResponse>(&payload)
+    }
+
+    /// Fetches one page of join tokens via `$AB.API.TOKEN.LIST` (admin
+    /// permission).
+    pub async fn token_list(
+        &self,
+        req: &TokenListRequest,
+    ) -> Result<TokenListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("TokenListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.TOKEN.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<TokenListResponse>(&payload)
+    }
+
+    /// Fetches one page of active client keys via `$AB.API.KEY.LIST` (admin
+    /// permission).
+    pub async fn key_list(&self, req: &KeyListRequest) -> Result<KeyListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("KeyListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.KEY.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<KeyListResponse>(&payload)
     }
 
     /// Fetches cluster overview and settings via `$AB.API.INFO` (read permission).

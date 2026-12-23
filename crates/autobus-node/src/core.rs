@@ -180,6 +180,11 @@ const STORE_FAIL_GRACE: Duration = Duration::from_secs(5);
 /// Identifies one read to its caller.
 pub type ReadId = u64;
 
+/// How often a node proves anew that it is in contact with a majority of
+/// the registry's voters. Each proof holds for the node timeout, so a few
+/// may be lost before clients are turned away.
+const FRESHNESS_EVERY: Duration = Duration::from_secs(1);
+
 /// Identifies one question to the registry to its caller.
 pub type AskId = u64;
 
@@ -327,6 +332,15 @@ pub struct Core<S, R, C> {
     catch_up_to: Slot,
     catching_up: Option<RequestId>,
     catch_up_at: Option<MonoTime>,
+    // Until when this node is known to have been in contact with a
+    // majority of the registry's voters: the start of the last barrier
+    // that was proved, plus the node timeout. Past it the node admits no
+    // client: it may be cut off, and what it would tell them old.
+    fresh_until: Option<MonoTime>,
+    // The barrier that is out for the next proof, and when the one after
+    // is asked for.
+    freshness: Option<RequestId>,
+    freshness_at: MonoTime,
     // Questions that wait for proof that the view is current: those the
     // barrier in flight covers, and those put after it was asked for. A
     // barrier proves nothing about what was decided after it began, so
@@ -411,6 +425,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
+            fresh_until: None,
+            freshness: None,
+            freshness_at: now,
             fresh: None,
             fresh_next: Vec::new(),
             proposed: BTreeMap::new(),
@@ -446,7 +463,22 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.status == Status::Running && !self.full
+        // By the last reading of the clock, which every call of the host
+        // refreshes: a look at readiness does not read it again.
+        self.status == Status::Running && !self.full && self.in_contact(self.now)
+    }
+
+    // Notes a proof of contact that was asked for at `started`.
+    fn in_contact_since(&mut self, started: MonoTime) {
+        let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
+        let until = started + timeout;
+        self.fresh_until = Some(self.fresh_until.map_or(until, |known| known.max(until)));
+    }
+
+    // Whether the last proof of contact with a majority of the voters
+    // still holds at `now`.
+    fn in_contact(&self, now: MonoTime) -> bool {
+        self.fresh_until.is_some_and(|until| now < until)
     }
 
     /// The latest applied registry state.
@@ -528,6 +560,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 grace,
                 self.failing,
                 self.catch_up_at,
+                // The next proof of contact, and the end of the last: a
+                // host that reads readiness has to look again then.
+                (self.status == Status::Running && self.freshness.is_none())
+                    .then_some(self.freshness_at),
+                self.fresh_until.filter(|_| self.status == Status::Running),
             ])
             .flatten()
             .min()
@@ -555,6 +592,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // think the other sequences would send it round for ever.
     fn admit(&mut self, token: Token, publish: Publish, forward: Option<u64>) {
         if self.status != Status::Running {
+            self.ack(token, Err(PublishError::ShardUnavailable));
+            return;
+        }
+        // A publish a client brought to this node is turned away while
+        // the node cannot prove it is in contact with the cluster. One
+        // that another node took and handed over was admitted there.
+        if forward.is_some() && !self.in_contact(self.now) {
             self.ack(token, Err(PublishError::ShardUnavailable));
             return;
         }
@@ -800,6 +844,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         {
             forward.link = Some(origin.link);
         }
+        // An answer to what this node asks to close an epoch comes back
+        // on the connection the call left on. The coordinator notes
+        // which, so that it knows when none can come any more.
+        if let Outbound::To {
+            message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
+            ..
+        } = message
+            && let Some(process) = &mut self.process
+        {
+            process.coordinator.on_sent(request, origin.link);
+        }
     }
 
     /// A link is up. What its predecessor may have lost and nothing else
@@ -846,6 +901,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
         self.taken.retain(|_, (from, _)| from.link != origin.link);
+        // What this node asked over that connection to close an epoch
+        // is answered there or not at all, so not any more. The
+        // coordinator asks again soon instead of waiting out the time it
+        // had given.
+        if let Some(process) = &mut self.process {
+            process.coordinator.on_link_down(self.now, origin.link);
+        }
     }
 
     /// The transport could not take `message`: its queue was full, or the
@@ -883,6 +945,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     .and_then(|process| process.sequencers.get_mut(&key))
                 {
                     sequencer.on_unsent(now, &request);
+                }
+            }
+            // A verification or a copy that did not leave told its
+            // holder nothing either, and the holder may need minutes for
+            // one that does: the coordinator is told, so that it does
+            // not wait that long for an answer that cannot come.
+            Outbound::To {
+                message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
+                ..
+            } => {
+                if let Some(process) = &mut self.process {
+                    process.coordinator.on_unsent(now, &request);
                 }
             }
             _ => {}
@@ -1095,7 +1169,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// [`take_reads`](Self::take_reads).
     pub fn read(&mut self, id: ReadId, request: ReadRequest) {
         self.tick();
-        if self.status != Status::Running {
+        if self.status != Status::Running || !self.in_contact(self.now) {
             self.finished.push((id, Err(ReadError::Unavailable)));
             return;
         }
@@ -1364,8 +1438,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             // The view is proved current. The boot is requested from it,
             // and repeated as it is from here on.
-            RegistryEvent::Barrier { request, .. } if Some(request) == self.boot_barrier => {
+            RegistryEvent::Barrier {
+                request, started, ..
+            } if Some(request) == self.boot_barrier => {
                 self.boot_barrier = None;
+                // The barrier is also the node's first proof of contact.
+                self.in_contact_since(started);
                 self.request_boot();
             }
             // No proof: the barrier is asked for again after a pause. A
@@ -1483,6 +1561,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             {
                 self.catching_up = None;
                 self.catch_up_at = Some(self.now + CATCH_UP_PACE);
+            }
+            // Contact with a majority is proved as of the moment the
+            // barrier was asked for, not of its answer: an answer that
+            // took long proves little about now.
+            RegistryEvent::Barrier {
+                request, started, ..
+            } if Some(request) == self.freshness => {
+                self.freshness = None;
+                self.in_contact_since(started);
+            }
+            // No proof this time. The next is asked for in its turn.
+            RegistryEvent::Unknown { request, .. } | RegistryEvent::Refused { request, .. }
+                if Some(request) == self.freshness =>
+            {
+                self.freshness = None;
             }
             RegistryEvent::Barrier { request, .. } if self.covers(request) => {
                 self.fresh_ended(true);
@@ -2193,6 +2286,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
                 None => self.boot_barrier = Some(self.registry.read_barrier(now)),
             }
+        }
+        // A running node keeps proving that it is in contact with a
+        // majority of the voters, one barrier at a time.
+        if self.status == Status::Running && self.freshness.is_none() && now >= self.freshness_at {
+            self.freshness = Some(self.registry.read_barrier(now));
+            self.freshness_at = now + FRESHNESS_EVERY;
         }
         // Registry time advances by what passed here since the last tick
         // applied. A tick that was lost is proposed again after a pause,
