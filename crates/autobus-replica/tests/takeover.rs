@@ -1,5 +1,5 @@
 //! The target can reach one of its two sources. Only its bulk fetches
-//! from the first are lost. Every coordinator gets its control replies.
+//! from the first are lost. Its control reply can arrive after repair.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use autobus_core::registry::{
 };
 use autobus_core::store::{LocalStore, StoreOp};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{Repair, Reply, Request, Seal, Store, StoreAnswer};
+use autobus_core::wire::{RangeCall, RangeDone, Repair, Reply, Request, Seal, Store, StoreAnswer};
 use autobus_registry::{Registry, TestNode};
 use autobus_replica::{Output, Replica};
 use autobus_shard::coordinator::{Coordinator, Output as Action};
@@ -69,6 +69,19 @@ impl Host {
         self.replica
             .on_request(&mut self.store, self.now, origin, request, &mut self.out);
         self.drive();
+    }
+
+    fn recheck(&mut self, now: MonoTime, who: Incarnation, call: RangeCall) -> Reply {
+        let caller = incoming(who, LinkClass::Control);
+        self.now = now;
+        self.send(caller, Request::Verify(call));
+        let Some(Output::Reply { origin, reply }) = self.out.pop() else {
+            panic!("missing recheck of the first source");
+        };
+        assert_eq!(origin, caller);
+        assert!(matches!(&reply, Reply::Range(r)
+            if r.call == call && matches!(r.result, Ok(RangeDone::Verified(_)))));
+        reply
     }
 
     fn drive(&mut self) {
@@ -310,10 +323,13 @@ fn recover(contended: bool) {
     let [a, b, t] = hosts.each_ref().map(|h| h.boot);
     let mut coordinators = BTreeMap::new();
     let mut arrivals = BTreeMap::new();
-    for (who, at) in [(a, 0), (b, 768)]
-        .into_iter()
-        .take(if contended { 2 } else { 1 })
-    {
+    // In the single-caller case B must hear back from A over control.
+    let callers = if contended {
+        vec![(a, 0), (b, 768)]
+    } else {
+        vec![(b, 0)]
+    };
+    for &(who, at) in &callers {
         let (coordinator, request) = caller(
             who,
             &mut hosts,
@@ -324,7 +340,9 @@ fn recover(contended: bool) {
         coordinators.insert(who.node, coordinator);
         arrivals.insert(at, (who, Some(request)));
     }
-    let [_, mut source, mut target] = hosts;
+    let [mut first_source, mut source, mut target] = hosts;
+    let mut delayed = None;
+    let mut checked = vec![];
     let mut fetched = vec![];
     let mut recovered = vec![];
     while recovered.is_empty() {
@@ -386,11 +404,32 @@ fn recover(contended: bool) {
                 Output::Reply { origin, reply } => {
                     let who = origin.peer.incarnation(GENERATION).unwrap();
                     let mut out = vec![];
-                    coordinators.get_mut(&who.node).unwrap().on_reply(
-                        MonoTime::from_millis(at + 4),
-                        reply,
-                        &mut out,
-                    );
+                    let coordinator = coordinators.get_mut(&who.node).unwrap();
+                    let now = MonoTime::from_millis(at + 4);
+                    coordinator.on_reply(now, reply, &mut out);
+                    if let [
+                        Action::Send {
+                            to,
+                            request: Request::Verify(call),
+                        },
+                    ] = out.as_slice()
+                    {
+                        assert_eq!((*to, call.to), (a.node, a));
+                        checked.push(who.node);
+                        let reply = first_source.recheck(now, who, *call);
+                        out.clear();
+                        if contended {
+                            coordinator.on_reply(now, reply, &mut out);
+                        } else {
+                            assert!(delayed.replace(reply).is_none());
+                        }
+                    } else if let Some(reply) = delayed.take() {
+                        // B repaired T. While A is silent its earlier
+                        // receipt cannot supply the third copy.
+                        assert!(out.is_empty(), "recovered without A: {out:?}");
+                        coordinator.on_reply(now, reply, &mut out);
+                        assert!(matches!(out.as_slice(), [Action::Propose(_)]));
+                    }
                     if out.is_empty() {
                         assert!(arrivals.insert(at + 504, (who, None)).is_none());
                         continue;
@@ -414,6 +453,12 @@ fn recover(contended: bool) {
         }
     }
     assert_eq!(recovered.len(), 1);
+    assert!(
+        checked
+            .into_iter()
+            .eq(callers.iter().map(|(who, _)| who.node))
+    );
+    assert!(delayed.is_none());
     let expected = if contended {
         vec![(0, a.node), (60_240, a.node), (120_240, b.node)]
     } else {
