@@ -84,6 +84,10 @@ const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
 /// a single message ID still comes back in bounded pieces.
 const ID_SCAN_SPAN: u64 = 65_536;
 
+/// The most pages one scan takes in a row when the store has them at
+/// hand. Then everything else the node has to do gets its turn.
+const ID_SCAN_PAGES: u32 = 16;
+
 // The message IDs of earlier epochs, being read from this node's own
 // store for a sequencer that started without them. With them it knows
 // every ID still inside its window and takes publishes with IDs at once.
@@ -154,6 +158,9 @@ struct Forwarding {
     // that connection can bring its outcome, and only its end can leave
     // the outcome unknown.
     link: Option<u64>,
+    // When it was handed over to be sent. What it then waits before it
+    // leaves comes off the time it has for admission.
+    made: MonoTime,
     // When the wait for its outcome ends.
     until: MonoTime,
 }
@@ -562,6 +569,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             Forwarding {
                 token,
                 link: None,
+                made: now,
                 until: now + wait,
             },
         );
@@ -834,10 +842,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 message: PeerMessage::Request(request @ (Request::Store(_) | Request::Commit(_))),
                 ..
             } => {
-                if let Some(process) = &mut self.process {
-                    for sequencer in process.sequencers.values_mut() {
-                        sequencer.on_unsent(now, &request);
-                    }
+                let key = match &request {
+                    Request::Store(store) => store.member.key,
+                    Request::Commit(commit) => commit.member.key,
+                    _ => return,
+                };
+                if let Some(sequencer) = self
+                    .process
+                    .as_mut()
+                    .and_then(|process| process.sequencers.get_mut(&key))
+                {
+                    sequencer.on_unsent(now, &request);
                 }
             }
             _ => {}
@@ -845,8 +860,40 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     /// What is to be sent to other nodes since the last call, in order.
+    /// A publish on its way to another node is charged the time it
+    /// waited here since it was handed over, and one that has none left
+    /// does not leave: nothing was assigned, and its publisher is told.
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
-        std::mem::take(&mut self.outbound)
+        self.tick();
+        let now = self.now;
+        let mut batch = std::mem::take(&mut self.outbound);
+        let mut late = Vec::new();
+        batch.retain_mut(|outbound| {
+            let Outbound::To {
+                message: PeerMessage::Forward(forward),
+                ..
+            } = outbound
+            else {
+                return true;
+            };
+            let Some(made) = self.forwards.get(&forward.id).map(|known| known.made) else {
+                // Its wait already ended. Nobody waits for it.
+                return false;
+            };
+            let waited = u64::try_from(now.saturating_since(made).as_millis()).unwrap_or(u64::MAX);
+            if waited >= forward.budget_ms {
+                late.push(forward.id);
+                return false;
+            }
+            forward.budget_ms -= waited;
+            true
+        });
+        for id in late {
+            if let Some(forward) = self.forwards.remove(&id) {
+                self.ack(forward.token, Err(PublishError::CapacityExhausted));
+            }
+        }
+        batch
     }
 
     /// Outcomes of publishes since the last call.
@@ -1726,12 +1773,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // Reads on for one scan until the store keeps it waiting, the scan is
     // through, or something ends it.
     fn scan_on(&mut self, key: EpochKey) {
+        let mut pages = 0;
         loop {
             // The time is read again for every step: pages that come at
             // once must not leave the hand-over with a reading from
             // before them.
             self.tick();
             let now = self.now;
+            if pages == ID_SCAN_PAGES {
+                // It goes on at the next call, which is due at once.
+                if let Some(scan) = self.id_scans.get_mut(&key) {
+                    scan.retry_at = Some(now);
+                }
+                return;
+            }
+            pages += 1;
             let wanted = self
                 .process
                 .as_ref()

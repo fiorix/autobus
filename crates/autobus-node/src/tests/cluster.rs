@@ -918,6 +918,50 @@ fn a_commit_that_a_full_queue_refused_is_sent_again() {
 }
 
 #[test]
+fn a_publish_is_charged_the_time_it_waits_to_leave_for_the_sequencer() {
+    let mut cluster = Cluster::new();
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    let handed = |cluster: &mut Cluster, token: u64| {
+        let publish = Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"waits"),
+            expected_generation: None,
+            min_dedup_ms: None,
+        };
+        cluster.core(ingress).publish_within(token, publish, 50);
+    };
+    let left = |outbound: &[Outbound]| {
+        outbound.iter().find_map(|outbound| match outbound {
+            Outbound::To {
+                to,
+                message: PeerMessage::Forward(forward),
+                ..
+            } => Some((to.0, forward.budget_ms)),
+            _ => None,
+        })
+    };
+    // It had 50 ms and waited 10 before it left: the sequencer is told
+    // 40.
+    handed(&mut cluster, 71);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 10);
+    let said = cluster.core(ingress).take_outbound();
+    assert_eq!(left(&said), Some((sequencer, 40)));
+    // One that waited longer than it had never leaves, and its
+    // publisher is told at once that nothing came of it.
+    handed(&mut cluster, 72);
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 60);
+    let said = cluster.core(ingress).take_outbound();
+    assert_eq!(left(&said), None);
+    let acks = cluster.core(ingress).take_acks();
+    assert!(
+        acks.contains(&(72, Err(PublishError::CapacityExhausted))),
+        "{acks:?}"
+    );
+}
+
+#[test]
 fn a_publish_that_used_up_its_time_in_this_nodes_queue_is_refused() {
     let mut cluster = Cluster::new();
     let (sequencer, ingress, _) = others(&cluster, "orders");

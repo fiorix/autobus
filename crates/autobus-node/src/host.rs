@@ -481,10 +481,6 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 self.core.stop();
             }
             self.core.poll();
-            // The links learn of a changed view or boot before anything
-            // more is sent on them: what the view no longer allows must
-            // not carry a message that was queued under the old one.
-            self.tell_links();
             self.carry();
             for (token, result) in self.core.take_acks() {
                 if let Some(reply) = publishes.remove(&token) {
@@ -558,7 +554,12 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 () = self.wakeup.0.notified() => {}
                 event = next_event(&mut self.data) => self.on_link(LinkClass::Data, event),
                 event = next_event(&mut self.bulk) => self.on_link(LinkClass::Bulk, event),
-                () = tokio::time::sleep(if burst == 0 { sleep } else { Duration::ZERO }) => {}
+                () = tokio::time::sleep(sleep), if burst == 0 => {}
+                // After a burst the loop does not wait at all: more
+                // control events may be queued, and a timer would hold
+                // them back for a tick. It gives way once, so that every
+                // branch above is looked at first.
+                () = tokio::task::yield_now(), if burst > 0 => {}
                 call = self.calls.recv(), if calls_open => {
                     // A stop may have been asked for while this call was on
                     // its way out of the queue. It is honoured first: the
@@ -638,6 +639,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     // once which connection took each message, or that none did. A core
     // that is over says nothing more, also of what it queued before.
     fn carry(&mut self) {
+        // The links learn of a changed view or boot before anything more
+        // is sent on them, whichever way the loop got here: what the view
+        // no longer allows must not carry a message that was queued
+        // under the old one.
+        self.tell_links();
         loop {
             let batch = self.core.take_outbound();
             if batch.is_empty() {
