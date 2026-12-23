@@ -1,10 +1,12 @@
 use super::*;
-use autobus_core::id::{ClusterId, Epoch, EpochKey, GenerationId, Offset, ReplicaId, ShardId};
+use autobus_core::id::{
+    ClusterId, Epoch, EpochKey, GenerationId, NodeKey, Offset, ReplicaId, Roles, ShardId,
+};
 use autobus_core::peer::{LinkClass, PeerId};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
-use autobus_core::registry::{ClusterView, EpochView, Settings, ShardView};
+use autobus_core::registry::{ClusterView, EpochView, NodeState, NodeView, Settings, ShardView};
 use autobus_storage::{Config, Memory, Store as Engine, Worker};
 
 const NOW: MonoTime = MonoTime::ZERO;
@@ -66,6 +68,14 @@ fn epoch() -> EpochView {
     }
 }
 
+fn with_boot(mut view: Arc<RegistryView>, boot: Incarnation) -> Arc<RegistryView> {
+    Arc::make_mut(&mut Arc::make_mut(&mut view).nodes)
+        .get_mut(&boot.node)
+        .unwrap()
+        .boot = Some(boot.boot_slot);
+    view
+}
+
 fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
     Arc::new(RegistryView {
         applied: Slot(applied),
@@ -82,7 +92,28 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
             voters: vec![ReplicaId(1)],
             change: None,
         }),
-        nodes: Arc::default(),
+        nodes: Arc::new(
+            (1..=4)
+                .map(|n| {
+                    (
+                        NodeId(n),
+                        NodeView {
+                            replica: ReplicaId(n as u32),
+                            key: NodeKey([n as u8; 32]),
+                            url: format!("ws://node-{n}"),
+                            zone: None,
+                            roles: Roles::STORAGE,
+                            weight: 1,
+                            state: NodeState::Active,
+                            up: true,
+                            boot: Some(Slot(4 + n)),
+                            stopped: false,
+                            suspected_by: BTreeMap::new(),
+                        },
+                    )
+                })
+                .collect(),
+        ),
         keys: Arc::default(),
         tokens: Arc::default(),
         shards: vec![Arc::new(ShardView {

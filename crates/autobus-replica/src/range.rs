@@ -1,14 +1,17 @@
-//! Evidence for one verification or one page. Admission and completion
+//! Evidence for one verification, repair or page. Admission and completion
 //! use the same checks because a view can change while a disk is busy.
+
+mod pull;
+pub(super) use pull::Pull;
 
 use std::time::Duration;
 
 use autobus_core::codec::Encode;
 use autobus_core::hash::shard_of;
-use autobus_core::id::{Member, NodeId, Offset};
+use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
 use autobus_core::peer::{MAX_CHUNKED, Origin, PeerMessage};
 use autobus_core::range::OffsetRange;
-use autobus_core::registry::{EpochView, Location, NodeState, Phase, ShardView};
+use autobus_core::registry::{EpochView, Location, NodeState, Phase, RepairReceipt, ShardView};
 use autobus_core::store::{
     LocalStore, ReadItems, ReadOp, ReadPage, Select, Startup, StoreError, StoreOp, StoreReply,
 };
@@ -20,6 +23,9 @@ use crate::{Output, Pending, Replica};
 // A sparse queue or a long run without IDs can exhaust neither item
 // nor byte credit. Bound the work even for an empty page.
 const SCAN_OFFSETS: u64 = 4096;
+// Seal barriers can accumulate behind one flush even when the reader
+// pool is bounded. Include those waiters and unanswered pulls.
+const MAX_RANGES: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
@@ -27,7 +33,15 @@ enum Step {
     Seal,
     Flush,
     Verify,
-    Page { ids: bool },
+    Copy,
+    Install {
+        page: OffsetRange,
+        through: Offset,
+        last_ms: u64,
+    },
+    Page {
+        ids: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +50,7 @@ pub(super) struct Work {
     pub(super) call: RangeCall,
     deadline: MonoTime,
     step: Step,
+    source: Option<Incarnation>,
 }
 
 impl Work {
@@ -45,7 +60,31 @@ impl Work {
             call,
             deadline: now + Duration::from_millis(call.timeout_ms),
             step,
+            source: None,
         }
+    }
+
+    fn verify(&mut self) -> StoreOp {
+        self.step = Step::Verify;
+        StoreOp::Verify {
+            key: self.call.key,
+            decided_at: self
+                .call
+                .decision
+                .expect("verification requires a decision")
+                .decided_at,
+            range: self.call.range,
+        }
+    }
+
+    fn proves(&self, receipt: &RepairReceipt, range: OffsetRange) -> bool {
+        receipt.key == self.call.key
+            && receipt.holder == self.call.to
+            && self
+                .call
+                .decision
+                .is_some_and(|d| d.decided_at == receipt.decided_at)
+            && receipt.ranges == [range]
     }
 
     fn answer(self, result: Result<RangeDone, RangeError>, out: &mut Vec<Output>) {
@@ -71,12 +110,26 @@ impl Replica {
         now: MonoTime,
         origin: Origin,
         call: RangeCall,
+        source: Option<Incarnation>,
         out: &mut Vec<Output>,
     ) {
-        let work = Work::new(origin, call, now, Step::Fence);
-        let epoch = match self.check_range(store.startup(), now, &work) {
+        let mut work = Work::new(origin, call, now, Step::Fence);
+        work.source = source;
+        let epoch = match self.check_range(store.startup(), &work) {
             Ok(epoch) => epoch,
             Err(error) => return work.answer(Err(error), out),
+        };
+        if source.is_some() && self.repair_busy(&work, out) {
+            return;
+        }
+        if self.range_count + self.pulls.len() >= MAX_RANGES {
+            return work.answer(Err(RangeError::Busy), out);
+        }
+        let Some(replica) = epoch.replica(self.boot.node) else {
+            // A spare holds no original assignment to fence. Ask the
+            // store for evidence first, even on a retry after a crash.
+            let op = work.verify();
+            return self.start(store, now, op, Pending::Range(work), out);
         };
         // Another member may have supplied the decision before this one
         // ever saw a seal request. Close admission and settle its accepted
@@ -84,9 +137,7 @@ impl Replica {
         let member = Member {
             key: epoch.key,
             sequencer: epoch.sequencer,
-            replica: epoch
-                .replica(self.boot.node)
-                .expect("verification requires an original member"),
+            replica,
         };
         let op = StoreOp::Fence {
             member,
@@ -103,13 +154,17 @@ impl Replica {
         fetch: Fetch,
         out: &mut Vec<Output>,
     ) {
-        let ids = matches!(fetch.select, Select::Ids);
-        let work = Work::new(origin, fetch.call, now, Step::Page { ids });
-        if let Err(error) = self.check_range(store.startup(), now, &work) {
+        let step = match fetch.select {
+            Select::Copy => Step::Copy,
+            Select::Queue(_) => Step::Page { ids: false },
+            Select::Ids => Step::Page { ids: true },
+        };
+        let work = Work::new(origin, fetch.call, now, step);
+        if let Err(error) = self.check_range(store.startup(), &work) {
             return work.answer(Err(error), out);
         }
         let valid = match &fetch.select {
-            Select::Ids => fetch.start_ms.is_none(),
+            Select::Ids | Select::Copy => fetch.start_ms.is_none(),
             Select::Queue(queue) => {
                 shard_of(queue, self.view.cluster.shard_count) == fetch.call.key.shard
             }
@@ -117,23 +172,32 @@ impl Replica {
         if !valid || fetch.max_items == 0 {
             return work.answer(Err(RangeError::Invalid), out);
         }
+        if self.range_count + self.pulls.len() >= MAX_RANGES {
+            return work.answer(Err(RangeError::Busy), out);
+        }
         let op = StoreOp::Read(page_request(fetch, work.deadline));
         self.start(store, now, op, Pending::Range(work), out);
     }
 
-    fn check_range(
-        &self,
-        startup: &Startup,
-        now: MonoTime,
-        work: &Work,
-    ) -> Result<&EpochView, RangeError> {
+    fn check_range(&self, startup: &Startup, work: &Work) -> Result<&EpochView, RangeError> {
         let call = work.call;
+        let current = |node, boot| {
+            self.view.nodes.get(&node).is_some_and(|entry| {
+                entry.boot == Some(boot)
+                    && !matches!(entry.state, NodeState::Blocked | NodeState::Removed)
+            })
+        };
+        if call.timeout_ms == 0 {
+            return Err(RangeError::Invalid);
+        }
         if call.to != self.boot
             || self.view.active_generation() != Some(self.boot.generation)
-            || self.view.nodes.get(&self.boot.node).is_some_and(|node| {
-                node.boot != Some(self.boot.boot_slot)
-                    || matches!(node.state, NodeState::Blocked | NodeState::Removed)
-            })
+            || !current(self.boot.node, self.boot.boot_slot)
+            || !work
+                .origin
+                .peer
+                .boot
+                .is_some_and(|boot| current(work.origin.peer.node, boot))
         {
             return Err(RangeError::Stale);
         }
@@ -141,9 +205,6 @@ impl Replica {
             return Err(RangeError::Behind {
                 applied: self.view.applied,
             });
-        }
-        if now >= work.deadline {
-            return Err(RangeError::Busy);
         }
         let shard = self.view.shard(call.key.shard).ok_or(RangeError::Stale)?;
         self.check_trim(shard, &call)?;
@@ -167,13 +228,19 @@ impl Replica {
             if call.required_slot < d.decided_at {
                 return Err(RangeError::Invalid);
             }
-            if call.range.last() > d.end
-                || d.losses.iter().any(|loss| {
-                    loss.first() <= call.range.last()
-                        && loss.last().is_none_or(|last| last >= call.range.first())
-                })
-            {
-                return Err(RangeError::Unavailable(call.range));
+            // Only recovered reads and repair can cross a bounded loss
+            // by asking for the next intact stretch. Before recovery a
+            // client read stops at the first loss in the epoch.
+            if epoch.phase == Phase::Recovered || !matches!(work.step, Step::Page { .. }) {
+                for loss in &d.losses {
+                    if let Some(part) = OffsetRange::new(
+                        call.range.first().max(loss.first()),
+                        call.range.last().min(loss.last().unwrap_or(Offset::MAX)),
+                    ) {
+                        return Err(RangeError::Unavailable(part));
+                    }
+                }
+                check_limit(call.range, d.end)?;
             }
         }
         if let Step::Page { ids } = work.step {
@@ -182,8 +249,29 @@ impl Replica {
             if decision.is_none() {
                 return Err(RangeError::Invalid);
             }
-            if epoch.replica(self.boot.node).is_none() {
+            let spare = epoch.replica(self.boot.node).is_none();
+            if spare
+                && !self.view.nodes.get(&self.boot.node).is_some_and(|node| {
+                    node.roles.contains(Roles::STORAGE)
+                        && (work.source.is_none() || (node.up && node.state == NodeState::Active))
+                })
+            {
                 return Err(RangeError::Unavailable(call.range));
+            }
+            if let Some(source) = work.source {
+                if source.node == self.boot.node {
+                    return Err(RangeError::Invalid);
+                }
+                if source.generation != self.boot.generation
+                    || !self.view.nodes.get(&source.node).is_some_and(|node| {
+                        node.boot == Some(source.boot_slot)
+                            && !matches!(node.state, NodeState::Blocked | NodeState::Removed)
+                            && (node.roles.contains(Roles::STORAGE)
+                                || epoch.replica(source.node).is_some())
+                    })
+                {
+                    return Err(RangeError::Stale);
+                }
             }
         }
         Ok(epoch)
@@ -241,8 +329,8 @@ impl Replica {
             if epoch.recovered.is_none_or(|slot| slot > call.required_slot) {
                 return Err(RangeError::Stale);
             }
-            if !covers(&epoch.locations, self.boot.node, call.range) {
-                return Err(unavailable);
+            if let Some(gap) = missing(&epoch.locations, self.boot.node, call.range) {
+                return Err(RangeError::Unavailable(gap));
             }
             return Ok(());
         }
@@ -259,12 +347,12 @@ impl Replica {
         };
         // A loss is visible as a gap only after recovery. Until then
         // even intact records beyond it are behind the boundary.
-        if epoch.decision.as_ref().is_some_and(|d| {
-            d.losses
-                .iter()
-                .any(|loss| loss.first() <= call.range.last())
-        }) {
-            return Err(unavailable);
+        if let Some(decision) = &epoch.decision {
+            limit = limit.min(decision.end);
+            if let Some(loss) = decision.losses.first() {
+                limit = limit
+                    .min(Offset::new(loss.first().get() - 1).expect("loss starts at a record"));
+            }
         }
         if let Some(saved) = startup
             .epochs
@@ -273,10 +361,7 @@ impl Replica {
         {
             limit = limit.min(saved.saved_commit).min(saved.durable);
         }
-        if call.range.last() > limit {
-            return Err(unavailable);
-        }
-        Ok(())
+        check_limit(call.range, limit)
     }
 
     pub(super) fn finish_range(
@@ -287,7 +372,7 @@ impl Replica {
         result: Result<StoreReply, StoreError>,
         out: &mut Vec<Output>,
     ) {
-        let epoch = match self.check_range(store.startup(), now, &work) {
+        let epoch = match self.check_range(store.startup(), &work) {
             Ok(epoch) => epoch,
             Err(error) => return work.answer(Err(error), out),
         };
@@ -305,45 +390,70 @@ impl Replica {
             // different, intact stretch can still be proven on disk.
             (Step::Seal, Err(StoreError::Corrupt(_))) => (StoreOp::Flush, Step::Flush),
             (Step::Seal, Ok(StoreReply::Sealed(_))) | (Step::Flush, Ok(StoreReply::Done)) => {
-                let decided_at = call
-                    .decision
-                    .expect("verification requires a decision")
-                    .decided_at;
-                (
-                    StoreOp::Verify {
-                        key: call.key,
-                        decided_at,
-                        range: call.range,
-                    },
-                    Step::Verify,
-                )
+                (work.verify(), Step::Verify)
             }
             (Step::Verify, Ok(StoreReply::Verified(receipt)))
-                if receipt.key == call.key
-                    && receipt.holder == call.to
-                    && call
-                        .decision
-                        .is_some_and(|d| d.decided_at == receipt.decided_at)
-                    && receipt.ranges == [call.range] =>
+                if work.proves(&receipt, call.range) =>
             {
                 return work.answer(Ok(RangeDone::Verified(receipt)), out);
             }
-            (Step::Page { .. }, Ok(StoreReply::Page(page))) => {
+            (Step::Verify, Err(StoreError::Unavailable(gap) | StoreError::Corrupt(gap)))
+                if work.source.is_some() =>
+            {
+                let Some(missing) = OffsetRange::new(
+                    call.range.first().max(gap.first()),
+                    call.range.last().min(gap.last()),
+                ) else {
+                    return work.answer(Err(RangeError::Invalid), out);
+                };
+                return self.ask(work, missing, now, out);
+            }
+            (Step::Install { page, through, .. }, Ok(StoreReply::Verified(receipt)))
+                if work.proves(&receipt, page) =>
+            {
+                if page == call.range {
+                    return work.answer(Ok(RangeDone::Verified(receipt)), out);
+                }
+                if let Some(more) = OffsetRange::after(page.last(), through) {
+                    return self.ask(work, more, now, out);
+                }
+                // A page only proves itself. Rechecking the requested
+                // stretch finds the next hole or proves the whole range.
+                (work.verify(), Step::Verify)
+            }
+            (Step::Page { .. } | Step::Copy, Ok(StoreReply::Page(page))) => {
                 return work.answer(Ok(RangeDone::Page(page)), out);
             }
             (_, Err(error)) => return work.answer(Err(range_error(error, call.range)), out),
             _ => return work.answer(Err(RangeError::Invalid), out),
         };
+        // Expiry prevents another operation. A final result already
+        // on disk remains useful if its binding still holds.
+        if now >= work.deadline {
+            return work.answer(Err(RangeError::Busy), out);
+        }
         work.step = step;
         self.start(store, now, op, Pending::Range(work), out);
     }
 }
 
-fn covers(locations: &[Location], node: NodeId, range: OffsetRange) -> bool {
+fn check_limit(range: OffsetRange, through: Offset) -> Result<(), RangeError> {
+    if range.last() > through {
+        let first = range
+            .first()
+            .max(through.next().expect("range extends beyond the limit"));
+        return Err(RangeError::Unavailable(
+            OffsetRange::new(first, range.last()).expect("nonempty suffix"),
+        ));
+    }
+    Ok(())
+}
+
+fn missing(locations: &[Location], node: NodeId, range: OffsetRange) -> Option<OffsetRange> {
     let mut spans = Vec::new();
     for loc in locations.iter().filter(|loc| loc.node == node) {
         if loc.range.covers(&range) {
-            return true;
+            return None;
         }
         if loc.range.first() <= range.last() && loc.range.last() >= range.first() {
             spans.push(loc.range);
@@ -353,16 +463,19 @@ fn covers(locations: &[Location], node: NodeId, range: OffsetRange) -> bool {
     let mut next = range.first();
     for span in spans {
         if span.first() > next {
-            break;
+            return OffsetRange::new(
+                next,
+                Offset::new(span.first().get() - 1).expect("positive offset"),
+            );
         }
         if span.last() >= range.last() {
-            return true;
+            return None;
         }
         if span.last() >= next {
             next = span.last().next().expect("below the requested last offset");
         }
     }
-    false
+    OffsetRange::new(next, range.last())
 }
 
 pub(super) fn page_request(fetch: Fetch, deadline: MonoTime) -> ReadOp {

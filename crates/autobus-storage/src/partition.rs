@@ -10,9 +10,10 @@ use crate::Config;
 use crate::block::{self, Address, Header, Keyed};
 use crate::io::{Device, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
-use autobus_core::id::{EpochKey, Offset};
+use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::OffsetRange;
-use autobus_core::store::{Startup, Survivor};
+use autobus_core::registry::RepairReceipt;
+use autobus_core::store::{CopyRange, Startup, Survivor};
 use autobus_core::time::MonoTime;
 
 pub(crate) fn data_path(part: u64) -> String {
@@ -26,15 +27,20 @@ pub(crate) struct Block {
     pub footer: OnceLock<Arc<OnceLock<Pointer>>>,
     pub intact: bool,
     pub count: usize,
+    pub stamp: Option<block::Stamp>,
+    // Intact parts of a copied block, possibly split by damaged chunks.
+    pub copies: Vec<OffsetRange>,
     pub ranges: BTreeMap<EpochKey, OffsetRange>,
 }
 impl Block {
-    fn new(h: &Header) -> Self {
+    fn new(h: &Header, stamp: Option<block::Stamp>) -> Self {
         Self {
             addr: h.address,
             index: OnceLock::new(),
             footer: OnceLock::new(),
             intact: true,
+            stamp,
+            copies: Vec::new(),
             count: h.chunks.iter().map(|c| c.offsets.len()).sum(),
             ranges: h.ranges.iter().map(|(k, (span, _))| (*k, *span)).collect(),
         }
@@ -61,6 +67,7 @@ impl Batch {
 
 pub(crate) struct Flush {
     pub batch: Arc<Batch>,
+    pub copy: Option<(RepairReceipt, Slot)>,
     pub commits: BTreeMap<EpochKey, Offset>,
     pub now: MonoTime,
     pub estimate: u64,
@@ -171,14 +178,48 @@ impl Partitions {
         flush: &Flush,
         full: &mut bool,
     ) -> io::Result<Vec<Arc<Block>>> {
+        if flush.batch.records.is_empty() {
+            let (receipt, required_slot) =
+                flush.copy.as_ref().expect("empty batch is a copy retry");
+            // All records were compared on disk. A retry with no newer
+            // registry dependency needs no new payload or completion.
+            if *required_slot > journal.state.high {
+                journal
+                    .append(
+                        d,
+                        vec![Entry::Installed {
+                            receipt: receipt.clone(),
+                            required_slot: *required_slot,
+                            ends: Vec::new(),
+                        }],
+                    )
+                    .await?;
+            }
+            return Ok(Vec::new());
+        }
         let mut blocks = Vec::new();
         let mut tails = BTreeMap::new();
         let mut ends = BTreeMap::new();
+        let stamp = flush
+            .copy
+            .as_ref()
+            .map(|(receipt, required_slot)| block::Stamp {
+                decided_at: receipt.decided_at,
+                required_slot: *required_slot,
+            });
         let mut rest = &flush.batch.records[..];
         while !rest.is_empty() {
             let mut size = block::ENVELOPE;
             let mut count = 0;
             for (_, r) in rest {
+                // Already-held records were removed from a copy. A
+                // logical gap starts a new physical block.
+                if stamp.is_some()
+                    && count > 0
+                    && rest[count - 1].1.position().offset().next() != Some(r.position().offset())
+                {
+                    break;
+                }
                 let growth = block::charge(r);
                 if size + growth > self.config.segment_bytes {
                     break;
@@ -208,7 +249,14 @@ impl Partitions {
                 offset: self.offset,
                 len: 0,
             };
-            let block = block::encode(addr, flush.estimate, records, &flush.commits, d.alignment());
+            let block = block::encode(
+                addr,
+                flush.estimate,
+                records,
+                &flush.commits,
+                stamp,
+                d.alignment(),
+            );
             let path = data_path(self.part);
             let end = self.offset + block.bytes.len() as u64;
             if end > self.allocated {
@@ -237,11 +285,16 @@ impl Partitions {
             self.offset = end;
             self.seq += 1;
             ends.insert(self.part, end);
+            let mut entry = Block::new(&block.header, stamp);
             for (&key, (span, commit)) in &block.header.ranges {
-                let m = journal.state.epochs[&key].member;
-                tails.insert(key, (m, span.last(), *commit));
+                if stamp.is_some() {
+                    entry.copies.push(*span);
+                } else {
+                    let m = journal.state.epochs[&key].member;
+                    tails.insert(key, (m, span.last(), *commit));
+                }
             }
-            let entry = Arc::new(Block::new(&block.header));
+            let entry = Arc::new(entry);
             if let Some(index) = &mut self.index
                 && let Err(e) = index
                     .add(
@@ -260,16 +313,43 @@ impl Partitions {
         }
         step().await;
         d.sync_data(&data_path(self.part))?;
-        journal
-            .append(
-                d,
-                vec![Entry::Progress {
-                    tails: tails.into_values().collect(),
-                    ends: ends.into_iter().collect(),
-                    estimate: flush.estimate,
-                }],
-            )
-            .await?;
+        let ends = ends.into_iter().collect();
+        let completion = if let Some((receipt, required_slot)) = &flush.copy {
+            let mut expected = flush.batch.records.iter();
+            for entry in &blocks {
+                let addr = entry.addr;
+                let path = data_path(addr.part);
+                step().await;
+                let bytes = d.read(&path, addr.offset, addr.len as usize)?;
+                let decoded = block::decode(&bytes, addr)
+                    .map_err(|e| crate::io::context("verify copy", &path, e))?;
+                if decoded.stamp != stamp
+                    || !decoded.bad.is_empty()
+                    || decoded.records.len() != entry.count
+                    || decoded
+                        .records
+                        .iter()
+                        .ne(expected.by_ref().take(entry.count))
+                {
+                    return Err(invalid(format!(
+                        "verify copy {path} at {}: different records",
+                        addr.offset
+                    )));
+                }
+            }
+            Entry::Installed {
+                receipt: receipt.clone(),
+                required_slot: *required_slot,
+                ends,
+            }
+        } else {
+            Entry::Progress {
+                tails: tails.into_values().collect(),
+                ends,
+                estimate: flush.estimate,
+            }
+        };
+        journal.append(d, vec![completion]).await?;
         step().await;
         *full |= Self::stop_admission(d, 0);
         Ok(blocks)
@@ -388,6 +468,25 @@ fn missing(mut known: Vec<OffsetRange>, verified: &[OffsetRange]) -> Vec<OffsetR
     holes
 }
 
+fn merge_copies(mut copies: Vec<CopyRange>) -> Vec<CopyRange> {
+    copies.sort_unstable_by_key(|copy| (copy.key, copy.decided_at, copy.range));
+    let mut merged = Vec::<CopyRange>::new();
+    for copy in copies {
+        if let Some(last) = merged.last_mut()
+            && last.key == copy.key
+            && last.decided_at == copy.decided_at
+            && last.range.last().get() + 1 >= copy.range.first().get()
+        {
+            last.range =
+                OffsetRange::new(last.range.first(), last.range.last().max(copy.range.last()))
+                    .expect("union of adjacent ranges");
+        } else {
+            merged.push(copy);
+        }
+    }
+    merged
+}
+
 pub(crate) struct Recovery {
     pub files: Partitions,
     pub startup: Startup,
@@ -400,6 +499,9 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     let state = &journal.state;
     let mut ends = Vec::new();
     let mut estimate = state.estimate;
+    let mut copies = Vec::new();
+    let mut high = state.high;
+    let mut decisions = BTreeMap::new();
     let mut coverage: BTreeMap<EpochKey, Verified> = state
         .epochs
         .keys()
@@ -485,16 +587,39 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             if decoded.rebuilt {
                 eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
             }
-            for (key, record) in &decoded.records {
-                let v = coverage
-                    .get_mut(key)
-                    .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
-                v.add(record.position().offset(), record.encoded_len())
-                    .map_err(|e| crate::io::context("scan", &path, e))?;
-                v.commit = v.commit.max(head.ranges[key].1);
+            let mut entry = Block::new(&decoded.header, decoded.stamp);
+            if let Some(stamp) = decoded.stamp {
+                let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
+                if decisions
+                    .insert(key, stamp.decided_at)
+                    .is_some_and(|old| old != stamp.decided_at)
+                {
+                    return Err(invalid(format!(
+                        "conflicting copy decisions in {path} for {key}"
+                    )));
+                }
+                let mut good = Verified::default();
+                for (_, record) in &decoded.records {
+                    good.add(record.position().offset(), record.encoded_len())?;
+                }
+                high = high.max(stamp.required_slot);
+                entry.copies = good.spans;
+                copies.extend(entry.copies.iter().map(|&range| CopyRange {
+                    key,
+                    decided_at: stamp.decided_at,
+                    range,
+                }));
+            } else {
+                for (key, record) in &decoded.records {
+                    let v = coverage
+                        .get_mut(key)
+                        .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
+                    v.add(record.position().offset(), record.encoded_len())
+                        .map_err(|e| crate::io::context("scan", &path, e))?;
+                    v.commit = v.commit.max(head.ranges[key].1);
+                }
             }
             estimate = estimate.max(head.estimate);
-            let mut entry = Block::new(&decoded.header);
             entry.intact = decoded.bad.is_empty();
             let entry = Arc::new(entry);
             if indexed
@@ -550,10 +675,14 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             ))
         })
         .collect();
-    if !ends.is_empty() || !tails.is_empty() {
+    if !ends.is_empty() || !tails.is_empty() || high > state.high {
         // Do not let the next crash turn a prefix we advertised into
         // an unconfirmed write. Every contributing file was synced above.
-        finish(journal.append(d, vec![Entry::Rescanned { tails, ends }]))?;
+        let mut changes = vec![Entry::Rescanned { tails, ends }];
+        if high > state.high {
+            changes.push(Entry::CopyScan(high));
+        }
+        finish(journal.append(d, changes))?;
     }
     let startup = Startup {
         last_boot: journal.state.boot,
@@ -561,6 +690,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         highest_slot: journal.state.high,
         full: d.full(0, false)?,
         epochs,
+        copies: merge_copies(copies),
     };
     let files = Partitions {
         config,

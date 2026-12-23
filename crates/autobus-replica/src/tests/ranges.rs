@@ -111,6 +111,8 @@ impl Host {
                 _ => None,
             })
             .collect();
+        assert!(self.replica.pending.is_empty());
+        assert_eq!(self.replica.range_count, 0);
         assert_eq!(replies.len(), 1);
         replies.into_iter().next().unwrap()
     }
@@ -150,7 +152,7 @@ fn no_read_beyond_commit_even_when_flushed_and_no_commit_regression() {
     assert_eq!(host.replica.open_committed(request.call.key), offset(1));
     assert_eq!(
         host.page(request.clone()),
-        Err(RangeError::Unavailable(span(1, 2)))
+        Err(RangeError::Unavailable(span(2, 2)))
     );
     host.send(origin(LinkClass::Data, 1), commit(2));
     host.send(origin(LinkClass::Data, 1), commit(1));
@@ -215,7 +217,7 @@ fn checks_boot_lag_decision_version_end_and_authority_before_io() {
     }
     assert_eq!(
         host.query(Request::Verify(decided_call(span(3, 4)))),
-        Err(RangeError::Unavailable(span(3, 4)))
+        Err(RangeError::Unavailable(span(4, 4)))
     );
     let mut other = decided();
     other.replicas.remove(1);
@@ -272,7 +274,7 @@ fn loss_hides_the_unrecovered_suffix_and_ids_require_complete_location_coverage(
     }
     assert_eq!(
         host.query(Request::Verify(decided_call(span(1, 3)))),
-        Err(RangeError::Unavailable(span(1, 3)))
+        Err(RangeError::Unavailable(span(2, 2)))
     );
     let mut ids = fetch(decided_call(span(1, 3)));
     ids.select = Select::Ids;
@@ -285,7 +287,7 @@ fn loss_hides_the_unrecovered_suffix_and_ids_require_complete_location_coverage(
     host.replica.on_view(view(epoch.clone(), 12));
     assert_eq!(
         host.page(ids.clone()),
-        Err(RangeError::Unavailable(ids.call.range))
+        Err(RangeError::Unavailable(span(2, 3)))
     );
     epoch.locations.insert(
         0,
@@ -319,19 +321,21 @@ fn a_dirty_restart_caps_reads_but_can_verify_the_whole_surviving_range() {
     let saved = &host.store.startup().epochs[0];
     assert!(!saved.clean);
     assert_eq!(saved.saved_commit, offset(1));
-    host.replica.on_view(view(decided(), 12));
+    host.replica
+        .on_view(with_boot(view(decided(), 12), host.replica.boot));
     let mut call = decided_call(span(1, 1));
     call.to = host.replica.boot;
     assert!(host.page(fetch(call)).is_ok());
     call.range = span(1, 3);
     assert_eq!(
         host.page(fetch(call)),
-        Err(RangeError::Unavailable(call.range))
+        Err(RangeError::Unavailable(span(2, 3)))
     );
     assert!(
         matches!(host.query(Request::Verify(call)), Ok(RangeDone::Verified(r)) if r.holder == host.replica.boot)
     );
-    host.replica.on_view(view(recovered(), 13));
+    host.replica
+        .on_view(with_boot(view(recovered(), 13), host.replica.boot));
     assert!(host.page(fetch(call)).is_ok());
 }
 
@@ -347,7 +351,7 @@ fn rechecks_version_trim_and_deadline_before_returning_a_cold_page() {
     host.send(link, Request::Fetch(fetch(call)));
     assert!(host.out.is_empty());
     host.now = MonoTime::from_millis(call.timeout_ms);
-    assert_eq!(host.receive(link, call), Err(RangeError::Busy));
+    assert!(matches!(host.receive(link, call), Ok(RangeDone::Page(_))));
     host.out.clear();
     host.send(link, Request::Fetch(fetch(call)));
     let mut trimmed = view(recovered(), 12);
@@ -466,3 +470,6 @@ fn a_page_charges_the_actual_encoded_wrapper_and_bounds_empty_scans() {
         assert_eq!(msg.to_bytes().len(), MAX_CHUNKED);
     }
 }
+
+mod checks;
+mod repair;
