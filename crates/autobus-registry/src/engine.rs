@@ -325,9 +325,24 @@ impl<F: Files> Engine<F> {
         self.advance(&mut Vec::new())
     }
 
+    /// Creates the registry of a node that was admitted and never ran.
+    pub fn join(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
+        let registry = restore(&snapshot.state)?;
+        let view = registry
+            .view()
+            .ok_or(OpenError::Corrupt("the snapshot is empty"))?;
+        let node = view.nodes.values().find(|n| n.replica == seat.replica);
+        let node = node.ok_or(OpenError::Corrupt("the snapshot does not hold this node"))?;
+        // What it promised to others or was granted by them would be
+        // forgotten here.
+        if node.boot.is_some() || view.cluster.voters.contains(&seat.replica) {
+            return Err(OpenError::Corrupt("this node has a registry elsewhere"));
+        }
+        Self::adopt(files, seat, snapshot.state, snapshot.core)
+    }
+
     /// Creates a registry from the snapshot of another replica, with the
     /// core state after the same slot.
-    #[cfg(any(test, feature = "testing"))]
     pub fn adopt(files: F, seat: Seat, state: Bytes, core: Bytes) -> Result<Self, OpenError> {
         check_limits(&seat.genesis)?;
         let registry = restore(&state)?;
@@ -918,11 +933,13 @@ impl<F: Files> Engine<F> {
 
     fn capture(&mut self) {
         self.written = Written::default();
-        self.snapshot = self.registry.applied().map(|through| Snapshot {
-            through,
-            state: self.registry.snapshot().into(),
-            core: self.replica.core_state(),
-        });
+        self.snapshot = peers::latest(&self.registry, &self.replica);
+    }
+
+    /// What another node would read here.
+    #[cfg(test)]
+    pub fn export(&self) -> Snapshot {
+        peers::latest(&self.registry, &self.replica).expect("something is applied")
     }
 
     /// Has the replica forget every slot that the snapshot covers.

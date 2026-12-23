@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use autobus_core::id::{NodeId, ShardId, Slot};
+use autobus_core::id::{NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Changed, ClusterView, Decision, EpochView, IdHold, Location, NodeView, RegistryView, ShardView,
-    WriteCap,
+    TokenView, WriteCap,
 };
 
 use crate::apply::Changes;
-use crate::state::{Copies, EpochState, Node, Shard, State};
+use crate::state::{Copies, EpochState, Node, Shard, State, Token};
 
 /// The latest view and the epochs it was built from. An epoch that is still
 /// the same allocation has not changed, so its view is shared.
@@ -32,7 +32,7 @@ impl ViewCache {
                 cluster: Arc::new(cluster_view(state)),
                 nodes: Arc::new(node_views(state)),
                 keys: Arc::new(state.keys.clone()),
-                tokens: Arc::default(),
+                tokens: Arc::new(token_views(state)),
                 shards: shards
                     .map(|(shard, id)| Arc::new(shard_view(ShardId(id), shard, None)))
                     .collect(),
@@ -70,7 +70,11 @@ impl ViewCache {
             } else {
                 old.keys.clone()
             },
-            tokens: old.tokens.clone(),
+            tokens: if changes.tokens {
+                Arc::new(token_views(state))
+            } else {
+                old.tokens.clone()
+            },
             shards,
         });
     }
@@ -101,6 +105,17 @@ fn cluster_view(state: &State) -> ClusterView {
         voters: cluster.voters.clone(),
         change: None,
     }
+}
+
+fn token_views(state: &State) -> BTreeMap<TokenId, TokenView> {
+    let view = |token: &Token| TokenView {
+        secret_sha256: token.secret_sha256,
+        expires_ms: token.expires_ms,
+        uses_left: token.uses_left,
+        roles: token.roles,
+    };
+    let tokens = state.tokens.iter();
+    tokens.map(|(id, token)| (*id, view(token))).collect()
 }
 
 fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {

@@ -105,7 +105,7 @@ fn continue_run(engine: &mut Engine<Memory>, proposals: &[Proposal]) -> (Option<
     }
 }
 
-fn submit(request: u64, proposal: &Proposal) -> Request {
+pub(super) fn submit(request: u64, proposal: &Proposal) -> Request {
     Request::Submit {
         id: RequestId(request),
         proposal: proposal.id,

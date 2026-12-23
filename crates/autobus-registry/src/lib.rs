@@ -11,6 +11,7 @@
 
 #![warn(missing_docs)]
 
+mod admission;
 mod apply;
 mod client;
 mod consensus;
@@ -32,6 +33,7 @@ mod tick;
 mod transfer;
 mod view;
 
+pub use admission::token_hash;
 pub use client::LocalRegistry;
 pub use consensus::genesis;
 pub use log::OpenError;

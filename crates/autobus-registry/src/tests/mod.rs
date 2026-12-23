@@ -1,5 +1,6 @@
 //! Tests of the state machine through encoded proposals.
 
+mod admission;
 mod canonical;
 mod client;
 mod cluster;

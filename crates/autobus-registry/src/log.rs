@@ -48,8 +48,8 @@ const SNAPSHOT_TMP: &str = "snapshot.tmp";
 const BOUNDARY: &str = "boundary";
 const BOUNDARY_TMP: &str = "boundary.tmp";
 
-/// Version of the files.
-const FORMAT: u32 = 3;
+/// Version of the files and of the state in them.
+const FORMAT: u32 = 4;
 const FRAME_HEADER: usize = 12;
 /// Largest record the log takes. More bytes than one such frame after the
 /// boundary cannot come from a single interrupted append.

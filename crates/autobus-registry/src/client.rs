@@ -29,6 +29,7 @@ use crate::events::join_applied;
 use crate::files::{Directory, Files};
 use crate::log::OpenError;
 use crate::peer::{Inbox, Outbox, Waiting};
+use crate::transfer::Snapshot;
 
 /// Requests that may be open or answered and not yet polled. Each can hold
 /// a payload of up to half a mebibyte while the disk is slow, and each
@@ -114,6 +115,29 @@ impl LocalRegistry {
     ) -> Result<Self, OpenError> {
         let seat = seat(genesis, replica, outbox)?;
         Self::start(Engine::open(Directory::new(dir.into()), seat)?, waker)
+    }
+
+    /// Creates the registry of a node that another one has just admitted, in
+    /// `dir`, which must exist and be locked by the caller. If this fails or
+    /// the process dies, `dir` holds either the whole registry or none.
+    ///
+    /// `genesis` and `replica` are what the seed answered with, and
+    /// `snapshot` was read from it. The caller keeps the first two for
+    /// [`open`](Self::open).
+    ///
+    /// Nothing is sent. Until somebody opens the registry, `dir` can be
+    /// emptied and filled again. A node that has booted or votes is refused,
+    /// because what it told the others is not in the snapshot.
+    ///
+    /// Blocks on file operations.
+    pub fn join(
+        dir: &Path,
+        genesis: Genesis,
+        replica: ReplicaId,
+        snapshot: Snapshot,
+    ) -> Result<(), OpenError> {
+        let seat = seat(genesis, replica, Box::new(()))?;
+        Engine::join(Directory::new(dir.into()), seat, snapshot).map(drop)
     }
 
     pub(crate) fn start<F>(engine: Engine<F>, waker: Waker) -> Result<Self, OpenError>
