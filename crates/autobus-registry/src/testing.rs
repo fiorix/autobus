@@ -99,6 +99,8 @@ pub(crate) struct Trail(Option<Arc<Mutex<Steps>>>);
 #[derive(Default)]
 struct Steps {
     decided: BTreeMap<Slot, u64>,
+    /// The hash of every payload, with each slot that decided it.
+    payloads: BTreeSet<(u64, Slot)>,
     digests: BTreeMap<Slot, [u8; 32]>,
 }
 
@@ -123,6 +125,8 @@ impl Trail {
             });
             let first = *steps.decided.entry(slot).or_insert(content);
             assert_eq!(first, content, "slot {slot} was decided twice");
+            let payloads = entries.iter().map(|entry| xxh64(&entry.payload, 0));
+            steps.payloads.extend(payloads.map(|hash| (hash, slot)));
         }
     }
 
@@ -132,6 +136,14 @@ impl Trail {
             let first = *steps.digests.entry(slot).or_insert(digest);
             assert_eq!(first, digest, "slot {slot} led to two states");
         }
+    }
+
+    /// How many slots decided `payload`.
+    pub fn times(&self, payload: &[u8]) -> usize {
+        let hash = xxh64(payload, 0);
+        let all = (hash, Slot(0))..=(hash, Slot(u64::MAX));
+        self.steps()
+            .map_or(0, |steps| steps.payloads.range(all).count())
     }
 
     /// How many slots were decided.

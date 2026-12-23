@@ -9,13 +9,20 @@ use autobus_core::id::{ClientKey, NodeId, ReplicaId, Slot};
 use autobus_core::registry::{Applied, Outcome, Rejected};
 
 use crate::apply::Changes;
+use crate::machine::ApplyError;
 use crate::state::{Cluster, State};
+
+/// How many voters consensus can count.
+const MAX_VOTERS: usize = 1_024;
+
+/// How many slots after the one that decides a change the new voters begin.
+pub(crate) const LEAD_TIME: u64 = 64;
 
 /// A change of the voters that is recorded and not yet in effect.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Change {
     pub requested: Slot,
-    /// All voters afterwards, the first to lead first.
+    /// All voters afterwards, in ascending order.
     pub voters: Vec<ReplicaId>,
     /// The first slot that they decide, once consensus has fixed it.
     pub effective: Option<Slot>,
@@ -32,6 +39,29 @@ codec_struct!(Change {
 pub(crate) struct Decided {
     pub voters: Vec<ReplicaId>,
     pub from: Slot,
+}
+
+impl Change {
+    /// Whether a registry that has applied `applied` can hold this change of
+    /// `voters`.
+    pub fn is_valid(&self, voters: &[ReplicaId], applied: Slot) -> bool {
+        let decided = |from: Slot| from.0.checked_sub(LEAD_TIME).map(Slot);
+        let is_timely = self.effective.is_none_or(|from| {
+            from > applied && decided(from).is_some_and(|at| self.requested < at && at <= applied)
+        });
+        self.requested <= applied
+            && is_timely
+            && self.voters.len() == voters.len() + width(voters)
+            && self.voters.len() <= MAX_VOTERS
+            && self.voters.is_sorted_by(|a, b| a < b)
+            && voters.iter().all(|voter| self.voters.contains(voter))
+    }
+}
+
+/// How many voters a change adds to `voters`. Two voters stop when either of
+/// them does, so a single one gets two more at once.
+fn width(voters: &[ReplicaId]) -> usize {
+    if voters.len() == 1 { 2 } else { 1 }
 }
 
 impl State {
@@ -51,10 +81,10 @@ impl State {
         if expect != voters {
             return Err(Rejected::VotersChanged { voters });
         }
-        // Two voters stop when either of them does, so a single one gets
-        // two more at once.
-        let width = if voters.len() == 1 { 2 } else { 1 };
-        if nodes.len() != width || !nodes.is_sorted_by(|a, b| a < b) {
+        // Consensus would never accept more, and a recorded change blocks
+        // all others.
+        let is_possible = voters.len() + nodes.len() <= MAX_VOTERS;
+        if nodes.len() != width(&voters) || !is_possible || !nodes.is_sorted_by(|a, b| a < b) {
             return Err(Rejected::Invalid);
         }
         for id in nodes {
@@ -81,21 +111,32 @@ impl State {
 
 impl Cluster {
     /// Begins `slot`: the voters that decide it are the ones that count in
-    /// it. `decided` is the change that was decided with it.
-    pub(crate) fn enter(&mut self, slot: Slot, decided: Option<&Decided>, changes: &mut Changes) {
+    /// it. `decided` is the change that was decided with it. If nobody asked
+    /// for that one, consensus and the registry no longer agree on who
+    /// votes, and this fails.
+    pub(crate) fn enter(
+        &mut self,
+        slot: Slot,
+        decided: Option<&Decided>,
+        changes: &mut Changes,
+    ) -> Result<(), ApplyError> {
+        if let Some(Decided { voters, from }) = decided {
+            let mut voters = voters.clone();
+            voters.sort_unstable();
+            let asked = |change: &&mut Change| {
+                change.effective.is_none()
+                    && change.voters == voters
+                    && slot.0.checked_add(LEAD_TIME) == Some(from.0)
+            };
+            let change = self.change.as_mut().filter(asked);
+            change.ok_or(ApplyError::UnknownVoters)?.effective = Some(*from);
+            changes.cluster = true;
+        }
         let due = |change: &mut Change| change.effective.is_some_and(|from| from <= slot);
         if let Some(change) = self.change.take_if(due) {
             self.voters = change.voters;
             changes.cluster = true;
         }
-        if let Some(Decided { voters, from }) = decided {
-            let requested = self.change.as_ref().map_or(slot, |change| change.requested);
-            self.change = Some(Change {
-                requested,
-                voters: voters.clone(),
-                effective: Some(*from),
-            });
-            changes.cluster = true;
-        }
+        Ok(())
     }
 }
