@@ -12,7 +12,11 @@ const PROBE: Paths = Paths::PROBE;
 /// `nodes` nodes that have booted, of which the first `voters` vote. Every
 /// one of the shards has a single replica.
 fn rig(voters: usize, nodes: u64) -> Rig {
-    let mut rig = Rig::new(1, 32, nodes);
+    rig_with(32, voters, nodes)
+}
+
+fn rig_with(shards: u32, voters: usize, nodes: u64) -> Rig {
+    let mut rig = Rig::new(1, shards, nodes);
     for registry in [&mut rig.registry, &mut rig.restored] {
         registry.edit(|state| state.cluster.voters.truncate(voters));
     }
@@ -252,10 +256,18 @@ fn more_voters_count_the_reports_again() {
 
 #[test]
 fn nothing_moves_to_a_node_that_falls_in_the_same_slot() {
-    let mut rig = rig(3, 5);
+    let mut rig = rig_with(128, 3, 5);
     for node in [4, 5] {
         rig.suspect(1, node, 1).expect("reported");
     }
+    // Some of what the fourth held would go to the fifth if that stayed.
+    let mut alone = rig_with(128, 3, 5);
+    let before = alone.held(5);
+    for voter in [1, 2] {
+        alone.suspect(voter, 4, 1).expect("reported");
+    }
+    assert!(alone.held(5) > before);
+
     let slot = rig.registry.next_slot();
     rig.registry.edit(|state| {
         state.cluster.voters.truncate(1);

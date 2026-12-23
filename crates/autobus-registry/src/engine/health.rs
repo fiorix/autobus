@@ -89,7 +89,7 @@ impl<F: Files> Engine<F> {
                 owed.push(answer(RegistryMessage::HeartbeatSeen));
             }
             RegistryMessage::Probe(_) => owed.push(answer(RegistryMessage::ProbeSeen)),
-            RegistryMessage::ProbeSeen(_) => liveness.answered(now, health, next),
+            RegistryMessage::ProbeSeen(_) => liveness.answered(health, next),
             _ => {}
         }
         let node = health.from.node;

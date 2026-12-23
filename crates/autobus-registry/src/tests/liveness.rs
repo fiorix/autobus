@@ -84,7 +84,7 @@ impl Post {
                     self.liveness.heartbeat(self.now, &health, next);
                 }
                 if !dead.contains(Paths::PROBE) {
-                    self.liveness.answered(self.now, &health, next);
+                    self.liveness.answered(&health, next);
                 }
             }
         }
@@ -295,17 +295,16 @@ fn an_answer_counts_for_the_time_when_its_probe_left() {
             health.from = last;
         }
         let next = post.rig.registry.next_slot();
-        post.liveness.answered(post.now, &health, next);
+        post.liveness.answered(&health, next);
         post.quiet_seconds(silent_at - 5);
         let command = post.suspect(4, 1, Paths::PROBE);
         assert_eq!(post.applied_second(), [command], "{what}");
 
         // By now an answer to an early round comes too late.
-        post.liveness.answered(post.now, &post.health(4, 1), next);
+        post.liveness.answered(&post.health(4, 1), next);
         post.quiet_seconds(1);
         let round = post.round;
-        post.liveness
-            .answered(post.now, &post.health(4, round), next);
+        post.liveness.answered(&post.health(4, round), next);
         assert_eq!(post.applied_second(), [post.unsuspect(4, 2)], "{what}");
     }
 }

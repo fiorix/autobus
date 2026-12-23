@@ -164,11 +164,10 @@ impl Liveness {
     }
 
     /// Takes the answer to a probe. It counts for the time when the probe
-    /// left, and not at all if that is too long ago.
-    pub fn answered(&mut self, now: MonoTime, health: &Health, next: Slot) {
-        let timeout = self.timeout;
+    /// left, so one that took too long shows nothing.
+    pub fn answered(&mut self, health: &Health, next: Slot) {
         let mut sent = self.sent.iter();
-        let left = sent.find(|(round, at)| *round == health.round && *at + timeout > now);
+        let left = sent.find(|(round, _)| *round == health.round);
         if let Some((_, left)) = left.copied()
             && let Some(watched) = self.speaker(health.from)
             && watched.probe < Some(left)
