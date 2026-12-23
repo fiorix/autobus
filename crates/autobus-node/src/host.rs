@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use autobus_core::id::{ClientKey, NodeId, Permissions, Slot};
+use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions, Slot};
 use autobus_core::ingress::{
     AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
     ReadError, ReadRequest, ServerInfo,
@@ -35,7 +35,7 @@ use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{JoinRequest, RegistryMessage};
 
 use crate::core::{Answer, Clock, Core, Outbound, Probe};
 
@@ -138,14 +138,27 @@ impl Handle {
             .clone()
     }
 
-    /// Proposes one command of this node's own, such as the admission of
-    /// a node that joins through it, and waits for what the registry
-    /// made of it.
-    pub fn propose(
+    /// Proposes the admission of a node that joins through this one,
+    /// under the key its link proved, and waits for what the registry
+    /// made of it. The caller has checked the token's secret and reached
+    /// the node at the address it asks to be known by.
+    pub fn admit(
         &self,
-        command: Command,
+        key: NodeKey,
+        request: JoinRequest,
+        weight: u32,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
-        self.ask(None, command)
+        self.ask(
+            None,
+            Command::Admit {
+                token: request.token,
+                key,
+                url: request.url,
+                zone: request.zone,
+                roles: request.roles,
+                weight,
+            },
+        )
     }
 
     fn ask(

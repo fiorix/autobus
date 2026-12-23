@@ -15,7 +15,7 @@ use std::time::Duration;
 use autobus_core::id::{ClusterId, NodeKey};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-use autobus_core::registry::{Applied, Command, Genesis, NodeState, RegistryView, Rejected};
+use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
 use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest, RegistryMessage};
 use autobus_nats::peer::{PeerEvent, PeerHandle, PeerReceivers};
 use autobus_registry::{Inbox, Outbox, token_hash};
@@ -111,15 +111,11 @@ impl Links for NodeLinks {
         let answers = self.answers.clone();
         tokio::spawn(async move {
             let found = peer.probe(&probe.url, Some(probe.key), PROBE_WAIT).await;
-            // Whoever holds the key and does not call itself a node yet
-            // is that node before its first boot. Nobody, or another key,
-            // is nobody.
-            let answer = found.ok().map(|found| {
-                found.peer.unwrap_or(PeerId {
-                    node: probe.node,
-                    boot: None,
-                })
-            });
+            // Who the answering process says it is, and nothing more. A
+            // process that holds the key and names no node, as one that
+            // is still joining does, is reported as nobody: it is not
+            // the boot the registry asks about.
+            let answer = found.ok().and_then(|found| found.peer);
             let _ = answers.send(LinkEvent::Probed(probe.probe, answer)).await;
         });
         true
@@ -182,6 +178,9 @@ impl Desk {
                 if known.boot.is_some() {
                     return refused(JoinRefusal::Joined);
                 }
+                if let Some(pinned) = differs(known, &request) {
+                    return refused(pinned);
+                }
             }
             None => {
                 let hash = token_hash(self.cluster, request.token, &request.secret);
@@ -201,15 +200,8 @@ impl Desk {
         if !reached {
             return refused(JoinRefusal::NotReachable { url: request.url });
         }
-        let admit = Command::Admit {
-            token: request.token,
-            key,
-            url: request.url,
-            zone: request.zone,
-            roles: request.roles,
-            weight: WEIGHT,
-        };
-        let (node, replica) = match self.handle.propose(admit).await {
+        let described = request.clone();
+        let (node, replica) = match self.handle.admit(key, request, WEIGHT).await {
             Ok(Ok(Applied::Admit { node, replica })) => (node, replica),
             Ok(Err(Rejected::TokenRefused)) => return refused(JoinRefusal::Token),
             // Refused for another reason, not proposed, or nobody knows:
@@ -226,6 +218,11 @@ impl Desk {
         };
         match view.nodes.get(&node) {
             Some(known) if known.boot.is_some() => refused(JoinRefusal::Joined),
+            // Another attempt under the same key was admitted first, as
+            // something else. What the registry holds is what counts.
+            Some(known) if differs(known, &described).is_some() => {
+                refused(differs(known, &described).unwrap_or(JoinRefusal::Retry))
+            }
             Some(_) => JoinAnswer::Admitted {
                 node,
                 replica,
@@ -235,6 +232,21 @@ impl Desk {
             None => refused(JoinRefusal::Retry),
         }
     }
+}
+
+// What the registry holds of a node, if it is not what a request to
+// join under that node's key describes. The other nodes dial the address
+// the registry holds, and place by its zone and roles: a join that ended
+// with other values in the node's own files would leave the node
+// unreachable or misplaced.
+fn differs(known: &autobus_core::registry::NodeView, request: &JoinRequest) -> Option<JoinRefusal> {
+    let same =
+        known.url == request.url && known.zone == request.zone && known.roles == request.roles;
+    (!same).then(|| JoinRefusal::Pinned {
+        url: known.url.clone(),
+        zone: known.zone.clone(),
+        roles: known.roles,
+    })
 }
 
 /// Fits the transport to the node: the links for the host loop, and the
@@ -288,7 +300,17 @@ async fn pump(
     clock: SystemClock,
     desk: Desk,
 ) {
-    while let Some(event) = from.recv().await {
+    loop {
+        // The loop may end while this side is idle. Without a look at
+        // that end, the task would wait on the transport for good and
+        // keep it and the last view alive.
+        let event = tokio::select! {
+            event = from.recv() => event,
+            () = to.closed() => None,
+        };
+        let Some(event) = event else {
+            return;
+        };
         let event = match event {
             PeerEvent::Up { origin } => LinkEvent::Up(origin),
             PeerEvent::Down { origin, .. } => LinkEvent::Down(origin),

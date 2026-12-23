@@ -1779,7 +1779,7 @@ mod hosts {
     };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
     use autobus_core::registry::RegistryView;
-    use autobus_core::wire::RegistryMessage;
+    use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;
 
@@ -2092,11 +2092,20 @@ mod hosts {
                 view.tokens
                     .contains_key(&autobus_core::id::TokenId([7; 16]))
             );
-            // The node's own proposal needs no author.
-            assert_eq!(
-                handle.propose(token(ADMIN)).await,
-                Ok(Ok(Applied::TokenCreate))
-            );
+            // The node's own proposal is an admission, and needs no
+            // author: with the token just made, a new key is admitted.
+            let asks = JoinRequest {
+                cluster: ClusterId([0xc1; 16]),
+                token: autobus_core::id::TokenId([7; 16]),
+                secret: [0; 32],
+                url: "wss://node-2.test".to_owned(),
+                zone: None,
+                roles: Roles::STORAGE,
+            };
+            assert!(matches!(
+                handle.admit(NodeKey([2; 32]), asks, 1).await,
+                Ok(Ok(Applied::Admit { .. }))
+            ));
             // A node that was told to stop answers neither.
             handle.stop();
             assert!(handle.registry().await.is_err());

@@ -719,6 +719,19 @@ pub enum JoinRefusal {
     /// The key belongs to a node that has booted before. Such a node has
     /// its registry already and does not join again.
     Joined,
+    /// The key is pinned to a node that was admitted under another
+    /// address, zone or set of roles than this request names. The
+    /// registry keeps what it admitted, and the other nodes dial that
+    /// address. The node joins again as it was admitted, or an admin
+    /// changes the node first.
+    Pinned {
+        /// The URL the node was admitted under.
+        url: String,
+        /// Its zone.
+        zone: Option<String>,
+        /// Its roles.
+        roles: Roles,
+    },
 }
 
 codec_enum!(JoinRefusal {
@@ -728,6 +741,7 @@ codec_enum!(JoinRefusal {
     3 => Blocked,
     4 => Retry,
     5 => Joined,
+    6 => Pinned { url, zone, roles },
 });
 
 #[cfg(test)]
@@ -1035,6 +1049,11 @@ mod tests {
             JoinAnswer::Refused(JoinRefusal::Blocked),
             JoinAnswer::Refused(JoinRefusal::Retry),
             JoinAnswer::Refused(JoinRefusal::Joined),
+            JoinAnswer::Refused(JoinRefusal::Pinned {
+                url: "wss://n2.example.com".to_owned(),
+                zone: Some("b".to_owned()),
+                roles: Roles::STORAGE,
+            }),
         ];
         for answer in answers {
             assert_eq!(JoinAnswer::from_slice(&answer.to_bytes()), Ok(answer));

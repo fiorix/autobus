@@ -79,6 +79,8 @@ struct Durable {
     hold_barriers: bool,
     // While set, nobody says what becomes of a boot that is submitted.
     lose_boots: bool,
+    // How many of the next barriers end without proof.
+    lose_barriers: u32,
     // What the handle of the next process shows as the state when it is
     // opened: one from before entries that only the others have seen.
     // The handle catches up when a barrier is proved.
@@ -216,6 +218,10 @@ impl RegistryClient for Handle {
             if self.events.is_empty()
                 && let Some((request, started)) = self.barriers.pop_front()
             {
+                if self.durable.borrow().lose_barriers > 0 {
+                    self.durable.borrow_mut().lose_barriers -= 1;
+                    return Some(RegistryEvent::Unknown { request });
+                }
                 if self.durable.borrow_mut().behind.take().is_some() {
                     self.events.push_back(RegistryEvent::Applied {
                         view: self.view(),
@@ -937,6 +943,31 @@ fn a_view_is_fresh_only_by_a_barrier_asked_for_after_the_question() {
         ]
     );
     assert_eq!(machine.durable.borrow().barriers, asked + 2);
+    assert!(machine.core().view().tokens.contains_key(&TokenId([7; 16])));
+}
+
+#[test]
+fn a_barrier_without_proof_fails_only_the_questions_it_covered() {
+    let mut machine = Machine::init();
+    // Two barriers in a row prove nothing. Each question is told so, and
+    // none is left waiting.
+    machine.durable.borrow_mut().lose_barriers = 2;
+    machine.core().fresh_view(1);
+    machine.poll();
+    assert_eq!(answers(&mut machine), [(1, "no view".to_owned())]);
+    machine.core().fresh_view(2);
+    machine.poll();
+    assert_eq!(answers(&mut machine), [(2, "no view".to_owned())]);
+    // A command is decided, and the next question gets a view that
+    // holds it.
+    machine.core().propose(3, token(ADMIN));
+    machine.poll();
+    let created = format!("{:?}", Ok::<Outcome, AdminError>(Ok(Applied::TokenCreate)));
+    assert_eq!(answers(&mut machine), [(3, created)]);
+    machine.core().fresh_view(4);
+    machine.poll();
+    let applied = machine.core().view().applied.0;
+    assert_eq!(answers(&mut machine), [(4, format!("view at {applied}"))]);
     assert!(machine.core().view().tokens.contains_key(&TokenId([7; 16])));
 }
 

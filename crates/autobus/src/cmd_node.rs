@@ -256,8 +256,9 @@ pub async fn run(args: RunArgs) -> u8 {
     };
     let notify = |notice| match notice {
         Notice::Listening(addr) => eprintln!("autobus: listening on {addr}"),
-        Notice::StoppingLastVoter => eprintln!(
-            "autobus: stopping the only registry voter: nothing can be decided until it runs again"
+        Notice::StoppingMajority => eprintln!(
+            "autobus: this stop leaves the registry without a majority of its voters: \
+             nothing can be decided until enough of them run again"
         ),
     };
     match daemon::run(options, signals.received(), notify).await {

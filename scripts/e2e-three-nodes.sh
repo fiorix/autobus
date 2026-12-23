@@ -155,9 +155,36 @@ grep -q "did not reach this node" "$DIR/join4.log" \
 join 3 2 || fail "join of node 3: $(cat "$DIR/join3.log")"
 FIRST=$(sed -n 's/.*"node_id": *\([0-9]*\).*/\1/p' "$DIR/n3/node.json")
 rm "$DIR/n3/node.json"
+# The key says which cluster the directory was being joined to, and was
+# published whole under its final name.
+head -1 "$DIR/n3/node.key" | grep -q "made to join cluster $(cut -d. -f1 "$DIR/token")" \
+    || fail "the node key does not say what it was made for: $(head -1 "$DIR/n3/node.key")"
+[ ! -e "$DIR/n3/node.key.tmp" ] || fail "a staged node key was left behind"
+expect "$(stat -c %a "$DIR/n3/node.key")" 600 "node key mode"
+KEY=$(cat "$DIR/n3/node.key")
+# A token of another cluster does not finish this join, and takes
+# nothing of it away.
+(umask 077 && sed "s/^[0-9a-f]*\./$(printf '%032d' 0)./" "$DIR/token" > "$DIR/other-token")
+if "$BIN" join --data "$DIR/n3" --seed "$(url 2)" --advertise "$(url 3)" \
+    --listen "127.0.0.1:$((BASE + 3))" --token-file "$DIR/other-token" 2> "$DIR/join3.log"; then
+    fail "a token of another cluster finished the join"
+fi
+grep -q "unfinished join of cluster" "$DIR/join3.log" \
+    || fail "the other cluster's token was refused for another reason: $(cat "$DIR/join3.log")"
+expect "$(cat "$DIR/n3/node.key")" "$KEY" "the node key after a refused join"
+[ -d "$DIR/n3/registry" ] || fail "a refused join removed the registry of the unfinished one"
+# Nor does the same node under another address: the registry holds the
+# one it was admitted under, and the other nodes dial that.
+if "$BIN" join --data "$DIR/n3" --seed "$(url 2)" --advertise "$(url 8)" \
+    --listen "127.0.0.1:$((BASE + 3))" --token-file "$DIR/token" 2> "$DIR/join3.log"; then
+    fail "a join was finished under another address than it was admitted under"
+fi
+grep -q "was admitted before as $(url 3)" "$DIR/join3.log" \
+    || fail "the moved join was refused for another reason: $(cat "$DIR/join3.log")"
 join 3 2 || fail "second join of node 3: $(cat "$DIR/join3.log")"
 AGAIN=$(sed -n 's/.*"node_id": *\([0-9]*\).*/\1/p' "$DIR/n3/node.json")
 expect "$AGAIN" "$FIRST" "the identity a finished join was given"
+expect "$(cat "$DIR/n3/node.key")" "$KEY" "the node key of the finished join"
 start 3
 nodes_up 1 3
 # Both uses are spent, and the second join of node 3 took none: a fourth
