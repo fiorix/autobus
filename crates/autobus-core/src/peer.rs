@@ -36,6 +36,12 @@ pub const MAX_CONSENSUS_FRAME: usize = MAX_UNCHUNKED - 6;
 /// holds one record of the largest client message with its framing.
 pub const MAX_CHUNKED: usize = 4 << 20;
 
+/// What a [`Store`](crate::wire::Store) request costs on a link beside its
+/// records: the two tags that wrap it, the member, the slot, the commit
+/// and the record count. A sequencer adds the encoded size of each record
+/// to this and keeps the sum within [`MAX_CHUNKED`].
+pub const STORE_ENVELOPE: usize = 110;
+
 /// The class of a link. Each class has its own connection and its own
 /// send queue, so that one kind of traffic cannot hold up another.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -332,6 +338,42 @@ mod tests {
         };
         assert_eq!(wrapped(MAX_CONSENSUS_FRAME), MAX_UNCHUNKED);
         assert!(wrapped(MAX_CONSENSUS_FRAME + 1) > LinkClass::Control.max_message());
+    }
+
+    #[test]
+    fn a_store_costs_its_envelope_and_its_records() {
+        let key = EpochKey {
+            generation: generation(),
+            shard: ShardId(3),
+            epoch: Epoch::new(2).expect("an epoch"),
+        };
+        let store = |records| {
+            PeerMessage::Request(Request::Store(crate::wire::Store {
+                member: Member {
+                    key,
+                    sequencer: incarnation(1, 5),
+                    replica: incarnation(2, 6),
+                },
+                required_slot: Slot(8),
+                committed: Offset::ZERO,
+                records,
+            }))
+        };
+        assert_eq!(store(Vec::new()).to_bytes().len(), STORE_ENVELOPE);
+        let record = crate::record::Record::new(crate::record::RecordFields {
+            position: Position::new(generation(), key.epoch, Offset::new(1).expect("an offset"))
+                .expect("a record position"),
+            queue: QueueName::new("orders").expect("a queue name"),
+            timestamp_ms: 1,
+            msg_id: Some(Bytes::from_static(b"m-1")),
+            headers: Bytes::from_static(b"K: v\r\n"),
+            payload: Bytes::from_static(b"payload"),
+        });
+        let len = record.encoded_len();
+        assert_eq!(
+            store(vec![record.clone(), record]).to_bytes().len(),
+            STORE_ENVELOPE + 2 * len
+        );
     }
 
     #[test]
