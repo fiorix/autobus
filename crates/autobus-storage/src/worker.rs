@@ -1,17 +1,20 @@
 //! The flusher exclusively owns allocation, journal order and durability.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
-use autobus_core::store::{StoreError, Ticket};
+use autobus_core::id::Offset;
+use autobus_core::registry::RepairReceipt;
+use autobus_core::store::{Install, StoreError, Ticket};
 
+use crate::block;
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
-use crate::partition::{Block, Flush, Partitions};
+use crate::partition::{Batch, Block, Flush, Partitions, data_path};
 use crate::read::{self, Scan};
 use autobus_core::time::MonoTime;
 
@@ -27,14 +30,77 @@ pub enum Worker {
 pub(crate) enum Job {
     Journal(Vec<Entry>),
     Flush(Flush),
+    Install(Box<Installation>),
     Capacity(MonoTime),
 }
 
 pub(crate) enum Output {
     Written(io::Result<Vec<Arc<Block>>>, bool),
+    Rejected(StoreError),
     Fatal(io::Error),
     Read(Ticket, read::Result),
     Capacity(io::Result<bool>),
+}
+
+pub(crate) struct Installation {
+    pub request: Install,
+    pub receipt: RepairReceipt,
+    pub existing: Vec<Arc<Block>>,
+    pub now: MonoTime,
+    pub estimate: u64,
+}
+
+impl Installation {
+    // Compare before reserving space. A retry may span old payload, an
+    // earlier partial copy and holes left by an interrupted flush.
+    async fn prepare(self, d: &Device) -> Result<Flush, StoreError> {
+        let page = self.request;
+        let mut held = vec![false; page.records.len()];
+        let mut slot = ReadSlot::default();
+        for entry in self.existing {
+            let addr = entry.addr;
+            let path = data_path(addr.part);
+            step().await;
+            let bytes = slot
+                .read(d, &path, addr.offset, addr.len as usize)
+                .map_err(|e| {
+                    eprintln!("compare copy in {path}: {e}");
+                    StoreError::Io
+                })?;
+            let Ok(decoded) = block::decode(bytes, addr) else {
+                // A damaged block is a hole. Only verified records can
+                // contradict the source or satisfy part of the install.
+                continue;
+            };
+            if decoded.stamp != entry.stamp {
+                return Err(StoreError::Conflict);
+            }
+            for (key, record) in decoded.records {
+                let off = record.position().offset();
+                if key == page.key && page.range.contains(off) {
+                    let index = (off.get() - page.range.first().get()) as usize;
+                    if page.records[index] != record {
+                        return Err(StoreError::Conflict);
+                    }
+                    held[index] = true;
+                }
+            }
+        }
+        let records = page
+            .records
+            .into_iter()
+            .zip(held)
+            .filter(|(_, held)| !held)
+            .map(|(r, _)| (page.key, r))
+            .collect();
+        Ok(Flush {
+            batch: Arc::new(Batch { records, bytes: 0 }),
+            commits: BTreeMap::from([(page.key, Offset::ZERO)]),
+            copy: Some((self.receipt, page.required_slot)),
+            now: self.now,
+            estimate: self.estimate,
+        })
+    }
 }
 
 pub(crate) struct Writer {
@@ -47,7 +113,15 @@ pub(crate) struct Writer {
 impl Writer {
     pub async fn run(&mut self, job: Job) -> Output {
         let d = &self.device;
+        let job = match job {
+            Job::Install(install) => match install.prepare(d).await {
+                Ok(flush) => Job::Flush(flush),
+                Err(error) => return Output::Rejected(error),
+            },
+            other => other,
+        };
         let result = match job {
+            Job::Install(_) => unreachable!("installation prepared above"),
             Job::Journal(entries) => {
                 if entries.iter().any(|e| matches!(e, Entry::Clean(..)))
                     && let Err(e) = self.files.close(d).await

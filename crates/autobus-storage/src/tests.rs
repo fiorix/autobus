@@ -229,7 +229,8 @@ fn clean_shutdown_fence_and_verification_survive_restart() {
     assert_eq!(receipt.decided_at, Slot(35));
     assert_eq!(receipt.ranges, [range(2, 3)]);
     let mut s = restart(s, &d);
-    assert_eq!(s.startup().highest_slot, Slot(30));
+    // The verified decision is later than the persisted fence.
+    assert_eq!(s.startup().highest_slot, receipt.decided_at);
     assert_eq!(s.startup().epochs[0].marker, Marker::Sealed);
     assert_eq!(call(&mut s, fence()), Ok(original));
     assert_eq!(report(&mut s), report1);
@@ -943,6 +944,43 @@ mod ext4 {
         drop(store);
         fs::write(data.join("store.id"), b"invalid").unwrap();
         assert!(StoreLock::open(&data, None, false).is_err());
+    }
+
+    #[test]
+    fn repaired_ranges_survive_direct_io_rotation_and_mixed_format_restart() {
+        let dir = Scratch::new();
+        let data = &dir.0;
+        let lock = StoreLock::create(data, None, NodeId(1), false).unwrap();
+        let id = lock.store_id();
+        let mut s = lock.start(NodeId(1), id, config(), waker()).unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        wait(&mut s, append(1, 3));
+        wait(&mut s, fence());
+        wait(&mut s, seal());
+        for (a, b) in [(22, 50), (4, 21)] {
+            let op = StoreOp::Install(install::page(a, b, Some(member())));
+            assert!(matches!(wait(&mut s,op), StoreReply::Verified(r) if r.ranges == [range(a,b)]));
+        }
+        wait(&mut s, StoreOp::Shutdown);
+        drop(s);
+        drop(lock);
+        let lock = StoreLock::open(data, None, false).unwrap();
+        let mut s = lock.start(NodeId(1), id, config(), waker()).unwrap();
+        assert_eq!(s.startup().highest_slot, Slot(42));
+        assert_eq!(s.startup().epochs[0].durable, off(3));
+        assert_eq!(s.startup().copies[0].range, range(4, 50));
+        wait(&mut s, StoreOp::BeginBoot(boot(43)));
+        let page = wait(&mut s, install::copy(1, 50));
+        assert_eq!(
+            page,
+            StoreReply::Page(ReadPage {
+                items: ReadItems::Records((1..=50).map(record).collect()),
+                scanned_through: off(50),
+            })
+        );
+        assert!(
+            matches!(wait(&mut s,verify(1,50)), StoreReply::Verified(r) if r.holder == boot(43))
+        );
     }
 
     #[test]
@@ -2070,3 +2108,5 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
     while s.step(Worker::Cold(0)) {}
     assert_eq!(s.poll(), None);
 }
+
+mod install;

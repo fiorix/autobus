@@ -1,5 +1,6 @@
 //! A bounded scan of one contiguous interval, shared by hot and cold reads.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
@@ -20,7 +21,7 @@ pub(crate) enum Purpose {
 pub(crate) struct Scan {
     pub key: EpochKey,
     pub range: OffsetRange,
-    pub blocks: Vec<Arc<Block>>,
+    pub blocks: Vec<(Arc<Block>, OffsetRange)>,
     pub hot: Hot,
     pub purpose: Purpose,
 }
@@ -38,6 +39,7 @@ impl Item {
             return None;
         }
         match &op.select {
+            Select::Copy => Some(Self::Record(r.clone())),
             Select::Queue(q) if q == r.queue() => Some(Self::Record(r.clone())),
             Select::Ids if r.msg_id().is_some() => Some(Self::Id(hit(r))),
             _ => None,
@@ -216,11 +218,53 @@ fn hit(r: &Record) -> IdHit {
 pub(crate) fn empty(op: &ReadOp) -> ReadPage {
     ReadPage {
         items: match op.select {
-            Select::Queue(_) => ReadItems::Records(Vec::new()),
+            Select::Queue(_) | Select::Copy => ReadItems::Records(Vec::new()),
             Select::Ids => ReadItems::Ids(Vec::new()),
         },
         scanned_through: op.after,
     }
+}
+
+// Apply newer verified copies over the corresponding offsets of older
+// blocks. An intact suffix of the original can still follow the copy.
+pub(crate) fn plan(key: EpochKey, blocks: Vec<Arc<Block>>) -> Vec<(Arc<Block>, OffsetRange)> {
+    if blocks.iter().all(|b| b.stamp.is_none()) {
+        return blocks
+            .into_iter()
+            .map(|b| {
+                let range = b.ranges[&key];
+                (b, range)
+            })
+            .collect();
+    }
+    let mut by_start: BTreeMap<Offset, (Arc<Block>, OffsetRange)> = BTreeMap::new();
+    for block in blocks {
+        let spans = if block.stamp.is_some() {
+            block.copies.as_slice()
+        } else {
+            std::slice::from_ref(&block.ranges[&key])
+        };
+        for &range in spans {
+            while let Some((&start, (_, old))) = by_start.range(..=range.last()).next_back() {
+                if old.last() < range.first() {
+                    break;
+                }
+                let (prior, old) = by_start.remove(&start).expect("selected span");
+                if old.first() < range.first() {
+                    let last = Offset::new(range.first().get() - 1).expect("positive offset");
+                    let left = OffsetRange::new(old.first(), last).expect("nonempty left");
+                    by_start.insert(left.first(), (prior.clone(), left));
+                }
+                if old.last() > range.last() {
+                    let first = range.last().next().expect("higher offset exists");
+                    let right = OffsetRange::new(first, old.last()).expect("nonempty right");
+                    by_start.insert(first, (prior, right));
+                }
+            }
+            by_start.insert(range.first(), (block.clone(), range));
+        }
+    }
+    by_start.into_values().collect()
 }
 
 impl Scan {
@@ -228,9 +272,15 @@ impl Scan {
         let mut out = Collector::new(&self);
         let mut loaded = None;
         let mut partition = None;
-        for entry in &self.blocks {
+        let copy = matches!(&self.purpose, Purpose::Page(op) if op.select == Select::Copy);
+        for (entry, range) in &self.blocks {
+            if range.last() < self.range.first() || range.first() > self.range.last() {
+                continue;
+            }
+            if copy && range.first().get() > out.next && out.used > 0 {
+                return Ok(out.page);
+            }
             let addr = entry.addr;
-            let range = entry.ranges[&self.key];
             if let Purpose::Page(ReadOp {
                 select: Select::Queue(queue),
                 start_ms,
@@ -286,22 +336,28 @@ impl Scan {
                 })?;
             let decoded = block::decode(bytes, addr).map_err(|e| {
                 eprintln!("decode {path} at {}: {e}", addr.offset);
-                StoreError::Corrupt(range)
+                StoreError::Corrupt(*range)
             })?;
+            if decoded.stamp != entry.stamp {
+                return Err(StoreError::Corrupt(*range));
+            }
             if let Some((_, off)) = decoded
                 .bad
                 .iter()
-                .find(|(k, o)| *k == self.key && self.range.contains(*o))
+                .find(|(k, o)| *k == self.key && range.contains(*o) && self.range.contains(*o))
             {
                 return Err(StoreError::Corrupt(
                     OffsetRange::new(*off, *off).expect("record offset"),
                 ));
             }
             for (k, r) in &decoded.records {
-                if *k == self.key && out.push(&self, r)? {
+                if *k == self.key && range.contains(r.position().offset()) && out.push(&self, r)? {
                     return Ok(out.page);
                 }
             }
+        }
+        if copy && out.used > 0 {
+            return Ok(out.page);
         }
         if self.hot.first.map(Offset::get) != Some(out.next) {
             return Err(missing(self.range, out.next, self.hot.first));
