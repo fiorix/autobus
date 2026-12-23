@@ -35,6 +35,14 @@ macro_rules! ensure {
     };
 }
 
+/// Ends the test on a violation. A harness passes every verdict through
+/// here, so a run never continues on an account that no longer balances.
+pub fn hold(verdict: Result<(), String>) {
+    if let Err(violation) = verdict {
+        panic!("oracle: {violation}");
+    }
+}
+
 // One offset of one epoch of one shard.
 type At = (EpochKey, Offset);
 
@@ -157,10 +165,22 @@ impl Oracle {
             ack.position
         );
         if invoked.msg_id.is_some() {
-            // Message IDs are decided only on complete history.
+            // Message IDs are decided only on complete history: every epoch
+            // before the one that answered is recovered. An append is
+            // answered by its own epoch, a duplicate by the current one.
             let shard = view.shard(ack.shard).ok_or("ack for an unknown shard")?;
+            let answered_by = if ack.duplicate {
+                shard.current
+            } else {
+                Some(key)
+            };
+            let complete = shard
+                .epochs
+                .iter()
+                .take_while(|epoch| Some(epoch.key) != answered_by)
+                .all(|epoch| epoch.phase == Phase::Recovered);
             ensure!(
-                shard.unresolved().next().is_none(),
+                complete || answered_by.is_none(),
                 "message ID decided during recovery at {}",
                 ack.position
             );
