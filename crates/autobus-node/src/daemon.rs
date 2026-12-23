@@ -32,6 +32,8 @@ const NODE_FILE_FORMAT: u32 = 1;
 const FIRST_NODE: NodeId = NodeId(1);
 /// How long clients are given to notice a graceful stop.
 const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
+/// How long the client edge is given to end after it is told to.
+const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// Why a node could not be created or run.
 #[derive(Debug)]
@@ -332,26 +334,68 @@ pub async fn run(
         .await
         .map_err(|error| Error(format!("listen on {listen}: {error}")))?;
     listening(ingress.local_addr());
-    let serving = tokio::spawn(server.run());
-    let running = tokio::spawn(host.run());
+    let mut serving = tokio::spawn(server.run());
+    let mut running = tokio::spawn(host.run());
 
-    shutdown.await;
-    // Clients first, so nothing new is admitted, then the node itself.
-    ingress.close_all_clients(CLIENT_CLOSE_JITTER);
-    handle.stop().await;
-    let core = running
-        .await
-        .map_err(|error| Error(format!("the node task failed: {error}")))?;
+    // The node runs until it is asked to stop, stops by itself, or loses
+    // its client edge. Whatever is still up is then brought down in order.
+    tokio::pin!(shutdown);
+    let ended = tokio::select! {
+        () = &mut shutdown => Ended::Asked,
+        core = &mut running => Ended::Core(core),
+        edge = &mut serving => Ended::Edge(edge),
+    };
+    let (core, edge) = match ended {
+        Ended::Asked => {
+            // Clients first, so nothing new is admitted, then the node.
+            ingress.close_all_clients(CLIENT_CLOSE_JITTER);
+            handle.stop().await;
+            (running.await, None)
+        }
+        // The node stopped or halted by itself.
+        Ended::Core(core) => (core, None),
+        // Without its listener the node serves nobody. It stops cleanly
+        // and the failure is reported.
+        Ended::Edge(edge) => {
+            handle.stop().await;
+            (running.await, Some(edge))
+        }
+    };
+    let core = core.map_err(|error| Error(format!("the node task failed: {error}")))?;
     ingress.shutdown();
-    let _ = serving.await;
+    let edge_failure = match edge {
+        Some(Ok(Ok(()))) => Some("the client edge stopped by itself".to_owned()),
+        Some(Ok(Err(error))) => Some(format!("the client edge failed: {error}")),
+        Some(Err(error)) => Some(format!("the client edge task failed: {error}")),
+        // A peer that will not let go of its connection does not keep the
+        // process: the store is already closed, so nothing is lost by
+        // leaving.
+        None => match tokio::time::timeout(EDGE_STOP_WAIT, &mut serving).await {
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(error))) => Some(format!("the client edge failed: {error}")),
+            Ok(Err(error)) => Some(format!("the client edge task failed: {error}")),
+            Err(_) => {
+                serving.abort();
+                None
+            }
+        },
+    };
     let status = core.status();
     // The store and the registry close before the locks are released.
     drop(core);
     drop(lock);
-    match status {
-        Status::Stopped => Ok(()),
-        other => Err(Error(format!("the node ended as {other:?}"))),
+    match (status, edge_failure) {
+        (Status::Stopped, None) => Ok(()),
+        (Status::Stopped, Some(failure)) => Err(Error(failure)),
+        (other, _) => Err(Error(format!("the node ended as {other:?}"))),
     }
+}
+
+// What ended the wait of a running node.
+enum Ended<C, E> {
+    Asked,
+    Core(C),
+    Edge(E),
 }
 
 #[cfg(test)]
