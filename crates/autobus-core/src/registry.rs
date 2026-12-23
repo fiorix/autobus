@@ -16,6 +16,7 @@ use crate::peer::PeerId;
 use crate::position::Position;
 use crate::range::{LossRange, OffsetRange};
 use crate::time::MonoTime;
+use crate::wire::Digest;
 use crate::{codec_enum, codec_struct};
 
 /// The largest `max_payload` a cluster can be created with. A record of
@@ -1474,6 +1475,19 @@ pub enum RegistryEvent {
         url: String,
         /// Its pinned key.
         key: NodeKey,
+    },
+    /// The state digest of `node` differs from the one of this node at
+    /// the same slot, and too few voters are against this node for it
+    /// to stop. One of the two holds a state the other does not: an
+    /// operator has to look at both. Comes once for each pair. The node
+    /// keeps serving.
+    DigestDiffers {
+        /// The other node.
+        node: NodeId,
+        /// What this node computed.
+        own: Digest,
+        /// What the other one reported, for the same slot.
+        theirs: Digest,
     },
     /// The handle stopped serving for good.
     Halted(HaltReason),
