@@ -48,6 +48,10 @@ pub struct RunArgs {
     /// The data directory of an initialised node.
     #[arg(long, value_name = "DIR")]
     data: PathBuf,
+    /// The metadata directory, if it is not the one the data directory
+    /// names.
+    #[arg(long, value_name = "META_DIR")]
+    meta_dir: Option<PathBuf>,
     /// Overrides the listen address recorded at init.
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
@@ -107,6 +111,7 @@ async fn stop_signal() {
 pub async fn run(args: RunArgs) -> u8 {
     let options = RunOptions {
         data: args.data,
+        meta: args.meta_dir,
         listen: args.listen,
         allow_unsafe_fs: args.allow_unsafe_fs,
         storage: None,

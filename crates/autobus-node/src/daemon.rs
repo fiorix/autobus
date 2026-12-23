@@ -79,6 +79,9 @@ pub struct InitOptions {
 pub struct RunOptions {
     /// The data directory.
     pub data: PathBuf,
+    /// The metadata directory, if it is given and not left to the data
+    /// directory to name.
+    pub meta: Option<PathBuf>,
     /// Overrides the listen address recorded at init.
     pub listen: Option<SocketAddr>,
     /// Accept a filesystem the store would otherwise refuse.
@@ -263,7 +266,7 @@ pub async fn run(
     listening: impl FnOnce(SocketAddr),
 ) -> Result<(), Error> {
     let data = &options.data;
-    let lock = StoreLock::open(data, None, options.allow_unsafe_fs)
+    let lock = StoreLock::open(data, options.meta.as_deref(), options.allow_unsafe_fs)
         .map_err(|error| failed("open the store in", data, error))?;
     let meta = lock.meta_dir().to_path_buf();
     let node_path = meta.join(NODE_FILE);
