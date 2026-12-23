@@ -102,6 +102,12 @@ struct Recovery {
     // Holders that said they lack a stretch, or hold it damaged. They are
     // asked to copy it from one that holds it.
     lacking: BTreeSet<Held>,
+    // Where a holder was found without a stretch after it had been
+    // asked: the number of the last call that was out by then. Its word
+    // that it holds the stretch counts again only from a call made
+    // after that, so an answer that was read before the damage and
+    // arrives late does not bring back what the damage took away.
+    refuted: BTreeMap<Held, u64>,
     // The holder each copy was last asked to copy from. The next attempt
     // tries another, so that one unreachable source does not stand in the
     // way of the others.
@@ -220,10 +226,16 @@ impl Coordinator {
             } => self.stopped(key, sequencer, StopEvidence::ProcessExited { attested_by }),
             Reply::Range(reply) => {
                 let RangeReply { call, result } = *reply;
+                let asked_so_far = self.calls;
                 let Some(recovery) = self.recoveries.get_mut(&call.key) else {
                     return;
                 };
                 let held = (call.to, call.range);
+                // The holder was found without this stretch, or part of
+                // it, after this call was made.
+                let outdated = recovery.refuted.iter().any(|((holder, range), last)| {
+                    *holder == call.to && overlaps(range, &call.range) && call.id <= *last
+                });
                 let out_now = recovery.verifying.get(&held).copied();
                 let answers_it = out_now.is_some_and(|asked| asked.call == call);
                 match result {
@@ -239,6 +251,9 @@ impl Coordinator {
                             && receipt.holder == call.to
                             && receipt.ranges == [call.range] =>
                     {
+                        if outdated {
+                            return;
+                        }
                         recovery.receipts.retain(|known| *known != receipt);
                         recovery.receipts.push(receipt);
                         recovery.lacking.remove(&held);
@@ -252,10 +267,20 @@ impl Coordinator {
                     Err(RangeError::Unavailable(_) | RangeError::Corrupt(_)) => {
                         recovery.verifying.remove(&held);
                         match out_now.and_then(|asked| asked.source) {
-                            // It does not hold all of the stretch intact.
-                            // It is asked to copy it as soon as somebody
-                            // else holds it.
+                            // It does not hold all of the stretch intact,
+                            // whatever it said before: what it was
+                            // counted for there is taken back. It is
+                            // asked to copy the stretch as soon as
+                            // somebody else holds it.
                             None => {
+                                recovery.receipts.retain(|known| {
+                                    known.holder != call.to
+                                        || !known
+                                            .ranges
+                                            .iter()
+                                            .any(|range| overlaps(range, &call.range))
+                                });
+                                recovery.refuted.insert(held, asked_so_far);
                                 recovery.lacking.insert(held);
                             }
                             // Its source did not have what it had said it
@@ -264,6 +289,7 @@ impl Coordinator {
                             // after a pause.
                             Some(source) => {
                                 recovery.receipts.retain(|known| known.holder != source);
+                                recovery.refuted.insert((source, call.range), asked_so_far);
                                 recovery.verify_again_at.insert(held, now + ASK_AGAIN);
                             }
                         }
@@ -355,12 +381,17 @@ impl Coordinator {
     // nodes may step in at once. The registry applies each step only if
     // it still holds, so they arrive at one outcome.
     fn takes_over(&self, shard: &ShardView, epoch: &EpochView) -> bool {
+        let step = self.view.cluster.settings.recovery_takeover_timeout_ms;
+        let quiet = self.view.time_ms.saturating_sub(epoch.last_transition_ms);
+        // Before the first turn has come nobody steps in, and nobody
+        // needs to be ranked: the common case costs one comparison.
+        if quiet < step {
+            return false;
+        }
         let candidates = self.candidates(shard, epoch);
         let Some(place) = candidates.iter().position(|node| *node == self.me.node) else {
             return false;
         };
-        let step = self.view.cluster.settings.recovery_takeover_timeout_ms;
-        let quiet = self.view.time_ms.saturating_sub(epoch.last_transition_ms);
         quiet >= step.saturating_mul(place as u64 + 1)
     }
 
@@ -379,10 +410,14 @@ impl Coordinator {
         let nodes = |members: &[Incarnation]| -> Vec<NodeId> {
             members.iter().map(|member| member.node).collect()
         };
+        // The epoch after this one is the next entry of the shard's
+        // history, whatever its number: a later generation may count
+        // epochs anew.
         let successor = shard
             .epochs
             .iter()
-            .find(|next| next.key.epoch > epoch.key.epoch)
+            .position(|known| known.key == epoch.key)
+            .and_then(|at| shard.epochs.get(at + 1))
             .map(|next| nodes(&next.replicas))
             .unwrap_or_default();
         let voters = self
@@ -406,7 +441,7 @@ impl Coordinator {
 
     fn drive(&mut self, now: MonoTime, out: &mut Vec<Output>) {
         let view = Arc::clone(&self.view);
-        let mut live = Vec::new();
+        let mut live = BTreeSet::new();
         for shard in &view.shards {
             let acts = self.acts_for(shard);
             // Every outstanding epoch is fenced without waiting for the
@@ -415,7 +450,7 @@ impl Coordinator {
                 if !acts && !self.takes_over(shard, epoch) {
                     continue;
                 }
-                live.push(epoch.key);
+                live.insert(epoch.key);
                 let mut recovery = self.recoveries.remove(&epoch.key).unwrap_or_default();
                 if recovery.phase != Some(epoch.phase) {
                     // A proposal made in an earlier phase has had its
@@ -796,6 +831,11 @@ impl Coordinator {
             out.push(Output::Propose(commands));
         }
     }
+}
+
+// Whether two stretches share an offset.
+fn overlaps(a: &OffsetRange, b: &OffsetRange) -> bool {
+    a.first() <= b.last() && b.first() <= a.last()
 }
 
 // Whether the receipts of `node` cover all of `stretch` between them. A
@@ -1345,6 +1385,109 @@ mod tests {
         assert!(matches!(&commands[..], [Command::Recovered { .. }]));
     }
 
+    // Three members hold the stretch to verify. Each is asked, and asked
+    // again when ten and a half seconds have passed without an answer.
+    // Returns the coordinator with both rounds of calls, by member.
+    fn asked_twice() -> (Coordinator, Vec<RangeCall>, Vec<RangeCall>) {
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let first = verifications(&out);
+        out.clear();
+        coordinator.on_timeout(at(10_500), &mut out);
+        let second = verifications(&out);
+        assert_eq!((first.len(), second.len()), (3, 3), "{out:?}");
+        (coordinator, first, second)
+    }
+
+    fn damaged(call: RangeCall) -> Reply {
+        Reply::Range(Box::new(RangeReply {
+            call,
+            result: Err(RangeError::Corrupt(call.range)),
+        }))
+    }
+
+    // The copies asked for: who is to copy, and from whom.
+    fn copies(out: &[Output]) -> Vec<(u64, u64)> {
+        out.iter()
+            .filter_map(|output| match output {
+                Output::Send {
+                    to,
+                    request: Request::Repair(repair),
+                } => Some((to.0, repair.source.node.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stretch_found_damaged_after_it_was_verified_no_longer_counts() {
+        let (mut coordinator, first, second) = asked_twice();
+        let mut out = Vec::new();
+        // The first member's first scan ends well, while its second is
+        // still out. Then the second scan finds the stretch damaged: the
+        // bytes went bad between the two reads.
+        coordinator.on_reply(at(11_000), verified(first[0], 23), &mut out);
+        coordinator.on_reply(at(11_500), damaged(second[0]), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The other two hold it. The first is not counted among the
+        // holders: it is told to copy the stretch from one of them.
+        out.clear();
+        coordinator.on_reply(at(11_600), verified(second[1], 23), &mut out);
+        coordinator.on_reply(at(11_700), verified(second[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let asked = copies(&out);
+        assert!(
+            asked.iter().all(|(to, from)| *to == 1 && *from != 1) && !asked.is_empty(),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_read_before_the_damage_does_not_bring_the_stretch_back() {
+        let (mut coordinator, first, second) = asked_twice();
+        let mut out = Vec::new();
+        // The second scan of the first member finds the damage. The
+        // answer of its first scan, read before that, arrives after.
+        coordinator.on_reply(at(11_000), damaged(second[0]), &mut out);
+        coordinator.on_reply(at(11_500), verified(first[0], 23), &mut out);
+        coordinator.on_reply(at(11_600), verified(second[1], 23), &mut out);
+        coordinator.on_reply(at(11_700), verified(second[2], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let asked = copies(&out);
+        assert!(
+            !asked.is_empty() && asked.iter().all(|(to, _)| *to == 1),
+            "{out:?}"
+        );
+        // A late answer of a member nobody found anything wrong with
+        // still counts: once the first has copied the stretch and says
+        // so in answer to a call made after the damage, three hold it.
+        let Some(Output::Send {
+            request: Request::Repair(repair),
+            ..
+        }) = out.iter().rev().find(|output| {
+            matches!(
+                output,
+                Output::Send {
+                    request: Request::Repair(_),
+                    ..
+                }
+            )
+        })
+        else {
+            panic!("expected a copy, got {out:?}");
+        };
+        let copy = repair.call;
+        out.clear();
+        coordinator.on_reply(at(12_000), verified(copy, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Recovered { receipts, .. }] = &commands[..] else {
+            panic!("expected Recovered, got {commands:?}");
+        };
+        assert_eq!(receipts.len(), 3);
+    }
+
     #[test]
     fn a_holder_is_asked_to_have_applied_one_slot_however_often_it_is_asked() {
         let view = booted(handoff(1, Phase::Decided, 23, decided(40, Vec::new(), 38)));
@@ -1706,9 +1849,12 @@ mod tests {
             21,
             Phase::Open,
         );
-        let mut made = (*view(22, vec![old, new])).clone();
-        for node in 1..=3 {
-            made = (*crate::model::with_node(&made, node, 4 + node)).clone();
+        // The node table holds the boots the epochs name: node 2 has
+        // booted again since it was a member of the first, at slot 30,
+        // and this node at slot 20.
+        let mut made = (*view(31, vec![old, new])).clone();
+        for (node, boot) in [(1, 20), (2, 30), (3, 7)] {
+            made = (*crate::model::with_node(&made, node, boot)).clone();
         }
         made.time_ms = time;
         edit(&mut made);
