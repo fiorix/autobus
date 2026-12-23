@@ -369,25 +369,14 @@ impl Replica {
         store: &mut dyn LocalStore,
         now: MonoTime,
         op: StoreOp,
-        pending: Pending,
+        mut pending: Pending,
         out: &mut Vec<Output>,
     ) {
-        let result = store.submit(op, now);
-        self.submitted(store, now, pending, result, out);
-    }
-
-    fn submitted(
-        &mut self,
-        store: &mut dyn LocalStore,
-        now: MonoTime,
-        pending: Pending,
-        result: Result<Started, StoreError>,
-        out: &mut Vec<Output>,
-    ) {
-        match result {
+        match store.submit(op, now) {
             Ok(Started::Ready(reply)) => self.finish(store, now, pending, Ok(reply), out),
             Ok(Started::Pending(ticket)) => {
-                if matches!(pending, Pending::Range(_)) {
+                if let Pending::Range(work) = &mut pending {
+                    work.note_pending();
                     self.range_count += 1;
                 }
                 self.pending.insert(ticket, pending);

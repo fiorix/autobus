@@ -48,6 +48,8 @@ pub(super) struct Work {
     deadline: MonoTime,
     step: Step,
     source: Option<Incarnation>,
+    // A refusal can hide an observation of this store or its source.
+    observed: bool,
 }
 
 impl Work {
@@ -58,7 +60,17 @@ impl Work {
             deadline: now + Duration::from_millis(call.timeout_ms),
             step,
             source: None,
+            observed: false,
         }
+    }
+
+    pub(super) fn note_pending(&mut self) {
+        // A seal waiting for the disk can learn of damage during the
+        // wait. Cached answers, fencing and flushing read no records.
+        self.observed |= matches!(
+            self.step,
+            Step::Seal | Step::Verify | Step::Copy | Step::Page { .. }
+        );
     }
 
     fn verify(&mut self) -> StoreOp {
@@ -174,7 +186,7 @@ impl Replica {
             // A spare holds no original assignment to fence. Ask the
             // store for evidence first, even on a retry after a crash.
             let op = work.verify();
-            return self.begin_range(store, now, op, work, out);
+            return self.start(store, now, op, Pending::Range(work), out);
         };
         // Another member may have supplied the decision before this one
         // ever saw a seal request. Close admission and settle its accepted
@@ -183,7 +195,7 @@ impl Replica {
             member,
             applied: self.view.applied,
         };
-        self.begin_range(store, now, op, work, out);
+        self.start(store, now, op, Pending::Range(work), out);
     }
 
     pub(super) fn on_fetch(
@@ -216,25 +228,7 @@ impl Replica {
             return work.answer(Err(RangeError::Busy), out);
         }
         let op = StoreOp::Read(page_request(fetch, work.deadline));
-        self.begin_range(store, now, op, work, out);
-    }
-
-    // Only a refusal to start the first operation guarantees that the
-    // call did nothing. A later refusal can hide what a read found.
-    fn begin_range(
-        &mut self,
-        store: &mut dyn LocalStore,
-        now: MonoTime,
-        op: StoreOp,
-        work: Work,
-        out: &mut Vec<Output>,
-    ) {
-        match store.submit(op, now) {
-            Err(StoreError::Busy | StoreError::Full | StoreError::RecoveryStalled) => {
-                self.end_range(store, now, work, Err(RangeError::Busy), out);
-            }
-            result => self.submitted(store, now, Pending::Range(work), result, out),
-        }
+        self.start(store, now, op, Pending::Range(work), out);
     }
 
     fn check_range(&self, startup: &Startup, work: &Work) -> Result<&EpochView, RangeError> {
@@ -491,7 +485,7 @@ impl Replica {
                 return self.end_range(store, now, work, Ok(RangeDone::Page(page)), out);
             }
             (_, Err(error)) => {
-                let error = range_error(error, call.range, now >= work.deadline);
+                let error = range_error(error, &work, now);
                 return self.end_range(store, now, work, Err(error), out);
             }
             _ => return self.end_range(store, now, work, Err(RangeError::Invalid), out),
@@ -565,17 +559,19 @@ pub(super) fn page_request(fetch: Fetch, deadline: MonoTime) -> ReadOp {
     }
 }
 
-fn range_error(error: StoreError, requested: OffsetRange, expired: bool) -> RangeError {
+fn range_error(error: StoreError, work: &Work, now: MonoTime) -> RangeError {
     match error {
         StoreError::Busy | StoreError::Full | StoreError::RecoveryStalled => {
-            if expired {
+            if now >= work.deadline {
                 RangeError::OutOfTime
-            } else {
+            } else if work.observed {
                 RangeError::Unfinished
+            } else {
+                RangeError::Busy
             }
         }
         StoreError::Stale | StoreError::Fenced => RangeError::Stale,
-        StoreError::Dirty | StoreError::Hole { .. } => RangeError::Unavailable(requested),
+        StoreError::Dirty | StoreError::Hole { .. } => RangeError::Unavailable(work.call.range),
         StoreError::Trimmed { floor } => RangeError::Trimmed { floor },
         StoreError::Conflict => RangeError::Conflict,
         StoreError::Invalid => RangeError::Invalid,

@@ -144,7 +144,7 @@ impl Replica {
 
     pub(super) fn ask(
         &mut self,
-        work: Work,
+        mut work: Work,
         range: OffsetRange,
         now: MonoTime,
         out: &mut Vec<Output>,
@@ -171,6 +171,8 @@ impl Replica {
             max_items: PAGE_ITEMS,
             max_bytes: MAX_RECORD_BYTES as u64,
         };
+        // An alternate can start here, without a local scan of its own.
+        work.observed = true;
         self.pulls.insert(
             id,
             Pull {
