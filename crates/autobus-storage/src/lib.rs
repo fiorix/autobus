@@ -1,2 +1,157 @@
-//! Local storage engine: write buffers, append-only partitions, indexes
-//! and the metadata journal behind the platform IO abstraction.
+//! Append-only local storage for autobus. The host serializes calls to
+//! [`Store`] through [`autobus_core::store::LocalStore`] and supplies
+//! monotonic time. See [`Memory`] for deterministic scheduling and crash
+//! injection.
+//!
+//! On Linux acquire `StoreLock` before opening the registry. Match the
+//! guard's node and store IDs against node.json, recover the registry,
+//! and call `start` with those expected IDs and the event loop's waker.
+//! Apply the registry through the startup report's highest slot before
+//! serving. Submit BeginBoot and wait for its completion first.
+//!
+//! Poll until empty after submissions and on wakeup. Call advance even
+//! when idle. Drain closes admission. Shutdown needs outstanding reads
+//! to finish, then flushes and records the clean marker. Drop the store
+//! to join the workers and release their references to the locks.
+//!
+//! A live checksum error withdraws the affected seal. A repeated Seal
+//! returns Corrupt until a restart has checked the whole prefix and
+//! reconstructed the unavailable ranges. After polling, check
+//! [`Store::is_halted`] for fatal writer errors. Keep meta.head with
+//! meta.journal and meta.checkpoint. It names the confirmed sequence.
+
+#![warn(missing_docs)]
+
+mod block;
+mod engine;
+mod index;
+mod io;
+mod journal;
+mod memory;
+mod partition;
+mod read;
+mod worker;
+
+pub use engine::Store;
+pub use memory::{Fault, Memory};
+use std::time::Duration;
+pub use worker::Worker;
+
+/// Node-local limits. Use the cluster's actual shard count and payload
+/// limit when opening the store. File limits are in bytes.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Number of shards, fixed by the cluster.
+    pub shards: u32,
+    /// Maximum headers plus payload, in bytes.
+    pub max_payload: u32,
+    /// Byte budget per write buffer. Each record reserves its full
+    /// encoding, another copy of its ID and 128 bytes of framing.
+    pub buffer_bytes: usize,
+    /// Recently flushed payloads kept hot.
+    pub tail_bytes: usize,
+    /// Maximum encoded block and index segment span. Must be a multiple
+    /// of the IO alignment and at most 64 MiB.
+    pub segment_bytes: usize,
+    /// Maximum size of one partition.
+    pub partition_bytes: u64,
+    /// Maximum size of one partition index, at least four segment spans.
+    pub index_bytes: u64,
+    /// Allocate disk space in increments of this size.
+    pub allocation_step: u64,
+    /// Journal size at which a checkpoint is installed.
+    pub checkpoint_bytes: usize,
+    /// Maximum interval between nonempty buffer swaps.
+    pub flush_interval: Duration,
+    /// Idle interval before a fully flushed epoch can quiesce.
+    pub quiesce_after: Duration,
+    /// Maximum partition lifetime.
+    pub partition_age: Duration,
+    /// Number of concurrent blocking readers. Each keeps one aligned
+    /// buffer, grown on demand and shared between data and index reads.
+    pub cold_slots: usize,
+    /// Requested free space reserve as a percentage.
+    pub reserve_pct: u8,
+    /// Bytes reserved for metadata.
+    pub meta_reserve: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            shards: 256,
+            max_payload: 1 << 20,
+            buffer_bytes: 256 << 20,
+            tail_bytes: 256 << 20,
+            segment_bytes: 64 << 20,
+            partition_bytes: 8 << 30,
+            index_bytes: 1 << 30,
+            allocation_step: 64 << 20,
+            checkpoint_bytes: 16 << 20,
+            flush_interval: Duration::from_secs(1),
+            quiesce_after: Duration::from_secs(30),
+            partition_age: Duration::from_secs(3600),
+            cold_slots: 2,
+            reserve_pct: 5,
+            meta_reserve: 1 << 30,
+        }
+    }
+}
+
+const MAX_BLOCK: usize = 64 << 20;
+
+impl Config {
+    fn validate(&self, align: usize) -> std::io::Result<()> {
+        // An ID may occupy almost all the original header budget and
+        // occurs independently in the record and in its block summary.
+        let max = 3 * self.max_payload as u64 + 1024;
+        let segment = self.segment_bytes as u64;
+        for (name, invalid) in [
+            (
+                "shards",
+                self.shards == 0 || self.shards > autobus_core::registry::MAX_SHARDS,
+            ),
+            ("max_payload", self.max_payload == 0),
+            (
+                "segment_bytes",
+                self.segment_bytes > MAX_BLOCK
+                    || !self.segment_bytes.is_multiple_of(align)
+                    || segment < max,
+            ),
+            ("buffer_bytes", (self.buffer_bytes as u64) < max),
+            (
+                "partition_bytes",
+                self.partition_bytes < segment || self.partition_bytes > i64::MAX as u64,
+            ),
+            (
+                "index_bytes",
+                self.index_bytes < segment.saturating_mul(4) || self.index_bytes > i64::MAX as u64,
+            ),
+            (
+                "allocation_step",
+                self.allocation_step == 0 || !self.allocation_step.is_multiple_of(align as u64),
+            ),
+            ("checkpoint_bytes", self.checkpoint_bytes == 0),
+            ("cold_slots", self.cold_slots == 0 || self.cold_slots > 256),
+            ("reserve_pct", self.reserve_pct >= 100),
+            ("flush_interval", self.flush_interval.is_zero()),
+            ("partition_age", self.partition_age.is_zero()),
+        ] {
+            if invalid {
+                return Err(io::invalid(format!("invalid storage limit {name}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux;
+#[cfg(target_os = "linux")]
+mod threaded;
+#[cfg(target_os = "linux")]
+pub use linux::StoreLock;

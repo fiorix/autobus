@@ -1,0 +1,196 @@
+//! Blocking device operations used by the flusher and the read pool.
+
+use std::future::{Future, poll_fn};
+use std::io::{self, Error, ErrorKind};
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+pub(crate) const PAGE: usize = 4096;
+
+pub(crate) fn invalid(reason: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidData, reason.into())
+}
+
+pub(crate) fn context(operation: &str, path: &str, e: Error) -> Error {
+    Error::new(e.kind(), format!("{operation} {path}: {e}"))
+}
+
+// Keep the original allocation for deallocation. Moving the Vec never
+// changes the address of its interior, aligned slice.
+pub(crate) struct AlignedBuf {
+    bytes: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl AlignedBuf {
+    pub fn new(len: usize, align: usize) -> io::Result<Self> {
+        if !align.is_power_of_two() || align < PAGE || len == 0 || !len.is_multiple_of(align) {
+            return Err(invalid("invalid direct IO size or alignment"));
+        }
+        let size = len
+            .checked_add(align - 1)
+            .ok_or_else(|| invalid("buffer overflow"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(Error::other)?;
+        bytes.resize(size, 0u8);
+        let start = bytes.as_ptr().addr().wrapping_neg() & (align - 1);
+        Ok(Self { bytes, start, len })
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.start..][..self.len]
+    }
+}
+impl DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[self.start..][..self.len]
+    }
+}
+
+pub(crate) type Transfer = (AlignedBuf, io::Result<usize>);
+
+pub(crate) trait Backend: Send + Sync {
+    fn alignment(&self) -> usize;
+    fn partitions(&self) -> io::Result<Vec<u64>>;
+    fn len(&self, path: &str) -> io::Result<u64>;
+    fn has_slack(&self, _path: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
+    fn read_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer;
+    fn write_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer;
+    fn preallocate(&self, path: &str, offset: u64, len: u64) -> io::Result<()>;
+    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>>;
+    fn write_meta(&self, path: &str, bytes: &[u8], append: bool) -> io::Result<()>;
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    fn sync_data(&self, path: &str) -> io::Result<()>;
+    // Only file-backed devices retain writer handles for deferred errors.
+    fn discard_handles(&self) {}
+    fn discard_index(&self, _path: &str) {}
+    fn sync_dir(&self, log: bool) -> io::Result<()>;
+    fn full(&self, growth: u64, recovering: bool) -> io::Result<bool>;
+}
+
+#[derive(Clone)]
+pub(crate) struct Device(pub Arc<dyn Backend>);
+
+impl Deref for Device {
+    type Target = dyn Backend;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+/// One allocation per reader, grown on demand and reused for both files.
+#[derive(Default)]
+pub(crate) struct ReadSlot(Option<AlignedBuf>);
+
+impl ReadSlot {
+    pub fn read(&mut self, d: &Device, path: &str, offset: u64, len: usize) -> io::Result<&[u8]> {
+        let buf = match self.0.take() {
+            Some(mut buf) if len <= buf.bytes.len() - buf.start => {
+                buf.len = len;
+                buf
+            }
+            _ => AlignedBuf::new(len, d.alignment())?,
+        };
+        Ok(self.0.insert(d.read_into(path, offset, buf)?))
+    }
+}
+
+impl Device {
+    pub fn read(&self, path: &str, offset: u64, len: usize) -> io::Result<AlignedBuf> {
+        self.read_into(path, offset, AlignedBuf::new(len, self.alignment())?)
+    }
+
+    // A bad sector makes just this span unavailable. Configuration,
+    // allocation and access failures must still stop startup.
+    pub fn probe(&self, path: &str, offset: u64, len: usize) -> io::Result<Option<AlignedBuf>> {
+        let buf = AlignedBuf::new(len, self.alignment())?;
+        let (buf, result) = self.read_at(path, offset, buf);
+        match result {
+            Ok(n) if n == len => Ok(Some(buf)),
+            Ok(_) => {
+                eprintln!("short read {path} at {offset}");
+                Ok(None)
+            }
+            #[cfg(target_os = "linux")]
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                eprintln!("read {path} at {offset}: {e}");
+                Ok(None)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                eprintln!("read {path} at {offset}: {e}");
+                Ok(None)
+            }
+            Err(e) => Err(context("read", path, e)),
+        }
+    }
+
+    fn read_into(&self, path: &str, offset: u64, buf: AlignedBuf) -> io::Result<AlignedBuf> {
+        let len = buf.len();
+        let (buf, n) = self.read_at(path, offset, buf);
+        if n.map_err(|e| context("read", path, e))? != len {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                format!("short read {path} at {offset}"),
+            ));
+        }
+        Ok(buf)
+    }
+
+    pub fn write(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut buf = AlignedBuf::new(bytes.len(), self.alignment())?;
+        buf.copy_from_slice(bytes);
+        let (_, n) = self.write_at(path, offset, buf);
+        if n.map_err(|e| context("write", path, e))? != bytes.len() {
+            return Err(Error::new(
+                ErrorKind::WriteZero,
+                format!("short write {path} at {offset}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Worker futures have exactly one suspension point per device operation.
+// The deterministic driver can lose power between any two of them.
+pub(crate) async fn step() {
+    let mut yielded = false;
+    poll_fn(|_| {
+        if std::mem::replace(&mut yielded, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+pub(crate) fn poll<F: Future + ?Sized>(work: Pin<&mut F>) -> Poll<F::Output> {
+    work.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+pub(crate) fn finish<F: Future>(work: F) -> F::Output {
+    let mut work = std::pin::pin!(work);
+    loop {
+        if let Poll::Ready(output) = poll(work.as_mut()) {
+            return output;
+        }
+    }
+}
+
+/// Operations needed before the host can even open the registry.
+#[cfg(target_os = "linux")]
+pub(crate) trait Directories {
+    type Guard;
+    fn detect_fs(path: &std::path::Path) -> io::Result<bool>;
+    fn lock_dir(path: &std::path::Path) -> io::Result<Self::Guard>;
+}

@@ -1,0 +1,941 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, ErrorKind};
+use std::sync::Arc;
+use std::time::Duration;
+
+use autobus_core::hash::shard_of;
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset};
+use autobus_core::range::OffsetRange;
+use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
+use autobus_core::store::*;
+use autobus_core::time::MonoTime;
+
+use crate::io::{Device, finish, invalid};
+use crate::journal::{Entry, Journal, Status};
+use crate::partition::{self, Batch, Block, Flush};
+use crate::read::{self, Purpose, Scan};
+use crate::worker::{Driver, Job, Manual, Output, Writer};
+use crate::{Config, Memory, Worker, block};
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+struct Epoch {
+    member: Member,
+    tail: Offset,
+    durable: Offset,
+    committed: Offset,
+    durable_bytes: u64,
+    beyond: Vec<OffsetRange>,
+    unavailable: Vec<OffsetRange>,
+    dirty: bool,
+    damage: Option<OffsetRange>,
+    open: bool,
+    opening: bool,
+    fencing: bool,
+    fence: Option<FenceReceipt>,
+    sealed: Option<TailReport>,
+    last: MonoTime,
+    timestamp: u64,
+}
+
+impl Epoch {
+    fn new(member: Member) -> Self {
+        Self {
+            member,
+            tail: Offset::ZERO,
+            durable: Offset::ZERO,
+            committed: Offset::ZERO,
+            durable_bytes: 0,
+            beyond: vec![],
+            unavailable: vec![],
+            dirty: false,
+            damage: None,
+            open: false,
+            opening: false,
+            fencing: false,
+            fence: None,
+            sealed: None,
+            last: MonoTime::ZERO,
+            timestamp: 0,
+        }
+    }
+    fn report(&self) -> TailReport {
+        TailReport {
+            clean: !self.dirty && self.tail == self.durable,
+            floor: Offset::ZERO,
+            tail: self.durable,
+            beyond: self.beyond.clone(),
+            unavailable: self.unavailable.clone(),
+            committed: self.committed,
+            retained_bytes: self.durable_bytes,
+        }
+    }
+}
+
+enum AfterRead {
+    Page(EpochKey, MonoTime),
+    Compare(Append, Offset),
+    Verify(RepairReceipt),
+}
+
+enum Barrier {
+    Flush(Ticket),
+    Seal(Ticket, Member),
+    Shutdown(Ticket),
+}
+
+type Change = (Entry, Option<Ticket>);
+
+enum Active {
+    Journal(Vec<Change>),
+    Flush(Arc<Batch>, Vec<Barrier>),
+    Capacity,
+}
+
+/// Single-owner local store. Poll after submitting operations and after
+/// each wakeup. Apply the startup report before accepting traffic.
+pub struct Store {
+    cfg: Config,
+    d: Device,
+    driver: Box<dyn Driver>,
+    startup: Startup,
+    expected_node: Option<NodeId>,
+    boot: Option<Incarnation>,
+    starting: bool,
+    draining: bool,
+    shutdown: bool,
+    halted: bool,
+    full: bool,
+    ticket: u64,
+    events: VecDeque<StoreEvent>,
+    epochs: BTreeMap<EpochKey, Epoch>,
+    changes: Vec<Change>,
+    active: Option<Active>,
+    barriers: Vec<Barrier>,
+    reads: BTreeMap<Ticket, AfterRead>,
+    buffer: Batch,
+    spare: Option<Batch>,
+    ring: VecDeque<Batch>,
+    hot_bytes: usize,
+    blocks: Vec<Arc<Block>>,
+    swap: bool,
+    now: MonoTime,
+    estimate: u64,
+    estimate_at: MonoTime,
+    buffered_at: MonoTime,
+    probe_at: MonoTime,
+}
+
+impl Memory {
+    /// Initializes an empty image or verifies and reopens a previous one.
+    pub fn open(&self, config: Config) -> io::Result<Store> {
+        let guard = self.lock_dir()?;
+        let d = Device(Arc::new(self.clone()));
+        config.validate(d.alignment())?;
+        if self.bytes("meta.journal").is_none() {
+            if !d.partitions()?.is_empty()
+                || self.bytes("meta.checkpoint").is_some()
+                || self.bytes("meta.head").is_some()
+            {
+                return Err(invalid("missing meta.journal"));
+            }
+            Journal::init(&d)?;
+        }
+        Store::open(d, config, None, |writer| {
+            Ok(Box::new(Manual::new(writer, guard)))
+        })
+    }
+}
+
+impl Store {
+    pub(crate) fn open(
+        d: Device,
+        cfg: Config,
+        expected_node: Option<NodeId>,
+        start: impl FnOnce(Writer) -> io::Result<Box<dyn Driver>>,
+    ) -> io::Result<Self> {
+        cfg.validate(d.alignment())?;
+        let mut journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
+        if let (Some(node), Some(boot)) = (expected_node, journal.state.boot)
+            && node != boot.node
+        {
+            return Err(invalid("meta.journal boot does not match DATA/store.id"));
+        }
+        let recovery = partition::recover(&d, cfg.clone(), &mut journal)?;
+        let mut epochs = BTreeMap::new();
+        for s in &recovery.startup.epochs {
+            let saved = &journal.state.epochs[&s.key];
+            let mut e = Epoch::new(saved.member);
+            e.tail = s.durable;
+            e.durable = s.durable;
+            e.committed = saved.committed.max(recovery.coverage[&s.key].commit);
+            e.durable_bytes = recovery.coverage[&s.key].prefix_bytes;
+            e.beyond = s.beyond.clone();
+            e.unavailable = s.unavailable.clone();
+            e.dirty = !s.clean;
+            e.fence = saved.fence;
+            if let Status::Sealed(report) = &saved.status
+                && *report == e.report()
+            {
+                e.sealed = Some(report.clone());
+            }
+            epochs.insert(s.key, e);
+        }
+        let full = recovery.startup.full;
+        let buffer = Batch::new(cfg.buffer_bytes)?;
+        let spare = Some(Batch::new(cfg.buffer_bytes)?);
+        let driver = start(Writer {
+            device: d.clone(),
+            journal,
+            files: recovery.files,
+            full,
+        })?;
+        Ok(Self {
+            cfg,
+            d,
+            driver,
+            startup: recovery.startup,
+            expected_node,
+            boot: None,
+            starting: false,
+            draining: false,
+            shutdown: false,
+            halted: false,
+            full,
+            ticket: 0,
+            events: VecDeque::new(),
+            epochs,
+            changes: Vec::new(),
+            active: None,
+            barriers: Vec::new(),
+            reads: BTreeMap::new(),
+            buffer,
+            spare,
+            ring: VecDeque::new(),
+            hot_bytes: 0,
+            blocks: recovery.blocks,
+            swap: false,
+            now: MonoTime::ZERO,
+            estimate: recovery.estimate,
+            estimate_at: MonoTime::ZERO,
+            buffered_at: MonoTime::ZERO,
+            probe_at: MonoTime::ZERO,
+        })
+    }
+
+    /// Whether a fatal writer or journal error stopped all submissions.
+    /// Check after draining events. A failed marker with no pending
+    /// operation may have no ticket or dirty epoch to report.
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Gives one simulated worker a turn through at most one IO operation.
+    /// Poll to consume the result and schedule dependent work. Returns
+    /// false for an idle slot or a threaded store.
+    pub fn step(&mut self, worker: Worker) -> bool {
+        self.dispatch();
+        self.driver.step(worker)
+    }
+
+    fn ticket(&mut self) -> Ticket {
+        self.ticket = self.ticket.wrapping_add(1);
+        Ticket(self.ticket)
+    }
+    fn complete(&mut self, ticket: Ticket, result: Result<StoreReply>) {
+        self.events
+            .push_back(StoreEvent::Complete { ticket, result });
+    }
+
+    fn member(&self, m: Member) -> Result<Option<&Epoch>> {
+        let b = self.boot.ok_or(StoreError::Stale)?;
+        if m.replica.node != b.node
+            || m.replica.generation != m.key.generation
+            || m.sequencer.generation != m.key.generation
+            || m.key.shard.0 >= self.cfg.shards
+            // Registry slots are comparable only within a generation.
+            // Historical assignments are checked against the stored
+            // member below. Append and Commit require this exact boot.
+            || (m.replica.generation == b.generation && m.replica.boot_slot > b.boot_slot)
+        {
+            return Err(StoreError::Stale);
+        }
+        let e = self.epochs.get(&m.key);
+        if e.is_some_and(|e| e.member != m) {
+            return Err(StoreError::Stale);
+        }
+        Ok(e)
+    }
+
+    fn writable(&self, m: Member) -> Result<(Offset, u64)> {
+        let epoch = self.member(m)?;
+        if epoch.is_some_and(|e| e.fence.is_some() || e.fencing) {
+            return Err(StoreError::Fenced);
+        }
+        if self.draining || Some(m.replica) != self.boot {
+            return Err(StoreError::Stale);
+        }
+        if self.full {
+            return Err(StoreError::Full);
+        }
+        if let Some(e) = epoch {
+            if e.dirty {
+                return Err(StoreError::Dirty);
+            }
+            if e.opening {
+                return Err(StoreError::Busy);
+            }
+            return Ok((e.tail, e.timestamp));
+        }
+        Ok((Offset::ZERO, 0))
+    }
+
+    fn append(&mut self, mut a: Append, ticket: Ticket) -> Result<Started> {
+        let (tail, _) = self.writable(a.member)?;
+        let first = a
+            .records
+            .first()
+            .ok_or(StoreError::Invalid)?
+            .position()
+            .offset();
+        if first.get() > tail.get() + 1 {
+            return Err(StoreError::Hole {
+                expected: tail.next().expect("a larger offset exists"),
+            });
+        }
+        let mut new_bytes = 0usize;
+        for (i, r) in a.records.iter().enumerate() {
+            let key = a.member.key;
+            if r.position().epoch_key(key.shard) != key
+                || shard_of(r.queue(), self.cfg.shards) != key.shard
+                || first.get() + i as u64 != r.position().offset().get()
+                || r.headers().len() + r.payload().len() > self.cfg.max_payload as usize
+                || r.msg_id()
+                    .is_some_and(|id| id.len() > self.cfg.max_payload as usize)
+                || (i != 0 && r.timestamp_ms() < a.records[i - 1].timestamp_ms())
+            {
+                return Err(StoreError::Invalid);
+            }
+            if r.position().offset() > tail {
+                new_bytes = new_bytes.saturating_add(block::charge(r));
+            }
+        }
+        if new_bytes > self.cfg.buffer_bytes {
+            return Err(StoreError::Invalid);
+        }
+        if first <= tail {
+            let n = a.records.partition_point(|r| r.position().offset() <= tail);
+            let overlap: Vec<_> = a.records.drain(..n).collect();
+            let last = overlap[n - 1].position().offset();
+            let range = OffsetRange::new(first, last).expect("ordered retry");
+            let scan = self.scan(a.member.key, range, Purpose::Compare(overlap));
+            if !scan.blocks.is_empty() {
+                return self.cold(ticket, scan, AfterRead::Compare(a, tail));
+            }
+            finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))?;
+        }
+        self.accept(a, ticket)
+    }
+
+    fn accept(&mut self, a: Append, ticket: Ticket) -> Result<Started> {
+        let m = a.member;
+        let (tail, ts) = self.writable(m)?;
+        if a.records.first().is_some_and(|r| r.timestamp_ms() < ts) {
+            return Err(StoreError::Invalid);
+        }
+        let cost = a.records.iter().map(block::charge).sum::<usize>();
+        if cost > self.cfg.buffer_bytes - self.buffer.bytes {
+            self.swap = true;
+            self.dispatch();
+            if cost > self.cfg.buffer_bytes - self.buffer.bytes {
+                return Err(StoreError::Busy);
+            }
+        }
+        let e = self.epochs.entry(m.key).or_insert_with(|| Epoch::new(m));
+        e.committed = e.committed.max(a.committed);
+        if a.records.is_empty() {
+            return Ok(Started::Ready(StoreReply::Stored { tail }));
+        }
+        if self.buffer.records.is_empty() {
+            self.buffered_at = self.now;
+        }
+        e.last = self.now;
+        for r in a.records {
+            e.timestamp = r.timestamp_ms();
+            e.tail = r.position().offset();
+            self.buffer.records.push((m.key, r));
+        }
+        self.buffer.bytes += cost;
+        self.swap |= self.buffer.bytes == self.cfg.buffer_bytes;
+        if !e.open {
+            e.opening = true;
+            self.changes
+                .push((Entry::Open(m, a.required_slot), Some(ticket)));
+            return Ok(Started::Pending(ticket));
+        }
+        Ok(Started::Ready(StoreReply::Stored { tail: e.tail }))
+    }
+
+    fn cold(&mut self, ticket: Ticket, scan: Scan, after: AfterRead) -> Result<Started> {
+        if self.reads.len() >= self.cfg.cold_slots {
+            return Err(StoreError::Busy);
+        }
+        self.driver.read(ticket, scan)?;
+        self.reads.insert(ticket, after);
+        Ok(Started::Pending(ticket))
+    }
+
+    fn scan(&self, key: EpochKey, range: OffsetRange, purpose: Purpose) -> Scan {
+        let hot = if matches!(purpose, Purpose::Verify) {
+            read::Hot::default()
+        } else {
+            let inflight = match &self.active {
+                Some(Active::Flush(b, _)) => Some(b.as_ref()),
+                _ => None,
+            };
+            let records = self
+                .ring
+                .iter()
+                .chain(inflight)
+                .chain([&self.buffer])
+                .flat_map(|batch| &batch.records)
+                .filter(|(k, r)| *k == key && range.contains(r.position().offset()))
+                .map(|(_, r)| r);
+            read::Hot::capture(&purpose, range, records)
+        };
+        let first_hot = hot.first.map_or(u64::MAX, Offset::get);
+        let blocks = self
+            .blocks
+            .iter()
+            .filter(|b| {
+                b.ranges.get(&key).is_some_and(|s| {
+                    s.last() >= range.first()
+                        && s.first() <= range.last()
+                        && s.last().get() < first_hot
+                })
+            })
+            .cloned()
+            .collect();
+        Scan {
+            key,
+            range,
+            blocks,
+            hot,
+            purpose,
+        }
+    }
+
+    fn read(&mut self, op: ReadOp, ticket: Ticket) -> Result<Started> {
+        if op.max_items == 0 || op.through < op.after {
+            return Err(StoreError::Invalid);
+        }
+        if op.deadline < self.now {
+            return Err(StoreError::Busy);
+        }
+        let Some(range) = OffsetRange::after(op.after, op.through) else {
+            return Ok(Started::Ready(StoreReply::Page(read::empty(&op))));
+        };
+        let deadline = op.deadline;
+        let key = op.key;
+        if let Some(bad) = self.epochs.get(&key).and_then(|e| e.damage)
+            && bad.last() >= range.first()
+            && bad.first() <= range.last()
+        {
+            return Err(StoreError::Corrupt(bad));
+        }
+        let scan = self.scan(op.key, range, Purpose::Page(op));
+        if scan.blocks.is_empty() {
+            let page = finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))?
+                .expect("page requested");
+            return Ok(Started::Ready(StoreReply::Page(page)));
+        }
+        self.cold(ticket, scan, AfterRead::Page(key, deadline))
+    }
+
+    fn after_read(&mut self, ticket: Ticket, result: read::Result) {
+        let after = self
+            .reads
+            .remove(&ticket)
+            .expect("one completion per reader");
+        if let Err(StoreError::Corrupt(bad)) = result {
+            let key = match &after {
+                AfterRead::Page(key, _) => *key,
+                AfterRead::Verify(r) => r.key,
+                AfterRead::Compare(a, _) => a.member.key,
+            };
+            // Startup reconstructs an exact prefix from the device. If
+            // bytes change later, withdraw the old evidence until then.
+            if let Some(e) = self.epochs.get_mut(&key)
+                && !e.unavailable.iter().any(|r| r.covers(&bad))
+            {
+                e.dirty = true;
+                e.damage = Some(bad);
+                e.sealed = None;
+            }
+        }
+        let reply = match (result, after) {
+            (Err(error), _) => Err(error),
+            (Ok(Some(page)), AfterRead::Page(_, deadline)) => {
+                if self.now > deadline {
+                    Err(StoreError::Busy)
+                } else {
+                    Ok(StoreReply::Page(page))
+                }
+            }
+            (Ok(None), AfterRead::Verify(receipt)) if !self.halted => {
+                self.changes.push((Entry::Verified(receipt), Some(ticket)));
+                return;
+            }
+            (Ok(None), AfterRead::Compare(a, tail)) if !self.halted => {
+                if self.epochs[&a.member.key].tail != tail {
+                    Err(StoreError::Busy)
+                } else {
+                    match self.accept(a, ticket) {
+                        Ok(Started::Ready(r)) => Ok(r),
+                        Ok(Started::Pending(_)) => return,
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            _ => Err(StoreError::Io),
+        };
+        self.complete(ticket, reply);
+    }
+
+    fn barrier_done(&mut self, waiters: Vec<Barrier>, error: Option<StoreError>) {
+        for waiter in waiters {
+            match waiter {
+                Barrier::Flush(t) => self.complete(t, error.map_or(Ok(StoreReply::Done), Err)),
+                Barrier::Seal(t, m) => {
+                    if let Some(bad) = self.epochs[&m.key].damage {
+                        self.complete(t, Err(StoreError::Corrupt(bad)));
+                        continue;
+                    }
+                    let report = self.epochs[&m.key].report();
+                    self.changes.push((Entry::Sealed(m, report), Some(t)));
+                }
+                Barrier::Shutdown(t) => {
+                    if let Some(error) = error {
+                        self.complete(t, Err(error));
+                        continue;
+                    }
+                    let boot = self.boot.expect("boot completed");
+                    let commits = self
+                        .epochs
+                        .values()
+                        .filter(|e| e.member.replica == boot && !e.dirty)
+                        .map(|e| (e.member, e.committed))
+                        .collect();
+                    self.changes.push((Entry::Clean(boot, commits), Some(t)));
+                }
+            }
+        }
+    }
+
+    fn dispatch(&mut self) {
+        if self.active.is_some() || self.halted {
+            return;
+        }
+        if self.changes.is_empty() && self.buffer.records.is_empty() && !self.barriers.is_empty() {
+            let barriers = std::mem::take(&mut self.barriers);
+            self.barrier_done(barriers, None);
+        }
+        if !self.changes.is_empty() {
+            let changes = std::mem::take(&mut self.changes);
+            self.driver.write(Job::Journal(
+                changes.iter().map(|(entry, _)| entry.clone()).collect(),
+            ));
+            self.active = Some(Active::Journal(changes));
+        } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
+            self.swap = false;
+            let spare = self.spare.take().expect("no flush in progress");
+            let batch = Arc::new(std::mem::replace(&mut self.buffer, spare));
+            let commits = batch
+                .records
+                .iter()
+                .map(|(k, _)| (*k, self.epochs[k].committed))
+                .collect();
+            self.driver.write(Job::Flush(Flush {
+                batch: batch.clone(),
+                commits,
+                now: self.now,
+                estimate: self.estimate,
+            }));
+            self.active = Some(Active::Flush(batch, std::mem::take(&mut self.barriers)));
+        } else if !self.shutdown
+            && self.boot.is_some()
+            && self.now.saturating_since(self.probe_at) >= Duration::from_secs(1)
+        {
+            self.probe_at = self.now;
+            self.driver.write(Job::Capacity(self.now));
+            self.active = Some(Active::Capacity);
+        }
+    }
+
+    fn journal_done(&mut self, changes: Vec<Change>) {
+        for (entry, ticket) in changes {
+            let reply = match entry {
+                Entry::Boot(b) => {
+                    self.boot = Some(b);
+                    self.starting = false;
+                    StoreReply::Done
+                }
+                Entry::Open(m, _) => {
+                    let e = self.epochs.get_mut(&m.key).expect("opening epoch");
+                    e.open = true;
+                    e.opening = false;
+                    StoreReply::Stored { tail: e.tail }
+                }
+                Entry::Fence(m, r) => {
+                    let e = self.epochs.get_mut(&m.key).expect("fencing epoch");
+                    e.fencing = false;
+                    e.fence = Some(r);
+                    StoreReply::Fenced(r)
+                }
+                Entry::Sealed(m, report) => {
+                    if let Some(bad) = self.epochs[&m.key].damage {
+                        if let Some(t) = ticket {
+                            self.complete(t, Err(StoreError::Corrupt(bad)));
+                        }
+                        continue;
+                    }
+                    self.epochs.get_mut(&m.key).expect("fenced epoch").sealed =
+                        Some(report.clone());
+                    StoreReply::Sealed(report)
+                }
+                Entry::Verified(receipt) => StoreReply::Verified(receipt),
+                Entry::Clean(..)
+                | Entry::Quiesced(..)
+                | Entry::Progress { .. }
+                | Entry::Rescanned { .. } => StoreReply::Done,
+            };
+            if let Some(t) = ticket {
+                self.complete(t, Ok(reply));
+            }
+        }
+    }
+
+    fn capacity(&mut self, full: bool) {
+        if self.full != full {
+            self.full = full;
+            self.events.push_back(StoreEvent::Capacity { full });
+        }
+    }
+
+    fn fault(&mut self, key: EpochKey, error: StoreError) {
+        let e = self.epochs.get_mut(&key).expect("active epoch");
+        e.dirty = true;
+        self.events.push_back(StoreEvent::Fault {
+            key,
+            last_durable: e.durable,
+            error,
+        });
+    }
+
+    // No acknowledgement may rely on a journal whose last sync
+    // was ambiguous. Outstanding reads still own their tickets.
+    fn halt(&mut self, error: StoreError) {
+        self.halted = true;
+        match self.active.take() {
+            Some(Active::Journal(changes)) => self.changes.extend(changes),
+            Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
+            Some(Active::Capacity) | None => {}
+        }
+        let mut affected = std::collections::BTreeSet::new();
+        for (entry, ticket) in std::mem::take(&mut self.changes) {
+            if let Entry::Open(m, _) | Entry::Quiesced(m, _) = entry {
+                affected.insert(m.key);
+            }
+            if let Some(t) = ticket {
+                self.complete(t, Err(error));
+            }
+        }
+        for barrier in std::mem::take(&mut self.barriers) {
+            let (Barrier::Flush(t) | Barrier::Seal(t, _) | Barrier::Shutdown(t)) = barrier;
+            self.complete(t, Err(error));
+        }
+        affected.extend(
+            self.epochs
+                .iter()
+                .filter_map(|(&key, e)| (e.tail > e.durable && !e.dirty).then_some(key)),
+        );
+        for key in affected {
+            self.fault(key, error);
+        }
+    }
+
+    fn on_write(&mut self, result: io::Result<Vec<Arc<Block>>>) {
+        let op = self.active.take().expect("writer was active");
+        let err = result.as_ref().err().map(|e| {
+            eprintln!("storage write failed: {e}");
+            if e.kind() == ErrorKind::StorageFull {
+                self.capacity(true);
+                StoreError::Full
+            } else {
+                StoreError::Io
+            }
+        });
+        match op {
+            Active::Journal(changes) => {
+                if let Some(error) = err {
+                    self.changes.extend(changes);
+                    self.halt(error);
+                } else {
+                    self.journal_done(changes);
+                }
+            }
+            Active::Flush(batch, waiters) => {
+                let mut changed = BTreeMap::new();
+                for (key, r) in &batch.records {
+                    let e = self.epochs.get_mut(key).expect("flushed member");
+                    if err.is_none() && !e.dirty {
+                        e.durable = r.position().offset();
+                        e.durable_bytes += r.encoded_len() as u64;
+                    }
+                    changed.insert(*key, (e.member, e.durable));
+                }
+                for (key, (member, through)) in changed {
+                    if let Some(error) = err {
+                        self.fault(key, error);
+                    } else {
+                        self.events
+                            .push_back(StoreEvent::Durable { member, through });
+                    }
+                }
+                let mut batch = Arc::unwrap_or_clone(batch);
+                if let Ok(blocks) = result {
+                    if self.cfg.tail_bytes != 0 {
+                        let mut records = batch.records.drain(..);
+                        for block in &blocks {
+                            let records: Vec<_> = records.by_ref().take(block.count).collect();
+                            let bytes = records.iter().map(|(_, r)| block::charge(r)).sum();
+                            self.hot_bytes += bytes;
+                            self.ring.push_back(Batch { records, bytes });
+                            while self.hot_bytes > self.cfg.tail_bytes {
+                                self.hot_bytes -=
+                                    self.ring.pop_front().expect("nonempty hot ring").bytes;
+                            }
+                        }
+                    }
+                    self.blocks.extend(blocks);
+                } else {
+                    self.buffer.records.retain(|(k, _)| !self.epochs[k].dirty);
+                    self.buffer.bytes = self
+                        .buffer
+                        .records
+                        .iter()
+                        .map(|(_, r)| block::charge(r))
+                        .sum();
+                }
+                batch.records.clear();
+                batch.bytes = 0;
+                self.spare = Some(batch);
+                if let Some(error) = err {
+                    // A later flush or shutdown was also waiting for
+                    // this batch. A pending seal still needs its report.
+                    for barrier in std::mem::take(&mut self.barriers) {
+                        match barrier {
+                            Barrier::Flush(t) | Barrier::Shutdown(t) => {
+                                self.complete(t, Err(error))
+                            }
+                            Barrier::Seal(..) => self.barriers.push(barrier),
+                        }
+                    }
+                }
+                self.barrier_done(waiters, err);
+            }
+            Active::Capacity => unreachable!("capacity returns a separate output"),
+        }
+    }
+
+    fn start(&mut self, op: StoreOp, t: Ticket) -> Result<Started> {
+        if self.halted {
+            return Err(StoreError::Io);
+        }
+        if self.shutdown {
+            return Err(StoreError::Stale);
+        }
+        if let StoreOp::BeginBoot(b) = op {
+            if self.boot.is_some()
+                || self.starting
+                || self.expected_node.is_some_and(|node| node != b.node)
+                || self.startup.last_boot.is_some_and(|prev| {
+                    prev.node != b.node
+                        || (prev.generation == b.generation && prev.boot_slot >= b.boot_slot)
+                })
+            {
+                return Err(StoreError::Stale);
+            }
+            self.starting = true;
+            self.changes.push((Entry::Boot(b), Some(t)));
+            return Ok(Started::Pending(t));
+        }
+        let boot = self.boot.ok_or(StoreError::Stale)?;
+        match op {
+            StoreOp::BeginBoot(_) => unreachable!("handled above"),
+            StoreOp::Append(a) => return self.append(a, t),
+            StoreOp::Commit { member, committed } => {
+                self.member(member)?.ok_or(StoreError::Invalid)?;
+                let e = self.epochs.get_mut(&member.key).expect("member checked");
+                if member.replica != boot {
+                    return Err(StoreError::Stale);
+                }
+                if e.fencing || e.fence.is_some() {
+                    return Err(StoreError::Fenced);
+                }
+                e.committed = e.committed.max(committed);
+                return Ok(Started::Ready(StoreReply::Done));
+            }
+            StoreOp::Fence { member, applied } => {
+                if let Some(e) = self.member(member)? {
+                    if let Some(receipt) = e.fence {
+                        return Ok(Started::Ready(StoreReply::Fenced(receipt)));
+                    }
+                    if e.fencing {
+                        return Err(StoreError::Busy);
+                    }
+                }
+                let r = FenceReceipt {
+                    key: member.key,
+                    member: member.replica,
+                    answered_by: boot,
+                    applied,
+                };
+                self.epochs
+                    .entry(member.key)
+                    .or_insert_with(|| Epoch::new(member))
+                    .fencing = true;
+                self.changes.push((Entry::Fence(member, r), Some(t)));
+            }
+            StoreOp::Seal { member } => {
+                let e = self.member(member)?.ok_or(StoreError::Invalid)?;
+                if e.fence.is_none() {
+                    return Err(StoreError::Invalid);
+                }
+                if let Some(bad) = e.damage {
+                    return Err(StoreError::Corrupt(bad));
+                }
+                if let Some(report) = &e.sealed {
+                    return Ok(Started::Ready(StoreReply::Sealed(report.clone())));
+                }
+                self.barriers.push(Barrier::Seal(t, member));
+            }
+            StoreOp::Flush if self.buffer.records.is_empty() && self.active.is_none() => {
+                return Ok(Started::Ready(StoreReply::Done));
+            }
+            StoreOp::Flush => self.barriers.push(Barrier::Flush(t)),
+            StoreOp::Verify {
+                key,
+                decided_at,
+                range,
+            } => {
+                let e = self
+                    .epochs
+                    .get(&key)
+                    .ok_or(StoreError::Unavailable(range))?;
+                if e.fence.is_none() {
+                    return Err(StoreError::Invalid);
+                }
+                let scan = self.scan(key, range, Purpose::Verify);
+                return self.cold(
+                    t,
+                    scan,
+                    AfterRead::Verify(RepairReceipt {
+                        key,
+                        decided_at,
+                        holder: boot,
+                        ranges: vec![range],
+                    }),
+                );
+            }
+            StoreOp::Read(op) => return self.read(op, t),
+            StoreOp::Drain => {
+                self.draining = true;
+                return Ok(Started::Ready(StoreReply::Done));
+            }
+            StoreOp::Shutdown => {
+                if !self.reads.is_empty() {
+                    return Err(StoreError::Busy);
+                }
+                self.shutdown = true;
+                self.draining = true;
+                self.barriers.push(Barrier::Shutdown(t));
+            }
+        }
+        Ok(Started::Pending(t))
+    }
+}
+
+impl LocalStore for Store {
+    fn startup(&self) -> &Startup {
+        &self.startup
+    }
+    fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started> {
+        self.now = self.now.max(now);
+        let t = self.ticket();
+        let started = self.start(op, t)?;
+        self.dispatch();
+        Ok(started)
+    }
+    fn poll(&mut self) -> Option<StoreEvent> {
+        while self.events.is_empty() {
+            let output = self.driver.next()?;
+            match output {
+                Output::Fatal(e) => {
+                    eprintln!("storage writer stopped: {e}");
+                    if e.kind() == ErrorKind::StorageFull {
+                        self.capacity(true);
+                        self.halt(StoreError::Full);
+                    } else {
+                        self.halt(StoreError::Io);
+                    }
+                }
+                Output::Written(result, full) => {
+                    self.capacity(full);
+                    self.on_write(result);
+                }
+                Output::Read(t, result) => self.after_read(t, result),
+                Output::Capacity(full) => {
+                    self.active = None;
+                    match full {
+                        Ok(value) => self.capacity(value),
+                        Err(e) => {
+                            eprintln!("check capacity: {e}");
+                            self.capacity(true);
+                        }
+                    }
+                }
+            }
+            self.dispatch();
+        }
+        self.events.pop_front()
+    }
+    fn advance(&mut self, now: MonoTime, registry_ms: u64) {
+        self.now = self.now.max(now);
+        let elapsed = self.now.saturating_since(self.estimate_at).as_millis() as u64;
+        self.estimate = self.estimate.saturating_add(elapsed).max(registry_ms);
+        self.estimate_at = self.estimate_at + Duration::from_millis(elapsed);
+        if self.shutdown || self.halted || self.boot.is_none() {
+            return;
+        }
+        if !self.buffer.records.is_empty()
+            && self.now.saturating_since(self.buffered_at) >= self.cfg.flush_interval
+        {
+            self.swap = true;
+        }
+        for e in self.epochs.values_mut() {
+            if e.open
+                && !e.dirty
+                && !e.fencing
+                && e.fence.is_none()
+                && e.tail == e.durable
+                && self.now.saturating_since(e.last) >= self.cfg.quiesce_after
+            {
+                e.open = false;
+                self.changes
+                    .push((Entry::Quiesced(e.member, e.committed), None));
+            }
+        }
+        self.dispatch();
+    }
+}

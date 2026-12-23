@@ -1,0 +1,577 @@
+//! Linux storage and exclusive ownership of the paired directories.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
+
+use autobus_core::id::NodeId;
+use crc32c::crc32c;
+
+use crate::io::{AlignedBuf, Backend, Device, Directories, PAGE, Transfer, context, invalid};
+use crate::journal::Journal;
+use crate::threaded::Threaded;
+use crate::{Config, Store};
+
+trait At<T> {
+    fn at(self, action: &str, path: &Path) -> io::Result<T>;
+}
+impl<T> At<T> for io::Result<T> {
+    fn at(self, action: &str, path: &Path) -> io::Result<T> {
+        self.map_err(|e| context(action, &path.display().to_string(), e))
+    }
+}
+
+struct Pair {
+    data: PathBuf,
+    meta: PathBuf,
+    locks: Vec<File>,
+    running: AtomicBool,
+}
+
+/// Exclusive DATA and META locks. Acquire before opening the registry.
+/// Keep the guard through shutdown. The worker threads also retain the
+/// locks until their last IO completes.
+pub struct StoreLock {
+    pair: Arc<Pair>,
+    node: NodeId,
+    id: [u8; 16],
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .at("sync directory", path)
+}
+fn create_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .at("create", path)?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .at("persist", path)
+}
+fn canonical(path: &Path, create: bool) -> io::Result<PathBuf> {
+    if create {
+        fs::create_dir_all(path).at("create directory", path)?;
+    }
+    let path = path.canonicalize().at("resolve", path)?;
+    if create && let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(path)
+}
+
+impl StoreLock {
+    fn acquire(
+        data: &Path,
+        meta: Option<&Path>,
+        create: bool,
+        allow: bool,
+    ) -> io::Result<Arc<Pair>> {
+        let data = canonical(data, create)?;
+        let reference = data.join("meta.ref");
+        let requested = meta.map(|p| canonical(p, create)).transpose()?;
+        let meta = if create {
+            requested.unwrap_or_else(|| data.clone())
+        } else {
+            let paired = match fs::read(&reference) {
+                Ok(raw) => canonical(Path::new(OsStr::from_bytes(&raw)), false)?,
+                Err(e) if e.kind() == ErrorKind::NotFound => data.clone(),
+                Err(e) => return Err(e).at("read", &reference),
+            };
+            if requested.as_ref().is_some_and(|p| p != &paired) {
+                return Err(invalid(format!(
+                    "metadata directory conflicts with {}",
+                    reference.display()
+                )));
+            }
+            paired
+        };
+        let mut locks = Vec::new();
+        for path in [&data, &meta] {
+            if !allow && !Linux::detect_fs(path)? {
+                return Err(invalid(format!(
+                    "unsupported filesystem for {}",
+                    path.display()
+                )));
+            }
+            locks.push(Linux::lock_dir(path)?);
+            if data == meta {
+                break;
+            }
+        }
+        Ok(Arc::new(Pair {
+            data,
+            meta,
+            locks,
+            running: AtomicBool::new(false),
+        }))
+    }
+
+    /// Creates an empty store and a random store ID. The host persists
+    /// that ID together with the node ID in node.json.
+    pub fn create(
+        data: &Path,
+        meta: Option<&Path>,
+        node: NodeId,
+        allow_unsafe_fs: bool,
+    ) -> io::Result<Self> {
+        let pair = Self::acquire(data, meta, true, allow_unsafe_fs)?;
+        for path in [
+            pair.data.join("store.id"),
+            pair.data.join("meta.ref"),
+            pair.data.join("log"),
+            pair.meta.join("node.json"),
+            pair.meta.join("meta.journal"),
+            pair.meta.join("meta.head"),
+            pair.meta.join("meta.checkpoint"),
+        ] {
+            if path.try_exists().at("check", &path)? {
+                return Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("store already exists at {}", path.display()),
+                ));
+            }
+        }
+        let mut id = [0; 16];
+        File::open("/dev/urandom")
+            .at("open", Path::new("/dev/urandom"))?
+            .read_exact(&mut id)
+            .at("read store id from", Path::new("/dev/urandom"))?;
+        let mut bytes = b"ABSTORE1".to_vec();
+        bytes.extend_from_slice(&node.0.to_le_bytes());
+        bytes.extend_from_slice(&id);
+        bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
+        create_file(&pair.data.join("store.id"), &bytes)?;
+        if pair.data != pair.meta {
+            create_file(
+                &pair.data.join("meta.ref"),
+                pair.meta.as_os_str().as_bytes(),
+            )?;
+        }
+        let log = pair.data.join("log");
+        fs::create_dir(&log).at("create", &log)?;
+        sync_dir(&pair.data)?;
+        let guard = Self { pair, node, id };
+        Journal::init(&guard.device(Config::default())?)?;
+        Ok(guard)
+    }
+
+    /// Locks a previously initialized store. An omitted metadata path is
+    /// resolved from DATA/meta.ref. Check identity before registry use.
+    pub fn open(data: &Path, meta: Option<&Path>, allow_unsafe_fs: bool) -> io::Result<Self> {
+        let pair = Self::acquire(data, meta, false, allow_unsafe_fs)?;
+        let path = pair.data.join("store.id");
+        let bytes = fs::read(&path).at("read", &path)?;
+        if bytes.len() != 36
+            || &bytes[..8] != b"ABSTORE1"
+            || crc32c(&bytes[..32]).to_le_bytes() != bytes[32..]
+        {
+            return Err(invalid(format!("invalid {}", path.display())));
+        }
+        let node = NodeId(u64::from_le_bytes(
+            bytes[8..16].try_into().expect("checked node length"),
+        ));
+        let id = bytes[16..32].try_into().expect("checked store id length");
+        Ok(Self { pair, node, id })
+    }
+    /// Locally generated identity of this data directory.
+    pub fn store_id(&self) -> [u8; 16] {
+        self.id
+    }
+    /// Node ID paired with this store.
+    pub fn node_id(&self) -> NodeId {
+        self.node
+    }
+    /// Canonical directory containing node.json and the registry.
+    pub fn meta_dir(&self) -> &Path {
+        &self.pair.meta
+    }
+
+    fn device(&self, config: Config) -> io::Result<Device> {
+        let align = alignment(&self.pair.locks[0])?;
+        let shared = self.pair.data.metadata().at("stat", &self.pair.data)?.dev()
+            == self.pair.meta.metadata().at("stat", &self.pair.meta)?.dev();
+        if self.pair.running.swap(true, Ordering::AcqRel) {
+            return Err(Error::other("store already running"));
+        }
+        Ok(Device(Arc::new(Linux {
+            pair: self.pair.clone(),
+            align,
+            config,
+            shared,
+            writing: Mutex::default(),
+        })))
+    }
+    /// Checks node.json identity, verifies history, then starts the
+    /// flusher and readers. A wake means the host should drain poll().
+    pub fn start(
+        &self,
+        expected_node: NodeId,
+        expected_id: [u8; 16],
+        config: Config,
+        waker: Waker,
+    ) -> io::Result<Store> {
+        if self.node != expected_node || self.id != expected_id {
+            return Err(invalid("DATA/store.id disagrees with META/node.json"));
+        }
+        let d = self.device(config.clone())?;
+        Store::open(d, config, Some(expected_node), |writer| {
+            Ok(Box::new(Threaded::new(writer, waker)?))
+        })
+    }
+}
+
+struct Linux {
+    pair: Arc<Pair>,
+    align: usize,
+    config: Config,
+    shared: bool,
+    // Sync the same open file description that performed the writes,
+    // including metadata appends, to observe deferred writeback errors.
+    writing: Mutex<BTreeMap<String, Arc<File>>>,
+}
+impl Drop for Linux {
+    fn drop(&mut self) {
+        self.pair.running.store(false, Ordering::Release);
+    }
+}
+
+fn statfs(path: &Path) -> io::Result<libc::statfs> {
+    let f = File::open(path).at("open directory", path)?;
+    let mut stats = MaybeUninit::uninit();
+    // SAFETY: f stays open and the kernel initializes the entire statfs on success.
+    if unsafe { libc::fstatfs(f.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(Error::last_os_error()).at("fstatfs", path);
+    }
+    // SAFETY: fstatfs succeeded.
+    Ok(unsafe { stats.assume_init() })
+}
+
+fn alignment(file: &File) -> io::Result<usize> {
+    let mut info = MaybeUninit::uninit();
+    // SAFETY: the fd is live, the empty C string is terminated and info
+    // points to writable statx storage for the duration of the call.
+    let rc = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_DIOALIGN,
+            info.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Ok(PAGE);
+    }
+    // SAFETY: the syscall succeeded. Only fields in stx_mask are used.
+    let info = unsafe { info.assume_init() };
+    let mut align = PAGE;
+    if info.stx_mask & libc::STATX_DIOALIGN != 0 {
+        align = align
+            .max(info.stx_dio_mem_align as usize)
+            .max(info.stx_dio_offset_align as usize);
+    }
+    if !align.is_power_of_two() {
+        return Err(invalid("unsupported direct IO alignment"));
+    }
+    Ok(align)
+}
+
+impl Directories for Linux {
+    type Guard = File;
+    fn detect_fs(path: &Path) -> io::Result<bool> {
+        Ok(!matches!(
+            statfs(path)?.f_type,
+            libc::TMPFS_MAGIC
+                | libc::OVERLAYFS_SUPER_MAGIC
+                | libc::NFS_SUPER_MAGIC
+                | libc::FUSE_SUPER_MAGIC
+        ))
+    }
+    fn lock_dir(dir: &Path) -> io::Result<File> {
+        let path = dir.join("lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .at("open", &path)?;
+        file.try_lock().map_err(Error::from).at("lock", &path)?;
+        Ok(file)
+    }
+}
+
+impl Linux {
+    fn path(&self, name: &str) -> PathBuf {
+        if name.starts_with("log/") {
+            self.pair.data.join(name)
+        } else {
+            self.pair.meta.join(name)
+        }
+    }
+    fn writer(&self, name: &str) -> io::Result<Arc<File>> {
+        let mut writing = self
+            .writing
+            .lock()
+            .map_err(|_| Error::other("file table poisoned"))?;
+        if let Some(f) = writing.get(name) {
+            return Ok(f.clone());
+        }
+        let path = self.path(name);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECT)
+            .open(&path)
+            .at("open for direct IO", &path)?;
+        let file = Arc::new(f);
+        writing.insert(name.to_owned(), file.clone());
+        Ok(file)
+    }
+    fn validate_io(&self, f: &File, offset: u64, buf: &AlignedBuf) -> io::Result<()> {
+        let align = alignment(f)?;
+        if !offset.is_multiple_of(align as u64)
+            || !buf.len().is_multiple_of(align)
+            || !(buf.as_ptr() as usize).is_multiple_of(align)
+        {
+            return Err(invalid("misaligned direct IO"));
+        }
+        Ok(())
+    }
+}
+
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+impl Backend for Linux {
+    fn alignment(&self) -> usize {
+        self.align
+    }
+    fn partitions(&self) -> io::Result<Vec<u64>> {
+        let path = self.pair.data.join("log");
+        let mut parts = Vec::new();
+        for item in fs::read_dir(&path).at("list", &path)? {
+            let item = item.at("list", &path)?;
+            let name = item.file_name();
+            let Some(text) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("p-"))
+                .and_then(|s| s.strip_suffix(".data"))
+            else {
+                continue;
+            };
+            let id = text
+                .parse::<u64>()
+                .map_err(|_| invalid(format!("invalid partition {}", item.path().display())))?;
+            if id == 0
+                || format!("{id:08}") != text
+                || !item.file_type().at("stat", &item.path())?.is_file()
+            {
+                return Err(invalid(format!(
+                    "invalid partition {}",
+                    item.path().display()
+                )));
+            }
+            parts.push(id);
+        }
+        parts.sort_unstable();
+        Ok(parts)
+    }
+    fn len(&self, name: &str) -> io::Result<u64> {
+        let path = self.path(name);
+        Ok(path.metadata().at("stat", &path)?.len())
+    }
+    fn has_slack(&self, name: &str) -> io::Result<bool> {
+        let path = self.path(name);
+        let m = path.metadata().at("stat", &path)?;
+        Ok(m.blocks().saturating_mul(512) > m.len())
+    }
+    fn truncate(&self, name: &str, len: u64) -> io::Result<()> {
+        let path = self.path(name);
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .at("open", &path)?;
+        file.set_len(len).at("truncate", &path)?;
+        self.writing
+            .lock()
+            .map_err(|_| Error::other("file table poisoned"))?
+            .insert(name.into(), Arc::new(file));
+        Ok(())
+    }
+    fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
+        let result = (|| {
+            let path = self.path(name);
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
+                .open(&path)
+                .at("open for direct IO", &path)?;
+            self.validate_io(&file, offset, &buf)?;
+            retry_interrupted(|| file.read_at(&mut buf, offset))
+        })();
+        (buf, result)
+    }
+    fn write_at(&self, name: &str, offset: u64, buf: AlignedBuf) -> Transfer {
+        let result = (|| {
+            let file = self.writer(name)?;
+            self.validate_io(&file, offset, &buf)?;
+            retry_interrupted(|| file.write_at(&buf, offset))
+        })();
+        (buf, result)
+    }
+    fn preallocate(&self, name: &str, offset: u64, len: u64) -> io::Result<()> {
+        let f = self.writer(name)?;
+        let offset = i64::try_from(offset).map_err(|_| invalid("allocation offset overflow"))?;
+        let len = i64::try_from(len).map_err(|_| invalid("allocation length overflow"))?;
+        retry_interrupted(|| {
+            // SAFETY: the file remains open and the offsets fit the kernel ABI.
+            if unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, offset, len) }
+                != 0
+            {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        })
+        .at("preallocate", &self.path(name))
+    }
+    fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
+        let path = self.path(name);
+        fs::read(&path).at("read", &path)
+    }
+    fn write_meta(&self, name: &str, bytes: &[u8], append: bool) -> io::Result<()> {
+        let path = self.path(name);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .append(append)
+            .create(!append)
+            .truncate(!append)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .at("open", &path)?;
+        f.write_all(bytes).at("write", &path)?;
+        self.writing
+            .lock()
+            .map_err(|_| Error::other("file table poisoned"))?
+            .insert(name.into(), Arc::new(f));
+        Ok(())
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.path(from), self.path(to)).at("install", &self.path(to))
+    }
+    fn sync_data(&self, name: &str) -> io::Result<()> {
+        let path = self.path(name);
+        let file = self
+            .writing
+            .lock()
+            .map_err(|_| Error::other("file table poisoned"))?
+            .remove(name);
+        let f = match file {
+            Some(f) => f,
+            None => Arc::new(File::open(&path).at("open for sync", &path)?),
+        };
+        if name.starts_with("log/") || name == "meta.journal" {
+            f.sync_data()
+        } else {
+            f.sync_all()
+        }
+        .at("sync", &path)
+    }
+    fn discard_index(&self, path: &str) {
+        if let Ok(mut files) = self.writing.lock() {
+            files.remove(path);
+        }
+    }
+    fn discard_handles(&self) {
+        if let Ok(mut files) = self.writing.lock() {
+            files.clear();
+        }
+    }
+    fn sync_dir(&self, log: bool) -> io::Result<()> {
+        if log {
+            sync_dir(&self.pair.data.join("log"))
+        } else {
+            sync_dir(&self.pair.meta)
+        }
+    }
+    fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
+        let space = |path: &Path| -> io::Result<(u64, u64)> {
+            let s = statfs(path)?;
+            Ok((
+                s.f_blocks.saturating_mul(s.f_bsize as u64),
+                s.f_bavail.saturating_mul(s.f_bsize as u64),
+            ))
+        };
+        let cfg = &self.config;
+        let (capacity, free) = space(&self.pair.data)?;
+        let growth = cfg
+            .allocation_step
+            .saturating_mul(2)
+            .saturating_add(cfg.segment_bytes as u64);
+        let meta = if self.shared { cfg.meta_reserve } else { 0 };
+        let low = (capacity / 100 * u64::from(cfg.reserve_pct)).max(growth.saturating_add(meta));
+        let threshold = if recovering {
+            low.saturating_add(growth)
+        } else {
+            low
+        };
+        // A probe may finish after a whole swap, with the other buffer
+        // already full. Neither buffer can be refused by the writer.
+        let pending = (cfg.buffer_bytes as u64)
+            .saturating_mul(2)
+            .saturating_add(cfg.allocation_step);
+        Ok(
+            free.saturating_sub(extra).saturating_sub(pending) <= threshold
+                || (!self.shared && space(&self.pair.meta)?.1 <= cfg.meta_reserve),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_only_interrupted_calls() {
+        let mut calls = 0;
+        let count = retry_interrupted(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!((count, calls), (7, 2));
+        let err = retry_interrupted::<()>(|| Err(Error::from_raw_os_error(libc::EIO))).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
+}

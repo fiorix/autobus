@@ -1,0 +1,583 @@
+//! Payload allocation, sequential writes and restart verification.
+
+use crate::index::{self, Index, Pointer};
+use crate::io::finish;
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, OnceLock};
+
+use crate::Config;
+use crate::block::{self, Address, Header, Keyed};
+use crate::io::{Device, invalid, step};
+use crate::journal::{Entry, Journal, State, Status};
+use autobus_core::id::{EpochKey, Offset};
+use autobus_core::range::OffsetRange;
+use autobus_core::store::{Startup, Survivor};
+use autobus_core::time::MonoTime;
+
+pub(crate) fn data_path(part: u64) -> String {
+    format!("log/p-{part:08}.data")
+}
+
+#[derive(Debug)]
+pub(crate) struct Block {
+    pub addr: Address,
+    pub index: OnceLock<Pointer>,
+    pub footer: OnceLock<Arc<OnceLock<Pointer>>>,
+    pub intact: bool,
+    pub count: usize,
+    pub ranges: BTreeMap<EpochKey, OffsetRange>,
+}
+impl Block {
+    fn new(h: &Header) -> Self {
+        Self {
+            addr: h.address,
+            index: OnceLock::new(),
+            footer: OnceLock::new(),
+            intact: true,
+            count: h.chunks.iter().map(|c| c.offsets.len()).sum(),
+            ranges: h.ranges.iter().map(|(k, (span, _))| (*k, *span)).collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Batch {
+    pub records: Vec<Keyed>,
+    pub bytes: usize,
+}
+
+impl Batch {
+    pub fn new(budget: usize) -> io::Result<Self> {
+        let mut records = Vec::new();
+        // Every accepted record is charged at least this much. Reserve
+        // descriptors up front while the record owns its byte strings.
+        records
+            .try_reserve_exact(budget / block::OVERHEAD)
+            .map_err(io::Error::other)?;
+        Ok(Self { records, bytes: 0 })
+    }
+}
+
+pub(crate) struct Flush {
+    pub batch: Arc<Batch>,
+    pub commits: BTreeMap<EpochKey, Offset>,
+    pub now: MonoTime,
+    pub estimate: u64,
+}
+
+pub(crate) struct Partitions {
+    pub config: Config,
+    part: u64,
+    seq: u64,
+    offset: u64,
+    allocated: u64,
+    opened: MonoTime,
+    index: Option<Index>,
+}
+
+impl Partitions {
+    fn rotate(&mut self, now: MonoTime) -> io::Result<()> {
+        self.part = self
+            .part
+            .checked_add(1)
+            .ok_or_else(|| invalid("partition ids exhausted"))?;
+        self.index = Some(Index::default());
+        self.seq = 0;
+        self.offset = 0;
+        self.allocated = 0;
+        self.opened = now;
+        Ok(())
+    }
+
+    // Keep the failed suffix for restart verification. Drop only unused
+    // allocation past EOF and never reuse this stream for another sync.
+    pub async fn abandon(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
+        d.discard_handles();
+        if self.allocated != 0 {
+            let path = data_path(self.part);
+            step().await;
+            if let Ok(len) = d.len(&path) {
+                step().await;
+                if let Err(e) = d.truncate(&path, len) {
+                    eprintln!("release unused allocation in {path}: {e}");
+                } else {
+                    step().await;
+                    if let Err(e) = d.sync_data(&path) {
+                        eprintln!("sync abandoned {path}: {e}");
+                    }
+                }
+            }
+        }
+        self.rotate(now)
+    }
+
+    // Only the index descriptor can be discarded. The data descriptor
+    // still carries any deferred error from the current payload write.
+    fn disable_index(&mut self, d: &Device, error: io::Error) {
+        let path = index::path(self.part);
+        eprintln!("stop indexing {path}: {error}");
+        d.discard_index(&path);
+        self.index = None;
+    }
+
+    pub async fn close(&mut self, d: &Device) -> io::Result<()> {
+        if self.offset == 0 {
+            return Ok(());
+        }
+        let path = data_path(self.part);
+        step().await;
+        d.sync_data(&path)?;
+        if let Some(index) = &mut self.index
+            && let Err(e) = index.close(d, self.config.index_bytes).await
+        {
+            self.disable_index(d, e);
+        }
+        if self.allocated > self.offset {
+            step().await;
+            d.truncate(&path, self.offset)?;
+            step().await;
+            d.sync_data(&path)?;
+            self.allocated = self.offset;
+        }
+        Ok(())
+    }
+
+    pub async fn tick(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
+        if self.offset > 0 && now.saturating_since(self.opened) >= self.config.partition_age {
+            self.close(d).await?;
+            self.rotate(now)?;
+        } else if let Some(index) = &mut self.index
+            && let Err(e) = index.tick(d, now).await
+        {
+            self.disable_index(d, e);
+        }
+        Ok(())
+    }
+
+    // If a capacity probe fails, refuse new work until a successful
+    // probe. The writer still owes the accepted batch to its callers.
+    fn stop_admission(d: &Device, growth: u64) -> bool {
+        d.full(growth, false).unwrap_or_else(|e| {
+            eprintln!("check capacity: {e}");
+            true
+        })
+    }
+
+    pub async fn flush(
+        &mut self,
+        d: &Device,
+        journal: &mut Journal,
+        flush: &Flush,
+        full: &mut bool,
+    ) -> io::Result<Vec<Arc<Block>>> {
+        let mut blocks = Vec::new();
+        let mut tails = BTreeMap::new();
+        let mut ends = BTreeMap::new();
+        let mut rest = &flush.batch.records[..];
+        while !rest.is_empty() {
+            let mut size = block::ENVELOPE;
+            let mut count = 0;
+            for (_, r) in rest {
+                let growth = block::charge(r);
+                if size + growth > self.config.segment_bytes {
+                    break;
+                }
+                count += 1;
+                size += growth;
+            }
+            if count == 0 {
+                return Err(invalid("record exceeds block budget"));
+            }
+            let (records, next) = rest.split_at(count);
+            rest = next;
+            let bound = size.next_multiple_of(d.alignment()) as u64;
+            if self.offset != 0
+                && (self.config.partition_bytes - self.offset < bound
+                    || self.index.as_ref().is_some_and(|index| {
+                        !index.fits(self.config.index_bytes, bound, d.alignment())
+                    })
+                    || flush.now.saturating_since(self.opened) >= self.config.partition_age)
+            {
+                self.close(d).await?;
+                self.rotate(flush.now)?;
+            }
+            let addr = Address {
+                part: self.part,
+                seq: self.seq,
+                offset: self.offset,
+                len: 0,
+            };
+            let block = block::encode(addr, flush.estimate, records, &flush.commits, d.alignment());
+            let path = data_path(self.part);
+            let end = self.offset + block.bytes.len() as u64;
+            if end > self.allocated {
+                let target = end
+                    .checked_next_multiple_of(self.config.allocation_step)
+                    .unwrap_or(u64::MAX)
+                    .min(self.config.partition_bytes);
+                let growth = target - self.allocated;
+                step().await;
+                // Admission stops at the reserve. The writer spends it
+                // on records that have already been acknowledged.
+                *full |= Self::stop_admission(d, growth);
+                step().await;
+                d.preallocate(&path, self.allocated, growth)?;
+                self.allocated = target;
+                step().await;
+                *full |= Self::stop_admission(d, 0);
+            }
+            if self.offset == 0 {
+                self.opened = flush.now;
+                step().await;
+                d.sync_dir(true)?;
+            }
+            step().await;
+            d.write(&path, self.offset, &block.bytes)?;
+            self.offset = end;
+            self.seq += 1;
+            ends.insert(self.part, end);
+            for (&key, (span, commit)) in &block.header.ranges {
+                let m = journal.state.epochs[&key].member;
+                tails.insert(key, (m, span.last(), *commit));
+            }
+            let entry = Arc::new(Block::new(&block.header));
+            if let Some(index) = &mut self.index
+                && let Err(e) = index
+                    .add(
+                        d,
+                        &self.config,
+                        flush.now,
+                        entry.clone(),
+                        &block.header,
+                        records,
+                    )
+                    .await
+            {
+                self.disable_index(d, e);
+            }
+            blocks.push(entry);
+        }
+        step().await;
+        d.sync_data(&data_path(self.part))?;
+        journal
+            .append(
+                d,
+                vec![Entry::Progress {
+                    tails: tails.into_values().collect(),
+                    ends: ends.into_iter().collect(),
+                    estimate: flush.estimate,
+                }],
+            )
+            .await?;
+        step().await;
+        *full |= Self::stop_admission(d, 0);
+        Ok(blocks)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Verified {
+    pub prefix_bytes: u64,
+    pub spans: Vec<OffsetRange>,
+    pub commit: Offset,
+}
+
+impl Verified {
+    fn add(&mut self, offset: Offset, bytes: usize) -> io::Result<()> {
+        if let Some(last) = self.spans.last_mut() {
+            if offset <= last.last() {
+                return Err(invalid("overlapping block ranges"));
+            }
+            if last.last().next() == Some(offset) {
+                *last = OffsetRange::new(last.first(), offset).expect("ascending offsets");
+            } else {
+                self.spans
+                    .push(OffsetRange::new(offset, offset).expect("record offset"));
+            }
+        } else {
+            self.spans
+                .push(OffsetRange::new(offset, offset).expect("record offset"));
+        }
+        if self.spans.len() == 1 && self.spans[0].first().get() == 1 {
+            self.prefix_bytes = self
+                .prefix_bytes
+                .checked_add(bytes as u64)
+                .ok_or_else(|| invalid("retained size overflow"))?;
+        }
+        Ok(())
+    }
+
+    fn survivor(&self, key: EpochKey, state: &State) -> io::Result<Survivor> {
+        let saved = state
+            .epochs
+            .get(&key)
+            .ok_or_else(|| invalid(format!("missing journal history for {key}")))?;
+        let mut beyond = self.spans.clone();
+        let durable = if beyond.first().is_some_and(|s| s.first().get() == 1) {
+            beyond.remove(0).last()
+        } else {
+            Offset::ZERO
+        };
+        // A receipt can cover records that survived the data sync but
+        // lost the progress frame. It says nothing about gaps below it.
+        let mut known: Vec<_> = OffsetRange::after(Offset::ZERO, saved.tail)
+            .into_iter()
+            .collect();
+        for receipt in &saved.receipts {
+            known.extend_from_slice(&receipt.ranges);
+        }
+        if let Status::Sealed(report) = &saved.status {
+            known.extend_from_slice(&report.beyond);
+            known.extend_from_slice(&report.unavailable);
+        }
+        let unavailable = missing(known, &self.spans);
+        let clean = !saved.dirty
+            && saved.tail == durable
+            && beyond.is_empty()
+            && unavailable.is_empty()
+            && !matches!(saved.status, Status::Open);
+        Ok(Survivor {
+            key,
+            member: Some(saved.member),
+            marker: saved.marker(),
+            clean,
+            fenced: saved.fence.is_some(),
+            durable,
+            beyond,
+            unavailable,
+            saved_commit: saved.committed.max(self.commit).min(durable),
+        })
+    }
+}
+
+fn missing(mut known: Vec<OffsetRange>, verified: &[OffsetRange]) -> Vec<OffsetRange> {
+    known.sort_unstable();
+    let mut verified = verified.iter().peekable();
+    let mut holes: Vec<OffsetRange> = Vec::new();
+    let mut previous = 0;
+    for span in known {
+        let mut first = span.first().get().max(previous + 1);
+        let last = span.last().get();
+        previous = previous.max(last);
+        while first <= last {
+            while verified.peek().is_some_and(|r| r.last().get() < first) {
+                verified.next();
+            }
+            let mut end = last;
+            if let Some(good) = verified.peek() {
+                if good.first().get() <= first {
+                    first = good.last().get() + 1;
+                    continue;
+                }
+                end = end.min(good.first().get() - 1);
+            }
+            if holes.last().is_some_and(|r| r.last().get() + 1 == first) {
+                first = holes.pop().expect("adjacent hole").first().get();
+            }
+            holes.push(
+                OffsetRange::new(
+                    Offset::new(first).expect("within span"),
+                    Offset::new(end).expect("within span"),
+                )
+                .expect("nonempty gap"),
+            );
+            first = end + 1;
+        }
+    }
+    holes
+}
+
+pub(crate) struct Recovery {
+    pub files: Partitions,
+    pub startup: Startup,
+    pub blocks: Vec<Arc<Block>>,
+    pub coverage: BTreeMap<EpochKey, Verified>,
+    pub estimate: u64,
+}
+
+pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
+    let state = &journal.state;
+    let mut ends = Vec::new();
+    let mut estimate = state.estimate;
+    let mut coverage: BTreeMap<EpochKey, Verified> = state
+        .epochs
+        .keys()
+        .map(|k| (*k, Verified::default()))
+        .collect();
+    let mut blocks = Vec::new();
+    let mut last = state.confirmed.keys().next_back().copied().unwrap_or(0);
+    let alignment = d.alignment();
+    for part in d.partitions()? {
+        last = last.max(part);
+        let path = data_path(part);
+        let len = d.len(&path)?;
+        let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
+        let mut offset = 0;
+        let mut seq = 0;
+        let mut resync = false;
+        let mut valid_end = 0;
+        let mut unreadable = false;
+        let mut index = Index::default();
+        let mut indexed = true;
+        while len - offset >= alignment as u64 {
+            let Some(first) = d.probe(&path, offset, alignment)? else {
+                unreadable = true;
+                resync = true;
+                offset += alignment as u64;
+                continue;
+            };
+            let Some(hlen) = block::header_len(&first)
+                .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
+            else {
+                resync = true;
+                offset += alignment as u64;
+                continue;
+            };
+            let page = if hlen > alignment {
+                let n = hlen.next_multiple_of(alignment);
+                if n as u64 > len - offset {
+                    break;
+                }
+                let Some(page) = d.probe(&path, offset, n)? else {
+                    unreadable = true;
+                    resync = true;
+                    offset += alignment as u64;
+                    continue;
+                };
+                page
+            } else {
+                first
+            };
+            let head = block::header(&page).filter(|h| {
+                let a = h.address;
+                a.part == part
+                    && a.offset == offset
+                    && (a.seq == seq || (resync && a.seq >= seq))
+                    && a.len > 0
+                    && (a.len as usize).is_multiple_of(alignment)
+                    && a.len as usize <= crate::MAX_BLOCK
+                    && a.len as u64 <= len - offset
+            });
+            let Some(head) = head else {
+                resync = true;
+                offset += alignment as u64;
+                continue;
+            };
+            let addr = head.address;
+            let data = d.probe(&path, offset, addr.len as usize)?;
+            offset += addr.len as u64;
+            seq = addr
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| invalid(format!("block sequence overflow in {path}")))?;
+            resync = false;
+            let Some(data) = data else {
+                unreadable = true;
+                continue;
+            };
+            let Ok(decoded) = block::decode(&data, addr) else {
+                continue;
+            };
+            if offset > confirmed && !decoded.bad.is_empty() {
+                continue;
+            }
+            if decoded.rebuilt {
+                eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
+            }
+            for (key, record) in &decoded.records {
+                let v = coverage
+                    .get_mut(key)
+                    .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
+                v.add(record.position().offset(), record.encoded_len())
+                    .map_err(|e| crate::io::context("scan", &path, e))?;
+                v.commit = v.commit.max(head.ranges[key].1);
+            }
+            estimate = estimate.max(head.estimate);
+            let mut entry = Block::new(&decoded.header);
+            entry.intact = decoded.bad.is_empty();
+            let entry = Arc::new(entry);
+            if indexed
+                && let Err(e) = finish(index.add(
+                    d,
+                    &config,
+                    MonoTime::ZERO,
+                    entry.clone(),
+                    &decoded.header,
+                    &decoded.records,
+                ))
+            {
+                eprintln!("rebuild index for {path}: {e}");
+                d.discard_handles();
+                indexed = false;
+            }
+            blocks.push(entry);
+            valid_end = offset;
+        }
+        if indexed && let Err(e) = finish(index.close(d, config.index_bytes)) {
+            eprintln!("close index for {path}: {e}");
+            d.discard_handles();
+        }
+        // A read failure is not proof of a torn last write.
+        let end = if unreadable {
+            len
+        } else {
+            len.min(valid_end.max(confirmed))
+        };
+        let trim = len > end || d.has_slack(&path)?;
+        if trim {
+            d.truncate(&path, end)?;
+        }
+        if trim || len > confirmed {
+            d.sync_data(&path)?;
+        }
+        if valid_end > confirmed {
+            ends.push((part, valid_end));
+        }
+    }
+    let mut epochs = Vec::new();
+    for (&key, v) in &coverage {
+        epochs.push(v.survivor(key, state)?);
+    }
+    let tails: Vec<_> = epochs
+        .iter()
+        .filter_map(|epoch| {
+            let saved = &state.epochs[&epoch.key];
+            (saved.tail < epoch.durable).then_some((
+                saved.member,
+                epoch.durable,
+                epoch.saved_commit,
+            ))
+        })
+        .collect();
+    if !ends.is_empty() || !tails.is_empty() {
+        // Do not let the next crash turn a prefix we advertised into
+        // an unconfirmed write. Every contributing file was synced above.
+        finish(journal.append(d, vec![Entry::Rescanned { tails, ends }]))?;
+    }
+    let startup = Startup {
+        last_boot: journal.state.boot,
+        clean_shutdown: journal.state.clean,
+        highest_slot: journal.state.high,
+        full: d.full(0, false)?,
+        epochs,
+    };
+    let files = Partitions {
+        config,
+        part: last
+            .checked_add(1)
+            .ok_or_else(|| invalid("partition ids exhausted"))?,
+        seq: 0,
+        offset: 0,
+        allocated: 0,
+        opened: MonoTime::ZERO,
+        index: Some(Index::default()),
+    };
+    Ok(Recovery {
+        files,
+        startup,
+        blocks,
+        coverage,
+        estimate,
+    })
+}
