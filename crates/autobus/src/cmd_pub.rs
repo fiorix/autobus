@@ -49,7 +49,12 @@ pub struct PubArgs {
     pub lines: bool,
 
     /// Record delimiter for streaming line mode.
-    #[arg(long, default_value = "\n", value_name = "SEP")]
+    #[arg(
+        long,
+        default_value = "\n",
+        value_name = "SEP",
+        allow_hyphen_values = true
+    )]
     pub delimiter: String,
 
     /// Explicit `Nats-Msg-Id` for single-record mode (rejected in line mode).

@@ -629,3 +629,150 @@ async fn read_follow_fails_over_via_connect_urls_and_stops_at_limit() {
     handle2.shutdown();
     task2.await.expect("node 2 stopped");
 }
+
+#[tokio::test]
+async fn cli_since_delimiter_no_newline_env_and_second_gap_after_skip() {
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "88888888888888888888888888888888".parse().expect("g");
+    let backend = StubBackend::new(ClusterId([0x88; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "env.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // Streaming publish with custom multi-byte delimiter "--" using env vars.
+    let mut cmd = Command::new(BIN);
+    cmd.args(["pub", "delim", "--lines", "--delimiter=--"])
+        .env("AUTOBUS_SERVER", &url)
+        .env("AUTOBUS_KEY", key)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = cmd.spawn().expect("spawn");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"alpha--beta--").expect("write");
+        drop(stdin);
+        child.wait_with_output().expect("wait")
+    })
+    .await
+    .expect("join");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(backend.record_count("delim"), 2);
+
+    // --no-newline concatenates raw payloads without trailing newlines.
+    let no_nl = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "delim",
+            "--no-newline",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_nl.status.code(), Some(0));
+    assert_eq!(no_nl.stdout, b"alphabeta");
+
+    // --since with RFC 3339 timestamp selects matching records only.
+    let q_ts = QueueName::new("timed").expect("q");
+    backend.push_record_explicit(
+        q_ts.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(10).expect("o")).expect("p"),
+        1_700_000_000_000,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"old"),
+    );
+    backend.push_record_explicit(
+        q_ts.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(11).expect("o")).expect("p"),
+        1_700_000_100_000,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"new"),
+    );
+    let since_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "timed",
+            "--since",
+            "2023-11-14T22:14:00Z",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(since_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&since_out.stdout), "new\n");
+
+    // --fail-on-gap + --skip-gap skips only the leading gap, emits middle
+    // record, checkpoints it and exits 6 on the second gap.
+    let q_gap = QueueName::new("twogaps").expect("q");
+    backend.push_gap(
+        Some(q_gap.clone()),
+        Gap {
+            kind: GapKind::Trimmed,
+            next_after: Cursor::At {
+                generation: gen_id,
+                epoch: Epoch::FIRST,
+                offset: Offset::new(20).expect("o"),
+            },
+            reason: None,
+        },
+    );
+    backend.push_record_explicit(
+        q_gap.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(21).expect("o")).expect("p"),
+        1_700_000_200_000,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"middle"),
+    );
+    backend.push_gap(
+        Some(q_gap),
+        Gap {
+            kind: GapKind::Loss,
+            next_after: Cursor::At {
+                generation: gen_id,
+                epoch: Epoch::FIRST,
+                offset: Offset::new(25).expect("o"),
+            },
+            reason: None,
+        },
+    );
+    let cursor_path = dir.path().join("twogaps.cursor");
+    let skip_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "twogaps",
+            "--cursor-file",
+            cursor_path.to_str().expect("utf8"),
+            "--fail-on-gap",
+            "--skip-gap",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(skip_out.status.code(), Some(6));
+    assert_eq!(String::from_utf8_lossy(&skip_out.stdout), "middle\n");
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cursor_path).expect("cursor")).expect("json");
+    assert_eq!(saved["cursor"], format!("{gen_id}:1:21"));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}

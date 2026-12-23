@@ -805,3 +805,190 @@ async fn client_read_batch_discards_dropped_reply_and_ignores_obsolete_inbox() {
     client.close().await;
     mock.await.expect("mock done");
 }
+
+// Test-only ECDSA P-256 CA and leaf certificate for 127.0.0.1 / localhost.
+const TEST_CA_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBmzCCAUGgAwIBAgIUbe9uvAxLjdJFYY5IDiqkjwoXt6IwCgYIKoZIzj0EAwIw\n\
+GjEYMBYGA1UEAwwPYXV0b2J1cy10ZXN0LWNhMCAXDTI2MTIyMzEwNTMxMFoYDzIx\n\
+MjYxMTI5MTA1MzEwWjAaMRgwFgYDVQQDDA9hdXRvYnVzLXRlc3QtY2EwWTATBgcq\n\
+hkjOPQIBBggqhkjOPQMBBwNCAASlIJwUf31uPySpIPnk6XMPzzEUeIKyTLUJ/bxi\n\
+HBcsoCjJ6KkiyXNKPt+qasL1Z9pXVCkVWlW0zSBMmUGEGBe7o2MwYTAdBgNVHQ4E\n\
+FgQUUHSHcB/kp63YMmCvyFJwdSsR78YwHwYDVR0jBBgwFoAUUHSHcB/kp63YMmCv\n\
+yFJwdSsR78YwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI\n\
+zj0EAwIDSAAwRQIgOjd4Iex0XI5Kpi0dtzlXRAkfXHaXP8wqIWRs/cRzwbUCIQCN\n\
+17az/jer+e0IDYrNRa4yZRMzonKFCznICbKiXw4hpA==\n\
+-----END CERTIFICATE-----\n";
+
+const TEST_SRV_CERT_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBxjCCAWugAwIBAgIUR/KIGiHmZZ0ActoahbXUlXMt4YgwCgYIKoZIzj0EAwIw\n\
+GjEYMBYGA1UEAwwPYXV0b2J1cy10ZXN0LWNhMCAXDTI2MTIyMzEwNTMxMFoYDzIx\n\
+MjYxMTI5MTA1MzEwWjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAATvK6IeKbMNve3cztDk+Lv96LaWPgb4nB/8yrVppeQcpbz+\n\
+3zt26QReNIo0OezYp7IgoMkFpW0TcEO/1Wes5u5fo4GSMIGPMAwGA1UdEwEB/wQC\n\
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQT\n\
+MBGHBH8AAAGCCWxvY2FsaG9zdDAdBgNVHQ4EFgQUbyR6TH18tSqYiOY42ftJdwQ3\n\
+YmUwHwYDVR0jBBgwFoAUUHSHcB/kp63YMmCvyFJwdSsR78YwCgYIKoZIzj0EAwID\n\
+SQAwRgIhAKQPfLLsyZHy3x3hyvlboPnwHdk1y0CjHLDEZaWiIhoSAiEA0xxCnP2g\n\
+9N6nRF6VQwEWKfwU1n20FgcDEAKyoufe+hg=\n\
+-----END CERTIFICATE-----\n";
+
+const TEST_SRV_KEY_PEM: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJnsJmPw/LkT+0rNY\n\
+75ULGgndkYpnS7USx6alXULri1ihRANCAATvK6IeKbMNve3cztDk+Lv96LaWPgb4\n\
+nB/8yrVppeQcpbz+3zt26QReNIo0OezYp7IgoMkFpW0TcEO/1Wes5u5f\n\
+-----END PRIVATE KEY-----\n";
+
+#[tokio::test]
+async fn client_connects_over_wss_with_custom_ca_and_rejects_untrusted() {
+    use std::io::{Cursor as IoCursor, Read, Write};
+    use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+
+    let gen_id: GenerationId = "66666666666666666666666666666666".parse().expect("gen");
+    let backend = StubBackend::new(ClusterId([0x66; 16]), gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let (backend_addr, handle, server_task) = spawn_server(Arc::clone(&backend)).await;
+
+    let certs: Vec<_> = rustls_pemfile::certs(&mut IoCursor::new(TEST_SRV_CERT_PEM))
+        .collect::<Result<_, _>>()
+        .expect("cert pem");
+    let key = rustls_pemfile::private_key(&mut IoCursor::new(TEST_SRV_KEY_PEM))
+        .expect("key pem")
+        .expect("key present");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server cert"),
+    );
+
+    // Minimal blocking TLS reverse proxy simulating Caddy TLS termination.
+    let tls_listener = StdTcpListener::bind("127.0.0.1:0").expect("tls bind");
+    let tls_addr = tls_listener.local_addr().expect("tls addr");
+    let proxy_thread = std::thread::spawn(move || {
+        // Expect two connections: untrusted rejection + trusted publish/read.
+        for _ in 0..2 {
+            let Ok((mut client_tcp, _)) = tls_listener.accept() else {
+                break;
+            };
+            let cfg = Arc::clone(&tls_server_cfg);
+            std::thread::spawn(move || {
+                let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                if conn.complete_io(&mut client_tcp).is_err() {
+                    return;
+                }
+                let Ok(upstream) = StdTcpStream::connect(backend_addr) else {
+                    return;
+                };
+                let _ = client_tcp.set_read_timeout(Some(Duration::from_millis(50)));
+                let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut tls_stream = rustls::StreamOwned::new(conn, client_tcp);
+                let mut up_clone = upstream.try_clone().expect("clone");
+                let mut buf_c = [0u8; 4096];
+                let mut buf_u = [0u8; 4096];
+                loop {
+                    let mut progressed = false;
+                    match tls_stream.read(&mut buf_c) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if up_clone.write_all(&buf_c[..n]).is_err() {
+                                break;
+                            }
+                            progressed = true;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                    match up_clone.read(&mut buf_u) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tls_stream.write_all(&buf_u[..n]).is_err()
+                                || tls_stream.flush().is_err()
+                            {
+                                break;
+                            }
+                            progressed = true;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                    if !progressed {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+        }
+    });
+
+    let wss_url = format!("wss://127.0.0.1:{}", tls_addr.port());
+
+    // Without custom CA, self-signed cert must be rejected.
+    let untrusted = Client::connect(ClientConfig {
+        servers: vec![wss_url.clone()],
+        seed: seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(2),
+        verbose: false,
+    })
+    .await;
+    assert!(untrusted.is_err(), "expected untrusted TLS rejection");
+
+    // With custom CA PEM, wss:// succeeds for publish and read.
+    let client = Client::connect(ClientConfig {
+        servers: vec![wss_url],
+        seed,
+        ca_pem: Some(TEST_CA_PEM.to_vec()),
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("wss connect with custom CA");
+
+    let queue = QueueName::new("tlsq").expect("q");
+    let ack = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"over-wss"),
+        })
+        .await
+        .expect("publish over wss");
+    assert_eq!(ack.cursor, format!("{gen_id}:1:1"));
+
+    let batch = client
+        .read_batch(
+            &queue,
+            &ReadRequestPayload::default(),
+            None,
+            10,
+            1024 * 1024,
+        )
+        .await
+        .expect("read over wss");
+    assert_eq!(batch.items.len(), 1);
+
+    client.close().await;
+    handle.shutdown();
+    server_task.await.expect("server stopped");
+    let _ = proxy_thread.join();
+}
