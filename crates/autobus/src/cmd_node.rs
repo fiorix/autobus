@@ -1,12 +1,14 @@
 //! The node commands: `init` and `run`.
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use autobus_node::daemon::{self, InitOptions, RunOptions};
 use clap::Args;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::{EXIT_ERR, EXIT_OK};
+use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK};
 
 /// Arguments of `autobus init`.
 #[derive(Args, Debug)]
@@ -83,6 +85,11 @@ pub fn init(args: &InitArgs) -> u8 {
             );
             EXIT_OK
         }
+        // Nothing was created: the request itself was at fault.
+        Err(error) if error.is_usage() => {
+            eprintln!("autobus: init: {error}");
+            EXIT_INVALID_ARG
+        }
         Err(error) => {
             eprintln!("autobus: init failed: {error}");
             EXIT_ERR
@@ -90,25 +97,42 @@ pub fn init(args: &InitArgs) -> u8 {
     }
 }
 
-// Completes on SIGINT or SIGTERM.
-async fn stop_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(terminate) => terminate,
-        Err(error) => {
-            eprintln!("autobus: cannot wait for SIGTERM: {error}");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
+// The two signals that ask a node to stop.
+struct StopSignals {
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl StopSignals {
+    // Takes both signals over from their default action, which is to kill
+    // the process where it stands.
+    fn install() -> io::Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    async fn received(mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
         }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate.recv() => {}
     }
 }
 
 /// Runs a node until SIGINT or SIGTERM, then stops it gracefully.
 pub async fn run(args: RunArgs) -> u8 {
+    // Before anything is opened or announced: a signal that arrived after
+    // the listening notice and before the handlers were in place would
+    // kill the node uncleanly, as if nobody had asked.
+    let signals = match StopSignals::install() {
+        Ok(signals) => signals,
+        Err(error) => {
+            eprintln!("autobus: run failed: cannot take over the stop signals: {error}");
+            return EXIT_ERR;
+        }
+    };
     let options = RunOptions {
         data: args.data,
         meta: args.meta_dir,
@@ -117,7 +141,7 @@ pub async fn run(args: RunArgs) -> u8 {
         storage: None,
     };
     let listening = |addr: SocketAddr| eprintln!("autobus: listening on {addr}");
-    match daemon::run(options, stop_signal(), listening).await {
+    match daemon::run(options, signals.received(), listening).await {
         Ok(()) => EXIT_OK,
         Err(error) => {
             eprintln!("autobus: run failed: {error}");

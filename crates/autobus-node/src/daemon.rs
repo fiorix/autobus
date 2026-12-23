@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use autobus_core::id::{ClusterId, GenerationId, NodeId, NodeKey, Roles};
 use autobus_core::ingress::ServerInfo;
-use autobus_core::registry::{Bootstrap, RegistryClient, RegistryView, Settings};
+use autobus_core::registry::{Bootstrap, MAX_SHARDS, RegistryClient, RegistryView, Settings};
+use autobus_core::store::LocalStore;
 use autobus_nats::{NKeySeed, Server, ServerConfig};
 use autobus_registry::{LocalRegistry, SCHEMA_VERSION};
 use autobus_shard::sequencer::Limits;
@@ -26,6 +27,8 @@ use crate::host::{Clock, Host, Wakeup};
 const NODE_FILE: &str = "node.json";
 const NODE_KEY_FILE: &str = "node.key";
 const REGISTRY_DIR: &str = "registry";
+// The store's own mark of an initialised data directory.
+const STORE_ID_FILE: &str = "store.id";
 const NODE_FILE_FORMAT: u32 = 1;
 /// The first node of a cluster. The registry gives it this identity when
 /// it applies the bootstrap.
@@ -37,18 +40,44 @@ const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// Why a node could not be created or run.
 #[derive(Debug)]
-pub struct Error(String);
+pub struct Error {
+    message: String,
+    usage: bool,
+}
+
+impl Error {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            usage: false,
+        }
+    }
+
+    // What was asked for cannot be done as asked, and nothing was touched.
+    fn usage(message: String) -> Self {
+        Self {
+            message,
+            usage: true,
+        }
+    }
+
+    /// Whether the arguments were at fault, with nothing created or
+    /// changed. A caller reports that as an invalid invocation.
+    pub fn is_usage(&self) -> bool {
+        self.usage
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for Error {}
 
 fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error {
-    Error(format!("{what} {}: {error}", path.display()))
+    Error::new(format!("{what} {}: {error}", path.display()))
 }
 
 /// What `init` needs to create a cluster of one node.
@@ -110,8 +139,12 @@ fn hex(bytes: &[u8]) -> String {
 
 fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(|error| Error(format!("no random bytes: {error}")))?;
+    getrandom::fill(&mut bytes).map_err(|error| Error::new(format!("no random bytes: {error}")))?;
     Ok(bytes)
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, Error> {
+    std::path::absolute(path).map_err(|error| failed("resolve", path, error))
 }
 
 fn sync_dir(dir: &Path) -> Result<(), Error> {
@@ -145,13 +178,53 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
 /// key, the first admin key and the registry with its bootstrap entry.
 pub fn init(options: &InitOptions) -> Result<(), Error> {
     let data = &options.data;
+    // Everything that can be wrong with the request is found before
+    // anything is created: a failed init must not leave a directory that
+    // a corrected one then refuses as used.
+    if !matches!(options.replication, 1 | 3) {
+        return Err(Error::usage(format!(
+            "replication must be 1 or 3, not {}",
+            options.replication
+        )));
+    }
+    if options.shards == 0 || options.shards > MAX_SHARDS {
+        return Err(Error::usage(format!(
+            "shards must be between 1 and {MAX_SHARDS}, not {}",
+            options.shards
+        )));
+    }
+    if client_address(&options.advertise).is_none() {
+        return Err(Error::usage(format!(
+            "advertise must be a ws:// or wss:// URL with a host, not {}",
+            options.advertise
+        )));
+    }
+    let key_out = absolute(&options.admin_key_out)?;
+    if key_out.exists() {
+        return Err(Error::usage(format!(
+            "{} exists: the admin key is never written over a file",
+            key_out.display()
+        )));
+    }
+    // The store owns every name in its directories, some of them only
+    // created later.
+    let owned = [Some(data), options.meta.as_ref()];
+    for dir in owned.into_iter().flatten() {
+        if key_out.starts_with(absolute(dir)?) {
+            return Err(Error::usage(format!(
+                "{} is inside {}: the admin key belongs outside the node's directories",
+                key_out.display(),
+                dir.display()
+            )));
+        }
+    }
     fs::create_dir_all(data).map_err(|error| failed("create", data, error))?;
     let occupied = fs::read_dir(data)
         .map_err(|error| failed("read", data, error))?
         .next()
         .is_some();
     if occupied {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "{} is not empty: init needs a new data directory",
             data.display()
         )));
@@ -168,9 +241,9 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
     let node_key = nkeys::KeyPair::new_server();
     let node_seed = node_key
         .seed()
-        .map_err(|error| Error(format!("node key has no seed: {error}")))?;
+        .map_err(|error| Error::new(format!("node key has no seed: {error}")))?;
     let (_, node_public) = nkeys::from_public_key(&node_key.public_key())
-        .map_err(|error| Error(format!("node key does not decode: {error}")))?;
+        .map_err(|error| Error::new(format!("node key does not decode: {error}")))?;
     write_private(&meta.join(NODE_KEY_FILE), node_seed.as_bytes())?;
 
     let admin = NKeySeed::generate_user();
@@ -225,7 +298,7 @@ pub fn init(options: &InitOptions) -> Result<(), Error> {
         listen: options.listen.to_string(),
         advertise: options.advertise.clone(),
     };
-    let json = serde_json::to_vec_pretty(&node).map_err(|error| Error(error.to_string()))?;
+    let json = serde_json::to_vec_pretty(&node).map_err(|error| Error::new(error.to_string()))?;
     // The node file is written last: a directory without it was never
     // fully initialised.
     write_private(&meta.join(NODE_FILE), &json)
@@ -266,6 +339,15 @@ pub async fn run(
     listening: impl FnOnce(SocketAddr),
 ) -> Result<(), Error> {
     let data = &options.data;
+    // Opening the store creates its lock file. A directory that was never
+    // initialised is left as it is, so that init can still take it.
+    if !data.join(STORE_ID_FILE).is_file() {
+        return Err(failed(
+            "run",
+            data,
+            "not an initialised data directory: run init first",
+        ));
+    }
     let lock = StoreLock::open(data, options.meta.as_deref(), options.allow_unsafe_fs)
         .map_err(|error| failed("open the store in", data, error))?;
     let meta = lock.meta_dir().to_path_buf();
@@ -306,6 +388,39 @@ pub async fn run(
     let registry = LocalRegistry::open(&registry_dir, wakeup.waker())
         .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
     let view = registry.view();
+    // The registry directory sits beside the store and can be swapped for
+    // another cluster's, where this node id exists too. Before the store
+    // is started or anything is proposed, the registry must be the one
+    // this node was made for and must know this node by its own key.
+    if view.cluster.cluster_id.to_string() != node.cluster_id
+        || !view
+            .cluster
+            .generations
+            .iter()
+            .any(|generation| generation.to_string() == node.generation)
+    {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            "it belongs to another cluster than this node",
+        ));
+    }
+    let key_path = meta.join(NODE_KEY_FILE);
+    let seed = fs::read_to_string(&key_path).map_err(|error| failed("read", &key_path, error))?;
+    let public = nkeys::KeyPair::from_seed(seed.trim())
+        .map_err(|error| failed("parse", &key_path, error))
+        .and_then(|pair| {
+            nkeys::from_public_key(&pair.public_key())
+                .map_err(|error| failed("parse", &key_path, error))
+        })?
+        .1;
+    if view.nodes.get(&node_id).map(|known| known.key) != Some(NodeKey(public)) {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            "it does not hold this node under its key",
+        ));
+    }
     let storage = autobus_storage::Config {
         shards: view.cluster.shard_count,
         max_payload: view.cluster.max_payload,
@@ -314,6 +429,21 @@ pub async fn run(
     let store = lock
         .start(node_id, lock.store_id(), storage, wakeup.waker())
         .map_err(|error| failed("start the store in", data, error))?;
+    // The store records the registry slot each of its markers relied on.
+    // A registry that has applied less than that has lost history, and
+    // with one voter there is nobody to catch up from: the node must not
+    // propose anything on top of it.
+    let recorded = store.startup().highest_slot;
+    if recorded > view.applied {
+        return Err(failed(
+            "open the registry in",
+            &registry_dir,
+            format!(
+                "it ends at slot {} and the store has recorded slot {}",
+                view.applied.0, recorded.0
+            ),
+        ));
+    }
 
     let config = Config {
         node: node_id,
@@ -335,7 +465,7 @@ pub async fn run(
     let (host, handle) = Host::new(core, wakeup, clock, info, connect_urls);
     let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), ServerConfig::default())
         .await
-        .map_err(|error| Error(format!("listen on {listen}: {error}")))?;
+        .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
     listening(ingress.local_addr());
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());
@@ -352,7 +482,7 @@ pub async fn run(
         Ended::Asked => {
             // Clients first, so nothing new is admitted, then the node.
             ingress.close_all_clients(CLIENT_CLOSE_JITTER);
-            handle.stop().await;
+            handle.stop();
             (running.await, None)
         }
         // The node stopped or halted by itself.
@@ -360,12 +490,26 @@ pub async fn run(
         // Without its listener the node serves nobody. It stops cleanly
         // and the failure is reported.
         Ended::Edge(edge) => {
-            handle.stop().await;
+            handle.stop();
             (running.await, Some(edge))
         }
     };
-    let core = core.map_err(|error| Error(format!("the node task failed: {error}")))?;
     ingress.shutdown();
+    let core = match core {
+        Ok(core) => core,
+        // The node's own task died. The listener goes down with it before
+        // the failure is reported: left behind it would hold the port with
+        // nothing to serve.
+        Err(error) => {
+            if tokio::time::timeout(EDGE_STOP_WAIT, &mut serving)
+                .await
+                .is_err()
+            {
+                serving.abort();
+            }
+            return Err(Error::new(format!("the node task failed: {error}")));
+        }
+    };
     let edge_failure = match edge {
         Some(Ok(Ok(()))) => Some("the client edge stopped by itself".to_owned()),
         Some(Ok(Err(error))) => Some(format!("the client edge failed: {error}")),
@@ -389,8 +533,8 @@ pub async fn run(
     drop(lock);
     match (status, edge_failure) {
         (Status::Stopped, None) => Ok(()),
-        (Status::Stopped, Some(failure)) => Err(Error(failure)),
-        (other, _) => Err(Error(format!("the node ended as {other:?}"))),
+        (Status::Stopped, Some(failure)) => Err(Error::new(failure)),
+        (other, _) => Err(Error::new(format!("the node ended as {other:?}"))),
     }
 }
 

@@ -1,4 +1,9 @@
 //! The machines of one process and the plumbing between them.
+//!
+//! The core reads no clock. Every call that can admit, commit or time
+//! something out takes the time of that moment from its caller: a reading
+//! kept from an earlier call would date a commit too early, and a message
+//! ID's window with it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -48,6 +53,15 @@ pub struct Config {
 /// How long the store may take to fetch one stretch of a read from disk.
 const STORE_READ_BUDGET: Duration = Duration::from_secs(5);
 
+/// How long a boot that the registry refused or lost waits before it is
+/// asked again.
+const BOOT_RETRY: Duration = Duration::from_secs(1);
+
+/// How long a stopping node waits, once its stop is applied, for the
+/// handoff that sets off: the seals of its epochs and their clean end. Then
+/// it closes its store anyway, and the next start completes the handoff.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
 /// Identifies one read to its caller.
 pub type ReadId = u64;
 
@@ -63,7 +77,9 @@ pub enum Status {
     Stopping,
     /// The store is closed. Nothing further happens.
     Stopped,
-    /// The node stopped for good and says why.
+    /// The node stopped for good and says why. Nothing further happens:
+    /// publishes that were in flight get no outcome from the core, and
+    /// their callers must count them as unknown.
     Halted(HaltReason),
 }
 
@@ -71,7 +87,10 @@ pub enum Status {
 struct Process {
     boot: Incarnation,
     replica: Replica,
-    sequencers: BTreeMap<ShardId, Sequencer>,
+    // By epoch: after a reseat the same process sequences the successor
+    // while the sequencer of the epoch before still owes replies, stop
+    // evidence and the outcomes of its pending publishes.
+    sequencers: BTreeMap<EpochKey, Sequencer>,
     coordinator: Coordinator,
 }
 
@@ -92,6 +111,14 @@ struct Read {
     deadline: MonoTime,
 }
 
+// The report of a graceful stop on its way through the registry.
+struct Down {
+    // The submission, until the registry answers it.
+    request: Option<RequestId>,
+    // Once it is answered: how long to wait for the handoff.
+    until: Option<MonoTime>,
+}
+
 /// One node: its registry handle, its store and the shard machines of the
 /// current process.
 pub struct Core<S, R> {
@@ -100,7 +127,11 @@ pub struct Core<S, R> {
     registry: R,
     view: Arc<RegistryView>,
     status: Status,
+    // The boot as it was first requested. A retry repeats it exactly, so
+    // the registry answers one that already applied with the same result.
+    boot_command: Option<Command>,
     boot_request: Option<RequestId>,
+    boot_retry_at: Option<MonoTime>,
     opening: Option<(Ticket, Incarnation)>,
     process: Option<Process>,
     work: VecDeque<Work>,
@@ -110,6 +141,9 @@ pub struct Core<S, R> {
     finished: Vec<(ReadId, Result<ReadBatch, ReadError>)>,
     // Paces registry time by the local clock. The only voter leads.
     ticks: TickTimer,
+    // A stop asked for before the boot was through.
+    stop_requested: bool,
+    down: Option<Down>,
     shutdown: Option<Ticket>,
     full: bool,
     // Whether this start is the first the store has seen.
@@ -136,16 +170,17 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             .map(|survivor| (survivor.key, survivor.saved_commit.min(survivor.durable)))
             .collect();
         let expected_prev = view.nodes.get(&config.node).and_then(|node| node.boot);
-        let boot_request = view.active_generation().map(|generation| {
-            registry.submit(vec![Command::Boot {
-                generation,
-                node: config.node,
-                expected_prev,
-                nonce: config.nonce,
-                binary_version: config.binary_version.clone(),
-                max_cluster_version: config.max_cluster_version,
-            }])
+        let boot_command = view.active_generation().map(|generation| Command::Boot {
+            generation,
+            node: config.node,
+            expected_prev,
+            nonce: config.nonce,
+            binary_version: config.binary_version.clone(),
+            max_cluster_version: config.max_cluster_version,
         });
+        let boot_request = boot_command
+            .clone()
+            .map(|command| registry.submit(vec![command]));
         let ticks = TickTimer::new(now, &view);
         Self {
             config,
@@ -153,7 +188,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             registry,
             view,
             status: Status::Booting,
+            boot_command,
             boot_request,
+            boot_retry_at: None,
             opening: None,
             process: None,
             work: VecDeque::new(),
@@ -162,6 +199,8 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             acks: Vec::new(),
             finished: Vec::new(),
             ticks,
+            stop_requested: false,
+            down: None,
             shutdown: None,
             full,
             first_boot,
@@ -197,6 +236,11 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         self.process.as_ref().map(|process| process.boot)
     }
 
+    /// How long a publish may wait between its arrival and its admission.
+    pub fn admission_budget(&self) -> Duration {
+        Duration::from_millis(self.config.admission_budget_ms)
+    }
+
     /// The store, for a host that owns its lifetime.
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store
@@ -211,8 +255,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     /// what is due. `wall_ms` is the wall clock in milliseconds since the
     /// Unix epoch.
     pub fn poll(&mut self, now: MonoTime, wall_ms: u64) {
-        self.now = now;
-        self.wall_ms = wall_ms;
+        self.clock(now, wall_ms);
         self.settle();
         self.timers();
         self.settle();
@@ -221,6 +264,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     /// When [`poll`](Self::poll) next has something to do without news from
     /// the registry or the store.
     pub fn next_deadline(&self) -> Option<MonoTime> {
+        if self.is_over() {
+            return None;
+        }
         let tick = (self.status == Status::Running).then(|| self.ticks.deadline(true));
         let machines = self.process.iter().flat_map(|process| {
             process
@@ -229,25 +275,48 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                 .map(Sequencer::next_deadline)
                 .chain([process.coordinator.next_deadline()])
         });
-        let reads = self.reads.values().map(|read| Some(read.deadline));
-        machines.chain(reads).chain([tick]).flatten().min()
+        // A read whose store page is out ends when the page arrives. Its
+        // wait may be long over, and counting it would have the host call
+        // straight back until then.
+        let reads = self
+            .reads
+            .values()
+            .filter(|read| read.waiting.is_none())
+            .map(|read| Some(read.deadline));
+        let grace = self.down.as_ref().and_then(|down| down.until);
+        machines
+            .chain(reads)
+            .chain([tick, self.boot_retry_at, grace])
+            .flatten()
+            .min()
     }
 
-    /// Admits one publish. Its outcome is collected with
+    /// Admits one publish at `now`. Its outcome is collected with
     /// [`take_acks`](Self::take_acks).
-    pub fn publish(&mut self, token: Token, publish: Publish) {
+    pub fn publish(&mut self, now: MonoTime, wall_ms: u64, token: Token, publish: Publish) {
+        self.clock(now, wall_ms);
+        if self.status != Status::Running {
+            self.acks.push((token, Err(PublishError::ShardUnavailable)));
+            return;
+        }
+        if self.full {
+            self.acks
+                .push((token, Err(PublishError::CapacityExhausted)));
+            return;
+        }
         let shard = shard_of(&publish.queue, self.view.cluster.shard_count);
+        let current = self.view.shard(shard).and_then(|shard| shard.current);
         let (now, wall_ms) = (self.now, self.wall_ms);
         let mut out = Vec::new();
         let sequencer = self
             .process
             .as_mut()
-            .filter(|_| self.status == Status::Running && !self.full)
-            .and_then(|process| process.sequencers.get_mut(&shard));
+            .zip(current)
+            .and_then(|(process, key)| process.sequencers.get_mut(&key));
         match sequencer {
             Some(sequencer) => sequencer.publish(now, wall_ms, token, publish, &mut out),
-            // No sequencer for the shard runs here. With one node there is
-            // nowhere to forward to.
+            // No sequencer for the current epoch runs here. With one node
+            // there is nowhere to forward to.
             None => self.acks.push((token, Err(PublishError::ShardUnavailable))),
         }
         self.route_sequencer(out);
@@ -259,8 +328,12 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         std::mem::take(&mut self.acks)
     }
 
-    /// What a publisher to `queue` may learn before it publishes.
-    pub fn publish_info(&self, queue: &QueueName) -> Result<PublishInfo, PublishError> {
+    /// What a publisher to `queue` may learn at `now` before it publishes.
+    pub fn publish_info(
+        &self,
+        now: MonoTime,
+        queue: &QueueName,
+    ) -> Result<PublishInfo, PublishError> {
         let generation = self
             .view
             .active_generation()
@@ -271,7 +344,15 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             .shard(shard_id)
             .ok_or(PublishError::ShardUnavailable)?;
         let current = shard.current();
-        let ready = self.is_ready() && current.is_some() && shard.store_gate.is_some();
+        let sequencer = self
+            .process
+            .as_ref()
+            .zip(shard.current)
+            .and_then(|(process, key)| process.sequencers.get(&key));
+        let ready = self.is_ready() && sequencer.is_some() && shard.store_gate.is_some();
+        // The sequencer knows more than the registry shows: it may still be
+        // waiting out a window for history it could not load.
+        let id_ready = ready && sequencer.is_some_and(|sequencer| sequencer.ids_ready(now));
         Ok(PublishInfo {
             generation,
             shard: shard_id,
@@ -280,15 +361,16 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                 epoch.dedup_window_ms
             }),
             ready,
-            id_ready: ready && shard.unresolved().next().is_none() && shard.id_hold.is_none(),
+            id_ready,
             max_payload: self.view.cluster.max_payload,
             admission_budget_ms: self.config.admission_budget_ms,
         })
     }
 
-    /// Starts one read. Its batch is collected with
+    /// Starts one read at `now`. Its batch is collected with
     /// [`take_reads`](Self::take_reads).
-    pub fn read(&mut self, id: ReadId, request: ReadRequest) {
+    pub fn read(&mut self, now: MonoTime, id: ReadId, request: ReadRequest) {
+        self.clock(now, self.wall_ms);
         if self.status != Status::Running {
             self.finished.push((id, Err(ReadError::Unavailable)));
             return;
@@ -323,22 +405,73 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     }
 
     /// Begins a graceful stop: the node reports it, answers the seals that
-    /// follow, then flushes and closes its store. Keep calling
-    /// [`poll`](Self::poll) until the status is [`Status::Stopped`].
-    pub fn stop(&mut self) {
-        if self.status != Status::Running {
-            return;
+    /// follow, then flushes and closes its store. A stop asked for while
+    /// the node is still booting is kept and carried out as soon as the
+    /// boot is through, without the node ever serving. Keep calling
+    /// [`poll`](Self::poll) until the status is [`Status::Stopped`] or
+    /// [`Status::Halted`].
+    pub fn stop(&mut self, now: MonoTime) {
+        self.clock(now, self.wall_ms);
+        match self.status {
+            Status::Running => self.begin_stop(),
+            Status::Booting => {
+                self.stop_requested = true;
+                // Nothing is in flight to wait for: no boot of this
+                // process is known to the registry or to the store.
+                if self.boot_request.is_none() && self.opening.is_none() {
+                    self.status = Status::Stopped;
+                }
+            }
+            Status::Stopping | Status::Stopped | Status::Halted(_) => {}
         }
+    }
+
+    fn begin_stop(&mut self) {
         self.status = Status::Stopping;
-        if let Some(process) = &self.process {
-            self.work.push_back(Work::Propose(vec![Command::Down {
-                incarnation: process.boot,
-            }]));
+        // A batch in the making was not checked against the latest state,
+        // and a page of it may still be out. Its reader asks again.
+        for (id, _) in std::mem::take(&mut self.reads) {
+            self.finished.push((id, Err(ReadError::Unavailable)));
         }
-        for (id, read) in std::mem::take(&mut self.reads) {
-            self.finished.push((id, read.reader.finish()));
+        if let Some(process) = &self.process {
+            let request = self.registry.submit(vec![Command::Down {
+                incarnation: process.boot,
+            }]);
+            self.down = Some(Down {
+                request: Some(request),
+                until: None,
+            });
         }
         self.settle();
+    }
+
+    // Takes the caller's reading of the clocks. Time never goes back.
+    fn clock(&mut self, now: MonoTime, wall_ms: u64) {
+        self.now = self.now.max(now);
+        self.wall_ms = wall_ms;
+    }
+
+    // Whether nothing further happens.
+    fn is_over(&self) -> bool {
+        matches!(self.status, Status::Stopped | Status::Halted(_))
+    }
+
+    // Stops for good. What was queued is dropped, so nothing is committed
+    // or acknowledged on the strength of state that can no longer be
+    // trusted. A halt is final: no later event turns it into a clean stop.
+    fn halt(&mut self, reason: HaltReason) {
+        if self.is_over() {
+            return;
+        }
+        self.status = Status::Halted(reason);
+        self.work.clear();
+        self.verifying.clear();
+        self.boot_request = None;
+        self.boot_retry_at = None;
+        self.down = None;
+        for (id, _) in std::mem::take(&mut self.reads) {
+            self.finished.push((id, Err(ReadError::Unavailable)));
+        }
     }
 
     // The commit this node knows for the current epoch of `shard`.
@@ -346,29 +479,22 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         let current = self.view.shard(shard).and_then(|s| s.current);
         self.process
             .as_ref()
-            .and_then(|process| process.sequencers.get(&shard))
-            .filter(|sequencer| current == Some(sequencer.key()))
+            .zip(current)
+            .and_then(|(process, key)| process.sequencers.get(&key))
             .map_or(Offset::ZERO, Sequencer::committed)
     }
 
     // Runs until neither the registry, the store nor the machines have
-    // anything further to say.
+    // anything further to say, or the node is over.
     fn settle(&mut self) {
-        loop {
-            let mut moved = false;
-            while let Some(event) = self.registry.poll() {
-                moved = true;
+        while !self.is_over() {
+            if let Some(event) = self.registry.poll() {
                 self.on_registry(event);
-            }
-            while let Some(event) = self.store.poll() {
-                moved = true;
+            } else if let Some(event) = self.store.poll() {
                 self.on_store(event);
-            }
-            if let Some(work) = self.work.pop_front() {
-                moved = true;
+            } else if let Some(work) = self.work.pop_front() {
                 self.carry_out(work);
-            }
-            if !moved {
+            } else {
                 break;
             }
         }
@@ -380,6 +506,24 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             RegistryEvent::Applied { view, .. } => {
                 self.ticks.observe(self.now, &view);
                 self.view = view;
+                // A boot of this node that this process did not make has
+                // taken its place: another process owns the identity now.
+                let mine = self
+                    .process
+                    .as_ref()
+                    .map(|process| process.boot)
+                    .or(self.opening.map(|(_, boot)| boot));
+                let current = self
+                    .view
+                    .nodes
+                    .get(&self.config.node)
+                    .and_then(|node| node.boot);
+                if let (Some(mine), Some(current)) = (mine, current)
+                    && mine.boot_slot != current
+                {
+                    self.halt(HaltReason::Superseded { by: current });
+                    return;
+                }
                 self.show_view();
             }
             RegistryEvent::Completed {
@@ -390,15 +534,41 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                     Some(Ok(Applied::Boot { incarnation })) => self.open(*incarnation),
                     // The registry holds a boot this process did not make,
                     // or refuses this binary: there is nothing to run as.
-                    _ => {
-                        self.status = Status::Halted(HaltReason::Superseded {
-                            by: self.view.applied,
-                        })
-                    }
+                    _ => self.halt(HaltReason::Superseded {
+                        by: self.view.applied,
+                    }),
                 }
             }
+            // The boot was not started, or nobody knows what became of it.
+            // Asked again as it was, it either applies or returns what the
+            // first one did.
+            RegistryEvent::Refused { request, .. } | RegistryEvent::Unknown { request, .. }
+                if Some(request) == self.boot_request =>
+            {
+                self.boot_request = None;
+                if self.stop_requested {
+                    self.status = Status::Stopped;
+                } else {
+                    self.boot_retry_at = Some(self.now + BOOT_RETRY);
+                }
+            }
+            // The stop is on record, or never will be. Either way the
+            // handoff is given its time and the store then closes.
+            RegistryEvent::Completed { request, .. }
+            | RegistryEvent::Refused { request, .. }
+            | RegistryEvent::Unknown { request, .. }
+                if self
+                    .down
+                    .as_ref()
+                    .is_some_and(|down| down.request == Some(request)) =>
+            {
+                self.down = Some(Down {
+                    request: None,
+                    until: Some(self.now + STOP_GRACE),
+                });
+            }
             RegistryEvent::Halted(reason) => {
-                self.status = Status::Halted(reason);
+                self.halt(reason);
                 self.process = None;
             }
             // A proposal is conditional at the registry. Its outcome shows
@@ -416,7 +586,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         match self.store.submit(StoreOp::BeginBoot(boot), self.now) {
             Ok(Started::Ready(_)) => self.start(boot),
             Ok(Started::Pending(ticket)) => self.opening = Some((ticket, boot)),
-            Err(_) => self.status = Status::Halted(HaltReason::Storage),
+            Err(_) => self.halt(HaltReason::Storage),
         }
     }
 
@@ -432,6 +602,12 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             coordinator,
         });
         self.status = Status::Running;
+        if self.stop_requested {
+            // The stop came first. The boot is on record, so it is taken
+            // back in order, and the node never serves.
+            self.begin_stop();
+            return;
+        }
         self.show_view();
     }
 
@@ -443,11 +619,17 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                     let (_, boot) = self.opening.take().expect("checked");
                     match result {
                         Ok(_) => self.start(boot),
-                        Err(_) => self.status = Status::Halted(HaltReason::Storage),
+                        Err(_) => self.halt(HaltReason::Storage),
                     }
                 } else if self.shutdown == Some(ticket) {
                     self.shutdown = None;
-                    self.status = Status::Stopped;
+                    // Only a store that says it closed cleanly did. A flush
+                    // that failed on the way leaves acknowledged records
+                    // behind, and that is not a clean stop.
+                    match result {
+                        Ok(StoreReply::Done) => self.status = Status::Stopped,
+                        _ => self.halt(HaltReason::Storage),
+                    }
                 } else if let Some((key, range)) = self.verifying.remove(&ticket) {
                     let mut out = Vec::new();
                     if let Some(process) = &mut self.process {
@@ -475,9 +657,14 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                 self.replica_event(StoreEvent::Capacity { full });
             }
             // The store takes no further work, so neither does the node.
-            // Whatever was in flight ends as its caller's unknown outcome.
-            StoreEvent::Halted => self.status = Status::Halted(HaltReason::Storage),
-            other => self.replica_event(other),
+            StoreEvent::Halted => self.halt(HaltReason::Storage),
+            // A flush failed and its records are gone from the store's
+            // buffers. With one member there is nobody to take the epoch
+            // over, and left open it would keep a committed tail that can
+            // never be read. The node stops, and its next start recovers
+            // the epoch as dirty and reports what was lost.
+            StoreEvent::Fault { .. } => self.halt(HaltReason::Storage),
+            other @ StoreEvent::Durable { .. } => self.replica_event(other),
         }
     }
 
@@ -552,11 +739,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         };
         if let Request::Stop(stop) = &request {
             let mut out = Vec::new();
-            let running = process
-                .sequencers
-                .values_mut()
-                .find(|sequencer| sequencer.key() == stop.key);
-            match running {
+            match process.sequencers.get_mut(&stop.key) {
                 Some(sequencer) => sequencer.on_stop(node, *stop, &mut out),
                 // The sequencer ran in an earlier boot of this node. This
                 // process holds the store that boot held until it died.
@@ -576,8 +759,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         self.route_replica(out);
     }
 
-    // Shows the latest view to every machine and starts a sequencer for
-    // each current epoch this boot sequences.
+    // Shows the latest view to every machine, starts a sequencer for each
+    // current epoch this boot sequences, and lets go of those that have
+    // nothing left to do.
     fn show_view(&mut self) {
         let now = self.now;
         let view = Arc::clone(&self.view);
@@ -594,7 +778,7 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             };
             if stopping
                 || current.sequencer != process.boot
-                || process.sequencers.contains_key(&shard.shard)
+                || process.sequencers.contains_key(&current.key)
             {
                 continue;
             }
@@ -608,12 +792,18 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             };
             let sequencer =
                 Sequencer::new(current, process.boot, Arc::clone(&view), limits, ids, now);
-            process.sequencers.insert(shard.shard, sequencer);
+            process.sequencers.insert(current.key, sequencer);
         }
         let mut out = Vec::new();
         for sequencer in process.sequencers.values_mut() {
             sequencer.on_view(now, Arc::clone(&view), &mut out);
         }
+        // Once its epoch is recovered, or gone from the view, a sequencer
+        // has answered every publish it held and is asked nothing more.
+        process.sequencers.retain(|key, _| {
+            view.epoch(*key)
+                .is_some_and(|epoch| epoch.recovered.is_none())
+        });
         let mut recovery = Vec::new();
         process.coordinator.on_view(now, view, &mut recovery);
         self.route_sequencer(out);
@@ -675,6 +865,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
     }
 
     fn timers(&mut self) {
+        if self.is_over() {
+            return;
+        }
         let now = self.now;
         self.store.advance(now, self.view.time_ms);
         if let Some(process) = &mut self.process {
@@ -686,6 +879,17 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             process.coordinator.on_timeout(now, &mut recovery);
             self.route_sequencer(out);
             self.route_coordinator(recovery);
+        }
+        // A boot the registry refused or lost is asked again as it was.
+        if self.status == Status::Booting
+            && self.boot_request.is_none()
+            && self.boot_retry_at.is_some_and(|at| now >= at)
+        {
+            self.boot_retry_at = None;
+            self.boot_request = self
+                .boot_command
+                .clone()
+                .map(|command| self.registry.submit(vec![command]));
         }
         // Registry time advances by what passed here since the last tick
         // applied. A tick that was lost is proposed again after a pause,
@@ -702,9 +906,8 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             .map(|(id, _)| *id)
             .collect();
         for id in due {
-            if let Some(read) = self.reads.remove(&id) {
-                self.finished.push((id, read.reader.finish()));
-            }
+            // One more look at the latest state before the batch goes out.
+            self.step_read(id);
         }
     }
 
@@ -759,6 +962,13 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
                     }
                     return;
                 }
+                // The scan reached its page bound with nothing to deliver.
+                // A read that waits is not answered for that: others
+                // appending on the shard do not end its wait. It goes on
+                // from where it stands.
+                Step::Done(Ok(batch)) if batch.items.is_empty() && now < read.deadline => {
+                    read.reader.more_pages();
+                }
                 Step::Done(result) => {
                     self.reads.remove(&id);
                     self.finished.push((id, result));
@@ -795,13 +1005,31 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
         if self.status != Status::Stopping || self.shutdown.is_some() || !self.work.is_empty() {
             return;
         }
+        // The stop sets off a handoff: the registry supersedes this node's
+        // epochs, and the node seals them while its store is still open.
+        // Closing the store before the stop has even applied would refuse
+        // those seals and leave the handoff to the next start.
+        if let Some(down) = &self.down {
+            if down.request.is_some() {
+                return;
+            }
+            let sealing = self
+                .view
+                .shards
+                .iter()
+                .any(|shard| shard.unresolved().next().is_some());
+            if sealing && down.until.is_some_and(|until| self.now < until) {
+                return;
+            }
+        }
+        self.down = None;
         let _ = self.store.submit(StoreOp::Drain, self.now);
         match self.store.submit(StoreOp::Shutdown, self.now) {
             Ok(Started::Pending(ticket)) => self.shutdown = Some(ticket),
-            Ok(Started::Ready(_)) => self.status = Status::Stopped,
+            Ok(Started::Ready(StoreReply::Done)) => self.status = Status::Stopped,
             // Reads still hold the store. Try again on the next call.
             Err(StoreError::Busy) => {}
-            Err(_) => self.status = Status::Halted(HaltReason::Storage),
+            Ok(Started::Ready(_)) | Err(_) => self.halt(HaltReason::Storage),
         }
     }
 }
