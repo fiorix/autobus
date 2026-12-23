@@ -312,7 +312,7 @@ impl<F: Files> Engine<F> {
         }
         let log = Log::create(files)?;
         let follow = bootstrap.settings.follow_interval_ms;
-        let mut engine = Self::start(seat, Registry::new(), log, follow)?;
+        let mut engine = Self::start(seat, Registry::new(), log, follow).map_err(group)?;
         engine
             .found(proposal.to_bytes().into())
             .map_err(Failure::refuses)?;
@@ -378,7 +378,8 @@ impl<F: Files> Engine<F> {
         }
         let log = Log::create(files)?;
         let follow = follow_interval(&registry);
-        let mut engine = Self::start(seat, registry, log, follow)?;
+        let mut engine = Self::start(seat, registry, log, follow)
+            .map_err(|_| OpenError::Unfit("no consensus group can begin like this"))?;
         let core = snapshot.core.clone();
         engine.replacement = Some(snapshot);
         engine
@@ -427,7 +428,8 @@ impl<F: Files> Engine<F> {
             .chain(&cluster.voters)
             .any(|voter| *voter == admitted.replica);
         ensure(!elected, "the node votes")?;
-        // Whoever decides the next slot is all that both parts tell.
+        // Whoever decides the next slot is all that both parts tell. If they
+        // differ in a change to come, this halts when that begins.
         ensure(
             self.agrees_on_voters(),
             "the consensus state is of another registry",
@@ -472,9 +474,6 @@ impl<F: Files> Engine<F> {
         if engine.replica.emitted_index() != engine.registry.next_slot().0 {
             return Err(OpenError::Corrupt("the log does not continue the snapshot"));
         }
-        if engine.is_level() && !engine.agrees_on_voters() {
-            return Err(OpenError::Corrupt("the log is of other voters"));
-        }
         // A snapshot that waits for its lag is lost with the process. If
         // none ever lasted that long, the log would grow for ever.
         let Pace { interval, lag } = engine.pace;
@@ -494,9 +493,9 @@ impl<F: Files> Engine<F> {
     }
 
     /// An engine whose replica has never run before.
-    fn start(seat: Seat, registry: Registry, log: Log<F>, follow: u64) -> Result<Self, OpenError> {
+    fn start(seat: Seat, registry: Registry, log: Log<F>, follow: u64) -> Result<Self, Error> {
         let config = config(&seat.genesis, seat.replica, seat.seed, follow);
-        let replica = Replica::bootstrap(config, timestamp(MonoTime::ZERO)).map_err(group)?;
+        let replica = Replica::bootstrap(config, timestamp(MonoTime::ZERO))?;
         Ok(Self::new(seat, replica, registry, log))
     }
 
@@ -914,9 +913,11 @@ impl<F: Files> Engine<F> {
     fn advance(&mut self, events: &mut Vec<RegistryEvent>) -> Result<(), Failure> {
         loop {
             self.carry_out_all(events)?;
-            if self.replica.is_fenced() {
-                // Nobody reported a failed write to it, so it cannot decode
-                // what was decided.
+            // Nobody reported a failed write to it, so a fenced replica
+            // cannot decode what was decided. And with other voters than
+            // consensus has, the registry is not what the log led to.
+            let differs = self.is_level() && !self.agrees_on_voters();
+            if self.replica.is_fenced() || differs {
                 let slot = self.registry.next_slot();
                 return Err(HaltReason::Corrupt { slot }.into());
             }

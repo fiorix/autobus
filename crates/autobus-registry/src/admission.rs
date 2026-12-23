@@ -56,6 +56,14 @@ pub(crate) struct TokenRequest {
     pub roles: Roles,
 }
 
+/// The token that a seed checked for a joining node.
+#[derive(Clone, Copy)]
+pub(crate) struct Checked {
+    pub token: TokenId,
+    pub secret_sha256: [u8; 32],
+    pub expires_ms: u64,
+}
+
 /// What a joining node says about itself.
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate<'a> {
@@ -104,8 +112,7 @@ impl State {
 
     pub(crate) fn admit(
         &mut self,
-        token: TokenId,
-        secret_sha256: &[u8; 32],
+        checked: Checked,
         candidate: Candidate<'_>,
         changes: &mut Changes,
     ) -> Outcome {
@@ -125,9 +132,12 @@ impl State {
         if !describes_node(candidate.url, candidate.zone, candidate.weight) {
             return Err(Rejected::Invalid);
         }
-        let token = self.tokens.get_mut(&token).ok_or(Rejected::TokenRefused)?;
-        // The seed can have checked an earlier token of the same name.
-        let is_checked = token.secret_sha256 == *secret_sha256;
+        let token = self.tokens.get_mut(&checked.token);
+        let token = token.ok_or(Rejected::TokenRefused)?;
+        // The seed can have checked an earlier token of the same name. One
+        // that is made again with the same secret expires later.
+        let is_checked =
+            token.secret_sha256 == checked.secret_sha256 && token.expires_ms == checked.expires_ms;
         if !is_checked || token.uses_left == 0 || !token.roles.contains(candidate.roles) {
             return Err(Rejected::TokenRefused);
         }

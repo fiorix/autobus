@@ -282,6 +282,7 @@ fn commands_of(size: usize, from: Incarnation, ticks: usize) -> Vec<Command> {
         commands.push(Command::Admit {
             token: autobus_core::id::TokenId([0; 16]),
             secret_sha256: [0; 32],
+            expires_ms: 0,
             key: NodeKey([0xee; 32]),
             url: "x".repeat(filler),
             zone: None,
@@ -1461,7 +1462,7 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         }
         let [_, voter] = both;
         assert!(reads > 0, "{what}: it never asked");
-        let slot = snapshot.through;
+        let slot = Slot(snapshot.through.0 + 1);
         let corrupt = (what == "other voters").then_some((1, HaltReason::Corrupt { slot }));
         assert_eq!(halted, corrupt, "{what}");
         if halted.is_some() {

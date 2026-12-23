@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use autobus_core::id::JoinToken;
 use autobus_core::peer::LinkClass;
 use autobus_nats::parse_roles;
+use autobus_node::Alert;
 use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -346,6 +347,19 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             let (class, way) = (class_of(class), if dialed { "to" } else { "from" });
             let state = if up { "up" } else { "down" };
             eprintln!("autobus: {class} link {way} node {node} is {state}");
+        }
+        Notice::StateDiffers(Alert::DigestDiffers { node, own, theirs }) => {
+            let hex = |bytes: &[u8]| -> String {
+                bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            eprintln!(
+                "autobus: ALERT: the registry state of node {node} differs from this node's \
+                 at slot {}: {} here, {} there. One of the two is wrong and neither was \
+                 stopped: compare them before either is trusted",
+                own.through.0,
+                hex(&own.sha256[..8]),
+                hex(&theirs.sha256[..8])
+            );
         }
         Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),
         Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
