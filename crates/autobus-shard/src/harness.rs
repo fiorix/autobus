@@ -19,7 +19,7 @@ use bytes::Bytes;
 
 use crate::coordinator::{self, Coordinator};
 use crate::model::{ModelStore, epoch_view, incarnation, key, offset, queue, view};
-use crate::oracle::Oracle;
+use crate::oracle::{Oracle, hold};
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
 use crate::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
@@ -48,13 +48,6 @@ struct World {
     // The registry state last applied.
     view: Arc<RegistryView>,
     oracle: Oracle,
-}
-
-// The oracle's verdict ends the test.
-fn hold(verdict: Result<(), String>) {
-    if let Err(violation) = verdict {
-        panic!("oracle: {violation}");
-    }
 }
 
 fn boot(store: &mut ModelStore, boot: Incarnation) {
