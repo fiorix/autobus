@@ -6,6 +6,8 @@
 //! registry and the store have reported since the last call.
 
 mod core;
+pub mod daemon;
+pub mod host;
 
 pub use crate::core::{Config, Core, ReadId, Status};
 

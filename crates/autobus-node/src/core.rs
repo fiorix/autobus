@@ -44,6 +44,9 @@ pub struct Config {
     pub admission_budget_ms: u64,
 }
 
+/// How long the store may take to fetch one stretch of a read from disk.
+const STORE_READ_BUDGET: Duration = Duration::from_secs(5);
+
 /// Identifies one read to its caller.
 pub type ReadId = u64;
 
@@ -738,7 +741,9 @@ impl<S: LocalStore, R: RegistryClient> Core<S, R> {
             let Some(read) = self.reads.get_mut(&id) else {
                 return;
             };
-            match read.reader.step(shard, committed, read.deadline) {
+            // The store gets its own time to fetch a stretch from disk.
+            // How long the batch may wait for new records is another matter.
+            match read.reader.step(shard, committed, now + STORE_READ_BUDGET) {
                 Step::Read(op) => match self.store.submit(StoreOp::Read(op.clone()), now) {
                     Ok(Started::Ready(StoreReply::Page(page))) => read.reader.on_page(&op, page),
                     Ok(Started::Pending(ticket)) => {
