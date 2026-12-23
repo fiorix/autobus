@@ -1,0 +1,523 @@
+//! A whole cluster in one thread, under virtual time.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Waker;
+use std::time::Duration;
+
+use autobus_core::codec::Encode;
+use autobus_core::id::{NodeId, ReplicaId};
+use autobus_core::peer::{LinkClass, MAX_UNCHUNKED, Origin, PeerId, PeerMessage};
+use autobus_core::registry::{Bootstrap, Genesis, RegistryClient, RegistryView, Rejected};
+use autobus_core::time::MonoTime;
+use autobus_core::wire::RegistryMessage;
+use bytes::Bytes;
+use quepaxa::{Action, Input, Outbound, Replica};
+
+use super::disk::{Memory, Unsynced};
+use super::{Random, TestNode};
+use crate::client::{Handle, Worker, connect};
+use crate::consensus::{config, genesis, member, mono_time, timestamp};
+use crate::engine::{Engine, Seat};
+use crate::log::OpenError;
+use crate::machine::{Registry, founding};
+use crate::peer::Outbox;
+
+/// What the network between the nodes does to a message.
+#[derive(Clone, Copy, Debug)]
+pub struct Weather {
+    /// The shortest and the longest time that a message takes. Messages
+    /// overtake each other within it.
+    pub delay: (Duration, Duration),
+    /// How many of 100 messages are lost.
+    pub lost: u32,
+    /// How many of 100 messages arrive twice.
+    pub repeated: u32,
+}
+
+/// Half a millisecond each way, and nothing goes wrong.
+impl Default for Weather {
+    fn default() -> Self {
+        let delay = Duration::from_micros(500);
+        Self {
+            delay: (delay, delay),
+            lost: 0,
+            repeated: 0,
+        }
+    }
+}
+
+/// The registries of a cluster, with everything around them simulated:
+/// clock, disks and network. The same calls with the same seed lead to the
+/// same run.
+///
+/// The registries are real, from the client interface down to the files.
+/// Only their threads are missing: they work inside of
+/// [`run`](Self::run), and a write takes no time.
+pub struct Network {
+    now: MonoTime,
+    random: Random,
+    genesis: Genesis,
+    nodes: BTreeMap<NodeId, Host>,
+    /// By arrival, then by the order they were sent in.
+    flights: BTreeMap<(MonoTime, u64), Flight>,
+    sent: u64,
+    /// Directions that let nothing through.
+    cuts: BTreeSet<(NodeId, NodeId)>,
+    weather: Weather,
+    /// Slots from one snapshot to the next, and until it counts.
+    snapshots: Option<(u64, u64)>,
+}
+
+struct Host {
+    replica: ReplicaId,
+    disk: Memory,
+    process: Option<Process>,
+}
+
+struct Process {
+    handle: Handle,
+    worker: Worker<Memory>,
+    /// When it started, by the clock of the network and by its own.
+    started: (MonoTime, MonoTime),
+    outbox: Tray,
+    /// Something arrived that it did not take in yet.
+    waiting: bool,
+    /// The requests it has taken in.
+    asked: u64,
+    halted: bool,
+}
+
+struct Flight {
+    to: NodeId,
+    origin: Origin,
+    message: RegistryMessage,
+}
+
+/// What a node sent and the network did not take yet.
+#[derive(Clone, Default)]
+struct Tray(Arc<Mutex<Vec<Letter>>>);
+
+enum Letter {
+    New(NodeId, LinkClass, RegistryMessage),
+    Answer(Origin, RegistryMessage),
+}
+
+impl Tray {
+    fn put(&self, letter: Letter) -> bool {
+        let mut letters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        letters.push(letter);
+        true
+    }
+
+    fn take(&self) -> Vec<Letter> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Outbox for Tray {
+    fn send(&self, to: NodeId, class: LinkClass, message: RegistryMessage) -> bool {
+        self.put(Letter::New(to, class, message))
+    }
+
+    fn reply(&self, origin: Origin, message: RegistryMessage) -> bool {
+        self.put(Letter::Answer(origin, message))
+    }
+}
+
+impl Network {
+    /// The cluster that `bootstrap` creates, with `others` as nodes 2, 3
+    /// and so on. All of them vote, all run, and none has booted.
+    pub fn new(bootstrap: Bootstrap, others: Vec<TestNode>, seed: u64) -> Result<Self, Rejected> {
+        let (group, state) = Group::found(bootstrap, others)?;
+        let mut network = Self {
+            now: MonoTime::ZERO,
+            random: Random(seed),
+            nodes: BTreeMap::new(),
+            flights: BTreeMap::new(),
+            sent: 0,
+            cuts: BTreeSet::new(),
+            weather: Weather::default(),
+            snapshots: None,
+            genesis: group.genesis.clone(),
+        };
+        for (id, node) in state.nodes.iter() {
+            let disk = Memory::default();
+            let (seat, outbox) = network.seat(node.replica);
+            let engine = group.join(disk.clone(), seat);
+            let host = Host {
+                replica: node.replica,
+                disk,
+                process: None,
+            };
+            network.nodes.insert(*id, host);
+            network
+                .start(*id, engine.map_err(|_| Rejected::Invalid)?, outbox)
+                .map_err(|_| Rejected::Invalid)?;
+        }
+        Ok(network)
+    }
+
+    /// The time everywhere.
+    pub fn now(&self) -> MonoTime {
+        self.now
+    }
+
+    /// When something happens next, if nobody asks for anything.
+    pub fn deadline(&self) -> Option<MonoTime> {
+        let arrival = self.flights.first_key_value().map(|((at, _), _)| *at);
+        let due = self.nodes.values().filter_map(Host::deadline).min();
+        let next = arrival.into_iter().chain(due).min();
+        next.map(|at| at.max(self.now))
+    }
+
+    /// Lets everything happen that is due through `until`.
+    pub fn run(&mut self, until: MonoTime) {
+        while let Some(at) = self.deadline().filter(|at| *at <= until) {
+            self.now = self.now.max(at);
+            while let Some(flight) = self.flights.first_entry()
+                && flight.key().0 <= self.now
+            {
+                let flight = flight.remove();
+                self.deliver(flight);
+            }
+            let due = self.nodes.iter().filter(|(_, host)| {
+                let due = host.deadline();
+                due.is_some_and(|at| at <= self.now)
+            });
+            for node in due.map(|(id, _)| *id).collect::<Vec<_>>() {
+                self.turn(node);
+            }
+        }
+        self.now = self.now.max(until);
+    }
+
+    /// Lets time pass until `done`, or gives up after `limit`. Returns
+    /// whether it was done.
+    pub fn run_until(&mut self, limit: Duration, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        let end = self.now + limit;
+        loop {
+            if done(self) {
+                return true;
+            }
+            match self.deadline() {
+                Some(at) if at <= end => self.run(at),
+                _ => {
+                    self.run(end);
+                    return done(self);
+                }
+            }
+        }
+    }
+
+    /// The registry of a running `node`. Requests are carried out while the
+    /// network runs.
+    pub fn registry(&mut self, node: NodeId) -> Option<&mut impl RegistryClient> {
+        let process = self.nodes.get_mut(&node)?.process.as_mut()?;
+        Some(&mut process.handle)
+    }
+
+    /// Cuts the power of `node`. What it had not synced survives or not.
+    pub fn crash(&mut self, node: NodeId) {
+        let unsynced = [
+            Unsynced::Lost,
+            Unsynced::Half,
+            Unsynced::Zeroed,
+            Unsynced::Kept,
+        ];
+        let unsynced = unsynced[self.random.below(4) as usize];
+        let names = self.random.below(2) == 0;
+        if let Some(host) = self.nodes.get_mut(&node) {
+            host.process = None;
+            let left = host.disk.disk().after_power_cut(unsynced, names);
+            host.disk = Memory::new(left);
+        }
+    }
+
+    /// Starts `node` again after a crash or a halt, as a new process.
+    pub fn restart(&mut self, node: NodeId) -> Result<(), OpenError> {
+        let Some((replica, disk)) = self.nodes.get(&node).map(|h| (h.replica, h.disk.clone()))
+        else {
+            return Err(OpenError::Missing);
+        };
+        let (seat, outbox) = self.seat(replica);
+        let engine = Engine::open(disk, seat)?;
+        self.start(node, engine, outbox)
+    }
+
+    /// Whether `node` runs and its registry has not halted.
+    pub fn is_up(&self, node: NodeId) -> bool {
+        let process = self.nodes.get(&node).and_then(|host| host.process.as_ref());
+        process.is_some_and(|process| !process.halted)
+    }
+
+    /// Stops everything from `from` to `to`, in this direction only.
+    pub fn cut(&mut self, from: NodeId, to: NodeId) {
+        self.cuts.insert((from, to));
+    }
+
+    /// Ends every cut.
+    pub fn heal(&mut self) {
+        self.cuts.clear();
+    }
+
+    /// Changes what happens to messages sent from now on.
+    pub fn set_weather(&mut self, weather: Weather) {
+        self.weather = weather;
+    }
+
+    /// Has every node take a snapshot each `slots`, which replaces its log
+    /// `lag` slots later. Holds for processes started from now on, too.
+    pub fn compact_after(&mut self, slots: u64, lag: u64) {
+        self.snapshots = Some((slots, lag));
+        for process in self.nodes.values_mut().filter_map(|h| h.process.as_mut()) {
+            process.worker.compact_after(slots, lag);
+        }
+    }
+
+    fn seat(&mut self, replica: ReplicaId) -> (Seat, Tray) {
+        let outbox = Tray::default();
+        let mut seed = [0; 32];
+        for part in seed.chunks_mut(8) {
+            part.copy_from_slice(&self.random.next().to_le_bytes());
+        }
+        let seat = Seat {
+            genesis: self.genesis.clone(),
+            replica,
+            seed,
+            outbox: Box::new(outbox.clone()),
+        };
+        (seat, outbox)
+    }
+
+    fn start(
+        &mut self,
+        node: NodeId,
+        engine: Engine<Memory>,
+        outbox: Tray,
+    ) -> Result<(), OpenError> {
+        let started = (self.now, engine.now());
+        let (handle, mut worker) = connect(engine, Waker::noop().clone())?;
+        if let Some((slots, lag)) = self.snapshots {
+            worker.compact_after(slots, lag);
+        }
+        if let Some(host) = self.nodes.get_mut(&node) {
+            host.process = Some(Process {
+                handle,
+                worker,
+                started,
+                outbox,
+                waiting: true,
+                asked: 0,
+                halted: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn turn(&mut self, node: NodeId) {
+        let Some(process) = self
+            .nodes
+            .get_mut(&node)
+            .and_then(|host| host.process.as_mut())
+        else {
+            return;
+        };
+        if !process.halted {
+            let (started, base) = process.started;
+            let now = base + self.now.saturating_since(started);
+            process.waiting = false;
+            process.asked = process.handle.asked();
+            process.halted = !process.worker.turn(None, now);
+        }
+        let boot = process.handle.boot();
+        for letter in process.outbox.take() {
+            let (to, origin, message) = match letter {
+                Letter::New(to, class, message) => {
+                    let peer = PeerId { node, boot };
+                    let origin = Origin {
+                        peer,
+                        class,
+                        dialed: false,
+                        // One link for each class in each direction.
+                        link: node.0 << 32 | to.0 << 8 | class as u64,
+                    };
+                    (to, origin, message)
+                }
+                Letter::Answer(origin, message) => {
+                    let answer = Origin {
+                        peer: PeerId { node, boot },
+                        dialed: !origin.dialed,
+                        ..origin
+                    };
+                    (origin.peer.node, answer, message)
+                }
+            };
+            self.post(to, origin, message);
+        }
+    }
+
+    fn post(&mut self, to: NodeId, origin: Origin, message: RegistryMessage) {
+        let size = PeerMessage::Registry(message.clone()).to_bytes().len();
+        assert!(
+            size <= origin.class.max_message(),
+            "a message of {size} bytes on a {:?} link, which takes {MAX_UNCHUNKED} in one frame",
+            origin.class
+        );
+        if self.cuts.contains(&(origin.peer.node, to)) {
+            return;
+        }
+        let copies = match self.random.below(100) as u32 {
+            roll if roll < self.weather.lost => 0,
+            roll if roll < self.weather.lost + self.weather.repeated => 2,
+            _ => 1,
+        };
+        for _ in 0..copies {
+            let (least, most) = self.weather.delay;
+            let spread = most.saturating_sub(least).as_nanos() as u64;
+            let delay = least + Duration::from_nanos(self.random.below(spread + 1));
+            self.sent += 1;
+            let flight = Flight {
+                to,
+                origin,
+                message: message.clone(),
+            };
+            self.flights.insert((self.now + delay, self.sent), flight);
+        }
+    }
+
+    fn deliver(&mut self, flight: Flight) {
+        let host = self.nodes.get_mut(&flight.to);
+        if let Some(process) = host.and_then(|host| host.process.as_mut()) {
+            process
+                .handle
+                .inbox()
+                .deliver(flight.origin, flight.message);
+            process.waiting = true;
+        }
+    }
+}
+
+impl Host {
+    fn deadline(&self) -> Option<MonoTime> {
+        let process = self.process.as_ref().filter(|process| !process.halted)?;
+        if process.waiting || process.asked != process.handle.asked() {
+            return Some(MonoTime::ZERO);
+        }
+        let due = process.worker.deadline()?;
+        let (started, base) = process.started;
+        Some(started + due.saturating_since(base))
+    }
+}
+
+#[cfg(test)]
+impl Network {
+    /// The files of `node`.
+    pub(crate) fn disk(&self, node: NodeId) -> Memory {
+        self.nodes[&node].disk.clone()
+    }
+
+    /// Puts other files under a `node` that does not run.
+    pub(crate) fn set_disk(&mut self, node: NodeId, disk: super::disk::Disk) {
+        let host = self.nodes.get_mut(&node).expect("a node");
+        assert!(host.process.is_none(), "still running");
+        host.disk = Memory::new(disk);
+    }
+
+    /// Whether the running process of `node` has seen its own boot.
+    pub(crate) fn has_booted(&self, node: NodeId) -> bool {
+        let process = self.nodes[&node].process.as_ref().expect("running");
+        process.handle.boot().is_some()
+    }
+
+    pub(crate) fn state(&self, node: NodeId) -> &Registry {
+        let process = self.nodes[&node].process.as_ref().expect("running");
+        process.worker.registry()
+    }
+}
+
+/// What the voters of a new cluster start from.
+pub(crate) struct Group {
+    pub genesis: Genesis,
+    state: Bytes,
+    core: Bytes,
+}
+
+impl Group {
+    /// The cluster that `bootstrap` creates, in which `others` vote as well.
+    pub fn found(
+        bootstrap: Bootstrap,
+        others: Vec<TestNode>,
+    ) -> Result<(Self, Arc<RegistryView>), Rejected> {
+        let mut genesis = genesis(bootstrap.generation, ReplicaId(1));
+        let registry = Registry::with_nodes(bootstrap.clone(), others)?;
+        let view = registry.view().ok_or(Rejected::Invalid)?;
+        genesis.voters.clone_from(&view.cluster.voters);
+        genesis.leader_order.clone_from(&view.cluster.voters);
+        let payload = founding(bootstrap).to_bytes().into();
+        let group = Self {
+            state: registry.snapshot().into(),
+            core: decide_first(&genesis, payload).ok_or(Rejected::Invalid)?,
+            genesis,
+        };
+        Ok((group, view))
+    }
+
+    /// The engine of one of them, on an empty disk.
+    pub fn join(&self, disk: Memory, seat: Seat) -> Result<Engine<Memory>, OpenError> {
+        Engine::adopt(disk, seat, self.state.clone(), self.core.clone())
+    }
+}
+
+/// Lets the voters of `genesis` decide `payload` as slot 0 and returns the
+/// core state behind it. Somebody else proposes it, so that no voter has
+/// used up a name that it will use again.
+fn decide_first(genesis: &Genesis, payload: Bytes) -> Option<Bytes> {
+    const OUTSIDER: ReplicaId = ReplicaId(0);
+    let mut now = MonoTime::ZERO;
+    let mut replicas = BTreeMap::new();
+    for id in genesis.voters.iter().copied().chain([OUTSIDER]) {
+        let config = config(genesis, id, [id.0 as u8; 32]);
+        replicas.insert(member(id), Replica::bootstrap(config, timestamp(now)).ok()?);
+    }
+    let mut actions = Vec::new();
+    let mut frames: Vec<Outbound> = Vec::new();
+    let mut proposed = false;
+    loop {
+        for (id, replica) in &mut replicas {
+            replica.poll_actions(&mut actions);
+            while !actions.is_empty() {
+                for action in std::mem::take(&mut actions) {
+                    match action {
+                        Action::Persist { id, then, .. } => {
+                            frames.extend(then);
+                            replica.handle(timestamp(now), Input::Persisted(id)).ok()?;
+                            replica.poll_actions(&mut actions);
+                        }
+                        Action::Send(frame) => frames.push(frame),
+                        Action::Commit { slot, .. } if *id != member(OUTSIDER) => {
+                            debug_assert_eq!(slot.0, 0);
+                            return Some(replica.core_state());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !proposed {
+            proposed = true;
+            let outsider = replicas.get_mut(&member(OUTSIDER))?;
+            outsider.propose(timestamp(now), payload.clone()).ok()?;
+        } else if let Some(frame) = frames.pop() {
+            let replica = replicas.get_mut(&frame.to)?;
+            let message = Input::Message(frame.frame.into_bytes());
+            replica.handle(timestamp(now), message).ok()?;
+        } else {
+            let due = replicas.values().filter_map(Replica::next_deadline).min()?;
+            now = now.max(mono_time(due));
+            for replica in replicas.values_mut() {
+                replica.handle_timeout(timestamp(now)).ok()?;
+            }
+        }
+    }
+}

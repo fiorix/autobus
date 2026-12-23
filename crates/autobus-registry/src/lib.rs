@@ -4,9 +4,10 @@
 //! replicated state and is a pure function of them. Everything that
 //! touches time, files or threads is built around it and never inside it.
 //!
-//! [`LocalRegistry`] keeps one in a directory for a cluster with a single
-//! voter and implements the client side of the registry. [`TickTimer`]
-//! tells its host when to advance registry time.
+//! [`LocalRegistry`] keeps one in a directory, agrees with the other nodes
+//! on what it applies, and implements the client side of the registry. It
+//! reaches the others through an [`Outbox`] and is reached through its
+//! [`Inbox`]. [`TickTimer`] tells its host when to advance registry time.
 
 #![warn(missing_docs)]
 
@@ -17,6 +18,7 @@ mod engine;
 mod files;
 mod log;
 mod machine;
+mod peer;
 mod placement;
 mod recovery;
 mod state;
@@ -28,11 +30,13 @@ mod tick;
 mod view;
 
 pub use client::LocalRegistry;
+pub use consensus::genesis;
 pub use log::OpenError;
 pub use machine::{
     ApplyError, Entry, Registry, SlotEntries, SnapshotError, StateDigest, decode_proposal,
 };
+pub use peer::{Inbox, Outbox};
 pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
-pub use testing::TestNode;
+pub use testing::{Network, TestNode, Weather};
 pub use tick::TickTimer;

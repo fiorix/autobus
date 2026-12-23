@@ -1,0 +1,600 @@
+//! The log under damage, failed operations and power cuts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use autobus_core::codec::{Decode, Encode, Reader};
+use autobus_core::hash::xxh64;
+
+use crate::OpenError;
+use crate::log::{Log, MAX_RECORD};
+use crate::testing::disk::{Disk, Inode, Memory, Unsynced, aftermaths};
+
+/// A log whose snapshot lists every record before it. So whatever a
+/// directory holds can be compared with what was appended.
+struct Journal {
+    log: Log<Memory>,
+    held: Vec<Vec<u8>>,
+    since_snapshot: usize,
+}
+
+impl Journal {
+    fn create(memory: Memory) -> Result<Self, OpenError> {
+        Self::replacing(Log::create(memory)?, Vec::new())
+    }
+
+    fn open(memory: Memory) -> Result<Self, OpenError> {
+        let (log, contents) = Log::open(memory)?;
+        let mut held = Vec::<Vec<u8>>::from_slice(&contents.snapshot)
+            .map_err(|_| OpenError::Corrupt("another history"))?;
+        held.extend(contents.records);
+        Self::replacing(log, held)
+    }
+
+    fn replacing(log: Log<Memory>, held: Vec<Vec<u8>>) -> Result<Self, OpenError> {
+        let mut journal = Self {
+            log,
+            held,
+            since_snapshot: 0,
+        };
+        journal.replace()?;
+        Ok(journal)
+    }
+
+    fn replace(&mut self) -> io::Result<()> {
+        self.since_snapshot = 0;
+        self.log.replace(&self.held.to_bytes())
+    }
+
+    /// Appends what it does not hold yet and replaces the log after every
+    /// fourth record, until something fails. Returns how many it then held
+    /// that were appended here, if any were, and whether an append failed.
+    fn go_on(&mut self, records: &[Vec<u8>]) -> (Option<usize>, bool) {
+        let mut acknowledged = None;
+        while let Some(record) = records.get(self.held.len()) {
+            if self.log.append(record).is_err() {
+                return (acknowledged, true);
+            }
+            self.held.push(record.clone());
+            acknowledged = Some(self.held.len());
+            self.since_snapshot += 1;
+            if self.since_snapshot == 4 && self.replace().is_err() {
+                return (acknowledged, false);
+            }
+        }
+        (acknowledged, false)
+    }
+}
+
+/// What the logs here hold. No two are equal, nor of equal length.
+fn records() -> Vec<Vec<u8>> {
+    (1..12)
+        .map(|index| vec![index; 20 + usize::from(index)])
+        .collect()
+}
+
+/// Opens `disk` and requires it to hold the first records, all that were
+/// acknowledged and at most one more.
+fn reopen(disk: Disk, acknowledged: usize, records: &[Vec<u8>], context: &str) -> (Memory, usize) {
+    let memory = Memory::new(disk);
+    let journal = Journal::open(memory.clone()).unwrap_or_else(|e| panic!("{context}: {e}"));
+    let held = journal.held.len();
+    assert!(
+        (acknowledged..=acknowledged + 1).contains(&held),
+        "{context}: holds {held}, acknowledged {acknowledged}"
+    );
+    assert!(journal.held == records[..held], "{context}: other records");
+    (memory, held)
+}
+
+/// What it costs to replace the log, to append a record, and to do all that
+/// is done with [`records`].
+const REPLACE: usize = 12;
+const APPEND: usize = 4;
+const RUN: usize = REPLACE + 11 * APPEND + 2 * REPLACE;
+
+#[test]
+fn no_failed_operation_loses_an_acknowledged_record() {
+    let records = records();
+    let memory = Memory::default();
+    let mut journal = Journal::create(memory.clone()).expect("created");
+    assert_eq!(journal.go_on(&records), (Some(11), false));
+    assert_eq!(memory.disk().operations, RUN);
+
+    // Each operation is a run of its own, so spread them over threads.
+    let next = AtomicUsize::new(0);
+    let failed_appends: usize = std::thread::scope(|scope| {
+        let work = || {
+            let fail_at = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|at| *at < RUN);
+            std::iter::from_fn(fail_at)
+                .map(|at| usize::from(fail_one(at, &records)))
+                .sum::<usize>()
+        };
+        let workers: Vec<_> = (0..6).map(|_| scope.spawn(work)).collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined.map(|failed| failed.expect("no worker failed")).sum()
+    });
+    assert_eq!(failed_appends, 11 * APPEND);
+}
+
+/// Fails one operation of the run and checks every way to come back from
+/// it. Returns whether that failed an append.
+fn fail_one(fail_at: usize, records: &[Vec<u8>]) -> bool {
+    let memory = Memory::default();
+    memory.disk().fail_at = Some(fail_at);
+    let Ok(mut journal) = Journal::create(memory.clone()) else {
+        // A crash in the middle of creation leaves all or nothing, and
+        // nothing is no obstacle to another attempt.
+        for (what, disk) in aftermaths(&memory.disk()) {
+            let context = format!("creation, operation {fail_at}, {what}");
+            match Journal::open(Memory::new(disk.clone())) {
+                Ok(journal) => assert!(journal.held.is_empty()),
+                Err(OpenError::Missing) => {
+                    let again = Memory::new(disk);
+                    Journal::create(again.clone()).unwrap_or_else(|e| panic!("{context}: {e}"));
+                    Journal::open(again).unwrap_or_else(|e| panic!("{context}: {e}"));
+                }
+                Err(error) => panic!("{context}: {error}"),
+            }
+        }
+        return false;
+    };
+    let (acknowledged, failed) = journal.go_on(records);
+    let acknowledged = acknowledged.unwrap_or(0);
+    for (what, disk) in aftermaths(&memory.disk()) {
+        let context = format!("operation {fail_at}, {what}");
+        let (memory, held) = reopen(disk.clone(), acknowledged, records, &context);
+
+        // What an open log holds may already have been acted on. It has to
+        // survive a power cut that comes right after.
+        for (then, disk) in aftermaths(&memory.disk()) {
+            let context = format!("{context}, then {then}");
+            assert_eq!(reopen(disk, held, records, &context).1, held);
+        }
+        // The rest of the run ends where the undisturbed one did.
+        let mut journal = Journal::open(memory).expect("still opens");
+        journal.go_on(records);
+        assert!(journal.held == records);
+
+        // Opening writes too, and may fail at any point itself.
+        for fail_at in 0..REPLACE {
+            let memory = Memory::new(disk.clone());
+            memory.disk().fail_at = Some(fail_at);
+            assert!(matches!(
+                Journal::open(memory.clone()),
+                Err(OpenError::Io(_))
+            ));
+            for (then, disk) in aftermaths(&memory.disk()) {
+                let context = format!("{context}, open failed at {fail_at}, {then}");
+                reopen(disk, acknowledged, records, &context);
+            }
+        }
+    }
+    failed
+}
+
+/// A disk with a snapshot of eight records and a log of three, all
+/// acknowledged. The log was replaced after the fourth and the eighth.
+fn three_records() -> Disk {
+    let memory = Memory::default();
+    let mut journal = Journal::create(memory.clone()).expect("created");
+    assert_eq!(journal.go_on(&records()), (Some(11), false));
+    memory.disk().after_power_cut(Unsynced::Lost, false)
+}
+
+/// The same, but the boundary never moved behind the last record, so that
+/// one was not acknowledged.
+fn three_records_two_acknowledged() -> Disk {
+    let disk = stopped_in_the_last_append(&records(), 2);
+    disk.after_power_cut(Unsynced::Lost, true)
+}
+
+/// The disk after one of the four operations of the last append failed.
+fn stopped_in_the_last_append(records: &[Vec<u8>], operation: usize) -> Disk {
+    let memory = Memory::default();
+    let mut journal = Journal::create(memory.clone()).expect("created");
+    journal.go_on(&records[..records.len() - 1]);
+    {
+        let mut disk = memory.disk();
+        disk.fail_at = Some(disk.operations + operation);
+    }
+    assert_eq!(journal.go_on(records), (None, true));
+    memory.disk().clone()
+}
+
+/// The parts that a registry directory is made of. Each is a file, or one
+/// of the two blocks of the boundary.
+#[derive(Default)]
+struct Parts(Vec<Vec<u8>>);
+
+/// The log, the snapshot and both blocks, as indexes into the parts.
+type Image = [usize; 4];
+
+impl Parts {
+    fn index(&mut self, part: &[u8]) -> usize {
+        let known = self.0.iter().position(|known| known == part);
+        known.unwrap_or_else(|| {
+            self.0.push(part.to_vec());
+            self.0.len() - 1
+        })
+    }
+
+    /// Whatever an interrupted write left counts as the same: a block that
+    /// does not verify, or bytes after the last whole record.
+    fn image(&mut self, disk: &Disk) -> Image {
+        let torn = [0; 4_096];
+        let (first, second) = disk.file("boundary").split_at(4_096);
+        let [first, second] = [first, second].map(|block| match checksum(block, 0) {
+            Some(_) => block,
+            None => &torn,
+        });
+        let log = disk.file("log");
+        let log = &log[..whole_frames(log)];
+        [log, disk.file("snapshot"), first, second].map(|part| self.index(part))
+    }
+
+    fn disk(&self, image: Image) -> Disk {
+        let [log, snapshot, first, second] = image.map(|index| self.0[index].as_slice());
+        let contents = [log.to_vec(), snapshot.to_vec(), [first, second].concat()];
+        let names = BTreeMap::from([("log", 0), ("snapshot", 1), ("boundary", 2)]);
+        Disk {
+            inodes: contents.map(Inode::synced).to_vec(),
+            durable_names: names.clone(),
+            names,
+            ..Disk::default()
+        }
+    }
+}
+
+fn pairs(a: &BTreeSet<Image>, b: &BTreeSet<Image>) -> BTreeSet<Image> {
+    let pairs = a.iter().flat_map(|a| b.iter().map(|b| (*a, *b)));
+    pairs.flat_map(|(a, b)| mixtures(a, b)).collect()
+}
+
+/// The checksum of the frame at the front of `bytes`, if it verifies.
+fn checksum(bytes: &[u8], seed: u64) -> Option<u64> {
+    let mut reader = Reader::new(bytes);
+    let len = u32::decode(&mut reader).ok()?;
+    let sum = u64::decode(&mut reader).ok()?;
+    let content = reader.take(len as usize).ok()?;
+    (len > 0 && xxh64(content, seed) == sum).then_some(sum)
+}
+
+/// Where the last frame of `log` ends that verifies like all before it.
+fn whole_frames(log: &[u8]) -> usize {
+    let mut header = Reader::new(&log[12..]);
+    u32::decode(&mut header).expect("format");
+    u64::decode(&mut header).expect("log");
+    let mut seed = u64::decode(&mut header).expect("chain");
+    let ends = frame_ends(log);
+    let mut whole = ends[0];
+    for end in &ends[1..] {
+        let Some(sum) = checksum(&log[whole..], seed) else {
+            break;
+        };
+        (seed, whole) = (sum, *end);
+    }
+    whole
+}
+
+/// Every distinct disk that a crash can leave while one of `disks` is
+/// opened, and those that are there afterwards.
+fn left_by_opening(disks: &BTreeSet<Disk>) -> BTreeSet<Disk> {
+    let left_by_one = |disk: &Disk| {
+        let mut left = Vec::new();
+        for fail_at in 0..=REPLACE {
+            let memory = Memory::new(disk.clone());
+            memory.disk().fail_at = Some(fail_at);
+            assert_eq!(Journal::open(memory.clone()).is_ok(), fail_at == REPLACE);
+            left.extend(aftermaths(&memory.disk()).into_iter().map(|(_, disk)| disk));
+        }
+        left
+    };
+    let disks: Vec<_> = disks.iter().collect();
+    let work = |disks: &[&Disk]| {
+        disks
+            .iter()
+            .flat_map(|disk| left_by_one(disk))
+            .collect::<BTreeSet<_>>()
+    };
+    std::thread::scope(|scope| {
+        let chunks = disks.chunks(disks.len().div_ceil(6));
+        let workers: Vec<_> = chunks
+            .map(|disks| scope.spawn(move || work(disks)))
+            .collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined.flat_map(|left| left.expect("opens")).collect()
+    })
+}
+
+/// Every way to take each file from one of two images, and each block of
+/// the boundary from either block of one.
+fn mixtures(a: Image, b: Image) -> impl Iterator<Item = Image> {
+    let blocks = [a[2], a[3], b[2], b[3]];
+    (0..64).map(move |choice| {
+        [
+            [a[0], b[0]][choice & 1],
+            [a[1], b[1]][choice >> 1 & 1],
+            blocks[choice >> 2 & 3],
+            blocks[choice >> 4],
+        ]
+    })
+}
+
+/// Where each frame of `log` ends.
+fn frame_ends(log: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at + 4 <= log.len() {
+        let len = u32::from_le_bytes(log[at..at + 4].try_into().expect("four bytes"));
+        at += 12 + len as usize;
+        ends.push(at);
+    }
+    ends
+}
+
+fn refused(disk: Disk, what: &str) {
+    let memory = Memory::new(disk);
+    let opened = Journal::open(memory.clone());
+    assert!(matches!(opened, Err(OpenError::Corrupt(_))), "{what}");
+    assert_eq!(memory.disk().operations, 0, "{what}: something was written");
+}
+
+/// Requires `disk` to hold the first `count` records.
+fn opens(disk: Disk, count: usize, what: &str) {
+    let journal = Journal::open(Memory::new(disk)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(journal.held == records()[..count], "{what}");
+}
+
+#[test]
+fn damage_to_any_acknowledged_record_is_refused() {
+    let disk = three_records();
+    opens(disk.after_restart(), 11, "undamaged");
+    let log = disk.file("log").to_vec();
+    for index in 0..log.len() {
+        refused(disk.with_file("log", &log[..index]), "a cut");
+        for flip in [0x01, 0x80, 0xff] {
+            let mut damaged = log.clone();
+            damaged[index] ^= flip;
+            refused(disk.with_file("log", &damaged), "a flipped bit");
+        }
+    }
+    // Every frame below is whole, but not in its place.
+    let ends = frame_ends(&log);
+    assert_eq!(ends.len(), 4, "a header and three records");
+    let frames = [
+        &log[..ends[0]],
+        &log[ends[0]..ends[1]],
+        &log[ends[1]..ends[2]],
+    ];
+    let [header, first, second] = frames;
+    for (what, frames) in [
+        ("a missing record", vec![header, second]),
+        ("a repeated record", vec![header, first, second, second]),
+        ("swapped records", vec![header, second, first]),
+    ] {
+        refused(disk.with_file("log", &frames.concat()), what);
+    }
+    let mut longer = log;
+    longer.push(0);
+    opens(disk.with_file("log", &longer), 11, "a torn append");
+    longer.resize(longer.len() + MAX_RECORD + 12, 0);
+    refused(disk.with_file("log", &longer), "more than one append");
+}
+
+#[test]
+fn an_interrupted_append_is_discarded() {
+    let disk = three_records_two_acknowledged();
+    let log = disk.file("log").to_vec();
+    let ends = frame_ends(&log);
+    opens(disk.after_restart(), 11, "whole, though not acknowledged");
+    for index in 0..log.len() {
+        let cut = disk.with_file("log", &log[..index]);
+        let mut damaged = log.clone();
+        damaged[index] ^= 0x10;
+        let damaged = disk.with_file("log", &damaged);
+        if index < ends[2] {
+            refused(cut, "a cut");
+            refused(damaged, "a flipped bit");
+        } else {
+            opens(cut, 10, "a cut");
+            opens(damaged, 10, "a flipped bit");
+        }
+    }
+}
+
+#[test]
+fn damage_to_the_boundary_never_hides_a_lost_record() {
+    let disk = three_records();
+    let log = disk.file("log").to_vec();
+    let last = frame_ends(&log)[2];
+    let boundary = disk.file("boundary").to_vec();
+    assert_eq!(boundary.len(), 2 * 4_096);
+    // What follows a mark in its block means nothing.
+    let marks = (0..44).chain(4_096..4_140);
+    let mut refusals = 0;
+    for index in marks {
+        let mut damaged = boundary.clone();
+        damaged[index] ^= 0x04;
+        for damaged in [&damaged, &boundary[..index]] {
+            let disk = disk.with_file("boundary", damaged);
+            match Journal::open(Memory::new(disk.clone())) {
+                Ok(journal) => assert_eq!(journal.held.len(), 11),
+                Err(OpenError::Corrupt(_)) => refusals += 1,
+                Err(error) => panic!("byte {index}: {error}"),
+            }
+            // The last record is gone as well, in part or without a trace.
+            refused(disk.with_file("log", &log[..last]), "a missing record");
+            refused(disk.with_file("log", &log[..last + 5]), "a cut record");
+        }
+    }
+    assert!(refusals > 0);
+    let mut without = disk.after_restart();
+    without.names.remove("boundary");
+    refused(without, "no boundary");
+}
+
+#[test]
+fn a_mark_counts_only_in_its_own_block() {
+    let disk = three_records();
+    let log = disk.file("log").to_vec();
+    let last = frame_ends(&log)[2];
+    let mut damaged = log.clone();
+    damaged[last + 20] ^= 1;
+    let (first, second) = disk.file("boundary").split_at(4_096);
+    for blocks in [[first, first], [second, second], [second, first]] {
+        let disk = disk.with_file("boundary", &blocks.concat());
+        refused(disk.with_file("log", &log[..last]), "a missing record");
+        refused(disk.with_file("log", &log[..last + 5]), "a cut record");
+        refused(disk.with_file("log", &damaged), "a damaged record");
+        if let Ok(journal) = Journal::open(Memory::new(disk)) {
+            assert_eq!(journal.held.len(), 11);
+        }
+    }
+}
+
+#[test]
+fn an_older_boundary_never_hides_whole_records() {
+    let disk = three_records();
+    // The log was replaced after the eighth of eleven.
+    for held in 8..11 {
+        let memory = Memory::default();
+        let mut journal = Journal::create(memory.clone()).expect("created");
+        journal.go_on(&records()[..held]);
+        let older = memory.disk().file("boundary").to_vec();
+        let disk = disk.with_file("boundary", &older);
+        if held == 10 {
+            opens(disk, 11, "one record behind");
+        } else {
+            refused(disk, "several records behind");
+        }
+    }
+}
+
+#[test]
+fn files_of_two_moments_open_only_as_a_crash_can_leave_them() {
+    let records = records();
+    let mut parts = Parts::default();
+    // What the directory holds around every operation after creation.
+    let mut moments = BTreeSet::new();
+    // That, and all that a crash can make of it.
+    let mut disks = BTreeSet::new();
+    for fail_at in REPLACE..=RUN {
+        let memory = Memory::default();
+        memory.disk().fail_at = Some(fail_at);
+        let mut journal = Journal::create(memory.clone()).expect("created");
+        journal.go_on(&records);
+        let disk = memory.disk().after_restart();
+        moments.insert(parts.image(&disk));
+        disks.extend(aftermaths(&disk).into_iter().map(|(_, disk)| disk));
+    }
+    let left = left_by_opening(&disks);
+    let possible = disks.iter().chain(&left).map(|disk| parts.image(disk));
+    let possible = possible.collect();
+    let mixed = pairs(&moments, &moments);
+    assert!(mixed.len() > 1_000);
+    for image in mixed.difference(&possible) {
+        refused(parts.disk(*image), &format!("{image:?}"));
+    }
+}
+
+#[test]
+fn files_of_two_histories_never_open_together() {
+    // Both agree on every synced mark and differ in every record after it.
+    let ours = records();
+    let mut theirs = ours.clone();
+    theirs.last_mut().expect("records")[0] ^= 0xff;
+
+    let mut parts = Parts::default();
+    let histories = [ours, theirs].map(|records| {
+        // The record was synced, or a power cut can still take it.
+        let synced = stopped_in_the_last_append(&records, 2);
+        let synced = synced.after_power_cut(Unsynced::Lost, true);
+        let written = stopped_in_the_last_append(&records, 1).after_restart();
+        let once = left_by_opening(&BTreeSet::from([synced, written]));
+        let twice = left_by_opening(&once);
+        let mut longer = records.clone();
+        longer.push(vec![0x77; 9]);
+        let continued = once.iter().map(|disk| {
+            let memory = Memory::new(disk.clone());
+            let mut journal = Journal::open(memory.clone()).expect("opens");
+            assert_eq!(journal.go_on(&longer), (Some(12), false));
+            memory.disk().after_restart()
+        });
+        let continued: Vec<_> = continued.collect();
+        let disks = once.iter().chain(&twice).chain(&continued);
+        disks.map(|disk| parts.image(disk)).collect::<BTreeSet<_>>()
+    });
+    let [ours, theirs] = &histories;
+    let mut mixed = pairs(ours, theirs);
+    for images in [ours, theirs] {
+        let own: BTreeSet<_> = images.iter().flatten().collect();
+        mixed.retain(|image| !image.iter().all(|part| own.contains(part)));
+    }
+    assert!(mixed.len() > 100);
+    for image in mixed {
+        refused(parts.disk(image), &format!("{image:?}"));
+    }
+}
+
+#[test]
+fn a_damaged_or_mismatched_snapshot_is_refused() {
+    let disk = three_records();
+    let snapshot = disk.file("snapshot").to_vec();
+    for index in 0..snapshot.len() {
+        let mut damaged = snapshot.clone();
+        damaged[index] ^= 1;
+        refused(disk.with_file("snapshot", &damaged), "a flipped bit");
+        refused(disk.with_file("snapshot", &snapshot[..index]), "a cut");
+    }
+    for name in ["log", "snapshot"] {
+        let mut without = disk.after_restart();
+        without.names.remove(name);
+        refused(without, name);
+    }
+
+    // An older snapshot of the same log verifies by itself, and so does one
+    // with as many records of another log.
+    let stopped_at = |records: &[Vec<u8>]| {
+        let memory = Memory::default();
+        let mut journal = Journal::create(memory.clone()).expect("created");
+        journal.go_on(records);
+        memory.disk().clone()
+    };
+    let older = stopped_at(&records()[..4]);
+    let mut other = records();
+    other[0][0] ^= 0xff;
+    let other = stopped_at(&other);
+    let log = disk.file("log").to_vec();
+    let empty = &log[..frame_ends(&log)[0]];
+    for (what, from) in [("an older log", older), ("another log", other)] {
+        let mixed = disk.with_file("snapshot", from.file("snapshot"));
+        refused(mixed.clone(), what);
+        refused(mixed.with_file("log", empty), what);
+        refused(disk.with_file("boundary", from.file("boundary")), what);
+        refused(disk.with_file("log", from.file("log")), what);
+        // Opening it once more gives its snapshot the number that would
+        // come next here.
+        let memory = Memory::new(from);
+        Journal::open(memory.clone()).expect("undamaged");
+        let next = memory.disk().file("snapshot").to_vec();
+        refused(disk.with_file("snapshot", &next), what);
+    }
+
+    // The new boundary is in place, so the new snapshot has to be.
+    let memory = Memory::new(disk.after_restart());
+    memory.disk().fail_at = Some(8);
+    assert!(matches!(
+        Journal::open(memory.clone()),
+        Err(OpenError::Io(_))
+    ));
+    let halfway = memory.disk().after_restart();
+    assert_ne!(halfway.file("boundary"), disk.file("boundary"));
+    assert_eq!(halfway.file("log"), disk.file("log"));
+    refused(
+        halfway.with_file("snapshot", &snapshot),
+        "the snapshot before",
+    );
+    Journal::open(Memory::new(halfway)).expect("only interrupted");
+}

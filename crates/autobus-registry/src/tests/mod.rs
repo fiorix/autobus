@@ -4,7 +4,9 @@ mod canonical;
 mod client;
 mod commands;
 mod durable;
+mod log;
 mod model;
+mod network;
 mod placement;
 mod recovery;
 mod tick;
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use autobus_core::codec::Encode;
 use autobus_core::id::{
     ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey, Offset,
-    Roles, ShardId, Slot,
+    ReplicaId, Roles, ShardId, Slot,
 };
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
