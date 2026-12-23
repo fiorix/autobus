@@ -1,5 +1,5 @@
-//! The storage replica of a node: it answers stores, commits and seals for
-//! every epoch the node is a member of.
+//! The storage replica of a node. It accepts stores and commits, seals
+//! members, verifies decided ranges and serves bounded pages.
 //!
 //! The replica holds no data. It checks each request against the applied
 //! registry view and hands the work to the local store, which owns the
@@ -7,10 +7,12 @@
 //! node has not applied yet is answered with how far the node is, so the
 //! sender retries instead of mistaking lag for refusal.
 
-use std::collections::BTreeMap;
+mod range;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use autobus_core::id::{Incarnation, Member, NodeId, Slot};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, ShardId, Slot};
 use autobus_core::peer::Origin;
 use autobus_core::registry::{FenceReceipt, Phase, RegistryView, SealAnswer};
 use autobus_core::store::{
@@ -48,9 +50,21 @@ pub enum Output {
 // Work handed to the store whose completion produces a reply.
 #[derive(Clone, Debug)]
 enum Pending {
-    Store { member: Member, origin: Origin },
-    Fence { member: Member, origin: Origin },
-    Seal { fence: FenceReceipt, origin: Origin },
+    Store {
+        member: Member,
+        origin: Origin,
+        committed: Offset,
+    },
+    Commit(Commit),
+    Fence {
+        member: Member,
+        origin: Origin,
+    },
+    Seal {
+        fence: FenceReceipt,
+        origin: Origin,
+    },
+    Range(range::Work),
 }
 
 /// The storage replica of one node incarnation.
@@ -59,6 +73,8 @@ pub struct Replica {
     boot: Incarnation,
     view: Arc<RegistryView>,
     pending: BTreeMap<Ticket, Pending>,
+    commits: BTreeMap<ShardId, (EpochKey, Offset)>,
+    faults: BTreeSet<EpochKey>,
 }
 
 impl Replica {
@@ -69,6 +85,8 @@ impl Replica {
             boot,
             view,
             pending: BTreeMap::new(),
+            commits: BTreeMap::new(),
+            faults: BTreeSet::new(),
         }
     }
 
@@ -76,6 +94,31 @@ impl Replica {
     pub fn on_view(&mut self, view: Arc<RegistryView>) {
         if view.applied >= self.view.applied {
             self.view = view;
+        }
+    }
+
+    /// The open epoch's commit learned from its sequencer at this replica.
+    /// A reader must still respect unresolved earlier epochs.
+    pub fn open_committed(&self, key: EpochKey) -> Offset {
+        if self.view.shard(key.shard).and_then(|s| s.current) != Some(key) {
+            return Offset::ZERO;
+        }
+        self.commits
+            .get(&key.shard)
+            .filter(|(epoch, _)| *epoch == key && !self.faults.contains(&key))
+            .map_or(Offset::ZERO, |(_, offset)| *offset)
+    }
+
+    fn note_commit(&mut self, key: EpochKey, committed: Offset) {
+        // A delayed completion for a predecessor must never displace
+        // the current epoch's progress.
+        if self
+            .view
+            .shard(key.shard)
+            .is_some_and(|s| s.current == Some(key))
+        {
+            let through = self.open_committed(key).max(committed);
+            self.commits.insert(key.shard, (key, through));
         }
     }
 
@@ -96,21 +139,21 @@ impl Replica {
         }
         match request {
             Request::Store(request) => self.on_store(store, now, origin, request, out),
-            Request::Commit(Commit { member, committed }) => {
+            Request::Commit(commit @ Commit { member, committed }) => {
                 if self.is_sequencer(origin, member)
                     && member.replica == self.boot
                     && self.view.epoch(member.key).is_some_and(|epoch| {
                         epoch.sequencer == member.sequencer && epoch.replicas.contains(&self.boot)
                     })
                 {
-                    let _ = store.submit(StoreOp::Commit { member, committed }, now);
+                    let op = StoreOp::Commit { member, committed };
+                    self.start(store, now, op, Pending::Commit(commit), out);
                 }
             }
             Request::Seal(request) => self.on_seal(store, now, origin, request, out),
             Request::Stop(_) => {}
-            // Not served here. The asker hears nothing, its wait runs
-            // out, and it turns to another holder.
-            Request::Verify(_) | Request::Fetch(_) => {}
+            Request::Verify(call) => self.on_verify(store, now, origin, call, out),
+            Request::Fetch(fetch) => self.on_fetch(store, now, origin, fetch, out),
         }
     }
 
@@ -132,10 +175,11 @@ impl Replica {
                 to: member.sequencer.node,
                 reply: Reply::Durable { member, through },
             }),
-            // Capacity and faults concern the host and the sequencer's
-            // next store, which the store itself will refuse.
-            // The host acts on these: it pauses admission, or stops.
-            StoreEvent::Capacity { .. } | StoreEvent::Fault { .. } | StoreEvent::Halted => {}
+            StoreEvent::Fault { key, .. } => {
+                self.faults.insert(key);
+            }
+            // The host pauses admission or stops.
+            StoreEvent::Capacity { .. } | StoreEvent::Halted => {}
         }
     }
 
@@ -163,7 +207,12 @@ impl Replica {
             records: request.records,
             committed: request.committed,
         });
-        self.start(store, now, op, Pending::Store { member, origin }, out);
+        let pending = Pending::Store {
+            member,
+            origin,
+            committed: request.committed,
+        };
+        self.start(store, now, op, pending, out);
     }
 
     fn is_sequencer(&self, origin: Origin, member: Member) -> bool {
@@ -301,10 +350,39 @@ impl Replica {
         result: Result<StoreReply, StoreError>,
         out: &mut Vec<Output>,
     ) {
+        // A live checksum failure invalidates the contiguous tail until
+        // a restart reconstructs it. Keep the precise error for the
+        // caller that discovered it.
+        let damage = if matches!(result, Err(StoreError::Corrupt(_))) {
+            Some(match &pending {
+                Pending::Store { member, .. } | Pending::Fence { member, .. } => member.key,
+                Pending::Commit(commit) => commit.member.key,
+                Pending::Seal { fence, .. } => fence.key,
+                Pending::Range(work) => work.call.key,
+            })
+        } else {
+            None
+        };
         match (pending, result) {
-            (Pending::Store { member, origin }, result) => {
+            (Pending::Range(work), result) => self.finish_range(store, now, work, result, out),
+            (Pending::Commit(commit), result) => {
+                if matches!(result, Ok(StoreReply::Done)) {
+                    self.note_commit(commit.member.key, commit.committed);
+                }
+            }
+            (
+                Pending::Store {
+                    member,
+                    origin,
+                    committed,
+                },
+                result,
+            ) => {
                 let answer = match result {
-                    Ok(StoreReply::Stored { tail }) => StoreAnswer::Stored { tail },
+                    Ok(StoreReply::Stored { tail }) => {
+                        self.note_commit(member.key, committed);
+                        StoreAnswer::Stored { tail }
+                    }
                     Ok(_) => StoreAnswer::Refused(Refusal::Invalid),
                     Err(error) => store_answer(error),
                 };
@@ -333,6 +411,9 @@ impl Replica {
             // answer. It asks again, and a repeat returns what the journal
             // holds.
             (Pending::Fence { .. } | Pending::Seal { .. }, _) => {}
+        }
+        if let Some(key) = damage {
+            self.faults.insert(key);
         }
     }
 
