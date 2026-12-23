@@ -300,6 +300,13 @@ pub enum RangeError {
     },
     /// The device failed.
     Io,
+    /// The node is already making a copy for this epoch, so this copy
+    /// was not started. It keeps the source this call names and turns
+    /// to it if the running copy fails. Ask again for the same source
+    /// after a pause: a source that was never tried is no reason to
+    /// try another. A copy that was started and ran out of time is
+    /// [`Busy`](Self::Busy).
+    RepairBusy,
 }
 
 codec_enum!(RangeError {
@@ -314,6 +321,7 @@ codec_enum!(RangeError {
     8 => Corrupt(range),
     9 => TooLarge { required },
     10 => Io,
+    11 => RepairBusy,
 });
 
 /// What a holder did for a [`RangeCall`].
@@ -922,6 +930,7 @@ mod tests {
             RangeError::Corrupt(range),
             RangeError::TooLarge { required: 1 << 20 },
             RangeError::Io,
+            RangeError::RepairBusy,
         ];
         for (tag, reason) in reasons.into_iter().enumerate() {
             assert_eq!(usize::from(reason.to_bytes()[0]), tag);
