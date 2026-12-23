@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
-use autobus_core::registry::{Bootstrap, Command, NodeState, Proposal, Rejected};
+use autobus_core::registry::{Bootstrap, NodeState, Rejected};
 
-use crate::machine::Registry;
+use crate::machine::{Registry, founding};
 use crate::state::Node;
 
 /// A further node of a test cluster.
@@ -28,13 +28,8 @@ impl Registry {
     /// log alone. Restore it from a snapshot, not by replay.
     pub fn with_nodes(bootstrap: Bootstrap, nodes: Vec<TestNode>) -> Result<Self, Rejected> {
         let mut registry = Self::new();
-        let proposal = Proposal {
-            version: bootstrap.cluster_version,
-            from: None,
-            commands: vec![Command::Bootstrap(Box::new(bootstrap))],
-        };
         let entry = registry
-            .apply(Slot(0), &proposal)
+            .apply(Slot(0), &founding(bootstrap))
             .map_err(|_| Rejected::Invalid)?;
         entry.outcomes.into_iter().collect::<Result<Vec<_>, _>>()?;
         registry.edit(|state| {

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::Slot;
-use autobus_core::registry::{Changed, HaltReason, Outcome, Proposal, RegistryView};
+use autobus_core::registry::{
+    Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId, RegistryView,
+};
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, apply};
@@ -369,6 +371,20 @@ impl From<VersionError> for SnapshotError {
             VersionError::Zero => Self::Malformed(DecodeError::InvalidValue("schema version")),
             VersionError::Newer(needed) => Self::Unsupported { needed },
         }
+    }
+}
+
+/// The proposal that creates a cluster. No process has a nonce yet, and
+/// nobody has to find this proposal in the log, so its name is all zero.
+pub(crate) fn founding(bootstrap: Bootstrap) -> Proposal {
+    Proposal {
+        version: bootstrap.cluster_version,
+        id: ProposalId {
+            process: [0; 16],
+            seq: 0,
+        },
+        from: None,
+        commands: vec![Command::Bootstrap(Box::new(bootstrap))],
     }
 }
 

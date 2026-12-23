@@ -1436,6 +1436,7 @@ fn a_forced_end_needs_every_member_even_beside_a_clean_tail() {
 fn by_first(rig: &Rig, command: Command) -> Proposal {
     Proposal {
         version: 1,
+        id: ID,
         from: Some(rig.incarnation(1)),
         commands: vec![command],
     }

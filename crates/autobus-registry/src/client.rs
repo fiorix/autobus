@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 use autobus_core::codec::Encode;
 use autobus_core::id::Incarnation;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Proposal, RegistryClient, RegistryEvent, RegistryView,
-    RequestId, SubmitError,
+    Applied, Bootstrap, Command, HaltReason, Proposal, ProposalId, RegistryClient, RegistryEvent,
+    RegistryView, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
 
@@ -48,6 +48,9 @@ pub struct LocalRegistry {
     requests: Option<Sender<Request>>,
     worker: Option<JoinHandle<()>>,
     next_request: u64,
+    /// The nonce of the last boot submitted, which names this process in
+    /// its proposals.
+    process: [u8; 16],
     incarnation: Option<Incarnation>,
 }
 
@@ -119,6 +122,7 @@ impl LocalRegistry {
             requests: Some(requests),
             worker: Some(worker),
             next_request: 0,
+            process: [0; 16],
             incarnation: None,
         })
     }
@@ -142,13 +146,17 @@ impl LocalRegistry {
 
     /// Encodes `commands` within the limits, so that nothing oversized
     /// waits in memory for its refusal.
-    fn encode(&self, commands: Vec<Command>) -> Result<Vec<u8>, SubmitError> {
+    fn encode(&self, id: RequestId, commands: Vec<Command>) -> Result<Vec<u8>, SubmitError> {
         let precedes_boot = |c: &Command| matches!(c, Command::Boot { .. } | Command::Bootstrap(_));
         if self.incarnation.is_none() && !commands.iter().all(precedes_boot) {
             return Err(SubmitError::NotBooted);
         }
         let proposal = Proposal {
             version: self.view().cluster.cluster_version,
+            id: ProposalId {
+                process: self.process,
+                seq: id.0,
+            },
             from: self.incarnation,
             commands,
         };
@@ -161,7 +169,7 @@ impl LocalRegistry {
 
     fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
         self.shared.check()?;
-        let payload = self.encode(commands)?;
+        let payload = self.encode(id, commands)?;
         self.send(Request::Submit { id, payload })
     }
 
@@ -182,6 +190,11 @@ impl RegistryClient for LocalRegistry {
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
         let id = self.next_id();
+        for command in &commands {
+            if let Command::Boot { nonce, .. } = command {
+                self.process = *nonce;
+            }
+        }
         self.report(id, self.try_submit(id, commands));
         id
     }
