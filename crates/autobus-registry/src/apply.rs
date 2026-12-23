@@ -17,7 +17,7 @@ use autobus_core::registry::{
     Proposal, Rejected, Settings,
 };
 
-use crate::admission::{Candidate, TokenRequest};
+use crate::admission::{Candidate, Checked, TokenRequest};
 use crate::placement::{Vacancy, can_place, place};
 use crate::record::{Fate, Record, Settled};
 use crate::state::{
@@ -223,6 +223,7 @@ fn apply(
         Command::Admit {
             token,
             secret_sha256,
+            expires_ms,
             key,
             url,
             zone,
@@ -241,7 +242,12 @@ fn apply(
                 roles: *roles,
                 weight: *weight,
             };
-            state.admit(*token, secret_sha256, candidate, changes)
+            let checked = Checked {
+                token: *token,
+                secret_sha256: *secret_sha256,
+                expires_ms: *expires_ms,
+            };
+            state.admit(checked, candidate, changes)
         }
         // The schema has these and this binary has no rules for them.
         Command::Suspect { .. } | Command::Unsuspect { .. } => Err(Rejected::Invalid),

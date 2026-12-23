@@ -9,15 +9,15 @@ use autobus_core::peer::Origin;
 use autobus_core::registry::{HaltReason, RegistryEvent, VoterChange};
 use autobus_core::wire::RegistryMessage;
 
-use super::admission::{admit, decide, second, token};
+use super::admission::{admit, admit_until, decide, second, token};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
 use super::*;
-use crate::engine::{Engine, Pace};
+use crate::engine::Engine;
 use crate::machine::ApplyError;
 use crate::testing::disk::{Memory, aftermaths};
 use crate::voters::{Change, Decided, LEAD_TIME};
-use crate::{Admitted, OpenError, Weather};
+use crate::{Admitted, Weather};
 
 const SECOND: Duration = Duration::from_secs(1);
 const FIRST: NodeId = NodeId(1);
@@ -815,7 +815,7 @@ fn lone_voter() -> (Memory, Rig) {
     let first = Some(rig.incarnation(1));
     run(&mut rig, first, token(60_000, 3, Roles::ALL));
     for node in [2, 3] {
-        run(&mut rig, first, admit(node, Roles::ALL));
+        run(&mut rig, first, admit_until(60_000, node, Roles::ALL));
         let command = rig.boot_command(u64::from(node));
         run(&mut rig, None, command);
     }
@@ -924,37 +924,96 @@ fn a_change_that_consensus_can_never_make_is_not_tried_again() {
 
 #[test]
 fn nobody_goes_on_with_other_voters_than_consensus() {
-    let (memory, rig) = lone_voter();
+    let (memory, _) = lone_voter();
     let mut engine = Engine::open(memory.clone(), seat(2)).expect("opens");
-    let applied = engine.registry().applied().expect("a slot");
-    engine.edit(|state| {
-        state.cluster.voters = ids(&[2]);
-        state.cluster.change = Some(Change {
-            requested: applied,
-            voters: ids(&[1, 2, 3]),
-            effective: None,
-        });
-    });
-    assert!(alone_for(&mut engine, 60 * SECOND));
-    assert_eq!(engine.registry().applied(), Some(applied));
-    assert_eq!(change_in(&engine).expect("recorded").effective, None);
-
-    engine.set_pace(Pace::of_slots(1, 0));
-    let tick = Proposal {
-        version: 1,
-        id: ProposalId { seq: 20, ..ID },
-        from: Some(rig.incarnation(1)),
-        commands: vec![Command::Tick {
-            base_seq: 0,
-            delta_ms: 5,
-        }],
-    };
-    decide_later(&mut engine, &tick);
-    assert!(engine.registry().applied() > Some(applied));
+    let slot = engine.registry().next_slot();
+    engine.edit(|state| state.cluster.voters = ids(&[2]));
+    let ran = engine.run(engine.now(), &mut Vec::new());
+    assert_eq!(ran, Err(HaltReason::Corrupt { slot }));
     drop(engine);
-    let opened = Engine::open(memory, seat(3)).map(|_| ());
-    let error = opened.expect_err("it cannot tell who votes");
-    assert!(matches!(error, OpenError::Corrupt(_)), "{error}");
+    // Nothing of it was written.
+    let engine = Engine::open(memory, seat(3)).expect("opens");
+    assert_eq!(engine.registry().next_slot(), slot);
+}
+
+/// A node joins from a state and a consensus state that were taken apart,
+/// which `edit` stands for. They agree on the voters of the next slot and
+/// not on the ones that are to come. Returns why the node halts, and the
+/// first slot of the new voters.
+fn joins_from_two_captures(edit: fn(&mut Change)) -> (Option<HaltReason>, Slot) {
+    let mut network = cluster(3, 2, 4, 12);
+    network.boot_all();
+    let (second_voter, third, new) = (NodeId(2), NodeId(3), NodeId(6));
+    let created = network.submit(FIRST, token(3_600_000, 1, Roles::ALL));
+    created.expect("created");
+    let admitted = network.submit(FIRST, admit_until(3_600_000, 6, Roles::ALL));
+    admitted.expect("admitted");
+    let through = network.state(FIRST).applied().expect("a slot");
+    let outcome = network.submit(FIRST, promote(&[1, 2, 3], &[4]));
+    outcome.expect("recorded");
+    let from = decided_change(&mut network, FIRST).effective;
+    let from = from.expect("decided");
+    network.wait(LONG, |network| {
+        network.state(FIRST).applied() >= Some(Slot(from.0 - 60))
+    });
+    // It stops here, well before the new voters begin.
+    network.crash(second_voter);
+    network.crash(third);
+    let mut snapshot = network.read_snapshot(new, FIRST, through).expect("arrives");
+    assert!(snapshot.through.0 + 1 < from.0);
+    let mut registry = Registry::from_snapshot(&snapshot.state).expect("its own");
+    registry.edit(|state| {
+        let change = state.cluster.change.as_mut().expect("to come");
+        edit(change);
+        if change.voters.is_empty() {
+            state.cluster.change = None;
+        }
+    });
+    snapshot.state = registry.snapshot().into();
+    let mut genesis = crate::genesis(GENERATION, ReplicaId(1));
+    genesis.voters = ids(&[1, 2, 3]);
+    genesis.leader_order = genesis.voters.clone();
+    let admitted = Admitted {
+        key: NodeKey([6; 32]),
+        node: new,
+        replica: ReplicaId(6),
+        genesis,
+        through,
+        ..second()
+    };
+    network.compare_no_more();
+    network
+        .join(admitted, snapshot)
+        .expect("nothing to see yet");
+    network.restart(second_voter).expect("opens");
+    network.restart(third).expect("opens");
+    settle(&mut network, FIRST);
+    network.pass(10 * SECOND);
+    let events = network.events(new);
+    let halted = events.iter().find_map(|event| match event {
+        RegistryEvent::Halted(reason) => Some(*reason),
+        _ => None,
+    });
+    assert_eq!(network.is_up(new), halted.is_none());
+    (halted, from)
+}
+
+#[test]
+fn parts_of_two_captures_go_no_further_than_the_new_voters() {
+    let (halted, _) = joins_from_two_captures(|_| {});
+    assert_eq!(halted, None);
+    type Edit = fn(&mut Change);
+    let edits: [(&str, Edit); 3] = [
+        ("no change", |change| change.voters.clear()),
+        ("another voter", |change| change.voters[3] = ReplicaId(5)),
+        ("a slot later", |change| {
+            change.effective = change.effective.map(|from| Slot(from.0 + 1));
+        }),
+    ];
+    for (what, edit) in edits {
+        let (halted, slot) = joins_from_two_captures(edit);
+        assert_eq!(halted, Some(HaltReason::Corrupt { slot }), "{what}");
+    }
 }
 
 #[test]
@@ -1021,7 +1080,7 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
 fn a_node_can_join_right_before_new_voters_count() {
     let (memory, rig) = lone_voter();
     let mut engine = Engine::open(memory, seat(2)).expect("opens");
-    let commands = [admit(4, Roles::ALL), promote(&[1], &[2, 3])];
+    let commands = [admit_until(60_000, 4, Roles::ALL), promote(&[1], &[2, 3])];
     for (seq, command) in (20..).zip(commands) {
         let proposal = Proposal {
             version: 1,
