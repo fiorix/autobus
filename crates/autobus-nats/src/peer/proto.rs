@@ -1,0 +1,744 @@
+//! Sans-IO peer handshake messages, canonical transcript signing, and bounded
+//! frame chunking/reassembly for `/_autobus/peer`.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use autobus_core::codec::{Decode, DecodeError, Encode};
+use autobus_core::id::{ClusterId, GenerationId, NodeId, Slot};
+use autobus_core::peer::{
+    ENVELOPE_RESERVE, FRAME_BYTES, LinkClass, MAX_CHUNKED, MAX_UNCHUNKED, PeerMessage,
+};
+use autobus_core::{codec_enum, codec_struct};
+use bytes::Bytes;
+
+/// Minimum wire protocol version supported by this build.
+pub const WIRE_VERSION_MIN: u16 = 1;
+/// Maximum wire protocol version supported by this build.
+pub const WIRE_VERSION_MAX: u16 = 1;
+/// Local capability flags advertised during peer handshakes.
+pub const LOCAL_CAPABILITIES: u64 = 0;
+
+/// Domain separation tag for peer link handshake transcripts.
+const LINK_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-peer-v1\0";
+
+/// Maximum body bytes placed inside one `ChunkStart` or `ChunkData` frame.
+/// Leaves `ENVELOPE_RESERVE` bytes for the frame envelope so every WebSocket
+/// binary message stays strictly within `FRAME_BYTES`.
+pub const MAX_CHUNK_BODY: usize = FRAME_BYTES - ENVELOPE_RESERVE;
+
+/// Maximum concurrent in-flight chunked reassemblies per data/bulk link.
+const MAX_CONCURRENT_REASSEMBLIES: usize = 2;
+
+/// Role of a participant in the peer handshake transcript.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandshakeRole {
+    /// Initiated the WebSocket connection.
+    Dialer = 0,
+    /// Accepted the WebSocket connection on `/_autobus/peer`.
+    Acceptor = 1,
+}
+
+/// First message sent on `/_autobus/peer` selecting the connection mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectHello {
+    /// Authenticated inter-node link (`Control`, `Data`, or `Bulk`).
+    Link(ClientHello),
+}
+
+codec_enum!(ConnectHello {
+    0 => Link(hello),
+});
+
+/// Handshake step 1 (Dialer -> Acceptor).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientHello {
+    /// Lowest wire version the dialer supports.
+    pub min_version: u16,
+    /// Highest wire version the dialer supports.
+    pub max_version: u16,
+    /// Capability bitmask offered by the dialer.
+    pub capabilities: u64,
+    /// Logical cluster identifier.
+    pub cluster_id: ClusterId,
+    /// Active recovery generation of the dialer.
+    pub recovery_generation: GenerationId,
+    /// Dialer's permanent node identifier.
+    pub node: NodeId,
+    /// Dialer's current boot slot, or `None` while booting.
+    pub boot_slot: Option<Slot>,
+    /// Fresh 32-byte random nonce chosen by the dialer.
+    pub nonce: [u8; 32],
+    /// Exact URL the dialer connected to.
+    pub dialed_url: String,
+    /// Connection class (`Control`, `Data`, or `Bulk`).
+    pub class: LinkClass,
+    /// Highest registry slot applied by the dialer.
+    pub registry_slot: Slot,
+}
+
+codec_struct!(ClientHello {
+    min_version,
+    max_version,
+    capabilities,
+    cluster_id,
+    recovery_generation,
+    node,
+    boot_slot,
+    nonce,
+    dialed_url,
+    class,
+    registry_slot,
+});
+
+/// Handshake step 2 (Acceptor -> Dialer).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerHello {
+    /// Negotiated wire version.
+    pub version: u16,
+    /// Negotiated capability bitmask.
+    pub capabilities: u64,
+    /// Active recovery generation of the acceptor.
+    pub recovery_generation: GenerationId,
+    /// Acceptor's permanent node identifier.
+    pub node: NodeId,
+    /// Acceptor's current boot slot, or `None` while booting.
+    pub boot_slot: Option<Slot>,
+    /// Fresh 32-byte random nonce chosen by the acceptor.
+    pub nonce: [u8; 32],
+    /// Highest registry slot applied by the acceptor.
+    pub registry_slot: Slot,
+    /// Acceptor's Ed25519 signature over the canonical transcript.
+    pub signature: [u8; 64],
+}
+
+codec_struct!(ServerHello {
+    version,
+    capabilities,
+    recovery_generation,
+    node,
+    boot_slot,
+    nonce,
+    registry_slot,
+    signature,
+});
+
+/// Handshake step 3 (Dialer -> Acceptor).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientAuth {
+    /// Dialer's Ed25519 signature over the canonical transcript.
+    pub signature: [u8; 64],
+}
+
+codec_struct!(ClientAuth { signature });
+
+/// Structured reason an acceptor or dialer refused a peer handshake.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HandshakeReject {
+    /// Cluster IDs do not match.
+    ClusterMismatch,
+    /// Recovery generations do not match; names both values per design.
+    GenerationMismatch {
+        /// Acceptor's active recovery generation.
+        local: GenerationId,
+        /// Remote peer's active recovery generation.
+        remote: GenerationId,
+    },
+    /// Wire protocol version ranges do not overlap.
+    IncompatibleVersion {
+        /// Acceptor's minimum supported wire version.
+        local_min: u16,
+        /// Acceptor's maximum supported wire version.
+        local_max: u16,
+    },
+    /// Node is absent from the registry even after catch-up.
+    UnknownNode,
+    /// Node is blocked or removed.
+    NodeNotAllowed,
+    /// Peer presented a boot slot older than the registry's current boot.
+    StaleBoot {
+        /// The node's current boot slot in the registry.
+        current: Slot,
+    },
+    /// A node without a boot slot attempted a class not allowed before boot.
+    ClassNotAllowedBeforeBoot,
+    /// Node signature did not verify against its pinned key.
+    BadSignature,
+    /// Malformed handshake frame or unexpected peer identity.
+    Protocol(String),
+}
+
+codec_enum!(HandshakeReject {
+    0 => ClusterMismatch,
+    1 => GenerationMismatch { local, remote },
+    2 => IncompatibleVersion { local_min, local_max },
+    3 => UnknownNode,
+    4 => NodeNotAllowed,
+    5 => StaleBoot { current },
+    6 => ClassNotAllowedBeforeBoot,
+    7 => BadSignature,
+    8 => Protocol(detail),
+});
+
+impl fmt::Display for HandshakeReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClusterMismatch => f.write_str("cluster id mismatch"),
+            Self::GenerationMismatch { local, remote } => write!(
+                f,
+                "recovery generation mismatch: local={local}, remote={remote}"
+            ),
+            Self::IncompatibleVersion {
+                local_min,
+                local_max,
+            } => write!(
+                f,
+                "incompatible wire protocol version (supported {local_min}..={local_max})"
+            ),
+            Self::UnknownNode => f.write_str("unknown node id"),
+            Self::NodeNotAllowed => f.write_str("node is blocked or removed"),
+            Self::StaleBoot { current } => {
+                write!(f, "stale boot slot (current boot slot is {current})")
+            }
+            Self::ClassNotAllowedBeforeBoot => f.write_str("link class is not allowed before boot"),
+            Self::BadSignature => f.write_str("invalid node signature"),
+            Self::Protocol(detail) => write!(f, "handshake protocol error: {detail}"),
+        }
+    }
+}
+
+/// Acceptor response to step 1 (`ClientHello`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServerHandshakeMsg {
+    /// Proceed with step 2 (`ServerHello`).
+    Hello(Box<ServerHello>),
+    /// Reject the handshake immediately.
+    Reject(HandshakeReject),
+}
+
+codec_enum!(ServerHandshakeMsg {
+    0 => Hello(hello),
+    1 => Reject(reject),
+});
+
+/// Acceptor confirmation after verifying step 3 (`ClientAuth`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServerAuthAck {
+    /// Handshake succeeded; data frames may flow.
+    Ok,
+    /// Handshake failed; connection will close.
+    Reject(HandshakeReject),
+}
+
+codec_enum!(ServerAuthAck {
+    0 => Ok,
+    1 => Reject(reject),
+});
+
+/// Negotiates the highest mutually supported wire version in the overlapping
+/// range, or returns `None` when ranges are disjoint.
+pub fn negotiate_version(
+    local_min: u16,
+    local_max: u16,
+    remote_min: u16,
+    remote_max: u16,
+) -> Option<u16> {
+    if local_min > local_max || remote_min > remote_max {
+        return None;
+    }
+    let lo = local_min.max(remote_min);
+    let hi = local_max.min(remote_max);
+    if lo <= hi { Some(hi) } else { None }
+}
+
+/// Parameters hashed/signed in the canonical peer handshake transcript.
+pub struct TranscriptInput<'a> {
+    /// Logical cluster ID.
+    pub cluster_id: ClusterId,
+    /// Shared recovery generation.
+    pub recovery_generation: GenerationId,
+    /// Negotiated wire protocol version.
+    pub version: u16,
+    /// Negotiated capability flags.
+    pub capabilities: u64,
+    /// Dialer's node ID.
+    pub dialer_node: NodeId,
+    /// Acceptor's node ID.
+    pub acceptor_node: NodeId,
+    /// Dialer's boot slot.
+    pub dialer_boot: Option<Slot>,
+    /// Acceptor's boot slot.
+    pub acceptor_boot: Option<Slot>,
+    /// Dialer's 32-byte nonce.
+    pub dialer_nonce: &'a [u8; 32],
+    /// Acceptor's 32-byte nonce.
+    pub acceptor_nonce: &'a [u8; 32],
+    /// URL the dialer connected to.
+    pub dialed_url: &'a str,
+    /// Link class.
+    pub class: LinkClass,
+    /// Dialer's applied registry slot.
+    pub dialer_slot: Slot,
+    /// Acceptor's applied registry slot.
+    pub acceptor_slot: Slot,
+    /// Role of the signer (`Dialer` or `Acceptor`).
+    pub role: HandshakeRole,
+}
+
+/// Builds the exact domain-separated byte transcript signed by each peer's
+/// Ed25519 node key.
+pub fn build_link_transcript(input: &TranscriptInput<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + input.dialed_url.len());
+    out.extend_from_slice(LINK_TRANSCRIPT_DOMAIN);
+    input.cluster_id.encode(&mut out);
+    input.recovery_generation.encode(&mut out);
+    input.version.encode(&mut out);
+    input.capabilities.encode(&mut out);
+    input.dialer_node.encode(&mut out);
+    input.acceptor_node.encode(&mut out);
+    input.dialer_boot.encode(&mut out);
+    input.acceptor_boot.encode(&mut out);
+    input.dialer_nonce.encode(&mut out);
+    input.acceptor_nonce.encode(&mut out);
+    input.dialed_url.to_owned().encode(&mut out);
+    input.class.encode(&mut out);
+    input.dialer_slot.encode(&mut out);
+    input.acceptor_slot.encode(&mut out);
+    (input.role as u8).encode(&mut out);
+    out
+}
+
+/// One framed message inside a single binary WebSocket message (`<= FRAME_BYTES`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PeerFrame {
+    /// Complete encoded [`PeerMessage`] fitting within `MAX_UNCHUNKED`.
+    Single(Bytes),
+    /// First chunk of a multi-frame encoded [`PeerMessage`] (`Data` or `Bulk`).
+    ChunkStart {
+        /// Stream identifier unique among concurrent chunked transfers on this link.
+        stream_id: u32,
+        /// Exact total byte length of the encoded [`PeerMessage`].
+        total_len: u32,
+        /// First payload slice.
+        data: Bytes,
+    },
+    /// Continuation or final chunk of an active chunked transfer.
+    ChunkData {
+        /// Stream identifier matching an earlier `ChunkStart`.
+        stream_id: u32,
+        /// Strictly increasing 1-based sequence number (`1, 2, ...`).
+        seq: u32,
+        /// True on the final chunk completing `total_len`.
+        is_last: bool,
+        /// Next payload slice.
+        data: Bytes,
+    },
+    /// Application-level keepalive probe.
+    Ping {
+        /// Echoed in [`PeerFrame::Pong`].
+        seq: u64,
+    },
+    /// Application-level keepalive response.
+    Pong {
+        /// Sequence number from the corresponding [`PeerFrame::Ping`].
+        seq: u64,
+    },
+}
+
+codec_enum!(PeerFrame {
+    0 => Single(payload),
+    1 => ChunkStart { stream_id, total_len, data },
+    2 => ChunkData { stream_id, seq, is_last, data },
+    3 => Ping { seq },
+    4 => Pong { seq },
+});
+
+/// Failure encoding a [`PeerMessage`] into link frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameTooLarge {
+    /// Encoded message length in bytes.
+    pub len: usize,
+    /// Maximum allowed length for the target [`LinkClass`].
+    pub limit: usize,
+}
+
+/// Encodes `message` into one or more binary WebSocket payloads, each guaranteed
+/// to be at most [`FRAME_BYTES`]. Control links never chunk and reject messages
+/// exceeding [`MAX_UNCHUNKED`].
+pub fn encode_message_frames(
+    class: LinkClass,
+    message: &PeerMessage,
+    next_stream_id: &mut u32,
+) -> Result<Vec<Bytes>, FrameTooLarge> {
+    let raw = message.to_bytes();
+    let limit = class.max_message();
+    if raw.len() > limit {
+        return Err(FrameTooLarge {
+            len: raw.len(),
+            limit,
+        });
+    }
+    if raw.len() <= MAX_UNCHUNKED {
+        let frame = PeerFrame::Single(Bytes::from(raw)).to_bytes();
+        debug_assert!(frame.len() <= FRAME_BYTES);
+        return Ok(vec![Bytes::from(frame)]);
+    }
+
+    // Only Data and Bulk can exceed MAX_UNCHUNKED because Control.max_message() == MAX_UNCHUNKED.
+    let raw = Bytes::from(raw);
+    let total_len = u32::try_from(raw.len()).expect("MAX_CHUNKED fits in u32");
+    let stream_id = *next_stream_id;
+    *next_stream_id = next_stream_id.wrapping_add(1);
+
+    let mut frames = Vec::with_capacity(raw.len().div_ceil(MAX_CHUNK_BODY));
+    let first_end = MAX_CHUNK_BODY.min(raw.len());
+    let start_frame = PeerFrame::ChunkStart {
+        stream_id,
+        total_len,
+        data: raw.slice(..first_end),
+    }
+    .to_bytes();
+    debug_assert!(start_frame.len() <= FRAME_BYTES);
+    frames.push(Bytes::from(start_frame));
+
+    let mut offset = first_end;
+    let mut seq: u32 = 1;
+    while offset < raw.len() {
+        let next_end = (offset + MAX_CHUNK_BODY).min(raw.len());
+        let is_last = next_end == raw.len();
+        let data_frame = PeerFrame::ChunkData {
+            stream_id,
+            seq,
+            is_last,
+            data: raw.slice(offset..next_end),
+        }
+        .to_bytes();
+        debug_assert!(data_frame.len() <= FRAME_BYTES);
+        frames.push(Bytes::from(data_frame));
+        offset = next_end;
+        seq += 1;
+    }
+
+    Ok(frames)
+}
+
+/// Errors raised while decoding or reassembling incoming peer frames.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FrameError {
+    /// Incoming WebSocket message exceeded [`FRAME_BYTES`].
+    OversizedFrame(usize),
+    /// Frame failed codec decoding.
+    Codec(DecodeError),
+    /// Chunking attempted on a [`LinkClass::Control`] link.
+    ChunkOnControlLink,
+    /// Chunked message exceeded class size limit or had invalid bounds.
+    InvalidChunkBounds,
+    /// Too many concurrent partial reassemblies on one link.
+    TooManyReassemblies,
+    /// Duplicate, unknown, or out-of-order chunk stream/sequence.
+    InvalidChunkSequence,
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OversizedFrame(n) => {
+                write!(f, "peer frame {n} bytes exceeds {FRAME_BYTES}-byte limit")
+            }
+            Self::Codec(err) => write!(f, "peer frame decode error: {err}"),
+            Self::ChunkOnControlLink => f.write_str("chunked frame forbidden on control link"),
+            Self::InvalidChunkBounds => f.write_str("invalid chunked message length or bounds"),
+            Self::TooManyReassemblies => f.write_str("too many concurrent chunked reassemblies"),
+            Self::InvalidChunkSequence => f.write_str("invalid or out-of-order chunk sequence"),
+        }
+    }
+}
+
+/// Result of feeding one decoded binary WebSocket payload into [`FrameDecoder`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecodedFrame {
+    /// Complete [`PeerMessage`] ready for delivery.
+    Message(PeerMessage),
+    /// Partial chunk buffered; awaiting remaining chunks.
+    Partial,
+    /// Keepalive ping requiring a matching pong.
+    Ping(u64),
+    /// Keepalive pong.
+    Pong(u64),
+}
+
+struct PartialStream {
+    total_len: usize,
+    next_seq: u32,
+    buf: Vec<u8>,
+}
+
+/// Bounded sans-IO decoder and chunk reassembler for one peer link.
+pub struct FrameDecoder {
+    class: LinkClass,
+    partials: HashMap<u32, PartialStream>,
+    active_bytes: usize,
+    max_active_bytes: usize,
+}
+
+impl FrameDecoder {
+    /// Creates a new decoder for `class`.
+    pub fn new(class: LinkClass) -> Self {
+        Self {
+            class,
+            partials: HashMap::new(),
+            active_bytes: 0,
+            max_active_bytes: MAX_CONCURRENT_REASSEMBLIES * MAX_CHUNKED,
+        }
+    }
+
+    /// Processes one binary WebSocket message payload.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<DecodedFrame, FrameError> {
+        if bytes.len() > FRAME_BYTES {
+            return Err(FrameError::OversizedFrame(bytes.len()));
+        }
+        let frame = PeerFrame::from_slice(bytes).map_err(FrameError::Codec)?;
+        match frame {
+            PeerFrame::Ping { seq } => Ok(DecodedFrame::Ping(seq)),
+            PeerFrame::Pong { seq } => Ok(DecodedFrame::Pong(seq)),
+            PeerFrame::Single(payload) => {
+                if payload.len() > MAX_UNCHUNKED {
+                    return Err(FrameError::InvalidChunkBounds);
+                }
+                let msg = PeerMessage::from_slice(&payload).map_err(FrameError::Codec)?;
+                Ok(DecodedFrame::Message(msg))
+            }
+            PeerFrame::ChunkStart {
+                stream_id,
+                total_len,
+                data,
+            } => {
+                if self.class == LinkClass::Control {
+                    return Err(FrameError::ChunkOnControlLink);
+                }
+                let total = total_len as usize;
+                if total <= MAX_UNCHUNKED
+                    || total > self.class.max_message()
+                    || data.is_empty()
+                    || data.len() >= total
+                {
+                    return Err(FrameError::InvalidChunkBounds);
+                }
+                if self.partials.contains_key(&stream_id) {
+                    return Err(FrameError::InvalidChunkSequence);
+                }
+                if self.partials.len() >= MAX_CONCURRENT_REASSEMBLIES
+                    || self.active_bytes.saturating_add(total) > self.max_active_bytes
+                {
+                    return Err(FrameError::TooManyReassemblies);
+                }
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(&data);
+                self.active_bytes += total;
+                self.partials.insert(
+                    stream_id,
+                    PartialStream {
+                        total_len: total,
+                        next_seq: 1,
+                        buf,
+                    },
+                );
+                Ok(DecodedFrame::Partial)
+            }
+            PeerFrame::ChunkData {
+                stream_id,
+                seq,
+                is_last,
+                data,
+            } => {
+                if self.class == LinkClass::Control {
+                    return Err(FrameError::ChunkOnControlLink);
+                }
+                let Some(entry) = self.partials.get_mut(&stream_id) else {
+                    return Err(FrameError::InvalidChunkSequence);
+                };
+                if seq != entry.next_seq || data.is_empty() {
+                    return Err(FrameError::InvalidChunkSequence);
+                }
+                if entry.buf.len().saturating_add(data.len()) > entry.total_len {
+                    return Err(FrameError::InvalidChunkBounds);
+                }
+                entry.buf.extend_from_slice(&data);
+                entry.next_seq += 1;
+
+                if is_last {
+                    let completed = self
+                        .partials
+                        .remove(&stream_id)
+                        .expect("stream exists above");
+                    self.active_bytes = self.active_bytes.saturating_sub(completed.total_len);
+                    if completed.buf.len() != completed.total_len {
+                        return Err(FrameError::InvalidChunkBounds);
+                    }
+                    let msg = PeerMessage::from_slice(&completed.buf).map_err(FrameError::Codec)?;
+                    Ok(DecodedFrame::Message(msg))
+                } else {
+                    if entry.buf.len() == entry.total_len {
+                        return Err(FrameError::InvalidChunkBounds);
+                    }
+                    Ok(DecodedFrame::Partial)
+                }
+            }
+        }
+    }
+}
+
+/// Converts a node's advertised `ws://` or `wss://` base URL into the exact
+/// WebSocket URL targeting `/_autobus/peer`.
+pub fn peer_endpoint_url(advertise_url: &str) -> Result<String, String> {
+    if !advertise_url.starts_with("ws://") && !advertise_url.starts_with("wss://") {
+        return Err(format!(
+            "peer URL must start with ws:// or wss://: {advertise_url}"
+        ));
+    }
+    if advertise_url.contains('?') || advertise_url.contains('#') {
+        return Err(format!(
+            "peer URL must not contain query or fragment: {advertise_url}"
+        ));
+    }
+    let trimmed = advertise_url.trim_end_matches('/');
+    if trimmed.ends_with("/_autobus/peer") {
+        Ok(trimmed.to_owned())
+    } else {
+        Ok(format!("{trimmed}/_autobus/peer"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use autobus_core::id::{Epoch, EpochKey, Incarnation, Member, Offset, ShardId};
+    use autobus_core::position::Position;
+    use autobus_core::queue::QueueName;
+    use autobus_core::record::{Record, RecordFields};
+    use autobus_core::wire::{Request, Store};
+
+    use super::*;
+
+    fn large_store_message(payload_bytes: usize) -> PeerMessage {
+        let generation = GenerationId([0xaa; 16]);
+        let key = EpochKey {
+            generation,
+            shard: ShardId(3),
+            epoch: Epoch::FIRST,
+        };
+        let seq = Incarnation {
+            generation,
+            node: NodeId(1),
+            boot_slot: Slot(5),
+        };
+        let rep = Incarnation {
+            generation,
+            node: NodeId(2),
+            boot_slot: Slot(6),
+        };
+        let record = Record::new(RecordFields {
+            position: Position::new(generation, Epoch::FIRST, Offset::new(1).expect("o"))
+                .expect("p"),
+            queue: QueueName::new("orders").expect("q"),
+            timestamp_ms: 1_700_000_000_001,
+            msg_id: Some(Bytes::from_static(b"msg-big")),
+            headers: Bytes::from_static(b"X-Test: 1\r\n"),
+            payload: Bytes::from(vec![0x5a; payload_bytes]),
+        });
+        PeerMessage::Request(Request::Store(Store {
+            member: Member {
+                key,
+                sequencer: seq,
+                replica: rep,
+            },
+            required_slot: Slot(6),
+            committed: Offset::ZERO,
+            records: vec![record],
+        }))
+    }
+
+    #[test]
+    fn max_payload_store_chunks_within_frame_bytes_and_reassembles() {
+        // 1 MiB client record plus metadata and Store framing exceeds 1 MiB
+        // encoded, so Data links split it into <= FRAME_BYTES WS messages.
+        let msg = large_store_message(1 << 20);
+        assert!(msg.to_bytes().len() > FRAME_BYTES);
+
+        let mut next_stream = 1;
+        // Control link refuses anything above MAX_UNCHUNKED.
+        assert!(encode_message_frames(LinkClass::Control, &msg, &mut next_stream).is_err());
+
+        // Data link chunks cleanly into <= FRAME_BYTES frames.
+        let frames =
+            encode_message_frames(LinkClass::Data, &msg, &mut next_stream).expect("chunked");
+        assert_eq!(frames.len(), 2);
+        for f in &frames {
+            assert!(
+                f.len() <= FRAME_BYTES,
+                "frame len {} > FRAME_BYTES",
+                f.len()
+            );
+        }
+
+        let mut decoder = FrameDecoder::new(LinkClass::Data);
+        assert_eq!(decoder.feed(&frames[0]), Ok(DecodedFrame::Partial));
+        assert_eq!(decoder.feed(&frames[1]), Ok(DecodedFrame::Message(msg)));
+
+        // Control decoder rejects chunk frames outright.
+        let mut ctrl = FrameDecoder::new(LinkClass::Control);
+        assert_eq!(ctrl.feed(&frames[0]), Err(FrameError::ChunkOnControlLink));
+    }
+
+    #[test]
+    fn reassembler_rejects_oversized_and_out_of_order_chunks() {
+        let mut dec = FrameDecoder::new(LinkClass::Data);
+        let too_big = PeerFrame::ChunkStart {
+            stream_id: 1,
+            total_len: (MAX_CHUNKED as u32) + 1,
+            data: Bytes::from_static(b"abc"),
+        }
+        .to_bytes();
+        assert_eq!(dec.feed(&too_big), Err(FrameError::InvalidChunkBounds));
+
+        let valid_start = PeerFrame::ChunkStart {
+            stream_id: 2,
+            total_len: (MAX_UNCHUNKED as u32) + 10,
+            data: Bytes::from(vec![1u8; 100]),
+        }
+        .to_bytes();
+        assert_eq!(dec.feed(&valid_start), Ok(DecodedFrame::Partial));
+
+        let bad_seq = PeerFrame::ChunkData {
+            stream_id: 2,
+            seq: 2,
+            is_last: false,
+            data: Bytes::from_static(b"xyz"),
+        }
+        .to_bytes();
+        assert_eq!(dec.feed(&bad_seq), Err(FrameError::InvalidChunkSequence));
+    }
+
+    #[test]
+    fn version_negotiation_supports_n_and_n_plus_1() {
+        assert_eq!(negotiate_version(1, 2, 1, 1), Some(1));
+        assert_eq!(negotiate_version(1, 2, 2, 3), Some(2));
+        assert_eq!(negotiate_version(1, 1, 2, 3), None);
+    }
+
+    #[test]
+    fn peer_endpoint_url_appends_peer_path() {
+        assert_eq!(
+            peer_endpoint_url("ws://127.0.0.1:7422").as_deref(),
+            Ok("ws://127.0.0.1:7422/_autobus/peer")
+        );
+        assert_eq!(
+            peer_endpoint_url("wss://n1.example.com/").as_deref(),
+            Ok("wss://n1.example.com/_autobus/peer")
+        );
+        assert_eq!(
+            peer_endpoint_url("wss://n1.example.com/_autobus/peer").as_deref(),
+            Ok("wss://n1.example.com/_autobus/peer")
+        );
+        assert!(peer_endpoint_url("http://127.0.0.1:7422").is_err());
+    }
+}

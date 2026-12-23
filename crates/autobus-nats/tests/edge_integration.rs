@@ -1003,7 +1003,7 @@ async fn spawn_server_with_limits(
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
     let config = ServerConfig {
         limits,
-        health_check: None,
+        ..Default::default()
     };
     let (server, handle) = Server::bind(addr, backend, config).await.expect("bind");
     let bound = handle.local_addr();

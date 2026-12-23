@@ -9,6 +9,7 @@ pub mod envelope;
 pub mod headers;
 pub mod inbox;
 pub mod nkey;
+pub mod peer;
 pub mod proto;
 pub mod retry;
 pub mod server;
@@ -26,6 +27,11 @@ pub use headers::{
 };
 pub use inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
 pub use nkey::{NKeyError, NKeySeed, UserPublicKey, generate_nonce, generate_token};
+pub use peer::{
+    CatchUpFuture, DisconnectReason, HandshakeError, HandshakeReject, NodeSigner, PeerAcceptor,
+    PeerCatchUp, PeerConfig, PeerEvent, PeerHandle, PeerLimits, PeerReceivers, PeerSendError,
+    PeerTransportRunner, peer_endpoint_url, peer_transport, verify_node_signature,
+};
 pub use proto::{
     ClientOp, ClientParser, ConnectInfo, EdgeLimits, ProtoError, ServerOp, ServerParser,
     WireServerInfo,

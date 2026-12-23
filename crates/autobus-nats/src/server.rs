@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use autobus_core::id::{ClientKey, Permissions};
 use autobus_core::ingress::{Backend, InvalidPublish, Publish, ReadError};
+use autobus_core::peer::FRAME_BYTES;
 use autobus_core::queue::{QueueName, QueueNameError};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -43,6 +44,7 @@ use crate::headers::{
 };
 use crate::inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
 use crate::nkey::{UserPublicKey, generate_nonce};
+use crate::peer::PeerAcceptor;
 use crate::proto::{
     ClientOp, ClientParser, ERR_AUTHORIZATION, ERR_AUTHORIZATION_TIMEOUT, ERR_INVALID_SUBJECT,
     ERR_MAX_CONTROL_LINE, ERR_PARSER, ERR_SLOW_CONSUMER, ERR_STALE_CONNECTION, EdgeLimits,
@@ -74,6 +76,9 @@ pub struct ServerConfig {
     /// Optional predicate for `/_autobus/health`. When `None`, health returns
     /// HTTP 200 while the server is running.
     pub health_check: Option<HealthCheck>,
+    /// Optional peer acceptor enabling `/_autobus/peer` WebSocket upgrades on
+    /// the shared listener with an independent connection limit.
+    pub peer: Option<PeerAcceptor>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +93,9 @@ struct SharedState<B: Backend> {
     backend: Arc<B>,
     limits: EdgeLimits,
     health_check: Option<HealthCheck>,
+    peer: Option<PeerAcceptor>,
+    client_limit: Arc<Semaphore>,
+    peer_limit: Option<Arc<Semaphore>>,
     control_tx: broadcast::Sender<ControlEvent>,
     shutting_down: AtomicBool,
     connect_urls_override: Mutex<Option<Vec<String>>>,
@@ -216,10 +224,19 @@ impl<B: Backend> Server<B> {
         let (control_tx, _) = broadcast::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let client_limit = Arc::new(Semaphore::new(config.limits.max_connections.max(1)));
+        let peer_limit = config
+            .peer
+            .as_ref()
+            .map(|p| Arc::new(Semaphore::new(p.max_peer_connections().max(1))));
+
         let shared = Arc::new(SharedState {
             backend,
             limits: config.limits,
             health_check: config.health_check,
+            peer: config.peer,
+            client_limit,
+            peer_limit,
             control_tx: control_tx.clone(),
             shutting_down: AtomicBool::new(false),
             connect_urls_override: Mutex::new(None),
@@ -261,7 +278,18 @@ impl<B: Backend> Server<B> {
     /// and aborts any stragglers so shutdown always returns within a bound.
     pub async fn run(mut self) -> io::Result<()> {
         let mut http_tasks = JoinSet::new();
-        let conn_limit = Arc::new(Semaphore::new(self.shared.limits.max_connections.max(1)));
+        let peer_cap = self
+            .shared
+            .peer
+            .as_ref()
+            .map_or(0, |p| p.max_peer_connections().max(1));
+        let accept_cap = self
+            .shared
+            .limits
+            .max_connections
+            .max(1)
+            .saturating_add(peer_cap);
+        let conn_limit = Arc::new(Semaphore::new(accept_cap));
 
         loop {
             tokio::select! {
@@ -416,6 +444,11 @@ async fn handle_http<B: Backend>(
             b"not ready\n",
         ));
     }
+    if path == "/_autobus/peer"
+        && let Some(ref peer_acceptor) = shared.peer
+    {
+        return handle_peer_upgrade(req, &shared, peer_acceptor, &permit_slot);
+    }
     if path == "/_autobus" || path.starts_with("/_autobus/") {
         return Ok(plain_response(StatusCode::NOT_FOUND, b"not found\n"));
     }
@@ -430,8 +463,121 @@ async fn handle_http<B: Backend>(
         ));
     }
 
-    if req.method() != Method::GET {
+    let accept_val = match validate_ws_upgrade(&req) {
+        Ok(val) => val,
+        Err(resp) => return Ok(resp),
+    };
+
+    let Ok(client_permit) = Arc::clone(&shared.client_limit).try_acquire_owned() else {
         return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"client connection limit reached\n",
+        ));
+    };
+    // Release the temporary HTTP accept permit now that the connection is
+    // accounted under the client WebSocket limit.
+    let _ = permit_slot.lock().expect("permit lock poisoned").take();
+
+    let on_upgrade = hyper::upgrade::on(req);
+    let task_shared = Arc::clone(&shared);
+    let max_payload = shared.backend.server_info().max_payload;
+    let max_ws_msg = (max_payload as usize)
+        .saturating_add(shared.limits.max_control_line)
+        .saturating_add(WS_MESSAGE_HEADROOM);
+    let handle = tokio::spawn(async move {
+        let _permit = client_permit;
+        let Ok(upgraded) = tokio::time::timeout(task_shared.limits.auth_timeout, on_upgrade).await
+        else {
+            return;
+        };
+        let Ok(upgraded) = upgraded else {
+            return;
+        };
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(max_ws_msg);
+        ws_cfg.max_frame_size = Some(max_ws_msg);
+        let ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg))
+                .await;
+        run_ws_connection(ws, task_shared, control_rx).await;
+    });
+    shared.register_ws_task(handle);
+
+    let resp = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(UPGRADE, "websocket")
+        .header(CONNECTION, "Upgrade")
+        .header(SEC_WEBSOCKET_ACCEPT, accept_val)
+        .body(BytesBody::empty())
+        .expect("101 response headers are valid");
+    Ok(resp)
+}
+
+fn handle_peer_upgrade<B: Backend>(
+    req: Request<Incoming>,
+    shared: &Arc<SharedState<B>>,
+    peer_acceptor: &PeerAcceptor,
+    permit_slot: &Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+) -> Result<Response<BytesBody>, Infallible> {
+    // Peer traffic stays reachable whenever the daemon is healthy (including
+    // startup before Boot, quorum isolation, draining, and shutdown seal grace).
+    if !shared.is_healthy() || peer_acceptor.is_shutting_down() {
+        return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"unhealthy\n",
+        ));
+    }
+
+    let accept_val = match validate_ws_upgrade(&req) {
+        Ok(val) => val,
+        Err(resp) => return Ok(resp),
+    };
+
+    let Some(ref peer_limit) = shared.peer_limit else {
+        return Ok(plain_response(StatusCode::NOT_FOUND, b"not found\n"));
+    };
+    let Ok(peer_permit) = Arc::clone(peer_limit).try_acquire_owned() else {
+        return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"peer connection limit reached\n",
+        ));
+    };
+    let _ = permit_slot.lock().expect("permit lock poisoned").take();
+
+    let on_upgrade = hyper::upgrade::on(req);
+    let acceptor = peer_acceptor.clone();
+    let upgrade_timeout = shared.limits.auth_timeout;
+    let handle = tokio::spawn(async move {
+        let _permit = peer_permit;
+        let Ok(upgraded) = tokio::time::timeout(upgrade_timeout, on_upgrade).await else {
+            return;
+        };
+        let Ok(upgraded) = upgraded else {
+            return;
+        };
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(FRAME_BYTES);
+        ws_cfg.max_frame_size = Some(FRAME_BYTES);
+        let ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg))
+                .await;
+        acceptor.accept_ws(ws).await;
+    });
+    shared.register_ws_task(handle);
+
+    let resp = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(UPGRADE, "websocket")
+        .header(CONNECTION, "Upgrade")
+        .header(SEC_WEBSOCKET_ACCEPT, accept_val)
+        .body(BytesBody::empty())
+        .expect("101 response headers are valid");
+    Ok(resp)
+}
+
+fn validate_ws_upgrade(req: &Request<Incoming>) -> Result<HeaderValue, Response<BytesBody>> {
+    if req.method() != Method::GET {
+        return Err(plain_response(
             StatusCode::METHOD_NOT_ALLOWED,
             b"method not allowed\n",
         ));
@@ -461,61 +607,22 @@ async fn handle_http<B: Backend>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
     else {
-        return Ok(plain_response(
+        return Err(plain_response(
             StatusCode::UPGRADE_REQUIRED,
             b"websocket upgrade required\n",
         ));
     };
 
     if !upgrade_ok || !conn_ok || !version_ok {
-        return Ok(plain_response(
+        return Err(plain_response(
             StatusCode::UPGRADE_REQUIRED,
             b"websocket upgrade required\n",
         ));
     }
 
     let accept = derive_accept_key(ws_key.as_bytes());
-    let Ok(accept_val) = HeaderValue::from_str(&accept) else {
-        return Ok(plain_response(
-            StatusCode::BAD_REQUEST,
-            b"bad websocket key\n",
-        ));
-    };
-
-    let permit = permit_slot.lock().expect("permit lock poisoned").take();
-    let on_upgrade = hyper::upgrade::on(req);
-    let task_shared = Arc::clone(&shared);
-    let max_payload = shared.backend.server_info().max_payload;
-    let max_ws_msg = (max_payload as usize)
-        .saturating_add(shared.limits.max_control_line)
-        .saturating_add(WS_MESSAGE_HEADROOM);
-    let handle = tokio::spawn(async move {
-        let _permit = permit;
-        let Ok(upgraded) = tokio::time::timeout(task_shared.limits.auth_timeout, on_upgrade).await
-        else {
-            return;
-        };
-        let Ok(upgraded) = upgraded else {
-            return;
-        };
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(max_ws_msg);
-        ws_cfg.max_frame_size = Some(max_ws_msg);
-        let ws =
-            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg))
-                .await;
-        run_ws_connection(ws, task_shared, control_rx).await;
-    });
-    shared.register_ws_task(handle);
-
-    let resp = Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header(UPGRADE, "websocket")
-        .header(CONNECTION, "Upgrade")
-        .header(SEC_WEBSOCKET_ACCEPT, accept_val)
-        .body(BytesBody::empty())
-        .expect("101 response headers are valid");
-    Ok(resp)
+    HeaderValue::from_str(&accept)
+        .map_err(|_| plain_response(StatusCode::BAD_REQUEST, b"bad websocket key\n"))
 }
 
 enum OutboundFrame {
