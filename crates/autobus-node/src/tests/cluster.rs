@@ -776,6 +776,40 @@ fn the_late_end_of_an_old_connection_does_not_touch_a_new_one() {
 }
 
 #[test]
+fn a_publish_that_waited_out_its_time_unsent_never_leaves() {
+    let mut cluster = Cluster::new();
+    let (_, ingress, _) = others(&cluster, "orders");
+    let token = cluster.submit(ingress, "orders", Some("m"));
+    // Nobody takes what the node has to send, for longer than it waits
+    // for an outcome.
+    cluster.clock.0.0.set(cluster.clock.0.0.get() + 5_001);
+    cluster.core(ingress).poll();
+    // The publish never left, so its client may simply retry.
+    assert_eq!(
+        cluster.acked(ingress, token),
+        Some(Err(PublishError::ShardUnavailable))
+    );
+    // And it does not leave now, behind the back of the client that was
+    // just told so.
+    let late = cluster.core(ingress).take_outbound();
+    assert!(
+        !late.iter().any(|outbound| matches!(
+            outbound,
+            Outbound::To {
+                message: PeerMessage::Forward(_),
+                ..
+            }
+        )),
+        "{late:?}"
+    );
+    cluster.settle();
+    assert_eq!(
+        cluster.publish(ingress, "orders", Some("m")),
+        Ok((1, 1, false))
+    );
+}
+
+#[test]
 fn a_node_that_halts_says_nothing_more_to_the_others() {
     let mut cluster = Cluster::new();
     let (sequencer, member, _) = others(&cluster, "orders");

@@ -575,11 +575,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // A durability report travels on a link its sender
                 // dialed. Everything else answers a request of this
                 // node, on the link this node dialed for it.
-                let report = matches!(reply, Reply::Durable { .. });
-                let placed = if report {
-                    !origin.dialed && origin.class == LinkClass::Data
-                } else {
-                    origin.dialed
+                // Each on the class of link its request went out on.
+                let placed = match &reply {
+                    Reply::Durable { .. } => !origin.dialed && origin.class == LinkClass::Data,
+                    Reply::Store { .. } => origin.dialed && origin.class == LinkClass::Data,
+                    Reply::Range(answer) if answer.call.id & REPLICA_CALLS != 0 => {
+                        origin.dialed && origin.class == LinkClass::Bulk
+                    }
+                    _ => origin.dialed && origin.class == LinkClass::Control,
                 };
                 if !placed || !speaks_for(sender, &reply) {
                     return;
@@ -1454,9 +1457,28 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|(id, _)| *id)
             .collect();
         for id in overdue {
-            if let Some(forward) = self.forwards.remove(&id) {
-                self.ack(forward.token, Err(PublishError::UnknownOutcome));
-            }
+            let Some(forward) = self.forwards.remove(&id) else {
+                continue;
+            };
+            let outcome = match forward.link {
+                // It left, and may have been appended.
+                Some(_) => PublishError::UnknownOutcome,
+                // It never left, and now it never will: its message is
+                // taken back before anybody sends it.
+                None => {
+                    self.outbound.retain(|outbound| {
+                        !matches!(
+                            outbound,
+                            Outbound::To {
+                                message: PeerMessage::Forward(Forward { id: queued, .. }),
+                                ..
+                            } if *queued == id
+                        )
+                    });
+                    PublishError::ShardUnavailable
+                }
+            };
+            self.ack(forward.token, Err(outcome));
         }
         if self.catch_up_at.is_some_and(|at| now >= at) {
             self.catch_up_at = None;
