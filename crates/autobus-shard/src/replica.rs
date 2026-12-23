@@ -83,9 +83,12 @@ impl Replica {
         match request {
             Request::Store(request) => self.on_store(store, now, from, request, out),
             Request::Commit(Commit { member, committed }) => {
-                // A commit for a member this boot does not hold is stale
+                // Only the sequencer of the epoch speaks for its commit. A
+                // commit for a member this boot does not hold is stale
                 // news, and the store refuses it by itself.
-                let _ = store.submit(StoreOp::Commit { member, committed }, now);
+                if from == member.sequencer.node {
+                    let _ = store.submit(StoreOp::Commit { member, committed }, now);
+                }
             }
             Request::Seal(request) => self.on_seal(store, now, from, request, out),
             Request::Stop(_) => {}
@@ -125,7 +128,7 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         let member = request.member;
-        let answer = match self.check_store(&request) {
+        let answer = match self.check_store(from, &request) {
             Err(answer) => {
                 if matches!(answer, StoreAnswer::Lag(Lag::Behind { .. })) {
                     out.push(Output::CatchUp {
@@ -157,8 +160,13 @@ impl Replica {
 
     // Everything the registry decides about a store. The store checks the
     // rest: its own fence, contiguity, conflicts and capacity.
-    fn check_store(&self, request: &Store) -> Result<(), StoreAnswer> {
+    fn check_store(&self, from: NodeId, request: &Store) -> Result<(), StoreAnswer> {
         let member = request.member;
+        // A store comes from the node that sequences the epoch, over the
+        // link that authenticated it.
+        if from != member.sequencer.node {
+            return Err(StoreAnswer::Refused(Refusal::Stale));
+        }
         if self.view.applied < request.required_slot {
             return Err(StoreAnswer::Lag(Lag::Behind {
                 applied: self.view.applied,
@@ -187,6 +195,16 @@ impl Replica {
             .take_while(|other| other.key != member.key)
             .any(|other| !matches!(other.phase, Phase::Decided | Phase::Recovered));
         if open_predecessor {
+            return Err(StoreAnswer::Refused(Refusal::Invalid));
+        }
+        // The slot recorded with the open marker is what a restart must
+        // apply before it serves. A request that names less than the gate
+        // of its own epoch would record too little.
+        let gate = shard
+            .store_gate
+            .filter(|_| shard.current == Some(member.key))
+            .map_or(epoch.created, |gate| gate.max(epoch.created));
+        if request.required_slot < gate {
             return Err(StoreAnswer::Refused(Refusal::Invalid));
         }
         Ok(())
@@ -925,5 +943,38 @@ mod tests {
         replica.on_request(&mut store, MonoTime::ZERO, COORDINATOR, request, &mut out);
         assert!(out.is_empty());
         assert_eq!(store.pending(), 0);
+    }
+
+    #[test]
+    fn a_store_must_come_from_the_sequencer_and_name_at_least_the_gate() {
+        let (mut replica, mut store) = booted(6, open_epoch(8));
+        let mut out = Vec::new();
+        // Another node sends a store that names the right member.
+        replica.on_request(
+            &mut store,
+            MonoTime::ZERO,
+            NodeId(7),
+            store_request(1, 8, 1..=1),
+            &mut out,
+        );
+        assert_eq!(answers(&out), [StoreAnswer::Refused(Refusal::Stale)]);
+        // So with a commit: it is not passed on.
+        let commit = Request::Commit(Commit {
+            member: member(1, 6),
+            committed: offset(1),
+        });
+        replica.on_request(&mut store, MonoTime::ZERO, NodeId(7), commit, &mut out);
+        // The sequencer names a slot below the one that created the epoch.
+        out.clear();
+        replica.on_request(
+            &mut store,
+            MonoTime::ZERO,
+            NodeId(SEQUENCER),
+            store_request(1, 7, 1..=1),
+            &mut out,
+        );
+        assert_eq!(answers(&out), [StoreAnswer::Refused(Refusal::Invalid)]);
+        assert_eq!(store.pending(), 0, "nothing reached the store");
+        assert_eq!(store.marker(key(0, 1)), Marker::Empty);
     }
 }
