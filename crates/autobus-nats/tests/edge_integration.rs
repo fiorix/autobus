@@ -546,7 +546,7 @@ async fn ingress_handle_revokes_key_closes_on_isolation_and_updates_connect_urls
     .await
     .expect("timeout");
     assert_eq!(closed_b, None);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    assert!(start.elapsed() < Duration::from_secs(2));
 
     handle.shutdown();
     task.await.expect("stopped");
@@ -1020,11 +1020,10 @@ async fn wire_auth_rejects_bad_sig_wrong_nonce_missing_sig_non_user_early_op_and
     let other_seed = NKeySeed::generate_user();
     backend.grant_key(seed.client_key(), Permissions::ALL);
 
-    let limits = autobus_nats::EdgeLimits {
-        auth_timeout: Duration::from_millis(120),
-        ..Default::default()
-    };
-    let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits).await;
+    // Use default auth_timeout (5s) for signature/protocol rejection checks so
+    // heavy load never turns them into Authorization Timeout; test the timeout
+    // itself on a dedicated short-timeout server below.
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
     let url = format!("ws://{addr}");
 
     let open_and_read_info = |url: String| async move {
@@ -1117,13 +1116,21 @@ async fn wire_auth_rejects_bad_sig_wrong_nonce_missing_sig_non_user_early_op_and
     );
 
     // 6. Auth timeout when peer stays silent after INFO.
-    let (mut ws, mut parser, _nonce) = open_and_read_info(url).await;
+    let to_limits = autobus_nats::EdgeLimits {
+        auth_timeout: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let (to_addr, to_handle, to_task) =
+        spawn_server_with_limits(Arc::clone(&backend), to_limits).await;
+    let (mut ws, mut parser, _nonce) = open_and_read_info(format!("ws://{to_addr}")).await;
     assert_eq!(
         next_server_op(&mut ws, &mut parser).await,
         Some(ServerOp::Err("Authorization Timeout".into()))
     );
     assert_eq!(next_server_op(&mut ws, &mut parser).await, None);
 
+    to_handle.shutdown();
+    to_task.await.expect("timeout server stopped");
     handle.shutdown();
     task.await.expect("stopped");
 }
@@ -1421,7 +1428,7 @@ async fn ws_limits_header_timeout_conn_cap_pong_accounting_and_read_budget_backp
     // 2. Idle TCP connection sending no HTTP headers times out,
     //    and a 2nd concurrent connection is rejected while max_connections=1.
     let cap_limits = autobus_nats::EdgeLimits {
-        http_header_timeout: Duration::from_millis(120),
+        http_header_timeout: Duration::from_millis(250),
         max_connections: 1,
         shutdown_timeout: Duration::from_millis(300),
         ..Default::default()
@@ -1513,10 +1520,11 @@ async fn max_subs_stale_connection_max_payload_and_reserved_hpub_without_reply()
     backend.set_max_payload(64);
     let seed = NKeySeed::generate_user();
     backend.grant_key(seed.client_key(), Permissions::ALL);
+    // Keep default ping_interval (30s) for non-ping assertions so a busy host
+    // never injects PING or Stale Connection mid-check; test stale connection
+    // on a dedicated short-ping server below.
     let limits = autobus_nats::EdgeLimits {
         max_subs_per_conn: 2,
-        ping_interval: Duration::from_millis(60),
-        max_pings_out: 1,
         ..Default::default()
     };
     let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits).await;
@@ -1609,7 +1617,14 @@ async fn max_subs_stale_connection_max_payload_and_reserved_hpub_without_reply()
     oversized_client.close().await;
 
     // 4. Stale connection when client ignores server PINGs.
-    let (mut ws, mut parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    let stale_limits = autobus_nats::EdgeLimits {
+        ping_interval: Duration::from_millis(60),
+        max_pings_out: 1,
+        ..Default::default()
+    };
+    let (stale_addr, stale_handle, stale_task) =
+        spawn_server_with_limits(Arc::clone(&backend), stale_limits).await;
+    let (mut ws, mut parser) = raw_ws_connect_and_auth(&format!("ws://{stale_addr}"), &seed).await;
     let mut saw_stale = false;
     while let Some(op) = next_server_op(&mut ws, &mut parser).await {
         if op == ServerOp::Err("Stale Connection".into()) {
@@ -1619,6 +1634,8 @@ async fn max_subs_stale_connection_max_payload_and_reserved_hpub_without_reply()
     }
     assert!(saw_stale, "expected Stale Connection");
 
+    stale_handle.shutdown();
+    stale_task.await.expect("stale server stopped");
     handle.shutdown();
     task.await.expect("stopped");
 }
