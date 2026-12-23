@@ -300,6 +300,20 @@ pub enum RangeError {
     },
     /// The device failed.
     Io,
+    /// The node is already making a copy for this epoch, so this copy
+    /// was not started. Ask again for the same source after a pause: a
+    /// source that was never tried is no reason to try another. The node
+    /// may keep a few other sources it was asked for and turn to them
+    /// when the running copy fails, and it promises none of that to the
+    /// asker. A copy that was started and ran out of time is
+    /// [`Busy`](Self::Busy), and so is a node short of room for any
+    /// copy.
+    RepairBusy,
+    /// The node worked on the call for as long as the call allowed, and
+    /// the time ran out before the work was done. Nothing was found
+    /// wrong as far as it got. A call that allows longer gets further;
+    /// one that allows the same may end the same way, for ever.
+    OutOfTime,
 }
 
 codec_enum!(RangeError {
@@ -314,6 +328,8 @@ codec_enum!(RangeError {
     8 => Corrupt(range),
     9 => TooLarge { required },
     10 => Io,
+    11 => RepairBusy,
+    12 => OutOfTime,
 });
 
 /// What a holder did for a [`RangeCall`].
@@ -719,6 +735,19 @@ pub enum JoinRefusal {
     /// The key belongs to a node that has booted before. Such a node has
     /// its registry already and does not join again.
     Joined,
+    /// The key is pinned to a node that was admitted under another
+    /// address, zone or set of roles than this request names. The
+    /// registry keeps what it admitted, and the other nodes dial that
+    /// address. The node joins again as it was admitted, or an admin
+    /// changes the node first.
+    Pinned {
+        /// The URL the node was admitted under.
+        url: String,
+        /// Its zone.
+        zone: Option<String>,
+        /// Its roles.
+        roles: Roles,
+    },
 }
 
 codec_enum!(JoinRefusal {
@@ -728,6 +757,7 @@ codec_enum!(JoinRefusal {
     3 => Blocked,
     4 => Retry,
     5 => Joined,
+    6 => Pinned { url, zone, roles },
 });
 
 #[cfg(test)]
@@ -908,6 +938,8 @@ mod tests {
             RangeError::Corrupt(range),
             RangeError::TooLarge { required: 1 << 20 },
             RangeError::Io,
+            RangeError::RepairBusy,
+            RangeError::OutOfTime,
         ];
         for (tag, reason) in reasons.into_iter().enumerate() {
             assert_eq!(usize::from(reason.to_bytes()[0]), tag);
@@ -1035,6 +1067,11 @@ mod tests {
             JoinAnswer::Refused(JoinRefusal::Blocked),
             JoinAnswer::Refused(JoinRefusal::Retry),
             JoinAnswer::Refused(JoinRefusal::Joined),
+            JoinAnswer::Refused(JoinRefusal::Pinned {
+                url: "wss://n2.example.com".to_owned(),
+                zone: Some("b".to_owned()),
+                roles: Roles::STORAGE,
+            }),
         ];
         for answer in answers {
             assert_eq!(JoinAnswer::from_slice(&answer.to_bytes()), Ok(answer));

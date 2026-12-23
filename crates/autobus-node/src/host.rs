@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use autobus_core::id::{ClientKey, NodeId, Permissions, Slot};
+use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions, Slot};
 use autobus_core::ingress::{
     AdminError, Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch,
     ReadError, ReadRequest, ServerInfo,
@@ -35,9 +35,9 @@ use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{JoinRequest, RegistryMessage};
 
-use crate::core::{Answer, Clock, Core, Outbound, Probe, Status};
+use crate::core::{Answer, Clock, Core, Outbound, Probe};
 
 /// The longest the loop sleeps. The store's own timers, such as its flush
 /// interval, run on calls from the loop.
@@ -138,14 +138,30 @@ impl Handle {
             .clone()
     }
 
-    /// Proposes one command of this node's own, such as the admission of
-    /// a node that joins through it, and waits for what the registry
-    /// made of it.
-    pub fn propose(
+    /// Proposes the admission of a node that joins through this one,
+    /// under the key its link proved, and waits for what the registry
+    /// made of it. The caller has checked the token's secret, whose hash
+    /// is `secret_sha256`, and reached the node at the address it asks
+    /// to be known by.
+    pub fn admit(
         &self,
-        command: Command,
+        key: NodeKey,
+        request: JoinRequest,
+        secret_sha256: [u8; 32],
+        weight: u32,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send + use<> {
-        self.ask(None, command)
+        self.ask(
+            None,
+            Command::Admit {
+                token: request.token,
+                secret_sha256,
+                key,
+                url: request.url,
+                zone: request.zone,
+                roles: request.roles,
+                weight,
+            },
+        )
     }
 
     fn ask(
@@ -524,7 +540,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 }
             }
             self.publish_state();
-            if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+            if self.core.status().is_over() {
                 return self.core;
             }
             let now = self.clock.now();
@@ -597,14 +613,15 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                             // assigned. Once assigned it runs to its end.
                             let waited = self.clock.now().saturating_since(arrived);
                             let budget = self.core.admission_budget();
-                            if waited > budget {
+                            // What the queue did not use up is what the
+                            // publish has left, here or at the node it
+                            // is handed to, in whole milliseconds. With
+                            // none left it is refused, on either path.
+                            let left = budget.saturating_sub(waited);
+                            let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                            if left_ms == 0 {
                                 let _ = reply.send(Err(PublishError::CapacityExhausted));
                             } else {
-                                // What the queue did not use up is what
-                                // the publish has left, here or at the
-                                // node it is handed to.
-                                let left = budget.saturating_sub(waited);
-                                let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                                 next_id += 1;
                                 publishes.insert(next_id, reply);
                                 self.core.publish_within(next_id, publish, left_ms);
@@ -659,7 +676,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 return;
             }
             for outbound in batch {
-                if matches!(self.core.status(), Status::Stopped | Status::Halted(_)) {
+                if self.core.status().is_over() {
                     return;
                 }
                 match &outbound {

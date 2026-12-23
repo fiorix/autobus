@@ -84,9 +84,17 @@ const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
 /// a single message ID still comes back in bounded pieces.
 const ID_SCAN_SPAN: u64 = 65_536;
 
-/// The most pages one scan takes in a row when the store has them at
-/// hand. Then everything else the node has to do gets its turn.
+/// The most pages the scans take between two calls of the host when the
+/// store has them at hand. Then everything else the node has to do gets
+/// its turn.
 const ID_SCAN_PAGES: u32 = 16;
+
+// A wait in whole milliseconds, rounded up. Time for admission is spent
+// by the millisecond: what two nodes each round down could pass a
+// publish whose time is gone.
+fn charged_ms(waited: Duration) -> u64 {
+    u64::try_from(waited.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
 
 // The message IDs of earlier epochs, being read from this node's own
 // store for a sequencer that started without them. With them it knows
@@ -172,6 +180,11 @@ const STORE_FAIL_GRACE: Duration = Duration::from_secs(5);
 /// Identifies one read to its caller.
 pub type ReadId = u64;
 
+/// How often a node proves anew that it is in contact with a majority of
+/// the registry's voters. Each proof holds for the node timeout, so a few
+/// may be lost before clients are turned away.
+const FRESHNESS_EVERY: Duration = Duration::from_secs(1);
+
 /// Identifies one question to the registry to its caller.
 pub type AskId = u64;
 
@@ -215,10 +228,23 @@ pub enum Status {
     Stopping,
     /// The store is closed. Nothing further happens.
     Stopped,
+    /// A stop was asked for while nobody could say what had become of
+    /// the node's boot, and the wait for an answer ran out. The node
+    /// never served. Its boot may be on record with no stop after it,
+    /// which the next start of the node replaces. Nothing further
+    /// happens.
+    BootUnresolved,
     /// The node stopped for good and says why. Nothing further happens:
     /// publishes that were in flight get no outcome from the core, and
     /// their callers must count them as unknown.
     Halted(HaltReason),
+}
+
+impl Status {
+    /// Whether nothing further happens.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Stopped | Self::BootUnresolved | Self::Halted(_))
+    }
 }
 
 // The machines of one boot.
@@ -265,6 +291,12 @@ pub struct Core<S, R, C> {
     clock: C,
     view: Arc<RegistryView>,
     status: Status,
+    // The barrier asked for before the boot is requested. The boot names
+    // the node's boot before it, and that has to come from a view that
+    // is proved current: a node that was cut off before it learned of
+    // its own last boot would otherwise name an older one and be turned
+    // away as stale.
+    boot_barrier: Option<RequestId>,
     // The boot as it was first requested. A retry repeats it exactly, so
     // the registry answers one that already applied with the same result.
     boot_command: Option<Command>,
@@ -272,6 +304,8 @@ pub struct Core<S, R, C> {
     boot_retry_at: Option<MonoTime>,
     // A boot request ended without an answer: it may have applied.
     boot_ambiguous: bool,
+    // A stop is waiting for the boot to resolve, until this time.
+    boot_stop_at: Option<MonoTime>,
     opening: Option<(Ticket, Incarnation)>,
     process: Option<Process>,
     work: VecDeque<Work>,
@@ -290,11 +324,23 @@ pub struct Core<S, R, C> {
     // The history each scan that came to nothing was planned from. The
     // same history is not read again: it would end the same way.
     id_scans_failed: BTreeMap<EpochKey, Vec<(EpochKey, Slot, u32)>>,
+    // How many pages the scans may still take at once before the host
+    // calls again.
+    id_pages_left: u32,
     // The highest registry slot a peer named that this node has not
     // applied, the barrier asked for it, and when to ask again.
     catch_up_to: Slot,
     catching_up: Option<RequestId>,
     catch_up_at: Option<MonoTime>,
+    // Until when this node is known to have been in contact with a
+    // majority of the registry's voters: the start of the last barrier
+    // that was proved, plus the node timeout. Past it the node admits no
+    // client: it may be cut off, and what it would tell them old.
+    fresh_until: Option<MonoTime>,
+    // The barrier that is out for the next proof, and when the one after
+    // is asked for.
+    freshness: Option<RequestId>,
+    freshness_at: MonoTime,
     // Questions that wait for proof that the view is current: those the
     // barrier in flight covers, and those put after it was asked for. A
     // barrier proves nothing about what was decided after it began, so
@@ -332,9 +378,13 @@ pub struct Core<S, R, C> {
 }
 
 impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
-    /// Starts a node on an opened store and registry handle by requesting
-    /// its boot. Nothing is served until the registry applies it.
-    pub fn new(config: Config, store: S, mut registry: R, clock: C) -> Self {
+    /// Makes a node on an opened store and registry handle. Nothing is
+    /// asked of the registry here: the first [`poll`](Self::poll) asks
+    /// for a barrier, and the boot is requested from the view that
+    /// barrier proves. Whoever starts a node can so bind its listener
+    /// first and give up without a boot on record. Nothing is served
+    /// until the registry applies the boot.
+    pub fn new(config: Config, store: S, registry: R, clock: C) -> Self {
         let now = clock.now();
         let view = registry.view();
         let startup = store.startup();
@@ -346,18 +396,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .filter(|survivor| !survivor.clean)
             .map(|survivor| (survivor.key, survivor.saved_commit.min(survivor.durable)))
             .collect();
-        let expected_prev = view.nodes.get(&config.node).and_then(|node| node.boot);
-        let boot_command = view.active_generation().map(|generation| Command::Boot {
-            generation,
-            node: config.node,
-            expected_prev,
-            nonce: config.nonce,
-            binary_version: config.binary_version.clone(),
-            max_cluster_version: config.max_cluster_version,
-        });
-        let boot_request = boot_command
-            .clone()
-            .map(|command| registry.submit(vec![command]));
         let ticks = TickTimer::new(now, &view);
         Self {
             config,
@@ -366,10 +404,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             clock,
             view,
             status: Status::Booting,
-            boot_command,
-            boot_request,
-            boot_retry_at: None,
+            boot_barrier: None,
+            boot_command: None,
+            boot_request: None,
+            // Due at once: the first call asks for the barrier.
+            boot_retry_at: Some(now),
             boot_ambiguous: false,
+            boot_stop_at: None,
             opening: None,
             process: None,
             work: VecDeque::new(),
@@ -380,9 +421,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             taken_seq: 0,
             id_scans: BTreeMap::new(),
             id_scans_failed: BTreeMap::new(),
+            id_pages_left: ID_SCAN_PAGES,
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
+            fresh_until: None,
+            freshness: None,
+            freshness_at: now,
             fresh: None,
             fresh_next: Vec::new(),
             proposed: BTreeMap::new(),
@@ -418,7 +463,22 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.status == Status::Running && !self.full
+        // By the last reading of the clock, which every call of the host
+        // refreshes: a look at readiness does not read it again.
+        self.status == Status::Running && !self.full && self.in_contact(self.now)
+    }
+
+    // Notes a proof of contact that was asked for at `started`.
+    fn in_contact_since(&mut self, started: MonoTime) {
+        let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
+        let until = started + timeout;
+        self.fresh_until = Some(self.fresh_until.map_or(until, |known| known.max(until)));
+    }
+
+    // Whether the last proof of contact with a majority of the voters
+    // still holds at `now`.
+    fn in_contact(&self, now: MonoTime) -> bool {
+        self.fresh_until.is_some_and(|until| now < until)
     }
 
     /// The latest applied registry state.
@@ -455,6 +515,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// what is due.
     pub fn poll(&mut self) {
         self.tick();
+        self.id_pages_left = ID_SCAN_PAGES;
         self.settle();
         self.timers();
         self.settle();
@@ -495,9 +556,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .chain([
                 tick,
                 self.boot_retry_at,
+                self.boot_stop_at,
                 grace,
                 self.failing,
                 self.catch_up_at,
+                // The next proof of contact, and the end of the last: a
+                // host that reads readiness has to look again then.
+                (self.status == Status::Running && self.freshness.is_none())
+                    .then_some(self.freshness_at),
+                self.fresh_until.filter(|_| self.status == Status::Running),
             ])
             .flatten()
             .min()
@@ -525,6 +592,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // think the other sequences would send it round for ever.
     fn admit(&mut self, token: Token, publish: Publish, forward: Option<u64>) {
         if self.status != Status::Running {
+            self.ack(token, Err(PublishError::ShardUnavailable));
+            return;
+        }
+        // A publish a client brought to this node is turned away while
+        // the node cannot prove it is in contact with the cluster. One
+        // that another node took and handed over was admitted there.
+        if forward.is_some() && !self.in_contact(self.now) {
             self.ack(token, Err(PublishError::ShardUnavailable));
             return;
         }
@@ -731,7 +805,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.taken_seq += 1;
                 let token = TAKEN | self.taken_seq;
                 self.taken.insert(token, (origin, forward.id));
-                let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+                let waited_ms = charged_ms(waited);
                 if forward.budget_ms <= waited_ms || self.taken.len() > MAX_FORWARDS {
                     // Its time for admission is used up, or too many wait
                     // here already. No position is assigned.
@@ -769,6 +843,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             && let Some(forward) = self.forwards.get_mut(id)
         {
             forward.link = Some(origin.link);
+        }
+        // An answer to what this node asks to close an epoch comes back
+        // on the connection the call left on. The coordinator notes
+        // which, so that it knows when none can come any more.
+        if let Outbound::To {
+            message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
+            ..
+        } = message
+            && let Some(process) = &mut self.process
+        {
+            process.coordinator.on_sent(request, origin.link);
         }
     }
 
@@ -816,6 +901,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A publish taken over that link has nobody waiting any more. It
         // runs to its end here all the same.
         self.taken.retain(|_, (from, _)| from.link != origin.link);
+        // What this node asked over that connection to close an epoch
+        // is answered there or not at all, so not any more. The
+        // coordinator asks again soon instead of waiting out the time it
+        // had given.
+        if let Some(process) = &mut self.process {
+            process.coordinator.on_link_down(self.now, origin.link);
+        }
     }
 
     /// The transport could not take `message`: its queue was full, or the
@@ -855,14 +947,27 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     sequencer.on_unsent(now, &request);
                 }
             }
+            // A verification or a copy that did not leave told its
+            // holder nothing either, and the holder may need minutes for
+            // one that does: the coordinator is told, so that it does
+            // not wait that long for an answer that cannot come.
+            Outbound::To {
+                message: PeerMessage::Request(request @ (Request::Verify(_) | Request::Repair(_))),
+                ..
+            } => {
+                if let Some(process) = &mut self.process {
+                    process.coordinator.on_unsent(now, &request);
+                }
+            }
             _ => {}
         }
     }
 
     /// What is to be sent to other nodes since the last call, in order.
     /// A publish on its way to another node is charged the time it
-    /// waited here since it was handed over, and one that has none left
-    /// does not leave: nothing was assigned, and its publisher is told.
+    /// waited here since it was handed over, up to this call, and one
+    /// that has none left does not leave: nothing was assigned, and its
+    /// publisher is told. The caller hands the batch on without waiting.
     pub fn take_outbound(&mut self) -> Vec<Outbound> {
         self.tick();
         let now = self.now;
@@ -880,7 +985,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // Its wait already ended. Nobody waits for it.
                 return false;
             };
-            let waited = u64::try_from(now.saturating_since(made).as_millis()).unwrap_or(u64::MAX);
+            let waited = charged_ms(now.saturating_since(made));
             if waited >= forward.budget_ms {
                 late.push(forward.id);
                 return false;
@@ -1064,7 +1169,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// [`take_reads`](Self::take_reads).
     pub fn read(&mut self, id: ReadId, request: ReadRequest) {
         self.tick();
-        if self.status != Status::Running {
+        if self.status != Status::Running || !self.in_contact(self.now) {
             self.finished.push((id, Err(ReadError::Unavailable)));
             return;
         }
@@ -1114,9 +1219,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // refused outright.
                 if self.boot_request.is_none() && self.opening.is_none() && !self.boot_ambiguous {
                     self.status = Status::Stopped;
+                } else {
+                    // A boot that applies is taken back in order. If
+                    // nobody says what became of it, the stop does not
+                    // wait for ever.
+                    let grace = Duration::from_millis(self.config.shutdown_seal_grace_ms);
+                    self.boot_stop_at.get_or_insert(self.now + grace);
                 }
             }
-            Status::Stopping | Status::Stopped | Status::Halted(_) => {}
+            Status::Stopping | Status::Stopped | Status::BootUnresolved | Status::Halted(_) => {}
         }
     }
 
@@ -1150,7 +1261,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     // Whether nothing further happens.
     fn is_over(&self) -> bool {
-        matches!(self.status, Status::Stopped | Status::Halted(_))
+        self.status.is_over()
     }
 
     // Stops for good. What was queued is dropped, so nothing is committed
@@ -1163,6 +1274,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.status = Status::Halted(reason);
         self.boot_request = None;
         self.boot_retry_at = None;
+        self.boot_stop_at = None;
         self.failing = None;
         self.abandon();
     }
@@ -1324,6 +1436,25 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
                 self.show_view();
             }
+            // The view is proved current. The boot is requested from it,
+            // and repeated as it is from here on.
+            RegistryEvent::Barrier {
+                request, started, ..
+            } if Some(request) == self.boot_barrier => {
+                self.boot_barrier = None;
+                // The barrier is also the node's first proof of contact.
+                self.in_contact_since(started);
+                self.request_boot();
+            }
+            // No proof: the barrier is asked for again after a pause. A
+            // stop that comes while only a barrier is out ends the node
+            // at once, so none is waiting here.
+            RegistryEvent::Unknown { request, .. } | RegistryEvent::Refused { request, .. }
+                if Some(request) == self.boot_barrier =>
+            {
+                self.boot_barrier = None;
+                self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            }
             RegistryEvent::Completed {
                 request, outcomes, ..
             } if Some(request) == self.boot_request => {
@@ -1431,6 +1562,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.catching_up = None;
                 self.catch_up_at = Some(self.now + CATCH_UP_PACE);
             }
+            // Contact with a majority is proved as of the moment the
+            // barrier was asked for, not of its answer: an answer that
+            // took long proves little about now.
+            RegistryEvent::Barrier {
+                request, started, ..
+            } if Some(request) == self.freshness => {
+                self.freshness = None;
+                self.in_contact_since(started);
+            }
+            // No proof this time. The next is asked for in its turn.
+            RegistryEvent::Unknown { request, .. } | RegistryEvent::Refused { request, .. }
+                if Some(request) == self.freshness =>
+            {
+                self.freshness = None;
+            }
             RegistryEvent::Barrier { request, .. } if self.covers(request) => {
                 self.fresh_ended(true);
             }
@@ -1480,6 +1626,32 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    // Requests the boot of this process, as the successor of the boot the
+    // current view shows for the node.
+    fn request_boot(&mut self) {
+        let Some(generation) = self.view.active_generation() else {
+            // No generation is active: there is nothing to boot into.
+            // The view is looked at again after a pause.
+            self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            return;
+        };
+        let expected_prev = self
+            .view
+            .nodes
+            .get(&self.config.node)
+            .and_then(|node| node.boot);
+        let command = Command::Boot {
+            generation,
+            node: self.config.node,
+            expected_prev,
+            nonce: self.config.nonce,
+            binary_version: self.config.binary_version.clone(),
+            max_cluster_version: self.config.max_cluster_version,
+        };
+        self.boot_request = Some(self.registry.submit(vec![command.clone()]));
+        self.boot_command = Some(command);
+    }
+
     // A peer named a registry slot this node has not applied. It asks the
     // registry for everything decided so far instead of waiting for its
     // next look: once at a time, for the highest slot named, however many
@@ -1512,6 +1684,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     fn start(&mut self, boot: Incarnation) {
+        // The boot is through, so a stop that waited for it waits no
+        // longer on that account.
+        self.boot_stop_at = None;
         let mut coordinator = Coordinator::new(boot, Arc::clone(&self.view));
         // Every voter may act for a shard with no current epoch. With one
         // voter that is this node.
@@ -1773,21 +1948,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // Reads on for one scan until the store keeps it waiting, the scan is
     // through, or something ends it.
     fn scan_on(&mut self, key: EpochKey) {
-        let mut pages = 0;
         loop {
             // The time is read again for every step: pages that come at
             // once must not leave the hand-over with a reading from
             // before them.
             self.tick();
             let now = self.now;
-            if pages == ID_SCAN_PAGES {
-                // It goes on at the next call, which is due at once.
+            if self.id_pages_left == 0 {
+                // It goes on at the host's next call, which is due at
+                // once.
                 if let Some(scan) = self.id_scans.get_mut(&key) {
                     scan.retry_at = Some(now);
                 }
                 return;
             }
-            pages += 1;
             let wanted = self
                 .process
                 .as_ref()
@@ -1842,6 +2016,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             match self.store.submit(StoreOp::Read(op.clone()), now) {
                 Ok(Started::Ready(StoreReply::Page(page))) => {
+                    // Only a page that came at once counts: one that the
+                    // store reads from disk gives everything else its
+                    // turn by itself.
+                    self.id_pages_left -= 1;
                     if !self.take_ids(key, &op, window_ms, page) {
                         return;
                     }
@@ -2076,16 +2254,44 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.catch_up_at = None;
             self.ask_barrier();
         }
-        // A boot the registry refused or lost is asked again as it was.
+        // A stop has waited long enough for the boot. While nobody can
+        // account for the boot the node never ran, and there is nothing
+        // to close in order. Once the registry has applied it and only
+        // the store's journal for it is still out, the store is what
+        // keeps the node, and the node ends as it does for any store
+        // that does not answer.
+        if self.status == Status::Booting && self.boot_stop_at.is_some_and(|at| now >= at) {
+            self.boot_stop_at = None;
+            if self.opening.is_some() {
+                self.halt(HaltReason::Storage);
+            } else {
+                self.boot_request = None;
+                self.boot_retry_at = None;
+                self.status = Status::BootUnresolved;
+            }
+        }
+        // The first step of a boot, and every step that the registry
+        // refused or lost, asked again: the barrier while no boot was
+        // requested yet, and then the boot as it was.
         if self.status == Status::Booting
             && self.boot_request.is_none()
+            && self.boot_barrier.is_none()
+            && self.opening.is_none()
             && self.boot_retry_at.is_some_and(|at| now >= at)
         {
             self.boot_retry_at = None;
-            self.boot_request = self
-                .boot_command
-                .clone()
-                .map(|command| self.registry.submit(vec![command]));
+            match self.boot_command.clone() {
+                Some(command) => {
+                    self.boot_request = Some(self.registry.submit(vec![command]));
+                }
+                None => self.boot_barrier = Some(self.registry.read_barrier(now)),
+            }
+        }
+        // A running node keeps proving that it is in contact with a
+        // majority of the voters, one barrier at a time.
+        if self.status == Status::Running && self.freshness.is_none() && now >= self.freshness_at {
+            self.freshness = Some(self.registry.read_barrier(now));
+            self.freshness_at = now + FRESHNESS_EVERY;
         }
         // Registry time advances by what passed here since the last tick
         // applied. A tick that was lost is proposed again after a pause,

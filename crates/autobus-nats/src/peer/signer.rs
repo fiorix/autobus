@@ -14,14 +14,12 @@ use std::fmt;
 use autobus_core::id::NodeKey;
 use nkeys::{KeyPair, KeyPairType};
 
-use crate::nkey::NKeyError;
+use crate::nkey::{NKeyError, encode_nkey_public};
 
 const SIGNATURE_LEN: usize = 64;
 
 /// Prefix byte for an `nkeys` server public key (`'N'`, 0-based index 13 << 3).
 const PREFIX_BYTE_SERVER: u8 = 13 << 3;
-
-const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// Signing handle for a node's Ed25519 key pair (`SN...`).
 ///
@@ -115,47 +113,7 @@ pub fn verify_node_signature(
 /// Encodes a raw 32-byte Ed25519 public key into the canonical `nkeys` server
 /// public key string (`N...` with CRC16-XMODEM checksum and unpadded base32).
 fn encode_server_public_key(key: NodeKey) -> String {
-    let mut raw = [0u8; 35];
-    raw[0] = PREFIX_BYTE_SERVER;
-    raw[1..33].copy_from_slice(&key.0);
-    let crc = crc16_xmodem(&raw[..33]);
-    raw[33..35].copy_from_slice(&crc.to_le_bytes());
-    base32_encode_nopad(&raw)
-}
-
-fn crc16_xmodem(bytes: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &b in bytes {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            if crc & 0x8000 != 0 {
-                crc = (crc << 1) ^ 0x1021;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
-}
-
-fn base32_encode_nopad(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() * 8).div_ceil(5));
-    let mut buffer: u32 = 0;
-    let mut bits: u32 = 0;
-    for &byte in input {
-        buffer = (buffer << 8) | u32::from(byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            let idx = ((buffer >> bits) & 0x1f) as usize;
-            out.push(BASE32_ALPHABET[idx] as char);
-        }
-    }
-    if bits > 0 {
-        let idx = ((buffer << (5 - bits)) & 0x1f) as usize;
-        out.push(BASE32_ALPHABET[idx] as char);
-    }
-    out
+    encode_nkey_public(PREFIX_BYTE_SERVER, &key.0)
 }
 
 #[cfg(test)]

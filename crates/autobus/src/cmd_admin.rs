@@ -1,14 +1,15 @@
-//! Admin CLI subcommands (`info`, `node list`, `shard list|info`, `token create`).
+//! Admin CLI subcommands (`info`, `node`, `shard`, `token`, `key`).
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use autobus_core::id::{ClusterId, JoinToken, ShardId, TokenId};
 use autobus_nats::{
-    Client, ClientError, ClusterInfoResponse, NodeInfo, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
-    TokenCreateRequest, parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles,
-    roles_to_strings,
+    Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse, NodeInfo,
+    NodeListRequest, NodeListResponse, NodePromoteRequest, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, ShardSummary, TokenCreateRequest, TokenInfo, TokenListRequest,
+    TokenListResponse, decode_user_public_key, parse_canonical_u32, parse_canonical_u64,
+    parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -107,6 +108,45 @@ pub struct TokenArgs {
 enum TokenCommand {
     /// Generate a join token locally and register its secret hash in the cluster.
     Create(TokenCreateArgs),
+    /// List unexpired join tokens without exposing secrets or hashes.
+    List(TokenListArgs),
+}
+
+/// Arguments for `autobus token list`.
+#[derive(Args, Debug)]
+pub struct TokenListArgs {
+    /// Resume strictly after a pagination cursor returned by a previous call.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
+
+    /// Maximum number of tokens to return (omit to fetch all pages).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+}
+
+/// Arguments for `autobus key`.
+#[derive(Args, Debug)]
+pub struct KeyArgs {
+    #[command(subcommand)]
+    command: KeyCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum KeyCommand {
+    /// List active client NKeys and their permissions.
+    List(KeyListArgs),
+}
+
+/// Arguments for `autobus key list`.
+#[derive(Args, Debug)]
+pub struct KeyListArgs {
+    /// Resume strictly after a pagination cursor returned by a previous call.
+    #[arg(long, value_name = "CURSOR")]
+    pub after: Option<String>,
+
+    /// Maximum number of keys to return (omit to fetch all pages).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
 }
 
 /// Arguments for `autobus token create`.
@@ -134,7 +174,7 @@ pub struct TokenCreateArgs {
 struct TokenCreateJsonOutput {
     token: String,
     token_id: String,
-    ttl_ms: u64,
+    expires_ms: u64,
     uses: u32,
     roles: Vec<String>,
 }
@@ -466,7 +506,190 @@ async fn run_shard_info(global: &GlobalOpts, args: ShardInfoArgs) -> u8 {
 pub async fn run_token(global: &GlobalOpts, args: TokenArgs) -> u8 {
     match args.command {
         TokenCommand::Create(create) => run_token_create(global, create).await,
+        TokenCommand::List(list) => run_token_list(global, list).await,
     }
+}
+
+/// Runs `autobus key ...` and returns the process exit code.
+pub async fn run_key(global: &GlobalOpts, args: KeyArgs) -> u8 {
+    match args.command {
+        KeyCommand::List(list) => run_key_list(global, list).await,
+    }
+}
+
+async fn run_token_list(global: &GlobalOpts, args: TokenListArgs) -> u8 {
+    if let Some(0) = args.limit {
+        eprintln!("autobus token list: --limit must be at least 1");
+        return EXIT_INVALID_ARG;
+    }
+    if let Some(ref cursor) = args.after
+        && parse_lower_hex::<16>(cursor).is_none()
+    {
+        eprintln!("autobus token list: invalid --after cursor {cursor:?}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "token list").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let mut after = args.after;
+    let mut remaining = args.limit;
+    let mut all_tokens: Vec<TokenInfo> = Vec::new();
+    let mut applied_slot;
+    let mut registry_time_ms;
+    let mut next_cursor;
+
+    loop {
+        let req = TokenListRequest {
+            after: after.clone(),
+            limit: remaining,
+        };
+        let start = Instant::now();
+        let mut attempt: u32 = 0;
+        let page = loop {
+            match client.token_list(&req).await {
+                Ok(page) => break page,
+                Err(err) => {
+                    if let Err(code) = maybe_retry_admin(
+                        global,
+                        "token list",
+                        start,
+                        op_timeout,
+                        &mut attempt,
+                        &mut client,
+                        err,
+                    )
+                    .await
+                    {
+                        client.close().await;
+                        return code;
+                    }
+                }
+            }
+        };
+
+        applied_slot = page.applied_slot;
+        registry_time_ms = page.registry_time_ms;
+        let count = u32::try_from(page.tokens.len()).unwrap_or(u32::MAX);
+        all_tokens.extend(page.tokens);
+        next_cursor = page.next_cursor;
+
+        if next_cursor.is_none() || next_cursor == after {
+            break;
+        }
+        if let Some(rem) = remaining {
+            let left = rem.saturating_sub(count);
+            if left == 0 {
+                break;
+            }
+            remaining = Some(left);
+        }
+        after = next_cursor.clone();
+    }
+
+    client.close().await;
+
+    let combined = TokenListResponse {
+        applied_slot,
+        registry_time_ms,
+        tokens: all_tokens,
+        next_cursor,
+    };
+    write_stdout("token list", |out| {
+        if global.json {
+            write_json_line(out, &combined)
+        } else {
+            write_token_list_text(out, &combined)
+        }
+    })
+}
+
+async fn run_key_list(global: &GlobalOpts, args: KeyListArgs) -> u8 {
+    if let Some(0) = args.limit {
+        eprintln!("autobus key list: --limit must be at least 1");
+        return EXIT_INVALID_ARG;
+    }
+    if let Some(ref cursor) = args.after
+        && decode_user_public_key(cursor).is_err()
+    {
+        eprintln!("autobus key list: invalid --after cursor {cursor:?}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "key list").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let mut after = args.after;
+    let mut remaining = args.limit;
+    let mut all_keys: Vec<KeyInfo> = Vec::new();
+    let mut applied_slot;
+    let mut next_cursor;
+
+    loop {
+        let req = KeyListRequest {
+            after: after.clone(),
+            limit: remaining,
+        };
+        let start = Instant::now();
+        let mut attempt: u32 = 0;
+        let page = loop {
+            match client.key_list(&req).await {
+                Ok(page) => break page,
+                Err(err) => {
+                    if let Err(code) = maybe_retry_admin(
+                        global,
+                        "key list",
+                        start,
+                        op_timeout,
+                        &mut attempt,
+                        &mut client,
+                        err,
+                    )
+                    .await
+                    {
+                        client.close().await;
+                        return code;
+                    }
+                }
+            }
+        };
+
+        applied_slot = page.applied_slot;
+        let count = u32::try_from(page.keys.len()).unwrap_or(u32::MAX);
+        all_keys.extend(page.keys);
+        next_cursor = page.next_cursor;
+
+        if next_cursor.is_none() || next_cursor == after {
+            break;
+        }
+        if let Some(rem) = remaining {
+            let left = rem.saturating_sub(count);
+            if left == 0 {
+                break;
+            }
+            remaining = Some(left);
+        }
+        after = next_cursor.clone();
+    }
+
+    client.close().await;
+
+    let combined = KeyListResponse {
+        applied_slot,
+        keys: all_keys,
+        next_cursor,
+    };
+    write_stdout("key list", |out| {
+        if global.json {
+            write_json_line(out, &combined)
+        } else {
+            write_key_list_text(out, &combined)
+        }
+    })
 }
 
 async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
@@ -513,6 +736,33 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
     };
     let cluster = ClusterId(cluster_bytes);
 
+    // Read registry_time_ms once before creating the request so every retry of
+    // this invocation sends the exact same fixed expires_ms.
+    let info_start = Instant::now();
+    let mut info_attempt: u32 = 0;
+    let info = loop {
+        match client.cluster_info().await {
+            Ok(info) => break info,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "token create",
+                    info_start,
+                    op_timeout,
+                    &mut info_attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    let expires_ms = info.registry_time_ms.saturating_add(ttl_ms);
+
     let mut token_bytes = [0u8; 16];
     let mut secret_bytes = [0u8; 32];
     if let Err(err) =
@@ -530,13 +780,22 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
 
     // Only the canonical SHA-256 digest crosses the wire; the plaintext secret
     // stays local and is printed once on stdout.
-    let req = TokenCreateRequest::from_join_token(&join_token, ttl_ms, args.uses, roles);
+    let req = TokenCreateRequest::from_join_token(&join_token, expires_ms, args.uses, roles);
 
     let start = Instant::now();
     let mut attempt: u32 = 0;
     let resp = loop {
         match client.create_token(&req).await {
             Ok(resp) => break resp,
+            Err(ClientError::Server(env))
+                if env.error.reason == "token_expired" || env.error.reason == "token_refused" =>
+            {
+                eprintln!(
+                    "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied"
+                );
+                client.close().await;
+                return EXIT_ERR;
+            }
             Err(err) => {
                 if let Err(code) = maybe_retry_admin(
                     global,
@@ -562,7 +821,7 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
             let payload = TokenCreateJsonOutput {
                 token: join_token.to_string(),
                 token_id: resp.token_id,
-                ttl_ms: resp.ttl_ms,
+                expires_ms: resp.expires_ms,
                 uses: resp.uses,
                 roles: roles_to_strings(roles),
             };
@@ -706,6 +965,48 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
             n.suspected_by.len(),
             n.url
+        )?;
+    }
+    if let Some(cursor) = &resp.next_cursor {
+        writeln!(out, "next_cursor: {cursor}")?;
+    }
+    Ok(())
+}
+
+fn write_token_list_text(out: &mut impl Write, resp: &TokenListResponse) -> io::Result<()> {
+    writeln!(out, "TOKEN_ID\tUSES_LEFT\tEXPIRES_MS\tROLES")?;
+    for t in &resp.tokens {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}",
+            t.token_id,
+            t.uses_left,
+            t.expires_ms,
+            if t.roles.is_empty() {
+                "-".to_owned()
+            } else {
+                t.roles.join(",")
+            }
+        )?;
+    }
+    if let Some(cursor) = &resp.next_cursor {
+        writeln!(out, "next_cursor: {cursor}")?;
+    }
+    Ok(())
+}
+
+fn write_key_list_text(out: &mut impl Write, resp: &KeyListResponse) -> io::Result<()> {
+    writeln!(out, "KEY\tPERMISSIONS")?;
+    for k in &resp.keys {
+        writeln!(
+            out,
+            "{}\t{}",
+            k.key,
+            if k.permissions.is_empty() {
+                "-".to_owned()
+            } else {
+                k.permissions.join(",")
+            }
         )?;
     }
     if let Some(cursor) = &resp.next_cursor {
@@ -879,7 +1180,9 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
                 EXIT_ERR
             }
         }
-        ClientError::Timeout | ClientError::Disconnected(_) => {
+        ClientError::Timeout
+        | ClientError::Disconnected(_)
+        | ClientError::ServiceUnavailable(_) => {
             eprintln!("autobus {cmd}: {err}");
             EXIT_RETRYABLE
         }

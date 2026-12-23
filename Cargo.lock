@@ -141,6 +141,8 @@ name = "autobus-replica"
 version = "0.1.0"
 dependencies = [
  "autobus-core",
+ "autobus-registry",
+ "autobus-shard",
  "autobus-storage",
 ]
 

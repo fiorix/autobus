@@ -101,13 +101,63 @@ struct SharedClient {
 }
 
 impl SharedClient {
-    async fn connect(config: ClientConfig) -> Result<Self, ClientError> {
-        let client = Client::connect(config.clone()).await?;
-        Ok(Self {
-            config,
-            current: StdMutex::new(Arc::new(client)),
-            reconnect_lock: AsyncMutex::new(()),
-        })
+    async fn connect_with_503_retry(
+        config: ClientConfig,
+        retry_timeout: Duration,
+        verbose: bool,
+    ) -> Result<(Self, Duration), ClientError> {
+        let mut retry_start: Option<Instant> = None;
+        let mut deadline: Option<TokioInstant> = None;
+        let mut attempt: u32 = 0;
+        let mut last_503: Option<String> = None;
+
+        loop {
+            match Client::connect_with_deadline(config.clone(), deadline).await {
+                Ok(client) => {
+                    let retry_spent = retry_start.map_or(Duration::ZERO, |t| t.elapsed());
+                    return Ok((
+                        Self {
+                            config,
+                            current: StdMutex::new(Arc::new(client)),
+                            reconnect_lock: AsyncMutex::new(()),
+                        },
+                        retry_spent,
+                    ));
+                }
+                Err(ClientError::ServiceUnavailable(msg)) => {
+                    last_503 = Some(msg.clone());
+                    let start = *retry_start.get_or_insert_with(Instant::now);
+                    if deadline.is_none() && !retry_timeout.is_zero() {
+                        deadline = Some(TokioInstant::now() + retry_timeout);
+                    }
+                    let rem = retry_timeout.saturating_sub(start.elapsed());
+                    if rem.is_zero() {
+                        return Err(ClientError::ServiceUnavailable(msg));
+                    }
+                    attempt = attempt.saturating_add(1);
+                    let base = backoff_ms(attempt);
+                    let jittered = (base.saturating_mul(500 + random_permille() / 2) / 1000).max(1);
+                    let sleep_dur = Duration::from_millis(jittered).min(rem);
+                    if verbose {
+                        eprintln!(
+                            "autobus pub: server not ready ({msg}), retrying connect in {}ms",
+                            sleep_dur.as_millis()
+                        );
+                    }
+                    tokio::time::sleep(sleep_dur).await;
+                    if start.elapsed() >= retry_timeout {
+                        return Err(ClientError::ServiceUnavailable(msg));
+                    }
+                }
+                Err(ClientError::Timeout) => {
+                    if let Some(msg) = last_503 {
+                        return Err(ClientError::ServiceUnavailable(msg));
+                    }
+                    return Err(ClientError::Timeout);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn get(&self) -> Arc<Client> {
@@ -228,10 +278,14 @@ pub async fn run(global: &GlobalOpts, args: PubArgs) -> u8 {
         }
     };
 
-    let shared_client = match SharedClient::connect(client_config).await {
-        Ok(c) => Arc::new(c),
-        Err(err) => return report_connect_error("pub", err),
-    };
+    let (shared_client, connect_retry_spent) =
+        match SharedClient::connect_with_503_retry(client_config, retry_timeout, global.verbose)
+            .await
+        {
+            Ok((c, spent)) => (Arc::new(c), spent),
+            Err(err) => return report_connect_error("pub", err),
+        };
+    let remaining_single_timeout = retry_timeout.saturating_sub(connect_retry_spent);
 
     if streaming {
         run_streaming(
@@ -273,7 +327,7 @@ pub async fn run(global: &GlobalOpts, args: PubArgs) -> u8 {
             args.id,
             user_headers,
             args.no_ack,
-            retry_timeout,
+            remaining_single_timeout,
             global.json,
             global.verbose,
         )
@@ -1030,7 +1084,9 @@ fn report_connect_error(cmd: &str, err: ClientError) -> u8 {
     match err {
         ClientError::Auth(_) => EXIT_AUTH,
         ClientError::Config(_) => EXIT_INVALID_ARG,
-        ClientError::Timeout | ClientError::Disconnected(_) => EXIT_RETRYABLE,
+        ClientError::Timeout
+        | ClientError::Disconnected(_)
+        | ClientError::ServiceUnavailable(_) => EXIT_RETRYABLE,
         _ => EXIT_ERR,
     }
 }

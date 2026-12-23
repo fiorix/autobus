@@ -3,19 +3,31 @@
 
 use std::fmt;
 
-use autobus_core::id::{JoinToken, NodeId, Paths, ReplicaId, Roles, ShardId, TokenId};
+use autobus_core::id::{
+    ClientKey, JoinToken, NodeId, Paths, Permissions, ReplicaId, Roles, ShardId, TokenId,
+};
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
     Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase, RegistryView, Settings,
-    ShardView, VoterChange, WriteCap,
+    ShardView, TokenView, VoterChange, WriteCap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::nkey::{decode_user_public_key, encode_user_public_key};
+
 /// Maximum wire bytes added by `,"next_cursor":"18446744073709551615"` to a
-/// paginated `.LIST` JSON reply.
+/// paginated numeric `.LIST` JSON reply.
 const NEXT_CURSOR_JSON_RESERVE: usize = 37;
+
+/// Exact wire bytes added by `,"next_cursor":"<32 lowercase hex>"` to a
+/// paginated `$AB.API.TOKEN.LIST` JSON reply.
+const TOKEN_CURSOR_JSON_RESERVE: usize = 17 + 32;
+
+/// Exact wire bytes added by `,"next_cursor":"<56-char U... NKey>"` to a
+/// paginated `$AB.API.KEY.LIST` JSON reply.
+const KEY_CURSOR_JSON_RESERVE: usize = 17 + 56;
 
 /// Computes the canonical SHA-256 digest stored in `Command::TokenCreate`:
 /// `SHA-256("autobus-token-v1\0" || cluster_id || token_id || secret)`.
@@ -70,8 +82,8 @@ pub struct TokenCreateRequest {
     pub token_id: String,
     /// SHA-256 digest of the token secret (64 lowercase hex characters).
     pub secret_sha256: String,
-    /// Token validity duration in milliseconds (`> 0`).
-    pub ttl_ms: u64,
+    /// Registry time in milliseconds at which the token stops admitting (`> 0`).
+    pub expires_ms: u64,
     /// Number of nodes this token may admit (`>= 1`).
     pub uses: u32,
     /// Node roles permitted by this token (`"storage"`, `"sequencer"`).
@@ -83,8 +95,8 @@ pub struct TokenCreateRequest {
 pub struct TokenCreateResponse {
     /// Public token identifier.
     pub token_id: String,
-    /// Token validity duration in milliseconds.
-    pub ttl_ms: u64,
+    /// Registry time in milliseconds at which the token stops admitting.
+    pub expires_ms: u64,
     /// Remaining admissions granted at creation.
     pub uses: u32,
     /// Node roles permitted by this token.
@@ -98,8 +110,8 @@ pub struct ParsedTokenCreate {
     pub token: TokenId,
     /// Canonical SHA-256 digest of the token secret.
     pub secret_sha256: [u8; 32],
-    /// Token validity duration in milliseconds.
-    pub ttl_ms: u64,
+    /// Registry time in milliseconds at which the token stops admitting.
+    pub expires_ms: u64,
     /// Number of admissions allowed.
     pub uses: u32,
     /// Allowed node roles.
@@ -109,12 +121,12 @@ pub struct ParsedTokenCreate {
 impl TokenCreateRequest {
     /// Builds a [`TokenCreateRequest`] from a locally generated [`JoinToken`]
     /// without exposing the plaintext secret.
-    pub fn from_join_token(token: &JoinToken, ttl_ms: u64, uses: u32, roles: Roles) -> Self {
+    pub fn from_join_token(token: &JoinToken, expires_ms: u64, uses: u32, roles: Roles) -> Self {
         let digest = token_hash(token);
         Self {
             token_id: token.token.to_string(),
             secret_sha256: encode_lower_hex(&digest),
-            ttl_ms,
+            expires_ms,
             uses,
             roles: roles_to_strings(roles),
         }
@@ -127,8 +139,8 @@ impl TokenCreateRequest {
             .ok_or_else(|| "token_id must be 32 lowercase hex digits".to_owned())?;
         let secret_sha256 = parse_lower_hex::<32>(&self.secret_sha256)
             .ok_or_else(|| "secret_sha256 must be 64 lowercase hex digits".to_owned())?;
-        if self.ttl_ms == 0 {
-            return Err("ttl_ms must be greater than zero".into());
+        if self.expires_ms == 0 {
+            return Err("expires_ms must be greater than zero".into());
         }
         if self.uses == 0 {
             return Err("uses must be at least 1".into());
@@ -137,7 +149,7 @@ impl TokenCreateRequest {
         Ok(ParsedTokenCreate {
             token: TokenId(token_bytes),
             secret_sha256,
-            ttl_ms: self.ttl_ms,
+            expires_ms: self.expires_ms,
             uses: self.uses,
             roles,
         })
@@ -556,6 +568,287 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
         stopped: node.stopped,
         voter: view.cluster.voters.contains(&node.replica),
         suspected_by,
+    }
+}
+
+/// JSON request payload for `$AB.API.TOKEN.LIST`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenListRequest {
+    /// Opaque pagination token returned as `next_cursor` by the previous page
+    /// (32 lowercase hex characters naming the last `token_id` returned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum number of tokens to return in this page (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// One join token entry returned by `$AB.API.TOKEN.LIST`.
+///
+/// Never carries the token secret or its SHA-256 hash.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenInfo {
+    /// Public token identifier (32 lowercase hex characters).
+    pub token_id: String,
+    /// Registry time in milliseconds at which the token stops admitting.
+    pub expires_ms: u64,
+    /// Remaining node admissions allowed by this token.
+    pub uses_left: u32,
+    /// Node roles permitted by this token (`"storage"`, `"sequencer"`).
+    pub roles: Vec<String>,
+}
+
+/// JSON reply payload for `$AB.API.TOKEN.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenListResponse {
+    /// Applied registry slot this page was read from.
+    pub applied_slot: u64,
+    /// Applied registry time in milliseconds.
+    pub registry_time_ms: u64,
+    /// Page of tokens in ascending `token_id` order.
+    pub tokens: Vec<TokenInfo>,
+    /// Opaque pagination token to pass as `after` for the next page, omitted
+    /// once all tokens have been returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Builds a paginated [`TokenListResponse`] from `view`, ensuring the
+/// serialized JSON fits within `max_payload` bytes.
+pub fn build_token_list(
+    view: &RegistryView,
+    req: &TokenListRequest,
+    max_payload: usize,
+) -> Result<TokenListResponse, AdminBuildError> {
+    let after_id = match req.after.as_deref() {
+        Some(raw) => Some(TokenId(parse_lower_hex::<16>(raw).ok_or_else(|| {
+            AdminBuildError::InvalidRequest(format!("invalid token pagination cursor {raw:?}"))
+        })?)),
+        None => None,
+    };
+    let max_items = match req.limit {
+        Some(0) => {
+            return Err(AdminBuildError::InvalidRequest(
+                "limit must be at least 1".into(),
+            ));
+        }
+        Some(n) => n as usize,
+        None => usize::MAX,
+    };
+
+    let empty_resp = TokenListResponse {
+        applied_slot: view.applied.0,
+        registry_time_ms: view.time_ms,
+        tokens: Vec::new(),
+        next_cursor: None,
+    };
+    let mut running_bytes = serde_json::to_vec(&empty_resp)
+        .expect("TokenListResponse serialization cannot fail")
+        .len();
+
+    let mut tokens: Vec<TokenInfo> = Vec::new();
+    let mut next_cursor: Option<String> = None;
+
+    let mut iter = view
+        .tokens
+        .iter()
+        .filter(|(id, _)| after_id.is_none_or(|a| **id > a))
+        .peekable();
+
+    while let Some((&token_id, token_view)) = iter.next() {
+        let info = build_token_info(token_id, token_view);
+        let item_len = serde_json::to_vec(&info)
+            .expect("TokenInfo serialization cannot fail")
+            .len();
+        let comma = usize::from(!tokens.is_empty());
+        let has_more = iter.peek().is_some();
+        let cursor_reserve = if has_more {
+            TOKEN_CURSOR_JSON_RESERVE
+        } else {
+            0
+        };
+        let projected = running_bytes + comma + item_len + cursor_reserve;
+
+        if projected > max_payload {
+            if tokens.is_empty() {
+                return Err(AdminBuildError::TooLarge {
+                    required_bytes: projected as u64,
+                });
+            }
+            if let Some(last) = tokens.last() {
+                next_cursor = Some(last.token_id.clone());
+            }
+            break;
+        }
+
+        running_bytes += comma + item_len;
+        tokens.push(info);
+
+        if tokens.len() >= max_items {
+            if has_more {
+                next_cursor = Some(token_id.to_string());
+            }
+            break;
+        }
+    }
+
+    let resp = TokenListResponse {
+        applied_slot: view.applied.0,
+        registry_time_ms: view.time_ms,
+        tokens,
+        next_cursor,
+    };
+    let encoded_len = serde_json::to_vec(&resp)
+        .expect("TokenListResponse serialization cannot fail")
+        .len();
+    if encoded_len > max_payload {
+        return Err(AdminBuildError::TooLarge {
+            required_bytes: encoded_len as u64,
+        });
+    }
+    Ok(resp)
+}
+
+fn build_token_info(token_id: TokenId, token: &TokenView) -> TokenInfo {
+    TokenInfo {
+        token_id: token_id.to_string(),
+        expires_ms: token.expires_ms,
+        uses_left: token.uses_left,
+        roles: roles_to_strings(token.roles),
+    }
+}
+
+/// JSON request payload for `$AB.API.KEY.LIST`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyListRequest {
+    /// Opaque pagination token returned as `next_cursor` by the previous page
+    /// (canonical NATS user public NKey `U...` of the last key returned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum number of keys to return in this page (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// One active client key entry returned by `$AB.API.KEY.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    /// NATS user public NKey (`U...`).
+    pub key: String,
+    /// Permissions granted to this key (`"publish"`, `"read"`, `"admin"`).
+    pub permissions: Vec<String>,
+}
+
+/// JSON reply payload for `$AB.API.KEY.LIST`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyListResponse {
+    /// Applied registry slot this page was read from.
+    pub applied_slot: u64,
+    /// Page of active client keys in ascending [`ClientKey`] order.
+    pub keys: Vec<KeyInfo>,
+    /// Opaque pagination token to pass as `after` for the next page, omitted
+    /// once all keys have been returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Builds a paginated [`KeyListResponse`] from `view`, ensuring the serialized
+/// JSON fits within `max_payload` bytes.
+pub fn build_key_list(
+    view: &RegistryView,
+    req: &KeyListRequest,
+    max_payload: usize,
+) -> Result<KeyListResponse, AdminBuildError> {
+    let after_key = match req.after.as_deref() {
+        Some(raw) => Some(decode_user_public_key(raw).map_err(|_| {
+            AdminBuildError::InvalidRequest(format!("invalid key pagination cursor {raw:?}"))
+        })?),
+        None => None,
+    };
+    let max_items = match req.limit {
+        Some(0) => {
+            return Err(AdminBuildError::InvalidRequest(
+                "limit must be at least 1".into(),
+            ));
+        }
+        Some(n) => n as usize,
+        None => usize::MAX,
+    };
+
+    let empty_resp = KeyListResponse {
+        applied_slot: view.applied.0,
+        keys: Vec::new(),
+        next_cursor: None,
+    };
+    let mut running_bytes = serde_json::to_vec(&empty_resp)
+        .expect("KeyListResponse serialization cannot fail")
+        .len();
+
+    let mut keys: Vec<KeyInfo> = Vec::new();
+    let mut next_cursor: Option<String> = None;
+
+    let mut iter = view
+        .keys
+        .iter()
+        .filter(|(key, _)| after_key.is_none_or(|a| **key > a))
+        .peekable();
+
+    while let Some((&client_key, &perms)) = iter.next() {
+        let info = build_key_info(client_key, perms);
+        let item_len = serde_json::to_vec(&info)
+            .expect("KeyInfo serialization cannot fail")
+            .len();
+        let comma = usize::from(!keys.is_empty());
+        let has_more = iter.peek().is_some();
+        let cursor_reserve = if has_more { KEY_CURSOR_JSON_RESERVE } else { 0 };
+        let projected = running_bytes + comma + item_len + cursor_reserve;
+
+        if projected > max_payload {
+            if keys.is_empty() {
+                return Err(AdminBuildError::TooLarge {
+                    required_bytes: projected as u64,
+                });
+            }
+            if let Some(last) = keys.last() {
+                next_cursor = Some(last.key.clone());
+            }
+            break;
+        }
+
+        running_bytes += comma + item_len;
+        let cursor_for_item = info.key.clone();
+        keys.push(info);
+
+        if keys.len() >= max_items {
+            if has_more {
+                next_cursor = Some(cursor_for_item);
+            }
+            break;
+        }
+    }
+
+    let resp = KeyListResponse {
+        applied_slot: view.applied.0,
+        keys,
+        next_cursor,
+    };
+    let encoded_len = serde_json::to_vec(&resp)
+        .expect("KeyListResponse serialization cannot fail")
+        .len();
+    if encoded_len > max_payload {
+        return Err(AdminBuildError::TooLarge {
+            required_bytes: encoded_len as u64,
+        });
+    }
+    Ok(resp)
+}
+
+fn build_key_info(key: ClientKey, perms: Permissions) -> KeyInfo {
+    KeyInfo {
+        key: encode_user_public_key(key),
+        permissions: permissions_to_strings(perms),
     }
 }
 
@@ -1222,6 +1515,21 @@ pub fn roles_to_strings(roles: Roles) -> Vec<String> {
     out
 }
 
+/// Formats a [`Permissions`] bit set into canonical permission strings.
+pub fn permissions_to_strings(perms: Permissions) -> Vec<String> {
+    let mut out = Vec::new();
+    if perms.contains(Permissions::PUBLISH) {
+        out.push("publish".to_owned());
+    }
+    if perms.contains(Permissions::READ) {
+        out.push("read".to_owned());
+    }
+    if perms.contains(Permissions::ADMIN) {
+        out.push("admin".to_owned());
+    }
+    out
+}
+
 /// Formats a [`Paths`] bit set into canonical path strings.
 pub fn paths_to_strings(paths: Paths) -> Vec<String> {
     let mut out = Vec::new();
@@ -1495,15 +1803,33 @@ mod tests {
         });
 
         let mut tokens = BTreeMap::new();
-        tokens.insert(
-            TokenId([0xaa; 16]),
-            TokenView {
-                secret_sha256: [0xbb; 32],
-                expires_ms: 999_999,
-                uses_left: 2,
-                roles: Roles::ALL,
-            },
+        for (idx, uses_left, roles) in [
+            (0x10u8, 2, Roles::ALL),
+            (0x20u8, 0, Roles::STORAGE),
+            (0x30u8, 5, Roles::SEQUENCER),
+            (0x40u8, 1, Roles::ALL),
+            (0xaa_u8, 2, Roles::ALL),
+        ] {
+            tokens.insert(
+                TokenId([idx; 16]),
+                TokenView {
+                    secret_sha256: [idx.wrapping_add(0x11); 32],
+                    expires_ms: 999_000 + u64::from(idx),
+                    uses_left,
+                    roles,
+                },
+            );
+        }
+
+        let mut keys = BTreeMap::new();
+        keys.insert(ClientKey([0x11; 32]), Permissions::ALL);
+        keys.insert(ClientKey([0x22; 32]), Permissions::PUBLISH);
+        keys.insert(ClientKey([0x33; 32]), Permissions::READ);
+        keys.insert(
+            ClientKey([0x44; 32]),
+            Permissions::PUBLISH.union(Permissions::READ),
         );
+        keys.insert(ClientKey([0x55; 32]), Permissions::ADMIN);
 
         RegistryView {
             applied: Slot(30),
@@ -1525,7 +1851,7 @@ mod tests {
                 }),
             }),
             nodes: Arc::new(nodes),
-            keys: Arc::new(BTreeMap::new()),
+            keys: Arc::new(keys),
             tokens: Arc::new(tokens),
             shards: vec![shard0, shard1, shard2],
         }
@@ -1558,7 +1884,7 @@ mod tests {
         let parsed = req.parse_and_validate().expect("valid");
         assert_eq!(parsed.token, token.token);
         assert_eq!(parsed.secret_sha256, digest);
-        assert_eq!(parsed.ttl_ms, 3_600_000);
+        assert_eq!(parsed.expires_ms, 3_600_000);
         assert_eq!(parsed.uses, 2);
         assert_eq!(parsed.roles, Roles::ALL);
     }
@@ -1591,15 +1917,15 @@ mod tests {
         let valid = TokenCreateRequest {
             token_id: "11".repeat(16),
             secret_sha256: "22".repeat(32),
-            ttl_ms: 1_000,
+            expires_ms: 1_000,
             uses: 1,
             roles: vec!["storage".into()],
         };
         assert!(valid.parse_and_validate().is_ok());
 
-        let mut bad_ttl = valid.clone();
-        bad_ttl.ttl_ms = 0;
-        assert!(bad_ttl.parse_and_validate().is_err());
+        let mut bad_expiry = valid.clone();
+        bad_expiry.expires_ms = 0;
+        assert!(bad_expiry.parse_and_validate().is_err());
 
         let mut bad_uses = valid.clone();
         bad_uses.uses = 0;
@@ -1640,7 +1966,7 @@ mod tests {
             })
         );
         assert_eq!(info.node_count, 5);
-        assert_eq!(info.active_tokens, 1);
+        assert_eq!(info.active_tokens, 5);
         assert_eq!(info.settings.replication, 3);
     }
 
@@ -1756,6 +2082,277 @@ mod tests {
         ));
         assert!(matches!(
             build_node_list(&view, &NodeListRequest::default(), 64),
+            Err(AdminBuildError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn token_list_paginates_by_limit_and_max_payload_and_never_exposes_secret_hash() {
+        let view = sample_view();
+        let expected_ids: Vec<String> = [0x10u8, 0x20, 0x30, 0x40, 0xaa]
+            .into_iter()
+            .map(|b| TokenId([b; 16]).to_string())
+            .collect();
+
+        // Limit-based pagination across all 5 tokens (2, 2, 1).
+        let p1 = build_token_list(
+            &view,
+            &TokenListRequest {
+                after: None,
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 1");
+        assert_eq!(p1.applied_slot, 30);
+        assert_eq!(p1.registry_time_ms, 70_000);
+        assert_eq!(
+            p1.tokens
+                .iter()
+                .map(|t| t.token_id.clone())
+                .collect::<Vec<_>>(),
+            expected_ids[0..2]
+        );
+        assert_eq!(p1.tokens[1].uses_left, 0);
+        assert_eq!(p1.tokens[1].roles, vec!["storage"]);
+        assert_eq!(p1.next_cursor.as_deref(), Some(expected_ids[1].as_str()));
+
+        // Wire JSON must never expose any secret or secret_sha256 hash.
+        let wire_all = serde_json::to_string(
+            &build_token_list(&view, &TokenListRequest::default(), 1 << 20).expect("all"),
+        )
+        .expect("json");
+        assert!(!wire_all.contains("secret"));
+        for idx in [0x10u8, 0x20, 0x30, 0x40, 0xaa] {
+            let hash_hex = encode_lower_hex(&[idx.wrapping_add(0x11); 32]);
+            assert!(!wire_all.contains(&hash_hex));
+        }
+
+        let p2 = build_token_list(
+            &view,
+            &TokenListRequest {
+                after: p1.next_cursor.clone(),
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 2");
+        assert_eq!(
+            p2.tokens
+                .iter()
+                .map(|t| t.token_id.clone())
+                .collect::<Vec<_>>(),
+            expected_ids[2..4]
+        );
+        assert_eq!(p2.next_cursor.as_deref(), Some(expected_ids[3].as_str()));
+
+        let p3 = build_token_list(
+            &view,
+            &TokenListRequest {
+                after: p2.next_cursor.clone(),
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 3");
+        assert_eq!(
+            p3.tokens
+                .iter()
+                .map(|t| t.token_id.clone())
+                .collect::<Vec<_>>(),
+            expected_ids[4..5]
+        );
+        assert_eq!(p3.next_cursor, None);
+
+        // Byte-budget pagination under a tight cap.
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        let tiny_limit = 340;
+        let mut pages = 0;
+        for _ in 0..10 {
+            let page = build_token_list(
+                &view,
+                &TokenListRequest {
+                    after: cursor,
+                    limit: None,
+                },
+                tiny_limit,
+            )
+            .expect("tiny page");
+            pages += 1;
+            let wire = serde_json::to_vec(&page).expect("json");
+            assert!(
+                wire.len() <= tiny_limit,
+                "wire {} > {tiny_limit}",
+                wire.len()
+            );
+            assert!(!page.tokens.is_empty());
+            collected.extend(page.tokens.into_iter().map(|t| t.token_id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(pages >= 2);
+        assert_eq!(collected, expected_ids);
+
+        // Reject zero limit, non-canonical/invalid cursor, and impossible max_payload.
+        assert!(matches!(
+            build_token_list(
+                &view,
+                &TokenListRequest {
+                    after: None,
+                    limit: Some(0),
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_token_list(
+                &view,
+                &TokenListRequest {
+                    after: Some("AA".repeat(16)),
+                    limit: None,
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_token_list(&view, &TokenListRequest::default(), 64),
+            Err(AdminBuildError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn key_list_paginates_by_limit_and_max_payload_using_canonical_nkeys() {
+        let view = sample_view();
+        let expected_keys: Vec<String> = [0x11u8, 0x22, 0x33, 0x44, 0x55]
+            .into_iter()
+            .map(|b| encode_user_public_key(ClientKey([b; 32])))
+            .collect();
+
+        // Limit-based pagination across all 5 keys (2, 2, 1).
+        let p1 = build_key_list(
+            &view,
+            &KeyListRequest {
+                after: None,
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 1");
+        assert_eq!(p1.applied_slot, 30);
+        assert_eq!(
+            p1.keys.iter().map(|k| k.key.clone()).collect::<Vec<_>>(),
+            expected_keys[0..2]
+        );
+        assert_eq!(p1.keys[0].permissions, vec!["publish", "read", "admin"]);
+        assert_eq!(p1.keys[1].permissions, vec!["publish"]);
+        assert_eq!(p1.next_cursor.as_deref(), Some(expected_keys[1].as_str()));
+
+        let p2 = build_key_list(
+            &view,
+            &KeyListRequest {
+                after: p1.next_cursor.clone(),
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 2");
+        assert_eq!(
+            p2.keys.iter().map(|k| k.key.clone()).collect::<Vec<_>>(),
+            expected_keys[2..4]
+        );
+        assert_eq!(p2.keys[0].permissions, vec!["read"]);
+        assert_eq!(p2.keys[1].permissions, vec!["publish", "read"]);
+        assert_eq!(p2.next_cursor.as_deref(), Some(expected_keys[3].as_str()));
+
+        let p3 = build_key_list(
+            &view,
+            &KeyListRequest {
+                after: p2.next_cursor.clone(),
+                limit: Some(2),
+            },
+            1 << 20,
+        )
+        .expect("page 3");
+        assert_eq!(
+            p3.keys.iter().map(|k| k.key.clone()).collect::<Vec<_>>(),
+            expected_keys[4..5]
+        );
+        assert_eq!(p3.keys[0].permissions, vec!["admin"]);
+        assert_eq!(p3.next_cursor, None);
+
+        // Byte-budget pagination under a tight cap.
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        let tiny_limit = 340;
+        let mut pages = 0;
+        for _ in 0..10 {
+            let page = build_key_list(
+                &view,
+                &KeyListRequest {
+                    after: cursor,
+                    limit: None,
+                },
+                tiny_limit,
+            )
+            .expect("tiny page");
+            pages += 1;
+            let wire = serde_json::to_vec(&page).expect("json");
+            assert!(
+                wire.len() <= tiny_limit,
+                "wire {} > {tiny_limit}",
+                wire.len()
+            );
+            assert!(!page.keys.is_empty());
+            collected.extend(page.keys.into_iter().map(|k| k.key));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(pages >= 2);
+        assert_eq!(collected, expected_keys);
+
+        // Reject zero limit, invalid cursor, lowercase cursor, and impossible max_payload.
+        assert!(matches!(
+            build_key_list(
+                &view,
+                &KeyListRequest {
+                    after: None,
+                    limit: Some(0),
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_key_list(
+                &view,
+                &KeyListRequest {
+                    after: Some("not-an-nkey".into()),
+                    limit: None,
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_key_list(
+                &view,
+                &KeyListRequest {
+                    after: Some(expected_keys[0].to_ascii_lowercase()),
+                    limit: None,
+                },
+                1 << 20
+            ),
+            Err(AdminBuildError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            build_key_list(&view, &KeyListRequest::default(), 64),
             Err(AdminBuildError::TooLarge { .. })
         ));
     }

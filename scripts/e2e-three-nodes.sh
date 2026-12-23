@@ -3,11 +3,13 @@
 # per epoch: one node creates the cluster, two join with a token, one of
 # them through a node without a vote, and both are made voters. Then a
 # record published through any node is read from every node, a graceful
-# restart of one node loses nothing, and a node that is killed comes back
-# and the cluster recovers what it held.
+# restart of one node loses nothing, a node that is killed comes back and
+# the cluster recovers what it held, and a node left without a majority
+# of the voters turns clients away until the others return.
 #
 # The data directories must be on a filesystem the store accepts, so they
-# are created under target/ and not under /tmp.
+# are created under target/ and not under /tmp. Needs curl, for the two
+# paths a proxy would look at.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -37,6 +39,11 @@ url() {
     echo "ws://127.0.0.1:$((BASE + $1))"
 }
 
+# The status node $1 answers with on its health or readiness path.
+http() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((BASE + $1))/_autobus/$2" || true
+}
+
 expect() {
     [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
 }
@@ -53,6 +60,12 @@ client() {
         || fail "autobus $* at node $node: exit $?: $(cat "$DIR/client.err")"
 }
 
+# Everything in the directory of node $1: each directory, and each file
+# with a checksum of its bytes. The store's lock file is left out.
+tree() {
+    (cd "$DIR/n$1" && find . -type d | sort && find . -type f ! -path ./lock -exec md5sum {} + | sort)
+}
+
 # The lines of its argument on one line, each followed by a space.
 joined() {
     printf '%s\n' "$1" | tr '\n' ' '
@@ -62,7 +75,10 @@ joined() {
 # only says the port is bound, and a node turns clients away until the
 # registry has applied its boot.
 start() {
-    "$BIN" run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
+    # The third node says every link that comes up or goes down.
+    verbose=""
+    [ "$1" = 3 ] && verbose="-v"
+    "$BIN" $verbose run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
     pid=$!
     PIDS="$PIDS $pid"
     echo "$pid" > "$DIR/pid$1"
@@ -75,6 +91,15 @@ start() {
         sleep 0.1
     done
     fail "node $1 did not start serving"
+}
+
+# Waits until node $1 has said $3 in its log, after the first $2 lines.
+says() {
+    for _ in $(seq 1 100); do
+        tail -n "+$(($2 + 1))" "$DIR/run$1.log" | grep -q "$3" && return 0
+        sleep 0.1
+    done
+    fail "node $1 did not say: $3"
 }
 
 # Sends node $1 the signal $2, waits for it and checks that it ended
@@ -138,8 +163,18 @@ echo "== two nodes join with a token for two"
 (umask 077 && : > "$DIR/token")
 "$BIN" --server "$(url 1)" token create --ttl 10m --uses 2 > "$DIR/token" 2> "$DIR/token.err" \
     || fail "token create: $(cat "$DIR/token.err")"
-join 2 1 || fail "join of node 2: $(cat "$DIR/join2.log")"
-start 2
+# The second node joins and runs in one step, as a container would.
+"$BIN" join --data "$DIR/n2" --seed "$(url 1)" --advertise "$(url 2)" \
+    --listen "127.0.0.1:$((BASE + 2))" --token-file "$DIR/token" --run >> "$DIR/run2.log" 2>&1 &
+pid=$!
+PIDS="$PIDS $pid"
+echo "$pid" > "$DIR/pid2"
+for _ in $(seq 1 300); do
+    grep -q "listening on" "$DIR/run2.log" && break
+    kill -0 "$pid" 2>/dev/null || fail "the join of node 2 ended"
+    sleep 0.1
+done
+grep -q "joined cluster" "$DIR/run2.log" || fail "node 2 did not say that it joined"
 nodes_up 1 2
 # A node that does not answer at the address it advertises is not
 # admitted, and takes no use of the token.
@@ -155,9 +190,36 @@ grep -q "did not reach this node" "$DIR/join4.log" \
 join 3 2 || fail "join of node 3: $(cat "$DIR/join3.log")"
 FIRST=$(sed -n 's/.*"node_id": *\([0-9]*\).*/\1/p' "$DIR/n3/node.json")
 rm "$DIR/n3/node.json"
+# The key says which cluster the directory was being joined to, and was
+# published whole under its final name.
+head -1 "$DIR/n3/node.key" | grep -q "made to join cluster $(cut -d. -f1 "$DIR/token")" \
+    || fail "the node key does not say what it was made for: $(head -1 "$DIR/n3/node.key")"
+[ ! -e "$DIR/n3/node.key.tmp" ] || fail "a staged node key was left behind"
+expect "$(stat -c %a "$DIR/n3/node.key")" 600 "node key mode"
+cp "$DIR/n3/node.key" "$DIR/key3"
+BEFORE=$(tree 3)
+# A token of another cluster does not finish this join, and takes
+# nothing of it away.
+(umask 077 && sed "s/^[0-9a-f]*\./$(printf '%032d' 0)./" "$DIR/token" > "$DIR/other-token")
+if "$BIN" join --data "$DIR/n3" --seed "$(url 2)" --advertise "$(url 3)" \
+    --listen "127.0.0.1:$((BASE + 3))" --token-file "$DIR/other-token" 2> "$DIR/join3.log"; then
+    fail "a token of another cluster finished the join"
+fi
+grep -q "unfinished join of cluster" "$DIR/join3.log" \
+    || fail "the other cluster's token was refused for another reason: $(cat "$DIR/join3.log")"
+expect "$(tree 3)" "$BEFORE" "the directory of the unfinished join after a refused one"
+# Nor does the same node under another address: the registry holds the
+# one it was admitted under, and the other nodes dial that.
+if "$BIN" join --data "$DIR/n3" --seed "$(url 2)" --advertise "$(url 8)" \
+    --listen "127.0.0.1:$((BASE + 3))" --token-file "$DIR/token" 2> "$DIR/join3.log"; then
+    fail "a join was finished under another address than it was admitted under"
+fi
+grep -q "was admitted before as $(url 3)" "$DIR/join3.log" \
+    || fail "the moved join was refused for another reason: $(cat "$DIR/join3.log")"
 join 3 2 || fail "second join of node 3: $(cat "$DIR/join3.log")"
 AGAIN=$(sed -n 's/.*"node_id": *\([0-9]*\).*/\1/p' "$DIR/n3/node.json")
 expect "$AGAIN" "$FIRST" "the identity a finished join was given"
+cmp -s "$DIR/n3/node.key" "$DIR/key3" || fail "the finished join changed the node key"
 start 3
 nodes_up 1 3
 # Both uses are spent, and the second join of node 3 took none: a fourth
@@ -205,8 +267,13 @@ done
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 "
 
 echo "== a node is killed and comes back"
+before=$(wc -l < "$DIR/run1.log")
 stop 3 KILL 137
+# The registry takes the node for up until it boots again. Whoever runs
+# the other nodes is told by them that it cannot be reached.
+says 1 "$before" "link to node 3: "
 start 3
+says 1 "$before" "linked with node 3 again"
 shards_open 1
 # Every record was acknowledged by three nodes and two of them never
 # stopped, so nothing is lost and no gap is reported.
@@ -215,6 +282,37 @@ served invoices "bill-1 bill-2 bill-3 "
 for n in 1 2 3; do
     OUT=$(client "$n" pub orders "three-$n")
 done
+served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
+
+echo "== a node that loses the majority turns clients away"
+expect "$(http 1 ready)" 200 "readiness of a node in contact"
+# Asked to, a node names each link as it comes up.
+grep -q "control link to node 1 is up" "$DIR/run3.log" || fail "node 3 did not name its links"
+before=$(wc -l < "$DIR/run1.log")
+stop 2 KILL 137
+stop 3 KILL 137
+# One voter of three is left. For as long as its last proof of contact
+# holds it still answers, then it admits no client: what it would say may
+# be old. It keeps running, and stays reachable for the other nodes.
+for _ in $(seq 1 150); do
+    [ "$(http 1 ready)" = 503 ] && break
+    sleep 0.1
+done
+expect "$(http 1 ready)" 503 "readiness of a node without a majority"
+expect "$(http 1 health)" 200 "health of a node without a majority"
+says 1 "$before" "not ready: clients are turned away"
+# The command would go on to the other nodes it was told of, which are
+# dead: whatever it reports last, it is served nothing.
+if "$BIN" --server "$(url 1)" read orders --timeout 1s > /dev/null 2>&1; then
+    fail "a node without a majority served a client"
+fi
+kill -0 "$(cat "$DIR/pid1")" 2>/dev/null || fail "the lone node did not keep running"
+# The others return, and everything is served again.
+start 2
+start 3
+shards_open 1
+expect "$(http 1 ready)" 200 "readiness once the majority is back"
+says 1 "$before" "ready: clients are admitted"
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 
 echo "== stop"

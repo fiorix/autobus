@@ -12,6 +12,81 @@ use nkeys::{KeyPair, KeyPairType};
 /// Length of an Ed25519 signature in bytes.
 const SIGNATURE_LEN: usize = 64;
 
+/// Prefix byte for an `nkeys` user public key (`'U'`, 0-based index 20 << 3).
+const PREFIX_BYTE_USER: u8 = 20 << 3;
+
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// Encodes a raw 32-byte Ed25519 public key with the given `nkeys` prefix byte
+/// (`CRC16-XMODEM` checksum and unpadded RFC 4648 base32).
+pub(crate) fn encode_nkey_public(prefix_byte: u8, raw_key: &[u8; 32]) -> String {
+    let mut raw = [0u8; 35];
+    raw[0] = prefix_byte;
+    raw[1..33].copy_from_slice(raw_key);
+    let crc = crc16_xmodem(&raw[..33]);
+    raw[33..35].copy_from_slice(&crc.to_le_bytes());
+    base32_encode_nopad(&raw)
+}
+
+/// Encodes a raw 32-byte [`ClientKey`] into the canonical NATS user public
+/// NKey string (`U...`, 56 uppercase base32 characters with CRC16 checksum).
+pub fn encode_user_public_key(key: ClientKey) -> String {
+    encode_nkey_public(PREFIX_BYTE_USER, &key.0)
+}
+
+/// Decodes a canonical NATS user public NKey string (`U...`) into its raw
+/// 32-byte [`ClientKey`], verifying the prefix, checksum, and canonical
+/// uppercase base32 form.
+pub fn decode_user_public_key(encoded: &str) -> Result<ClientKey, NKeyError> {
+    let (prefix, raw) =
+        nkeys::from_public_key(encoded).map_err(|e| NKeyError::InvalidKey(e.to_string()))?;
+    if prefix != PREFIX_BYTE_USER {
+        return Err(NKeyError::InvalidKey("expected a user NKey (U...)".into()));
+    }
+    let key = ClientKey(raw);
+    if encode_user_public_key(key) != encoded {
+        return Err(NKeyError::InvalidKey(
+            "non-canonical user NKey encoding".into(),
+        ));
+    }
+    Ok(key)
+}
+
+fn crc16_xmodem(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in bytes {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn base32_encode_nopad(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in input {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buffer >> bits) & 0x1f) as usize;
+            out.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buffer << (5 - bits)) & 0x1f) as usize;
+        out.push(BASE32_ALPHABET[idx] as char);
+    }
+    out
+}
+
 /// Failure decoding, signing or verifying a NATS user NKey.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NKeyError {
@@ -262,5 +337,33 @@ mod tests {
         let text = format!("\n# autobus admin key\n  {}\n", seed.seed_string());
         let parsed = NKeySeed::parse(&text).expect("valid");
         assert_eq!(parsed.client_key(), seed.client_key());
+    }
+
+    #[test]
+    fn user_public_key_encode_and_decode_round_trip() {
+        let seed = NKeySeed::generate_user();
+        let encoded = encode_user_public_key(seed.client_key());
+        assert_eq!(encoded, seed.public_key());
+        assert_eq!(encoded.len(), 56);
+        assert_eq!(decode_user_public_key(&encoded), Ok(seed.client_key()));
+
+        // Arbitrary raw 32-byte keys (used in synthetic registry views) also
+        // round-trip cleanly through canonical U... encoding.
+        for fill in [0x00u8, 0x01, 0x7f, 0xff] {
+            let key = ClientKey([fill; 32]);
+            let text = encode_user_public_key(key);
+            assert!(text.starts_with('U'));
+            assert_eq!(text.len(), 56);
+            assert_eq!(decode_user_public_key(&text), Ok(key));
+        }
+
+        // Reject wrong prefix, lowercase, and corrupted checksum.
+        let account = KeyPair::new_account();
+        assert!(decode_user_public_key(&account.public_key()).is_err());
+        assert!(decode_user_public_key(&encoded.to_ascii_lowercase()).is_err());
+        let mut tampered = encoded.into_bytes();
+        tampered[10] = if tampered[10] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).expect("ascii");
+        assert!(decode_user_public_key(&tampered).is_err());
     }
 }

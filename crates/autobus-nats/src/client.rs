@@ -25,9 +25,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
-    ClusterInfoResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
-    NodePromoteResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse,
-    TokenCreateRequest, TokenCreateResponse,
+    ClusterInfoResponse, KeyListRequest, KeyListResponse, NodeListRequest, NodeListResponse,
+    NodePromoteRequest, NodePromoteResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
+    TokenListResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -92,6 +93,9 @@ pub enum ClientError {
     BatchVerify(BatchVerifyError),
     /// Request timed out waiting for a reply.
     Timeout,
+    /// Server rejected the WebSocket upgrade with HTTP 503 Service Unavailable
+    /// (for example, while starting up before ingress is ready).
+    ServiceUnavailable(String),
     /// Connection failed or closed mid-operation.
     Disconnected(String),
     /// Server sent an unexpected or unparseable protocol response.
@@ -111,6 +115,7 @@ impl fmt::Display for ClientError {
             Self::ServerErr(msg) => write!(f, "server protocol error: {msg}"),
             Self::BatchVerify(err) => err.fmt(f),
             Self::Timeout => f.write_str("request timed out"),
+            Self::ServiceUnavailable(msg) => write!(f, "server not ready: {msg}"),
             Self::Disconnected(msg) => write!(f, "disconnected: {msg}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
         }
@@ -216,6 +221,7 @@ impl Client {
         }
         let mut tried: HashSet<String> = HashSet::new();
         let mut last_err = ClientError::Disconnected("no servers tried".into());
+        let mut saw_unavailable: Option<ClientError> = None;
 
         loop {
             if let Some(dl) = deadline
@@ -245,7 +251,7 @@ impl Client {
             };
 
             let Some((idx, url)) = next_target else {
-                return Err(last_err);
+                return Err(saw_unavailable.unwrap_or(last_err));
             };
             tried.insert(url.clone());
 
@@ -272,6 +278,13 @@ impl Client {
                     return Ok(());
                 }
                 Err(err @ ClientError::Auth(_)) => return Err(err),
+                Err(err @ ClientError::ServiceUnavailable(_)) => {
+                    if self.config.verbose {
+                        eprintln!("autobus: connect to {url} failed: {err}");
+                    }
+                    saw_unavailable = Some(err.clone());
+                    last_err = err;
+                }
                 Err(err) => {
                     if self.config.verbose {
                         eprintln!("autobus: connect to {url} failed: {err}");
@@ -344,6 +357,39 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<TokenCreateResponse>(&payload)
+    }
+
+    /// Fetches one page of join tokens via `$AB.API.TOKEN.LIST` (admin
+    /// permission).
+    pub async fn token_list(
+        &self,
+        req: &TokenListRequest,
+    ) -> Result<TokenListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("TokenListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.TOKEN.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<TokenListResponse>(&payload)
+    }
+
+    /// Fetches one page of active client keys via `$AB.API.KEY.LIST` (admin
+    /// permission).
+    pub async fn key_list(&self, req: &KeyListRequest) -> Result<KeyListResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("KeyListRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.KEY.LIST",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<KeyListResponse>(&payload)
     }
 
     /// Fetches cluster overview and settings via `$AB.API.INFO` (read permission).
@@ -704,7 +750,27 @@ async fn dial_and_auth(
     )
     .await
     .map_err(|_| ClientError::Timeout)?
-    .map_err(|e| ClientError::Disconnected(e.to_string()))?;
+    .map_err(|e| match e {
+        tokio_tungstenite::tungstenite::Error::Http(resp)
+            if resp.status()
+                == tokio_tungstenite::tungstenite::http::StatusCode::SERVICE_UNAVAILABLE =>
+        {
+            ClientError::ServiceUnavailable(format!("HTTP error: {}", resp.status()))
+        }
+        tokio_tungstenite::tungstenite::Error::Http(resp)
+            if matches!(
+                resp.status(),
+                tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED
+                    | tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN
+            ) =>
+        {
+            ClientError::Auth(format!("HTTP error: {}", resp.status()))
+        }
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            ClientError::Protocol(format!("HTTP error: {}", resp.status()))
+        }
+        other => ClientError::Disconnected(other.to_string()),
+    })?;
 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut parser = ServerParser::new(DEFAULT_CONTROL_LINE_LIMIT, 8 * 1024 * 1024);

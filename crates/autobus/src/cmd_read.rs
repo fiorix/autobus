@@ -9,7 +9,8 @@ use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_nats::envelope::{ERR_CODE_INVALID_CURSOR, ERR_CODE_INVALID_REQUEST};
 use autobus_nats::{
-    Client, ClientError, ReadRequestPayload, VerifiedBatch, VerifiedItem, VerifiedRecord,
+    Client, ClientConfig, ClientError, ReadRequestPayload, VerifiedBatch, VerifiedItem,
+    VerifiedRecord,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -61,7 +62,8 @@ pub struct ReadArgs {
     #[arg(long, default_value = "1MiB", value_name = "SIZE")]
     pub max_bytes: String,
 
-    /// Follow wait per batch (e.g. `1s`). Defaults to `1s` with `--follow`.
+    /// Wait up to this duration for records when none are ready (e.g. `1s`).
+    /// Defaults to `1s` with `--follow` and `0` without.
     #[arg(long, value_name = "DUR")]
     pub wait: Option<String>,
 
@@ -271,17 +273,24 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
     };
     let op_timeout = client_config.request_timeout;
 
-    let mut client = match Client::connect(client_config).await {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("autobus read: {err}");
-            return match err {
-                ClientError::Auth(_) => EXIT_AUTH,
-                ClientError::Config(_) => EXIT_INVALID_ARG,
-                ClientError::Timeout | ClientError::Disconnected(_) => EXIT_RETRYABLE,
-                _ => EXIT_ERR,
-            };
-        }
+    let mut signals = if args.follow {
+        Some(ShutdownSignals::install())
+    } else {
+        None
+    };
+
+    let mut client = match connect_read_with_503_retry(
+        client_config,
+        op_timeout,
+        args.follow,
+        global.verbose,
+        signals.as_mut(),
+    )
+    .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return EXIT_OK,
+        Err(code) => return code,
     };
 
     let cluster_id = client.cluster_id().map(str::to_owned);
@@ -331,13 +340,9 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
     };
 
     let mut emitted_records: u64 = 0;
+    let mut wait_deadline: Option<Instant> = None;
     let mut skip_leading_gaps = args.skip_gap;
     let raw_single_no_newline = args.no_newline || args.limit == Some(1);
-    let mut signals = if args.follow {
-        Some(ShutdownSignals::install())
-    } else {
-        None
-    };
 
     loop {
         if let Some(limit) = args.limit
@@ -353,10 +358,20 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
             args.batch
                 .min(u32::try_from(rem).unwrap_or(u32::MAX).max(1))
         });
-        let req_wait_ms = if args.follow && !pending_tail {
-            u64::try_from(wait_duration.as_millis()).unwrap_or(u64::MAX)
-        } else {
+        let req_wait_ms = if pending_tail {
             0
+        } else if args.follow {
+            u64::try_from(wait_duration.as_millis()).unwrap_or(u64::MAX)
+        } else if emitted_records > 0 || wait_duration.is_zero() {
+            0
+        } else {
+            let deadline = *wait_deadline.get_or_insert_with(|| Instant::now() + wait_duration);
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                0
+            } else {
+                u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1)
+            }
         };
 
         let was_tail = pending_tail;
@@ -562,17 +577,113 @@ pub async fn run(global: &GlobalOpts, args: ReadArgs) -> u8 {
         {
             break;
         }
-        // Without --follow, stop only when the batch is empty AND the watermark
-        // did not advance past our input cursor (or a --tail check returned
-        // empty at tip). An empty batch that advanced the watermark scanned
-        // past other queues in the shard and must continue.
-        if !args.follow && item_count == 0 && (was_tail || prev_after == Some(batch.next_after)) {
-            break;
+        // Without --follow, stop once the batch is empty and no wait remains:
+        // either a --tail check returned empty with no --wait, or the watermark
+        // did not advance past our input cursor. An empty batch that advanced
+        // the watermark scanned past other queues in the shard and must
+        // continue.
+        if !args.follow && item_count == 0 {
+            let wait_remaining =
+                emitted_records == 0 && wait_deadline.is_some_and(|d| Instant::now() < d);
+            let tail_needs_wait = was_tail && !wait_duration.is_zero();
+            if !wait_remaining
+                && !tail_needs_wait
+                && (was_tail || prev_after == Some(batch.next_after))
+            {
+                break;
+            }
         }
     }
 
     client.close().await;
     EXIT_OK
+}
+
+async fn connect_read_with_503_retry(
+    config: ClientConfig,
+    op_timeout: Duration,
+    follow: bool,
+    verbose: bool,
+    mut signals: Option<&mut ShutdownSignals>,
+) -> Result<Option<Client>, u8> {
+    let start = Instant::now();
+    let deadline = if follow || op_timeout.is_zero() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + op_timeout)
+    };
+    let mut attempt: u32 = 0;
+    let mut last_503: Option<String> = None;
+
+    loop {
+        let connect_res = if let Some(sigs) = signals.as_deref_mut() {
+            tokio::select! {
+                res = Client::connect_with_deadline(config.clone(), deadline) => res,
+                _ = sigs.wait() => return Ok(None),
+            }
+        } else {
+            Client::connect_with_deadline(config.clone(), deadline).await
+        };
+
+        match connect_res {
+            Ok(client) => return Ok(Some(client)),
+            Err(ClientError::ServiceUnavailable(msg)) => {
+                last_503 = Some(msg.clone());
+                if !follow && start.elapsed() >= op_timeout {
+                    eprintln!("autobus read: server not ready: {msg}");
+                    return Err(EXIT_RETRYABLE);
+                }
+                attempt = attempt.saturating_add(1);
+                let shift = attempt.saturating_sub(1).min(8);
+                let delay = Duration::from_millis((50u64.saturating_mul(1u64 << shift)).min(1_000));
+                let sleep_dur = if follow {
+                    delay
+                } else {
+                    let rem = op_timeout.saturating_sub(start.elapsed());
+                    if rem.is_zero() {
+                        eprintln!("autobus read: server not ready: {msg}");
+                        return Err(EXIT_RETRYABLE);
+                    }
+                    delay.min(rem)
+                };
+                if verbose {
+                    eprintln!(
+                        "autobus read: server not ready ({msg}), retrying connect in {}ms",
+                        sleep_dur.as_millis()
+                    );
+                }
+                if let Some(sigs) = signals.as_deref_mut() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                        _ = sigs.wait() => return Ok(None),
+                    }
+                } else {
+                    tokio::time::sleep(sleep_dur).await;
+                }
+                if !follow && start.elapsed() >= op_timeout {
+                    eprintln!("autobus read: server not ready: {msg}");
+                    return Err(EXIT_RETRYABLE);
+                }
+            }
+            Err(ClientError::Timeout) => {
+                if let Some(msg) = last_503 {
+                    eprintln!("autobus read: server not ready: {msg}");
+                } else {
+                    eprintln!("autobus read: {}", ClientError::Timeout);
+                }
+                return Err(EXIT_RETRYABLE);
+            }
+            Err(err) => {
+                eprintln!("autobus read: {err}");
+                return Err(match err {
+                    ClientError::Auth(_) => EXIT_AUTH,
+                    ClientError::Config(_) => EXIT_INVALID_ARG,
+                    ClientError::Disconnected(_) => EXIT_RETRYABLE,
+                    _ => EXIT_ERR,
+                });
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

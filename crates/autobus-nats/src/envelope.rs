@@ -254,6 +254,21 @@ impl ErrorEnvelope {
         }
     }
 
+    /// Builds a non-retryable refusal envelope when a `TokenCreate` command
+    /// applied at or after its own `expires_ms`.
+    pub fn token_expired() -> Self {
+        Self {
+            error: ErrorBody {
+                code: 409,
+                err_code: ERR_CODE_CONFLICT,
+                description: "token expiry had already passed when the command applied".to_owned(),
+                retryable: false,
+                reason: "token_expired".to_owned(),
+                required_bytes: None,
+            },
+        }
+    }
+
     /// Builds a 403 permission-denied envelope for a refused publish carrying a
     /// reply subject.
     pub fn permission_denied(description: impl Into<String>) -> Self {

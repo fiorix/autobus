@@ -77,10 +77,26 @@ fn init_refuses_a_bad_request_before_it_creates_anything() {
     std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).expect("a link");
     // The key would sit where the data directory has to be made.
     let above = dir.join("data");
-    let cases: [(&str, Vec<&str>, &Path); 12] = [
+    let cases: [(&str, Vec<&str>, &Path); 16] = [
         (
             "a replication the design does not have",
             vec!["--replication", "2"],
+            &key,
+        ),
+        ("a role no node has", vec!["--roles", "storage,chef"], &key),
+        (
+            "a largest window that is no duration",
+            vec!["--max-dedup-window", "soon"],
+            &key,
+        ),
+        (
+            "a largest window shorter than the one the cluster starts with",
+            vec!["--max-dedup-window", "10s"],
+            &key,
+        ),
+        (
+            "a largest window that reaches the retention",
+            vec!["--max-dedup-window", "72h"],
             &key,
         ),
         ("no shards", vec!["--shards", "0"], &key),
@@ -170,6 +186,190 @@ fn an_init_that_was_interrupted_is_finished_by_the_next_one() {
     // A finished directory is not initialised again.
     let out = init(&data, &dir.join("other.nk"), &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_no_key_accounts_for_is_refused_and_left_alone() {
+    let dir = scratch("unaccounted");
+    let key = dir.join("admin.nk");
+    // A real node seed, taken from a node made for the purpose.
+    let made = dir.join("made");
+    let out = init(&made, &dir.join("made.nk"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = fs::read_to_string(made.join("node.key")).expect("a node key");
+    let seed = text
+        .lines()
+        .find(|line| !line.starts_with('#'))
+        .expect("a seed")
+        .to_owned();
+    // A registry directory and nothing that says whose it is.
+    let orphan = dir.join("orphan");
+    fs::create_dir_all(orphan.join("registry")).expect("a directory");
+    fs::write(orphan.join("registry").join("log"), "kept").expect("a file");
+    // A node key that names no purpose, as a file put there by hand.
+    let foreign = dir.join("foreign");
+    fs::create_dir_all(&foreign).expect("a directory");
+    fs::write(foreign.join("node.key"), format!("{seed}\n")).expect("a file");
+    // A key that says the directory was being made into a node of some
+    // cluster by a join that did not finish.
+    let joining = dir.join("joining");
+    fs::create_dir_all(&joining).expect("a directory");
+    let line = format!(
+        "# autobus node key, made to join cluster {}\n{seed}\n",
+        "ab".repeat(16)
+    );
+    fs::write(joining.join("node.key"), &line).expect("a file");
+    fs::create_dir_all(joining.join("registry")).expect("a directory");
+    // A key that says it was made to create a cluster, as an init leaves
+    // one that did not finish, and whose seed is cut short: it accounts
+    // for nothing, and what lies beside it stays.
+    let damaged = dir.join("damaged");
+    fs::create_dir_all(damaged.join("registry").join("empty")).expect("a directory");
+    fs::write(damaged.join("registry").join("log"), "kept").expect("a file");
+    fs::write(
+        damaged.join("node.key"),
+        format!(
+            "# autobus node key, made to create cluster {}\n{}\n",
+            "cd".repeat(16),
+            &seed[..seed.len() / 2]
+        ),
+    )
+    .expect("a file");
+
+    // A key with a purpose and two seeds: nobody can say which is the
+    // node's.
+    let doubled = dir.join("doubled");
+    fs::create_dir_all(doubled.join("registry")).expect("a directory");
+    fs::write(
+        doubled.join("node.key"),
+        format!(
+            "# autobus node key, made to create cluster {}\n{seed}\n{seed}\n",
+            "ef".repeat(16)
+        ),
+    )
+    .expect("a file");
+
+    for (what, data, word) in [
+        (
+            "a key with two seeds",
+            &doubled,
+            "nothing says what it belongs to",
+        ),
+        (
+            "a registry without a key",
+            &orphan,
+            "nothing says what it belongs to",
+        ),
+        (
+            "a key without a purpose",
+            &foreign,
+            "nothing says what it belongs to",
+        ),
+        ("an unfinished join", &joining, "unfinished join"),
+        (
+            "a key cut short",
+            &damaged,
+            "nothing says what it belongs to",
+        ),
+    ] {
+        let before = listing(data);
+        let out = init(data, &key, &[]);
+        assert_eq!(out.status.code(), Some(2), "{what}: {}", stderr(&out));
+        assert!(stderr(&out).contains(word), "{what}: {}", stderr(&out));
+        // The store's own lock file aside, nothing was added, changed or
+        // removed, and no admin key was written.
+        assert_eq!(listing(data), before, "{what}");
+        assert!(!key.exists(), "{what} wrote a key");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_init_retried_without_its_metadata_directory_still_keeps_the_admin_key_out_of_it() {
+    let dir = scratch("paired");
+    let data = dir.join("data");
+    let meta = dir.join("meta");
+    let key = dir.join("admin.nk");
+    let meta_arg = meta.to_str().expect("a path").to_owned();
+    let out = init(&data, &key, &["--meta-dir", &meta_arg]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // The run is cut short before its node file, and the data directory
+    // remembers which metadata directory it was paired with.
+    fs::remove_file(meta.join("node.json")).expect("removed");
+    fs::remove_file(&key).expect("removed");
+    let before = listing(&meta);
+    // The retry names no metadata directory, and asks for its admin key
+    // inside the one the first run used.
+    let inside = meta.join("admin.nk");
+    let out = init(&data, &inside, &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("overlap"), "{}", stderr(&out));
+    assert!(!inside.exists());
+    assert_eq!(listing(&meta), before);
+    // With the key outside, the retry finishes the node in the paired
+    // directory.
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(meta.join("node.json").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Everything below `dir`: every directory, also an empty one, and every
+// file with its bytes. Only the store's own lock file, at the top, is
+// left out.
+fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).expect("readable") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                found.push((path.clone(), None));
+                todo.push(path);
+            } else if path != dir.join("lock") {
+                found.push((path.clone(), Some(fs::read(&path).expect("readable"))));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_ca_file_that_holds_no_certificate_is_refused_before_anything_opens() {
+    let dir = scratch("ca");
+    let data = dir.join("data");
+    let key = dir.join("admin.nk");
+    let out = init(&data, &key, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let before = listing(&data);
+    let empty = dir.join("empty.pem");
+    fs::write(&empty, "not a certificate\n").expect("a file");
+    for (what, file, word) in [
+        (
+            "a file that is not there",
+            dir.join("missing.pem"),
+            "the CA file",
+        ),
+        (
+            "a file without a certificate",
+            empty,
+            "holds no PEM certificate",
+        ),
+    ] {
+        let out = Command::new(BIN)
+            .args(["--ca"])
+            .arg(&file)
+            .args(["run", "--allow-unsafe-fs", "--data"])
+            .arg(&data)
+            .output()
+            .expect("run runs");
+        assert_eq!(out.status.code(), Some(2), "{what}: {}", stderr(&out));
+        assert!(stderr(&out).contains(word), "{what}: {}", stderr(&out));
+        // The node was not started: nothing in its directory moved.
+        assert_eq!(listing(&data), before, "{what}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
