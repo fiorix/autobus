@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use autobus_core::id::{Member, NodeId, Slot};
+use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{FenceReceipt, Phase, RegistryView};
 use autobus_core::store::{LocalStore, StoreOp};
 use autobus_core::time::MonoTime;
@@ -67,6 +68,32 @@ fn store_request(epoch: u32, required: u64, offsets: std::ops::RangeInclusive<u6
     })
 }
 
+// The link a request of `node` arrives on. The sequencer's boot is the one
+// the epochs of these tests name; any other peer is some booted node.
+fn via(node: NodeId, class: LinkClass) -> Origin {
+    let boot = if node == NodeId(SEQUENCER) { 5 } else { 1 };
+    Origin {
+        peer: PeerId {
+            node,
+            boot: Some(Slot(boot)),
+        },
+        class,
+        dialed: false,
+        link: 1,
+    }
+}
+
+fn ask(
+    replica: &mut Replica,
+    store: &mut ModelStore,
+    from: NodeId,
+    request: Request,
+    out: &mut Vec<Output>,
+) {
+    let origin = via(from, request.class());
+    replica.on_request(store, MonoTime::ZERO, origin, request, out);
+}
+
 // Feeds completed store events back into the replica.
 fn pump(replica: &mut Replica, store: &mut ModelStore, out: &mut Vec<Output>) {
     loop {
@@ -85,7 +112,7 @@ fn pump(replica: &mut Replica, store: &mut ModelStore, out: &mut Vec<Output>) {
 fn answers(out: &[Output]) -> Vec<StoreAnswer> {
     out.iter()
         .filter_map(|output| match output {
-            Output::Send {
+            Output::Reply {
                 reply: Reply::Store { answer, .. },
                 ..
             } => Some(*answer),
@@ -100,9 +127,9 @@ fn the_first_store_waits_for_the_open_marker_and_later_ones_do_not() {
     let mut out = Vec::new();
     let from = NodeId(SEQUENCER);
 
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 1..=2),
         &mut out,
@@ -114,9 +141,9 @@ fn the_first_store_waits_for_the_open_marker_and_later_ones_do_not() {
     assert_eq!(store.marker(key(0, 1)), Marker::Open);
 
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 3..=3),
         &mut out,
@@ -132,9 +159,9 @@ fn a_repeat_is_acknowledged_and_a_hole_or_conflict_is_refused() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     let from = NodeId(SEQUENCER);
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 1..=3),
         &mut out,
@@ -142,16 +169,16 @@ fn a_repeat_is_acknowledged_and_a_hole_or_conflict_is_refused() {
     pump(&mut replica, &mut store, &mut out);
     out.clear();
 
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 2..=3),
         &mut out,
     );
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 5..=5),
         &mut out,
@@ -163,7 +190,7 @@ fn a_repeat_is_acknowledged_and_a_hole_or_conflict_is_refused() {
         committed: Offset::ZERO,
         records: vec![record(key(0, 1), 3, "invoices", None)],
     });
-    replica.on_request(&mut store, MonoTime::ZERO, from, request, &mut out);
+    ask(&mut replica, &mut store, from, request, &mut out);
     assert_eq!(
         answers(&out),
         [
@@ -180,9 +207,9 @@ fn a_repeat_is_acknowledged_and_a_hole_or_conflict_is_refused() {
 fn a_store_ahead_of_the_applied_registry_is_answered_behind() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(SEQUENCER),
         store_request(1, 12, 1..=1),
         &mut out,
@@ -197,9 +224,9 @@ fn a_store_ahead_of_the_applied_registry_is_answered_behind() {
     // Once caught up the same request is stored.
     replica.on_view(open_epoch(12));
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(SEQUENCER),
         store_request(1, 12, 1..=1),
         &mut out,
@@ -213,9 +240,9 @@ fn a_later_boot_never_resumes_the_assignment_of_an_earlier_one() {
     // The view still names boot 6 as the replica; this process is boot 20.
     let (mut replica, mut store) = booted(20, open_epoch(21));
     let mut out = Vec::new();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(SEQUENCER),
         store_request(1, 8, 1..=1),
         &mut out,
@@ -252,9 +279,9 @@ fn a_successor_stores_only_once_every_earlier_end_is_fixed() {
     ] {
         let (mut replica, mut store) = booted(6, with_predecessor(phase));
         let mut out = Vec::new();
-        replica.on_request(
+        ask(
+            &mut replica,
             &mut store,
-            MonoTime::ZERO,
             NodeId(SEQUENCER),
             store_request(2, 11, 1..=1),
             &mut out,
@@ -266,9 +293,9 @@ fn a_successor_stores_only_once_every_earlier_end_is_fixed() {
         // The decided predecessor itself takes nothing more.
         if expected.is_none() {
             out.clear();
-            replica.on_request(
+            ask(
+                &mut replica,
                 &mut store,
-                MonoTime::ZERO,
                 NodeId(SEQUENCER),
                 store_request(1, 8, 1..=1),
                 &mut out,
@@ -304,18 +331,18 @@ fn sealed(out: &[Output]) -> (Vec<FenceReceipt>, Vec<TailReport>) {
     let mut tails = Vec::new();
     for output in out {
         match output {
-            Output::Send {
-                to,
+            Output::Reply {
+                origin,
                 reply: Reply::Fenced(receipt),
             } => {
-                assert_eq!(*to, COORDINATOR);
+                assert_eq!(origin.peer.node, COORDINATOR);
                 fences.push(*receipt);
             }
-            Output::Send {
-                to,
+            Output::Reply {
+                origin,
                 reply: Reply::Sealed(answer),
             } => {
-                assert_eq!(*to, COORDINATOR);
+                assert_eq!(origin.peer.node, COORDINATOR);
                 tails.push(answer.tail.clone().expect("a sealed answer has a tail"));
             }
             _ => {}
@@ -329,9 +356,9 @@ fn a_seal_fences_first_and_then_reports_the_flushed_tail() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     let from = NodeId(SEQUENCER);
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 1..=3),
         &mut out,
@@ -341,13 +368,13 @@ fn a_seal_fences_first_and_then_reports_the_flushed_tail() {
         member: member(1, 6),
         committed: offset(2),
     });
-    replica.on_request(&mut store, MonoTime::ZERO, from, commit, &mut out);
+    ask(&mut replica, &mut store, from, commit, &mut out);
     out.clear();
 
     // The replica has not applied the superseding slot yet.
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
@@ -356,8 +383,8 @@ fn a_seal_fences_first_and_then_reports_the_flushed_tail() {
         out,
         [
             Output::CatchUp { through: Slot(9) },
-            Output::Send {
-                to: COORDINATOR,
+            Output::Reply {
+                origin: via(COORDINATOR, LinkClass::Control),
                 reply: Reply::SealBehind {
                     member: member(1, 6),
                     applied: Slot(8)
@@ -368,18 +395,18 @@ fn a_seal_fences_first_and_then_reports_the_flushed_tail() {
 
     replica.on_view(superseded(9));
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
     );
     // Admission is closed at once, before the fence is synced.
     let mut late = Vec::new();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 4..=4),
         &mut late,
@@ -408,9 +435,9 @@ fn a_seal_fences_first_and_then_reports_the_flushed_tail() {
 
     // A repeated seal returns the persisted evidence.
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
@@ -425,9 +452,9 @@ fn a_seal_fences_first_and_then_reports_the_flushed_tail() {
 fn an_epoch_that_never_stored_is_fenced_and_clean_at_zero() {
     let (mut replica, mut store) = booted(6, superseded(9));
     let mut out = Vec::new();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
@@ -445,9 +472,9 @@ fn restarted(clean: bool) -> (Replica, ModelStore) {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     let from = NodeId(SEQUENCER);
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 1..=2),
         &mut out,
@@ -457,9 +484,9 @@ fn restarted(clean: bool) -> (Replica, ModelStore) {
         .submit(StoreOp::Flush, MonoTime::ZERO)
         .expect("flush accepted");
     pump(&mut replica, &mut store, &mut out);
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 3..=3),
         &mut out,
@@ -483,9 +510,9 @@ fn a_later_boot_seals_for_the_old_member_after_a_clean_stop() {
     assert_eq!(store.startup().last_boot, Some(incarnation(2, 6)));
     assert_eq!(store.startup().highest_slot, Slot(8));
     let mut out = Vec::new();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
@@ -506,9 +533,9 @@ fn a_later_boot_reports_a_dirty_prefix_after_an_unclean_stop() {
     assert!(!survivor.clean);
     assert_eq!(survivor.durable, offset(2));
     let mut out = Vec::new();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
@@ -525,9 +552,9 @@ fn a_failed_seal_flush_leaves_the_epoch_dirty() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     let from = NodeId(SEQUENCER);
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 1..=3),
         &mut out,
@@ -535,9 +562,9 @@ fn a_failed_seal_flush_leaves_the_epoch_dirty() {
     pump(&mut replica, &mut store, &mut out);
     replica.on_view(superseded(9));
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 9),
         &mut out,
@@ -556,9 +583,9 @@ fn durable_progress_is_reported_to_the_sequencer() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     let from = NodeId(SEQUENCER);
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         from,
         store_request(1, 8, 1..=2),
         &mut out,
@@ -571,7 +598,7 @@ fn durable_progress_is_reported_to_the_sequencer() {
     pump(&mut replica, &mut store, &mut out);
     assert_eq!(
         out,
-        [Output::Send {
+        [Output::Report {
             to: NodeId(SEQUENCER),
             reply: Reply::Durable {
                 member: member(1, 6),
@@ -586,9 +613,9 @@ fn a_seal_for_another_node_or_an_open_epoch_gets_no_answer() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     // The epoch is not superseded.
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         COORDINATOR,
         seal(1, 6, 8),
         &mut out,
@@ -602,7 +629,7 @@ fn a_seal_for_another_node_or_an_open_epoch_gets_no_answer() {
         member: other,
         required_slot: Slot(9),
     });
-    replica.on_request(&mut store, MonoTime::ZERO, COORDINATOR, request, &mut out);
+    ask(&mut replica, &mut store, COORDINATOR, request, &mut out);
     assert!(out.is_empty());
     assert_eq!(store.pending(), 0);
 }
@@ -612,9 +639,9 @@ fn a_store_must_come_from_the_sequencer_and_name_at_least_the_gate() {
     let (mut replica, mut store) = booted(6, open_epoch(8));
     let mut out = Vec::new();
     // Another node sends a store that names the right member.
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(7),
         store_request(1, 8, 1..=1),
         &mut out,
@@ -625,12 +652,12 @@ fn a_store_must_come_from_the_sequencer_and_name_at_least_the_gate() {
         member: member(1, 6),
         committed: offset(1),
     });
-    replica.on_request(&mut store, MonoTime::ZERO, NodeId(7), commit, &mut out);
+    ask(&mut replica, &mut store, NodeId(7), commit, &mut out);
     // The sequencer names a slot below the one that created the epoch.
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(SEQUENCER),
         store_request(1, 7, 1..=1),
         &mut out,
@@ -663,9 +690,9 @@ fn a_superseded_epoch_keeps_the_gate_of_the_decisions_before_it() {
     let mut out = Vec::new();
     // A store that requires only the creation would have the open
     // marker record a slot from before the epoch could be written.
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(SEQUENCER),
         store_request(2, 9, 1..=1),
         &mut out,
@@ -674,9 +701,9 @@ fn a_superseded_epoch_keeps_the_gate_of_the_decisions_before_it() {
     assert_eq!(store.marker(key(0, 2)), Marker::Empty);
     // One that requires the decision is taken.
     out.clear();
-    replica.on_request(
+    ask(
+        &mut replica,
         &mut store,
-        MonoTime::ZERO,
         NodeId(SEQUENCER),
         store_request(2, 12, 1..=1),
         &mut out,

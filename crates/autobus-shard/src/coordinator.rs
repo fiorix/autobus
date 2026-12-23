@@ -684,6 +684,8 @@ mod tests {
             state: NodeState::Active,
             up,
             boot: Some(Slot(boot)),
+            stopped: false,
+            suspected_by: std::collections::BTreeMap::new(),
         }
     }
 

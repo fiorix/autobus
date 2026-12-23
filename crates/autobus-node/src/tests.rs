@@ -19,7 +19,7 @@ use autobus_core::ingress::{
 };
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, RegistryClient,
+    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, ProposalId, RegistryClient,
     RegistryEvent, RegistryView, RequestId, Settings, SubmitError,
 };
 use autobus_core::store::{LocalStore, Started, Startup, StoreError, StoreEvent, StoreOp, Ticket};
@@ -30,6 +30,8 @@ use autobus_storage::{Memory, Store, Worker};
 use bytes::Bytes;
 
 use crate::{Clock, Config, Core, ReadId, Status};
+
+mod cluster;
 
 const GENERATION: GenerationId = GenerationId([0x47; 16]);
 const NODE: NodeId = NodeId(1);
@@ -91,6 +93,10 @@ impl Handle {
         let booting = matches!(commands[..], [Command::Boot { .. }]);
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: request.0,
+            },
             from: if booting { None } else { self.boot },
             commands: commands.clone(),
         };
@@ -152,6 +158,10 @@ impl RegistryClient for Handle {
             };
             let proposal = Proposal {
                 version: SCHEMA_VERSION,
+                id: ProposalId {
+                    process: [1; 16],
+                    seq: 0,
+                },
                 from: None,
                 commands,
             };
@@ -189,8 +199,10 @@ struct Stepped {
     fail_shutdown: bool,
     // IO stops completing from the moment a shutdown is asked for.
     hold_at_shutdown: bool,
+    // A shutdown is turned away, as while reads hold the store.
+    busy_at_shutdown: bool,
     shutdown: Option<Ticket>,
-    // How often a shutdown was asked for.
+    // How often a shutdown was accepted.
     shutdowns: u32,
 }
 
@@ -202,6 +214,7 @@ impl Stepped {
             hold: false,
             fail_shutdown: false,
             hold_at_shutdown: false,
+            busy_at_shutdown: false,
             shutdown: None,
             shutdowns: 0,
         }
@@ -215,6 +228,9 @@ impl LocalStore for Stepped {
 
     fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started, StoreError> {
         let closing = matches!(op, StoreOp::Shutdown);
+        if closing && self.busy_at_shutdown {
+            return Err(StoreError::Busy);
+        }
         let started = self.store.submit(op, now)?;
         if closing {
             self.shutdowns += 1;
@@ -325,6 +341,10 @@ impl Machine {
         };
         let proposal = Proposal {
             version: SCHEMA_VERSION,
+            id: ProposalId {
+                process: [0; 16],
+                seq: 0,
+            },
             from: None,
             commands: vec![Command::Bootstrap(Box::new(bootstrap))],
         };
@@ -1151,4 +1171,49 @@ fn an_unknown_boot_under_a_stop_does_not_end_as_a_clean_stop() {
     machine.poll();
     assert_eq!(machine.core().status(), Status::Stopped);
     assert_eq!(machine.commands()[..2], ["Boot", "Down"]);
+}
+
+fn fault(machine: &mut Machine) {
+    let view = Arc::clone(machine.core().view());
+    let key = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    machine.store().inject = Some(StoreEvent::Fault {
+        key,
+        last_durable: autobus_core::id::Offset::ZERO,
+        error: StoreError::Io,
+    });
+    machine.poll();
+}
+
+#[test]
+fn a_failed_node_asks_nothing_of_its_store_once_the_grace_ran_out() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    // The store cannot close while something holds it.
+    machine.store().busy_at_shutdown = true;
+    fault(&mut machine);
+    machine.pass(4_999);
+    assert_eq!(machine.core().status(), Status::Stopping);
+    // It lets go exactly when the grace ends. The node does not start a
+    // close now that it could no longer wait for.
+    machine.store().busy_at_shutdown = false;
+    machine.pass(1);
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+    assert_eq!(machine.store().shutdowns, 0);
+}
+
+#[test]
+fn a_failed_node_waits_for_its_store_no_longer_than_the_grace() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    // The close is accepted and then never completes.
+    machine.store().hold_at_shutdown = true;
+    fault(&mut machine);
+    machine.pass(4_999);
+    assert_eq!(machine.core().status(), Status::Stopping);
+    machine.pass(1);
+    assert_eq!(machine.core().status(), Status::Halted(HaltReason::Storage));
+    assert_eq!(machine.store().shutdowns, 1);
 }

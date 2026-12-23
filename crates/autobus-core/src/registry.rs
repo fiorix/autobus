@@ -375,8 +375,9 @@ pub struct Genesis {
     pub leader_order: Vec<ReplicaId>,
     /// The largest consensus entry, in bytes.
     pub max_entry_bytes: u32,
-    /// The largest consensus message, in bytes. It fits one unchunked peer
-    /// message, [`MAX_UNCHUNKED`](crate::peer::MAX_UNCHUNKED).
+    /// The largest consensus message, in bytes. It is at most
+    /// [`MAX_CONSENSUS_FRAME`](crate::peer::MAX_CONSENSUS_FRAME), so that
+    /// it crosses a control link whole.
     pub max_message_bytes: u32,
 }
 
@@ -1021,7 +1022,9 @@ pub struct RegistryView {
     pub nodes: Arc<BTreeMap<NodeId, NodeView>>,
     /// Active client keys and what each may do.
     pub keys: Arc<BTreeMap<ClientKey, Permissions>>,
-    /// The join tokens that still admit.
+    /// The join tokens the registry holds: every one that has not expired,
+    /// whether it has uses left or not. A token that is used up stays
+    /// until it expires, so that creating it again changes nothing.
     pub tokens: Arc<BTreeMap<TokenId, TokenView>>,
     /// Every shard, indexed by [`ShardId`].
     pub shards: Vec<Arc<ShardView>>,
