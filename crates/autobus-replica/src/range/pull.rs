@@ -249,10 +249,13 @@ impl Replica {
         result: Result<RangeDone, RangeError>,
     ) -> Result<(Install, u64), RangeError> {
         let (_, epoch) = self.check_call(&pull.work)?;
-        if now >= pull.work.deadline {
-            return Err(RangeError::Busy);
-        }
         let page = match result {
+            // The deadline rules out an install. A matching report
+            // that the source lacks the bytes still matters.
+            Err(error @ (RangeError::Corrupt(_) | RangeError::Unavailable(_))) => {
+                return Err(error);
+            }
+            _ if now >= pull.work.deadline => return Err(RangeError::Busy),
             Ok(RangeDone::Page(page)) => page,
             Ok(RangeDone::Verified(_)) => return Err(RangeError::Invalid),
             // The source catches up against its own registry. This
