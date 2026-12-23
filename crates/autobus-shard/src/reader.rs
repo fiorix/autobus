@@ -1,0 +1,918 @@
+//! The read planner: it turns one read request into reads of the local
+//! store and reported gaps, in position order, and never past what is
+//! released.
+//!
+//! Release follows log order. A recovered epoch is readable through its
+//! end, with its declared losses reported as gaps. A superseded epoch that
+//! is not recovered yet is readable through its proven commit and nothing
+//! after it is, however far later epochs have advanced. The current epoch
+//! is readable through the commit this node knows.
+
+use std::collections::BTreeMap;
+
+use autobus_core::id::{Epoch, EpochKey, GenerationId, Offset};
+use autobus_core::ingress::{Gap, GapKind, ReadBatch, ReadError, ReadItem, ReadRequest, ReadStart};
+use autobus_core::position::Cursor;
+use autobus_core::range::LossRange;
+use autobus_core::registry::{EpochView, Phase, RegistryView, ShardView};
+use autobus_core::store::{ReadItems, ReadOp, ReadPage, Select, StoreError};
+use autobus_core::time::MonoTime;
+
+/// What the host does next for a read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Submit `op` to the local store and report the page with
+    /// [`Reader::on_page`], or the failure with [`Reader::on_error`].
+    Read(ReadOp),
+    /// Nothing more is released now. A read that waits calls
+    /// [`Reader::step`] again when the commit or the registry moves; any
+    /// read may end here with [`Reader::finish`].
+    Idle,
+    /// The batch is full or failed.
+    Done(Result<ReadBatch, ReadError>),
+}
+
+/// One read in progress.
+#[derive(Debug)]
+pub struct Reader {
+    request: ReadRequest,
+    // Where the scan stands. Everything through it is delivered, reported
+    // as a gap or proven not to match.
+    at: Cursor,
+    items: Vec<ReadItem>,
+    bytes: u64,
+    // Skip records stamped before this, until the first one that is not.
+    since_ms: Option<u64>,
+    failed: Option<ReadError>,
+    // The store had nothing to add to the last stretch asked for.
+    stalled: bool,
+    // How far this node's own copy of an unrecovered epoch may be served.
+    local: BTreeMap<EpochKey, Offset>,
+}
+
+impl Reader {
+    /// Starts a read of `shard`. `open_committed` is the commit this node
+    /// knows for the shard's current epoch.
+    pub fn new(
+        request: ReadRequest,
+        view: &RegistryView,
+        shard: &ShardView,
+        open_committed: Offset,
+    ) -> Result<Self, ReadError> {
+        let oldest = match shard.epochs.first() {
+            Some(first) => Cursor::At {
+                generation: first.key.generation,
+                epoch: first.key.epoch,
+                offset: Offset::ZERO,
+            },
+            // Nothing was ever assigned: the entry of the active generation.
+            None => {
+                Cursor::GenerationStart(view.active_generation().ok_or(ReadError::Unavailable)?)
+            }
+        };
+        let (at, since_ms) = match request.start {
+            ReadStart::Oldest => (oldest, None),
+            ReadStart::Time(ms) => (oldest, Some(ms)),
+            ReadStart::Tail => (release_tip(shard, open_committed).unwrap_or(oldest), None),
+            ReadStart::After(cursor) => {
+                check_cursor(view, shard, &cursor)?;
+                (cursor, None)
+            }
+        };
+        if request.max_items == 0 {
+            return Err(ReadError::InvalidRequest);
+        }
+        Ok(Self {
+            request,
+            at,
+            items: Vec::new(),
+            bytes: 0,
+            since_ms,
+            failed: None,
+            stalled: false,
+            local: BTreeMap::new(),
+        })
+    }
+
+    /// Bounds what this node serves from its own copy of epochs that are
+    /// not recovered. A member that restarted uncleanly holds a verified
+    /// prefix it cannot vouch for beyond the commit it had saved, whatever
+    /// commit the registry has since proven.
+    #[must_use]
+    pub fn limit_local(mut self, saved_commits: BTreeMap<EpochKey, Offset>) -> Self {
+        self.local = saved_commits;
+        self
+    }
+
+    /// Whether the batch holds a record or a gap already. A read that
+    /// waits returns as soon as it does.
+    pub fn has_items(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    /// Advances the read as far as the applied state allows without IO.
+    pub fn step(&mut self, shard: &ShardView, open_committed: Offset, deadline: MonoTime) -> Step {
+        if let Some(error) = self.failed.take() {
+            return Step::Done(Err(error));
+        }
+        loop {
+            if self.items.len() >= self.request.max_items as usize {
+                return Step::Done(Ok(self.batch()));
+            }
+            // Bring the cursor into the form "after an offset of an epoch".
+            let (index, offset) = match self.locate(shard) {
+                Some(found) => found,
+                None => return Step::Idle,
+            };
+            // Release follows log order: nothing after the first epoch
+            // that is not recovered is served, wherever the cursor points.
+            if first_unrecovered(shard).is_some_and(|barrier| index > barrier) {
+                return Step::Idle;
+            }
+            let epoch = &shard.epochs[index];
+            let losses: &[LossRange] = epoch.decision.as_ref().map_or(&[], |d| &d.losses);
+            let (limit, complete) = match epoch.phase {
+                Phase::Recovered => (
+                    epoch.decision.as_ref().map_or(Offset::ZERO, |d| d.end),
+                    true,
+                ),
+                Phase::Open if shard.current == Some(epoch.key) => (open_committed, false),
+                _ => {
+                    let released = unrecovered_limit(epoch);
+                    let local = self.local.get(&epoch.key).copied();
+                    (local.map_or(released, |cap| cap.min(released)), false)
+                }
+            };
+            if offset >= limit {
+                if !complete {
+                    return Step::Idle;
+                }
+                // The epoch is consumed. An unknown tail is reported once,
+                // by moving to the cursor that resumes after it.
+                let tail_lost = losses.iter().any(|loss| loss.last().is_none());
+                let already_past = matches!(self.at, Cursor::EpochEnd { .. });
+                if tail_lost && !already_past {
+                    self.at = Cursor::EpochEnd {
+                        generation: epoch.key.generation,
+                        epoch: epoch.key.epoch,
+                    };
+                    self.items.push(ReadItem::Gap(Gap {
+                        kind: GapKind::Loss,
+                        next_after: self.at,
+                        reason: None,
+                    }));
+                    continue;
+                }
+                match shard.epochs.get(index + 1) {
+                    Some(next) => {
+                        self.at = start_of(next);
+                        continue;
+                    }
+                    None => return Step::Idle,
+                }
+            }
+            // A declared loss right ahead is reported instead of read.
+            let next = offset
+                .next()
+                .expect("below a limit, so not the last offset");
+            if complete
+                && let Some(loss) = losses.iter().find(|loss| loss.contains(next))
+                && let Some(last) = loss.last()
+            {
+                self.at = at(epoch, last.min(limit));
+                self.items.push(ReadItem::Gap(Gap {
+                    kind: GapKind::Loss,
+                    next_after: self.at,
+                    reason: None,
+                }));
+                continue;
+            }
+            if self.stalled {
+                return Step::Idle;
+            }
+            // Read up to the next declared loss, or to the limit.
+            let through = losses
+                .iter()
+                .filter(|_| complete)
+                .map(LossRange::first)
+                .filter(|first| *first > next)
+                .filter_map(|first| Offset::new(first.get() - 1))
+                .min()
+                .map_or(limit, |before_loss| before_loss.min(limit));
+            return Step::Read(ReadOp {
+                key: epoch.key,
+                after: offset,
+                through,
+                select: Select::Queue(self.request.queue.clone()),
+                start_ms: self.since_ms,
+                max_items: self.request.max_items - self.items.len() as u32,
+                max_bytes: self.request.max_bytes.saturating_sub(self.bytes),
+                deadline,
+            });
+        }
+    }
+
+    /// Takes the page the store returned for the last [`Step::Read`].
+    pub fn on_page(&mut self, op: &ReadOp, page: ReadPage) {
+        let ReadItems::Records(records) = page.items else {
+            self.failed = Some(ReadError::Unavailable);
+            return;
+        };
+        // The scan made no progress: the store holds no more of this
+        // stretch than was already seen.
+        self.stalled = records.is_empty() && page.scanned_through <= op.after;
+        if !records.is_empty() {
+            // Timestamps can step back across epochs, so the time bound
+            // only finds where to start.
+            self.since_ms = None;
+        }
+        for record in records {
+            self.bytes += record.encoded_len() as u64;
+            self.items.push(ReadItem::Record(record));
+        }
+        if page.scanned_through > op.after {
+            self.at = Cursor::At {
+                generation: op.key.generation,
+                epoch: op.key.epoch,
+                offset: page.scanned_through,
+            };
+        }
+    }
+
+    /// Takes the failure the store returned for the last [`Step::Read`].
+    pub fn on_error(&mut self, error: StoreError) {
+        match error {
+            // The first record alone does not fit the byte limit. With
+            // something already in the batch, the batch simply ends here.
+            StoreError::TooLarge { required } if self.items.is_empty() => {
+                self.failed = Some(ReadError::TooLarge { required });
+            }
+            StoreError::TooLarge { .. } => self.stalled = true,
+            _ if self.items.is_empty() => self.failed = Some(ReadError::Unavailable),
+            // What was read so far is still a correct prefix.
+            _ => self.stalled = true,
+        }
+    }
+
+    /// Ends the read with what it has. The watermark never passes anything
+    /// undelivered.
+    pub fn finish(self) -> Result<ReadBatch, ReadError> {
+        match self.failed {
+            Some(error) => Err(error),
+            None => Ok(self.batch()),
+        }
+    }
+
+    fn batch(&self) -> ReadBatch {
+        ReadBatch {
+            items: self.items.clone(),
+            next_after: self.at,
+        }
+    }
+
+    // The epoch the cursor stands in and the offset it stands after.
+    // `None` when the cursor points past everything the shard holds.
+    fn locate(&mut self, shard: &ShardView) -> Option<(usize, Offset)> {
+        match self.at {
+            Cursor::At {
+                generation,
+                epoch,
+                offset,
+            } => {
+                let index = position(shard, generation, epoch)?;
+                Some((index, offset))
+            }
+            Cursor::GenerationStart(generation) => {
+                let index = shard
+                    .epochs
+                    .iter()
+                    .position(|e| e.key.generation == generation)?;
+                self.at = start_of(&shard.epochs[index]);
+                Some((index, Offset::ZERO))
+            }
+            Cursor::EpochEnd { generation, epoch } => {
+                let index = position(shard, generation, epoch)?;
+                let next = shard.epochs.get(index + 1)?;
+                self.at = start_of(next);
+                Some((index + 1, Offset::ZERO))
+            }
+        }
+    }
+}
+
+fn position(shard: &ShardView, generation: GenerationId, epoch: Epoch) -> Option<usize> {
+    shard
+        .epochs
+        .iter()
+        .position(|e| e.key.generation == generation && e.key.epoch == epoch)
+}
+
+fn at(epoch: &EpochView, offset: Offset) -> Cursor {
+    Cursor::At {
+        generation: epoch.key.generation,
+        epoch: epoch.key.epoch,
+        offset,
+    }
+}
+
+fn start_of(epoch: &EpochView) -> Cursor {
+    at(epoch, Offset::ZERO)
+}
+
+// The first epoch in history order that is superseded and not recovered.
+fn first_unrecovered(shard: &ShardView) -> Option<usize> {
+    shard
+        .epochs
+        .iter()
+        .position(|epoch| !matches!(epoch.phase, Phase::Open | Phase::Recovered))
+}
+
+// How far a superseded epoch that is not recovered is released: through
+// its proven commit, capped at the end once that is fixed, and never into
+// a declared loss. The gap for a loss is reported only after recovery, so
+// a reader waits in front of it rather than being served stale bytes.
+fn unrecovered_limit(epoch: &EpochView) -> Offset {
+    let Some(decision) = &epoch.decision else {
+        return epoch.committed_prefix;
+    };
+    let before_loss = decision
+        .losses
+        .iter()
+        .map(|loss| loss.first().get() - 1)
+        .min()
+        .and_then(Offset::new);
+    let limit = decision.end.min(epoch.committed_prefix);
+    before_loss.map_or(limit, |before| before.min(limit))
+}
+
+// The cursor after everything released: where a read of the tail starts.
+fn release_tip(shard: &ShardView, open_committed: Offset) -> Option<Cursor> {
+    let mut tip = None;
+    for epoch in &shard.epochs {
+        match epoch.phase {
+            Phase::Recovered => {
+                let decision = epoch.decision.as_ref()?;
+                let tail_lost = decision.losses.iter().any(|loss| loss.last().is_none());
+                tip = Some(if tail_lost {
+                    Cursor::EpochEnd {
+                        generation: epoch.key.generation,
+                        epoch: epoch.key.epoch,
+                    }
+                } else {
+                    at(epoch, decision.end)
+                });
+            }
+            Phase::Open if shard.current == Some(epoch.key) => {
+                return Some(at(epoch, open_committed));
+            }
+            _ => return Some(at(epoch, unrecovered_limit(epoch))),
+        }
+    }
+    tip
+}
+
+// Rejects a cursor that can never be valid for this shard. A cursor of a
+// generation this node does not know is reported as such; the host first
+// brings the registry up to date and asks again.
+fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Result<(), ReadError> {
+    if !view.cluster.generations.contains(&cursor.generation()) {
+        return Err(ReadError::HistoryUnavailable);
+    }
+    let (generation, epoch, offset) = match *cursor {
+        Cursor::GenerationStart(_) => return Ok(()),
+        Cursor::At {
+            generation,
+            epoch,
+            offset,
+        } => (generation, epoch, Some(offset)),
+        Cursor::EpochEnd { generation, epoch } => (generation, epoch, None),
+    };
+    let active = view.active_generation() == Some(generation);
+    if active && shard.high_water.is_none_or(|high| epoch > high) {
+        return Err(ReadError::InvalidCursor);
+    }
+    let Some(index) = position(shard, generation, epoch) else {
+        // Below what is retained: the read starts at the oldest epoch.
+        return Ok(());
+    };
+    let found = &shard.epochs[index];
+    let decision = found
+        .decision
+        .as_ref()
+        .filter(|_| found.phase == Phase::Recovered);
+    let tail_lost = decision.is_some_and(|d| d.losses.iter().any(|loss| loss.last().is_none()));
+    match (offset, decision) {
+        // The cursor after an unknown tail exists only once the epoch is
+        // recovered with one.
+        (None, _) if !tail_lost => Err(ReadError::InvalidCursor),
+        // Past a known end with nothing lost after it.
+        (Some(offset), Some(decision)) if offset > decision.end && !tail_lost => {
+            Err(ReadError::InvalidCursor)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use autobus_core::id::Slot;
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::Decision;
+    use autobus_core::store::{Append, LocalStore, Started, StoreOp, StoreReply};
+
+    use super::*;
+    use crate::model::{
+        ModelStore, epoch_view, generation, incarnation, key, offset, queue, record, view,
+    };
+
+    fn member(epoch: u32) -> autobus_core::id::Member {
+        autobus_core::id::Member {
+            key: key(0, epoch),
+            sequencer: incarnation(1, 5),
+            replica: incarnation(1, 5),
+        }
+    }
+
+    // A store holding `count` records in `epoch`, alternating two queues:
+    // odd offsets belong to "orders", even ones to "other".
+    fn fill(store: &mut ModelStore, epoch: u32, count: u64) {
+        let records = (1..=count)
+            .map(|at| {
+                let name = if at % 2 == 1 { "orders" } else { "other" };
+                record(key(0, epoch), at, name, None)
+            })
+            .collect();
+        store
+            .submit(
+                StoreOp::Append(Append {
+                    member: member(epoch),
+                    required_slot: Slot(8),
+                    records,
+                    committed: Offset::ZERO,
+                }),
+                MonoTime::ZERO,
+            )
+            .expect("append accepted");
+        store.settle();
+        while store.poll().is_some() {}
+    }
+
+    fn booted() -> ModelStore {
+        let mut store = ModelStore::new();
+        store
+            .submit(StoreOp::BeginBoot(incarnation(1, 5)), MonoTime::ZERO)
+            .expect("boot accepted");
+        store.settle();
+        while store.poll().is_some() {}
+        store
+    }
+
+    fn request(start: ReadStart, max_items: u32) -> ReadRequest {
+        ReadRequest {
+            queue: queue("orders"),
+            start,
+            max_items,
+            max_bytes: 1 << 20,
+            wait_ms: 0,
+        }
+    }
+
+    fn cursor(text: &str) -> Cursor {
+        format!("{}:{text}", generation()).parse().expect("cursor")
+    }
+
+    // Runs a read to its end against the store, as a host would.
+    fn run(
+        store: &mut ModelStore,
+        view: &RegistryView,
+        open_committed: u64,
+        request: ReadRequest,
+    ) -> Result<ReadBatch, ReadError> {
+        let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        let mut reader = Reader::new(request, view, shard, offset(open_committed))?;
+        loop {
+            match reader.step(shard, offset(open_committed), MonoTime::ZERO) {
+                Step::Read(op) => match store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO) {
+                    Ok(Started::Ready(StoreReply::Page(page))) => reader.on_page(&op, page),
+                    Ok(other) => panic!("unexpected {other:?}"),
+                    Err(error) => reader.on_error(error),
+                },
+                Step::Idle => return reader.finish(),
+                Step::Done(result) => return result,
+            }
+        }
+    }
+
+    // What a batch delivered: offsets of records and cursors of gaps.
+    fn shape(batch: &ReadBatch) -> (Vec<String>, String) {
+        let items = batch
+            .items
+            .iter()
+            .map(|item| match item {
+                ReadItem::Record(record) => {
+                    let position = record.position();
+                    format!("{}:{}", position.epoch(), position.offset())
+                }
+                ReadItem::Gap(gap) => {
+                    let text = gap.next_after.to_string();
+                    format!("gap>{}", &text[GenerationId::TEXT_LEN + 1..])
+                }
+            })
+            .collect();
+        let watermark = batch.next_after.to_string();
+        (items, watermark[GenerationId::TEXT_LEN + 1..].to_owned())
+    }
+
+    fn open(applied: u64) -> Arc<RegistryView> {
+        view(
+            applied,
+            vec![epoch_view(
+                1,
+                incarnation(1, 5),
+                &[incarnation(1, 5)],
+                8,
+                Phase::Open,
+            )],
+        )
+    }
+
+    #[test]
+    fn an_open_epoch_is_read_through_its_commit_and_no_further() {
+        let mut store = booted();
+        fill(&mut store, 1, 10);
+        let view = open(9);
+        // Ten records are stored, six are committed.
+        let batch = run(&mut store, &view, 6, request(ReadStart::Oldest, 100)).expect("batch");
+        assert_eq!(
+            shape(&batch),
+            (vec!["1:1".into(), "1:3".into(), "1:5".into()], "1:6".into())
+        );
+
+        // The watermark steps over the other queue's record at 6, and a
+        // read from it returns nothing new until the commit moves.
+        let batch = run(
+            &mut store,
+            &view,
+            6,
+            request(ReadStart::After(cursor("1:6")), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch), (vec![], "1:6".into()));
+        let batch = run(
+            &mut store,
+            &view,
+            10,
+            request(ReadStart::After(cursor("1:6")), 100),
+        )
+        .expect("batch");
+        assert_eq!(
+            shape(&batch),
+            (vec!["1:7".into(), "1:9".into()], "1:10".into())
+        );
+    }
+
+    #[test]
+    fn limits_end_a_batch_without_skipping_anything() {
+        let mut store = booted();
+        fill(&mut store, 1, 10);
+        let view = open(9);
+        let batch = run(&mut store, &view, 10, request(ReadStart::Oldest, 2)).expect("batch");
+        // The watermark stops before offset 5, a match that was not
+        // delivered. This store ends a limited page at its last item.
+        assert_eq!(
+            shape(&batch),
+            (vec!["1:1".into(), "1:3".into()], "1:3".into())
+        );
+
+        let one = record(key(0, 1), 1, "orders", None).encoded_len() as u64;
+        let mut small = request(ReadStart::Oldest, 100);
+        small.max_bytes = 2 * one + 1;
+        let batch = run(&mut store, &view, 10, small).expect("batch");
+        assert_eq!(shape(&batch).0, ["1:1", "1:3"]);
+
+        // A limit below the first record reports the size it needs.
+        let mut tiny = request(ReadStart::Oldest, 100);
+        tiny.max_bytes = one - 1;
+        assert_eq!(
+            run(&mut store, &view, 10, tiny),
+            Err(ReadError::TooLarge { required: one })
+        );
+        let mut none = request(ReadStart::Oldest, 0);
+        none.max_items = 0;
+        assert_eq!(
+            run(&mut store, &view, 10, none),
+            Err(ReadError::InvalidRequest)
+        );
+    }
+
+    // Epoch 1 in `phase` with `end` and `losses`, epoch 2 open.
+    fn two_epochs(
+        phase: Phase,
+        committed: u64,
+        decision: Option<(u64, Vec<LossRange>)>,
+    ) -> Arc<RegistryView> {
+        let seq = incarnation(1, 5);
+        let mut old = epoch_view(1, seq, &[seq], 8, phase);
+        old.committed_prefix = offset(committed);
+        old.decision = decision.map(|(end, losses)| Decision {
+            decided_at: Slot(12),
+            version: 0,
+            end: offset(end),
+            losses,
+            sources: Vec::new(),
+            retained_bytes: 0,
+        });
+        view(13, vec![old, epoch_view(2, seq, &[seq], 9, Phase::Open)])
+    }
+
+    fn two_filled() -> ModelStore {
+        let mut store = booted();
+        fill(&mut store, 1, 6);
+        fill(&mut store, 2, 4);
+        store
+    }
+
+    #[test]
+    fn nothing_is_released_past_an_epoch_that_is_not_recovered() {
+        let mut store = two_filled();
+        for (phase, decision) in [
+            (Phase::Closing, None),
+            (Phase::Fenced, None),
+            (Phase::Decided, Some((6, Vec::new()))),
+        ] {
+            // Commit is proven through 3; epoch 2 has four committed
+            // records that must stay hidden.
+            let view = two_epochs(phase, 3, decision);
+            let batch = run(&mut store, &view, 4, request(ReadStart::Oldest, 100)).expect("batch");
+            assert_eq!(
+                shape(&batch),
+                (vec!["1:1".into(), "1:3".into()], "1:3".into()),
+                "{phase:?}"
+            );
+            // Reading the tail starts at the same boundary.
+            let batch = run(&mut store, &view, 4, request(ReadStart::Tail, 100)).expect("batch");
+            assert_eq!(shape(&batch), (vec![], "1:3".into()), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn a_recovered_epoch_is_crossed_and_its_losses_are_reported_as_gaps() {
+        let mut store = two_filled();
+        // Clean end at 6: both epochs read in order.
+        let view = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let batch = run(&mut store, &view, 4, request(ReadStart::Oldest, 100)).expect("batch");
+        assert_eq!(
+            shape(&batch),
+            (
+                vec![
+                    "1:1".into(),
+                    "1:3".into(),
+                    "1:5".into(),
+                    "2:1".into(),
+                    "2:3".into()
+                ],
+                "2:4".into()
+            )
+        );
+
+        // Offsets 3 and 4 declared lost: a bounded gap, then the rest.
+        let hole = LossRange::bounded(OffsetRange::new(offset(3), offset(4)).expect("range"));
+        let view = two_epochs(Phase::Recovered, 6, Some((6, vec![hole])));
+        let batch = run(&mut store, &view, 4, request(ReadStart::Oldest, 100)).expect("batch");
+        assert_eq!(shape(&batch).0, ["1:1", "gap>1:4", "1:5", "2:1", "2:3"]);
+        // A cursor inside the gap receives the remainder of it.
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::After(cursor("1:3")), 2),
+        )
+        .expect("batch");
+        assert_eq!(
+            shape(&batch),
+            (vec!["gap>1:4".into(), "1:5".into()], "1:6".into())
+        );
+    }
+
+    #[test]
+    fn an_unknown_tail_is_one_gap_that_resumes_after_the_epoch() {
+        let mut store = two_filled();
+        let tail = LossRange::unknown_tail(offset(3)).expect("tail");
+        let view = two_epochs(Phase::Recovered, 2, Some((2, vec![tail])));
+        let batch = run(&mut store, &view, 4, request(ReadStart::Oldest, 100)).expect("batch");
+        // Records 3 to 6 are still on disk and must stay hidden.
+        assert_eq!(shape(&batch).0, ["1:1", "gap>1:end", "2:1", "2:3"]);
+
+        // A reader already beyond the surviving tail still gets the gap.
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::After(cursor("1:5")), 1),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch), (vec!["gap>1:end".into()], "1:end".into()));
+        // The gap cursor resumes with the next epoch, and is not repeated.
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::After(cursor("1:end")), 100),
+        )
+        .expect("batch");
+        assert_eq!(
+            shape(&batch),
+            (vec!["2:1".into(), "2:3".into()], "2:4".into())
+        );
+    }
+
+    #[test]
+    fn a_lossy_last_epoch_without_a_successor_keeps_its_gap_cursor_valid() {
+        let mut store = booted();
+        fill(&mut store, 1, 2);
+        let seq = incarnation(1, 5);
+        let mut only = epoch_view(1, seq, &[seq], 8, Phase::Recovered);
+        only.decision = Some(Decision {
+            decided_at: Slot(12),
+            version: 0,
+            end: offset(2),
+            losses: vec![LossRange::unknown_tail(offset(3)).expect("tail")],
+            sources: Vec::new(),
+            retained_bytes: 0,
+        });
+        let view = view(13, vec![only]);
+        let batch = run(&mut store, &view, 0, request(ReadStart::Oldest, 100)).expect("batch");
+        assert_eq!(
+            shape(&batch),
+            (vec!["1:1".into(), "gap>1:end".into()], "1:end".into())
+        );
+        let batch = run(
+            &mut store,
+            &view,
+            0,
+            request(ReadStart::After(cursor("1:end")), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch), (vec![], "1:end".into()));
+        let batch = run(&mut store, &view, 0, request(ReadStart::Tail, 100)).expect("batch");
+        assert_eq!(shape(&batch), (vec![], "1:end".into()));
+    }
+
+    #[test]
+    fn cursors_that_can_never_be_valid_are_rejected() {
+        let mut store = two_filled();
+        let view = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let invalid = |text: &str| {
+            let request = request(ReadStart::After(cursor(text)), 10);
+            Reader::new(
+                request,
+                &view,
+                view.shard(autobus_core::id::ShardId(0)).expect("shard"),
+                offset(4),
+            )
+            .map(|_| ())
+        };
+        // An epoch above the high-water mark.
+        assert_eq!(invalid("3:1"), Err(ReadError::InvalidCursor));
+        // An offset above a known end with nothing lost.
+        assert_eq!(invalid("1:7"), Err(ReadError::InvalidCursor));
+        // The end cursor of an epoch that lost no tail.
+        assert_eq!(invalid("1:end"), Err(ReadError::InvalidCursor));
+        assert_eq!(invalid("1:6"), Ok(()));
+        assert_eq!(invalid("0:0"), Ok(()));
+        // A generation this cluster never had.
+        let foreign: Cursor = format!("{}:1:1", "ab".repeat(16)).parse().expect("cursor");
+        let request_foreign = request(ReadStart::After(foreign), 10);
+        assert_eq!(
+            run(&mut store, &view, 4, request_foreign),
+            Err(ReadError::HistoryUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_time_bound_finds_the_start_and_then_follows_position_order() {
+        let mut store = two_filled();
+        let view = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        // Records of epoch 1 are stamped base + offset. Start at offset 3.
+        let base = 1_800_000_000_000;
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::Time(base + 3), 100),
+        )
+        .expect("batch");
+        // Epoch 2 restarts its stamps below the bound and is still read.
+        assert_eq!(shape(&batch).0, ["1:3", "1:5", "2:1", "2:3"]);
+        // A bound past every record returns nothing and the tip.
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::Time(base + 1_000), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch), (vec![], "2:4".into()));
+    }
+
+    #[test]
+    fn an_empty_shard_reports_the_entry_of_the_active_generation() {
+        let mut store = booted();
+        let view = view(1, Vec::new());
+        let batch = run(&mut store, &view, 0, request(ReadStart::Oldest, 10)).expect("batch");
+        assert_eq!(shape(&batch), (vec![], "0:0".into()));
+    }
+
+    #[test]
+    fn a_cursor_in_a_later_epoch_waits_behind_an_unrecovered_one() {
+        let mut store = two_filled();
+        for phase in [Phase::Closing, Phase::Fenced, Phase::Decided] {
+            let decision = (phase == Phase::Decided).then(|| (6, Vec::new()));
+            let view = two_epochs(phase, 3, decision);
+            // The cursor of a publish into epoch 2, and the start of it.
+            for text in ["2:1", "2:0"] {
+                let batch = run(
+                    &mut store,
+                    &view,
+                    4,
+                    request(ReadStart::After(cursor(text)), 100),
+                )
+                .expect("batch");
+                assert_eq!(shape(&batch), (vec![], text.to_owned()), "{phase:?} {text}");
+            }
+        }
+        // Once epoch 1 is recovered the same cursor reads on.
+        let view = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::After(cursor("2:1")), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch).0, ["2:3"]);
+    }
+
+    #[test]
+    fn a_declared_loss_is_not_read_through_before_recovery() {
+        let mut store = two_filled();
+        // Commit is proven through 6, and offsets 3 and 4 are declared lost
+        // while the epoch is still only decided. The bytes are still on
+        // this disk.
+        let hole = LossRange::bounded(OffsetRange::new(offset(3), offset(4)).expect("range"));
+        let view = two_epochs(Phase::Decided, 6, Some((6, vec![hole])));
+        let batch = run(&mut store, &view, 4, request(ReadStart::Oldest, 100)).expect("batch");
+        assert_eq!(shape(&batch), (vec!["1:1".into()], "1:2".into()));
+        // The tail starts in front of the loss, so the gap is not missed.
+        let batch = run(&mut store, &view, 4, request(ReadStart::Tail, 100)).expect("batch");
+        assert_eq!(shape(&batch), (vec![], "1:2".into()));
+        // A cursor inside the loss waits too: no gap is reported yet.
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::After(cursor("1:3")), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch), (vec![], "1:3".into()));
+        // After recovery the gap is delivered and the read goes on.
+        let view = two_epochs(Phase::Recovered, 6, Some((6, vec![hole])));
+        let batch = run(
+            &mut store,
+            &view,
+            4,
+            request(ReadStart::After(cursor("1:2")), 100),
+        )
+        .expect("batch");
+        assert_eq!(shape(&batch).0, ["gap>1:4", "1:5", "2:1", "2:3"]);
+    }
+
+    #[test]
+    fn a_restarted_member_serves_an_unrecovered_epoch_only_through_its_saved_commit() {
+        let mut store = two_filled();
+        // The registry has proven commit through 6. This node restarted
+        // uncleanly with commit 3 saved.
+        let view = two_epochs(Phase::Closing, 6, None);
+        let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        let caps = BTreeMap::from([(key(0, 1), offset(3))]);
+        let mut reader = Reader::new(request(ReadStart::Oldest, 100), &view, shard, offset(4))
+            .expect("valid")
+            .limit_local(caps);
+        let batch = loop {
+            match reader.step(shard, offset(4), MonoTime::ZERO) {
+                Step::Read(op) => match store.submit(StoreOp::Read(op.clone()), MonoTime::ZERO) {
+                    Ok(Started::Ready(StoreReply::Page(page))) => reader.on_page(&op, page),
+                    other => panic!("unexpected {other:?}"),
+                },
+                Step::Idle => break reader.finish().expect("batch"),
+                Step::Done(result) => break result.expect("batch"),
+            }
+        };
+        assert_eq!(
+            shape(&batch),
+            (vec!["1:1".into(), "1:3".into()], "1:3".into())
+        );
+    }
+}
