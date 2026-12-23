@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 autobus-core = { path = "../autobus-core" }
+# Message IDs and payloads are shared buffers, as in autobus-core.
+bytes = "1.12"
 
 [lints]
 workspace = true

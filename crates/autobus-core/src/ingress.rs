@@ -232,7 +232,15 @@ pub struct ReadRequest {
     pub start: ReadStart,
     /// Return at most this many records and gaps.
     pub max_items: u32,
-    /// Return at most this many bytes, delivery headers and gaps included.
+    /// Return at most this many bytes of records, each counted by its
+    /// canonical encoding ([`Record::encoded_len`]). Gaps count nothing.
+    ///
+    /// This is not the bound a client asked for. That one covers what goes
+    /// on the wire, delivery headers and gaps included, and only the edge
+    /// can measure it. The edge passes its client's limit here, which the
+    /// wire size never falls below, and cuts the tail of a batch that
+    /// would still exceed it, moving the watermark back to the last item
+    /// it keeps.
     pub max_bytes: u64,
     /// Wait this long for a record or gap before returning an empty batch.
     /// Zero returns at once.
@@ -308,7 +316,10 @@ pub enum ReadError {
     Unavailable,
     /// The next record alone exceeds the byte limit of the request.
     TooLarge {
-        /// The limit that would fit it.
+        /// The limit that would fit it. A backend counts the record's
+        /// canonical encoding. The edge adds what delivery puts around
+        /// the record before a client sees the number, so that asking
+        /// again with it succeeds.
         required: u64,
     },
 }
