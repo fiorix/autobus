@@ -2,6 +2,10 @@
 //! machines make is applied by the registry, and every view they see is
 //! one it produced. Each scenario runs twice, on the model store and on
 //! the storage engine over its in-memory disk.
+//!
+//! An oracle keeps its own account of every run. The written scenarios
+//! are followed by seeded random schedules of publishes, flushes, reads,
+//! time, graceful stops and crashes, which the oracle alone judges.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -26,6 +30,7 @@ use std::time::Duration;
 
 use crate::coordinator::{self, Coordinator};
 use crate::model::{ModelStore, queue};
+use crate::oracle::{Oracle, hold};
 
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
@@ -156,6 +161,8 @@ struct Rig {
     // Every command proposed and what the registry made of it.
     log: Vec<(Command, Outcome)>,
     work: VecDeque<Work>,
+    // What clients and the wire saw. It outlives every process.
+    oracle: Oracle,
 }
 
 enum Work {
@@ -184,6 +191,7 @@ impl Rig {
             acks: Vec::new(),
             log: Vec::new(),
             work: VecDeque::new(),
+            oracle: Oracle::new(Settings::default().dedup_window_ms),
         };
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
@@ -227,7 +235,14 @@ impl Rig {
         let entry = self.registry.apply(slot, &proposal).expect("in order");
         self.log
             .extend(commands.into_iter().zip(entry.outcomes.iter().cloned()));
+        if let Some(view) = self.registry.view() {
+            hold(self.oracle.applied(&view, self.now_ms()));
+        }
         entry.outcomes
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.now.saturating_since(MonoTime::ZERO).as_millis() as u64
     }
 
     // Starts a process: a boot in the registry, a journal generation in the
@@ -389,9 +404,20 @@ impl Rig {
         for output in out {
             match output {
                 sequencer::Output::Send { request, .. } => {
+                    if let Request::Store(store) = &request {
+                        for record in &store.records {
+                            hold(self.oracle.assigned(store.member.key, record));
+                        }
+                    }
                     self.work.push_back(Work::Request(request))
                 }
-                sequencer::Output::Ack { token, result } => self.acks.push((token, result)),
+                sequencer::Output::Ack { token, result } => {
+                    let verdict = self
+                        .oracle
+                        .outcome(token, &result, &self.view(), self.now_ms());
+                    hold(verdict);
+                    self.acks.push((token, result));
+                }
                 sequencer::Output::Propose(command) => {
                     self.work.push_back(Work::Propose(vec![command]))
                 }
@@ -485,6 +511,8 @@ impl Rig {
             expected_generation: None,
             min_dedup_ms: None,
         };
+        self.oracle
+            .invoke(token, shard, publish.queue.clone(), publish.msg_id.clone());
         let now = self.now;
         let process = self.process.as_mut().expect("a running process");
         let mut out = Vec::new();
@@ -556,6 +584,7 @@ impl Rig {
             .and_then(|p| p.sequencers.get(&shard.shard))
             .filter(|sequencer| shard.current == Some(sequencer.key()))
             .map_or(Offset::ZERO, Sequencer::committed);
+        let request_queue = name.clone();
         let request = ReadRequest {
             queue: name,
             start: ReadStart::Oldest,
@@ -564,17 +593,27 @@ impl Rig {
             wait_ms: 0,
         };
         let mut reader = Reader::new(request, &view, shard, committed).expect("valid read");
-        let batch: ReadBatch = loop {
-            match reader.step(shard, committed, MonoTime::ZERO) {
+        // The store gives up on a read whose deadline has passed.
+        let deadline = self.now + Duration::from_secs(5);
+        let (batch, idle): (ReadBatch, bool) = loop {
+            match reader.step(shard, committed, deadline) {
                 Step::Read(op) => match self.call(StoreOp::Read(op.clone())) {
                     Ok(StoreReply::Page(page)) => reader.on_page(shard, committed, &op, page),
                     Ok(other) => panic!("unexpected {other:?}"),
                     Err(error) => reader.on_error(error),
                 },
-                Step::Idle => break reader.finish().expect("batch"),
-                Step::Done(result) => break result.expect("batch"),
+                Step::Idle => break (reader.finish().expect("batch"), true),
+                Step::Done(result) => break (result.expect("batch"), false),
             }
         };
+        // With every earlier epoch recovered, this node holds all that is
+        // released, so a read that went idle must have delivered it all.
+        // Short of that, the only copy of a proven record may be gone.
+        let complete = idle && shard.unresolved().next().is_none();
+        let verdict = self
+            .oracle
+            .read(shard, &request_queue, committed, &batch, complete);
+        hold(verdict);
         batch
             .items
             .iter()
@@ -802,4 +841,216 @@ fn a_process_that_dies_after_reporting_down_is_recovered_as_dirty() {
         // and reported as such.
         assert_eq!(rig.read("orders"), ["1:1", "gap>1:end"]);
     }
+}
+
+// A small generator. The same seed replays the same run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len() as u64) as usize]
+    }
+}
+
+// Says how to replay a run that failed.
+struct Witness {
+    seed: u64,
+    store: &'static str,
+    trace: Vec<String>,
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "random schedule failed on the {} store with seed {:#x} after:\n  {}",
+                self.store,
+                self.seed,
+                self.trace.join("\n  ")
+            );
+        }
+    }
+}
+
+// What one random run exercised.
+#[derive(Debug, Default)]
+struct Coverage {
+    acked: usize,
+    duplicates: usize,
+    ids_appended: usize,
+    restarts: usize,
+    epochs_with_loss: usize,
+    epochs_recovered: usize,
+    gaps_read: usize,
+}
+
+const QUEUES: [&str; 3] = ["orders", "invoices", "audit"];
+const IDS: [&str; 4] = ["a", "b", "c", "d"];
+
+// One seeded schedule against one store. The oracle judges every step;
+// nothing here knows what the outcome of a step should be.
+fn random_run(seed: u64, steps: u32, store: Disk) -> Coverage {
+    let mut witness = Witness {
+        seed,
+        store: store.name(),
+        trace: Vec::new(),
+    };
+    let mut rng = Rng(seed | 1);
+    let mut rig = Rig::init(2, store);
+    let mut coverage = Coverage::default();
+    let mut token = 0;
+    for _ in 0..steps {
+        match rng.below(100) {
+            0..=41 => {
+                token += 1;
+                let queue_name = rng.pick(&QUEUES);
+                witness.trace.push(format!("publish {token} {queue_name}"));
+                rig.publish(token, queue_name, None);
+            }
+            42..=63 => {
+                token += 1;
+                let (queue_name, id) = (rng.pick(&QUEUES), rng.pick(&IDS));
+                witness
+                    .trace
+                    .push(format!("publish {token} {queue_name} id {id}"));
+                rig.publish(token, queue_name, Some(id));
+            }
+            64..=73 => {
+                witness.trace.push("flush".to_owned());
+                rig.flush();
+            }
+            74..=81 => {
+                let ms = 1 + rng.below(600);
+                witness.trace.push(format!("pass {ms} ms"));
+                rig.pass(ms);
+            }
+            // Long enough for a deduplication window to run out.
+            82..=85 => {
+                witness.trace.push("pass 125 s".to_owned());
+                rig.pass(125_000);
+            }
+            86..=92 => {
+                let queue_name = rng.pick(&QUEUES);
+                witness.trace.push(format!("read {queue_name}"));
+                let read = rig.read(queue_name);
+                coverage.gaps_read += read.iter().filter(|item| item.starts_with("gap")).count();
+            }
+            93..=95 => {
+                witness.trace.push("stop and boot".to_owned());
+                rig.stop();
+                rig.boot();
+                coverage.restarts += 1;
+            }
+            _ => {
+                let ms = rng.below(2_000);
+                witness.trace.push(format!("crash, {ms} ms, boot"));
+                rig.crash();
+                rig.now = rig.now + Duration::from_millis(ms);
+                rig.boot();
+                coverage.restarts += 1;
+            }
+        }
+    }
+    // Let recovery finish, then read everything that is released.
+    witness.trace.push("drain".to_owned());
+    for _ in 0..4 {
+        rig.pass(1_000);
+    }
+    for queue_name in QUEUES {
+        let read = rig.read(queue_name);
+        coverage.gaps_read += read.iter().filter(|item| item.starts_with("gap")).count();
+    }
+    let view = rig.view();
+    for epoch in view.shards.iter().flat_map(|shard| shard.epochs.iter()) {
+        let lossy = epoch
+            .decision
+            .as_ref()
+            .is_some_and(|decision| !decision.losses.is_empty());
+        coverage.epochs_with_loss += usize::from(lossy);
+        coverage.epochs_recovered += usize::from(epoch.phase == Phase::Recovered);
+        assert!(
+            shard_settled(epoch.phase),
+            "an epoch is still {:?} after the drain",
+            epoch.phase
+        );
+    }
+    for (_, result) in &rig.acks {
+        if let Ok(ack) = result {
+            coverage.acked += 1;
+            coverage.duplicates += usize::from(ack.duplicate);
+        }
+    }
+    let with_id = |token: &Token| {
+        witness.trace.iter().any(|line| {
+            line.strip_prefix(&format!("publish {token} "))
+                .is_some_and(|rest| rest.contains(" id "))
+        })
+    };
+    coverage.ids_appended = rig
+        .acks
+        .iter()
+        .filter(|(token, result)| matches!(result, Ok(ack) if !ack.duplicate) && with_id(token))
+        .count();
+    coverage
+}
+
+// After the drain every superseded epoch must have been recovered.
+fn shard_settled(phase: Phase) -> bool {
+    matches!(phase, Phase::Open | Phase::Recovered)
+}
+
+// `AUTOBUS_RANDOM_RUNS` asks for a longer soak than the default, which is
+// sized to keep the ordinary test run short.
+fn random_runs(runs: u64, steps: u32, store: impl Fn() -> Disk) -> Coverage {
+    let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(runs);
+    let mut total = Coverage::default();
+    for run in 0..runs {
+        let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(run + 1);
+        let one = random_run(seed, steps, store());
+        total.acked += one.acked;
+        total.duplicates += one.duplicates;
+        total.ids_appended += one.ids_appended;
+        total.restarts += one.restarts;
+        total.epochs_with_loss += one.epochs_with_loss;
+        total.epochs_recovered += one.epochs_recovered;
+        total.gaps_read += one.gaps_read;
+    }
+    total
+}
+
+// A schedule that exercised nothing would pass any oracle.
+fn assert_exercised(coverage: &Coverage) {
+    assert!(coverage.acked > 1_000, "{coverage:?}");
+    assert!(coverage.duplicates > 20, "{coverage:?}");
+    assert!(coverage.ids_appended > 50, "{coverage:?}");
+    assert!(coverage.restarts > 100, "{coverage:?}");
+    assert!(coverage.epochs_with_loss > 20, "{coverage:?}");
+    assert!(coverage.epochs_recovered > 200, "{coverage:?}");
+    assert!(coverage.gaps_read > 20, "{coverage:?}");
+}
+
+#[test]
+fn random_schedules_hold_on_the_model_store() {
+    let coverage = random_runs(120, 120, || Disk::Model(Box::new(ModelStore::new())));
+    assert_exercised(&coverage);
+}
+
+#[test]
+fn random_schedules_hold_on_the_storage_engine() {
+    let coverage = random_runs(40, 120, || Disk::engine(2));
+    assert_exercised(&coverage);
 }
