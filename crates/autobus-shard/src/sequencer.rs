@@ -386,8 +386,11 @@ impl Sequencer {
         }
     }
 
-    // Whether publishes with a message ID may be admitted now.
-    fn ids_ready(&self, now: MonoTime) -> bool {
+    /// Whether a publish with a message ID would be admitted now, as far as
+    /// message IDs go: every earlier epoch is recovered, no hold after a
+    /// loss is running, and the table is complete or its wait is over. A
+    /// host tells publishers this rather than guess it from the registry.
+    pub fn ids_ready(&self, now: MonoTime) -> bool {
         let Some(recovered_at) = self.recovered_at else {
             return false;
         };

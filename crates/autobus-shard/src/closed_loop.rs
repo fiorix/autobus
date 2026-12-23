@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Offset, Roles, ShardId,
+    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset, Roles,
 };
 use autobus_core::ingress::{
     Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
@@ -145,7 +145,9 @@ impl Disk {
 struct Process {
     boot: Incarnation,
     replica: Replica,
-    sequencers: BTreeMap<ShardId, Sequencer>,
+    // By epoch: after a reseat the same process sequences the successor
+    // while the sequencer of the epoch before still owes replies.
+    sequencers: BTreeMap<EpochKey, Sequencer>,
     coordinator: Coordinator,
 }
 
@@ -382,7 +384,7 @@ impl Rig {
             let Some(current) = shard.current() else {
                 continue;
             };
-            if current.sequencer == process.boot && !process.sequencers.contains_key(&shard.shard) {
+            if current.sequencer == process.boot && !process.sequencers.contains_key(&current.key) {
                 // Only the first boot of the cluster has no history to
                 // account for. Later ones wait out a window.
                 let ids = if self.boots == 1 {
@@ -398,13 +400,19 @@ impl Rig {
                     ids,
                     now,
                 );
-                process.sequencers.insert(shard.shard, sequencer);
+                process.sequencers.insert(current.key, sequencer);
             }
         }
         let mut out = Vec::new();
         for sequencer in process.sequencers.values_mut() {
             sequencer.on_view(now, Arc::clone(&view), &mut out);
         }
+        // A sequencer whose epoch is recovered, or gone from the view, has
+        // nothing left to do.
+        process.sequencers.retain(|key, _| {
+            view.epoch(*key)
+                .is_some_and(|epoch| epoch.phase != Phase::Recovered)
+        });
         let mut recovery = Vec::new();
         process.coordinator.on_view(now, view, &mut recovery);
         self.route_sequencer(out);
@@ -534,9 +542,10 @@ impl Rig {
         let now_ms = self.now_ms();
         self.oracle.invoke(token, shard, &publish, now_ms);
         let now = self.now;
+        let current = view.shard(shard).and_then(|shard| shard.current);
         let process = self.process.as_mut().expect("a running process");
         let mut out = Vec::new();
-        match process.sequencers.get_mut(&shard) {
+        match current.and_then(|key| process.sequencers.get_mut(&key)) {
             Some(sequencer) => sequencer.publish(now, WALL, token, publish, &mut out),
             None => out.push(sequencer::Output::Ack {
                 token,
@@ -669,8 +678,8 @@ impl Rig {
         let committed = self
             .process
             .as_ref()
-            .and_then(|p| p.sequencers.get(&shard.shard))
-            .filter(|sequencer| shard.current == Some(sequencer.key()))
+            .zip(shard.current)
+            .and_then(|(process, current)| process.sequencers.get(&current))
             .map_or(Offset::ZERO, Sequencer::committed);
         // The store gives up on a read whose deadline has passed.
         let deadline = self.now + Duration::from_secs(5);
