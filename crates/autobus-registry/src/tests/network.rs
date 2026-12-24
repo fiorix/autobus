@@ -1542,3 +1542,35 @@ fn a_link_brings_a_message_once_and_to_no_later_process() {
         assert_eq!(later, once * bears, "{what}");
     }
 }
+
+#[test]
+fn an_answer_goes_only_to_the_process_that_asked() {
+    let voter = NodeId(1);
+    for restarts in [false, true] {
+        let mut network = cluster(3, 1, 4, 5);
+        network.boot_all();
+        network.lose_if(move |to, _, _, _| to == voter);
+        network.pass(SECOND / 100);
+        network
+            .lose_if(move |to, _, m, _| to == voter && !matches!(m, RegistryMessage::ProbeSeen(_)));
+        let (tell, asked) = mpsc::channel();
+        network.delay_by(move |_, origin, message, _| {
+            let asks = matches!(message, RegistryMessage::Probe(_)) && origin.peer.node == voter;
+            asks.then(|| {
+                let _ = tell.send(());
+                SECOND / 2
+            })
+        });
+        assert!(network.wait(LONG, |_| asked.try_recv().is_ok()));
+        // The question is still on its way.
+        if restarts {
+            network.crash(voter);
+            network.restart(voter).expect("opens");
+        }
+        let until = network.now() + SECOND;
+        network.stand_still(voter, until);
+        network.pass(SECOND * 3 / 4);
+        let waits = network.inbox(voter).waiting_bytes();
+        assert_eq!(waits > 0, !restarts, "{waits} bytes");
+    }
+}
