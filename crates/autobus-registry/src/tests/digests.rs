@@ -146,6 +146,20 @@ fn every_difference_is_told_once() {
 }
 
 #[test]
+fn what_was_told_is_kept_as_long_as_the_own_digest() {
+    let mut seen = Seen::new(&[1, 2, 3]);
+    seen.report(2, &[digest(1_023, 1)]);
+    for (own, news) in [
+        (digest(1_023, 0), vec![(2, 1_023)]),
+        (digest(5_119, 0), vec![]),
+        (digest(1_023, 0), vec![(2, 1_023)]),
+    ] {
+        assert_eq!(seen.compare(&[own]), (news, false));
+        seen.rig.boot(5);
+    }
+}
+
+#[test]
 fn differences_show_when_this_node_gets_there_last() {
     let mut seen = Seen::new(&[1, 2, 3]);
     for node in 2..=4 {
@@ -195,12 +209,14 @@ fn what_an_earlier_boot_said_stops_nobody() {
 
 #[test]
 fn a_boot_that_this_node_has_yet_to_apply_counts_from_then_on() {
-    let own = [digest(1_023, 0)];
+    let own = [digest(1_023, 0), digest(2_047, 0)];
     let mut seen = Seen::new(&[1, 2]);
     let early = Incarnation {
         boot_slot: seen.rig.registry.next_slot(),
         ..seen.rig.incarnation(2)
     };
+    // It takes the place of the one before it at once.
+    seen.report(2, &[digest(2_047, 1)]);
     seen.digests.report(early, &[digest(1_023, 1)]);
     assert_eq!(seen.compare(&own), (vec![], false));
     assert_eq!(seen.rig.boot(2), early);

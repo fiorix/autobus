@@ -565,6 +565,11 @@ impl<F: Files> Worker<F> {
     }
 
     #[cfg(test)]
+    pub fn drives(&self) -> bool {
+        self.engine.drives()
+    }
+
+    #[cfg(test)]
     pub fn hold_change(&mut self, until: MonoTime) {
         self.engine.hold_change(until);
     }

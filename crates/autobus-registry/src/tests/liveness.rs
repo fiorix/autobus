@@ -165,6 +165,23 @@ fn a_report_that_does_not_get_through_comes_again() {
 }
 
 #[test]
+fn a_voter_that_is_cut_off_repeats_nothing() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(1);
+    post.dead.insert(4, BOTH);
+    post.quiet_seconds(4);
+    assert_eq!(post.second(), [post.suspect(4, 1, BOTH)]);
+    // It did not get through, and nothing else would.
+    post.connected = false;
+    for _ in 0..30 {
+        assert_eq!(post.second(), []);
+    }
+    post.connected = true;
+    post.quiet_seconds(5);
+    assert_eq!(post.applied_second(), [post.suspect(4, 2, BOTH)]);
+}
+
+#[test]
 fn nobody_is_silent_while_this_voter_is_cut_off() {
     let mut post = Post::new(3, 4);
     post.quiet_seconds(10);
@@ -442,17 +459,22 @@ fn answers_that_take_long_hide_no_silence() {
 
 #[test]
 fn answers_to_rounds_from_while_it_was_cut_off_blame_nobody() {
-    let mut post = Post::new(3, 4);
-    post.quiet_seconds(10);
-    post.connected = false;
-    post.quiet_seconds(30);
-    // The latest ones are answered in the end, before anything else is heard.
-    for round in post.round - 4..=post.round {
-        let health = post.health(2, round);
-        post.liveness.answered(post.now, &health);
-        let (me, view) = (post.me(), post.rig.view());
-        assert_eq!(post.liveness.poll(post.now, me, &view), []);
+    // After a short time even the first of those rounds can be answered.
+    for seconds in [4, 5, 6, 7, 30] {
+        let mut post = Post::new(3, 4);
+        post.quiet_seconds(10);
+        post.connected = false;
+        let first = post.round + 1;
+        post.quiet_seconds(seconds);
+        // They are answered in the end, before anything else is heard.
+        for round in first..=post.round {
+            let health = post.health(2, round);
+            post.liveness.answered(post.now, &health);
+            let (me, view) = (post.me(), post.rig.view());
+            let commands = post.liveness.poll(post.now, me, &view);
+            assert_eq!(commands, [], "round {round} after {seconds} s");
+        }
+        post.connected = true;
+        post.quiet_seconds(20);
     }
-    post.connected = true;
-    post.quiet_seconds(20);
 }

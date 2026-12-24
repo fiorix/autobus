@@ -587,6 +587,13 @@ impl Network {
         process.worker.registry()
     }
 
+    /// Whether `node` waits for a change of the voters that it put to
+    /// consensus.
+    pub(crate) fn drives(&self, node: NodeId) -> bool {
+        let process = self.nodes[&node].process.as_ref().expect("running");
+        process.worker.drives()
+    }
+
     /// Has `node` put no change of the voters to consensus before `until`.
     pub(crate) fn hold_change(&mut self, node: NodeId, until: MonoTime) {
         let host = self.nodes.get_mut(&node).expect("a node");

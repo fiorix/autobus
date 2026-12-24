@@ -634,46 +634,99 @@ fn a_dead_node_is_found_however_long_messages_take() {
 
 #[test]
 fn the_next_voter_makes_the_change_that_the_leader_cannot() {
-    // Those that do not hear the new voter are too few to take it down.
+    // Those that do not hear the new voters are too few to take them down.
     for (voters, cut, waits) in [(3, 1, 5), (5, 1, 5), (5, 2, 10)] {
-        let mut network = cluster(voters, 1, 4, 4);
+        let mut network = cluster(voters, 2, 4, 4);
         network.boot_all();
         network.pass(3 * SECOND);
-        let new = NodeId(voters as u64 + 1);
-        for voter in (1..=cut).map(NodeId) {
+        let new = [1, 2].map(|n| NodeId(voters as u64 + n));
+        for (voter, new) in (1..=cut).flat_map(|v| new.map(|new| (NodeId(v), new))) {
             network.cut(voter, new);
             network.cut(new, voter);
         }
         network.pass(LONG);
-        let command = Command::Promote {
-            by: ADMIN,
-            expect: (1..=voters as u32).map(ReplicaId).collect(),
-            nodes: vec![new],
-        };
-        network.submit(FIRST, command).expect("recorded");
-        let start = network.now();
-        let decided = |network: &mut Cluster| {
-            let view = network.view(FIRST);
-            assert!(view.nodes[&new].up);
-            let change = view.cluster.change.as_ref();
-            change.is_none_or(|change| change.effective.is_some())
-        };
-        assert!(network.wait(LONG, decided), "{cut} of {voters}");
-        let took = network.now().saturating_since(start);
-        let expected = waits * SECOND..(waits + 2) * SECOND;
-        assert!(expected.contains(&took), "{cut} of {voters}: {took:?}");
-        // The others may have put the same one to consensus.
-        while network.view(FIRST).cluster.voters.len() == voters {
-            let command = network.tick(FIRST);
-            network.submit(FIRST, command).expect("applies");
+        // One after the other, and each of them waits as long.
+        for (new, voters) in new.into_iter().zip(voters..) {
+            let took = promoted_after(&mut network, new, voters);
+            let expected = waits * SECOND..(waits + 2) * SECOND;
+            assert!(expected.contains(&took), "{cut} of {voters}: {took:?}");
         }
         network.heal();
         network.pass(LONG);
         network.level();
         assert_well(&mut network);
-        let cluster = network.view(new).cluster.clone();
-        assert_eq!((cluster.voters.len(), &cluster.change), (voters + 1, &None));
+        let cluster = network.view(new[1]).cluster.clone();
+        assert_eq!((cluster.voters.len(), &cluster.change), (voters + 2, &None));
     }
+}
+
+#[test]
+fn a_change_that_several_voters_make_is_made_once() {
+    let mut network = healthy(2, 14);
+    // So slow that each of them acts before it hears of the others.
+    let delay = Duration::from_millis(100);
+    network.set_weather(Weather {
+        delay: (delay, delay),
+        ..Weather::default()
+    });
+    for (new, count) in [(OTHER, 3), (NodeId(5), 4)] {
+        let voters: Vec<_> = (1..=u64::from(count)).map(NodeId).collect();
+        for voter in voters.iter().copied() {
+            let later = network.now() + 10 * LONG;
+            network.hold_change(voter, later);
+        }
+        let command = Command::Promote {
+            by: ADMIN,
+            expect: (1..=count).map(ReplicaId).collect(),
+            nodes: vec![new],
+        };
+        network.submit(FIRST, command).expect("recorded");
+        // By now each of them would have had its turn.
+        network.pass(LONG);
+        for voter in voters.iter().copied() {
+            let now = network.now();
+            network.hold_change(voter, now);
+        }
+        let all = |network: &mut Cluster| voters.iter().all(|voter| network.drives(*voter));
+        assert!(network.wait(2 * SECOND, all), "{voters:?}");
+        while network.view(FIRST).cluster.voters.len() == count as usize {
+            let command = network.tick(FIRST);
+            network.submit(FIRST, command).expect("applies");
+        }
+        network.pass(LONG);
+        assert!(!voters.iter().any(|voter| network.drives(*voter)));
+    }
+    network.level();
+    assert_well(&mut network);
+    let cluster = network.view(FIRST).cluster.clone();
+    let all: Vec<_> = (1..=5).map(ReplicaId).collect();
+    assert_eq!((&cluster.voters, &cluster.change), (&all, &None));
+}
+
+/// Has `new` vote beside the `voters` that there are, and returns how long
+/// it took to decide that.
+fn promoted_after(network: &mut Cluster, new: NodeId, voters: usize) -> Duration {
+    let command = Command::Promote {
+        by: ADMIN,
+        expect: (1..=voters as u32).map(ReplicaId).collect(),
+        nodes: vec![new],
+    };
+    network.submit(FIRST, command).expect("recorded");
+    let start = network.now();
+    let decided = |network: &mut Cluster| {
+        let view = network.view(FIRST);
+        assert!(view.nodes[&new].up);
+        let change = view.cluster.change.as_ref();
+        change.is_none_or(|change| change.effective.is_some())
+    };
+    assert!(network.wait(LONG, decided), "{new} beside {voters}");
+    let took = network.now().saturating_since(start);
+    // The others may have put the same one to consensus.
+    while network.view(FIRST).cluster.voters.len() == voters {
+        let command = network.tick(FIRST);
+        network.submit(FIRST, command).expect("applies");
+    }
+    took
 }
 
 #[test]

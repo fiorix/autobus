@@ -556,6 +556,13 @@ impl<F: Files> Engine<F> {
         self.registry.edit(change);
     }
 
+    /// Whether a change of the voters that this one put to consensus is
+    /// still on its way.
+    #[cfg(test)]
+    pub fn drives(&self) -> bool {
+        self.driving.is_some()
+    }
+
     /// Puts no change of the voters to consensus before `until`, as if that
     /// were busy.
     #[cfg(test)]
