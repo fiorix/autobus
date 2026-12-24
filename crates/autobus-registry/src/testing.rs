@@ -15,8 +15,10 @@ use crate::state::Node;
 
 pub(crate) mod disk;
 pub(crate) mod network;
+mod scripted;
 
 pub use network::{Network, Weather};
+pub use scripted::{Flight, Landed, OpenBarrier, ScriptedClient, ScriptedRegistry, Step};
 
 /// A further node of a test cluster.
 #[derive(Clone, Debug)]
