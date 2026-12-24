@@ -54,6 +54,8 @@ mod read;
 mod worker;
 
 pub use engine::Store;
+#[cfg(any(test, feature = "testing"))]
+pub use memory::trace;
 pub use memory::{Fault, Memory};
 pub use pins::PinUsage;
 use std::time::Duration;

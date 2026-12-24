@@ -881,3 +881,187 @@ fn a_halt_ends_a_pending_pull_even_if_the_answer_arrives_later() {
     target.send(origin(LinkClass::Control, 77), Request::Repair(repair));
     assert!(target.out.is_empty() && target.replica.pending.is_empty());
 }
+
+// Only B flushes before the original members disappear. A and C retain
+// their journals and lose both records from memory. D only ever gets 2.
+fn install_on_spare(disk: &Memory, lose_reply: bool) -> EpochView {
+    use autobus_storage::trace::{Operation, Trace};
+
+    let mut source = Host::new();
+    source.write(2);
+    source.flush();
+    let trace = Trace::default();
+    let mut spare = Host::start(
+        disk.open_traced(Host::config(), &trace).unwrap(),
+        boot(4, 8),
+    );
+    let mut epoch = decided();
+    epoch.committed_prefix = Offset::ZERO;
+    let decision = epoch.decision.as_mut().unwrap();
+    decision.end = offset(2);
+    decision.sources.push(Location {
+        node: NodeId(2),
+        range: span(1, 2),
+    });
+    let applied = view(epoch.clone(), 20);
+    source.replica.on_view(applied.clone());
+    spare.replica.on_view(applied);
+    let mut repair = request(&source, &spare);
+    repair.call.range = span(2, 2);
+    start(&mut spare, repair);
+    let pull = take_fetch(&mut spare);
+    assert_eq!(pull.call.range, span(2, 2));
+    let reply = serve(&mut source, &spare, pull);
+    trace.take();
+    spare.replica.on_reply(
+        &mut spare.store,
+        spare.now,
+        link(source.replica.boot, true),
+        reply,
+        &mut spare.out,
+    );
+    if lose_reply {
+        // Discard the answer before the next coordinator can see it.
+        done(&mut spare, repair);
+        spare.out.clear();
+        return epoch;
+    }
+    // Stop during installation, after payload sync but before read-back
+    // and the journal receipt. Startup has to discover the stamped block.
+    for _ in 0..100 {
+        assert!(spare.store.step(Worker::Flusher));
+        if trace.take().iter().any(|e| {
+            e.io.operation == Operation::Sync && e.io.path.ends_with(".data") && e.result.is_ok()
+        }) {
+            assert!(spare.out.is_empty());
+            return epoch;
+        }
+        assert!(spare.store.poll().is_none());
+    }
+    panic!("copy never synced");
+}
+
+#[test]
+fn a_spare_preserves_offset_two_and_its_id_after_offset_one_is_lost() {
+    for lose_reply in [false, true] {
+        let (a, c, d) = (Memory::default(), Memory::default(), Memory::default());
+        let mut first = Host::open(&a, boot(1, 5));
+        let mut third = Host::open(&c, boot(3, 7));
+        first.write(2);
+        third.write(2);
+        let mut epoch = install_on_spare(&d, lose_reply);
+        drop((first, third));
+        for disk in [&a, &c, &d] {
+            disk.crash();
+        }
+        let mut spare = Host::open(&d, boot(4, 21));
+        assert!(spare.store.startup().epochs.is_empty());
+        assert_eq!(spare.store.startup().copies.len(), 1);
+        assert_eq!(spare.store.startup().copies[0].range, span(2, 2));
+        let holder = spare.replica.boot;
+        let mut first = Host::open(&a, boot(1, 22));
+        let mut third = Host::open(&c, boot(3, 23));
+        let boots = [holder, first.replica.boot, third.replica.boot];
+        let current = |epoch, slot| {
+            let mut applied = boots.into_iter().fold(view(epoch, slot), with_boot);
+            Arc::make_mut(&mut Arc::make_mut(&mut applied).nodes)
+                .get_mut(&NodeId(2))
+                .unwrap()
+                .up = false;
+            applied
+        };
+        // C takes over from A. No original can answer for 1. The new
+        // decision version keeps the same end and decision slot.
+        let coordinator = Origin {
+            class: LinkClass::Control,
+            ..link(third.replica.boot, false)
+        };
+        let mut call = RangeCall {
+            to: holder,
+            required_slot: Slot(23),
+            ..decided_call(span(2, 2))
+        };
+        spare.replica.on_view(current(epoch.clone(), 23));
+        let lost = RangeCall {
+            range: span(1, 1),
+            ..call
+        };
+        assert_eq!(
+            spare.query_from(coordinator, Request::Verify(lost)),
+            Err(RangeError::Unavailable(lost.range))
+        );
+        let decision = epoch.decision.as_mut().unwrap();
+        decision.version += 1;
+        decision.losses.push(LossRange::bounded(span(1, 1)));
+        decision.sources[0].range = span(2, 2);
+        let applied = current(epoch.clone(), 24);
+        spare.replica.on_view(applied.clone());
+        assert_eq!(
+            spare.query_from(coordinator, Request::Verify(call)),
+            Err(RangeError::Stale)
+        );
+        call.decision.as_mut().unwrap().version = 2;
+        call.required_slot = Slot(24);
+        assert!(
+            matches!(spare.query_from(coordinator, Request::Verify(call)), Ok(RangeDone::Verified(r))
+            if r.holder == holder && r.decided_at == Slot(10) && r.ranges == [span(2, 2)])
+        );
+        let reader = link(first.replica.boot, false);
+        let mut ids = fetch(call);
+        ids.select = Select::Ids;
+        assert_eq!(
+            spare.query_from(reader, Request::Fetch(ids.clone())),
+            Err(RangeError::Unavailable(span(2, 2)))
+        );
+
+        // Restore three copies from D before releasing the surviving ID.
+        epoch.locations.push(Location {
+            node: holder.node,
+            range: call.range,
+        });
+        for target in [&mut first, &mut third] {
+            assert_eq!(target.store.startup().epochs[0].durable, Offset::ZERO);
+            target.replica.on_view(applied.clone());
+            let repair = Repair {
+                call: RangeCall {
+                    to: target.replica.boot,
+                    ..call
+                },
+                source: holder,
+            };
+            target.send(coordinator, Request::Repair(repair));
+            target.drive();
+            let pull = take_from(target, holder.node);
+            assert_eq!(pull.call.range, span(2, 2));
+            let reply = serve(&mut spare, target, pull);
+            deliver(target, link(holder, true), reply);
+            assert!(
+                matches!(target.receive(coordinator, repair.call), Ok(RangeDone::Verified(r))
+                if r.holder == target.replica.boot && r.ranges == [call.range])
+            );
+            epoch.locations.push(Location {
+                node: repair.call.to.node,
+                range: call.range,
+            });
+        }
+        epoch.phase = Phase::Recovered;
+        epoch.recovered = Some(Slot(25));
+        spare.replica.on_view(current(epoch, 25));
+        ids.call.required_slot = Slot(25);
+        let Ok(RangeDone::Page(page)) = spare.query_from(reader, Request::Fetch(ids.clone()))
+        else {
+            panic!("missing ID page");
+        };
+        assert_eq!(page.scanned_through, offset(2));
+        assert!(matches!(page.items, ReadItems::Ids(hits) if hits.len() == 1
+            && hits[0].offset == offset(2) && hits[0].msg_id == vec![2]));
+        let lost = RangeCall {
+            range: span(1, 1),
+            ..ids.call
+        };
+        assert_eq!(
+            spare.query_from(reader, Request::Fetch(fetch(lost))),
+            Err(RangeError::Unavailable(lost.range))
+        );
+    }
+}

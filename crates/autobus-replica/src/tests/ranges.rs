@@ -74,7 +74,11 @@ fn recovered() -> EpochView {
 impl Host {
     fn write(&mut self, count: u64) {
         for i in 1..=count {
-            self.send(origin(LinkClass::Data, 1), append(i));
+            let Request::Store(mut store) = append(i) else {
+                unreachable!()
+            };
+            store.member.replica = self.replica.boot;
+            self.send(origin(LinkClass::Data, 1), Request::Store(store));
             self.drive();
             assert!(matches!(
                 self.out.pop(),
@@ -118,12 +122,15 @@ impl Host {
     }
 
     fn query(&mut self, request: Request) -> Result<RangeDone, RangeError> {
+        self.query_from(origin(request.class(), 90), request)
+    }
+
+    fn query_from(&mut self, link: Origin, request: Request) -> Result<RangeDone, RangeError> {
         let call = match &request {
             Request::Verify(call) => *call,
             Request::Fetch(fetch) => fetch.call,
             _ => unreachable!(),
         };
-        let link = origin(request.class(), 90);
         self.out.clear();
         self.send(link, request);
         self.receive(link, call)
