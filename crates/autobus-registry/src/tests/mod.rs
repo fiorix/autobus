@@ -111,6 +111,7 @@ pub(crate) fn effects(registry: &Registry) -> Vec<u8> {
 
 /// Drives a registry through encoded proposals, one per slot, and checks
 /// after every slot what has to hold whatever the commands were.
+#[derive(Clone)]
 pub(crate) struct Rig {
     pub registry: Registry,
     /// Restored from a snapshot after every slot, so each test also proves
