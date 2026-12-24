@@ -5,13 +5,13 @@ use std::task::Waker;
 use std::time::Duration;
 
 use autobus_core::registry::{
-    NodeView, Phase, RegistryClient, RegistryEvent, Rejected, RequestId, SubmitError,
+    HaltReason, NodeView, Phase, RegistryClient, RegistryEvent, Rejected, RequestId, SubmitError,
 };
 use autobus_core::time::MonoTime;
 
 use super::durable::create;
 use super::*;
-use crate::client::{MAX_OPEN, connect};
+use crate::client::{Handle, MAX_OPEN, connect};
 use crate::testing::Random;
 use crate::testing::disk::Memory;
 use crate::{ScriptedClient, ScriptedRegistry};
@@ -140,7 +140,8 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
     let mut met = BTreeSet::new();
     for seed in 0..40 {
         let mut random = Random(seed);
-        let engine = create(&Memory::default(), bootstrap(1, 2)).expect("created");
+        let disk = Memory::default();
+        let engine = create(&disk, bootstrap(1, 2)).expect("created");
         let (mut real, mut worker) = connect(engine, noop()).expect("connected");
         let mut registry =
             ScriptedRegistry::new(bootstrap(1, 2), Vec::new(), Vec::new()).expect("valid");
@@ -195,6 +196,37 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
             let (shown, shows) = (real.view(), scripted.view());
             assert_eq!(format!("{shows:?}"), format!("{shown:?}"), "seed {seed}");
         }
+
+        // In the end the disk fails under whatever was asked for last.
+        let told = drain(&mut real);
+        assert_eq!(format!("{:?}", drain(&mut scripted)), format!("{told:?}"));
+        let mut ask = |real: &mut Handle, scripted: &mut ScriptedClient| {
+            for _ in 0..=random.below(3) {
+                let commands = vec![tick(&real.view())];
+                assert_eq!(scripted.submit(commands.clone()), real.submit(commands));
+                let started = MonoTime::from_millis(random.below(100));
+                assert_eq!(scripted.read_barrier(started), real.read_barrier(started));
+            }
+        };
+        ask(&mut real, &mut scripted);
+        disk.fail_next();
+        assert!(!worker.turn(None, now), "it ends");
+        assert!(registry.halt(N1, HaltReason::Storage));
+        // Nothing orders the answers among each other. The halt is last.
+        let [told, tells] = [drain(&mut real), drain(&mut scripted)].map(|events| {
+            assert_eq!(events.last().map(|event| brief(event).0), Some("halted"));
+            let events = events.iter().map(|event| format!("{event:?}"));
+            events.collect::<BTreeSet<_>>()
+        });
+        assert_eq!(tells, told, "seed {seed}");
+        ask(&mut real, &mut scripted);
+        let told = drain(&mut real);
+        assert!(told.iter().all(|event| brief(event).0 == "refused"));
+        assert_eq!(format!("{:?}", drain(&mut scripted)), format!("{told:?}"));
+        assert_eq!(
+            format!("{:?}", scripted.view()),
+            format!("{:?}", real.view())
+        );
     }
     let kinds = ["applied", "barrier", "completed", "refused"];
     assert_eq!(met.into_iter().collect::<Vec<_>>(), kinds);
@@ -562,6 +594,39 @@ fn a_node_reads_on_after_a_restart_and_its_old_proposals_stay_in_flight() {
     let mut other = registry.start(N2, noop());
     assert!(registry.advance(N2, u64::MAX) > 0);
     assert!(two.poll().is_none() && drain(&mut other).len() == 2);
+}
+
+#[test]
+fn a_registry_that_halts_tells_its_client_nothing_more() {
+    let (mut registry, [mut one, ..]) = running(1);
+    let shown = one.view();
+    let submitted = one.submit(vec![tick(&one.view())]);
+    let barrier = one.read_barrier(MonoTime::ZERO);
+    assert!(registry.halt(N1, HaltReason::DigestMismatch));
+    assert!(!registry.halt(N1, HaltReason::Storage), "it halts once");
+    assert_eq!(
+        briefs(&mut one),
+        [
+            ("unknown", Some(submitted), None),
+            ("unknown", Some(barrier), None),
+            ("halted", None, None),
+        ]
+    );
+
+    // It lands all the same, and the node is not there to see it.
+    let flight = registry.flights().remove(0);
+    assert!(!flight.awaited);
+    registry.land(&[flight.id]);
+    assert_eq!(registry.advance(N1, u64::MAX), 0);
+    assert!(registry.barriers().is_empty());
+    assert!(Arc::ptr_eq(&one.view(), &shown));
+    let refused = one.submit(vec![tick(&one.view())]);
+    assert_eq!(briefs(&mut one), [("refused", Some(refused), None)]);
+    assert!(registry.flights().is_empty());
+
+    let again = registry.start(N1, noop());
+    assert_eq!(again.view().applied, shown.applied);
+    assert_eq!(registry.advance(N1, u64::MAX), 1);
 }
 
 #[test]
