@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use autobus_core::hash::takeover_rank;
 
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Slot};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Roles, Slot};
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
     Command, EpochView, FenceReceipt, NodeState, Phase, RegistryView, RepairReceipt, SealAnswer,
@@ -774,6 +774,57 @@ impl Coordinator {
         quiet >= step.saturating_mul(place as u64 + 1)
     }
 
+    // The nodes that make a copy of what `epoch` retains in place of its
+    // members that are away, one for each. A node that has made one stays
+    // in, also when the member is back: what it holds counts. Otherwise
+    // those come first that hold the shard's current epoch, and then by
+    // node, so that whoever coordinates next picks the same.
+    fn spares(&self, epoch: &EpochView, recovery: &Recovery) -> Vec<Incarnation> {
+        let here = |node: &NodeId| {
+            let known = self.view.nodes.get(node)?;
+            let boot = Incarnation {
+                generation: epoch.key.generation,
+                node: *node,
+                boot_slot: known.boot?,
+            };
+            let kept = matches!(known.state, NodeState::Active | NodeState::Draining);
+            (known.up && kept && !self.view.is_banned(boot)).then_some((boot, known))
+        };
+        // A view that does not know a member at all is a partial one.
+        let away = epoch
+            .replicas
+            .iter()
+            .filter(|member| {
+                self.view.nodes.contains_key(&member.node) && here(&member.node).is_none()
+            })
+            .count();
+        let current = self
+            .view
+            .shard(epoch.key.shard)
+            .and_then(|shard| shard.current());
+        let mut others: Vec<(bool, bool, Incarnation)> = self
+            .view
+            .nodes
+            .keys()
+            .filter(|node| epoch.replica(**node).is_none())
+            .filter_map(here)
+            .filter_map(|(boot, known)| {
+                let made = recovery.receipts.iter().any(|made| made.holder == boot);
+                // A node on its way out keeps what it has and is given
+                // nothing new.
+                let free = known.state == NodeState::Active
+                    && known.weight > 0
+                    && known.roles.contains(Roles::STORAGE);
+                let near = current.is_some_and(|current| current.replica(boot.node).is_some());
+                (made || free).then_some((!made, !near, boot))
+            })
+            .collect();
+        others.sort_by_key(|(new, far, boot)| (*new, *far, boot.node));
+        let made = others.iter().filter(|(new, ..)| !new).count();
+        let boots = others.into_iter().map(|(.., boot)| boot);
+        boots.take(away.max(made)).collect()
+    }
+
     // The nodes that may step in for `epoch`, in the order of their turn:
     // the storage members of the epoch after it, then its own members,
     // then the voters, each group by descending takeover rank and then
@@ -939,12 +990,16 @@ impl Coordinator {
             }
         } else {
             // Give the remaining members a moment to answer clean, unless
-            // one already answered dirty or none remains. A member the
-            // registry counts as down may be stopping gracefully and
-            // still answer, and the view does not say which, so the wait
-            // is kept: it is short. It runs from the first answer that
-            // came to this node.
-            if !any_dirty && !all_answered {
+            // one already answered dirty or none remains. One that the
+            // voters took down for its silence is not waited for. One that
+            // reported its own shutdown is: it answers while it stops. The
+            // wait runs from the first answer that came to this node.
+            let silent = epoch.replicas.iter().any(|member| {
+                let known = self.view.nodes.get(&member.node);
+                known.is_some_and(|node| !node.up && !node.stopped)
+                    && !recovery.answers.contains_key(&member.node)
+            });
+            if !any_dirty && !all_answered && !silent {
                 let Some(first) = recovery.first_receipt_at else {
                     return;
                 };
@@ -1021,7 +1076,7 @@ impl Coordinator {
         // only from that boot, so that is the one to ask. A node that has
         // not booted, or is blocked or removed, or whose boot is banned,
         // can give no word that counts and is not asked.
-        let holders: Vec<Incarnation> = epoch
+        let mut holders: Vec<Incarnation> = epoch
             .replicas
             .iter()
             .filter_map(|member| match self.view.nodes.get(&member.node) {
@@ -1036,6 +1091,10 @@ impl Coordinator {
             })
             .filter(|holder| !self.view.is_banned(*holder))
             .collect();
+        // The registry wants as many copies as the epoch had members, on
+        // as many stores, and does not mind whose they are. For a member
+        // that is away another node makes one.
+        holders.extend(self.spares(epoch, recovery));
         recovery.room = holders.len() * stretches.len() * 4;
         // What the calls rely on. When it changes, the calls that are out
         // were made for something else and are given up.
@@ -1154,17 +1213,20 @@ impl Coordinator {
                 }
             }
         }
-        // Every original member has to hold every stretch. Where there
-        // is none to hold, the registry asks for no receipt, and a member
-        // that has nobody to speak for its store is not waited for: it
-        // may be blocked, removed or banned for good.
-        let mut covered = stretches.is_empty() || holders.len() == epoch.replicas.len();
+        // Every stretch has to be on as many stores as the epoch had
+        // members. Where there is none to hold, the registry asks for no
+        // receipt. Once enough hold a stretch the others are left alone.
+        let mut covered = true;
         for stretch in &stretches {
+            let held = |holder: &&Incarnation| holds(&recovery.receipts, holder.node, stretch);
+            if holders.iter().filter(held).count() >= epoch.replicas.len() {
+                continue;
+            }
+            covered = false;
             for holder in &holders {
                 if holds(&recovery.receipts, holder.node, stretch) {
                     continue;
                 }
-                covered = false;
                 let held = (*holder, *stretch);
                 // An answer may still come, and a refusal is not asked
                 // about again at once.
@@ -1691,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dirty_answer_skips_the_wait_and_a_member_counted_down_does_not() {
+    fn a_dirty_answer_skips_the_wait_and_so_does_a_silent_member() {
         // A dirty answer: no clean handoff is possible any more. Without a
         // clean tail or all R answers there is no end yet, only a fence.
         let view = handoff(3, Phase::Closing, 22, |_| {});
@@ -1706,12 +1768,13 @@ mod tests {
             "{commands:?}"
         );
 
-        // A member the registry counts as down may be stopping gracefully
-        // and about to answer clean. The short wait is kept.
-        let view = with_nodes(
-            handoff(3, Phase::Closing, 22, |_| {}),
-            &[(3, node_view(false, 7))],
-        );
+        // A member that reported its own shutdown answers while it stops.
+        // The short wait is kept for it.
+        let stopping = NodeView {
+            stopped: true,
+            ..node_view(false, 7)
+        };
+        let view = with_nodes(handoff(3, Phase::Closing, 22, |_| {}), &[(3, stopping)]);
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
@@ -4447,6 +4510,135 @@ mod tests {
     }
 
     #[test]
+    fn nobody_waits_for_a_member_that_was_taken_down_for_its_silence() {
+        let view = with_nodes(
+            handoff(3, Phase::Closing, 22, |_| {}),
+            &[(3, node_view(false, 7))],
+        );
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        out.clear();
+        // The first fence is enough to put on record, before any tail.
+        let fence = answer(1, true, 100).fence;
+        coordinator.on_reply(at(10), Reply::Fenced(fence), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { .. }]),
+            "{commands:?}"
+        );
+        // And the first clean tail is the end.
+        out.clear();
+        coordinator.on_reply(at(11), Reply::Sealed(answer(1, true, 100)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { .. }]),
+            "{commands:?}"
+        );
+    }
+
+    // The members of epoch 1 at their boots, node 3 up or not, and nodes 4
+    // to 6 beside them.
+    fn with_others(applied: u64, third_up: bool) -> Arc<RegistryView> {
+        let nodes: Vec<(u64, NodeView)> = (1..=6)
+            .map(|node| (node, node_view(node != 3 || third_up, 4 + node)))
+            .collect();
+        with_nodes(
+            handoff(3, Phase::Decided, applied, decided(40, Vec::new(), 38)),
+            &nodes,
+        )
+    }
+
+    fn asked_nodes(out: &[Output]) -> Vec<u64> {
+        verifications(out)
+            .iter()
+            .map(|call| call.to.node.0)
+            .collect()
+    }
+
+    #[test]
+    fn a_spare_makes_the_copy_of_a_member_that_is_away() {
+        let mut coordinator = Coordinator::new(me(), with_others(23, true));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), with_others(23, true), &mut out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3], "nobody is away");
+        // The voters take node 3 down. It is still asked, for it may be
+        // back, and one other node is asked beside it.
+        out.clear();
+        coordinator.on_view(at(1), with_others(24, false), &mut out);
+        let calls = verifications(&out);
+        assert_eq!(asked_nodes(&out), [4]);
+        let spare = calls[0];
+        // It has nothing yet, and copies from a member that was checked.
+        let mut fresh = Coordinator::new(me(), with_others(24, false));
+        out.clear();
+        fresh.on_view(at(1), with_others(24, false), &mut out);
+        let calls = verifications(&out);
+        assert_eq!(
+            asked_nodes(&out),
+            [1, 2, 3, 4],
+            "another node picks the same"
+        );
+        assert_eq!(calls[3].to, spare.to);
+        fresh.on_reply(at(2), verified(calls[0], 23), &mut out);
+        fresh.on_reply(at(3), verified(calls[1], 23), &mut out);
+        out.clear();
+        fresh.on_reply(at(4), lacks(calls[3]), &mut out);
+        let [copy] = repairs(&out)[..] else {
+            panic!("expected one copy, got {out:?}");
+        };
+        assert_eq!(copy.call.to, spare.to);
+        assert!([1, 2].contains(&copy.source.node.0));
+        // With three copies on three stores the epoch is recovered, and
+        // the member that is away is not waited for.
+        out.clear();
+        fresh.on_reply(at(5), verified(copy.call, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Recovered { receipts, .. }] = &commands[..] else {
+            panic!("expected Recovered, got {commands:?}");
+        };
+        let mut holders: Vec<u64> = receipts.iter().map(|r| r.holder.node.0).collect();
+        holders.sort_unstable();
+        assert_eq!(holders, [1, 2, 4]);
+    }
+
+    #[test]
+    fn a_copy_that_a_spare_made_counts_also_when_the_member_is_back() {
+        let mut coordinator = Coordinator::new(me(), with_others(23, false));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), with_others(23, false), &mut out);
+        let calls = verifications(&out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3, 4]);
+        coordinator.on_reply(at(1), verified(calls[3], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[0], 23), &mut out);
+        out.clear();
+        coordinator.on_view(at(3), with_others(24, true), &mut out);
+        coordinator.on_reply(at(4), verified(calls[1], 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Recovered { .. }]),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_node_that_can_keep_a_copy_is_a_spare() {
+        // Node 4 holds no data by its roles, node 5 is on its way out, and
+        // node 6 is down. Nobody can stand in for node 3.
+        let mut nodes = (*with_others(23, false).nodes).clone();
+        nodes.get_mut(&NodeId(4)).expect("node 4").roles = Roles::SEQUENCER;
+        nodes.get_mut(&NodeId(5)).expect("node 5").state = NodeState::Draining;
+        nodes.get_mut(&NodeId(6)).expect("node 6").up = false;
+        let mut view = (*with_others(23, false)).clone();
+        view.nodes = Arc::new(nodes);
+        let view = Arc::new(view);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3]);
+    }
+
+    #[test]
     fn what_a_banned_boot_answered_is_dropped_and_its_node_is_asked_again() {
         let view = handoff(3, Phase::Closing, 22, |_| {});
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
@@ -4494,7 +4686,7 @@ mod tests {
         coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
         let view = with_nodes(
             handoff(3, Phase::Closing, 23, |_| {}),
-            &[(2, second_banned(None))],
+            &[(2, second_banned(Some(30)))],
         );
         coordinator.on_view(at(20), view, &mut out);
         for ms in [500, 1_000, 1_500] {

@@ -2908,6 +2908,52 @@ fn a_read_goes_to_the_next_holder_when_one_does_not_serve_it() {
 }
 
 #[test]
+fn another_node_makes_the_copies_of_one_that_never_returns() {
+    let mut cluster = Cluster::strict(4);
+    let old = cluster.sequencer("orders").expect("an epoch");
+    for _ in 0..3 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+    }
+    let key = cluster
+        .view()
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    cluster.crash(old);
+    for _ in 0..9 {
+        cluster.pass(1_000);
+    }
+    // The node is gone for good, and its epoch is recovered all the same,
+    // with as many copies as it had: the node that had no part in it holds
+    // one now.
+    let view = cluster.view();
+    let epoch = view.epoch(key).expect("known");
+    assert_eq!(epoch.phase, Phase::Recovered);
+    let spare = (1..=4)
+        .find(|node| epoch.replica(NodeId(*node)).is_none())
+        .expect("a node that had no part in it");
+    let held: BTreeSet<u64> = epoch
+        .locations
+        .iter()
+        .filter(|copy| copy.range.last().get() == 3)
+        .map(|copy| copy.node.0)
+        .collect();
+    assert!(held.contains(&spare), "{:?}", epoch.locations);
+    assert!(held.len() >= 3, "{:?}", epoch.locations);
+    // Nothing that was acknowledged waits for it, on any node.
+    let acked = cluster.publish(spare, "orders", None);
+    assert_eq!(acked, Ok((2, 1, false)));
+    cluster.pass(25);
+    for node in (1..=4).filter(|node| *node != old) {
+        assert_eq!(
+            cluster.read(node, "orders"),
+            ["1:1", "1:2", "1:3", "2:1"],
+            "at node {node}"
+        );
+    }
+}
+
+#[test]
 fn a_node_that_reaches_no_majority_serves_nobody_until_it_does() {
     let mut cluster = Cluster::strict(4);
     let alone = cluster.sequencer("orders").expect("an epoch");
