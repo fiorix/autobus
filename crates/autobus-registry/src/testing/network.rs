@@ -37,7 +37,7 @@ pub struct Weather {
     pub delay: (Duration, Duration),
     /// How many of 100 messages are lost.
     pub lost: u32,
-    /// How many of 100 messages arrive twice.
+    /// How many of 100 consensus messages arrive twice. Nothing else does.
     pub repeated: u32,
 }
 
@@ -60,6 +60,11 @@ impl Default for Weather {
 /// The registries are real, from the client interface down to the files.
 /// Only their threads are missing: they work inside of
 /// [`run`](Self::run), and a write takes no time.
+///
+/// Links keep what [`Outbox`] promises: a message arrives at most once, and
+/// only at the process that ran when it was sent. Consensus messages are the
+/// exception. They can arrive twice, and at a process that started since.
+/// Consensus has to bear that, so the network is harder on it than any link.
 pub struct Network {
     now: MonoTime,
     random: Random,
@@ -74,8 +79,9 @@ pub struct Network {
     cuts: BTreeSet<(NodeId, NodeId)>,
     weather: Weather,
     pace: Pace,
-    /// What arrived for the node that joins right now.
-    joining: Option<(NodeId, Vec<RegistryMessage>)>,
+    /// What arrived for the node that joins right now, and which of all
+    /// processes that is.
+    joining: Option<(NodeId, u64, Vec<RegistryMessage>)>,
     #[cfg(test)]
     trail: Trail,
     #[cfg(test)]
@@ -102,6 +108,9 @@ struct Host {
     process: Option<Process>,
     /// The last slot that its host has seen.
     shown: Option<Slot>,
+    /// Until when it stands still.
+    #[cfg(test)]
+    still: MonoTime,
 }
 
 impl Host {
@@ -129,6 +138,8 @@ struct Process {
 
 struct Flight {
     to: NodeId,
+    /// The only process that may get it, or `None` for whichever runs.
+    start: Option<u64>,
     origin: Origin,
     message: RegistryMessage,
 }
@@ -205,6 +216,8 @@ impl Network {
                 disk,
                 process: None,
                 shown: None,
+                #[cfg(test)]
+                still: MonoTime::ZERO,
             };
             network.nodes.insert(*id, host);
             network
@@ -315,14 +328,14 @@ impl Network {
         seed: NodeId,
         at_least: Slot,
     ) -> Result<Snapshot, PullError> {
-        self.joining = Some((node, Vec::new()));
+        self.starts += 1;
+        self.joining = Some((node, self.starts, Vec::new()));
         let snapshot = self.pull(node, seed, at_least);
         self.joining = None;
         snapshot
     }
 
     fn pull(&mut self, node: NodeId, seed: NodeId, at_least: Slot) -> Result<Snapshot, PullError> {
-        self.starts += 1;
         let origin = Origin {
             peer: PeerId { node, boot: None },
             class: LinkClass::Bulk,
@@ -332,12 +345,15 @@ impl Network {
         let mut pull = SnapshotPull::new(self.now, self.starts, at_least);
         loop {
             while let Some(request) = pull.poll(self.now)? {
-                self.post(seed, origin, request);
+                self.post(seed, self.start_of(seed), origin, request);
             }
             let due = pull.deadline();
             let next = self.deadline().map_or(due, |at| at.min(due));
             self.run(next);
-            let arrived = self.joining.as_mut().map(|(_, mail)| std::mem::take(mail));
+            let arrived = self
+                .joining
+                .as_mut()
+                .map(|(_, _, mail)| std::mem::take(mail));
             for answer in arrived.into_iter().flatten() {
                 if let Some(snapshot) = pull.receive(self.now, answer)? {
                     return Ok(snapshot);
@@ -361,6 +377,8 @@ impl Network {
             disk,
             process: None,
             shown: None,
+            #[cfg(test)]
+            still: MonoTime::ZERO,
         };
         self.nodes.insert(node, host);
         self.restart(node)
@@ -475,7 +493,7 @@ impl Network {
         }
         let (boot, start) = (process.handle.boot(), process.start);
         for letter in process.outbox.take() {
-            let (to, origin, message) = match letter {
+            let (to, receiver, origin, message) = match letter {
                 Letter::New(to, class, message) => {
                     let peer = PeerId { node, boot };
                     let origin = Origin {
@@ -485,7 +503,7 @@ impl Network {
                         // One link for each class in each direction.
                         link: start << 32 | to.0 << 8 | class as u64,
                     };
-                    (to, origin, message)
+                    (to, self.start_of(to), origin, message)
                 }
                 Letter::Answer(origin, message) => {
                     let answer = Origin {
@@ -493,14 +511,30 @@ impl Network {
                         dialed: !origin.dialed,
                         ..origin
                     };
-                    (origin.peer.node, answer, message)
+                    // Whoever asked has made the link.
+                    let asker = Some(origin.link >> 32);
+                    (origin.peer.node, asker, answer, message)
                 }
             };
-            self.post(to, origin, message);
+            self.post(to, receiver, origin, message);
         }
     }
 
-    fn post(&mut self, to: NodeId, origin: Origin, message: RegistryMessage) {
+    /// Which of all processes runs as `node`.
+    fn start_of(&self, node: NodeId) -> Option<u64> {
+        let process = self.nodes.get(&node)?.process.as_ref()?;
+        Some(process.start)
+    }
+
+    /// Sends a message on a link that has the process `receiver` of the node
+    /// `to` at its other end.
+    fn post(
+        &mut self,
+        to: NodeId,
+        receiver: Option<u64>,
+        origin: Origin,
+        message: RegistryMessage,
+    ) {
         let encoded = Bytes::from(PeerMessage::Registry(message).to_bytes());
         let size = encoded.len();
         assert!(size <= MAX_UNCHUNKED, "{size} bytes do not fit one frame");
@@ -520,9 +554,14 @@ impl Network {
         {
             return;
         }
+        let is_consensus = matches!(message, RegistryMessage::Consensus(_));
+        if !is_consensus && receiver.is_none() {
+            return;
+        }
+        let start = receiver.filter(|_| !is_consensus);
         let copies = match self.random.below(100) as u32 {
             roll if roll < self.weather.lost => 0,
-            roll if roll < self.weather.lost + self.weather.repeated => 2,
+            roll if roll < self.weather.lost + self.weather.repeated && is_consensus => 2,
             _ => 1,
         };
         for _ in 0..copies {
@@ -538,6 +577,7 @@ impl Network {
             self.sent += 1;
             let flight = Flight {
                 to,
+                start,
                 origin,
                 message: message.clone(),
             };
@@ -546,14 +586,18 @@ impl Network {
     }
 
     fn deliver(&mut self, flight: Flight) {
-        if let Some((node, mail)) = &mut self.joining
+        let gets_it = |start: u64| flight.start.is_none_or(|only| only == start);
+        if let Some((node, start, mail)) = &mut self.joining
             && *node == flight.to
         {
-            mail.push(flight.message);
+            if gets_it(*start) {
+                mail.push(flight.message);
+            }
             return;
         }
         let host = self.nodes.get_mut(&flight.to);
-        if let Some(process) = host.and_then(|host| host.process.as_mut()) {
+        let process = host.and_then(|host| host.process.as_mut());
+        if let Some(process) = process.filter(|process| gets_it(process.start)) {
             process
                 .handle
                 .inbox()
@@ -565,6 +609,14 @@ impl Network {
 
 impl Host {
     fn deadline(&self) -> Option<MonoTime> {
+        let due = self.due();
+        #[cfg(test)]
+        let due = due.map(|at| at.max(self.still));
+        due
+    }
+
+    /// When it takes a turn, if it runs.
+    fn due(&self) -> Option<MonoTime> {
         let process = self.process.as_ref().filter(|process| !process.halted)?;
         if process.waiting || process.asked != process.handle.asked() {
             return Some(MonoTime::ZERO);
@@ -616,6 +668,12 @@ impl Network {
     pub(crate) fn drives(&self, node: NodeId) -> bool {
         let process = self.nodes[&node].process.as_ref().expect("running");
         process.worker.drives()
+    }
+
+    /// Has the process of `node` stand still until `until`. What is sent to
+    /// it arrives and waits.
+    pub(crate) fn stand_still(&mut self, node: NodeId, until: MonoTime) {
+        self.nodes.get_mut(&node).expect("a node").still = until;
     }
 
     /// Has `node` put no change of the voters to consensus before `until`.

@@ -341,8 +341,7 @@ fn a_boot_is_called_refused_only_if_nobody_can_have_proposed_it() {
     let verdict = errands.answered(at(0), NodeId(1), &name(1), running);
     assert_eq!(verdict, refused);
 
-    // One that refused before can be sent the same copy again by a link.
-    // Another one said nothing.
+    // A voter that was busy proposed nothing, but its copy still counts.
     let mut errands = asked(1);
     let busy = Err(RelayRefusal::Busy);
     assert_eq!(errands.answered(at(0), NodeId(1), &name(1), busy), None);

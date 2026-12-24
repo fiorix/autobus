@@ -1,6 +1,6 @@
 //! What a voter reports of the nodes around it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use autobus_core::id::Paths;
@@ -189,7 +189,80 @@ fn a_voter_that_is_cut_off_repeats_nothing() {
         assert_eq!(post.second(), []);
     }
     post.connected = true;
+    post.quiet_seconds(5);
     assert_eq!(post.applied_second(), [post.suspect(4, 2, BOTH)]);
+}
+
+#[test]
+fn a_report_stands_until_something_was_heard_over_each_path() {
+    for timeout in [3_000_u64, 3_500, 5_000] {
+        let spans = timeout.div_ceil(1_000);
+        for failed in [Paths::HEARTBEAT, Paths::PROBE, BOTH] {
+            for cut in [1, spans - 1, spans, spans + 1, 60] {
+                let reported = || {
+                    let mut post = Post::new(3, 4);
+                    post.set(1_000, timeout);
+                    post.quiet_seconds(10);
+                    post.dead.insert(4, failed);
+                    post.quiet_seconds(spans - 1);
+                    assert_eq!(post.applied_second(), [post.suspect(4, 1, failed)]);
+                    post.connected = false;
+                    post.quiet_seconds(cut);
+                    post.connected = true;
+                    post
+                };
+                // Nothing came of the node, so nothing is known.
+                let mut post = reported();
+                post.quiet_seconds(30);
+                // Once it is heard it takes a round or two.
+                post.dead.clear();
+                let taken_back = [post.unsuspect(4, 2)];
+                assert_eq!(post.applied_second(), taken_back, "{failed:?}, {cut}");
+
+                // The same if it came back during the cut.
+                let mut post = reported();
+                post.dead.clear();
+                let found = (0..2).find_map(|_| post.applied_second().pop());
+                assert_eq!(found, taken_back.first().cloned(), "{failed:?}, {cut}");
+                post.quiet_seconds(30);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_was_heard_before_a_cut_takes_no_report_back() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(10);
+    post.dead.insert(4, Paths::PROBE);
+    post.quiet_seconds(4);
+    let command = post.suspect(4, 1, Paths::PROBE);
+    assert_eq!(post.applied_second(), [command]);
+    post.connected = false;
+    post.quiet_seconds(60);
+    // The path that failed works again, and of the other one nothing is
+    // known until it has been silent for long enough.
+    post.connected = true;
+    post.dead.insert(4, Paths::HEARTBEAT);
+    post.quiet_seconds(5);
+    let command = post.suspect(4, 2, Paths::HEARTBEAT);
+    assert_eq!(post.applied_second(), [command]);
+}
+
+#[test]
+fn more_patience_takes_no_report_back() {
+    let mut post = Post::new(3, 4);
+    post.set(1_000, 3_000);
+    post.quiet_seconds(10);
+    post.dead.insert(4, BOTH);
+    post.quiet_seconds(2);
+    let command = post.suspect(4, 1, BOTH);
+    assert_eq!(post.applied_second(), [command]);
+    post.set(1_000, 60_000);
+    post.rig.boot(3);
+    post.quiet_seconds(100);
+    post.dead.clear();
+    assert_eq!(post.applied_second(), [post.unsuspect(4, 2)]);
 }
 
 #[test]
@@ -198,11 +271,11 @@ fn nobody_is_silent_while_this_voter_is_cut_off() {
     post.quiet_seconds(10);
     post.connected = false;
     post.quiet_seconds(60);
-    // It is not their silence that ends. All of that time is one round, and
-    // the answers of one other voter are enough to count more.
+    // It is not their silence that ends, so it starts over. The answers of
+    // one other voter are enough for that.
     post.connected = true;
     post.dead = [(3, BOTH), (4, BOTH)].into();
-    post.quiet_seconds(4);
+    post.quiet_seconds(5);
     let expected = [post.suspect(3, 1, BOTH), post.suspect(4, 2, BOTH)];
     assert_eq!(post.applied_second(), expected);
 }
@@ -267,7 +340,8 @@ fn a_voter_that_starts_again_takes_nothing_back_unseen() {
     post.dead.insert(4, Paths::PROBE);
     post.rig.boot(ME);
     post.liveness = Liveness::default();
-    post.quiet_seconds(5);
+    // One path works. Of the other one it knows only what it reported.
+    post.quiet_seconds(1);
     let command = post.suspect(4, 1, Paths::PROBE);
     assert_eq!(post.applied_second(), [command]);
     post.dead.clear();
@@ -404,6 +478,11 @@ fn a_node_has_caught_up_when_it_says_so_itself() {
     post.liveness.heartbeat(post.now, &health);
     assert!(caught_up(&post, after(9), after(10)));
 
+    // However long this voter stood still, that says nothing of the others.
+    post.now = post.now + Duration::from_secs(60);
+    post.second();
+    assert!(caught_up(&post, applied, after(0)));
+
     // One that is silent may be gone.
     post.dead.insert(4, BOTH);
     for _ in 0..4 {
@@ -425,7 +504,20 @@ fn a_node_has_caught_up_when_it_says_so_itself() {
 /// answers to a round arrive that left at a time, if they do. In
 /// milliseconds.
 fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) -> Option<u64> {
-    const LAST: u64 = 30_000;
+    found_after_beat(interval, timeout, 0, comes)
+}
+
+/// The last round that node 4 answers.
+const LAST: u64 = 30_000;
+
+/// The same if only the heartbeats of node 4 end, and the last one arrives
+/// `beat` after that round has left. With 0 everything ends.
+fn found_after_beat(
+    interval: u64,
+    timeout: u64,
+    beat: u64,
+    comes: impl Fn(u64) -> Option<u64>,
+) -> Option<u64> {
     let mut post = Post::new(3, 4);
     post.set(interval, timeout);
     let start = post.now;
@@ -435,11 +527,18 @@ fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) 
     for ms in (0..LAST + 12 * timeout).step_by(10) {
         let now = start + Duration::from_millis(ms);
         let mut is_turn = false;
-        let others = |then| (2..=4).filter(move |node| *node != 4 || then <= LAST);
+        let speak = |then| (2..=4).filter(move |node| *node != 4 || then <= LAST);
+        let answer = |then| (2..=4).filter(move |node| *node != 4 || beat > 0 || then <= LAST);
+        if beat > 0 && ms == LAST + beat {
+            is_turn = true;
+            let health = post.health(4, post.round + 1);
+            post.liveness.heartbeat(now, &health);
+        }
         if let Some(round) = post.liveness.next_round(now) {
             is_turn = true;
+            post.round = round;
             answers.extend(comes(ms).map(|at| (at, round, ms)));
-            for node in others(ms) {
+            for node in speak(ms) {
                 let health = post.health(node, round);
                 post.liveness.heartbeat(now, &health);
             }
@@ -447,7 +546,7 @@ fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) 
         while answers.first().is_some_and(|(at, _, _)| *at <= ms) {
             let (_, round, then) = answers.pop_first().expect("there is one");
             is_turn = true;
-            for node in others(then) {
+            for node in answer(then) {
                 let health = post.health(node, round);
                 post.liveness.answered(now, &health);
             }
@@ -532,11 +631,12 @@ fn a_slow_answer_now_and_then_hides_no_silence() {
 #[test]
 fn rounds_that_nobody_answers_put_silence_off_and_do_not_hide_it() {
     for (interval, timeout) in PACES {
-        for every in 2..=timeout / interval {
+        let spans = timeout.div_ceil(interval);
+        for every in 2..=spans {
             let is_answered = |ms: &u64| (ms / interval).is_multiple_of(every);
             let found = found_after(interval, timeout, |ms| Some(ms).filter(is_answered));
             // Only answered rounds count, and as many as ever.
-            let expected = timeout..=(timeout + interval) * every;
+            let expected = timeout..=(spans + 1) * every * interval;
             let is_expected = found.is_some_and(|found| expected.contains(&found));
             assert!(is_expected, "{interval}, {timeout}, {every}: {found:?}");
         }
@@ -544,39 +644,257 @@ fn rounds_that_nobody_answers_put_silence_off_and_do_not_hide_it() {
 }
 
 #[test]
-fn one_lost_answer_of_a_slow_node_is_no_silence() {
+fn a_voter_that_is_cut_off_again_and_again_finds_nobody_until_that_ends() {
     for (interval, timeout) in PACES {
-        for (voters, late) in [1, 2, 3, 5].into_iter().flat_map(|voters| {
-            let all = (0..timeout).step_by(100);
-            all.map(move |late| (voters, late))
-        }) {
-            let mut post = Post::new(voters, 6);
-            post.set(interval, timeout);
-            let start = post.now;
-            let mut answers = VecDeque::new();
-            post.observe();
-            let (me, view) = (post.me(), post.rig.view());
-            for ms in (0..12 * timeout).step_by(50) {
-                let now = start + Duration::from_millis(ms);
-                if let Some(round) = post.liveness.next_round(now) {
-                    // All but the last node answer at once.
-                    for node in 2..=6 {
-                        let health = post.health(node, round);
-                        post.liveness.heartbeat(now, &health);
-                        if node != 6 {
-                            post.liveness.answered(now, &health);
-                        }
+        let spans = timeout.div_ceil(interval);
+        let is_rare = |ms: u64| (ms / interval).is_multiple_of(spans + 1);
+        let found = found_after(interval, timeout, |ms| Some(ms).filter(|ms| is_rare(*ms)));
+        assert_eq!(found, None, "{interval}, {timeout}");
+
+        // As many rounds in a row as always are enough.
+        let ends = (LAST / interval).next_multiple_of(spans + 1) * interval + 4 * timeout;
+        let ends = ends.next_multiple_of((spans + 1) * interval);
+        let found = found_after(interval, timeout, |ms| {
+            Some(ms).filter(|ms| is_rare(*ms) || *ms >= ends)
+        });
+        let expected = ends - LAST + spans * interval;
+        assert_eq!(found, Some(expected), "{interval}, {timeout}");
+    }
+}
+
+#[test]
+fn a_silence_is_found_with_a_certain_round_at_the_latest() {
+    const HARD: [(u64, u64); 4] = [
+        (1_000, 3_000),
+        (1_000, 3_100),
+        (1_000, 3_500),
+        (1_000, 5_000),
+    ];
+    for (interval, timeout) in HARD {
+        let spans = timeout.div_ceil(interval);
+        // Each of the rounds that can matter is answered at once or as late
+        // as it can be. A heartbeat that arrives after a round has left is
+        // counted from the next one.
+        let rounds = 2 * spans;
+        for (beat, first) in [(0, spans), (10, spans + 1)] {
+            let found = (0..1_u64 << rounds).map(|late| {
+                let comes = |ms: u64| {
+                    let after = (ms.saturating_sub(LAST) / interval).checked_sub(1);
+                    let is_late = after.is_some_and(|at| at < rounds && late >> at & 1 == 1);
+                    Some(if is_late { ms + timeout - 10 } else { ms })
+                };
+                found_after_beat(interval, timeout, beat, comes).expect("found")
+            });
+            let all = found.collect::<BTreeSet<_>>();
+            let bounds = [all.first(), all.last()].map(|at| *at.expect("one") / interval);
+            assert_eq!(bounds, [first, first + spans], "{timeout}, {beat}");
+        }
+    }
+}
+
+/// When a voter first reports node 6, which runs, or `None` if it never does.
+/// Each round takes `interval` and silence counts after `timeout`. `answers`
+/// and `beats` tell when the answer to a round that leaves at a time arrives
+/// and when the heartbeat that is sent then does, if they do. The other nodes
+/// are quick. While the process of the voter does not run, as `runs` tells,
+/// what arrives waits. It all goes on until `end`. In milliseconds.
+fn blamed_after(
+    (interval, timeout): (u64, u64),
+    voters: usize,
+    answers: impl Fn(u64) -> Option<u64>,
+    beats: impl Fn(u64) -> Option<u64>,
+    runs: impl Fn(u64) -> bool,
+    end: u64,
+) -> Option<u64> {
+    let mut post = Post::new(voters, 6);
+    post.set(interval, timeout);
+    let start = post.now;
+    let mut answered = BTreeSet::new();
+    let mut beaten = BTreeSet::new();
+    post.observe();
+    let (me, view) = (post.me(), post.rig.view());
+    for ms in (0..end).step_by(50) {
+        let now = start + Duration::from_millis(ms);
+        if ms.is_multiple_of(interval) {
+            let quick = (2..=5).map(|node| (ms, ms, node));
+            let slow = beats(ms).map(|at| (at, ms, 6));
+            beaten.extend(quick.chain(slow));
+        }
+        if !runs(ms) {
+            continue;
+        }
+        // It looks when something arrives or a round is due.
+        let mut is_turn = false;
+        while beaten.first().is_some_and(|(at, _, _)| *at <= ms) {
+            let (_, sent, node) = beaten.pop_first().expect("there is one");
+            let health = post.health(node, sent / interval + 1);
+            post.liveness.heartbeat(now, &health);
+            is_turn = true;
+        }
+        // Before the round, and after it for whoever answers at once.
+        for goes_on in [true, false] {
+            while answered.first().is_some_and(|(at, _)| *at <= ms) {
+                let (_, round) = answered.pop_first().expect("there is one");
+                post.liveness.answered(now, &post.health(6, round));
+                is_turn = true;
+            }
+            if goes_on && let Some(round) = post.liveness.next_round(now) {
+                for node in 2..=5 {
+                    post.liveness.answered(now, &post.health(node, round));
+                }
+                answered.extend(answers(ms).map(|at| (at, round)));
+                is_turn = true;
+            }
+        }
+        if !is_turn {
+            continue;
+        }
+        if let Some(command) = post.liveness.poll(now, me, &view).first() {
+            let Command::Suspect { target, .. } = command else {
+                panic!("{command:?}");
+            };
+            assert_eq!(*target, post.rig.incarnation(6));
+            return Some(ms);
+        }
+    }
+    None
+}
+
+/// What becomes of whatever happens in the first 30 rounds.
+fn blamed_by_a_quick_voter(
+    pace: (u64, u64),
+    voters: usize,
+    answers: impl Fn(u64) -> Option<u64>,
+    beats: impl Fn(u64) -> Option<u64>,
+) -> Option<u64> {
+    let end = 30 * pace.0 + 5 * pace.1;
+    blamed_after(pace, voters, answers, beats, |_| true, end)
+}
+
+#[test]
+fn one_lost_answer_of_a_slow_node_is_no_silence() {
+    for pace in PACES {
+        for voters in [1, 2, 3, 5] {
+            for late in (0..pace.1).step_by(100) {
+                let answers = |ms| (ms != 20 * pace.0).then_some(ms + late);
+                let blamed = blamed_by_a_quick_voter(pace, voters, answers, Some);
+                assert_eq!(blamed, None, "{voters} voters, {pace:?}, {late}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_can_come_later_than_usual_by_so_much_and_no_more() {
+    for pace @ (interval, timeout) in PACES {
+        let spans = timeout.div_ceil(interval);
+        for usual in [0, interval / 2] {
+            for lost in 0..spans - 1 {
+                let most = (spans - 1 - lost) * interval;
+                // All that come from some time on are late by so much more,
+                // and those right before it are lost.
+                let from = 20 * interval;
+                let comes = |more| {
+                    move |ms| match ms {
+                        ms if ms < from => Some(ms + usual),
+                        ms if ms < from + lost * interval => None,
+                        ms => Some(ms + usual + more),
                     }
-                    if ms / interval != 20 {
-                        answers.push_back((ms + late, round));
+                };
+                let answers = |more| blamed_by_a_quick_voter(pace, 3, comes(more), Some);
+                let beats = |more| blamed_by_a_quick_voter(pace, 3, Some, comes(more));
+                let told = format!("{pace:?}, {usual}, {lost} lost");
+                // Later than the timeout is no answer at all.
+                let is_answer = usual + most < timeout;
+                assert_eq!(answers(most).is_none(), is_answer, "{told}");
+                assert_eq!(beats(most), None, "beats, {told}");
+                // Only of a prompt one is it certain what comes of more.
+                if usual == 0 {
+                    assert!(answers(most + 50).is_some(), "{told}");
+                    assert!(beats(most + 50).is_some(), "beats, {told}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_voter_that_stood_still_blames_nobody_for_it() {
+    for pace @ (interval, timeout) in PACES {
+        for voters in [1, 3] {
+            for late in (0..timeout).step_by(250) {
+                for start in [0, 100, interval / 2, interval - 100] {
+                    for lasts in [300, 1_500, 4_000, 60_000] {
+                        let from = 20 * interval + start;
+                        let still = from..from + lasts;
+                        let answers = |ms| Some(ms + late);
+                        let runs = |ms| !still.contains(&ms);
+                        let end = still.end + 5 * timeout;
+                        let blamed = blamed_after(pace, voters, answers, Some, runs, end);
+                        assert_eq!(blamed, None, "{voters}, {pace:?}, {late}, {still:?}");
                     }
                 }
-                if let Some((_, round)) = answers.pop_front_if(|(at, _)| *at <= ms) {
-                    let health = post.health(6, round);
-                    post.liveness.answered(now, &health);
-                }
-                let commands = post.liveness.poll(now, me, &view);
-                assert_eq!(commands, [], "{voters} voters, {timeout}, {late}, at {ms}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_voter_that_is_always_late_counts_the_same_rounds() {
+    const STOPS: u64 = 20_000;
+    for pace @ (interval, timeout) in PACES {
+        let spans = timeout.div_ceil(interval);
+        for voters in [1, 3] {
+            for turn in [950, 1_000, 1_300, 2_500, 5_000] {
+                // The first turn that is not too early for the next round.
+                let round = interval.next_multiple_of(turn);
+                let found = |late: u64| {
+                    let sent = move |ms| Some(ms).filter(|ms| *ms < STOPS);
+                    // Its answers were slow, and then prompt for a while.
+                    let answers = move |ms| {
+                        let late = if ms < STOPS - 5_000 { late } else { 0 };
+                        Some(sent(ms)? + late)
+                    };
+                    let runs = |ms: u64| ms.is_multiple_of(turn);
+                    let end = STOPS + (2 * spans + 4) * round;
+                    let at = blamed_after(pace, voters, answers, sent, runs, end);
+                    at.map(|at| at.saturating_sub(STOPS))
+                };
+                let told = format!("{pace:?}, {voters} voters, {turn}");
+                let prompt = found(0).expect("found");
+                assert!(prompt >= (spans - 1) * round, "{told}: {prompt}");
+                assert!(prompt <= (spans + 1) * round, "{told}: {prompt}");
+                let slow = found(timeout - 500).expect("found");
+                assert!(slow <= (2 * spans + 1) * round, "{told}: {slow}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_was_missed_before_a_cut_counts_only_if_that_was_short() {
+    for timeout in [3_000_u64, 3_500, 5_000] {
+        let spans = timeout.div_ceil(1_000);
+        for missed in 0..spans {
+            for cut in 1..=2 * spans {
+                let mut post = Post::new(3, 4);
+                post.set(1_000, timeout);
+                post.quiet_seconds(10);
+                post.dead = [(4, BOTH)].into();
+                post.quiet_seconds(missed);
+                post.connected = false;
+                post.quiet_seconds(cut);
+                // The second voter comes back at once, and node 4 does not.
+                post.connected = true;
+                let left = if cut >= spans {
+                    spans
+                } else {
+                    spans - missed - 1
+                };
+                post.quiet_seconds(left);
+                let command = post.suspect(4, 1, BOTH);
+                let told = format!("{missed} missed, {cut} cut, of {timeout}");
+                assert_eq!(post.applied_second(), [command], "{told}");
             }
         }
     }

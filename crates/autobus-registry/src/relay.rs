@@ -37,7 +37,7 @@ struct Errand {
     round: VecDeque<NodeId>,
     /// Everyone who was asked and may have proposed it.
     asked: Vec<NodeId>,
-    /// How many copies were sent.
+    /// How many copies links have taken.
     copies: u32,
     /// When the next voter is asked, or `None` once one has decided it.
     next: Option<MonoTime>,
@@ -140,9 +140,10 @@ impl Errands {
                 errand.next = None;
                 Some(Verdict::Decided)
             }
-            // The voter that says so has turned it down for good. Any other
-            // one can still propose the copy that it was sent, even if it
-            // refused an earlier one.
+            // The voter that says so has turned down the copy that it got.
+            // A link delivers a copy only once, so if there was no other,
+            // nobody can propose this any more. Of several, any other one
+            // can still be proposed, even by the same voter.
             Err(RelayRefusal::Running { boot }) => Some(if errand.copies == 1 {
                 Verdict::Running { boot }
             } else {
