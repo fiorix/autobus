@@ -27,9 +27,9 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use crate::admin::{
     ClusterInfoResponse, KeyListRequest, KeyListResponse, NodeListRequest, NodeListResponse,
     NodePromoteRequest, NodePromoteResponse, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
-    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardInfoRequest, ShardInfoResponse,
-    ShardListRequest, ShardListResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
-    TokenListResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndRequest, ShardForceEndResponse,
+    ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse, TokenCreateRequest,
+    TokenCreateResponse, TokenListRequest, TokenListResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -487,6 +487,24 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<ShardConfirmStopResponse>(&payload)
+    }
+
+    /// Reviews (`dry_run: true`) or applies (`dry_run: false`) a forced end or
+    /// explicit loss declaration via `$AB.API.SHARD.FORCE_END` (admin permission).
+    pub async fn force_end(
+        &self,
+        req: &ShardForceEndRequest,
+    ) -> Result<ShardForceEndResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ShardForceEndRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.SHARD.FORCE_END",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ShardForceEndResponse>(&payload)
     }
 
     /// Abandons an unfenced superseded epoch via `$AB.API.SHARD.ABANDON_EPOCH`

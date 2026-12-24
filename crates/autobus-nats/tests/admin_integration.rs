@@ -31,10 +31,11 @@ use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, MAX_OPERATOR_REASON_BYTES,
-    NKeySeed, NodeListRequest, NodePromoteRequest, Server, ServerConfig, ShardAbandonEpochRequest,
-    ShardConfirmStopRequest, ShardInfoResponse, ShardListRequest, TokenListRequest,
-    encode_lower_hex, encode_user_public_key,
+    Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, LossRangeInfo,
+    MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeListRequest, NodePromoteRequest, OffsetRangeInfo,
+    ReviewedEndInfo, Server, ServerConfig, ShardAbandonEpochRequest, ShardConfirmStopRequest,
+    ShardForceEndRequest, ShardInfoResponse, ShardListRequest, TokenListRequest, encode_lower_hex,
+    encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -2067,6 +2068,660 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
     backend.script_admin(Err(AdminError::UnknownOutcome));
     assert!(matches!(
         admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 504 && env.error.err_code == ERR_CODE_UNKNOWN_OUTCOME
+    ));
+
+    admin_client.close().await;
+    read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency_and_every_refusal()
+{
+    use autobus_core::registry::{ExpectedState, ReviewedEnd};
+
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let mut view = (*build_rich_view()).clone();
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    // Node 4 rebooted to slot 24 (blocked since) so epoch replica 4:14 differs
+    // from NodeView::boot (4:24), verifying `gone` takes last boot 4:24.
+    {
+        let nm = Arc::make_mut(&mut view.nodes);
+        let n4 = nm.get_mut(&NodeId(4)).expect("node 4");
+        n4.boot = Some(Slot(24));
+        n4.state = NodeState::Blocked;
+        n4.up = false;
+    }
+
+    // Shard 0 epoch 1: Fenced with member 1 clean (tail 100), member 2 dirty
+    // (tail 80), member 4 silent.
+    let s0_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0_k2 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+    {
+        let s0 = Arc::make_mut(&mut view.shards[0]);
+        s0.current = Some(s0_k2);
+        s0.high_water = Epoch::new(2);
+        s0.epochs = vec![
+            Arc::new(EpochView {
+                key: s0_k1,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(30)),
+                phase: Phase::Fenced,
+                last_transition_ms: 15_000,
+                fenced: vec![NodeId(1), NodeId(2)],
+                committed_prefix: off(80),
+                durable: vec![off(100), off(80), off(50)],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(FenceReceipt {
+                                key: s0_k1,
+                                member: inc(1, 11),
+                                answered_by: inc(1, 11),
+                                applied: Slot(31),
+                            }),
+                            tail: Some(TailReport {
+                                clean: true,
+                                floor: Offset::ZERO,
+                                tail: off(100),
+                                beyond: Vec::new(),
+                                unavailable: Vec::new(),
+                                committed: off(100),
+                                retained_bytes: 8_192,
+                            }),
+                        },
+                        MemberEvidence {
+                            fence: Some(FenceReceipt {
+                                key: s0_k1,
+                                member: inc(2, 12),
+                                answered_by: inc(2, 12),
+                                applied: Slot(31),
+                            }),
+                            tail: Some(TailReport {
+                                clean: false,
+                                floor: Offset::ZERO,
+                                tail: off(80),
+                                beyond: Vec::new(),
+                                unavailable: Vec::new(),
+                                committed: off(80),
+                                retained_bytes: 4_096,
+                            }),
+                        },
+                        MemberEvidence::default(),
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            }),
+            Arc::new(EpochView {
+                key: s0_k2,
+                sequencer: inc(2, 12),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(30),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 15_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+        ];
+    }
+
+    // Shard 2 epoch 1: Recovered, unstopped initially, version 0, end 60,
+    // locations on node 1 (1..=60), silent member 4 (durable 40).
+    let s2_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(2),
+        epoch: Epoch::FIRST,
+    };
+    {
+        let s2 = Arc::make_mut(&mut view.shards[2]);
+        s2.epochs[0] = Arc::new(EpochView {
+            key: s2_k1,
+            sequencer: inc(2, 12),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: Some(Slot(28)),
+            phase: Phase::Recovered,
+            last_transition_ms: 12_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(60),
+            durable: vec![off(60), off(60), off(40)],
+            decision: Some(Decision {
+                decided_at: Slot(29),
+                version: 0,
+                end: off(60),
+                losses: Vec::new(),
+                sources: vec![Location {
+                    node: NodeId(1),
+                    range: OffsetRange::new(off(1), off(60)).expect("r"),
+                }],
+                retained_bytes: 4_096,
+            }),
+            stopped: false,
+            recovered: Some(Slot(30)),
+            locations: vec![Location {
+                node: NodeId(1),
+                range: OffsetRange::new(off(1), off(60)).expect("r"),
+            }],
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s2_k1,
+                            member: inc(1, 11),
+                            answered_by: inc(1, 11),
+                            applied: Slot(29),
+                        }),
+                        tail: Some(TailReport {
+                            clean: true,
+                            floor: Offset::ZERO,
+                            tail: off(60),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(60),
+                            retained_bytes: 4_096,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s2_k1,
+                            member: inc(2, 12),
+                            answered_by: inc(2, 12),
+                            applied: Slot(29),
+                        }),
+                        tail: Some(TailReport {
+                            clean: true,
+                            floor: Offset::ZERO,
+                            tail: off(60),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(60),
+                            retained_bytes: 4_096,
+                        }),
+                    },
+                    MemberEvidence::default(),
+                ],
+                ..EpochEvidence::default()
+            }),
+        });
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+
+    let admin_seed = NKeySeed::generate_user();
+    let other_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(other_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| async move {
+        Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(3),
+            verbose: false,
+        })
+        .await
+        .expect("connect")
+    };
+
+    let admin_client = connect(admin_seed.clone()).await;
+    let read_client = connect(read_seed).await;
+
+    let fenced_preview = ShardForceEndRequest {
+        request_id: None,
+        shard: 0,
+        generation: GEN2.to_string(),
+        epoch: 1,
+        expected_state: "fenced".into(),
+        decision_version: None,
+        loss_range: None,
+        reviewed: None,
+        gone: vec![format!("{GEN2}:4:24")],
+        accept_loss: true,
+        reason: String::new(),
+        dry_run: true,
+    };
+
+    // 1. Non-admin is refused with 403 on BOTH dry_run and apply.
+    assert!(matches!(
+        read_client.force_end(&fenced_preview).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+    ));
+    let mut non_admin_apply = fenced_preview.clone();
+    non_admin_apply.dry_run = false;
+    non_admin_apply.reviewed = Some(ReviewedEndInfo {
+        end: 100,
+        losses: Vec::new(),
+    });
+    assert!(matches!(
+        read_client.force_end(&non_admin_apply).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+    ));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 2. Spoofed `by` on raw wire is rejected with 400; author mismatch at Backend::admin -> NotAdmin.
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("ws");
+    let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+    let nonce = loop {
+        let Some(Ok(Message::Binary(data))) = ws.next().await else {
+            panic!("expected INFO");
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Info(info)) = parser.next_op().expect("info") {
+            break info.nonce.expect("nonce");
+        }
+    };
+    let conn = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(admin_seed.public_key()),
+        sig: Some(admin_seed.sign_nonce(&nonce).expect("sig")),
+        protocol: Some(1),
+        headers: true,
+        ..ConnectInfo::default()
+    };
+    let spoofed = format!(
+        r#"{{"shard":0,"generation":"{GEN2}","epoch":1,"expected_state":"fenced","gone":["{GEN2}:4:24"],"accept_loss":true,"dry_run":true,"by":"{}"}}"#,
+        other_seed.client_key()
+    );
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&encode_connect(&conn));
+    raw.extend_from_slice(&encode_sub("_INBOX.fe.*", "1"));
+    raw.extend_from_slice(&encode_pub(
+        "$AB.API.SHARD.FORCE_END",
+        Some("_INBOX.fe.1"),
+        spoofed.as_bytes(),
+    ));
+    ws.send(Message::Binary(Bytes::from(raw)))
+        .await
+        .expect("send raw");
+    let spoof_err: ErrorEnvelope = loop {
+        let Some(Ok(Message::Binary(data))) = ws.next().await else {
+            panic!("expected reply");
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Msg { payload, .. }) = parser.next_op().expect("msg") {
+            break serde_json::from_slice(&payload).expect("err json");
+        }
+    };
+    assert_eq!(spoof_err.error.code, 400);
+    assert_eq!(spoof_err.error.err_code, ERR_CODE_INVALID_REQUEST);
+
+    assert_eq!(
+        backend
+            .admin(
+                other_seed.client_key(),
+                Command::ForceEnd {
+                    request_id: [0x22; 16],
+                    by: admin_seed.client_key(),
+                    key: s0_k1,
+                    expect: ExpectedState {
+                        phase: Phase::Fenced,
+                        version: None,
+                    },
+                    range: None,
+                    reviewed: Some(ReviewedEnd {
+                        end: off(100),
+                        losses: Vec::new(),
+                    }),
+                    gone: vec![inc(4, 24)],
+                    answers: Vec::new(),
+                    accept_loss: true,
+                    reason: String::new(),
+                },
+            )
+            .await,
+        Err(AdminError::NotAdmin)
+    );
+
+    // 3. Fenced dry-run: missing silent node 4 -> 409 incomplete_evidence naming node 4 & last boot 4:24;
+    //    stale boot 4:14 -> 409 stale_incarnation; clean preview -> end=100, losses=[].
+    let mut missing_gone = fenced_preview.clone();
+    missing_gone.gone.clear();
+    assert!(matches!(
+        admin_client.force_end(&missing_gone).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "incomplete_evidence"
+                && env.error.description.contains('4')
+                && env.error.description.contains(&format!("{GEN2}:4:24"))
+    ));
+
+    let mut stale_gone = fenced_preview.clone();
+    stale_gone.gone = vec![format!("{GEN2}:4:14")];
+    assert!(matches!(
+        admin_client.force_end(&stale_gone).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "stale_incarnation"
+                && env.error.description.contains("24")
+    ));
+
+    let clean_preview = admin_client
+        .force_end(&fenced_preview)
+        .await
+        .expect("clean preview ok");
+    assert!(clean_preview.dry_run);
+    assert_eq!(clean_preview.end, Some(100));
+    assert!(clean_preview.losses.is_empty());
+
+    // Dirty preview when clean member 1 is also given up -> end=80, losses=[81:end].
+    let dirty_preview_req = ShardForceEndRequest {
+        gone: vec![format!("{GEN2}:1:11"), format!("{GEN2}:4:24")],
+        ..fenced_preview.clone()
+    };
+    let dirty_preview = admin_client
+        .force_end(&dirty_preview_req)
+        .await
+        .expect("dirty preview ok");
+    assert_eq!(dirty_preview.end, Some(80));
+    assert_eq!(
+        dirty_preview.losses,
+        vec![LossRangeInfo {
+            first: 81,
+            last: None
+        }]
+    );
+
+    // 4. Fenced apply with mismatched review -> 409 review_changed (non-retryable).
+    let req_id_fenced = [0xCD; 16];
+    let bad_review_apply = ShardForceEndRequest {
+        request_id: Some(encode_lower_hex(&req_id_fenced)),
+        dry_run: false,
+        reviewed: Some(ReviewedEndInfo {
+            end: 90,
+            losses: vec![LossRangeInfo {
+                first: 91,
+                last: None,
+            }],
+        }),
+        ..dirty_preview_req.clone()
+    };
+    assert!(matches!(
+        admin_client.force_end(&bad_review_apply).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "review_changed"
+                && !env.error.retryable
+                && env.error.description.contains("80")
+    ));
+
+    // 5. Fenced apply with exact review and empty reason succeeds, binds `by: caller`,
+    //    is idempotent on same request_id, rejects conflicting request_id with NonceConflict,
+    //    and omits empty reason from admin SHARD.INFO.
+    let good_fenced_apply = ShardForceEndRequest {
+        request_id: Some(encode_lower_hex(&req_id_fenced)),
+        dry_run: false,
+        reviewed: Some(ReviewedEndInfo {
+            end: 80,
+            losses: vec![LossRangeInfo {
+                first: 81,
+                last: None,
+            }],
+        }),
+        ..dirty_preview_req.clone()
+    };
+    let applied = admin_client
+        .force_end(&good_fenced_apply)
+        .await
+        .expect("fenced apply ok");
+    assert!(!applied.dry_run);
+    assert_eq!(applied.phase, "decided");
+    assert_eq!(applied.decision_version, Some(0));
+    assert_eq!(applied.end, Some(80));
+    assert_eq!(
+        applied.losses,
+        vec![LossRangeInfo {
+            first: 81,
+            last: None
+        }]
+    );
+
+    // Idempotent repeat with same request_id.
+    let repeat = admin_client
+        .force_end(&good_fenced_apply)
+        .await
+        .expect("idempotent repeat ok");
+    assert_eq!(repeat, applied);
+
+    // Conflicting fields under same request_id -> 409 nonce_conflict.
+    let mut conflict = good_fenced_apply.clone();
+    conflict.reason = "different reason".into();
+    assert!(matches!(
+        admin_client.force_end(&conflict).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409 && env.error.reason == "nonce_conflict"
+    ));
+
+    // SHARD.INFO for admin shows ForcedLoss with operator_key and omitted empty reason.
+    let s0_info = admin_client.shard_info(ShardId(0)).await.expect("s0 info");
+    assert_eq!(s0_info.epochs[0].phase, "decided");
+    assert_eq!(s0_info.epochs[0].forced_losses.len(), 1);
+    assert_eq!(
+        s0_info.epochs[0].forced_losses[0].operator_key.as_deref(),
+        Some(encode_user_public_key(admin_seed.client_key()).as_str())
+    );
+    assert_eq!(s0_info.epochs[0].forced_losses[0].reason, None);
+
+    // 6. Recovered form on shard 2 epoch 1: unstopped -> 409 stop_required;
+    //    after confirm-stop, missing silent durable node 4 -> incomplete_evidence;
+    //    with both 1:11 and 4:24 -> dry_run preview & apply bump version 0 -> 1.
+    let rec_preview_req = ShardForceEndRequest {
+        request_id: None,
+        shard: 2,
+        generation: GEN2.to_string(),
+        epoch: 1,
+        expected_state: "recovered".into(),
+        decision_version: Some(0),
+        loss_range: Some(OffsetRangeInfo {
+            first: 20,
+            last: 30,
+        }),
+        reviewed: None,
+        gone: vec![format!("{GEN2}:1:11"), format!("{GEN2}:4:24")],
+        accept_loss: true,
+        reason: "segment damaged".into(),
+        dry_run: true,
+    };
+    assert!(matches!(
+        admin_client.force_end(&rec_preview_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409 && env.error.reason == "stop_required"
+    ));
+
+    // Confirm stop on shard 2 epoch 1, then verify may_hold requires silent durable node 4.
+    admin_client
+        .confirm_stop(&ShardConfirmStopRequest {
+            shard: 2,
+            generation: GEN2.to_string(),
+            epoch: 1,
+            sequencer: format!("{GEN2}:2:12"),
+            confirm_fenced: true,
+            reason: "node 2 fenced".into(),
+        })
+        .await
+        .expect("confirm stop ok");
+
+    let mut rec_missing_4 = rec_preview_req.clone();
+    rec_missing_4.gone = vec![format!("{GEN2}:1:11")];
+    assert!(matches!(
+        admin_client.force_end(&rec_missing_4).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "incomplete_evidence"
+                && env.error.description.contains('4')
+    ));
+
+    let rec_preview = admin_client
+        .force_end(&rec_preview_req)
+        .await
+        .expect("rec preview ok");
+    assert!(rec_preview.dry_run);
+    assert_eq!(rec_preview.decision_version, Some(0));
+    assert_eq!(
+        rec_preview.losses,
+        vec![LossRangeInfo {
+            first: 20,
+            last: Some(30)
+        }]
+    );
+
+    let mut rec_apply = rec_preview_req.clone();
+    rec_apply.dry_run = false;
+    rec_apply.request_id = Some(encode_lower_hex(&[0xEF; 16]));
+    let rec_applied = admin_client
+        .force_end(&rec_apply)
+        .await
+        .expect("rec apply ok");
+    assert!(!rec_applied.dry_run);
+    assert_eq!(rec_applied.phase, "recovered");
+    assert_eq!(rec_applied.decision_version, Some(1));
+    assert_eq!(
+        rec_applied.losses,
+        vec![LossRangeInfo {
+            first: 20,
+            last: Some(30)
+        }]
+    );
+
+    // Stale decision version 0 -> 409 wrong_state; overlapping range -> 400 invalid_request.
+    let mut stale_v = rec_apply.clone();
+    stale_v.request_id = None;
+    assert!(matches!(
+        admin_client.force_end(&stale_v).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "wrong_state"
+                && env.error.description.contains('1')
+    ));
+    let mut overlap = rec_preview_req.clone();
+    overlap.decision_version = Some(1);
+    overlap.loss_range = Some(OffsetRangeInfo {
+        first: 25,
+        last: 35,
+    });
+    assert!(matches!(
+        admin_client.force_end(&overlap).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 400 && env.error.reason == "invalid_request"
+    ));
+
+    // 7. Remaining refusal mappings: Open/Closing WrongState, UnknownEpoch, UnknownNode,
+    //    NotPermitted, Exhausted, NotReady, TooLarge, UnknownOutcome.
+    let open_fe = ShardForceEndRequest {
+        shard: 0,
+        epoch: 2,
+        ..fenced_preview.clone()
+    };
+    assert!(matches!(
+        admin_client.force_end(&open_fe).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "wrong_state"
+                && env.error.description.contains("applied fence")
+    ));
+
+    let unknown_ep = ShardForceEndRequest {
+        epoch: 99,
+        ..fenced_preview.clone()
+    };
+    assert!(matches!(
+        admin_client.force_end(&unknown_ep).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 404 && env.error.reason == "not_found"
+    ));
+
+    let unknown_node = ShardForceEndRequest {
+        gone: vec![format!("{GEN2}:999:1")],
+        ..rec_preview_req.clone()
+    };
+    let mut un_v1 = unknown_node;
+    un_v1.decision_version = Some(1);
+    un_v1.loss_range = Some(OffsetRangeInfo { first: 1, last: 5 });
+    assert!(matches!(
+        admin_client.force_end(&un_v1).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 404 && env.error.reason == "not_found"
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::NotPermitted)));
+    assert!(matches!(
+        admin_client.force_end(&stale_v).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::Exhausted)));
+    assert!(matches!(
+        admin_client.force_end(&stale_v).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409 && env.error.reason == "exhausted"
+    ));
+
+    backend.script_admin(Err(AdminError::NotReady));
+    assert!(matches!(
+        admin_client.force_end(&stale_v).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 503
+                && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                && env.error.retryable
+    ));
+
+    backend.script_admin(Err(AdminError::TooLarge));
+    assert!(matches!(
+        admin_client.force_end(&stale_v).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 413 && env.error.err_code == ERR_CODE_TOO_LARGE
+    ));
+
+    backend.script_admin(Err(AdminError::UnknownOutcome));
+    assert!(matches!(
+        admin_client.force_end(&stale_v).await,
         Err(ClientError::Server(ref env))
             if env.error.code == 504 && env.error.err_code == ERR_CODE_UNKNOWN_OUTCOME
     ));

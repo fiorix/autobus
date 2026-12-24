@@ -1,17 +1,18 @@
 //! Admin API JSON wire types, token hashing, role/hex helpers, and sans-IO
 //! response builders shared between the NATS edge server, client, and CLI.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use autobus_core::id::{
-    ClientKey, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, NodeId, Paths, Permissions,
-    ReplicaId, Roles, ShardId, TokenId,
+    ClientKey, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, NodeId, Offset, Paths,
+    Permissions, ReplicaId, Roles, ShardId, TokenId,
 };
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Abandoned, Decision, EpochView, FenceReceipt, ForcedLoss, IdHold, Location, NodeState,
-    NodeView, Phase, RegistryView, RepairReceipt, Settings, ShardView, StopEvidence, TailReport,
-    TokenView, VoterChange, WriteCap,
+    Abandoned, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold, Location,
+    NodeState, NodeView, Phase, RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings,
+    ShardView, StopEvidence, TailReport, TokenView, VoterChange, WriteCap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1368,6 +1369,508 @@ impl ShardAbandonEpochRequest {
             members,
             reason: self.reason.clone(),
         })
+    }
+}
+
+/// Surviving prefix and accepted loss ranges reviewed by an operator before
+/// applying `$AB.API.SHARD.FORCE_END` on a fenced epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedEndInfo {
+    /// Surviving prefix offset (`0` if everything is lost).
+    pub end: u64,
+    /// Accepted loss ranges in ascending order (empty when nothing would be lost).
+    #[serde(default)]
+    pub losses: Vec<LossRangeInfo>,
+}
+
+impl ReviewedEndInfo {
+    /// Converts into core [`ReviewedEnd`], validating offset bounds and strict
+    /// ascending disjointness of `losses`.
+    pub fn to_core(&self) -> Result<ReviewedEnd, String> {
+        let end = Offset::new(self.end)
+            .ok_or_else(|| format!("reviewed.end {} exceeds maximum offset", self.end))?;
+        let mut losses = Vec::with_capacity(self.losses.len());
+        for raw in &self.losses {
+            let first = Offset::new(raw.first)
+                .filter(|o| *o != Offset::ZERO)
+                .ok_or_else(|| {
+                    format!(
+                        "reviewed loss range first offset {} must be in 1..={}",
+                        raw.first,
+                        Offset::MAX.get()
+                    )
+                })?;
+            let loss = match raw.last {
+                Some(last_raw) => {
+                    let last = Offset::new(last_raw).ok_or_else(|| {
+                        format!("reviewed loss range last offset {last_raw} out of range")
+                    })?;
+                    let range = OffsetRange::new(first, last).ok_or_else(|| {
+                        format!(
+                            "reviewed loss range {}:{} requires first <= last",
+                            raw.first, last_raw
+                        )
+                    })?;
+                    LossRange::bounded(range)
+                }
+                None => LossRange::unknown_tail(first)
+                    .ok_or_else(|| "unknown tail start offset must be >= 1".to_owned())?,
+            };
+            losses.push(loss);
+        }
+        for pair in losses.windows(2) {
+            let Some(prev_last) = pair[0].last() else {
+                return Err("unknown tail loss range must be last".into());
+            };
+            if prev_last >= pair[1].first() {
+                return Err("reviewed.losses must be strictly ascending and disjoint".into());
+            }
+        }
+        Ok(ReviewedEnd { end, losses })
+    }
+}
+
+impl From<&ReviewedEnd> for ReviewedEndInfo {
+    fn from(r: &ReviewedEnd) -> Self {
+        Self {
+            end: r.end.get(),
+            losses: r.losses.iter().copied().map(LossRangeInfo::from).collect(),
+        }
+    }
+}
+
+/// JSON request payload for `$AB.API.SHARD.FORCE_END`.
+///
+/// Supports both preflight review (`dry_run: true`, invoking `EpochView::review`
+/// or `EpochView::may_hold` without proposing) and conditional apply
+/// (`dry_run: false`, proposing `Command::ForceEnd` under the caller's key).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardForceEndRequest {
+    /// Optional idempotency identifier (32 lowercase hex digits, 16 bytes)
+    /// reused across retries; ignored for `dry_run: true`, generated when
+    /// omitted for `dry_run: false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Shard identifier.
+    pub shard: u32,
+    /// Recovery generation owning the epoch (32 lowercase hex digits).
+    pub generation: String,
+    /// Epoch number (`1..=Epoch::MAX`).
+    pub epoch: u32,
+    /// Expected lifecycle phase (`"fenced"`, `"decided"`, or `"recovered"`).
+    pub expected_state: String,
+    /// Expected decision version, required for `"decided"` and `"recovered"`
+    /// and forbidden for `"fenced"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_version: Option<u32>,
+    /// Inclusive offset range to declare lost, required for `"decided"` and
+    /// `"recovered"` and forbidden for `"fenced"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_range: Option<OffsetRangeInfo>,
+    /// Reviewed end and losses, required when `dry_run` is `false` and
+    /// `expected_state` is `"fenced"`, and forbidden otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<ReviewedEndInfo>,
+    /// Last-boot incarnations (`GENERATION:NODE:SLOT`) of nodes declared
+    /// permanently gone.
+    #[serde(default)]
+    pub gone: Vec<String>,
+    /// Explicit acceptance of loss; must be `true`.
+    pub accept_loss: bool,
+    /// Optional operator reason (`0..=1024` UTF-8 bytes; empty when omitted).
+    #[serde(default)]
+    pub reason: String,
+    /// When `true`, compute and return the review from the applied view without
+    /// proposing `Command::ForceEnd`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Validated fields extracted from [`ShardForceEndRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedShardForceEnd {
+    /// Optional client-supplied idempotency identifier.
+    pub request_id: Option<[u8; 16]>,
+    /// Target epoch key.
+    pub key: EpochKey,
+    /// Expected phase and optional decision version.
+    pub expect: ExpectedState,
+    /// Bounded offset range to declare lost (`Some` for decided/recovered).
+    pub range: Option<OffsetRange>,
+    /// Reviewed end and losses (`Some` for fenced apply, `None` otherwise).
+    pub reviewed: Option<ReviewedEnd>,
+    /// Canonical ascending-by-node list of last-boot incarnations declared gone.
+    pub gone: Vec<Incarnation>,
+    /// Operator reason text (empty when omitted).
+    pub reason: String,
+    /// Whether this request is a preflight review only.
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.SHARD.FORCE_END` (both `dry_run: true`
+/// review and `dry_run: false` apply).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardForceEndResponse {
+    /// `true` when this reply is a preflight review only (nothing proposed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Shard identifier.
+    pub shard: u32,
+    /// Recovery generation owning the epoch.
+    pub generation: String,
+    /// Epoch number.
+    pub epoch: u32,
+    /// Lifecycle phase (`"fenced"` during fenced dry-run; `"decided"` or
+    /// `"recovered"` otherwise).
+    pub phase: String,
+    /// Resulting decision version (or expected version during a decided/recovered
+    /// dry-run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_version: Option<u32>,
+    /// Reviewed or decided surviving end offset (`0` when everything is lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    /// Bounded range declared lost (present for decided/recovered form).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_range: Option<OffsetRangeInfo>,
+    /// Reviewed or resulting loss ranges in ascending order (empty when nothing
+    /// would be lost).
+    pub losses: Vec<LossRangeInfo>,
+    /// Canonical ascending-by-node list of gone incarnations (`GENERATION:NODE:SLOT`).
+    #[serde(default)]
+    pub gone: Vec<String>,
+}
+
+/// Failure building a preflight `$AB.API.SHARD.FORCE_END` (`dry_run: true`)
+/// review from a [`RegistryView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForceEndReviewError {
+    /// Required `--gone` nodes were not named; includes each missing node's
+    /// last boot incarnation from the view where known.
+    MissingGone {
+        /// Missing node IDs in ascending order.
+        missing: Vec<NodeId>,
+        /// Last boot incarnations for those nodes where recorded.
+        last_boots: Vec<String>,
+    },
+    /// The loss range exceeds the decided end or overlaps an existing loss.
+    InvalidRange(String),
+    /// Standard registry rejection mirrored from `apply`.
+    Rejected(Rejected),
+}
+
+impl ShardForceEndRequest {
+    /// Parses and validates the JSON request fields before reviewing or
+    /// proposing `Command::ForceEnd`.
+    pub fn parse_and_validate(&self) -> Result<ParsedShardForceEnd, String> {
+        if !self.accept_loss {
+            return Err(
+                "accept_loss must be true to force-end an epoch (explicit acceptance of loss is required)"
+                    .into(),
+            );
+        }
+        let request_id = match self.request_id.as_deref() {
+            Some(raw) => Some(
+                parse_lower_hex::<16>(raw)
+                    .ok_or_else(|| "request_id must be 32 lowercase hex digits".to_owned())?,
+            ),
+            None => None,
+        };
+        let generation: GenerationId = self
+            .generation
+            .parse()
+            .map_err(|_| "generation must be 32 lowercase hex digits".to_owned())?;
+        let epoch = Epoch::new(self.epoch).ok_or_else(|| {
+            format!(
+                "epoch {} is out of range (must be 1..={})",
+                self.epoch,
+                Epoch::MAX.get()
+            )
+        })?;
+        let phase = match self.expected_state.as_str() {
+            "fenced" => Phase::Fenced,
+            "decided" => Phase::Decided,
+            "recovered" => Phase::Recovered,
+            other => {
+                return Err(format!(
+                    "invalid expected_state {other:?} (must be \"fenced\", \"decided\", or \"recovered\")"
+                ));
+            }
+        };
+
+        let (expect, range, reviewed) = match phase {
+            Phase::Fenced => {
+                if self.decision_version.is_some() {
+                    return Err(
+                        "decision_version must be omitted when expected_state is \"fenced\"".into(),
+                    );
+                }
+                if self.loss_range.is_some() {
+                    return Err(
+                        "loss_range must be omitted when expected_state is \"fenced\"".into(),
+                    );
+                }
+                let reviewed = match (&self.reviewed, self.dry_run) {
+                    (Some(r), false) => Some(r.to_core()?),
+                    (None, false) => {
+                        return Err(
+                            "fenced force-end requires reviewed end and losses; run with dry_run=true first to review"
+                                .into(),
+                        );
+                    }
+                    (Some(_), true) => {
+                        return Err("reviewed must be omitted when dry_run is true".into());
+                    }
+                    (None, true) => None,
+                };
+                (
+                    ExpectedState {
+                        phase: Phase::Fenced,
+                        version: None,
+                    },
+                    None,
+                    reviewed,
+                )
+            }
+            Phase::Decided | Phase::Recovered => {
+                let version = self.decision_version.ok_or_else(|| {
+                    format!(
+                        "decision_version is required when expected_state is {:?}",
+                        self.expected_state
+                    )
+                })?;
+                let raw_range = self.loss_range.ok_or_else(|| {
+                    format!(
+                        "loss_range is required when expected_state is {:?}",
+                        self.expected_state
+                    )
+                })?;
+                if self.reviewed.is_some() {
+                    return Err(format!(
+                        "reviewed must be omitted when expected_state is {:?}",
+                        self.expected_state
+                    ));
+                }
+                let first = Offset::new(raw_range.first)
+                    .filter(|o| *o != Offset::ZERO)
+                    .ok_or_else(|| {
+                        format!(
+                            "loss_range.first {} must be in 1..={}",
+                            raw_range.first,
+                            Offset::MAX.get()
+                        )
+                    })?;
+                let last = Offset::new(raw_range.last).ok_or_else(|| {
+                    format!(
+                        "loss_range.last {} exceeds maximum offset {}",
+                        raw_range.last,
+                        Offset::MAX.get()
+                    )
+                })?;
+                let range = OffsetRange::new(first, last).ok_or_else(|| {
+                    format!(
+                        "loss_range {}:{} requires 1 <= first <= last",
+                        raw_range.first, raw_range.last
+                    )
+                })?;
+                (
+                    ExpectedState {
+                        phase,
+                        version: Some(version),
+                    },
+                    Some(range),
+                    None,
+                )
+            }
+            Phase::Open | Phase::Closing => unreachable!("filtered above"),
+        };
+
+        let mut gone: Vec<Incarnation> = Vec::with_capacity(self.gone.len());
+        for raw in &self.gone {
+            let inc: Incarnation = raw
+                .parse()
+                .map_err(|_| format!("gone incarnation {raw:?} must be GENERATION:NODE:SLOT"))?;
+            gone.push(inc);
+        }
+        gone.sort_by_key(|inc| (inc.node, inc.boot_slot));
+        for pair in gone.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(format!("duplicate gone incarnation {}", pair[0]));
+            }
+            if pair[0].node == pair[1].node {
+                return Err(format!("duplicate gone node {} in gone", pair[0].node.0));
+            }
+        }
+        if self.reason.len() > MAX_OPERATOR_REASON_BYTES {
+            return Err(format!(
+                "reason exceeds maximum length of {MAX_OPERATOR_REASON_BYTES} bytes"
+            ));
+        }
+
+        Ok(ParsedShardForceEnd {
+            request_id,
+            key: EpochKey {
+                generation,
+                shard: ShardId(self.shard),
+                epoch,
+            },
+            expect,
+            range,
+            reviewed,
+            gone,
+            reason: self.reason.clone(),
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// Computes a preflight `$AB.API.SHARD.FORCE_END` review from `view` using
+/// [`EpochView::review`] (for fenced epochs) and [`EpochView::may_hold`] (for
+/// decided or recovered epochs). Nothing is proposed or mutated.
+pub fn build_force_end_review(
+    view: &RegistryView,
+    parsed: &ParsedShardForceEnd,
+) -> Result<ShardForceEndResponse, ForceEndReviewError> {
+    let Some(shard_view) = view.shard(parsed.key.shard) else {
+        return Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch));
+    };
+    let Some(epoch) = shard_view.epoch(parsed.key) else {
+        return Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch));
+    };
+    let cur_version = epoch.decision.as_ref().map(|d| d.version);
+    if !matches!(
+        epoch.phase,
+        Phase::Fenced | Phase::Decided | Phase::Recovered
+    ) || (epoch.phase, cur_version) != (parsed.expect.phase, parsed.expect.version)
+    {
+        return Err(ForceEndReviewError::Rejected(Rejected::WrongState {
+            phase: epoch.phase,
+            version: cur_version,
+        }));
+    }
+
+    let active_gen = view.active_generation();
+    for holder in &parsed.gone {
+        let Some(node) = view.nodes.get(&holder.node) else {
+            return Err(ForceEndReviewError::Rejected(Rejected::UnknownNode));
+        };
+        if active_gen != Some(holder.generation) || node.boot != Some(holder.boot_slot) {
+            return Err(ForceEndReviewError::Rejected(Rejected::StaleIncarnation {
+                current: node.boot,
+            }));
+        }
+    }
+
+    let gone_nodes: BTreeSet<NodeId> = parsed.gone.iter().map(|h| h.node).collect();
+    let gone_strings: Vec<String> = parsed.gone.iter().map(ToString::to_string).collect();
+    let missing_boots = |missing: &[NodeId]| -> Vec<String> {
+        missing
+            .iter()
+            .filter_map(|node_id| {
+                let gen_id = active_gen?;
+                let boot_slot = view.nodes.get(node_id)?.boot?;
+                Some(
+                    Incarnation {
+                        generation: gen_id,
+                        node: *node_id,
+                        boot_slot,
+                    }
+                    .to_string(),
+                )
+            })
+            .collect()
+    };
+
+    match epoch.phase {
+        Phase::Fenced => match epoch.review(&gone_nodes) {
+            Ok(reviewed) => Ok(ShardForceEndResponse {
+                dry_run: true,
+                shard: parsed.key.shard.0,
+                generation: parsed.key.generation.to_string(),
+                epoch: parsed.key.epoch.get(),
+                phase: phase_str(Phase::Fenced).to_owned(),
+                decision_version: None,
+                end: Some(reviewed.end.get()),
+                loss_range: None,
+                losses: reviewed
+                    .losses
+                    .iter()
+                    .copied()
+                    .map(LossRangeInfo::from)
+                    .collect(),
+                gone: gone_strings,
+            }),
+            Err(Rejected::IncompleteEvidence { missing }) => {
+                let last_boots = missing_boots(&missing);
+                Err(ForceEndReviewError::MissingGone {
+                    missing,
+                    last_boots,
+                })
+            }
+            Err(other) => Err(ForceEndReviewError::Rejected(other)),
+        },
+        Phase::Decided | Phase::Recovered => {
+            let range = parsed
+                .range
+                .ok_or(ForceEndReviewError::Rejected(Rejected::Invalid))?;
+            let decision = epoch
+                .decision
+                .as_ref()
+                .ok_or(ForceEndReviewError::Rejected(Rejected::WrongState {
+                    phase: epoch.phase,
+                    version: None,
+                }))?;
+            if epoch.phase == Phase::Recovered && !epoch.stopped {
+                return Err(ForceEndReviewError::Rejected(Rejected::StopRequired));
+            }
+            let overlaps = |loss: &LossRange| {
+                loss.first() <= range.last() && loss.last().is_none_or(|last| range.first() <= last)
+            };
+            if range.last() > decision.end {
+                return Err(ForceEndReviewError::InvalidRange(format!(
+                    "loss range {range} exceeds decided end {}",
+                    decision.end.get()
+                )));
+            }
+            if decision.losses.iter().any(overlaps) {
+                return Err(ForceEndReviewError::InvalidRange(format!(
+                    "loss range {range} overlaps an existing loss declaration"
+                )));
+            }
+            let required = epoch.may_hold(range);
+            let missing: Vec<NodeId> = required
+                .into_iter()
+                .filter(|node| !gone_nodes.contains(node))
+                .collect();
+            if !missing.is_empty() {
+                let last_boots = missing_boots(&missing);
+                return Err(ForceEndReviewError::MissingGone {
+                    missing,
+                    last_boots,
+                });
+            }
+            let mut resulting_losses = decision.losses.clone();
+            resulting_losses.push(LossRange::bounded(range));
+            resulting_losses.sort_unstable();
+            Ok(ShardForceEndResponse {
+                dry_run: true,
+                shard: parsed.key.shard.0,
+                generation: parsed.key.generation.to_string(),
+                epoch: parsed.key.epoch.get(),
+                phase: phase_str(epoch.phase).to_owned(),
+                decision_version: Some(decision.version),
+                end: Some(decision.end.get()),
+                loss_range: Some(OffsetRangeInfo::from(range)),
+                losses: resulting_losses
+                    .into_iter()
+                    .map(LossRangeInfo::from)
+                    .collect(),
+                gone: gone_strings,
+            })
+        }
+        Phase::Open | Phase::Closing => unreachable!("filtered above"),
     }
 }
 
@@ -3519,5 +4022,427 @@ mod tests {
             r#"{{"shard":4,"generation":"{gen_hex}","epoch":2,"sequencer":"{gen_hex}:1:11","members":["{gen_hex}:1:11"],"waive_linearizability":true,"accept_loss":true,"reason":"ok","by":"deadbeef"}}"#
         );
         assert!(serde_json::from_str::<ShardAbandonEpochRequest>(&spoofed).is_err());
+    }
+
+    #[test]
+    fn shard_force_end_request_validates_both_forms_and_reviewed_bounds() {
+        let gen_hex = "7d91aa3f8e6d4920b65a741ac5500cef";
+        let req_id_hex = "0123456789abcdef0123456789abcdef";
+
+        // Fenced dry-run: reviewed omitted, empty reason allowed, gone sorted by node.
+        let fenced_dry = ShardForceEndRequest {
+            request_id: None,
+            shard: 2,
+            generation: gen_hex.into(),
+            epoch: 3,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: vec![format!("{gen_hex}:3:13"), format!("{gen_hex}:1:11")],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        };
+        let parsed = fenced_dry.parse_and_validate().expect("fenced dry_run ok");
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.expect.phase, Phase::Fenced);
+        assert_eq!(parsed.expect.version, None);
+        assert_eq!(parsed.range, None);
+        assert_eq!(parsed.reviewed, None);
+        assert_eq!(
+            parsed.gone.iter().map(|g| g.node.0).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        // Fenced apply requires reviewed; dry_run forbids reviewed.
+        let mut fenced_apply_no_review = fenced_dry.clone();
+        fenced_apply_no_review.dry_run = false;
+        assert!(fenced_apply_no_review.parse_and_validate().is_err());
+
+        let mut fenced_apply = fenced_apply_no_review;
+        fenced_apply.request_id = Some(req_id_hex.into());
+        fenced_apply.reviewed = Some(ReviewedEndInfo {
+            end: 100,
+            losses: vec![LossRangeInfo {
+                first: 101,
+                last: None,
+            }],
+        });
+        let p_apply = fenced_apply.parse_and_validate().expect("fenced apply ok");
+        assert!(!p_apply.dry_run);
+        assert_eq!(p_apply.reviewed.as_ref().expect("reviewed").end.get(), 100);
+
+        let mut fenced_dry_with_review = fenced_apply.clone();
+        fenced_dry_with_review.dry_run = true;
+        assert!(fenced_dry_with_review.parse_and_validate().is_err());
+
+        // Fenced rejects decision_version or loss_range.
+        let mut fenced_with_v = fenced_dry.clone();
+        fenced_with_v.decision_version = Some(0);
+        assert!(fenced_with_v.parse_and_validate().is_err());
+
+        let mut fenced_with_range = fenced_dry.clone();
+        fenced_with_range.loss_range = Some(OffsetRangeInfo { first: 1, last: 2 });
+        assert!(fenced_with_range.parse_and_validate().is_err());
+
+        // Decided/recovered requires both decision_version and loss_range and forbids reviewed.
+        let decided_req = ShardForceEndRequest {
+            request_id: Some(req_id_hex.into()),
+            shard: 2,
+            generation: gen_hex.into(),
+            epoch: 3,
+            expected_state: "recovered".into(),
+            decision_version: Some(1),
+            loss_range: Some(OffsetRangeInfo {
+                first: 10,
+                last: 20,
+            }),
+            reviewed: None,
+            gone: vec![format!("{gen_hex}:2:12")],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: false,
+        };
+        let p_dec = decided_req.parse_and_validate().expect("recovered ok");
+        assert_eq!(p_dec.expect.phase, Phase::Recovered);
+        assert_eq!(p_dec.expect.version, Some(1));
+        assert_eq!(p_dec.range.expect("range").first().get(), 10);
+        assert_eq!(p_dec.range.expect("range").last().get(), 20);
+
+        let mut dec_no_v = decided_req.clone();
+        dec_no_v.decision_version = None;
+        assert!(dec_no_v.parse_and_validate().is_err());
+
+        let mut dec_no_range = decided_req.clone();
+        dec_no_range.loss_range = None;
+        assert!(dec_no_range.parse_and_validate().is_err());
+
+        let mut dec_bad_range = decided_req.clone();
+        dec_bad_range.loss_range = Some(OffsetRangeInfo {
+            first: 20,
+            last: 10,
+        });
+        assert!(dec_bad_range.parse_and_validate().is_err());
+
+        let mut dec_zero_range = decided_req.clone();
+        dec_zero_range.loss_range = Some(OffsetRangeInfo { first: 0, last: 10 });
+        assert!(dec_zero_range.parse_and_validate().is_err());
+
+        let mut dec_with_review = decided_req.clone();
+        dec_with_review.reviewed = Some(ReviewedEndInfo {
+            end: 50,
+            losses: Vec::new(),
+        });
+        assert!(dec_with_review.parse_and_validate().is_err());
+
+        // Common rejections: accept_loss=false, bad state, duplicate gone node, over-max reason, spoofed field.
+        let mut no_accept = decided_req.clone();
+        no_accept.accept_loss = false;
+        assert!(no_accept.parse_and_validate().is_err());
+
+        for bad_state in ["open", "closing", "Fenced", "unknown"] {
+            let mut bad = fenced_dry.clone();
+            bad.expected_state = bad_state.into();
+            assert!(bad.parse_and_validate().is_err(), "{bad_state}");
+        }
+
+        let mut dup_node = decided_req.clone();
+        dup_node.gone.push(format!("{gen_hex}:2:99"));
+        assert!(dup_node.parse_and_validate().is_err());
+
+        let mut over_reason = decided_req.clone();
+        over_reason.reason = "x".repeat(MAX_OPERATOR_REASON_BYTES + 1);
+        assert!(over_reason.parse_and_validate().is_err());
+
+        let spoofed = format!(
+            r#"{{"shard":2,"generation":"{gen_hex}","epoch":3,"expected_state":"fenced","accept_loss":true,"dry_run":true,"by":"deadbeef"}}"#
+        );
+        assert!(serde_json::from_str::<ShardForceEndRequest>(&spoofed).is_err());
+    }
+
+    #[test]
+    fn build_force_end_review_uses_seam_review_and_may_hold() {
+        use autobus_core::registry::{EpochEvidence, MemberEvidence};
+
+        let mut view = sample_view();
+        let gen2 = view.active_generation().expect("gen2");
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen2,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let off = |v: u64| Offset::new(v).expect("offset");
+
+        // Move node 3's current boot from 8 to 20 (while epoch 1's replica is
+        // still 3:8) so we verify gone takes NodeView::boot (3:20), not 3:8.
+        Arc::make_mut(&mut view.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .boot = Some(Slot(20));
+
+        // Turn shard 1 epoch 1 into Phase::Fenced with member 1 clean (tail 100),
+        // member 2 dirty (tail 80), member 3 silent.
+        let s1_k1 = view.shards[1].epochs[0].key;
+        {
+            let s1 = Arc::make_mut(&mut view.shards[1]);
+            let ep1 = Arc::make_mut(&mut s1.epochs[0]);
+            ep1.phase = Phase::Fenced;
+            ep1.decision = None;
+            ep1.evidence = Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s1_k1,
+                            member: inc(1, 6),
+                            answered_by: inc(1, 6),
+                            applied: Slot(21),
+                        }),
+                        tail: Some(TailReport {
+                            clean: true,
+                            floor: Offset::ZERO,
+                            tail: off(100),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(100),
+                            retained_bytes: 4_096,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s1_k1,
+                            member: inc(2, 7),
+                            answered_by: inc(2, 7),
+                            applied: Slot(21),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(80),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(80),
+                            retained_bytes: 2_048,
+                        }),
+                    },
+                    MemberEvidence::default(),
+                ],
+                ..EpochEvidence::default()
+            });
+        }
+
+        // 1. Fenced without naming silent node 3 -> MissingGone with last boot 3:20.
+        let parsed_no_gone = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: Vec::new(),
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        assert_eq!(
+            build_force_end_review(&view, &parsed_no_gone),
+            Err(ForceEndReviewError::MissingGone {
+                missing: vec![NodeId(3)],
+                last_boots: vec![inc(3, 20).to_string()],
+            })
+        );
+
+        // 2. Naming the old epoch member boot 3:8 instead of current last boot 3:20 -> StaleIncarnation.
+        let parsed_stale_gone = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: vec![inc(3, 8).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        assert_eq!(
+            build_force_end_review(&view, &parsed_stale_gone),
+            Err(ForceEndReviewError::Rejected(Rejected::StaleIncarnation {
+                current: Some(Slot(20)),
+            }))
+        );
+
+        // 3. Naming current last boot 3:20 -> clean member 1 yields end=100, losses=[].
+        let parsed_clean = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: vec![inc(3, 20).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        let clean_rev = build_force_end_review(&view, &parsed_clean).expect("clean review");
+        assert!(clean_rev.dry_run);
+        assert_eq!(clean_rev.end, Some(100));
+        assert!(clean_rev.losses.is_empty());
+
+        // 4. Naming both clean member 1 (1:6) and silent member 3 (3:20) leaves
+        //    only dirty member 2 -> end=80, losses=[81..end].
+        let parsed_dirty = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: vec![inc(1, 6).to_string(), inc(3, 20).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        let dirty_rev = build_force_end_review(&view, &parsed_dirty).expect("dirty review");
+        assert_eq!(dirty_rev.end, Some(80));
+        assert_eq!(
+            dirty_rev.losses,
+            vec![LossRangeInfo {
+                first: 81,
+                last: None
+            }]
+        );
+
+        // 5. Decided/Recovered form: may_hold requires both listed source node 1
+        //    and silent durable node 3 (durable 50 >= range.first 30).
+        {
+            let s1 = Arc::make_mut(&mut view.shards[1]);
+            let ep1 = Arc::make_mut(&mut s1.epochs[0]);
+            ep1.phase = Phase::Recovered;
+            ep1.stopped = false;
+            ep1.decision = Some(Decision {
+                decided_at: Slot(22),
+                version: 1,
+                end: off(100),
+                losses: vec![LossRange::bounded(
+                    OffsetRange::new(off(10), off(19)).expect("r"),
+                )],
+                sources: Vec::new(),
+                retained_bytes: 4_096,
+            });
+            ep1.locations = vec![Location {
+                node: NodeId(1),
+                range: OffsetRange::new(off(1), off(100)).expect("r"),
+            }];
+        }
+        let rec_req = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "recovered".into(),
+            decision_version: Some(1),
+            loss_range: Some(OffsetRangeInfo {
+                first: 30,
+                last: 40,
+            }),
+            reviewed: None,
+            gone: vec![inc(1, 6).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        assert_eq!(
+            build_force_end_review(&view, &rec_req),
+            Err(ForceEndReviewError::Rejected(Rejected::StopRequired))
+        );
+
+        Arc::make_mut(&mut Arc::make_mut(&mut view.shards[1]).epochs[0]).stopped = true;
+        assert_eq!(
+            build_force_end_review(&view, &rec_req),
+            Err(ForceEndReviewError::MissingGone {
+                missing: vec![NodeId(3)],
+                last_boots: vec![inc(3, 20).to_string()],
+            })
+        );
+
+        let overlap_req = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "recovered".into(),
+            decision_version: Some(1),
+            loss_range: Some(OffsetRangeInfo {
+                first: 15,
+                last: 25,
+            }),
+            reviewed: None,
+            gone: vec![inc(1, 6).to_string(), inc(3, 20).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        assert!(matches!(
+            build_force_end_review(&view, &overlap_req),
+            Err(ForceEndReviewError::InvalidRange(_))
+        ));
+
+        let full_rec_req = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "recovered".into(),
+            decision_version: Some(1),
+            loss_range: Some(OffsetRangeInfo {
+                first: 30,
+                last: 40,
+            }),
+            reviewed: None,
+            gone: vec![inc(1, 6).to_string(), inc(3, 20).to_string()],
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        let rec_rev = build_force_end_review(&view, &full_rec_req).expect("rec review ok");
+        assert_eq!(rec_rev.decision_version, Some(1));
+        assert_eq!(rec_rev.end, Some(100));
+        assert_eq!(
+            rec_rev.losses,
+            vec![
+                LossRangeInfo {
+                    first: 10,
+                    last: Some(19)
+                },
+                LossRangeInfo {
+                    first: 30,
+                    last: Some(40)
+                },
+            ]
+        );
     }
 }
