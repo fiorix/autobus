@@ -243,7 +243,6 @@ fn an_abandonment_needs_the_exact_owners_and_both_waivers() {
         ),
         (Err(Rejected::Invalid), Box::new(|f| *f.waive_order = false)),
         (Err(Rejected::Invalid), Box::new(|f| *f.accept_loss = false)),
-        (Err(Rejected::Invalid), Box::new(|f| f.reason.clear())),
         (
             Err(Rejected::Invalid),
             Box::new(|f| *f.reason = "x".repeat(1_025)),
@@ -275,6 +274,37 @@ fn an_abandonment_needs_the_exact_owners_and_both_waivers() {
     banned.sort_unstable();
     banned.dedup();
     assert_eq!(rig.run(good), Ok(Applied::AbandonEpoch { banned }));
+}
+
+#[test]
+fn only_a_stop_that_an_operator_confirms_needs_a_reason() {
+    for reason in [String::new(), "x".repeat(1_024)] {
+        let (mut rig, x, y) = twins();
+        let command = edited(abandon(&rig, x), |f| f.reason.clone_from(&reason));
+        rig.run(command).expect("abandoned");
+        // What the operator said is on record as it was said.
+        let evidence = rig.epoch(x).evidence;
+        let stated = evidence.abandoned.as_ref().map(|a| &a.reason);
+        assert_eq!(stated, Some(&reason));
+        let operator = StopEvidence::Operator {
+            key: ADMIN,
+            reason: reason.clone(),
+        };
+        assert_eq!(evidence.stop, Some(operator.clone()));
+
+        rig.boot(1);
+        let stop = Command::StopSequencer {
+            key: y,
+            sequencer: rig.epoch(y).sequencer,
+            evidence: operator,
+        };
+        let expected = if reason.is_empty() {
+            Err(Rejected::Invalid)
+        } else {
+            Ok(Applied::StopSequencer)
+        };
+        assert_eq!(rig.run(stop), expected);
+    }
 }
 
 #[test]

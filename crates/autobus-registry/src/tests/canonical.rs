@@ -588,7 +588,7 @@ fn copies() -> crate::state::Copies {
 #[test]
 fn an_abandonment_is_restored_only_as_it_was_written() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [(&str, Edit); 20] = [
+    let edits: [(&str, Edit); 19] = [
         ("nothing is lost", |s| end_of(s).losses.clear()),
         ("the first record is kept", |s| {
             end_of(s).losses = LossRange::unknown_tail(offset(2)).into_iter().collect();
@@ -637,7 +637,6 @@ fn an_abandonment_is_restored_only_as_it_was_written() {
             abandonment_of(s).banned.insert(0, first);
         }),
         ("in another order", |s| abandonment_of(s).banned.reverse()),
-        ("no reason", |s| abandonment_of(s).reason.clear()),
         ("too long a reason", |s| {
             abandonment_of(s).reason = "x".repeat(1_025);
         }),
@@ -654,6 +653,9 @@ fn an_abandonment_is_restored_only_as_it_was_written() {
         );
     }
     restore(rig.applied(), state.clone()).expect("as it was written");
+    let mut state = state.clone();
+    abandonment_of(&mut state).reason.clear();
+    restore(rig.applied(), state).expect("nobody has to give a reason");
 }
 
 fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, SnapshotError> {

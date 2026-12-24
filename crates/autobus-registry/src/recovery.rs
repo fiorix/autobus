@@ -268,7 +268,11 @@ impl State {
         match evidence {
             StopEvidence::Operator { key, reason } => {
                 self.require_admin(key)?;
-                require_reason(reason)?;
+                check_reason(reason)?;
+                // It is all the proof there is that the sequencer stopped.
+                if reason.is_empty() {
+                    return Err(Rejected::Invalid);
+                }
             }
             StopEvidence::ProcessExited { attested_by } => self.require_unbanned(*attested_by)?,
             StopEvidence::Stopped { .. } => {}
@@ -442,7 +446,7 @@ impl State {
         if !accept_loss {
             return Err(Rejected::Invalid);
         }
-        require_reason(reason)?;
+        check_reason(reason)?;
         // Without a fence a member could still complete a store above any
         // end chosen here.
         let phases = [Phase::Fenced, Phase::Decided, Phase::Recovered];
@@ -538,7 +542,7 @@ impl State {
         if !waive_order || !accept_loss {
             return Err(Rejected::Invalid);
         }
-        require_reason(reason)?;
+        check_reason(reason)?;
         // With the fence of a single member no write of the epoch can
         // succeed any more, and an end can be found or forced.
         let (at, mut epoch) = self.draft(*key, &[Phase::Closing])?;
@@ -665,7 +669,7 @@ impl EpochState {
             && self.receipts.is_empty()
             && self.forced.is_empty()
             && abandonment.banned.iter().eq(&owners)
-            && require_reason(&abandonment.reason).is_ok()
+            && check_reason(&abandonment.reason).is_ok()
     }
 
     pub(crate) fn wrong_state(&self) -> Rejected {
@@ -1065,8 +1069,9 @@ fn has_duplicates(items: impl Iterator<Item = NodeId>) -> bool {
     false
 }
 
-fn require_reason(reason: &str) -> Result<(), Rejected> {
-    if (1..=MAX_REASON).contains(&reason.len()) {
+/// Requires what an operator stated to fit the record. It may be nothing.
+fn check_reason(reason: &str) -> Result<(), Rejected> {
+    if reason.len() <= MAX_REASON {
         Ok(())
     } else {
         Err(Rejected::Invalid)

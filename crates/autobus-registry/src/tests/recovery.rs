@@ -784,7 +784,7 @@ fn force_end_needs_a_fence_and_the_missing_members_declared_gone() {
     let good = force(&s, None, &[c, b], 1);
     let edits: [fn(&mut Command); 5] = [
         |c| set(c, |f| *f.accept_loss = false),
-        |c| set(c, |f| f.reason.clear()),
+        |c| set(c, |f| *f.reason = "x".repeat(1_025)),
         |c| set(c, |f| *f.range = Some(range(1, 2))),
         |c| set(c, |f| f.gone.push(f.gone[0])),
         |c| set(c, |f| f.expect.version = Some(0)),
@@ -821,6 +821,25 @@ fn force_end_needs_a_fence_and_the_missing_members_declared_gone() {
     assert_eq!(s.state_bytes(), before);
     let other = edited(good, |c| set(c, |f| f.reason.push('!')));
     assert_eq!(s.run(other), Err(Rejected::NonceConflict));
+}
+
+#[test]
+fn an_end_can_be_forced_without_a_reason() {
+    for reason in [String::new(), "x".repeat(1_024)] {
+        let mut s = closing(0);
+        let [a, b, c] = s.members;
+        let key = s.key;
+        let answers = s.answers(key, &[(a, tail(false, 30, 0))]);
+        s.run(Command::Fenced { key, answers }).expect("fenced");
+        let with_reason = |command| edited(command, |c| set(c, |f| f.reason.clone_from(&reason)));
+        let command = with_reason(force(&s, None, &[b, c], 1));
+        s.run(command).expect("forced");
+        let command = with_reason(force(&s, Some(range(3, 4)), &[a, b, c], 2));
+        s.run(command).expect("declared lost");
+        let forced = s.epoch(key).evidence.forced.clone();
+        let reasons = forced.iter().map(|forced| &forced.reason);
+        assert_eq!(reasons.collect::<Vec<_>>(), [&reason, &reason]);
+    }
 }
 
 struct ForceFields<'a> {
