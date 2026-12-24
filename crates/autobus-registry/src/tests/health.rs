@@ -740,9 +740,12 @@ fn one_lost_message_is_no_silence() {
         |message| matches!(message, RegistryMessage::Probe(_)),
         |message| matches!(message, RegistryMessage::ProbeSeen(_)),
     ];
-    for delay in [1, 700].map(Duration::from_millis) {
+    // The only voter waits for nobody's answer before it judges, so there an
+    // answer has to come within the interval.
+    for (voters, delay) in [(1, 1), (1, 400), (3, 1), (3, 700)] {
+        let delay = Duration::from_millis(delay);
         for (index, kind) in kinds.into_iter().enumerate() {
-            let mut network = cluster_of(brief.clone(), 3, 2, 2);
+            let mut network = cluster_of(brief.clone(), voters, 5 - voters, 2);
             network.boot_all();
             network.set_weather(Weather {
                 delay: (delay, delay),
@@ -750,7 +753,7 @@ fn one_lost_message_is_no_silence() {
             });
             network.pass(5 * SECOND);
             // Every voter loses one.
-            let mut left = [1, 2, 3].map(NodeId).to_vec();
+            let mut left: Vec<_> = (1..=voters as u64).map(NodeId).collect();
             network.lose_if(move |to, origin, message, _| {
                 let ends = [to, origin.peer.node];
                 let is_lost = kind(message) && ends.contains(&OTHER);
@@ -763,10 +766,8 @@ fn one_lost_message_is_no_silence() {
             for _ in 0..60 {
                 network.pass(SECOND / 10);
                 let node = network.view(FIRST).nodes[&OTHER].clone();
-                assert!(
-                    node.up && node.suspected_by.is_empty(),
-                    "{index}, {delay:?}"
-                );
+                let is_well = node.up && node.suspected_by.is_empty();
+                assert!(is_well, "{index}, {delay:?}, {voters} voters");
             }
         }
     }
