@@ -79,19 +79,6 @@ impl Cluster {
         panic!("it is never recovered");
     }
 
-    // Time passes, and the registry is quicker than the links: what the
-    // nodes then propose is known to all before anybody is sent anything.
-    fn pass_with_news_first(&mut self, ms: u64) {
-        self.watch();
-        self.clock.0.0.set(self.clock.0.0.get() + ms);
-        for _ in 0..3 {
-            for node in self.running_nodes() {
-                self.core(node).poll();
-            }
-        }
-        self.settle();
-    }
-
     // Lets `node` say what it has to say now, and keeps back what `held`
     // picks. Everything else goes where it is sent.
     fn hold_back(&mut self, node: u64, held: impl Fn(&Outbound) -> bool) -> Vec<Outbound> {
@@ -214,7 +201,9 @@ fn a_clean_handoff_ends_at_the_lowest_tail_and_forgets_what_is_above() {
     cluster.settle();
     cluster.lost.clear();
     let carried = cluster.carried.len();
-    cluster.pass_with_news_first(3_001);
+    cluster.pass(3_001);
+    // A member that had yet to hear of it is asked again in a moment.
+    cluster.pass(50);
     let outcome = cluster.acked(first, token);
     assert_eq!(outcome, Some(Err(PublishError::UnknownOutcome)));
     // All three are clean, and the shortest of them holds everything that
@@ -716,6 +705,35 @@ fn two_that_step_in_for_a_coordinator_nobody_hears_come_to_one_end() {
 }
 
 #[test]
+fn whoever_steps_in_for_a_coordinator_nobody_hears_ends_the_epoch_in_one_turn() {
+    let mut cluster = Cluster::strict(6);
+    let [old, unheard, _] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    cluster.pass(1_000);
+    let died = cluster.clock.0.0.get();
+    cluster.crash(old);
+    cluster.unheard(unheard);
+    cluster.core(unheard).store_mut().hold = true;
+    // It takes the voters five seconds to close the epoch. The first turn
+    // is that of the node that follows as the sequencer, which gets
+    // nowhere, and the second one comes after twice fifteen seconds.
+    cluster.seconds(30);
+    let epochs = cluster.epochs("orders");
+    let follows = epochs.last().map(|epoch| epoch.sequencer.node.0);
+    assert_eq!((epochs[0].phase, follows), (Phase::Closing, Some(unheard)));
+    while cluster.epochs("orders")[0].phase != Phase::Decided {
+        cluster.pass(100);
+        assert!(cluster.clock.0.0.get() - died <= 36_000, "no end yet");
+    }
+    // The node that fixed the end sees to the copies as well, and does
+    // not wait for another turn with every step.
+    cluster.core(unheard).store_mut().hold = false;
+    cluster.recovered_epoch();
+    let took = cluster.clock.0.0.get() - died;
+    assert!(took <= 37_000, "{took} ms");
+}
+
+#[test]
 fn what_no_disk_kept_is_a_gap_also_for_a_reader_that_had_seen_it() {
     let mut cluster = Cluster::strict(6);
     let [old, first, second] = cluster.copies("orders");
@@ -955,7 +973,9 @@ fn ids_are_taken_again_after_a_window_though_history_cannot_be_read() {
     cluster.submit(holders[0], "orders", None);
     cluster.settle();
     cluster.lost.clear();
-    cluster.pass_with_news_first(3_001);
+    cluster.pass(3_001);
+    // A member that had yet to hear of it is asked again in a moment.
+    cluster.pass(50);
     assert!(cluster.proposed().contains(&"SealClean"));
     assert!(!cluster.carried.contains(&"Repair"));
     // Then all three are gone. Nothing is lost, and nobody is left who
