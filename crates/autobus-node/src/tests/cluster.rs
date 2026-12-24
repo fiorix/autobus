@@ -38,6 +38,7 @@ use autobus_storage::Memory;
 use bytes::Bytes;
 
 use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
+use crate::core::{Trace, Traced};
 use crate::{Config, Core, Outbound, Status};
 
 // How many of the nodes vote. They come first.
@@ -50,6 +51,8 @@ struct Log {
     // state the log goes through is shown to it, in order.
     oracle: Oracle,
     clock: TestClock,
+    // The log of the run, which the nodes write too.
+    trace: Trace,
     applied: Vec<(Command, Outcome)>,
     // How often a node asked for a barrier, in all and by process.
     barriers: u64,
@@ -105,7 +108,15 @@ impl Log {
         if let Some(flight) = flights.iter().find(|flight| flight.node == node) {
             self.registry.land(&[flight.id]);
             let step = self.registry.steps().last().expect("it landed");
-            hold(self.oracle.applied(&step.view, self.clock.0.0.get()));
+            // Into the log that the nodes write too, so that the state is
+            // judged in its place among what they did.
+            self.trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Traced::Applied {
+                    view: Arc::clone(&step.view),
+                    now: MonoTime::from_millis(self.clock.0.0.get()),
+                });
             for landed in &step.landed {
                 let settled = landed.settled.clone().expect("on record");
                 let commands = landed.commands.iter().cloned();
@@ -175,6 +186,9 @@ struct Cluster {
     // sequencer knows it, and the oracle judges reads by it, also when
     // that node is gone.
     commits: BTreeMap<EpochKey, Offset>,
+    // The log of the run: the registry's states, and what each node's
+    // sequencers do, in the order they happen.
+    trace: Trace,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -253,11 +267,13 @@ impl Cluster {
         let clock = TestClock::default();
         let mut oracle = Oracle::new(120_000);
         hold(oracle.applied(&registry.view(), 0));
+        let trace = Trace::default();
         let mut cluster = Self {
             log: Rc::new(RefCell::new(Log {
                 registry,
                 oracle,
                 clock: clock.clone(),
+                trace: Arc::clone(&trace),
                 applied: Vec::new(),
                 barriers: 0,
                 barriers_by: BTreeMap::new(),
@@ -267,6 +283,7 @@ impl Cluster {
                 leads: None,
             })),
             clock,
+            trace,
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -311,7 +328,9 @@ impl Cluster {
             admission_budget_ms: 100,
             shutdown_seal_grace_ms: 5_000,
         };
-        member.core = Some(Core::new(config, store, voice, self.clock.clone()));
+        let mut core = Core::new(config, store, voice, self.clock.clone());
+        core.trace_into(Arc::clone(&self.trace));
+        member.core = Some(core);
         self.settle();
     }
 
@@ -345,7 +364,9 @@ impl Cluster {
     // carried is handed back, as a transport does.
     fn carry(&mut self, from: u64, outbound: Outbound) {
         // A record counts as sent to be stored whether or not the link
-        // takes it: the sequencer's own store has it by then.
+        // takes it: the sequencer's own store has it by then. Its
+        // sequencer said so first, and that is what it is judged by.
+        self.observe();
         if let Outbound::To {
             message: PeerMessage::Request(Request::Store(store)),
             ..
@@ -572,6 +593,9 @@ impl Cluster {
         if !self.running(node) {
             return;
         }
+        // What the sequencers said comes first: a record is judged by the
+        // state its sequencer had, not by the one of this later look.
+        self.observe();
         let appended = std::mem::take(&mut self.core(node).store_mut().appended);
         if appended.is_empty() {
             return;
@@ -583,24 +607,44 @@ impl Cluster {
         }
     }
 
-    // Notes the commit of every epoch that has a sequencer running, and
-    // tells the oracle of what is new: what is committed is in the log,
-    // also where the answer to its publisher is lost on the way.
-    fn sample_commits(&mut self) {
-        let now_ms = self.clock.0.0.get();
-        for node in self.nodes() {
-            if !self.running(node) {
-                continue;
-            }
-            self.stored(node);
-            for (key, committed) in self.core(node).sequenced() {
-                let known = self.commits.entry(key).or_insert(Offset::ZERO);
-                if committed > *known {
-                    *known = committed;
-                    let mut log = self.log.borrow_mut();
-                    hold(log.oracle.committed(key, committed, now_ms));
+    // Shows the oracle what happened since the last look, in the order it
+    // happened: every state the registry applied, every record a sequencer
+    // sent to be stored with the state its node had applied then, and
+    // every advance of a commit. The nodes and the registry write these
+    // down as they happen, so nothing is read off a node afterwards, when
+    // it may be gone or have moved on.
+    fn observe(&mut self) {
+        let seen = std::mem::take(
+            &mut *self
+                .trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let ms = |at: MonoTime| at.saturating_since(MonoTime::ZERO).as_millis() as u64;
+        let mut log = self.log.borrow_mut();
+        for seen in seen {
+            match seen {
+                Traced::Applied { view, now } => hold(log.oracle.applied(&view, ms(now))),
+                Traced::Assigned {
+                    key,
+                    record,
+                    view,
+                    now,
+                } => hold(log.oracle.assigned(key, &record, &view, ms(now))),
+                Traced::Committed { key, through, now } => {
+                    self.commits.insert(key, through);
+                    hold(log.oracle.committed(key, through, ms(now)));
                 }
             }
+        }
+    }
+
+    // The same, and then what the stores were asked to append: every
+    // such record must have been sent by a sequencer first.
+    fn sample_commits(&mut self) {
+        self.observe();
+        for node in self.nodes() {
+            self.stored(node);
         }
     }
 
@@ -2265,6 +2309,36 @@ fn with_four_nodes_any_takes_a_publish_and_every_member_serves_it() {
 }
 
 #[test]
+fn a_commit_is_seen_though_its_sequencer_dies_before_anybody_looks() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    let key = cluster
+        .view()
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    cluster.submit(sequencer, "orders", None);
+    // Every message is carried by hand, with no look at the nodes in
+    // between: the stores go out, the members answer, and the answers
+    // reach the sequencer, which commits. Then it dies.
+    for _ in 0..3 {
+        for node in cluster.nodes() {
+            cluster.core(node).poll();
+            for outbound in cluster.core(node).take_outbound() {
+                cluster.carry(node, outbound);
+            }
+        }
+    }
+    cluster.crash(sequencer);
+    // Nobody can ask the sequencer any more. It said so when it happened.
+    cluster.observe();
+    assert_eq!(
+        cluster.commits.get(&key).map(|through| through.get()),
+        Some(1)
+    );
+}
+
+#[test]
 #[should_panic(expected = "oracle: a record nobody sent was stored")]
 fn the_oracle_sees_every_record_that_is_stored() {
     let mut cluster = Cluster::new();
@@ -2693,6 +2767,7 @@ mod hosts {
             // so the oracle is shown the registry's states and no more.
             oracle: Oracle::new(120_000),
             clock: TestClock::default(),
+            trace: Trace::default(),
             applied: Vec::new(),
             barriers: 0,
             barriers_by: BTreeMap::new(),
