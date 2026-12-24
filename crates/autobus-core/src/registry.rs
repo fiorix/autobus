@@ -1530,6 +1530,12 @@ pub trait RegistryClient {
     fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
         let _ = (probe, answer);
     }
+
+    /// Ends whatever works behind this handle and waits for it. What it
+    /// had to say stays to be polled, and nothing is added once this
+    /// returns. Only [`poll`](Self::poll) is called after it. A handle
+    /// with nothing working behind it has nothing to do here.
+    fn close(&mut self) {}
 }
 
 #[cfg(test)]
