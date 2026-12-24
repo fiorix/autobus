@@ -43,8 +43,8 @@ use crate::admin::{
     ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardListRequest,
     TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info,
     build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
-    build_token_list, parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
-    phase_str, roles_to_strings,
+    build_token_list, format_missing_gone_description, parse_canonical_u32,
+    parse_empty_json_request, parse_optional_json_request, phase_str, roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -1936,23 +1936,10 @@ fn handle_publish_op<B: Backend>(
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndResponse serialization cannot fail"),
                         Err(ForceEndReviewError::MissingGone {
+                            range_form,
                             missing,
-                            last_boots,
                         }) => {
-                            let ids: Vec<String> =
-                                missing.iter().map(|n| n.0.to_string()).collect();
-                            let desc = if last_boots.is_empty() {
-                                format!(
-                                    "missing required --gone incarnations for nodes [{}]",
-                                    ids.join(",")
-                                )
-                            } else {
-                                format!(
-                                    "missing required --gone incarnations for nodes [{}] (last boots: [{}])",
-                                    ids.join(","),
-                                    last_boots.join(",")
-                                )
-                            };
+                            let desc = format_missing_gone_description(range_form, &missing);
                             ErrorEnvelope {
                                 error: ErrorBody {
                                     code: 409,

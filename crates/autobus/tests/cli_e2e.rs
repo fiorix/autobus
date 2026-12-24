@@ -3383,45 +3383,52 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     );
     assert!(warn_stderr.contains("NO MAJORITY"), "stderr={warn_stderr}");
     assert!(
-        warn_stderr.contains(
-            "--confirm-abandon-risk shard-1/e1:1:11=up,2:12=up,3:13->25,voters=1/3:no-majority"
-        ),
+        warn_stderr.contains(&format!(
+            "--confirm-abandon-risk shard-1/{gen_str}/e1:1:11=up,2:12=up,3:13->25,voters=1/3:no-majority"
+        )),
         "stderr={warn_stderr}"
     );
     assert!(backend.recorded_admin_commands().is_empty());
 
-    // Wrong confirmation token is also refused with exit 2 and zero proposals.
-    let wrong_token = run_cli(
-        &[
-            "--server",
-            &url,
-            "--key",
-            admin_key,
-            "shard",
-            "abandon-epoch",
-            "1",
-            "--generation",
-            &gen_str,
-            "--epoch",
-            "1",
-            "--sequencer",
-            &seq1,
-            "--confirm-destroyed-incarnations",
-            &members1,
-            "--waive-linearizability",
-            "--accept-loss",
-            "--confirm-abandon-risk",
-            "shard-1/e1:wrong",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(wrong_token.status.code(), Some(2));
-    assert!(backend.recorded_admin_commands().is_empty());
+    // Wrong confirmation token (including one from a different generation) is
+    // refused with exit 2 and zero proposals.
+    let other_gen = GenerationId([0xfe; 16]);
+    for bad_tok in [
+        format!("shard-1/{gen_str}/e1:wrong"),
+        format!("shard-1/{other_gen}/e1:1:11=up,2:12=up,3:13->25,voters=1/3:no-majority"),
+    ] {
+        let wrong_token = run_cli(
+            &[
+                "--server",
+                &url,
+                "--key",
+                admin_key,
+                "shard",
+                "abandon-epoch",
+                "1",
+                "--generation",
+                &gen_str,
+                "--epoch",
+                "1",
+                "--sequencer",
+                &seq1,
+                "--confirm-destroyed-incarnations",
+                &members1,
+                "--waive-linearizability",
+                "--accept-loss",
+                "--confirm-abandon-risk",
+                &bad_tok,
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(wrong_token.status.code(), Some(2));
+        assert!(backend.recorded_admin_commands().is_empty());
+    }
 
     // 5b. With named nodes down and 1 of 3 voters named (leaving 2 of 3 voters
     //     up), CLI still warns with the voter count (WARNING, not CRITICAL) and
-    //     requires --confirm-abandon-risk shard-1/e1:voters=2/3.
+    //     requires --confirm-abandon-risk shard-1/<gen>/e1:voters=2/3.
     {
         let mut voter_ok = (*backend.registry_view_snapshot().expect("view")).clone();
         Arc::make_mut(&mut voter_ok.cluster).voters =
@@ -3461,8 +3468,9 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     assert!(v_stderr.contains("WARNING:"), "stderr={v_stderr}");
     assert!(!v_stderr.contains("CRITICAL:"), "stderr={v_stderr}");
     assert!(v_stderr.contains("2 of 3 voters"), "stderr={v_stderr}");
+    let voter_token = format!("shard-1/{gen_str}/e1:voters=2/3");
     assert!(
-        v_stderr.contains("--confirm-abandon-risk shard-1/e1:voters=2/3"),
+        v_stderr.contains(&format!("--confirm-abandon-risk {voter_token}")),
         "stderr={v_stderr}"
     );
     assert!(backend.recorded_admin_commands().is_empty());
@@ -3489,7 +3497,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             "--waive-linearizability",
             "--accept-loss",
             "--confirm-abandon-risk",
-            "shard-1/e1:voters=2/3",
+            &voter_token,
         ],
         None,
     )
@@ -3521,7 +3529,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             "--waive-linearizability",
             "--accept-loss",
             "--confirm-abandon-risk",
-            "shard-1/e1:voters=2/3",
+            &voter_token,
         ],
         None,
     )
@@ -4289,7 +4297,8 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     .await;
     assert_eq!(denied.status.code(), Some(4));
 
-    // 3. Omitting silent node 3 from --gone refuses with exit 2 naming node 3 and last boot.
+    // 3. Omitting silent down node 3 from --gone refuses with exit 2 naming node 3 as down
+    //    with its boot; when node 3 is UP, refuses saying up / may still answer WITHOUT offering g3.
     let missing_gone = run_cli(
         &[
             "--server",
@@ -4312,10 +4321,58 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     .await;
     assert_eq!(missing_gone.status.code(), Some(2));
     let mg_err = String::from_utf8_lossy(&missing_gone.stderr);
+    assert!(mg_err.contains("node 3 is down"), "stderr={mg_err}");
     assert!(mg_err.contains(&g3), "stderr={mg_err}");
     assert!(backend.recorded_admin_commands().is_empty());
 
-    // 4. Fenced review with clean member 1 surviving prints "nothing would be lost" and exits 2.
+    {
+        let mut live3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut live3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(live3)));
+    }
+    let missing_live3 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "fenced",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(missing_live3.status.code(), Some(2));
+    let ml3_err = String::from_utf8_lossy(&missing_live3.stderr);
+    assert!(ml3_err.contains("node 3 is up"), "stderr={ml3_err}");
+    assert!(ml3_err.contains("may still answer"), "stderr={ml3_err}");
+    assert!(
+        !ml3_err.contains(&g3),
+        "live missing node boot must not be offered: {ml3_err}"
+    );
+    {
+        let mut down3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut down3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(down3)));
+    }
+
+    // 4. Fenced review with clean member 1 surviving and node 3 down prints
+    //    "nothing would be lost" and a generation-bound token without `=up`.
+    let clean_token = format!("shard-0/{gen_str}/e1:fenced:end=100:losses=none:gone=3:13");
     let clean_review = run_cli(
         &[
             "--server",
@@ -4342,14 +4399,96 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     let cr_err = String::from_utf8_lossy(&clean_review.stderr);
     assert!(cr_err.contains("end: 100"), "stderr={cr_err}");
     assert!(cr_err.contains("nothing would be lost"), "stderr={cr_err}");
+    assert!(!cr_err.contains("WARNING:"), "stderr={cr_err}");
     assert!(
-        cr_err.contains("--confirm-force-end shard-0/e1:fenced:end=100:losses=none:gone=3:13"),
+        cr_err.contains(&format!("--confirm-force-end {clean_token}")),
         "stderr={cr_err}"
     );
     assert!(backend.recorded_admin_commands().is_empty());
 
-    // 5. Fenced dirty review (giving up clean member 1 + silent member 3) prints end 80,
-    //    loss 81:end, and confirmation token.
+    // 4a. Token from a different generation does not fit and proposes nothing.
+    let other_gen = GenerationId([0xfe; 16]);
+    let wrong_gen_tok = format!("shard-0/{other_gen}/e1:fenced:end=100:losses=none:gone=3:13");
+    let wrong_gen_apply = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "fenced",
+            "--gone",
+            &g3,
+            "--accept-loss",
+            "--confirm-force-end",
+            &wrong_gen_tok,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_gen_apply.status.code(), Some(2));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 4b. Node 3 was down at review, then comes UP before confirmation:
+    //     CLI re-checks node list, refuses with exit 2, and proposes nothing.
+    {
+        let mut live3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut live3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(live3)));
+    }
+    let flipped_up_apply = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "fenced",
+            "--gone",
+            &g3,
+            "--accept-loss",
+            "--confirm-force-end",
+            &clean_token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(flipped_up_apply.status.code(), Some(2));
+    let fu_err = String::from_utf8_lossy(&flipped_up_apply.stderr);
+    assert!(fu_err.contains("now UP"), "stderr={fu_err}");
+    assert!(backend.recorded_admin_commands().is_empty());
+    {
+        let mut down3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut down3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(down3)));
+    }
+
+    // 5. Fenced dirty review (giving up LIVE member 1 + down silent member 3) prints
+    //    end 80, loss 81:end, a live-node WARNING, and token carrying `1:11=up,3:13`.
+    let dirty_token_80 =
+        format!("shard-0/{gen_str}/e1:fenced:end=80:losses=81:end:gone=1:11=up,3:13");
+    let dirty_token_50 =
+        format!("shard-0/{gen_str}/e1:fenced:end=50:losses=51:end:gone=1:11=up,3:13");
     let dirty_review = run_cli(
         &[
             "--server",
@@ -4376,9 +4515,10 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     let dr_err = String::from_utf8_lossy(&dirty_review.stderr);
     assert!(dr_err.contains("end: 80"), "stderr={dr_err}");
     assert!(dr_err.contains("losses: 81:end"), "stderr={dr_err}");
+    assert!(dr_err.contains("WARNING: node 1"), "stderr={dr_err}");
+    assert!(dr_err.contains("currently UP"), "stderr={dr_err}");
     assert!(
-        dr_err
-            .contains("--confirm-force-end shard-0/e1:fenced:end=80:losses=81:end:gone=1:11,3:13"),
+        dr_err.contains(&format!("--confirm-force-end {dirty_token_80}")),
         "stderr={dr_err}"
     );
 
@@ -4412,7 +4552,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             &g1_g3,
             "--accept-loss",
             "--confirm-force-end",
-            "shard-0/e1:fenced:end=80:losses=81:end:gone=1:11,3:13",
+            &dirty_token_80,
         ],
         None,
     )
@@ -4450,7 +4590,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             &g1_g3,
             "--accept-loss",
             "--confirm-force-end",
-            "shard-0/e1:fenced:end=50:losses=51:end:gone=1:11,3:13",
+            &dirty_token_50,
         ],
         None,
     )
@@ -4490,8 +4630,44 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     };
     assert_eq!(id1, id2, "retry must reuse exact same request_id");
 
-    // 8. Decided form on shard 1 epoch 1 (version 1, range 10:20, gone node 2):
-    //    review -> exit 2 with token; apply with token -> exit 0, version 2.
+    // 8. Decided form on shard 1 epoch 1 (version 1, range 10:20, live node 2):
+    //    omitting live node 2 refuses saying up / surviving copy without offering g2;
+    //    review naming live node 2 prints WARNING and token with `2:12=up`;
+    //    apply with token -> exit 0, version 2.
+    let dec_missing_live2 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--expected-state",
+            "decided",
+            "--decision-version",
+            "1",
+            "--loss-range",
+            "10:20",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(dec_missing_live2.status.code(), Some(2));
+    let dml_err = String::from_utf8_lossy(&dec_missing_live2.stderr);
+    assert!(dml_err.contains("node 2 is up"), "stderr={dml_err}");
+    assert!(dml_err.contains("surviving copy"), "stderr={dml_err}");
+    assert!(
+        !dml_err.contains(&g2),
+        "live node boot must not be offered in range form: {dml_err}"
+    );
+
+    let dec_token = format!("shard-1/{gen_str}/e1:decided:v1:range=10:20:gone=2:12=up");
     let dec_review = run_cli(
         &[
             "--server",
@@ -4519,9 +4695,18 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     )
     .await;
     assert_eq!(dec_review.status.code(), Some(2));
+    let dec_rev_err = String::from_utf8_lossy(&dec_review.stderr);
     assert!(
-        String::from_utf8_lossy(&dec_review.stderr)
-            .contains("--confirm-force-end shard-1/e1:decided:v1:range=10:20:gone=2:12")
+        dec_rev_err.contains("WARNING: node 2"),
+        "stderr={dec_rev_err}"
+    );
+    assert!(
+        dec_rev_err.contains("surviving copy"),
+        "stderr={dec_rev_err}"
+    );
+    assert!(
+        dec_rev_err.contains(&format!("--confirm-force-end {dec_token}")),
+        "stderr={dec_rev_err}"
     );
 
     let dec_apply = run_cli(
@@ -4548,7 +4733,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             &g2,
             "--accept-loss",
             "--confirm-force-end",
-            "shard-1/e1:decided:v1:range=10:20:gone=2:12",
+            &dec_token,
         ],
         None,
     )
@@ -4855,10 +5040,12 @@ async fn cli_shard_force_end_against_real_node() {
     )
     .await;
     assert_eq!(missing_gone.status.code(), Some(2));
+    let mg_real = String::from_utf8_lossy(&missing_gone.stderr);
+    assert!(mg_real.contains("node 1 is up"), "stderr={mg_real}");
+    assert!(mg_real.contains("surviving copy"), "stderr={mg_real}");
     assert!(
-        String::from_utf8_lossy(&missing_gone.stderr).contains(&gone_boot2),
-        "stderr={}",
-        String::from_utf8_lossy(&missing_gone.stderr)
+        !mg_real.contains(&gone_boot2),
+        "live node boot must not be offered: {mg_real}"
     );
 
     // 4. Using stale epoch boot seq1 instead of current last boot gone_boot2 -> StaleIncarnation.
@@ -4890,8 +5077,8 @@ async fn cli_shard_force_end_against_real_node() {
     .await;
     assert_eq!(stale_boot.status.code(), Some(1));
 
-    // 5. Preflight review prints end 5, range 2:3, gone_boot2, and exact token, exiting 2.
-    let expected_token = format!("shard-0/e1:recovered:v0:range=2:3:gone=1:{boot2}");
+    // 5. Preflight review prints end 5, range 2:3, live-node WARNING, and exact token with `=up`, exiting 2.
+    let expected_token = format!("shard-0/{gen_str}/e1:recovered:v0:range=2:3:gone=1:{boot2}=up");
     let review = run_cli(
         &[
             "--server",
@@ -4921,6 +5108,7 @@ async fn cli_shard_force_end_against_real_node() {
     assert_eq!(review.status.code(), Some(2));
     let rev_err = String::from_utf8_lossy(&review.stderr);
     assert!(rev_err.contains("end: 5"), "stderr={rev_err}");
+    assert!(rev_err.contains("WARNING: node 1"), "stderr={rev_err}");
     assert!(rev_err.contains(&expected_token), "stderr={rev_err}");
 
     // 6. Apply with exact confirmation token and omitted --reason against real registry.
@@ -5004,7 +5192,7 @@ async fn cli_shard_force_end_against_real_node() {
             &gone_boot2,
             "--accept-loss",
             "--confirm-force-end",
-            &format!("shard-0/e1:recovered:v0:range=4:4:gone=1:{boot2}"),
+            &format!("shard-0/{gen_str}/e1:recovered:v0:range=4:4:gone=1:{boot2}=up"),
         ],
         None,
     )

@@ -15,14 +15,14 @@ use std::task::Waker;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClusterId, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
+    ClusterId, Epoch, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
 };
 use autobus_core::ingress::{
     Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
     ReadStart,
 };
 use autobus_core::peer::{Commits, Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
-use autobus_core::position::Position;
+use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
@@ -128,6 +128,12 @@ impl Log {
                         if flight.awaited && now - since >= GIVES_UP_MS {
                             self.registry.expire(flight.id);
                         }
+                    }
+                }
+                let given_up = MonoTime::from_millis(now.saturating_sub(GIVES_UP_MS));
+                for barrier in self.registry.barriers() {
+                    if barrier.node == node && now >= GIVES_UP_MS && barrier.started <= given_up {
+                        self.registry.fail_barrier(barrier);
                     }
                 }
                 return;
@@ -2951,6 +2957,79 @@ fn another_node_makes_the_copies_of_one_that_never_returns() {
             "at node {node}"
         );
     }
+}
+
+#[test]
+fn a_node_that_is_behind_catches_up_before_it_turns_a_cursor_away() {
+    let mut cluster = Cluster::of(4);
+    let old = cluster.sequencer("orders").expect("an epoch");
+    let behind = (1..=4)
+        .rev()
+        .find(|node| *node != old)
+        .expect("another node");
+    // One node hears nothing while the sequencer leaves and the shard gets
+    // its next epoch.
+    let parked = cluster.members[behind as usize - 1].core.take();
+    cluster.core(old).stop();
+    cluster.settle();
+    let view = cluster.view();
+    let next = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("the next epoch");
+    assert_eq!(next.epoch.get(), 2);
+    cluster.members[behind as usize - 1].core = parked;
+    // A client brings it a cursor of that epoch, from a node that is up to
+    // date.
+    let cursor = |epoch| Cursor::At {
+        generation: next.generation,
+        epoch,
+        offset: Offset::ZERO,
+    };
+    let after = |epoch| orders_from(ReadStart::After(cursor(epoch)), 0);
+    cluster.core(behind).read(8, after(next.epoch));
+    assert!(
+        cluster.core(behind).take_reads().is_empty(),
+        "it asks first"
+    );
+    cluster.settle();
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.read_of(behind, 8).items.is_empty());
+    // One that nobody gave out is turned away, now that it is known.
+    let never = Epoch::new(99).expect("an epoch");
+    cluster.core(behind).read(9, after(never));
+    cluster.settle();
+    let reads = cluster.core(behind).take_reads();
+    assert_eq!(reads, [(9, Err(ReadError::InvalidCursor))]);
+}
+
+#[test]
+fn a_cursor_that_nobody_can_check_is_not_called_wrong() {
+    let mut cluster = Cluster::strict(4);
+    let view = cluster.view();
+    let key = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    // The node has just lost touch with everybody, and does not know yet.
+    for other in 1..=3 {
+        cluster.cut(4, other);
+    }
+    let cursor = Cursor::At {
+        generation: key.generation,
+        epoch: Epoch::new(2).expect("an epoch"),
+        offset: Offset::ZERO,
+    };
+    cluster
+        .core(4)
+        .read(8, orders_from(ReadStart::After(cursor), 0));
+    for _ in 0..12 {
+        cluster.pass(1_000);
+    }
+    let reads = cluster.core(4).take_reads();
+    assert_eq!(reads, [(8, Err(ReadError::Unavailable))]);
 }
 
 #[test]
