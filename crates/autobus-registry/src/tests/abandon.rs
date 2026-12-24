@@ -256,6 +256,7 @@ fn an_abandonment_needs_the_exact_owners_and_both_waivers() {
             Err(Rejected::Invalid),
             Box::new(|f| f.sequencer.boot_slot = later.boot_slot),
         ),
+        (stranger.clone(), Box::new(|f| *f.sequencer = spare)),
         (stranger.clone(), Box::new(|f| f.members[1] = spare)),
         (stranger, Box::new(|f| f.members.push(spare))),
         (
@@ -460,11 +461,15 @@ fn nothing_is_taken_from_a_banned_incarnation() {
         rig.stop(y, 5),
         rig.stop(x, 5),
         exited(boot(sequencer)),
-        // Nor does anybody have to say that it is silent.
+        // Nor does anybody have to say whether it is silent.
         Command::Suspect {
             target: boot(silent),
             seq,
             failed: Paths::PROBE,
+        },
+        Command::Unsuspect {
+            target: boot(silent),
+            seq,
         },
     ] {
         assert_eq!(rig.by(speaker, command.clone()), REFUSED, "{command:?}");
@@ -529,9 +534,9 @@ fn what_a_banned_incarnation_said_before_stays_on_record() {
     assert_eq!(evidence.fence, Some(said[0].fence));
     assert_eq!(evidence.tail, said[0].tail);
 
-    // Its boot is the last one of its node, so it can be named as gone.
-    let answers = rig.answers(y, &[(speaker, tail(false, 4, 0))]);
-    let command = rig.review(Command::ForceEnd {
+    // Its boot is the last one of its node, so it can be named as gone. An
+    // answer of another banned one counts here as little as elsewhere.
+    let force = |answers, gone: &[u64]| Command::ForceEnd {
         request_id: [8; 16],
         by: ADMIN,
         key: y,
@@ -541,11 +546,17 @@ fn what_a_banned_incarnation_said_before_stays_on_record() {
         },
         range: None,
         reviewed: None,
-        gone: [sequencer, silent].map(|n| old[n as usize - 1]).to_vec(),
+        gone: gone.iter().map(|n| old[*n as usize - 1]).collect(),
         answers,
         accept_loss: true,
         reason: REASON.to_owned(),
-    });
+    };
+    let own = (speaker, tail(false, 4, 0));
+    let answers = rig.answers(y, &[own.clone(), (sequencer, tail(false, 5, 0))]);
+    let command = rig.review(force(answers, &[silent]));
+    assert_eq!(rig.by(speaker, command), Err(Rejected::NotPermitted));
+    let answers = rig.answers(y, &[own]);
+    let command = rig.review(force(answers, &[sequencer, silent]));
     rig.by(speaker, command).expect("forced");
     assert_eq!(rig.epoch(y).decision.expect("decided").end, offset(4));
 }
