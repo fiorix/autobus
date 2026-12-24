@@ -2143,10 +2143,10 @@ impl Cluster {
         records > 0 && self.damage_nth(node, dice.roll(records) as usize)
     }
 
-    // An operator declares lost what only `node` has on record, in an epoch
-    // whose end is fixed, and what its disk does not have any more. Until
-    // somebody does, the epoch waits for a copy. Returns how many records
-    // that were.
+    // An operator declares lost what nobody has on record any more, in an
+    // epoch whose end is fixed, and what the disk of `node` in fact does
+    // not have. Until somebody does, the epoch waits for a copy. Returns
+    // how many records that were.
     fn give_up_what_is_gone(&mut self, node: u64) -> u64 {
         let shard = shard_of(&queue("orders"), SHARDS);
         for given_up in 0.. {
@@ -2166,7 +2166,6 @@ impl Cluster {
             });
             let copies = startup.copies.iter().filter(|copy| copy.key == epoch.key);
             have.extend(copies.map(|copy| copy.range));
-            let only = BTreeSet::from([NodeId(node)]);
             let gone = (1..=decision.end.get())
                 .filter_map(Offset::new)
                 .filter_map(|at| OffsetRange::new(at, at))
@@ -2177,11 +2176,10 @@ impl Cluster {
                         .iter()
                         .all(|loss| !loss.contains(at.first()))
                 })
-                .find(|at| epoch.may_hold(*at) == only);
+                .find(|at| epoch.may_hold(*at).is_empty());
             let Some(gone) = gone else {
                 return given_up;
             };
-            let boot = view.nodes[&NodeId(node)].boot.expect("it runs");
             let command = Command::ForceEnd {
                 request_id: [given_up as u8; 16],
                 by: ADMIN,
@@ -2192,11 +2190,7 @@ impl Cluster {
                 },
                 range: Some(gone),
                 reviewed: None,
-                gone: vec![Incarnation {
-                    generation: GENERATION,
-                    node: NodeId(node),
-                    boot_slot: boot,
-                }],
+                gone: Vec::new(),
                 answers: Vec::new(),
                 accept_loss: true,
                 reason: "the disk has it no more".to_owned(),
