@@ -380,6 +380,63 @@ fn heartbeats_that_come_all_at_once_hide_none_before_them() {
 }
 
 #[test]
+fn a_heartbeat_at_the_time_of_a_round_counts_the_same_before_and_after_it() {
+    for is_after in [false, true] {
+        let mut post = Post::new(3, 4);
+        let start = post.now;
+        let (mut told, mut beats) = (Vec::new(), 0);
+        for round in 1..=60 {
+            let is_even = u64::is_multiple_of(round, 2);
+            // This voter is late for every round. It has two turns at the
+            // time when it sends one, and another one later.
+            for turn in 0..3 {
+                let later = if turn == 2 { 500 } else { 0 };
+                post.now = start + Duration::from_millis(1_500 * round + later);
+                post.observe();
+                let comes = match turn {
+                    0 => !is_even || !is_after,
+                    1 => is_even && is_after,
+                    _ => !is_even,
+                };
+                if comes && round >= 20 {
+                    beats += 1;
+                    let health = post.health(4, beats);
+                    post.liveness.heartbeat(post.now, &health);
+                }
+                if turn == 0 {
+                    assert_eq!(post.liveness.next_round(post.now), Some(round));
+                }
+                if turn == 1 && round >= 20 {
+                    post.liveness.answered(post.now, &post.health(4, round));
+                }
+                if turn == 2 && round >= 5 {
+                    for node in [2, 3] {
+                        let health = post.health(node, round);
+                        post.liveness.heartbeat(post.now, &health);
+                        let health = post.health(node, round - 4);
+                        post.liveness.answered(post.now, &health);
+                    }
+                }
+                let (me, view) = (post.me(), post.rig.view());
+                for command in post.liveness.poll(post.now, me, &view) {
+                    match &command {
+                        Command::Suspect { target, failed, .. } if target.node == NodeId(4) => {
+                            told.push((round, *failed));
+                        }
+                        Command::Unsuspect { target, .. } if target.node == NodeId(4) => {
+                            told.push((round, Paths::NONE));
+                        }
+                        _ => {}
+                    }
+                    post.rig.by(ME, command).expect("applies");
+                }
+            }
+        }
+        assert_eq!(told, [(10, BOTH), (24, Paths::NONE)], "after: {is_after}");
+    }
+}
+
+#[test]
 fn an_answer_that_others_overtook_is_not_the_last() {
     let told = told_of_node_4(5_000, 40, |round| {
         let answer = match round {
