@@ -1,9 +1,10 @@
 //! Admin CLI subcommands (`info`, `node`, `shard`, `token`, `key`).
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use autobus_core::id::{ClusterId, JoinToken, ShardId, TokenId};
+use autobus_core::id::{ClusterId, Incarnation, JoinToken, ShardId, TokenId};
 use autobus_nats::{
     Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse, NodeInfo,
     NodeListRequest, NodeListResponse, NodePromoteRequest, ShardAbandonEpochRequest,
@@ -169,6 +170,11 @@ pub struct ShardAbandonEpochArgs {
     /// Optional audit reason explaining why the epoch was abandoned (1..=1024 bytes).
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
+
+    /// Explicit target-bound acknowledgement token printed when named incarnations
+    /// are still up, superseded by a newer boot, or include current voter boots.
+    #[arg(long, value_name = "TOKEN")]
+    pub confirm_abandon_risk: Option<String>,
 }
 
 /// Arguments for `autobus token`.
@@ -679,15 +685,57 @@ async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArg
         accept_loss: args.accept_loss,
         reason,
     };
-    if let Err(msg) = req.parse_and_validate() {
-        eprintln!("autobus shard abandon-epoch: {msg}");
-        return EXIT_INVALID_ARG;
-    }
+    let parsed = match req.parse_and_validate() {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("autobus shard abandon-epoch: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
 
     let (mut client, op_timeout) = match connect_admin_client(global, "shard abandon-epoch").await {
         Ok(pair) => pair,
         Err(code) => return code,
     };
+
+    // Preflight against the registry's node view: warn and require an explicit
+    // target- and state-bound confirmation token whenever a named incarnation
+    // is still up, its node has booted since, or banning it cuts off current
+    // voter boots.
+    let nodes = match fetch_all_nodes(&mut client, global, "shard abandon-epoch", op_timeout).await
+    {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let mut named_incarnations = Vec::with_capacity(1 + parsed.members.len());
+    named_incarnations.push(parsed.sequencer);
+    named_incarnations.extend(parsed.members.iter().copied());
+    if let Some(warning) =
+        evaluate_abandon_risk(args.shard, args.epoch, &named_incarnations, &nodes)
+        && args.confirm_abandon_risk.as_deref() != Some(warning.confirm_token.as_str())
+    {
+        let level = if warning.loses_voter_majority {
+            "CRITICAL"
+        } else {
+            "WARNING"
+        };
+        eprintln!(
+            "autobus shard abandon-epoch: {level}: abandoning shard {} epoch {} carries live or quorum risks in the current registry view:",
+            args.shard, args.epoch
+        );
+        for line in &warning.lines {
+            eprintln!("  - {line}");
+        }
+        eprintln!(
+            "To proceed anyway, re-run with:\n  --confirm-abandon-risk {}",
+            warning.confirm_token
+        );
+        client.close().await;
+        return EXIT_INVALID_ARG;
+    }
 
     let start = Instant::now();
     let mut attempt: u32 = 0;
@@ -736,6 +784,127 @@ fn write_shard_abandon_epoch_text(
         resp.sequencer,
         resp.banned.join(",")
     )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AbandonRiskWarning {
+    lines: Vec<String>,
+    confirm_token: String,
+    loses_voter_majority: bool,
+}
+
+async fn fetch_all_nodes(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+) -> Result<Vec<NodeInfo>, u8> {
+    let mut after: Option<String> = None;
+    let mut all_nodes: Vec<NodeInfo> = Vec::new();
+    loop {
+        let req = NodeListRequest {
+            after: after.clone(),
+            limit: None,
+        };
+        let start = Instant::now();
+        let mut attempt: u32 = 0;
+        let page = loop {
+            match client.node_list(&req).await {
+                Ok(page) => break page,
+                Err(err) => {
+                    maybe_retry_admin(global, cmd, start, op_timeout, &mut attempt, client, err)
+                        .await?;
+                }
+            }
+        };
+        all_nodes.extend(page.nodes);
+        if page.next_cursor.is_none() || page.next_cursor == after {
+            break;
+        }
+        after = page.next_cursor;
+    }
+    Ok(all_nodes)
+}
+
+fn evaluate_abandon_risk(
+    shard: u32,
+    epoch: u32,
+    named: &[Incarnation],
+    nodes: &[NodeInfo],
+) -> Option<AbandonRiskWarning> {
+    let mut unique: Vec<Incarnation> = named.to_vec();
+    unique.sort_by_key(|inc| (inc.node, inc.boot_slot));
+    unique.dedup();
+
+    let node_map: HashMap<u64, &NodeInfo> = nodes.iter().map(|n| (n.node_id, n)).collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut token_parts: Vec<String> = Vec::new();
+    let mut banned_current_voters: Vec<u64> = Vec::new();
+
+    for inc in &unique {
+        let Some(node) = node_map.get(&inc.node.0) else {
+            continue;
+        };
+        let named_slot = inc.boot_slot.0;
+        match node.boot_slot {
+            Some(cur_slot) if cur_slot == named_slot => {
+                if node.up {
+                    lines.push(format!(
+                        "node {}: named incarnation {} is currently UP in the registry view (it may still fence the epoch; prefer `autobus shard force-end` if it can answer)",
+                        node.node_id, inc
+                    ));
+                    token_parts.push(format!("{}:{}=up", node.node_id, named_slot));
+                }
+                if node.voter {
+                    banned_current_voters.push(node.node_id);
+                }
+            }
+            Some(cur_slot) => {
+                lines.push(format!(
+                    "node {}: has booted since named incarnation {} (current boot slot {}, up={}); that boot may still fence the epoch (prefer `autobus shard force-end`)",
+                    node.node_id, inc, cur_slot, node.up
+                ));
+                token_parts.push(format!("{}:{}->{}", node.node_id, named_slot, cur_slot));
+            }
+            None => {}
+        }
+    }
+
+    banned_current_voters.sort_unstable();
+    banned_current_voters.dedup();
+    let mut loses_voter_majority = false;
+    if !banned_current_voters.is_empty() {
+        let total_voters = nodes.iter().filter(|n| n.voter).count();
+        let quorum = (total_voters / 2) + 1;
+        let remaining_unbanned = total_voters.saturating_sub(banned_current_voters.len());
+        let remaining_up = nodes
+            .iter()
+            .filter(|n| n.voter && n.up && !banned_current_voters.contains(&n.node_id))
+            .count();
+        let voters_left = remaining_up.min(remaining_unbanned);
+        let voter_list = join_u64(&banned_current_voters);
+        if voters_left < quorum {
+            loses_voter_majority = true;
+            lines.push(format!(
+                "CRITICAL: banning current boot(s) of voter node(s) [{voter_list}] leaves {voters_left} of {total_voters} voters up ({remaining_unbanned} of {total_voters} unbanned; NO MAJORITY, need {quorum}): the cluster will decide nothing until those voter nodes are started again"
+            ));
+            token_parts.push(format!("voters={voters_left}/{total_voters}:no-majority"));
+        } else {
+            lines.push(format!(
+                "voters: banning current boot(s) of voter node(s) [{voter_list}] leaves {voters_left} of {total_voters} voters up ({remaining_unbanned} of {total_voters} unbanned; quorum {quorum})"
+            ));
+            token_parts.push(format!("voters={voters_left}/{total_voters}"));
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    Some(AbandonRiskWarning {
+        lines,
+        confirm_token: format!("shard-{shard}/e{epoch}:{}", token_parts.join(",")),
+        loses_voter_majority,
+    })
 }
 
 /// Runs `autobus token ...` and returns the process exit code.
@@ -1430,16 +1599,20 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
             writeln!(out)?;
         }
         for me in &ep.member_evidence {
-            write!(out, "  member {} ({}):", me.node_id, me.incarnation)?;
+            writeln!(out, "  member {} ({}):", me.node_id, me.incarnation)?;
             if let Some(f) = &me.fence {
-                write!(out, " fence={}@{}", f.answered_by, f.applied_slot)?;
+                writeln!(
+                    out,
+                    "    fence: fenced_by={} applied_slot={}",
+                    f.fenced_by, f.applied_slot
+                )?;
             } else {
-                write!(out, " fence=-")?;
+                writeln!(out, "    fence: none")?;
             }
             if let Some(t) = &me.tail {
                 write!(
                     out,
-                    " clean={} floor={} tail={} committed={} retained_bytes={}",
+                    "    tail: clean={} floor={} tail={} committed={} retained_bytes={}",
                     t.clean, t.floor, t.tail, t.committed, t.retained_bytes
                 )?;
                 if !t.beyond.is_empty() {
@@ -1458,10 +1631,10 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                         .collect();
                     write!(out, " unavailable=[{}]", ranges.join(","))?;
                 }
+                writeln!(out)?;
             } else {
-                write!(out, " tail=-")?;
+                writeln!(out, "    tail: none")?;
             }
-            writeln!(out)?;
         }
         for r in &ep.receipts {
             let ranges: Vec<String> = r
@@ -1563,5 +1736,84 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
             eprintln!("autobus {cmd}: {other}");
             EXIT_ERR
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use autobus_core::id::{GenerationId, NodeId, Slot};
+
+    use super::*;
+
+    fn mk_node(id: u64, up: bool, boot_slot: Option<u64>, voter: bool) -> NodeInfo {
+        NodeInfo {
+            node_id: id,
+            replica_id: id as u32,
+            key: format!("{id:064x}"),
+            url: format!("ws://127.0.0.1:{}", 7400 + id),
+            zone: None,
+            roles: vec!["storage".into(), "sequencer".into()],
+            weight: 10,
+            state: "active".into(),
+            up,
+            boot_slot,
+            stopped: false,
+            voter,
+            suspected_by: Vec::new(),
+            banned: Vec::new(),
+        }
+    }
+
+    fn mk_inc(node: u64, slot: u64) -> Incarnation {
+        Incarnation {
+            generation: GenerationId([0xaa; 16]),
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        }
+    }
+
+    #[test]
+    fn abandon_risk_is_none_when_named_non_voters_are_down_on_same_boot() {
+        let nodes = vec![
+            mk_node(1, false, Some(11), false),
+            mk_node(2, false, Some(12), false),
+            mk_node(3, true, Some(13), true),
+        ];
+        assert_eq!(
+            evaluate_abandon_risk(1, 2, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes),
+            None
+        );
+    }
+
+    #[test]
+    fn abandon_risk_warns_for_up_incarnation_newer_boot_and_voter_quorum() {
+        // 3 voters (1, 2, 3): node 1 is UP on named boot (voter), node 2 booted
+        // since (12 -> 25, voter, not banning its current boot), node 3 is up voter.
+        let nodes = vec![
+            mk_node(1, true, Some(11), true),
+            mk_node(2, true, Some(25), true),
+            mk_node(3, true, Some(13), true),
+        ];
+        let w = evaluate_abandon_risk(4, 1, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes)
+            .expect("warning expected");
+        assert!(!w.loses_voter_majority);
+        assert_eq!(w.confirm_token, "shard-4/e1:1:11=up,2:12->25,voters=2/3");
+        assert!(w.lines.iter().any(|l| l.contains("currently UP")));
+        assert!(w.lines.iter().any(|l| l.contains("current boot slot 25")));
+        assert!(w.lines.iter().any(|l| l.contains("2 of 3 voters")));
+
+        // Banning current boots of 2 of 3 voters (even if down!) loses majority.
+        let nodes_quorum_loss = vec![
+            mk_node(1, false, Some(11), true),
+            mk_node(2, false, Some(12), true),
+            mk_node(3, true, Some(13), true),
+        ];
+        let w2 = evaluate_abandon_risk(4, 1, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes_quorum_loss)
+            .expect("quorum loss warning expected");
+        assert!(w2.loses_voter_majority);
+        assert_eq!(w2.confirm_token, "shard-4/e1:voters=1/3:no-majority");
+        assert!(w2.lines.iter().any(|l| l.contains("CRITICAL")));
+        assert!(w2.lines.iter().any(|l| l.contains("1 of 3 voters")));
+        assert!(w2.lines.iter().any(|l| l.contains("NO MAJORITY")));
     }
 }
