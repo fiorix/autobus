@@ -243,14 +243,17 @@ impl Coordinator {
     fn forget_banned(&mut self) {
         let view = &self.view;
         for recovery in self.recoveries.values_mut() {
+            let held = recovery.answers.len();
             recovery
                 .answers
                 .retain(|_, answer| !view.is_banned(answer.fence.answered_by));
             // With no answer left there is no first one either: the wait
-            // for the others starts with the next that comes, and nothing
-            // is proposed on the strength of answers that are gone.
-            if recovery.answers.is_empty() {
+            // for the others starts with the next that comes, with a
+            // deadline of its own, and nothing is proposed on the
+            // strength of answers that are gone.
+            if held > 0 && recovery.answers.is_empty() {
                 recovery.first_receipt_at = None;
+                recovery.waited = false;
             }
             recovery
                 .receipts
@@ -1092,8 +1095,11 @@ impl Coordinator {
                 }
             }
         }
-        // Every original member has to hold every stretch.
-        let mut covered = holders.len() == epoch.replicas.len();
+        // Every original member has to hold every stretch. Where there
+        // is none to hold, the registry asks for no receipt, and a member
+        // that has nobody to speak for its store is not waited for: it
+        // may be blocked, removed or banned for good.
+        let mut covered = stretches.is_empty() || holders.len() == epoch.replicas.len();
         for stretch in &stretches {
             for holder in &holders {
                 if holds(&recovery.receipts, holder.node, stretch) {
@@ -4317,6 +4323,39 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_that_starts_anew_after_a_ban_has_a_deadline_of_its_own() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        // A dirty answer ends the wait for clean ones. Then the boot that
+        // gave it is banned, and no answer is left.
+        coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
+        let view = with_nodes(
+            handoff(3, Phase::Closing, 23, |_| {}),
+            &[(2, second_banned(None))],
+        );
+        coordinator.on_view(at(20), view, &mut out);
+        for ms in [500, 1_000, 1_500] {
+            coordinator.on_timeout(at(ms), &mut out);
+        }
+        // A clean answer of another member starts the wait anew. It ends
+        // half a second later, and the coordinator asks to be called
+        // then, not at the next round of asking.
+        out.clear();
+        coordinator.on_reply(at(1_510), Reply::Sealed(answer(3, true, 100)), &mut out);
+        coordinator.on_timeout(at(2_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        assert_eq!(coordinator.next_deadline(), Some(at(2_010)));
+        coordinator.on_timeout(at(2_010), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { .. }]),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
     fn a_banned_boot_is_not_asked_to_verify_and_its_receipt_is_not_carried() {
         // Three members hold a decided epoch. The second verifies its
         // stretch, and then the boot that did is banned.
@@ -4352,6 +4391,29 @@ mod tests {
         coordinator.on_view(at(10_100), view, &mut out);
         let asked: Vec<Incarnation> = verifications(&out).iter().map(|call| call.to).collect();
         assert_eq!(asked, [incarnation(2, 30)]);
+    }
+
+    #[test]
+    fn an_end_with_nothing_uncertain_does_not_wait_for_a_member_nobody_speaks_for() {
+        // Commit and durable evidence both reach the end, so no copy has
+        // to be verified. The second member's boot is banned and its node
+        // may never start again.
+        let view = with_nodes(
+            handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 40)),
+            &[(2, second_banned(None))],
+        );
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert_eq!(
+            out,
+            [Output::Propose(vec![Command::Recovered {
+                key: key(0, 1),
+                decided_at: Slot(23),
+                version: 0,
+                receipts: Vec::new(),
+            }])]
+        );
     }
 
     #[test]
