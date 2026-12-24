@@ -1074,7 +1074,8 @@ impl Sequencer {
     // the record lacks: how far it committed, and how far each member
     // synced. Nobody else heard all of that. What all members are known to
     // have synced needs no new copies, and a member that is gone for good
-    // cannot say it again.
+    // cannot say it again. The word of a banned one counts for nothing,
+    // and with it in there the registry would take none of the others.
     fn put_on_record(&mut self, now: MonoTime, epoch: &EpochView, out: &mut Vec<Output>) {
         let open_end = matches!(epoch.phase, Phase::Closing | Phase::Fenced | Phase::Decided);
         if epoch.superseded.is_none() || !open_end {
@@ -1099,6 +1100,7 @@ impl Sequencer {
             .iter()
             .zip(&self.progress)
             .enumerate()
+            .filter(|(_, (member, _))| !self.view.is_banned(member.replica))
             .filter_map(|(at, (member, progress))| {
                 let through = progress.durable?.min(end);
                 let known = epoch.durable.get(at).copied().unwrap_or(Offset::ZERO);
@@ -1201,7 +1203,7 @@ mod tests {
     use autobus_core::registry::{Decision, IdHold, WriteCap};
 
     use super::*;
-    use crate::model::{epoch_view, generation, incarnation, key, offset, queue, view};
+    use crate::model::{epoch_view, generation, incarnation, key, offset, queue, view, with_node};
 
     const WALL: u64 = 1_800_000_000_000;
 
@@ -1998,6 +2000,14 @@ mod tests {
         assert_eq!(told(&out), None);
         seq.on_view(at(6_010), state(16, partly), &mut out);
         assert_eq!(told(&out), Some((vec![], vec![(3, 2)])));
+        // One of the two is banned: the other is still named.
+        out.clear();
+        let mut banned = (*with_node(&state(17, |_| {}), 3, 7)).clone();
+        let nodes = Arc::make_mut(&mut banned.nodes);
+        let boot = incarnation(3, 7);
+        nodes.get_mut(&NodeId(3)).expect("node 3").banned = vec![boot];
+        seq.on_view(at(12_000), Arc::new(banned), &mut out);
+        assert_eq!(told(&out), Some((vec![2], vec![(2, 1)])));
         // Nothing past an end that was fixed below it.
         out.clear();
         let ended = |epoch: &mut EpochView| {
@@ -2012,7 +2022,7 @@ mod tests {
             epoch.committed_prefix = offset(1);
             epoch.durable = vec![offset(1); 3];
         };
-        seq.on_view(at(20_000), state(17, ended), &mut out);
+        seq.on_view(at(20_000), state(18, ended), &mut out);
         assert_eq!(told(&out), None);
     }
 
