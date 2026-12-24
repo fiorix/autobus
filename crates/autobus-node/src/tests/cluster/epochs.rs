@@ -621,6 +621,18 @@ fn declare_lost(epoch: &EpochView, range: OffsetRange, gone: Vec<Incarnation>) -
     }
 }
 
+// An operator vouches that the sequencer of an epoch does nothing more.
+fn stopped(epoch: &EpochView) -> Command {
+    Command::StopSequencer {
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        evidence: StopEvidence::Operator {
+            key: ADMIN,
+            reason: "the board is in the bin".to_owned(),
+        },
+    }
+}
+
 #[test]
 fn a_loss_is_told_only_once_the_sequencer_that_could_still_commit_has_stopped() {
     let mut cluster = Cluster::strict(6);
@@ -1174,17 +1186,7 @@ fn an_operator_ends_an_epoch_whose_longest_copy_is_gone() {
     cluster.seconds(30);
     let epoch = cluster.shown(2);
     assert_eq!((epoch.phase, epoch.stopped), (Phase::Decided, false));
-    let stopped = cluster.admin(
-        2,
-        Command::StopSequencer {
-            key: epoch.key,
-            sequencer: epoch.sequencer,
-            evidence: StopEvidence::Operator {
-                key: ADMIN,
-                reason: "the board is in the bin".to_owned(),
-            },
-        },
-    );
+    let stopped = cluster.admin(2, stopped(&epoch));
     assert!(stopped.is_ok(), "{stopped:?}");
     cluster.seconds(3);
     // The one that had the longest copy after all is found and started.
@@ -1379,4 +1381,148 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     cluster.pass(1);
     let acked = cluster.publish(next, "orders", Some("one"));
     assert!(matches!(acked, Ok((_, 1, false))), "{acked:?}");
+}
+
+// An epoch that ended at 2 on the word of its sequencer, which alone has
+// the second record. The first was acknowledged. Returns the members, the
+// sequencer first.
+fn ended_on_the_word_of_one() -> (Cluster, [u64; 3]) {
+    let mut cluster = Cluster::strict(6);
+    let members = cluster.copies("orders");
+    let [old, others @ ..] = members;
+    let acked = cluster.publish(old, "orders", None);
+    assert_eq!(acked, Ok((1, 1, false)));
+    cluster.pass(1_000);
+    // The second never gets to the others, and they are not heard until
+    // the end is fixed.
+    cluster.lost.insert("Store");
+    cluster.submit(old, "orders", Some("m"));
+    for other in others {
+        cluster.unasked(other);
+    }
+    for _ in 0..100 {
+        if cluster.epochs("orders")[0].phase == Phase::Decided {
+            break;
+        }
+        cluster.pass(100);
+    }
+    cluster.lost.clear();
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(tails(epoch), [(old, 2, true)]);
+    assert_eq!(epoch.committed_prefix.get(), 1);
+    let end = epoch
+        .decision
+        .as_ref()
+        .map(|d| (d.end.get(), d.losses.len()));
+    assert_eq!((epoch.phase, end), (Phase::Decided, Some((2, 0))));
+    (cluster, members)
+}
+
+#[test]
+fn what_one_disk_alone_holds_is_not_told_of_until_it_is_repaired() {
+    let (mut cluster, [old, ..]) = ended_on_the_word_of_one();
+    // That one is gone before anybody could copy it.
+    cluster.crash(old);
+    cluster.full.clear();
+    cluster.seconds(60);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+    // Readers get what is safe and stop there: no record, and no gap
+    // either. The ID may be on that disk, so it is neither a duplicate
+    // nor free.
+    let next = cluster.sequencer("orders").expect("an epoch");
+    let after = cluster.publish(next, "orders", None);
+    let Ok((after, 1, false)) = after else {
+        panic!("{after:?}");
+    };
+    let up: Vec<u64> = cluster.nodes().filter(|node| *node != old).collect();
+    for node in &up {
+        assert_eq!(cluster.read(*node, "orders"), ["1:1"], "at {node}");
+    }
+    let refused = Err(PublishError::IdNotReady);
+    assert_eq!(cluster.publish(next, "orders", Some("m")), refused);
+    // It is back, and the record is copied and served.
+    cluster.start(old);
+    cluster.seconds(1);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!((epoch.phase, epoch.locations.len()), (Phase::Recovered, 3));
+    let last = format!("{after}:1");
+    for node in cluster.nodes() {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2", &last], "at {node}");
+    }
+}
+
+#[test]
+fn a_member_that_never_said_what_it_holds_is_taken_to_hold_nothing() {
+    let mut cluster = Cluster::strict(6);
+    let members = cluster.copies("orders");
+    let [old, silent, _] = members;
+    for _ in 0..3 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    // All three records are on all three disks, and the registry knows of
+    // no sync on the one that dies.
+    cluster.crash(silent);
+    let epoch = cluster.recovered_epoch();
+    let at = epoch.replicas.iter().position(|m| m.node == NodeId(silent));
+    assert_eq!(epoch.durable[at.expect("a member")], Offset::ZERO);
+    // So a node in its place copies all of them, and not only what may
+    // have followed the last commit.
+    assert_eq!(epoch.repair_from(), Offset::ZERO);
+    let copied: Vec<(NodeId, u64, u64)> = epoch
+        .locations
+        .iter()
+        .filter(|copy| !members.contains(&copy.node.0))
+        .map(|copy| (copy.node, copy.range.first().get(), copy.range.last().get()))
+        .collect();
+    let [(spare, 1, 3)] = copied[..] else {
+        panic!("{copied:?}");
+    };
+    assert_eq!(epoch.locations.len(), 3);
+    for token in 1..=3 {
+        assert!(cluster.on_disk(spare.0, token).is_some(), "record {token}");
+    }
+}
+
+#[test]
+fn an_id_that_a_clean_end_kept_is_not_taken_for_a_window_from_there() {
+    let mut cluster = Cluster::strict(6);
+    let members = cluster.copies("orders");
+    let [old, others @ ..] = members;
+    // Everybody has the record on disk, and its sequencer never hears so.
+    cluster.submit(old, "orders", Some("m"));
+    cluster.hold_back(old, |_| false);
+    for other in others {
+        assert_eq!(cluster.hold_back(other, is_answer).len(), 1);
+    }
+    cluster.pass(1_000);
+    // Nobody can seal it for longer than a window.
+    for member in members {
+        cluster.core(member).store_mut().hold = true;
+    }
+    cluster.seconds(179);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Closing);
+    for member in members {
+        cluster.core(member).store_mut().hold = false;
+    }
+    let epoch = cluster.recovered_epoch();
+    let sealed = cluster.outcomes(|command| matches!(command, Command::SealClean { .. }));
+    assert_eq!(sealed.len(), 1);
+    let end = epoch
+        .decision
+        .as_ref()
+        .map(|d| (d.end.get(), d.losses.len()));
+    assert_eq!((epoch.committed_prefix.get(), end), (0, Some((1, 0))));
+    // The record is served from now on, so its ID counts from now on, and
+    // not from when it was written.
+    let next = cluster.sequencer("orders").expect("an epoch");
+    let refused = Err(PublishError::IdNotReady);
+    assert_eq!(cluster.publish(next, "orders", Some("m")), refused);
+    cluster.pass(119_999);
+    assert_eq!(cluster.publish(next, "orders", Some("m")), refused);
+    cluster.pass(1);
+    let acked = cluster.publish(next, "orders", Some("m"));
+    assert!(matches!(acked, Ok((_, 1, false))), "{acked:?}");
+    assert_eq!(cluster.read(2, "orders")[0], "1:1");
 }
