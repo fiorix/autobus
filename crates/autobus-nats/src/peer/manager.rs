@@ -466,7 +466,7 @@ impl PeerState {
             .cloned()
     }
 
-    pub(crate) fn links_up(&self) -> Vec<(NodeId, LinkClass, bool)> {
+    pub(crate) fn links_up(&self) -> Vec<(PeerId, LinkClass, bool)> {
         let links = self.links.lock().expect("peer links lock poisoned");
         links
             .outbound_index
@@ -476,7 +476,7 @@ impl PeerState {
             .filter(|reg| {
                 reg.announced && !reg.close_tx.is_closed() && reg.close_tx.borrow().is_none()
             })
-            .map(|reg| (reg.origin.peer.node, reg.origin.class, reg.origin.dialed))
+            .map(|reg| (reg.origin.peer, reg.origin.class, reg.origin.dialed))
             .collect()
     }
 

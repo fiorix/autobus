@@ -1432,20 +1432,53 @@ async fn torn_down(
         });
         let _ = done.send(());
     });
+    let tell = |alerts: Vec<Alert>| {
+        for alert in alerts {
+            notify(Notice::StateDiffers(alert));
+        }
+    };
     let ending = async {
         // The channel ends when the close has returned, or when its
         // thread died.
         while let Some(alerts) = said.recv().await {
-            for alert in alerts {
-                notify(Notice::StateDiffers(alert));
-            }
+            tell(alerts);
         }
         finished.await.is_ok()
     };
-    match wait {
-        Some(wait) => tokio::time::timeout(wait, ending).await.unwrap_or(false),
-        None => ending.await,
+    let Some(wait) = wait else {
+        return ending.await;
+    };
+    match tokio::time::timeout(wait, ending).await {
+        Ok(ended) => ended,
+        // The wait ran out. A batch may have been handed over at that
+        // very moment, after the last look at the channel: it is told
+        // all the same.
+        Err(_) => {
+            for alerts in left_behind(&mut said).await {
+                tell(alerts);
+            }
+            false
+        }
     }
+}
+
+// What was handed over and not taken yet when the wait is given up. From
+// here on nothing more is accepted, and nothing is waited for: a batch
+// that is still on its way stays behind.
+async fn left_behind(
+    said: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<Alert>>,
+) -> Vec<Vec<Alert>> {
+    said.close();
+    // Outside the budget a task is given: within it the channel may
+    // answer that nothing is there yet when something is.
+    tokio::task::unconstrained(std::future::poll_fn(|context| {
+        let mut batches = Vec::new();
+        while let std::task::Poll::Ready(Some(alerts)) = said.poll_recv(context) {
+            batches.push(alerts);
+        }
+        std::task::Poll::Ready(batches)
+    }))
+    .await
 }
 
 // Which clients were let go. Clients are admitted under a gain of
@@ -1770,19 +1803,36 @@ mod tests {
         assert!(torn_down(None, |_| {}, &|_| {}).await);
     }
 
-    #[tokio::test]
-    async fn what_a_close_has_to_tell_is_told_though_it_never_ends() {
+    // A state that differs from that of node `other`.
+    fn differs(other: u64) -> Alert {
         let digest = |sha256| autobus_core::wire::Digest {
             generation: autobus_core::id::GenerationId([1; 16]),
             through: autobus_core::id::Slot(7),
             schema: 1,
             sha256,
         };
-        let alert = Alert::DigestDiffers {
-            node: NodeId(2),
+        Alert::DigestDiffers {
+            node: NodeId(other),
             own: digest([1; 32]),
             theirs: digest([2; 32]),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_handed_over_when_the_wait_ran_out_is_not_left_behind() {
+        let (say, mut said) = tokio::sync::mpsc::unbounded_channel();
+        say.send(vec![differs(2)]).expect("open");
+        say.send(vec![differs(3)]).expect("open");
+        let left = left_behind(&mut said).await;
+        assert_eq!(left, [vec![differs(2)], vec![differs(3)]]);
+        // Nothing more is taken, and nothing is there twice.
+        assert!(say.send(vec![differs(4)]).is_err());
+        assert!(left_behind(&mut said).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_close_has_to_tell_is_told_though_it_never_ends() {
+        let alert = differs(2);
         let (release, held) = std::sync::mpsc::channel::<()>();
         let batch = vec![alert];
         // The registry has ended and handed over what it found. The

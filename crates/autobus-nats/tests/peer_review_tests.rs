@@ -1986,8 +1986,8 @@ async fn down_event_is_not_dropped_when_queue_stays_full_past_shutdown_timeout()
     let dialed_origin = n1_dialed.expect("n1 dialed");
     let accepted_origin = n1_accepted.expect("n1 accepted");
     let up_now = n1.peers.links_up();
-    assert!(up_now.contains(&(NodeId(2), LinkClass::Data, true)));
-    assert!(up_now.contains(&(NodeId(2), LinkClass::Data, false)));
+    assert!(up_now.contains(&(local2, LinkClass::Data, true)));
+    assert!(up_now.contains(&(local2, LinkClass::Data, false)));
 
     // Fill node 1's 2-slot Data queue without draining it.
     let m1 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 10 });
@@ -2013,7 +2013,7 @@ async fn down_event_is_not_dropped_when_queue_stays_full_past_shutdown_timeout()
         !n1.peers
             .links_up()
             .iter()
-            .any(|&(n, c, _)| n == NodeId(2) && c == LinkClass::Data)
+            .any(|&(p, c, _)| p.node == NodeId(2) && c == LinkClass::Data)
     );
 
     // Drain n1.rx.data and assert BOTH messages and BOTH Down events arrive.
