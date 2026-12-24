@@ -249,6 +249,150 @@ fn what_was_heard_before_a_cut_takes_no_report_back() {
     assert_eq!(post.applied_second(), [command]);
 }
 
+/// What node 1 of three voters reports of node 4, by when, over `rounds` of a
+/// second with silence counting after `timeout`, if whatever it proposes
+/// applies. The round of a second is told when the answer of the second voter
+/// arrives, the heartbeat of node 4 and its answer, if they do. In
+/// milliseconds.
+fn told_of_node_4(
+    timeout: u64,
+    rounds: u64,
+    comes: impl Fn(u64) -> [Option<u64>; 3],
+) -> Vec<(u64, Paths)> {
+    let mut post = Post::new(3, 4);
+    post.set(1_000, timeout);
+    post.dead.insert(3, BOTH);
+    let start = post.now;
+    let mut told = Vec::new();
+    // By arrival: the node that it is from, its round and the path.
+    let mut mail = BTreeSet::<(u64, u64, u64, Paths)>::new();
+    for second in 1..=rounds {
+        let due = second * 1_000;
+        let mut turns = mail.iter().map(|(at, ..)| *at).collect::<BTreeSet<u64>>();
+        turns.retain(|at| *at <= due);
+        turns.insert(due);
+        for at in turns {
+            post.now = start + Duration::from_millis(at);
+            post.observe();
+            let is_round = post.liveness.next_round(post.now).is_some();
+            if is_round {
+                let [voter, beat, answer] = comes(second);
+                mail.extend(voter.map(|late| (due + late, 2, second, Paths::PROBE)));
+                mail.insert((due, 2, second, Paths::HEARTBEAT));
+                mail.extend(beat.map(|late| (due + late, 4, second, Paths::HEARTBEAT)));
+                mail.extend(answer.map(|late| (due + late, 4, second, Paths::PROBE)));
+            }
+            while mail.first().is_some_and(|(then, ..)| *then <= at) {
+                let (_, node, round, path) = mail.pop_first().expect("there is one");
+                let health = post.health(node, round);
+                if path == Paths::HEARTBEAT {
+                    post.liveness.heartbeat(post.now, &health);
+                } else {
+                    post.liveness.answered(post.now, &health);
+                }
+            }
+            let (me, view) = (post.me(), post.rig.view());
+            for command in post.liveness.poll(post.now, me, &view) {
+                let (target, failed) = match &command {
+                    Command::Suspect { target, failed, .. } => (*target, *failed),
+                    Command::Unsuspect { target, .. } => (*target, Paths::NONE),
+                    other => panic!("{other:?}"),
+                };
+                if target.node == NodeId(4) {
+                    told.push((at, failed));
+                }
+                post.rig.by(ME, command).expect("applies");
+            }
+        }
+    }
+    told
+}
+
+#[test]
+fn a_path_that_returns_is_not_paired_with_one_that_was_heard_before_a_cut() {
+    // The probes are reported with round 23.
+    for back in 24..=30 {
+        // One late answer of the majority has the rounds before the cut come
+        // due during it. The last heartbeat is one of those.
+        let told = told_of_node_4(5_000, 80, |round| {
+            let voter = match round {
+                10 => Some(4_500),
+                11..=14 | 21..=60 => None,
+                _ => Some(0),
+            };
+            let beat = (round < 17).then_some(0);
+            let answer = (round < 10 || round >= back).then_some(0);
+            [voter, beat, answer]
+        });
+        let ups = told.iter().filter(|(_, failed)| *failed == Paths::NONE);
+        assert_eq!(ups.count(), 0, "back with {back}: {told:?}");
+        assert_eq!(told.first().map(|(_, failed)| *failed), Some(Paths::PROBE));
+        assert_eq!(
+            told.last().map(|(_, failed)| *failed),
+            Some(Paths::HEARTBEAT)
+        );
+    }
+}
+
+#[test]
+fn a_node_that_returns_is_cleared_however_late_the_majority_answers() {
+    for timeout in [3_000_u64, 3_500, 5_000] {
+        let spans = timeout.div_ceil(1_000);
+        for late in (0..timeout).step_by(250) {
+            for beat in [0, 500, 900] {
+                let told = told_of_node_4(timeout, 80, |round| {
+                    let speaks = !(20..50).contains(&round);
+                    [Some(late), speaks.then_some(beat), speaks.then_some(100)]
+                });
+                let what = format!("{timeout}, {late}, {beat}: {told:?}");
+                let (at, failed) = told.last().expect("reported");
+                assert_eq!(*failed, Paths::NONE, "{what}");
+                // The rounds in which it is heard have to count first.
+                assert!(
+                    (50_000..=50_000 + (spans + 2) * 1_000).contains(at),
+                    "{what}"
+                );
+                let ups = told.iter().filter(|(_, failed)| *failed == Paths::NONE);
+                assert_eq!(ups.count(), 1, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn heartbeats_that_come_all_at_once_hide_none_before_them() {
+    let told = told_of_node_4(5_000, 70, |round| {
+        // The ones from 47 to 54 get stuck.
+        let stuck = (47..55).contains(&round);
+        let beat = if stuck {
+            54_500 + round - round * 1_000
+        } else {
+            0
+        };
+        let answer = (!(20..50).contains(&round)).then_some(0);
+        [Some(4_750), Some(beat), answer]
+    });
+    // With round 50 the probes work again, and the heartbeat of round 46 is
+    // recent enough.
+    let ends = told.iter().map(|(_, failed)| *failed).collect::<Vec<_>>();
+    assert_eq!(ends, [Paths::PROBE, Paths::NONE], "{told:?}");
+    assert_eq!(told[1].0, 54_750);
+}
+
+#[test]
+fn an_answer_that_others_overtook_is_not_the_last() {
+    let told = told_of_node_4(5_000, 40, |round| {
+        let answer = match round {
+            19 => Some(4_500),
+            _ => (round <= 22).then_some(0),
+        };
+        [Some(0), Some(0), answer]
+    });
+    // Silence counts from round 22, and each round after as long as the
+    // slowest answer took.
+    assert_eq!(told, [(32_000, Paths::PROBE)]);
+}
+
 #[test]
 fn more_patience_takes_no_report_back() {
     let mut post = Post::new(3, 4);

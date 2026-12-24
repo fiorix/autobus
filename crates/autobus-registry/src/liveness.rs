@@ -15,13 +15,21 @@
 //!
 //! Nor does that take anything back. A path that was reported stays so until
 //! something came over it, and the report stands until something came over
-//! both since the last cut.
+//! both, during the same rounds that a majority answered with no cut between
+//! them. What came after the last of those rounds has to wait for the next
+//! ones to count: they may show that there was a cut, and that what came over
+//! the other path was before it.
 //!
 //! All times in here are of a clock that stops when a round is due and goes
 //! on once it leaves. A process that stands still hears nobody and lets no
 //! answer come too late.
 //!
-//! Below, `n` is how many intervals span the timeout, rounded up.
+//! Below, `n` is how many intervals span the timeout, rounded up. The bounds
+//! hold while the settings stay the same, and no command changes them. Before
+//! one may shorten the timeout, this has to drop the times that answers took
+//! until then, or cut them to the new timeout. They can be longer than all
+//! the rounds that are kept, and then a node that falls silent right after
+//! the change is never reported.
 //!
 //! # How long it takes to report a node that stopped
 //!
@@ -121,11 +129,13 @@ struct Watched {
     boot: Slot,
     /// From when on its silence counts. What came before that shows nothing.
     since: MonoTime,
-    /// The latest heartbeat and when it arrived.
-    heartbeat: Option<(u64, MonoTime)>,
-    /// When the last probe left that it answered. The answer proves nothing
-    /// about later.
-    probe: Option<MonoTime>,
+    /// The number of the latest heartbeat.
+    beat: Option<u64>,
+    /// When heartbeats arrived.
+    heartbeats: Heard,
+    /// When the probes left that it answered. An answer proves nothing about
+    /// later.
+    probes: Heard,
     /// When it answered and how long that took, only those that took longer
     /// than all that came after them.
     took: VecDeque<(MonoTime, Duration)>,
@@ -137,13 +147,48 @@ struct Watched {
     proposed: Option<(Paths, MonoTime)>,
 }
 
+/// When something came over a path, in order. Of what came between two rounds
+/// only the last is kept, and only as much as the rounds need that can still
+/// count.
+#[derive(Debug, Default)]
+struct Heard(VecDeque<MonoTime>);
+
+impl Heard {
+    /// Notes what came `at` a time. The last round left at `round`, and no
+    /// more than `most` are kept.
+    fn note(&mut self, at: MonoTime, round: MonoTime, most: usize) {
+        if at > round {
+            self.0.pop_back_if(|last| *last > round);
+        }
+        let place = self.0.partition_point(|other| *other < at);
+        if self.0.get(place) != Some(&at) {
+            self.0.insert(place, at);
+        }
+        while self.0.len() > most {
+            self.0.pop_front();
+        }
+    }
+
+    fn last(&self) -> Option<MonoTime> {
+        self.0.back().copied()
+    }
+
+    /// Whether anything came after `start` and no later than `end`.
+    fn is_between(&self, start: MonoTime, end: MonoTime) -> bool {
+        let until = self.0.partition_point(|at| *at <= end);
+        let last = until.checked_sub(1).map(|at| self.0[at]);
+        last > Some(start)
+    }
+}
+
 impl Watched {
     fn new(boot: Slot, now: MonoTime) -> Self {
         Self {
             boot,
             since: now,
-            heartbeat: None,
-            probe: None,
+            beat: None,
+            heartbeats: Heard::default(),
+            probes: Heard::default(),
             took: VecDeque::new(),
             applied: Slot(0),
             judged: None,
@@ -161,13 +206,14 @@ impl Watched {
         self.since = self.since.max(window.start);
         let is_silence = window.spans && self.since == window.start;
         let (mut failed, mut works) = (Paths::NONE, Paths::NONE);
-        for (path, last) in [
-            (Paths::HEARTBEAT, self.heartbeat.map(|(_, at)| at)),
-            (Paths::PROBE, self.probe),
+        for (path, heard) in [
+            (Paths::HEARTBEAT, &self.heartbeats),
+            (Paths::PROBE, &self.probes),
         ] {
-            if last > Some(self.since) {
+            let is_silent = is_silence && heard.last() <= Some(self.since);
+            if heard.is_between(self.since, window.end) {
                 works = works.union(path);
-            } else if is_silence || reported.contains(path) {
+            } else if is_silent || reported.contains(path) {
                 failed = failed.union(path);
             }
         }
@@ -175,7 +221,7 @@ impl Watched {
     }
 
     fn last_heard(&self) -> Option<MonoTime> {
-        self.heartbeat.map(|(_, at)| at).max(self.probe)
+        self.heartbeats.last().max(self.probes.last())
     }
 
     /// Notes an answer that `took` so long, and forgets those that came more
@@ -263,12 +309,12 @@ impl Liveness {
     /// Takes the heartbeat of another node.
     pub fn heartbeat(&mut self, now: MonoTime, health: &Health) {
         let now = self.clock(now);
+        let (round, most) = (self.last_round(), self.kept());
         if let Some(watched) = self.speaker(health.from)
-            && watched
-                .heartbeat
-                .is_none_or(|(round, _)| round < health.round)
+            && watched.beat.is_none_or(|beat| beat < health.round)
         {
-            watched.heartbeat = Some((health.round, now));
+            watched.beat = Some(health.round);
+            watched.heartbeats.note(now, round, most);
             watched.applied = watched.applied.max(health.applied);
         }
     }
@@ -284,10 +330,11 @@ impl Liveness {
             return;
         };
         let left = self.sent[at].left;
+        let (round, most) = (self.last_round(), self.kept());
         let Some(watched) = self.speaker(health.from) else {
             return;
         };
-        watched.probe = watched.probe.max(Some(left));
+        watched.probes.note(left, round, most);
         watched.applied = watched.applied.max(health.applied);
         watched.answers_after(now, now.saturating_since(left), timeout);
         if self.voters.contains(&health.from.node) {
@@ -309,6 +356,20 @@ impl Liveness {
     /// When `node` was last known to run, if it was heard at all.
     pub fn last_heard(&self, node: NodeId) -> Option<MonoTime> {
         Some(self.watched.get(&node)?.last_heard()? + self.stopped)
+    }
+
+    /// When the latest round left.
+    fn last_round(&self) -> MonoTime {
+        let last = self.sent.back().map(|round| round.left);
+        last.unwrap_or(MonoTime::ZERO)
+    }
+
+    /// How many times to keep of when something came over a path. A round
+    /// counts by the time that so many later ones have left as span the
+    /// timeout. Each of them can add one, and of those up to the round itself
+    /// only the last matters.
+    fn kept(&self) -> usize {
+        self.enough().saturating_add(1)
     }
 
     /// How many rounds in a row span the timeout.

@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use autobus_core::id::Paths;
@@ -797,6 +798,52 @@ fn a_cut_between_the_voters_brings_nobody_back() {
             assert!(took < 4 * SECOND, "{took:?}");
             network.pass(10 * SECOND);
             assert_well(&mut network);
+        }
+    }
+}
+
+#[test]
+fn a_probe_that_returns_during_a_cut_brings_nobody_back() {
+    // Consensus works all the time. Only the answers that show a majority
+    // are late once and then missing.
+    for crashes in [false, true] {
+        let mut network = healthy(2, 2);
+        let (tell, answered) = mpsc::channel();
+        network.lose_if(move |to, origin, message, _| {
+            let is_other = origin.peer.node == OTHER;
+            match message {
+                _ if to.0 > 3 || origin.peer.node.0 > 4 => false,
+                RegistryMessage::Heartbeat(health) => is_other && health.round >= 17,
+                RegistryMessage::ProbeSeen(health) if is_other => {
+                    let is_lost = (10..24).contains(&health.round);
+                    if health.round == 24 {
+                        let _ = tell.send(());
+                    }
+                    is_lost
+                }
+                RegistryMessage::ProbeSeen(health) => {
+                    (11..15).contains(&health.round) || (21..=80).contains(&health.round)
+                }
+                _ => false,
+            }
+        });
+        network.delay_by(|to, origin, message, _| {
+            let among_voters = to.0 <= 3 && origin.peer.node.0 <= 3;
+            let RegistryMessage::ProbeSeen(health) = message else {
+                return None;
+            };
+            (among_voters && health.round == 10).then_some(SECOND * 9 / 2)
+        });
+        until(&mut network, OTHER, false);
+        assert!(network.wait(LONG, |_| answered.try_iter().count() > 0));
+        if crashes {
+            // As soon as each voter has its answer.
+            network.pass(SECOND);
+            network.crash(OTHER);
+        }
+        for _ in 0..800 {
+            network.pass(SECOND / 10);
+            assert!(!network.view(FIRST).nodes[&OTHER].up, "{crashes}");
         }
     }
 }
