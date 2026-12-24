@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
-    Changed, ClusterView, Decision, EpochView, IdHold, Location, NodeView, RegistryView, ShardView,
-    Suspicion, TokenView, VoterChange, WriteCap,
+    Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, FenceReceipt, ForcedLoss,
+    IdHold, Location, MemberEvidence, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion,
+    TokenView, VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
 use crate::reports::Report;
-use crate::state::{Copies, EpochState, Node, Shard, State, Token};
+use crate::state::{Copies, EpochState, MemberState, Node, Shard, State, Token};
 
 /// The latest view and the epochs it was built from. An epoch that is still
 /// the same allocation has not changed, so its view is shared.
@@ -157,6 +158,7 @@ fn node_view(generation: GenerationId, node: &Node) -> NodeView {
         boot: node.boot_slot(),
         stopped: node.stopped,
         suspected_by: standing.map(suspicion).collect(),
+        banned: node.banned.iter().copied().collect(),
     }
 }
 
@@ -234,5 +236,49 @@ fn epoch_view(epoch: &EpochState) -> EpochView {
         stopped: epoch.stop.is_some(),
         recovered: epoch.recovered,
         locations: locations(&epoch.locations),
+        evidence: Arc::new(epoch_evidence(epoch)),
+    }
+}
+
+fn epoch_evidence(epoch: &EpochState) -> EpochEvidence {
+    let member = |member: &MemberState| MemberEvidence {
+        fence: member.fence.map(|fence| FenceReceipt {
+            key: epoch.key,
+            member: member.replica,
+            answered_by: fence.answered_by,
+            applied: fence.applied,
+        }),
+        tail: member.tail.clone(),
+    };
+    // There are receipts only for a decision.
+    let decided_at = epoch.decision.iter().map(|decision| decision.decided_at);
+    let receipts = decided_at.flat_map(|decided_at| {
+        epoch.receipts.iter().map(move |receipt| RepairReceipt {
+            key: epoch.key,
+            decided_at,
+            holder: receipt.holder,
+            ranges: receipt.ranges.clone(),
+        })
+    });
+    let forced = epoch.forced.iter().map(|forced| ForcedLoss {
+        slot: forced.slot,
+        by: forced.by,
+        range: forced.range,
+        gone: forced.gone.clone(),
+        reason: forced.reason.clone(),
+    });
+    EpochEvidence {
+        members: epoch.members.iter().map(member).collect(),
+        reported_bytes: epoch.reported_bytes,
+        stop: epoch.stop.clone(),
+        final_commit: epoch.final_commit,
+        receipts: receipts.collect(),
+        forced: forced.collect(),
+        abandoned: epoch.abandoned.as_ref().map(|abandoned| Abandoned {
+            slot: abandoned.slot,
+            by: abandoned.by,
+            banned: abandoned.banned.clone(),
+            reason: abandoned.reason.clone(),
+        }),
     }
 }

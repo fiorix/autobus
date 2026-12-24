@@ -1,5 +1,5 @@
 //! Deterministic apply: the way of a superseded epoch from closing to
-//! recovered, and explicit loss.
+//! recovered, and what an operator declares lost or gives up.
 //!
 //! The end, the loss and the repair range are derived here from recorded
 //! and supplied evidence. Evidence is merged into a copy of the epoch,
@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
+use autobus_core::id::{ClientKey, EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
     Applied, Command, CommitReport, DurableReport, FenceReceipt, Outcome, Phase, Rejected,
@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, MAX_REASON};
 use crate::state::{
-    AdminResult, Copies, DecisionState, EpochState, Fence, Forced, MAX_ADMIN_RESULTS, MemberState,
-    Receipt, State,
+    Abandonment, AdminResult, Copies, DecisionState, EpochState, Fence, Forced, MAX_ADMIN_RESULTS,
+    MemberState, Receipt, State,
 };
 
 /// Where an epoch sits in the state.
@@ -34,6 +34,17 @@ pub(crate) struct Place {
 struct End {
     offset: Offset,
     losses: Vec<LossRange>,
+}
+
+impl End {
+    /// The end at `offset` of an epoch that can have held more.
+    fn unknown_after(offset: Offset) -> Self {
+        let lost = offset.next().and_then(LossRange::unknown_tail);
+        Self {
+            offset,
+            losses: lost.into_iter().collect(),
+        }
+    }
 }
 
 impl State {
@@ -128,6 +139,7 @@ impl State {
         if epoch.member(member.node).map(|m| m.replica) != Some(member) {
             return Err(Rejected::NotMember { node: member.node });
         }
+        self.require_unbanned(by)?;
         // A restart keeps the store, so any boot from the assigned one
         // through the current one can have synced the fence.
         let same_store = by.generation == member.generation
@@ -177,7 +189,7 @@ impl State {
     ) -> Outcome {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
         self.merge_answers(&mut epoch, slot, answers)?;
-        epoch.merge_commits(commits)?;
+        self.merge_progress(&mut epoch, commits, &[])?;
         // Recovery in one step skips the repair that would verify the
         // copies, so an earlier answer cannot stand in for a current one.
         let clean: BTreeSet<NodeId> = answers
@@ -211,8 +223,7 @@ impl State {
     ) -> Outcome {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
         self.merge_answers(&mut epoch, slot, answers)?;
-        epoch.merge_durable(durable)?;
-        epoch.merge_commits(commits)?;
+        self.merge_progress(&mut epoch, commits, durable)?;
         let end = epoch.find_end(&BTreeSet::new())?;
         let applied = Applied::Decided {
             decided_at: slot,
@@ -234,8 +245,7 @@ impl State {
     ) -> Outcome {
         let phases = [Phase::Closing, Phase::Fenced, Phase::Decided];
         let (at, mut epoch) = self.draft(key, &phases)?;
-        epoch.merge_durable(durable)?;
-        epoch.merge_commits(commits)?;
+        self.merge_progress(&mut epoch, commits, durable)?;
         epoch.cap_progress();
         let applied = Applied::AdvanceProven {
             committed_prefix: epoch.committed,
@@ -274,6 +284,7 @@ impl State {
                 committed,
             } => {
                 epoch.require_sequencer(*key, *sequencer)?;
+                self.require_unbanned(*sequencer)?;
                 // The commit is final, so there is only one. It counts even
                 // if the stop was proven in another way before.
                 match epoch.final_commit {
@@ -420,17 +431,9 @@ impl State {
             return Err(Rejected::Invalid);
         };
         self.require_admin(by)?;
-        let digest: [u8; 32] = Sha256::digest(canonical(command).to_bytes()).into();
-        let earlier = self
-            .admin_results
-            .iter()
-            .find(|r| (r.by, r.request_id) == (*by, *request_id));
-        if let Some(earlier) = earlier {
-            return if earlier.command == digest {
-                Ok(earlier.applied.clone())
-            } else {
-                Err(Rejected::NonceConflict)
-            };
+        let request = Request::new(*by, *request_id, command);
+        if let Some(outcome) = self.earlier_result(&request) {
+            return outcome;
         }
         if !accept_loss {
             return Err(Rejected::Invalid);
@@ -497,17 +500,141 @@ impl State {
             self.shards[at.shard].owe_id_hold(epoch.dedup_window_ms);
         }
         self.transition(at, epoch, phase, slot, changes);
+        self.keep_result(request, applied.clone());
+        Ok(applied)
+    }
 
+    /// Gives up an epoch that nobody can close any more, with every record
+    /// in it. Its incarnations are banned: they could still accept writes,
+    /// and no fence says that they do not.
+    pub(crate) fn abandon_epoch(
+        &mut self,
+        slot: Slot,
+        command: &Command,
+        changes: &mut Changes,
+    ) -> Outcome {
+        let Command::AbandonEpoch {
+            request_id,
+            by,
+            key,
+            sequencer,
+            members,
+            waive_order,
+            accept_loss,
+            reason,
+        } = command
+        else {
+            return Err(Rejected::Invalid);
+        };
+        self.require_admin(by)?;
+        let request = Request::new(*by, *request_id, command);
+        if let Some(outcome) = self.earlier_result(&request) {
+            return outcome;
+        }
+        if !waive_order || !accept_loss {
+            return Err(Rejected::Invalid);
+        }
+        require_reason(reason)?;
+        // With the fence of a single member no write of the epoch can
+        // succeed any more, and an end can be found or forced.
+        let (at, mut epoch) = self.draft(*key, &[Phase::Closing])?;
+        epoch.require_sequencer(*key, *sequencer)?;
+        epoch.require_members(members)?;
+
+        let banned: BTreeSet<Incarnation> = epoch.incarnations().collect();
+        let banned: Vec<Incarnation> = banned.into_iter().collect();
+        let nobody_left = epoch.nodes().collect();
+        epoch.decide(slot, End::unknown_after(Offset::ZERO), &nobody_left);
+        epoch.stop.get_or_insert_with(|| StopEvidence::Operator {
+            key: *by,
+            reason: reason.clone(),
+        });
+        epoch.abandoned = Some(Abandonment {
+            slot,
+            by: *by,
+            banned: banned.clone(),
+            reason: reason.clone(),
+        });
+        // The ban comes first. It can close the next epoch of the shard as
+        // well, and then the wait for message IDs has to begin after that.
+        self.ban(slot, &banned, changes);
+        self.shards[at.shard].owe_id_hold(epoch.dedup_window_ms);
+        self.transition(at, epoch, Phase::Recovered, slot, changes);
+        let applied = Applied::AbandonEpoch { banned };
+        self.keep_result(request, applied.clone());
+        Ok(applied)
+    }
+
+    /// Bans `incarnations`. One that is the current boot of its node is down
+    /// from now on.
+    fn ban(&mut self, slot: Slot, incarnations: &[Incarnation], changes: &mut Changes) {
+        for incarnation in incarnations {
+            if let Some(node) = self.nodes.get_mut(&incarnation.node) {
+                node.banned.insert(*incarnation);
+                changes.nodes.insert(incarnation.node);
+            }
+        }
+        let nodes: Vec<NodeId> = incarnations.iter().map(|i| i.node).collect();
+        self.count_reports(slot, &nodes, changes);
+    }
+
+    /// What the same request of an admin was answered before, or that it was
+    /// another one under the same identifier.
+    fn earlier_result(&self, request: &Request) -> Option<Outcome> {
+        let name = (request.by, request.id);
+        let mut results = self.admin_results.iter();
+        let earlier = results.find(|result| (result.by, result.request_id) == name)?;
+        Some(if earlier.command == request.command {
+            Ok(earlier.applied.clone())
+        } else {
+            Err(Rejected::NonceConflict)
+        })
+    }
+
+    fn keep_result(&mut self, request: Request, applied: Applied) {
         if self.admin_results.len() >= MAX_ADMIN_RESULTS {
             self.admin_results.remove(0);
         }
         self.admin_results.push(AdminResult {
-            by: *by,
-            request_id: *request_id,
-            command: digest,
-            applied: applied.clone(),
+            by: request.by,
+            request_id: request.id,
+            command: request.command,
+            applied,
         });
-        Ok(applied)
+    }
+
+    /// Merges what a sequencer and members said of their progress.
+    fn merge_progress(
+        &self,
+        epoch: &mut EpochState,
+        commits: &[CommitReport],
+        durable: &[DurableReport],
+    ) -> Result<(), Rejected> {
+        let sequencers = commits.iter().map(|report| report.sequencer);
+        let members = durable.iter().map(|report| report.member.replica);
+        if sequencers.chain(members).any(|by| self.is_banned(by)) {
+            return Err(Rejected::NotPermitted);
+        }
+        epoch.merge_durable(durable)?;
+        epoch.merge_commits(commits)
+    }
+}
+
+/// A request of an admin, by what tells its repeats from another one.
+struct Request {
+    by: ClientKey,
+    id: [u8; 16],
+    /// SHA-256 of the canonical command.
+    command: [u8; 32],
+}
+
+impl Request {
+    fn new(by: ClientKey, id: [u8; 16], command: &Command) -> Self {
+        Self {
+            by,
+            id,
+            command: Sha256::digest(canonical(command).to_bytes()).into(),
+        }
     }
 }
 
@@ -590,6 +717,28 @@ impl EpochState {
         Ok(())
     }
 
+    /// Requires `named` to be all the members, whatever their order.
+    fn require_members(&self, named: &[Incarnation]) -> Result<(), Rejected> {
+        let mut named = named.to_vec();
+        named.sort_unstable();
+        if has_duplicates(named.iter().map(|member| member.node)) {
+            return Err(Rejected::Invalid);
+        }
+        let known = |named: &Incarnation| self.members.iter().any(|m| m.replica == *named);
+        if let Some(stranger) = named.iter().find(|named| !known(named)) {
+            return Err(Rejected::NotMember {
+                node: stranger.node,
+            });
+        }
+        let is_named = |node: &NodeId| named.iter().any(|member| member.node == *node);
+        let missing: Vec<NodeId> = self.nodes().filter(|node| !is_named(node)).collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Rejected::IncompleteEvidence { missing })
+        }
+    }
+
     /// Rules on a commit proven above a clean tail. The sequencer committed
     /// only what every member had accepted, and a clean tail holds all of
     /// that, so one of the two statements is false. Capping the commit at
@@ -654,11 +803,7 @@ impl EpochState {
             .map(|tail| tail.tail)
             .max()
             .unwrap_or(Offset::ZERO);
-        let lost = offset.next().and_then(LossRange::unknown_tail);
-        Ok(End {
-            offset,
-            losses: lost.into_iter().collect(),
-        })
+        Ok(End::unknown_after(offset))
     }
 
     /// Fixes the end. Returns the stretches that need verified copies.
@@ -865,13 +1010,17 @@ fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
 /// same request however its lists were collected.
 fn canonical(command: &Command) -> Command {
     let mut command = command.clone();
-    if let Command::ForceEnd { gone, answers, .. } = &mut command {
-        gone.sort_unstable();
-        for tail in answers.iter_mut().filter_map(|a| a.tail.as_mut()) {
-            tail.beyond.sort_unstable();
-            tail.unavailable.sort_unstable();
+    match &mut command {
+        Command::ForceEnd { gone, answers, .. } => {
+            gone.sort_unstable();
+            for tail in answers.iter_mut().filter_map(|a| a.tail.as_mut()) {
+                tail.beyond.sort_unstable();
+                tail.unavailable.sort_unstable();
+            }
+            answers.sort_by_cached_key(Encode::to_bytes);
         }
-        answers.sort_by_cached_key(Encode::to_bytes);
+        Command::AbandonEpoch { members, .. } => members.sort_unstable(),
+        _ => {}
     }
     command
 }
