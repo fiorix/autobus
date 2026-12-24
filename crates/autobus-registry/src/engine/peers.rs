@@ -68,7 +68,7 @@ impl<F: Files> Engine<F> {
                 RegistryMessage::Heartbeat(_)
                 | RegistryMessage::HeartbeatSeen(_)
                 | RegistryMessage::Probe(_)
-                | RegistryMessage::ProbeSeen(_) => self.hear(origin, &message, events)?,
+                | RegistryMessage::ProbeSeen(_) => self.hear(origin, &message),
                 RegistryMessage::Consensus(_) => {}
             }
         }
@@ -209,42 +209,59 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    /// The change of the voters that this voter has to put to consensus, if
-    /// there is one. It waits until every new one is up, was heard here and
+    /// The recorded change of the voters, if this voter could put it to
+    /// consensus now. It waits until every new one is up, was heard here and
     /// has caught up: without them it could not be undone.
-    pub(super) fn new_voters(&self) -> Option<VoterChange> {
+    fn ready_change(&self) -> Option<VoterChange> {
         let view = self.registry.view()?;
         let change = view.cluster.change.as_ref()?;
-        let leads = self.leads_from().is_some_and(|at| at <= self.now);
         let is_open = change.effective.is_none() && self.impossible != Some(change.requested);
         // Consensus takes a change for one of the voters that it knows by
         // then, so one that only an old state shows as open could undo what
         // came after it.
-        if !leads || !is_open || self.driving.is_some() || !self.is_level() {
+        if !is_open || self.driving.is_some() || !self.replica.is_member() || !self.is_level() {
             return None;
         }
         let liveness = &self.contact.liveness;
+        let next = self.registry.next_slot();
         let is_ready = |voter: &ReplicaId| {
             view.cluster.voters.contains(voter)
                 || view.nodes.iter().any(|(id, node)| {
                     node.replica == *voter
                         && node.up
-                        && liveness.has_caught_up(self.now, *id, change.requested)
+                        && liveness.has_caught_up(self.now, *id, change.requested, next)
                 })
         };
         let ready = change.voters.iter().all(is_ready);
         ready.then(|| change.clone())
     }
 
-    /// Puts the recorded change of the voters to consensus. If something
-    /// else is decided first, it is dropped there and comes again.
+    /// When this voter puts the change to consensus that waits, if it could.
+    /// The leader does so at once. But it may be the one that cannot reach a
+    /// new voter, so the others follow, one after the other. If two of them
+    /// do, consensus ignores the second.
+    pub(super) fn drives_from(&self) -> Option<MonoTime> {
+        let change = self.ready_change()?;
+        let since = self.ready.filter(|(of, _)| *of == change.requested);
+        let since = since.map_or(self.now, |(_, since)| since);
+        let rank = u32::try_from(self.voters_before()?.len()).unwrap_or(u32::MAX);
+        let turn = since + self.patience().saturating_mul(rank);
+        Some(turn.min(self.leads_from()?).max(self.drive_from))
+    }
+
+    /// Puts the recorded change of the voters to consensus when it is time.
+    /// If something else is decided first, it is dropped there and comes
+    /// again.
     pub(super) fn drive_change(&mut self) {
-        if self.drive_from > self.now {
-            return;
-        }
-        let Some(change) = self.new_voters() else {
+        let Some(change) = self.ready_change() else {
             return;
         };
+        if self.ready.is_none_or(|(of, _)| of != change.requested) {
+            self.ready = Some((change.requested, self.now));
+        }
+        if self.drives_from().is_none_or(|at| at > self.now) {
+            return;
+        }
         let voters: Vec<_> = change.voters.iter().copied().map(member).collect();
         let order = voters.clone();
         match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
@@ -419,14 +436,27 @@ impl<F: Files> Engine<F> {
     }
 
     /// From when on this voter leads if none of those before it says
-    /// anything until then. `None` if it is no voter. One that is not up
-    /// comes after all that are: most voters cannot reach it, so whatever it
-    /// led would wait.
+    /// anything until then. `None` if it is no voter.
     pub(super) fn leads_from(&self) -> Option<MonoTime> {
+        let patience = self.patience();
+        // A voter that does not lead has little to say in consensus.
+        let heard = |voter: quepaxa::MemberView| {
+            let node = self.node_of(voter.id);
+            let health = node.and_then(|node| self.contact.liveness.last_heard(node));
+            voter.last_heard.map(mono_time).max(health)
+        };
+        let before = self.voters_before()?.into_iter();
+        let silent = before.map(|voter| heard(voter).unwrap_or(MonoTime::ZERO) + patience);
+        Some(silent.max().unwrap_or(MonoTime::ZERO))
+    }
+
+    /// The voters that lead rather than this one. One that is not up comes
+    /// after all that are: most voters cannot reach it, so whatever it led
+    /// would wait. `None` if this node is no voter.
+    fn voters_before(&self) -> Option<Vec<quepaxa::MemberView>> {
         if !self.replica.is_member() {
             return None;
         }
-        let patience = self.patience();
         let view = self.registry.view()?;
         let is_down = |id| {
             let mut nodes = view.nodes.values();
@@ -435,12 +465,9 @@ impl<F: Files> Engine<F> {
         let members = self.replica.members();
         let own = members.iter().position(|m| m.id == self.replica.id());
         let own = (is_down(self.replica.id()), own);
-        let ranked = members.iter().enumerate();
-        let before = ranked
-            .filter(|(at, m)| (is_down(m.id), Some(*at)) < own)
-            .map(|(_, member)| member);
-        let silent = before.map(|m| m.last_heard.map_or(MonoTime::ZERO, mono_time) + patience);
-        Some(silent.max().unwrap_or(MonoTime::ZERO))
+        let ranked = members.into_iter().enumerate();
+        let before = ranked.filter(|(at, m)| (is_down(m.id), Some(*at)) < own);
+        Some(before.map(|(_, member)| member).collect())
     }
 
     /// How long another node may be silent before it counts as gone.

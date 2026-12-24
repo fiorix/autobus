@@ -5,7 +5,7 @@
 //! answers probes. Either can fail alone. A voter reports the ones that
 //! have been silent for too long, and the registry counts the reports.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, Slot};
@@ -35,14 +35,27 @@ pub(crate) struct Liveness {
     /// Numbers what this process sent. A round goes to all nodes at once.
     round: u64,
     round_from: MonoTime,
-    /// The rounds that can still be answered and when they left.
-    sent: VecDeque<(u64, MonoTime)>,
-    /// When this voter last asked something that a majority answered.
+    /// The rounds that can still be answered.
+    sent: VecDeque<Round>,
+    /// The effective voters.
+    voters: BTreeSet<NodeId>,
+    /// When a majority of them last answered this one.
+    answered: Option<MonoTime>,
+    /// When the latest round left that a majority answered.
     proof: Option<MonoTime>,
-    polled: MonoTime,
+    /// The proof by which it judged the others last.
+    judged: Option<MonoTime>,
     /// The other nodes that run, if this one votes.
     watched: BTreeMap<NodeId, Watched>,
     next_seq: u64,
+}
+
+#[derive(Debug)]
+struct Round {
+    number: u64,
+    left: MonoTime,
+    /// The other voters that answered it.
+    voters: BTreeSet<NodeId>,
 }
 
 #[derive(Debug)]
@@ -55,10 +68,8 @@ struct Watched {
     /// When the last probe left that it answered. The answer proves nothing
     /// about later.
     probe: Option<MonoTime>,
-    /// What it had applied when it last spoke, and how far behind this node
-    /// that was.
+    /// The latest slot that it said to have applied.
     applied: Slot,
-    behind: u64,
     /// The report that was proposed last, and when.
     proposed: Option<(Paths, MonoTime)>,
 }
@@ -71,32 +82,26 @@ impl Watched {
             heartbeat: None,
             probe: None,
             applied: Slot(0),
-            behind: u64::MAX,
             proposed: None,
         }
     }
 
-    /// The paths that failed and the ones that work. One that was silent
-    /// all along, but not for long enough yet, does neither.
-    fn judge(&self, now: MonoTime, timeout: Duration) -> (Paths, Paths) {
+    /// The paths that had failed `at` a time and the ones that worked. One
+    /// that was silent all along, but not for long enough yet, does neither.
+    fn judge(&self, at: MonoTime, timeout: Duration) -> (Paths, Paths) {
         let (mut failed, mut works) = (Paths::NONE, Paths::NONE);
         for (path, last) in [
             (Paths::HEARTBEAT, self.heartbeat.map(|(_, at)| at)),
             (Paths::PROBE, self.probe),
         ] {
-            let last = last.filter(|at| *at >= self.since);
-            if last.unwrap_or(self.since) + timeout <= now {
+            let last = last.filter(|last| *last >= self.since);
+            if last.unwrap_or(self.since) + timeout <= at {
                 failed = failed.union(path);
             } else if last.is_some() {
                 works = works.union(path);
             }
         }
         (failed, works)
-    }
-
-    fn spoke(&mut self, health: &Health, next: Slot) {
-        self.applied = health.applied;
-        self.behind = next.0.saturating_sub(health.applied.0.saturating_add(1));
     }
 }
 
@@ -114,6 +119,8 @@ impl Liveness {
         self.timeout = Duration::from_millis(settings.node_timeout_ms);
         self.has_company = me.is_some() && view.nodes.len() > 1;
         let mut known = std::mem::take(&mut self.watched);
+        let all = view.nodes.keys().copied();
+        self.voters = all.filter(|id| votes(view, *id)).collect();
         let Some(me) = me.filter(|me| votes(view, me.node)) else {
             return;
         };
@@ -140,8 +147,16 @@ impl Liveness {
         }
         self.round += 1;
         self.round_from = now + self.interval;
-        self.sent.retain(|(_, at)| *at + self.timeout > now);
-        self.sent.push_back((self.round, now));
+        self.sent.retain(|round| round.left + self.timeout > now);
+        self.sent.push_back(Round {
+            number: self.round,
+            left: now,
+            voters: BTreeSet::new(),
+        });
+        // The only voter needs nobody's answer.
+        if self.voters.len() == 1 {
+            self.proved(now, now);
+        }
         Some(self.round)
     }
 
@@ -150,30 +165,38 @@ impl Liveness {
         self.watched.keys().copied()
     }
 
-    /// Takes the heartbeat of another node. `next` is the slot that this one
-    /// applies next.
-    pub fn heartbeat(&mut self, now: MonoTime, health: &Health, next: Slot) {
+    /// Takes the heartbeat of another node.
+    pub fn heartbeat(&mut self, now: MonoTime, health: &Health) {
         if let Some(watched) = self.speaker(health.from)
             && watched
                 .heartbeat
                 .is_none_or(|(round, _)| round < health.round)
         {
             watched.heartbeat = Some((health.round, now));
-            watched.spoke(health, next);
+            watched.applied = watched.applied.max(health.applied);
         }
     }
 
     /// Takes the answer to a probe. It counts for the time when the probe
     /// left, so one that took too long shows nothing.
-    pub fn answered(&mut self, health: &Health, next: Slot) {
+    pub fn answered(&mut self, now: MonoTime, health: &Health) {
         let mut sent = self.sent.iter();
-        let left = sent.find(|(round, _)| *round == health.round);
-        if let Some((_, left)) = left.copied()
-            && let Some(watched) = self.speaker(health.from)
-            && watched.probe < Some(left)
-        {
-            watched.probe = Some(left);
-            watched.spoke(health, next);
+        let round = sent.position(|round| round.number == health.round);
+        let Some((at, left)) = round.map(|at| (at, self.sent[at].left)) else {
+            return;
+        };
+        let Some(watched) = self.speaker(health.from) else {
+            return;
+        };
+        watched.probe = watched.probe.max(Some(left));
+        watched.applied = watched.applied.max(health.applied);
+        if self.voters.contains(&health.from.node) {
+            let voters = &mut self.sent[at].voters;
+            voters.insert(health.from.node);
+            // This one makes one more.
+            if 2 * (voters.len() + 1) > self.voters.len() {
+                self.proved(now, left);
+            }
         }
     }
 
@@ -182,39 +205,44 @@ impl Liveness {
         watched.filter(|watched| watched.boot == from.boot_slot)
     }
 
-    /// Notes that a majority answered what this voter asked at `asked`.
-    pub fn proved(&mut self, now: MonoTime, asked: MonoTime) {
-        // While this voter was cut off itself, everybody was silent.
-        if !self.is_connected(now) {
-            self.start_over(now);
-        }
-        self.proof = self.proof.max(Some(asked));
+    /// When `node` was last known to run, if it was heard at all.
+    pub fn last_heard(&self, node: NodeId) -> Option<MonoTime> {
+        let watched = self.watched.get(&node)?;
+        watched.heartbeat.map(|(_, at)| at).max(watched.probe)
     }
 
-    fn is_connected(&self, now: MonoTime) -> bool {
-        self.proof.is_some_and(|at| at + self.timeout > now)
-    }
-
-    fn start_over(&mut self, now: MonoTime) {
-        for watched in self.watched.values_mut() {
-            watched.since = now;
+    /// Notes that a majority answered the round that `left` at a time,
+    /// however long that took.
+    fn proved(&mut self, now: MonoTime, left: MonoTime) {
+        // One round without answers is nothing. If they stay away for
+        // longer, this voter was cut off or stood still, and heard nobody for
+        // that alone. When the rounds left does not show it: one that left
+        // meanwhile can still be answered in the end.
+        let gap = self.timeout.saturating_sub(2 * self.interval);
+        let gap = gap.max(2 * self.interval);
+        if self.answered.is_none_or(|last| last + gap < now) {
+            for watched in self.watched.values_mut() {
+                watched.since = now;
+            }
         }
+        self.answered = Some(now);
+        self.proof = self.proof.max(Some(left));
     }
 
     /// The reports that `me` has to propose, given what `view` says that it
     /// has reported. One that does not get through comes again.
+    ///
+    /// It looks at the others once for each proof, and as of the time of
+    /// that. How long the proof was on its way does not matter then, and a
+    /// voter that is cut off reports nobody.
     pub fn poll(&mut self, now: MonoTime, me: Incarnation, view: &RegistryView) -> Vec<Command> {
-        // Whatever this process slept through can still be on its way.
-        if self.polled + 2 * self.interval < now {
-            self.start_over(now);
-        }
-        self.polled = now;
-        if !self.is_connected(now) {
+        let Some(proof) = self.proof.filter(|_| self.proof != self.judged) else {
             return Vec::new();
-        }
+        };
+        self.judged = Some(proof);
         let mut commands = Vec::new();
         for (id, watched) in &mut self.watched {
-            let failed = match watched.judge(now, self.timeout) {
+            let failed = match watched.judge(proof, self.timeout) {
                 (Paths::NONE, TESTED) => Paths::NONE,
                 (Paths::NONE, _) => continue,
                 (failed, _) => failed,
@@ -250,12 +278,14 @@ impl Liveness {
         commands
     }
 
-    /// Whether `node` was heard lately, had applied `through` by then, and
-    /// was no further behind than new voters may be when they are decided.
-    pub fn has_caught_up(&self, now: MonoTime, node: NodeId, through: Slot) -> bool {
+    /// Whether `node` was heard lately, and said to have applied `through`
+    /// and to be no further behind `next`, the slot that this node applies
+    /// next, than new voters may be when they are decided.
+    pub fn has_caught_up(&self, now: MonoTime, node: NodeId, through: Slot, next: Slot) -> bool {
         self.watched.get(&node).is_some_and(|watched| {
             let (_, works) = watched.judge(now, self.timeout);
-            works != Paths::NONE && watched.applied >= through && watched.behind < LEAD_TIME
+            let is_near = next.0 <= watched.applied.0.saturating_add(LEAD_TIME);
+            works != Paths::NONE && watched.applied >= through && is_near
         })
     }
 }

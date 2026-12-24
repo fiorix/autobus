@@ -12,11 +12,15 @@ use autobus_core::registry::{
 };
 use autobus_core::wire::{Digest, Health, RegistryMessage};
 
-use super::{Barrier, Engine, Submission};
+use super::{Engine, Submission};
 use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
 use crate::state::SCHEMA_VERSION;
+
+/// How many nodes are reported in one proposal. That is far below what a slot
+/// takes.
+const MAX_REPORTS: usize = 1_000;
 
 /// The part of an engine that deals with how the nodes are.
 #[derive(Default)]
@@ -56,27 +60,20 @@ impl<F: Files> Engine<F> {
 
     /// Takes what another node says of itself. Answers wait for the end of
     /// the turn, because what they tell has to be durable.
-    pub(super) fn hear(
-        &mut self,
-        origin: Origin,
-        message: &RegistryMessage,
-        events: &mut Vec<RegistryEvent>,
-    ) -> Result<(), HaltReason> {
+    pub(super) fn hear(&mut self, origin: Origin, message: &RegistryMessage) {
         let (RegistryMessage::Heartbeat(health)
         | RegistryMessage::HeartbeatSeen(health)
         | RegistryMessage::Probe(health)
         | RegistryMessage::ProbeSeen(health)) = message
         else {
-            return Ok(());
+            return;
         };
-        let view = self.registry.view();
-        let generation = view.as_ref().and_then(|view| view.active_generation());
+        let generation = self.registry.view().and_then(|v| v.active_generation());
         let speaker = generation.and_then(|generation| origin.peer.incarnation(generation));
         // Only the link proves who speaks.
-        let Some(view) = view.filter(|_| speaker == Some(health.from)) else {
-            return Ok(());
-        };
-        let (now, next) = (self.now, self.registry.next_slot());
+        if speaker != Some(health.from) {
+            return;
+        }
         let Contact { liveness, owed, .. } = &mut self.contact;
         let answer = |kind| Owed {
             origin,
@@ -85,24 +82,35 @@ impl<F: Files> Engine<F> {
         };
         match message {
             RegistryMessage::Heartbeat(_) => {
-                liveness.heartbeat(now, health, next);
+                liveness.heartbeat(self.now, health);
                 owed.push(answer(RegistryMessage::HeartbeatSeen));
             }
             RegistryMessage::Probe(_) => owed.push(answer(RegistryMessage::ProbeSeen)),
-            RegistryMessage::ProbeSeen(_) => liveness.answered(health, next),
+            RegistryMessage::ProbeSeen(_) => liveness.answered(self.now, health),
             _ => {}
         }
-        let node = health.from.node;
+        self.contact.digests.report(health.from, &health.digests);
+    }
+
+    /// Tells of every node that got to another state, and stops if it has to
+    /// be this one that is wrong. Either side of a comparison can come last:
+    /// what another node says, or the slot, voters and boots here.
+    pub(super) fn compare_digests(
+        &mut self,
+        events: &mut Vec<RegistryEvent>,
+    ) -> Result<(), HaltReason> {
+        let Some(view) = self.registry.view() else {
+            return Ok(());
+        };
         let own: Vec<_> = self.own_digests().collect();
-        let digests = &mut self.contact.digests;
-        digests.report(node, &health.digests);
-        let pairs = digests.news(&own, node).into_iter();
-        events.extend(pairs.map(|(own, theirs)| RegistryEvent::DigestDiffers {
-            node,
-            own,
-            theirs,
-        }));
-        if digests.is_outvoted(&own, &voters(&view)) {
+        let Some(comparison) = self.contact.digests.compare(&own, &view) else {
+            return Ok(());
+        };
+        let news = comparison.news.into_iter();
+        events.extend(
+            news.map(|(node, (own, theirs))| RegistryEvent::DigestDiffers { node, own, theirs }),
+        );
+        if comparison.is_outvoted {
             return Err(HaltReason::DigestMismatch);
         }
         Ok(())
@@ -127,22 +135,9 @@ impl<F: Files> Engine<F> {
             return;
         };
         self.contact.round = self.contact.liveness.next_round(self.now);
-        if !self.replica.is_member() {
-            return;
-        }
-        if self.contact.round.is_some()
-            && let Ok(barrier) = self.call(|replica, now| replica.read_barrier(now))
-        {
-            let own = Barrier {
-                request: None,
-                started: self.now,
-                until: self.now + self.patience(),
-            };
-            self.barriers.insert(barrier, own);
-        }
         let commands = self.contact.liveness.poll(self.now, me, &view);
-        if !commands.is_empty() {
-            self.report(me, &view, commands);
+        for commands in commands.chunks(MAX_REPORTS) {
+            self.report(me, &view, commands.to_vec());
         }
     }
 

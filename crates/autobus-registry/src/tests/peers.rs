@@ -1,5 +1,6 @@
 //! What nodes do for each other: proposals, boots, snapshots and the lead.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -944,6 +945,30 @@ fn the_next_voter_leads_when_the_first_is_silent() {
     // It was down until it booted.
     assert_eq!(leads(&mut network, first), Some(true));
     assert_eq!(leads(&mut network, second), Some(false));
+}
+
+#[test]
+fn a_voter_that_has_yet_to_boot_leads_while_it_speaks() {
+    let [first, second, third] = [1, 2, 3].map(NodeId);
+    let mut network = cluster(3, 0, 4, 15);
+    // All that shows a voter then is what it asks of consensus.
+    let mut others_that_lead = |speaks: NodeId, others: &[NodeId]| {
+        let mut lead = BTreeSet::new();
+        for _ in 0..10 {
+            let now = network.now();
+            let registry = network.registry(speaks).expect("running");
+            registry.read_barrier(now);
+            network.pass(SECOND);
+            let is_led = |other: &&NodeId| leads(&mut network, **other) == Some(true);
+            lead.extend(others.iter().filter(is_led).copied());
+        }
+        network.crash(speaks);
+        lead
+    };
+    assert_eq!(others_that_lead(first, &[second, third]), [].into());
+    assert_eq!(others_that_lead(second, &[third]), [].into());
+    network.pass(LONG);
+    assert_eq!(leads(&mut network, third), Some(true));
 }
 
 #[test]
