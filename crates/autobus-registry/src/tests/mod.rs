@@ -370,6 +370,12 @@ impl Rig {
     /// `command`, a forced end, with what the registry derives right now as
     /// the reviewed end and losses.
     pub fn review(&self, mut command: Command) -> Command {
+        let view = self.view();
+        let mut booted = view.nodes.keys().filter(|id| view.nodes[id].boot.is_some());
+        let from = booted.find_map(|node| {
+            let by = self.incarnation(node.0);
+            (!view.is_banned(by)).then_some(by)
+        });
         let mut changed = |end: Offset, losses: Vec<LossRange>| {
             if let Command::ForceEnd { reviewed, .. } = &mut command {
                 *reviewed = Some(ReviewedEnd { end, losses });
@@ -379,7 +385,7 @@ impl Rig {
             let proposal = Proposal {
                 version: 1,
                 id: ProposalId { seq, ..ID },
-                from: Some(self.incarnation(1)),
+                from,
                 commands: vec![command.clone()],
             };
             let entry = registry.apply(registry.next_slot(), &proposal);

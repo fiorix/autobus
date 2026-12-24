@@ -3,12 +3,13 @@
 //! The model keeps what each store holds and what the sequencer committed,
 //! and only ever submits evidence that is true. The registry must never
 //! call such evidence a contradiction, and what it publishes must match
-//! what the stores hold.
+//! what the stores hold. What a view says that apply would do is tried out
+//! on a copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{EpochKey, Incarnation};
-use autobus_core::range::LossRange;
+use autobus_core::range::{LossRange, retained};
 use autobus_core::registry::{Command, ExpectedState, Phase, Rejected, StopEvidence, TailReport};
 
 use super::canonical::Random;
@@ -58,11 +59,15 @@ struct Truth {
     accepted: [u64; NODES],
     stored: [u64; NODES],
     durable: [u64; NODES],
+    /// What was durable once and no longer verifies. A store knows that.
+    damaged: [u64; NODES],
     /// Highest contiguous offset ever synced.
     history: [u64; NODES],
     learned: [u64; NODES],
     fenced: [bool; NODES],
     clean: [bool; NODES],
+    /// Every answer to a seal that a member ever gave.
+    answers: Vec<SealAnswer>,
     committed: u64,
     stopped: bool,
     end: Option<u64>,
@@ -73,6 +78,10 @@ struct Truth {
 struct World {
     rig: Rig,
     random: Random,
+    /// Chooses what is tried out on copies.
+    aside: Random,
+    /// The epochs whose view was last compared with apply.
+    compared: Vec<Arc<EpochView>>,
     alive: [bool; NODES],
     destroyed: [bool; NODES],
     epochs: Vec<Truth>,
@@ -90,6 +99,8 @@ impl World {
         let mut world = Self {
             rig: Rig::new(3, 1, NODES as u64),
             random: Random::new(seed),
+            aside: Random::new(!seed),
+            compared: Vec::new(),
             alive: [true; NODES],
             destroyed: [false; NODES],
             epochs: Vec::new(),
@@ -165,7 +176,14 @@ impl World {
         let mut report = tail(epoch.clean[n], prefix, epoch.learned[n]);
         let above = epoch.durable[n] & !through(prefix);
         report.beyond = runs(above);
+        report.unavailable = runs(epoch.damaged[n] & !epoch.durable[n]);
         report
+    }
+
+    fn answer(&mut self, e: usize, n: usize, tail: Option<TailReport>) -> SealAnswer {
+        let answer = self.rig.answer(self.epochs[e].key, n as u64 + 1, tail);
+        self.epochs[e].answers.push(answer.clone());
+        answer
     }
 
     /// Answers of a random part of the members that run.
@@ -174,12 +192,8 @@ impl World {
         for n in 0..NODES {
             if self.epochs[e].members[n].is_some() && self.alive[n] && self.chance(percent) {
                 let report = self.report(e, n);
-                let key = self.epochs[e].key;
                 let with_tail = self.chance(90);
-                answers.push(
-                    self.rig
-                        .answer(key, n as u64 + 1, with_tail.then_some(report)),
-                );
+                answers.push(self.answer(e, n, with_tail.then_some(report)));
             }
         }
         answers
@@ -340,7 +354,7 @@ impl World {
                     for n in 0..NODES {
                         if self.alive[n] && self.epochs[e].members[n].is_some() {
                             let tail = Some(self.report(e, n));
-                            answers.push(self.rig.answer(key, n as u64 + 1, tail));
+                            answers.push(self.answer(e, n, tail));
                         }
                     }
                     let command = Command::Decided {
@@ -393,6 +407,7 @@ impl World {
             // model does not have to repair its own journal.
             if epoch.fenced[n] && epoch.durable[n] & bit != 0 && epoch.end.is_none() {
                 epoch.durable[n] &= !bit;
+                epoch.damaged[n] |= bit;
                 epoch.clean[n] = false;
             }
         }
@@ -630,10 +645,12 @@ impl World {
                 accepted: [0; NODES],
                 stored: [0; NODES],
                 durable: [0; NODES],
+                damaged: [0; NODES],
                 history: [0; NODES],
                 learned: [0; NODES],
                 fenced: [false; NODES],
                 clean: [true; NODES],
+                answers: Vec::new(),
                 committed: 0,
                 stopped: false,
                 end: None,
@@ -712,6 +729,229 @@ impl World {
         if waiting && !unresolved {
             assert!(shard.id_hold.is_some(), "IDs return too early");
         }
+        self.compare(&shard);
+    }
+
+    /// Holds every epoch that changed since the last call to what apply
+    /// would do with it.
+    fn compare(&mut self, shard: &ShardView) {
+        for (e, epoch) in shard.epochs.iter().enumerate() {
+            let known = self.compared.get(e);
+            if known.is_some_and(|known| Arc::ptr_eq(known, epoch)) {
+                continue;
+            }
+            if matches!(epoch.phase, Phase::Closing | Phase::Fenced) {
+                self.compare_review(epoch);
+                self.compare_answers(e, epoch);
+            }
+            self.compare_holders(epoch);
+        }
+        self.compared.clone_from(&shard.epochs);
+    }
+
+    /// Applies `command` to `registry`, a copy. Returns what came of it, and
+    /// the epoch as it is then.
+    fn try_on(
+        &self,
+        registry: &mut Registry,
+        key: EpochKey,
+        command: Command,
+    ) -> Option<(Outcome, EpochView)> {
+        let mut speakers = (0..NODES).map(|n| self.incarnation(n));
+        let from = speakers.find(|by| !self.is_banned(*by))?;
+        let slot = registry.next_slot();
+        let proposal = Proposal {
+            version: 1,
+            id: ProposalId { seq: slot.0, ..ID },
+            from: Some(from),
+            commands: vec![command],
+        };
+        let mut entry = registry.apply(slot, &proposal).expect("next slot");
+        let view = registry.view().expect("bootstrapped");
+        let epoch = view.epoch(key).expect("retained").clone();
+        Some((entry.outcomes.remove(0), epoch))
+    }
+
+    fn try_out(&self, key: EpochKey, command: Command) -> Option<(Outcome, EpochView)> {
+        self.try_on(&mut self.rig.registry.clone(), key, command)
+    }
+
+    /// Any command to force the end of `epoch` as it is.
+    fn force_of(&self, epoch: &EpochView, gone: &BTreeSet<NodeId>) -> Command {
+        Command::ForceEnd {
+            request_id: *b"tried out, once.",
+            by: ADMIN,
+            key: epoch.key,
+            expect: ExpectedState {
+                phase: epoch.phase,
+                version: epoch.decision.as_ref().map(|decision| decision.version),
+            },
+            range: None,
+            reviewed: None,
+            gone: gone.iter().map(|n| self.rig.incarnation(n.0)).collect(),
+            answers: Vec::new(),
+            accept_loss: true,
+            reason: String::new(),
+        }
+    }
+
+    /// `review` says what a forced end without further answers would fix,
+    /// or why it would be refused, whoever is given up.
+    fn compare_review(&mut self, epoch: &EpochView) {
+        for given_up in 0..1_u32 << epoch.replicas.len() {
+            let members = epoch.replicas.iter().enumerate();
+            let gone = members.filter(|(at, _)| given_up >> at & 1 == 1);
+            let gone: BTreeSet<NodeId> = gone.map(|(_, member)| member.node).collect();
+            let found = epoch.review(&gone);
+            let mut command = self.force_of(epoch, &gone);
+            if let Command::ForceEnd { reviewed, .. } = &mut command {
+                *reviewed = Some(found.clone().unwrap_or(ReviewedEnd {
+                    end: Offset::ZERO,
+                    losses: Vec::new(),
+                }));
+            }
+            let Some((outcome, after)) = self.try_out(epoch.key, command) else {
+                return;
+            };
+            let expected = found.map(|found| {
+                let fixed = after.decision.expect("decided");
+                assert_eq!((fixed.end, &fixed.losses), (found.end, &found.losses));
+                Applied::ForceEnd {
+                    version: 0,
+                    losses: found.losses,
+                }
+            });
+            let name = match expected {
+                Ok(_) => "reviewed end",
+                Err(_) => "refused review",
+            };
+            assert_eq!(outcome, expected, "{gone:?} given up in {epoch:?}");
+            *self.applied.entry(name).or_default() += 1;
+        }
+    }
+
+    /// `may_hold` names whoever has to be named before a range that is still
+    /// retained can be declared lost.
+    fn compare_holders(&mut self, epoch: &EpochView) {
+        let Some(decision) = &epoch.decision else {
+            return;
+        };
+        let stretches = retained(Offset::ZERO, decision.end, &decision.losses);
+        if stretches.is_empty() {
+            return;
+        }
+        let stretch = stretches[self.aside.below(stretches.len() as u64) as usize];
+        let first = stretch.first().get() + self.aside.below(stretch.len());
+        let last = first + self.aside.below(stretch.last().get() - first + 1);
+        let lost = range(first, last);
+        let holders = epoch.may_hold(lost);
+        let mut all_but_one = holders.clone();
+        let left_out = self.aside.below(holders.len().max(1) as u64) as usize;
+        if let Some(node) = holders.iter().nth(left_out) {
+            all_but_one.remove(node);
+        }
+        let nodes = (1..=NODES as u64).map(NodeId);
+        let some = nodes.filter(|_| self.aside.below(2) == 0).collect();
+        for named in [holders.clone(), all_but_one, some] {
+            let mut command = self.force_of(epoch, &named);
+            if let Command::ForceEnd { range, .. } = &mut command {
+                *range = Some(lost);
+            }
+            let Some((outcome, after)) = self.try_out(epoch.key, command) else {
+                return;
+            };
+            let missing: Vec<NodeId> = holders.difference(&named).copied().collect();
+            let (name, expected) = if epoch.phase == Phase::Recovered && !epoch.stopped {
+                ("early loss", Err(Rejected::StopRequired))
+            } else if missing.is_empty() {
+                let fixed = after.decision.expect("decided");
+                assert!(fixed.losses.contains(&LossRange::bounded(lost)));
+                let applied = Applied::ForceEnd {
+                    version: decision.version + 1,
+                    losses: fixed.losses,
+                };
+                ("declared loss", Ok(applied))
+            } else {
+                (
+                    "missing holder",
+                    Err(Rejected::IncompleteEvidence { missing }),
+                )
+            };
+            assert_eq!(outcome, expected, "{lost} without {named:?} in {epoch:?}");
+            *self.applied.entry(name).or_default() += 1;
+        }
+    }
+
+    /// `would_learn` says whether applying an answer alone would change the
+    /// record, or why it would be refused. The answers are what members said
+    /// at any time and what none of them ever did, one on top of the other.
+    fn compare_answers(&mut self, e: usize, epoch: &EpochView) {
+        let mut copy = self.rig.registry.clone();
+        let mut epoch = epoch.clone();
+        let given = self.epochs[e].answers.clone();
+        for _ in 0..12 {
+            let mut answer = if given.is_empty() || self.aside.below(4) == 0 {
+                let member = epoch.replicas[self.aside.below(epoch.replicas.len() as u64) as usize];
+                let any = tail(true, self.aside.below(MAX_OFFSET), 0);
+                self.rig.answer(epoch.key, member.node.0, Some(any))
+            } else {
+                given[self.aside.below(given.len() as u64) as usize].clone()
+            };
+            if self.is_banned(answer.fence.answered_by) {
+                continue;
+            }
+            if self.aside.below(3) > 0 {
+                self.distort(&mut answer);
+            }
+            let command = Command::Fenced {
+                key: epoch.key,
+                answers: vec![answer.clone()],
+            };
+            let Some((outcome, after)) = self.try_on(&mut copy, epoch.key, command) else {
+                return;
+            };
+            // Not what members proved durable: a report that is otherwise
+            // no news can still raise that.
+            let record = |epoch: &EpochView| {
+                let members = epoch.evidence.members.clone();
+                (members, epoch.committed_prefix)
+            };
+            let changes = record(&epoch) != record(&after);
+            let (name, expected) = match epoch.would_learn(&answer) {
+                Ok(true) => ("news", Ok(true)),
+                Ok(false) => ("no news", Ok(false)),
+                Err(refused) => ("refused answer", Err(refused)),
+            };
+            let outcome = outcome.map(|_| changes);
+            assert_eq!(outcome, expected, "{answer:?} against {epoch:?}");
+            *self.applied.entry(name).or_default() += 1;
+            epoch = after;
+        }
+    }
+
+    /// Makes something of `answer` that its member may never have said.
+    fn distort(&mut self, answer: &mut SealAnswer) {
+        let random = &mut self.aside;
+        let Some(tail) = &mut answer.tail else {
+            return;
+        };
+        match random.below(6) {
+            0 => tail.clean = !tail.clean,
+            1 | 2 => {
+                tail.clean &= random.below(2) == 0;
+                tail.tail = offset(random.below(MAX_OFFSET));
+                tail.retained_bytes = tail.tail.get() * 100;
+                tail.beyond.retain(|held| held.first() > tail.tail);
+            }
+            3 => tail.committed = offset(random.below(MAX_OFFSET)),
+            4 => tail.beyond.clear(),
+            _ => {
+                tail.clean = false;
+                let first = tail.tail.get() + 1 + random.below(3);
+                tail.beyond.clear();
+                tail.unavailable = vec![range(first, first + random.below(9))];
+            }
+        }
     }
 }
 
@@ -755,11 +995,19 @@ fn random_schedules_keep_what_the_stores_hold() {
         "abandoned",
         "advanced",
         "decided",
+        "declared loss",
         "down",
+        "early loss",
         "fenced",
         "forced",
+        "missing holder",
+        "news",
+        "no news",
         "recovered",
+        "refused answer",
+        "refused review",
         "reseat",
+        "reviewed end",
         "seal clean",
         "stopped",
         "tick",

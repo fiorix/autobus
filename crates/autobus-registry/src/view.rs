@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
-    Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, FenceReceipt, ForcedLoss,
-    IdHold, Location, MemberEvidence, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion,
-    TokenView, VoterChange, WriteCap,
+    Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss, IdHold,
+    Location, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView, VoterChange,
+    WriteCap,
 };
 
 use crate::apply::Changes;
 use crate::reports::Report;
-use crate::state::{Copies, EpochState, MemberState, Node, Shard, State, Token};
+use crate::state::{Copies, EpochState, Node, Shard, State, Token};
 
 /// The latest view and the epochs it was built from. An epoch that is still
 /// the same allocation has not changed, so its view is shared.
@@ -246,15 +246,6 @@ fn epoch_view(epoch: &EpochState) -> EpochView {
 }
 
 fn epoch_evidence(epoch: &EpochState) -> EpochEvidence {
-    let member = |member: &MemberState| MemberEvidence {
-        fence: member.fence.map(|fence| FenceReceipt {
-            key: epoch.key,
-            member: member.replica,
-            answered_by: fence.answered_by,
-            applied: fence.applied,
-        }),
-        tail: member.tail.clone(),
-    };
     // There are receipts only for a decision.
     let decided_at = epoch.decision.iter().map(|decision| decision.decided_at);
     let receipts = decided_at.flat_map(|decided_at| {
@@ -273,7 +264,11 @@ fn epoch_evidence(epoch: &EpochState) -> EpochEvidence {
         reason: forced.reason.clone(),
     });
     EpochEvidence {
-        members: epoch.members.iter().map(member).collect(),
+        members: epoch
+            .members
+            .iter()
+            .map(|m| m.evidence(epoch.key))
+            .collect(),
         reported_bytes: epoch.reported_bytes,
         stop: epoch.stop.clone(),
         final_commit: epoch.final_commit,
