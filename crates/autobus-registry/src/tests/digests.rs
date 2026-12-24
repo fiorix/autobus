@@ -222,6 +222,42 @@ fn what_an_earlier_boot_said_stops_nobody() {
 }
 
 #[test]
+fn what_a_banned_boot_said_stops_nobody() {
+    let own = [digest(1_023, 0)];
+    let other = [digest(1_023, 1)];
+    let mut seen = Seen::new(&[1, 2, 3, 4, 5]);
+    // No epoch is open on a banned boot, so the owner of the shard is none.
+    let owner = seen.rig.epoch(seen.rig.current()).sequencer.node.0;
+    let (mut free, mut rest): (Vec<_>, Vec<_>) = (2..=5).partition(|node| *node != owner);
+    rest.extend(free.split_off(2));
+    let differ = |nodes: &[u64]| nodes.iter().map(|n| (*n, 1_023)).collect::<Vec<_>>();
+    for node in &free {
+        seen.report(*node, &other);
+    }
+    assert_eq!(seen.compare(&own), (differ(&free), false));
+    for node in &free {
+        let banned = seen.rig.incarnation(*node);
+        for registry in [&mut seen.rig.registry, &mut seen.rig.restored] {
+            registry.edit(|state| {
+                let node = state.nodes.get_mut(&banned.node).expect("a node");
+                node.banned.insert(banned);
+                node.up = false;
+            });
+        }
+    }
+    // There are still five voters, so two are not enough.
+    rest.sort_unstable();
+    for node in &rest {
+        seen.report(*node, &other);
+    }
+    assert_eq!(seen.compare(&own), (differ(&rest), false));
+    // The next boot of a banned one is heard like any other.
+    let next = seen.rig.boot(free[0]);
+    seen.report_as(next, &other);
+    assert_eq!(seen.compare(&own), (vec![], true));
+}
+
+#[test]
 fn a_boot_that_this_node_has_yet_to_apply_counts_from_then_on() {
     let own = [digest(1_023, 0), digest(2_047, 0)];
     let mut seen = Seen::new(&[1, 2]);

@@ -32,7 +32,8 @@ impl<F: Files> Engine<F> {
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         for (origin, message) in std::mem::take(&mut self.letters) {
-            if !belongs(&origin, &message) {
+            // It can have been banned after it sent this, or in this turn.
+            if !belongs(&origin, &message) || self.registry.is_banned(origin.peer) {
                 continue;
             }
             match message {

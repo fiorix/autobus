@@ -534,6 +534,82 @@ fn boot_second(desk: &mut Desk) -> (Incarnation, PeerId) {
     (incarnation, peer)
 }
 
+/// Bans `incarnation` in the state of `engine`.
+fn ban(engine: &mut Engine<Memory>, incarnation: Incarnation) {
+    engine.edit(|state| {
+        let node = state.nodes.get_mut(&incarnation.node).expect("a node");
+        node.banned.insert(incarnation);
+        node.up = false;
+    });
+}
+
+#[test]
+fn a_banned_boot_is_not_served_and_the_next_process_is() {
+    let mut desk = Desk::new();
+    let (second, peer) = boot_second(&mut desk);
+    let read = RegistryMessage::SnapshotRead {
+        read: 1,
+        through: None,
+        at_least: Slot(0),
+        offset: 0,
+        max_bytes: 100,
+    };
+    let reads = |desk: &mut Desk, peer| {
+        let origin = Origin {
+            peer,
+            ..link_from(peer.node, &read)
+        };
+        let (_, answers) = told(desk, MonoTime::ZERO, origin, read.clone());
+        !answers.is_empty()
+    };
+    let relays = |desk: &mut Desk, peer, seq, from| {
+        let tick = Command::Tick {
+            base_seq: 0,
+            delta_ms: 10,
+        };
+        let tick = proposal(seq, Some(from), vec![tick]);
+        let payload = tick.to_bytes();
+        Desk::relay(&mut desk.voter, &desk.sent, peer, tick.id, payload)
+    };
+    assert!(reads(&mut desk, peer));
+    assert!(relays(&mut desk, peer, 5, second).is_some());
+
+    ban(&mut desk.voter, second);
+    let applied = desk.voter.registry().applied();
+    assert!(!reads(&mut desk, peer));
+    assert_eq!(relays(&mut desk, peer, 6, second), None);
+    assert_eq!(desk.voter.registry().applied(), applied);
+
+    // A process that has no boot yet catches up and boots.
+    let fresh = PeerId { boot: None, ..peer };
+    assert!(reads(&mut desk, fresh));
+    let boot = next_boot(7, 9, second.boot_slot);
+    let origin = Origin {
+        peer: fresh,
+        ..link_from(peer.node, &boot)
+    };
+    let (events, _) = told(&mut desk, MonoTime::ZERO, origin, boot);
+    let probe = probe_in(&events).expect("it looks for the old process");
+    desk.voter.probed(MonoTime::ZERO, probe, None);
+    let mut events = Vec::new();
+    let goes_on = desk.voter.run(MonoTime::ZERO, &mut events);
+    goes_on.expect("goes on");
+    let answers = results(&desk.sent.take(peer.node));
+    let [Ok(boot_slot)] = answers[..] else {
+        panic!("{answers:?}");
+    };
+    let next = Incarnation {
+        boot_slot,
+        ..second
+    };
+    let peer = PeerId {
+        boot: Some(boot_slot),
+        ..peer
+    };
+    assert!(reads(&mut desk, peer));
+    assert!(relays(&mut desk, peer, 8, next).is_some());
+}
+
 #[test]
 fn two_senders_can_use_the_same_name() {
     let mut desk = Desk::new();

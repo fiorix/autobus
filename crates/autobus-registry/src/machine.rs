@@ -7,6 +7,7 @@ use std::sync::Arc;
 use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::{Incarnation, NodeId, Slot};
+use autobus_core::peer::PeerId;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId, RegistryView,
 };
@@ -348,6 +349,15 @@ impl Registry {
             change(state);
             self.view = Some(ViewCache::build(applied, state));
         }
+    }
+
+    /// Whether `peer` is a banned boot, whose word counts for nothing. A
+    /// process of its node that has yet to boot is none.
+    pub(crate) fn is_banned(&self, peer: PeerId) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            let boot = peer.incarnation(state.generation());
+            boot.is_some_and(|boot| state.is_banned(boot))
+        })
     }
 
     /// The current boot of `node`, if the process that calls itself

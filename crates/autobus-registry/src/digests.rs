@@ -6,6 +6,8 @@ use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::registry::RegistryView;
 use autobus_core::wire::Digest;
 
+use crate::view::is_banned;
+
 /// How many digests of another node are looked at. None keeps more.
 const MAX_REPORTED: usize = 4;
 
@@ -98,7 +100,8 @@ impl Digests {
     /// `None` if neither those nor the state changed since the last time.
     ///
     /// Only the boots that `view` shows count. What an earlier one held may
-    /// be mended by now.
+    /// be mended by now. A difference to a banned one is told, but counts
+    /// neither against this node nor as a voter less.
     pub fn compare(&mut self, own: &[Digest], view: &RegistryView) -> Option<Comparison> {
         if self.compared == Some(view.applied) {
             return None;
@@ -122,6 +125,7 @@ impl Digests {
             let Some(node) = view.nodes.get(id).filter(|n| n.boot == Some(report.boot)) else {
                 continue;
             };
+            let votes = voters.contains(&node.replica) && !is_banned(node, report.boot);
             for theirs in &report.digests {
                 let same = |ours: &&Digest| key(ours) == key(&theirs.digest);
                 let Some(ours) = own.iter().find(same) else {
@@ -135,7 +139,7 @@ impl Digests {
                     told.push((*ours, theirs.digest));
                     news.push((*id, (*ours, theirs.digest)));
                 }
-                if theirs.held && voters.contains(&node.replica) {
+                if theirs.held && votes {
                     *against.entry(key(ours)).or_default() += 1;
                 }
             }

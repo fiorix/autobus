@@ -347,6 +347,15 @@ fn is_health(message: &RegistryMessage) -> bool {
 /// states of the `damaged` ones differ from the others and from each other.
 fn damaged(damaged: &[NodeId]) -> Cluster {
     let mut network = cluster(3, 1, 1, 9);
+    boot_uncompared(&mut network);
+    for (node, weight) in damaged.iter().zip(7..) {
+        damage(&mut network, *node, weight);
+    }
+    network
+}
+
+/// Boots all four nodes and lets their states differ from now on.
+fn boot_uncompared(network: &mut Cluster) {
     network.compare_no_more();
     for (node, nonce) in [1, 2, 3, 4].map(NodeId).into_iter().zip(1..) {
         network.crash(node);
@@ -354,10 +363,6 @@ fn damaged(damaged: &[NodeId]) -> Cluster {
         network.boot(node, nonce);
     }
     network.catch_up(FIRST);
-    for (node, weight) in damaged.iter().zip(7..) {
-        damage(&mut network, *node, weight);
-    }
-    network
 }
 
 fn damage(network: &mut Cluster, node: NodeId, weight: u32) {
@@ -548,6 +553,128 @@ fn a_node_is_answered_only_when_it_speaks_for_itself() {
         });
         assert_eq!(answers.collect::<Vec<_>>(), expected, "{from:?}");
     }
+}
+
+#[test]
+fn a_banned_boot_is_not_answered() {
+    let (memory, rig) = lone_voter();
+    let mut engine = Lone::open(memory, 2).expect("opens");
+    assert!(engine.pass(SECOND / 2));
+    let third = rig.incarnation(3);
+    let next = Incarnation {
+        boot_slot: Slot(third.boot_slot.0 + 1),
+        ..third
+    };
+    let answers = |engine: &mut Lone, from: Incarnation| {
+        engine.sent.clear();
+        for message in [RegistryMessage::Heartbeat, RegistryMessage::Probe] {
+            let origin = Origin {
+                peer: PeerId {
+                    node: from.node,
+                    boot: Some(from.boot_slot),
+                },
+                class: LinkClass::Control,
+                dialed: false,
+                link: 0,
+            };
+            let health = Health {
+                from,
+                round: 77,
+                applied: Slot(0),
+                digests: Vec::new(),
+            };
+            let now = engine.now();
+            engine.deliver(now, origin, message(health));
+        }
+        engine.go_on().expect("goes on");
+        engine.sent.of(from.node).len()
+    };
+    assert_eq!(answers(&mut engine, third), 2);
+    engine.edit(|state| {
+        let node = state.nodes.get_mut(&third.node).expect("a node");
+        node.banned.insert(third);
+        node.up = false;
+    });
+    assert_eq!(answers(&mut engine, third), 0);
+    assert_eq!(answers(&mut engine, next), 2);
+}
+
+/// The first epoch of the only shard and a node that has no part in it.
+fn owned(network: &mut Cluster) -> (EpochView, NodeId) {
+    let view = network.view(FIRST);
+    let epoch = view.shards[0].current().expect("assigned").clone();
+    let mut nodes = view.nodes.keys().copied();
+    let spare = nodes.find(|node| epoch.replica(*node).is_none() && epoch.sequencer.node != *node);
+    (epoch, spare.expect("one more node than owners"))
+}
+
+/// Has the sequencer of `epoch` ask for another one.
+fn reseat(network: &mut Cluster, epoch: &EpochView) {
+    let command = Command::Reseat {
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        timed_out: Vec::new(),
+        committed: offset(0),
+        durable: Vec::new(),
+        unreleased_bytes: 0,
+    };
+    let node = epoch.sequencer.node;
+    network.submit(node, command).expect("superseded");
+}
+
+fn abandon(epoch: &EpochView) -> Command {
+    Command::AbandonEpoch {
+        request_id: [7; 16],
+        by: ADMIN,
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: "the rack burned".to_owned(),
+    }
+}
+
+#[test]
+fn what_a_banned_boot_said_comes_too_late_to_stop_a_voter() {
+    let mut network = cluster(4, 0, 1, 9);
+    boot_uncompared(&mut network);
+    let (epoch, survivor) = owned(&mut network);
+    let owners = epoch.replicas.iter().map(|owner| owner.node);
+    let owners = owners.collect::<Vec<_>>();
+    // All of them are damaged in the same way, so that they agree.
+    for owner in &owners {
+        damage(&mut network, *owner, 7);
+    }
+    let last = owners[2];
+    // What the last one says from that slot on takes its time.
+    network.delay_by(move |to, origin, message, _| {
+        let (RegistryMessage::Heartbeat(health)
+        | RegistryMessage::HeartbeatSeen(health)
+        | RegistryMessage::Probe(health)
+        | RegistryMessage::ProbeSeen(health)) = message
+        else {
+            return None;
+        };
+        let is_late = (origin.peer.node, to) == (last, survivor) && !health.digests.is_empty();
+        is_late.then_some(3 * SECOND)
+    });
+    tick_through(&mut network, 1_023);
+    let mut told = Vec::new();
+    let both = network.wait(LONG, |network| {
+        let (more, halted) = differences(network, survivor.0);
+        assert_eq!(halted, None);
+        told.extend(more);
+        told.len() == 2
+    });
+    assert!(both && !told.contains(&last.0), "{told:?}");
+
+    reseat(&mut network, &epoch);
+    let command = abandon(&epoch);
+    network.submit(survivor, command).expect("abandoned");
+    network.pass(LONG);
+    assert_eq!(differences(&mut network, survivor.0), (vec![], None));
+    assert!(network.is_up(survivor));
 }
 
 #[test]
