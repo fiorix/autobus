@@ -143,6 +143,128 @@ fn done(target: &mut Host, repair: Repair) {
     assert_eq!(target.replica.next_deadline(), None);
 }
 
+fn ban(view: &mut Arc<RegistryView>, boot: Incarnation) {
+    Arc::make_mut(&mut Arc::make_mut(view).nodes)
+        .get_mut(&boot.node)
+        .unwrap()
+        .banned
+        .push(boot);
+}
+
+#[test]
+fn a_banned_source_supplies_neither_a_page_nor_evidence_of_damage() {
+    for damage in [false, true] {
+        let dst = Memory::default();
+        let (mut source, mut target) = pair(&Memory::default(), &dst);
+        let repair = request(&source, &target);
+        start(&mut target, repair);
+        let page = take_fetch(&mut target);
+        let mut reply = serve(&mut source, &target, page);
+        let Reply::Range(answer) = &mut reply else {
+            panic!()
+        };
+        assert!(matches!(answer.result, Ok(RangeDone::Page(_))));
+        if damage {
+            answer.result = Err(RangeError::Corrupt(repair.call.range));
+        }
+        let mut newer = view(decided(), 21);
+        ban(&mut newer, repair.source);
+        target.replica.on_view(newer);
+        deliver(&mut target, link(repair.source, true), reply);
+        let caller = origin(LinkClass::Control, 77);
+        assert_eq!(target.receive(caller, repair.call), Err(RangeError::Stale));
+        assert!(dst.bytes("log/p-00000001.data").is_none());
+        assert_eq!(target.replica.next_deadline(), None);
+        target.out.clear();
+        target.send(caller, Request::Repair(repair));
+        assert!(target.replica.pending.is_empty());
+        assert_eq!(target.receive(caller, repair.call), Err(RangeError::Stale));
+    }
+}
+
+#[test]
+fn a_ban_during_install_withholds_the_receipt() {
+    for banned in [boot(1, 5), boot(2, 6), boot(4, 8)] {
+        let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+        let mut repair = request(&source, &target);
+        repair.call.range = span(1, 2);
+        start(&mut target, repair);
+        let page = take_fetch(&mut target);
+        let reply = serve(&mut source, &target, page);
+        target.replica.on_reply(
+            &mut target.store,
+            target.now,
+            link(repair.source, true),
+            reply,
+            &mut target.out,
+        );
+        assert_eq!(target.replica.range_count, 1);
+        let mut newer = view(decided(), 21);
+        ban(&mut newer, banned);
+        target.replica.on_view(newer);
+        assert_eq!(
+            target.receive(origin(LinkClass::Control, 77), repair.call),
+            Err(RangeError::Stale)
+        );
+        assert_eq!(target.replica.next_deadline(), None);
+    }
+}
+
+#[test]
+fn a_ban_ends_a_silent_pull_and_skips_a_banned_alternate() {
+    let (source, mut target) = pair(&Memory::default(), &Memory::default());
+    let first = request(&source, &target);
+    start(&mut target, first);
+    let lost = take_fetch(&mut target);
+    let (y, second) = offer(&mut target, 2, boot(3, 7));
+    let (_, third) = offer(&mut target, 3, boot(1, 5));
+    target.now = MonoTime::from_millis(5);
+    assert!(target.replica.next_deadline().unwrap() > target.now);
+    let mut newer = view(decided(), 21);
+    ban(&mut newer, first.source);
+    ban(&mut newer, second.source);
+    target.replica.on_view(newer);
+    assert!(target.replica.next_deadline().unwrap() <= target.now);
+    target.replica.on_timeout(target.now, &mut target.out);
+    let next = take_from(&mut target, third.source.node);
+    assert_ne!(next.call.id, lost.call.id);
+    assert_eq!(
+        answer(&mut target, origin(LinkClass::Control, 77), first),
+        Err(RangeError::Stale)
+    );
+    assert_eq!(answer(&mut target, y, second), Err(RangeError::Stale));
+    assert!(target.out.is_empty());
+    assert!(target.replica.next_deadline().unwrap() > target.now);
+}
+
+#[test]
+fn a_later_boot_of_a_banned_source_can_copy_its_other_history() {
+    let disk = Memory::default();
+    let (old, mut target) = pair(&disk, &Memory::default());
+    let banned = old.replica.boot;
+    drop(old);
+    disk.crash();
+    let mut source = Host::open(&disk, boot(2, 21));
+    let mut newer = with_boot(view(decided(), 22), source.replica.boot);
+    ban(&mut newer, banned);
+    source.replica.on_view(newer.clone());
+    target.replica.on_view(newer);
+    let repair = request(&source, &target);
+    start(&mut target, repair);
+    for _ in 0..2 {
+        let page = take_fetch(&mut target);
+        let reply = serve(&mut source, &target, page);
+        deliver(&mut target, link(repair.source, true), reply);
+    }
+    done(&mut target, repair);
+    let mut copy = fetch(repair.call);
+    copy.select = Select::Copy;
+    assert!(matches!(
+        target.query_from(link(repair.source, false), Request::Fetch(copy)),
+        Ok(RangeDone::Page(page)) if page.scanned_through == offset(3)
+    ));
+}
+
 #[test]
 fn a_lost_pull_switches_to_the_waiting_source_and_answers_its_caller() {
     let dst = Memory::default();

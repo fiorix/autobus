@@ -186,7 +186,18 @@ impl Replica {
         });
     }
 
+    // A closed link may never deliver a reply. Make the next timer
+    // turn release the pull and try any eligible waiting source.
+    pub(crate) fn recheck_pulls(&mut self) {
+        for pull in self.pulls.values_mut() {
+            if pull.work.banned(&self.view) {
+                pull.work.deadline = MonoTime::ZERO;
+            }
+        }
+    }
+
     /// Earliest deadline of a source request awaiting a network reply.
+    /// A ban makes the request due immediately.
     /// Disk work checks the same deadline on completion.
     pub fn next_deadline(&self) -> Option<MonoTime> {
         self.pulls.values().map(|p| p.work.deadline).min()
@@ -197,13 +208,12 @@ impl Replica {
     pub fn on_timeout(&mut self, now: MonoTime, out: &mut Vec<Output>) {
         while let Some((&id, _)) = self.pulls.iter().find(|(_, p)| now >= p.work.deadline) {
             let pull = self.pulls.remove(&id).expect("expired pull");
-            self.failed_pull(
-                pull.work,
-                pull.fetch.call.range,
-                now,
-                RangeError::OutOfTime,
-                out,
-            );
+            let error = if pull.work.banned(&self.view) {
+                RangeError::Stale
+            } else {
+                RangeError::OutOfTime
+            };
+            self.failed_pull(pull.work, pull.fetch.call.range, now, error, out);
         }
     }
 

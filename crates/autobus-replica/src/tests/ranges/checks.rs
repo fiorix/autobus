@@ -9,7 +9,7 @@ use autobus_core::wire::{RangeReply, Repair};
 #[test]
 fn both_endpoints_must_be_present_current_and_allowed_through_completion() {
     for node in [NodeId(1), NodeId(2)] {
-        for change in 0..5 {
+        for change in 0..6 {
             let mut host = Host::new();
             host.write(3);
             host.flush();
@@ -25,6 +25,14 @@ fn both_endpoints_must_be_present_current_and_allowed_through_completion() {
                 1 => nodes.get_mut(&node).unwrap().boot = Some(Slot(12)),
                 2 => nodes.get_mut(&node).unwrap().state = NodeState::Blocked,
                 3 => nodes.get_mut(&node).unwrap().state = NodeState::Removed,
+                4 => {
+                    let entry = nodes.get_mut(&node).unwrap();
+                    entry.banned.push(Incarnation {
+                        node,
+                        boot_slot: entry.boot.unwrap(),
+                        generation: GENERATION,
+                    });
+                }
                 _ => Arc::make_mut(&mut inner.cluster)
                     .generations
                     .push(GenerationId([9; 16])),
