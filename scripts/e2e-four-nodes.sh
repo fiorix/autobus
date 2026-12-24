@@ -5,12 +5,22 @@
 # copy of any shard. Then:
 #   1. Records published through all four nodes are read through node 4,
 #      proving node 4 itself answered for a shard it holds no copy of.
-#   2. The sequencer of that shard is killed with SIGKILL and left down;
-#      within the node timeout and a little more, a new epoch opens,
-#      publishes through every remaining node are acknowledged, the old
-#      epoch becomes recovered with node 4 among its holders in shard
-#      info, and every remaining node serves all acknowledged records.
-#   3. The killed node comes back at the end and serves the same records.
+#   2. A live node is refused as --destroyed-node for force-end plan
+#      generation.
+#   3. The sequencer of that shard is killed with SIGKILL and left down;
+#      once it counts as down, a destroyed-node force-end plan lists zero
+#      entries (explaining any epoch still unresolved), all shards recover
+#      epoch 1 without any forced end (with node 4 holding a copy), and
+#      every remaining node serves all acknowledged records.
+#   4. The killed node returns and serves the same records.
+#   5. All three replicas of epoch 2 are killed with SIGKILL and one voter
+#      restarts first (dirty), so a plan naming node 4 excludes epoch 2
+#      with needs_other_members. The second voter restarts (also dirty)
+#      while node 4 stays down, so epoch 2 stays stuck in fenced; a plan
+#      naming node 4 produces real entries and applies against the real
+#      registry. Reapplying the same plan file replays idempotently
+#      without applying twice; restarting node 4 causes applying the same
+#      plan file to be refused with nothing proposed.
 #
 # The data directories must be on a filesystem the store accepts, so they
 # are created under target/ and not under /tmp.
@@ -134,6 +144,47 @@ nodes_up() {
     fail "node $1 does not see $2 nodes up: $("$BIN" --server "$(url "$1")" node list 2>&1)"
 }
 
+# Waits until node $1 sees node $2 as down (up == no).
+node_down() {
+    for _ in $(seq 1 300); do
+        up=$("$BIN" --server "$(url "$1")" node list 2> /dev/null \
+            | awk -v n="$2" 'NR > 1 && $1 == n { print $4 }')
+        [ "$up" = "no" ] && return 0
+        sleep 0.05
+    done
+    fail "node $1 still sees node $2 as up: $("$BIN" --server "$(url "$1")" node list 2>&1)"
+}
+
+# Counts occurrences of fixed substring $2 in string $1.
+count_substr() {
+    printf '%s\n' "$1" | awk -v pat="$2" '{
+        c = 0; s = $0;
+        while ((i = index(s, pat)) > 0) {
+            c++;
+            s = substr(s, i + length(pat));
+        }
+        total += c;
+    } END { print total + 0 }'
+}
+
+# Waits until shard $2 epoch $3 is in phase "fenced" with at least $4 dirty
+# tail reports ("clean":false) recorded.
+wait_shard_epoch_fenced_dirty() {
+    node=$1
+    shard=$2
+    ep=$3
+    want_dirty=$4
+    for _ in $(seq 1 300); do
+        ejson=$(epoch_json "$node" "$shard" "$ep")
+        if printf '%s\n' "$ejson" | grep -q '"phase":"fenced"'; then
+            dirty=$(count_substr "$ejson" '"clean":false')
+            [ "$dirty" -ge "$want_dirty" ] && return 0
+        fi
+        sleep 0.1
+    done
+    fail "shard $shard epoch $ep did not reach fenced with $want_dirty dirty tail(s): $(epoch_json "$node" "$shard" "$ep")"
+}
+
 # Waits until all 4 shards are open with nothing left to recover.
 shards_open() {
     for _ in $(seq 1 600); do
@@ -244,7 +295,7 @@ fi
 
 read_direct 4 orders "one-1 one-2 one-3 one-4 " "step 1 read through node 4"
 
-echo "== 2. kill sequencer (node $SEQ) for good and verify replacement by node 4"
+echo "== 2. live node is refused as --destroyed-node"
 if [ "$SEQ" = 1 ]; then
     LIVE=2
 else
@@ -255,26 +306,74 @@ for n in 1 2 3 4; do
     [ "$n" = "$SEQ" ] || ALIVE="$ALIVE $n"
 done
 
+code=0
+"$BIN" --server "$(url "$LIVE")" shard force-end \
+    --destroyed-node "$SEQ_INC" --dry-run --plan-out "$DIR/live-plan.json" \
+    > "$DIR/live-plan.out" 2> "$DIR/live-plan.err" || code=$?
+expect "$code" 1 "live --destroyed-node exit code (stderr: $(cat "$DIR/live-plan.err"))"
+grep -q "currently up" "$DIR/live-plan.err" \
+    || fail "live --destroyed-node refusal missing reason: $(cat "$DIR/live-plan.err")"
+[ ! -e "$DIR/live-plan.json" ] \
+    || fail "live --destroyed-node unexpectedly wrote a plan file"
+echo "   refused live node $SEQ ($SEQ_INC): exit $code ($(cat "$DIR/live-plan.err"))"
+
+echo "== 3. kill sequencer (node $SEQ) for good; plan has no entry, ordinary recovery finishes"
 since=$(date +%s%N)
 stop "$SEQ" KILL 137
 
+# Wait until node $SEQ counts as down, then immediately build the destroyed-node
+# plan. With three surviving nodes holding every record, it must list zero
+# entries and explain every epoch it left out.
+node_down "$LIVE" "$SEQ"
+PLAN_EMPTY=$(client "$LIVE" shard force-end \
+    --destroyed-node "$SEQ_INC" --dry-run --plan-out "$DIR/plan-nothing-lost.json")
+printf '%s\n' "$PLAN_EMPTY" | grep -q 'entries: 0 (' \
+    || fail "plan after killing node $SEQ unexpectedly listed entries: $PLAN_EMPTY"
+printf '%s\n' "$PLAN_EMPTY" | sed 's/^/   /'
+EXCL_LINES=$(printf '%s\n' "$PLAN_EMPTY" | grep '^  excluded shard ' || true)
+if [ -n "$EXCL_LINES" ]; then
+    printf '%s\n' "$EXCL_LINES" | while IFS= read -r line; do
+        printf '%s\n' "$line" | grep -q 'reason=' \
+            || fail "excluded line missing reason: $line"
+    done
+fi
+
 # Wait within the node timeout (5s) and a little more (bounded at 150 polls)
-# for epoch 2 to open and epoch 1 to recover with node 4 holding a copy.
+# for all 4 shards to open epoch 2 and recover epoch 1 without any forced end.
 recovered=""
 for _ in $(seq 1 150); do
-    RAW=$("$BIN" --server "$(url "$LIVE")" --json shard info "$SHARD" 2> /dev/null || true)
-    EP1=$(extract_epoch "$RAW" 1)
-    EP2=$(extract_epoch "$RAW" 2)
-    if printf '%s\n' "$EP1" | grep -q '"phase":"recovered"' \
-        && printf '%s\n' "$EP2" | grep -q '"phase":"open"'; then
+    done_shards=0
+    for s in 0 1 2 3; do
+        RAW=$("$BIN" --server "$(url "$LIVE")" --json shard info "$s" 2> /dev/null || true)
+        E1=$(extract_epoch "$RAW" 1)
+        E2=$(extract_epoch "$RAW" 2)
+        if printf '%s\n' "$E1" | grep -q '"phase":"recovered"' \
+            && printf '%s\n' "$E2" | grep -q '"phase":"open"'; then
+            done_shards=$((done_shards + 1))
+        fi
+    done
+    if [ "$done_shards" = 4 ]; then
         recovered=yes
         break
     fi
     sleep 0.1
 done
 took=$((($(date +%s%N) - since) / 1000000))
-[ -n "$recovered" ] || fail "shard $SHARD did not open epoch 2 and recover epoch 1 within ${took}ms after killing node $SEQ"
-echo "   shard $SHARD replaced node $SEQ and recovered epoch 1 in ${took}ms"
+[ -n "$recovered" ] || fail "shards did not open epoch 2 and recover epoch 1 within ${took}ms after killing node $SEQ"
+echo "   all 4 shards replaced node $SEQ and recovered epoch 1 without forced end in ${took}ms"
+
+for s in 0 1 2 3; do
+    E1=$(epoch_json "$LIVE" "$s" 1)
+    printf '%s\n' "$E1" | grep -q '"losses":\[\]' \
+        || fail "shard $s epoch 1 reported unexpected losses: $E1"
+    if printf '%s\n' "$E1" | grep -q '"forced_losses":\['; then
+        fail "shard $s epoch 1 unexpectedly recorded forced_losses: $E1"
+    fi
+done
+
+RAW=$("$BIN" --server "$(url "$LIVE")" --json shard info "$SHARD" 2> /dev/null || true)
+EP1=$(extract_epoch "$RAW" 1)
+EP2=$(extract_epoch "$RAW" 2)
 
 printf '%s\n' "$EP1" | grep -q '"end":4,' \
     || fail "epoch 1 recovered end is not 4: $EP1"
@@ -307,17 +406,165 @@ for n in $ALIVE; do
     EXPECTED="${EXPECTED}two-$n "
 done
 for n in $ALIVE; do
-    read_direct "$n" orders "$EXPECTED" "step 2 read at surviving node $n"
+    read_direct "$n" orders "$EXPECTED" "step 3 read at surviving node $n"
 done
 
-echo "== 3. killed node ($SEQ) returns and serves the same"
+echo "== 4. killed node ($SEQ) returns and serves the same"
 start "$SEQ"
 nodes_up "$LIVE" 4
 nodes_up "$SEQ" 4
-read_direct "$SEQ" orders "$EXPECTED" "step 3 read at returned node $SEQ"
+read_direct "$SEQ" orders "$EXPECTED" "step 4 read at returned node $SEQ"
 for n in $ALIVE; do
-    read_direct "$n" orders "$EXPECTED" "step 3 read at node $n"
+    read_direct "$n" orders "$EXPECTED" "step 4 read at node $n"
 done
+
+echo "== 5. kill all three epoch-2 replicas; needs_other_members, real plan apply, replay, live refusal"
+NODE4_BOOT=$(printf '%s\n' "$REPLICAS2" | tr ',' '\n' | tr -d '"' | grep ':4:' | head -n 1)
+[ -n "$NODE4_BOOT" ] || fail "could not determine node 4 boot from epoch 2 replicas: $REPLICAS2"
+
+V1=""
+V2=""
+for n in $ALIVE; do
+    [ "$n" = 4 ] && continue
+    if [ -z "$V1" ]; then
+        V1=$n
+    else
+        V2=$n
+    fi
+done
+[ -n "$V1" ] && [ -n "$V2" ] || fail "could not find two epoch-2 voter replicas in '$ALIVE'"
+
+# Switch failure diagnostics to node $SEQ, which stays up throughout step 5.
+LIVE=$SEQ
+
+# Kill all three open epoch-2 replicas (node 4, $V2, $V1) with SIGKILL so none
+# writes a clean shutdown marker and every rebooted replica reports epoch 2 dirty.
+stop 4 KILL 137
+stop "$V2" KILL 137
+stop "$V1" KILL 137
+
+# Bring back voter $V1 alone (quorum restored with $SEQ + $V1), leaving $V2 and
+# node 4 down. $V1 fences epoch 2 and reports a dirty tail; because $V2 has not
+# reported either, a plan naming only node 4 must exclude epoch 2 with
+# needs_other_members.
+start "$V1"
+nodes_up "$SEQ" 2
+wait_shard_epoch_fenced_dirty "$SEQ" "$SHARD" 2 1
+
+PLAN_PARTIAL=$(client "$SEQ" shard force-end \
+    --destroyed-node "$NODE4_BOOT" --dry-run --plan-out "$DIR/plan-needs-other.json")
+printf '%s\n' "$PLAN_PARTIAL" | grep -q 'entries: 0 (' \
+    || fail "partial plan unexpectedly listed entries: $PLAN_PARTIAL"
+printf '%s\n' "$PLAN_PARTIAL" | grep -q "excluded shard $SHARD epoch .*/2: phase=fenced reason=needs_other_members" \
+    || fail "partial plan did not exclude shard $SHARD epoch 2 with needs_other_members: $PLAN_PARTIAL"
+echo "   with only node $V1 back (dirty), plan for node 4 excluded shard $SHARD epoch 2:"
+printf '%s\n' "$PLAN_PARTIAL" | sed 's/^/   /'
+
+# Bring back voter $V2 (also dirty from SIGKILL) while node 4 stays down.
+# Now both surviving replicas of epoch 2 are dirty and node 4 is silent, so
+# epoch 2 is permanently stuck in fenced until a forced end runs.
+start "$V2"
+nodes_up "$SEQ" 3
+wait_shard_epoch_fenced_dirty "$SEQ" "$SHARD" 2 2
+
+PLAN_REAL=$(client "$SEQ" shard force-end \
+    --destroyed-node "$NODE4_BOOT" --dry-run --plan-out "$DIR/plan-node4.json")
+N_ENTRIES=$(printf '%s\n' "$PLAN_REAL" | sed -n 's/^  entries: \([0-9][0-9]*\) (.*/\1/p')
+case "$N_ENTRIES" in
+    '' | 0 | *[!0-9]*) fail "real plan expected at least 1 entry: $PLAN_REAL" ;;
+esac
+printf '%s\n' "$PLAN_REAL" \
+    | grep -q "plan shard $SHARD epoch .*/2: state=fenced surviving=\[1:3\] proposed_loss=\[4:end\]" \
+    || fail "real plan missing expected shard $SHARD epoch 2 entry: $PLAN_REAL"
+echo "   with nodes $V1 and $V2 both dirty and node 4 down, generated real plan:"
+printf '%s\n' "$PLAN_REAL" | sed 's/^/   /'
+
+# Confirm dry-run proposed nothing yet.
+EP2_BEFORE=$(epoch_json "$SEQ" "$SHARD" 2)
+printf '%s\n' "$EP2_BEFORE" | grep -q '"phase":"fenced"' \
+    || fail "dry-run mutated shard $SHARD epoch 2: $EP2_BEFORE"
+if printf '%s\n' "$EP2_BEFORE" | grep -q '"forced_losses":\['; then
+    fail "dry-run recorded forced_losses on shard $SHARD epoch 2: $EP2_BEFORE"
+fi
+
+# Apply the plan for real against the live cluster.
+APPLY1=$(client "$SEQ" --json shard force-end \
+    --plan "$DIR/plan-node4.json" --accept-loss --reason "node 4 destroyed in e2e")
+printf '%s\n' "$APPLY1" | grep -q "\"applied\":$N_ENTRIES,\"skipped\":0,\"failed\":0" \
+    || fail "first plan apply did not apply all $N_ENTRIES entries: $APPLY1"
+
+EP2_AFTER1=$(epoch_json "$SEQ" "$SHARD" 2)
+printf '%s\n' "$EP2_AFTER1" | grep -qE '"phase":"(decided|recovered)"' \
+    || fail "shard $SHARD epoch 2 did not move out of fenced after plan apply: $EP2_AFTER1"
+printf '%s\n' "$EP2_AFTER1" | grep -q '"end":3,' \
+    || fail "shard $SHARD epoch 2 decided end is not 3: $EP2_AFTER1"
+printf '%s\n' "$EP2_AFTER1" | grep -q '"losses":\[{"first":4}\]' \
+    || fail "shard $SHARD epoch 2 losses are not [4:end]: $EP2_AFTER1"
+FORCED1=$(count_substr "$EP2_AFTER1" '"reason":"node 4 destroyed in e2e"')
+expect "$FORCED1" 1 "forced_losses count after first apply"
+echo "   applied plan for real: $N_ENTRIES entry/entries applied, shard $SHARD epoch 2 end=3 losses=[4:end]"
+
+# Apply the exact same plan file a second time: stored request_ids replay
+# idempotently without applying twice.
+APPLY2=$(client "$SEQ" --json shard force-end \
+    --plan "$DIR/plan-node4.json" --accept-loss --reason "node 4 destroyed in e2e")
+printf '%s\n' "$APPLY2" | grep -q "\"applied\":$N_ENTRIES,\"skipped\":0,\"failed\":0" \
+    || fail "second plan apply did not replay idempotently: $APPLY2"
+EP2_AFTER2=$(epoch_json "$SEQ" "$SHARD" 2)
+FORCED2=$(count_substr "$EP2_AFTER2" '"reason":"node 4 destroyed in e2e"')
+expect "$FORCED2" 1 "forced_losses count after second apply of same plan file"
+printf '%s\n' "$EP2_AFTER2" | grep -q '"version":0,' \
+    || fail "second apply bumped decision version: $EP2_AFTER2"
+echo "   replayed same plan file: idempotent (forced_losses=1, decision version=0)"
+
+# If node 4 was epoch 2's sequencer on $SHARD, it is still down so confirm-stop
+# lets recovery finish to recovered; if $V1 or $V2 was sequencer, its new boot
+# attests ProcessExited automatically.
+SEQ2_INC=$(printf '%s\n' "$EP2_AFTER2" | sed -n 's/.*"sequencer":"\([^"]*\)".*/\1/p')
+SEQ2=$(printf '%s\n' "$SEQ2_INC" | cut -d: -f2)
+if [ "$SEQ2" = 4 ] && printf '%s\n' "$EP2_AFTER2" | grep -q '"stopped":false'; then
+    GEN=$(printf '%s\n' "$NODE4_BOOT" | cut -d: -f1)
+    OUT=$(client "$SEQ" shard confirm-stop "$SHARD" \
+        --generation "$GEN" --epoch 2 --sequencer "$SEQ2_INC" \
+        --confirm-fenced --reason "node 4 destroyed in e2e")
+    echo "   confirmed stop for node 4 sequencer on shard $SHARD epoch 2"
+fi
+
+# Wait for shard $SHARD epoch 2 to reach recovered and verify all 7 records
+# are readable with --skip-gap (and --fail-on-gap reports the forced loss gap).
+rec2=""
+for _ in $(seq 1 150); do
+    EP2_NOW=$(epoch_json "$SEQ" "$SHARD" 2)
+    if printf '%s\n' "$EP2_NOW" | grep -q '"phase":"recovered"'; then
+        rec2=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$rec2" ] || fail "shard $SHARD epoch 2 did not finish recovering after force-end: $EP2_NOW"
+
+SKIP_OUT=$("$BIN" --server "$(url "$SEQ")" read orders --skip-gap 2> "$DIR/skip.err") \
+    || fail "read orders --skip-gap failed: exit $?: $(cat "$DIR/skip.err")"
+expect "$(joined "$SKIP_OUT")" "$EXPECTED" "step 5 read orders --skip-gap after forced end"
+grep -qi "gap" "$DIR/skip.err" \
+    || fail "read --skip-gap did not report the forced unknown-tail gap: $(cat "$DIR/skip.err")"
+
+# Restart node 4 and verify the saved plan file is now refused with zero proposals.
+start 4
+nodes_up "$SEQ" 4
+nodes_up 4 4
+
+code=0
+"$BIN" --server "$(url "$SEQ")" shard force-end \
+    --plan "$DIR/plan-node4.json" --accept-loss --reason "node 4 destroyed in e2e" \
+    > "$DIR/reapply-live.out" 2> "$DIR/reapply-live.err" || code=$?
+expect "$code" 2 "apply plan after node 4 returned exit code (stderr: $(cat "$DIR/reapply-live.err"))"
+grep -q "currently UP" "$DIR/reapply-live.err" \
+    || fail "apply plan after node 4 returned missing live-node reason: $(cat "$DIR/reapply-live.err")"
+EP2_AFTER_LIVE=$(epoch_json "$SEQ" "$SHARD" 2)
+FORCED3=$(count_substr "$EP2_AFTER_LIVE" '"reason":"node 4 destroyed in e2e"')
+expect "$FORCED3" 1 "forced_losses count after refused live-node plan apply"
+echo "   refused saved plan after node 4 returned: exit $code ($(cat "$DIR/reapply-live.err"))"
 
 echo "== stop"
 stop 4 TERM 0
