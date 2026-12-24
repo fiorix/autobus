@@ -1744,3 +1744,36 @@ fn a_member_that_was_blocked_can_be_declared_gone() {
         assert_eq!(losses, [expected]);
     }
 }
+
+#[test]
+fn only_an_admin_with_a_reason_confirms_a_stop_that_is_on_record() {
+    let mut s = closing(0);
+    let sequencer = s.epoch(s.key).sequencer;
+    let confirm = |by, reason: &str| Command::StopSequencer {
+        key: s.key,
+        sequencer,
+        evidence: StopEvidence::Operator {
+            key: by,
+            reason: reason.to_owned(),
+        },
+    };
+    let stranger = confirm(autobus_core::id::ClientKey([3; 32]), "pulled the plug");
+    let silent = confirm(ADMIN, "");
+    let first = confirm(ADMIN, "pulled the plug");
+    let again = confirm(ADMIN, "it is in the skip");
+
+    for recorded in [false, true] {
+        assert_eq!(
+            s.run(stranger.clone()),
+            Err(Rejected::NotPermitted),
+            "on record: {recorded}"
+        );
+        assert_eq!(s.run(silent.clone()), Err(Rejected::Invalid));
+        assert_eq!(s.epoch(s.key).stopped, recorded);
+        // The first proof stays, whatever a later one says.
+        let before = s.state_bytes();
+        let command = if recorded { &again } else { &first };
+        assert_eq!(s.run(command.clone()), Ok(Applied::StopSequencer));
+        assert_eq!(s.state_bytes() == before, recorded);
+    }
+}
