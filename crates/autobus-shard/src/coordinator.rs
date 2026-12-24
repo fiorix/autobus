@@ -270,33 +270,24 @@ impl Coordinator {
         }
     }
 
-    // Whether the registry has `node`'s tail of `key` on record as dirty.
-    fn dirty_on_record(&self, key: EpochKey, node: NodeId) -> bool {
-        self.view
-            .epoch(key)
-            .and_then(|epoch| epoch.evidence_of(node))
-            .and_then(|known| known.tail.as_ref())
-            .is_some_and(|tail| !tail.clean)
+    // Whether the registry would refuse `answer` for what it has on
+    // record of an epoch without an end. A member that reported dirty
+    // never becomes clean, for one: a clean report that comes after it
+    // was sent earlier, by a boot that has lost its tail since. One
+    // refused answer refuses every end that is proposed with it.
+    fn refuted(view: &RegistryView, answer: &SealAnswer) -> bool {
+        view.epoch(answer.fence.key)
+            .is_some_and(|epoch| epoch.decision.is_none() && epoch.would_learn(answer).is_err())
     }
 
-    // Drops a clean answer of a member whose tail the registry has on
-    // record as dirty. A member that reported dirty never becomes clean:
-    // the clean report was sent earlier, by a boot that has lost its tail
-    // since, and the registry refuses every end that is proposed on it.
+    // Drops the answers that the record contradicts by now. Their members
+    // are asked again, and say what holds today.
     fn forget_refuted(&mut self) {
         let view = &self.view;
-        for (key, recovery) in &mut self.recoveries {
-            let Some(epoch) = view.epoch(*key) else {
-                continue;
-            };
-            recovery.answers.retain(|node, answer| {
-                let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
-                let dirty = epoch
-                    .evidence_of(*node)
-                    .and_then(|known| known.tail.as_ref())
-                    .is_some_and(|tail| !tail.clean);
-                !(clean && dirty)
-            });
+        for recovery in self.recoveries.values_mut() {
+            recovery
+                .answers
+                .retain(|_, answer| !Self::refuted(view, answer));
         }
     }
 
@@ -333,20 +324,19 @@ impl Coordinator {
                     return;
                 }
                 let node = answer.fence.member.node;
-                let recorded_dirty = self.dirty_on_record(answer.fence.key, node);
+                let refuted = Self::refuted(&self.view, &answer);
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     recovery.first_receipt_at.get_or_insert(now);
-                    // A member that reported dirty never becomes clean,
-                    // whether it told this node or the registry has it. A
+                    // A member that reported dirty never becomes clean. A
                     // clean report that arrives later was sent earlier.
-                    let known_dirty = recorded_dirty
-                        || recovery
-                            .answers
-                            .get(&node)
-                            .and_then(|known| known.tail.as_ref())
-                            .is_some_and(|tail| !tail.clean);
+                    let known_dirty = recovery
+                        .answers
+                        .get(&node)
+                        .and_then(|known| known.tail.as_ref())
+                        .is_some_and(|tail| !tail.clean);
                     let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
-                    if !(known_dirty && clean) {
+                    let earlier = known_dirty && clean;
+                    if !refuted && !earlier {
                         recovery.answers.insert(node, answer);
                     }
                 }
@@ -987,14 +977,14 @@ impl Coordinator {
             } else {
                 // Fenced already, and no end yet: wait for more members.
                 // What a member answered meanwhile is put on record all
-                // the same. Whoever has to end the epoch by force goes by
-                // the record, and must not take a member that answered
-                // for one that never did.
-                let news = recovery.answers.iter().any(|(node, answer)| {
-                    epoch.evidence_of(*node).is_none_or(|known| {
-                        known.fence.is_none() || (answer.tail.is_some() && known.tail.is_none())
-                    })
-                });
+                // the same, also where it takes back what an earlier boot
+                // of it had reported. Whoever has to end the epoch by
+                // force goes by the record, and must take neither a
+                // member that answered for one that never did, nor a tail
+                // for one that is still held.
+                let news = answers
+                    .iter()
+                    .any(|answer| epoch.would_learn(answer) == Ok(true));
                 if !news {
                     return;
                 }
@@ -4291,7 +4281,8 @@ mod tests {
     }
 
     // What the registry has on record of the members that gave `answers`,
-    // as the view of their epoch shows it.
+    // as the view of their epoch shows it: merged as apply merges them,
+    // with the commit and the durable offsets that they carried.
     fn on_record(answers: Vec<SealAnswer>) -> impl FnOnce(&mut EpochView) {
         move |epoch| {
             let mut members = vec![MemberEvidence::default(); epoch.replicas.len()];
@@ -4301,10 +4292,13 @@ mod tests {
                     .iter()
                     .position(|member| *member == answer.fence.member)
                     .expect("a member");
-                members[at] = MemberEvidence {
-                    fence: Some(answer.fence),
-                    tail: answer.tail,
-                };
+                members[at] = members[at]
+                    .merged(epoch.durable[at], &answer)
+                    .expect("no contradiction");
+                if let Some(tail) = &answer.tail {
+                    epoch.durable[at] = epoch.durable[at].max(tail.tail);
+                    epoch.committed_prefix = epoch.committed_prefix.max(tail.committed);
+                }
             }
             epoch.evidence = Arc::new(EpochEvidence {
                 members,
@@ -4381,6 +4375,36 @@ mod tests {
             matches!(&commands[..], [Command::Decided { answers, .. }] if answers.is_empty()),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn a_tail_that_is_shorter_than_the_one_on_record_is_put_there() {
+        // The first member is on record with a dirty tail at 8. Its next
+        // boot finds more damage and reports 4, while the others are
+        // silent. The record would have an operator keep what is gone.
+        let recorded = on_record(vec![answer(1, false, 8)]);
+        let view = handoff(3, Phase::Fenced, 23, recorded);
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        out.clear();
+        let mut shorter = answer(1, false, 4);
+        shorter.fence.answered_by = me();
+        coordinator.on_reply(at(10), Reply::Sealed(shorter.clone()), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { answers, .. }] if *answers == [shorter.clone()]),
+            "{commands:?}"
+        );
+        // The registry merges it: the first fence stays, and what was
+        // taken back is on record as gone. That is all there is to say.
+        let both = on_record(vec![answer(1, false, 8), shorter]);
+        coordinator.on_view(at(20), handoff(3, Phase::Fenced, 24, both), &mut out);
+        out.clear();
+        for ms in [1_000, 2_000, 3_000] {
+            coordinator.on_timeout(at(ms), &mut out);
+        }
+        assert!(proposals(&out).is_empty(), "{out:?}");
     }
 
     #[test]
