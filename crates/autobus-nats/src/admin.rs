@@ -1543,22 +1543,74 @@ pub struct ShardForceEndResponse {
     pub gone: Vec<String>,
 }
 
+/// One member or potential copy holder missing from `--gone` during a
+/// preflight `$AB.API.SHARD.FORCE_END` review.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingGoneNode {
+    /// Node ID that has not reported (fenced form) or may still hold the range
+    /// (decided/recovered form).
+    pub node: NodeId,
+    /// Whether the node is currently marked up in the registry view.
+    pub up: bool,
+    /// Last boot incarnation (`GENERATION:NODE:SLOT`) offered for `--gone`,
+    /// populated only when the node is down.
+    pub down_boot: Option<String>,
+}
+
 /// Failure building a preflight `$AB.API.SHARD.FORCE_END` (`dry_run: true`)
 /// review from a [`RegistryView`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForceEndReviewError {
-    /// Required `--gone` nodes were not named; includes each missing node's
-    /// last boot incarnation from the view where known.
+    /// Required `--gone` nodes were not named; records each missing node's
+    /// liveness and offers a boot incarnation only when the node is down.
     MissingGone {
-        /// Missing node IDs in ascending order.
-        missing: Vec<NodeId>,
-        /// Last boot incarnations for those nodes where recorded.
-        last_boots: Vec<String>,
+        /// True for the decided/recovered bounded-range form
+        /// (`EpochView::may_hold`), false for the fenced form
+        /// (`EpochView::review`).
+        range_form: bool,
+        /// Missing nodes in ascending order.
+        missing: Vec<MissingGoneNode>,
     },
     /// The loss range exceeds the decided end or overlaps an existing loss.
     InvalidRange(String),
     /// Standard registry rejection mirrored from `apply`.
     Rejected(Rejected),
+}
+
+/// Formats the operator-facing refusal description for missing `--gone` nodes
+/// in `$AB.API.SHARD.FORCE_END` (`dry_run: true`). Live nodes state that they
+/// are up and may still answer without offering a boot to pass in `--gone`;
+/// down nodes offer their last boot incarnation where recorded.
+pub fn format_missing_gone_description(range_form: bool, missing: &[MissingGoneNode]) -> String {
+    let ids: Vec<String> = missing.iter().map(|m| m.node.0.to_string()).collect();
+    let details: Vec<String> = missing
+        .iter()
+        .map(|m| {
+            if m.up {
+                if range_form {
+                    format!(
+                        "node {} is up and may still hold a surviving copy and answer (wait or inspect before naming it gone)",
+                        m.node.0
+                    )
+                } else {
+                    format!(
+                        "node {} is up and may still answer (wait or inspect why it has not reported before naming it gone)",
+                        m.node.0
+                    )
+                }
+            } else if let Some(ref boot) = m.down_boot {
+                format!("node {} is down (--gone {boot})", m.node.0)
+            } else {
+                format!("node {} is down (no boot recorded)", m.node.0)
+            }
+        })
+        .collect();
+    let prefix = if range_form {
+        "range may still be held by"
+    } else {
+        "missing tail reports from"
+    };
+    format!("{prefix} nodes [{}]: {}", ids.join(","), details.join("; "))
 }
 
 impl ShardForceEndRequest {
@@ -1765,20 +1817,31 @@ pub fn build_force_end_review(
 
     let gone_nodes: BTreeSet<NodeId> = parsed.gone.iter().map(|h| h.node).collect();
     let gone_strings: Vec<String> = parsed.gone.iter().map(ToString::to_string).collect();
-    let missing_boots = |missing: &[NodeId]| -> Vec<String> {
+    let describe_missing = |missing: &[NodeId]| -> Vec<MissingGoneNode> {
         missing
             .iter()
-            .filter_map(|node_id| {
-                let gen_id = active_gen?;
-                let boot_slot = view.nodes.get(node_id)?.boot?;
-                Some(
-                    Incarnation {
-                        generation: gen_id,
-                        node: *node_id,
-                        boot_slot,
-                    }
-                    .to_string(),
-                )
+            .map(|&node_id| {
+                let node_view = view.nodes.get(&node_id);
+                let up = node_view.is_some_and(|n| n.up);
+                let down_boot = if up {
+                    None
+                } else {
+                    active_gen
+                        .zip(node_view.and_then(|n| n.boot))
+                        .map(|(gen_id, boot_slot)| {
+                            Incarnation {
+                                generation: gen_id,
+                                node: node_id,
+                                boot_slot,
+                            }
+                            .to_string()
+                        })
+                };
+                MissingGoneNode {
+                    node: node_id,
+                    up,
+                    down_boot,
+                }
             })
             .collect()
     };
@@ -1803,10 +1866,9 @@ pub fn build_force_end_review(
                 gone: gone_strings,
             }),
             Err(Rejected::IncompleteEvidence { missing }) => {
-                let last_boots = missing_boots(&missing);
                 Err(ForceEndReviewError::MissingGone {
-                    missing,
-                    last_boots,
+                    range_form: false,
+                    missing: describe_missing(&missing),
                 })
             }
             Err(other) => Err(ForceEndReviewError::Rejected(other)),
@@ -1845,10 +1907,9 @@ pub fn build_force_end_review(
                 .filter(|node| !gone_nodes.contains(node))
                 .collect();
             if !missing.is_empty() {
-                let last_boots = missing_boots(&missing);
                 return Err(ForceEndReviewError::MissingGone {
-                    missing,
-                    last_boots,
+                    range_form: true,
+                    missing: describe_missing(&missing),
                 });
             }
             let mut resulting_losses = decision.losses.clone();
@@ -4231,7 +4292,8 @@ mod tests {
             });
         }
 
-        // 1. Fenced without naming silent node 3 -> MissingGone with last boot 3:20.
+        // 1. Fenced without naming silent down node 3 -> MissingGone offers 3:20;
+        //    when node 3 is UP -> MissingGone says up without offering 3:20.
         let parsed_no_gone = ShardForceEndRequest {
             request_id: None,
             shard: 1,
@@ -4248,13 +4310,46 @@ mod tests {
         }
         .parse_and_validate()
         .expect("parse");
+        let down_missing = vec![MissingGoneNode {
+            node: NodeId(3),
+            up: false,
+            down_boot: Some(inc(3, 20).to_string()),
+        }];
         assert_eq!(
             build_force_end_review(&view, &parsed_no_gone),
             Err(ForceEndReviewError::MissingGone {
-                missing: vec![NodeId(3)],
-                last_boots: vec![inc(3, 20).to_string()],
+                range_form: false,
+                missing: down_missing.clone(),
             })
         );
+        let down_desc = format_missing_gone_description(false, &down_missing);
+        assert!(down_desc.contains("node 3 is down"), "desc={down_desc}");
+        assert!(
+            down_desc.contains(&inc(3, 20).to_string()),
+            "desc={down_desc}"
+        );
+
+        let mut up_view = view.clone();
+        Arc::make_mut(&mut up_view.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        let up_missing = vec![MissingGoneNode {
+            node: NodeId(3),
+            up: true,
+            down_boot: None,
+        }];
+        assert_eq!(
+            build_force_end_review(&up_view, &parsed_no_gone),
+            Err(ForceEndReviewError::MissingGone {
+                range_form: false,
+                missing: up_missing.clone(),
+            })
+        );
+        let up_desc = format_missing_gone_description(false, &up_missing);
+        assert!(up_desc.contains("node 3 is up"), "desc={up_desc}");
+        assert!(up_desc.contains("may still answer"), "desc={up_desc}");
+        assert!(!up_desc.contains(&inc(3, 20).to_string()), "desc={up_desc}");
 
         // 2. Naming the old epoch member boot 3:8 instead of current last boot 3:20 -> StaleIncarnation.
         let parsed_stale_gone = ShardForceEndRequest {
@@ -4380,9 +4475,66 @@ mod tests {
         assert_eq!(
             build_force_end_review(&view, &rec_req),
             Err(ForceEndReviewError::MissingGone {
-                missing: vec![NodeId(3)],
-                last_boots: vec![inc(3, 20).to_string()],
+                range_form: true,
+                missing: vec![MissingGoneNode {
+                    node: NodeId(3),
+                    up: false,
+                    down_boot: Some(inc(3, 20).to_string()),
+                }],
             })
+        );
+
+        // Omitting both live node 1 and down node 3 in the range form reports
+        // each node's liveness and offers a boot ONLY for down node 3.
+        let rec_no_gone = ShardForceEndRequest {
+            request_id: None,
+            shard: 1,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "recovered".into(),
+            decision_version: Some(1),
+            loss_range: Some(OffsetRangeInfo {
+                first: 30,
+                last: 40,
+            }),
+            reviewed: None,
+            gone: Vec::new(),
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse");
+        let mixed_missing = vec![
+            MissingGoneNode {
+                node: NodeId(1),
+                up: true,
+                down_boot: None,
+            },
+            MissingGoneNode {
+                node: NodeId(3),
+                up: false,
+                down_boot: Some(inc(3, 20).to_string()),
+            },
+        ];
+        assert_eq!(
+            build_force_end_review(&view, &rec_no_gone),
+            Err(ForceEndReviewError::MissingGone {
+                range_form: true,
+                missing: mixed_missing.clone(),
+            })
+        );
+        let mixed_desc = format_missing_gone_description(true, &mixed_missing);
+        assert!(mixed_desc.contains("node 1 is up"), "desc={mixed_desc}");
+        assert!(mixed_desc.contains("surviving copy"), "desc={mixed_desc}");
+        assert!(
+            !mixed_desc.contains(&inc(1, 6).to_string()),
+            "live node boot must not be offered: {mixed_desc}"
+        );
+        assert!(mixed_desc.contains("node 3 is down"), "desc={mixed_desc}");
+        assert!(
+            mixed_desc.contains(&inc(3, 20).to_string()),
+            "desc={mixed_desc}"
         );
 
         let overlap_req = ShardForceEndRequest {
