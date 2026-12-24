@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use autobus_core::id::{ClusterId, Incarnation, JoinToken, ShardId, TokenId};
+use autobus_core::id::{ClusterId, GenerationId, Incarnation, JoinToken, ShardId, TokenId};
 use autobus_nats::{
     Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse,
     LossRangeInfo, NodeInfo, NodeListRequest, NodeListResponse, NodePromoteRequest,
@@ -778,9 +778,21 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
                 }
             }
         };
+        let nodes = if parsed_preview.gone.is_empty() {
+            Vec::new()
+        } else {
+            match fetch_all_nodes(&mut client, global, "shard force-end", op_timeout).await {
+                Ok(nodes) => nodes,
+                Err(code) => {
+                    client.close().await;
+                    return code;
+                }
+            }
+        };
         client.close().await;
 
-        let token = format_force_end_confirm_token(&review);
+        let live_gone = find_live_gone_nodes(&parsed_preview.gone, &nodes);
+        let token = format_force_end_confirm_token(&review, &nodes);
         eprintln!(
             "autobus shard force-end: review required before applying (nothing was proposed):"
         );
@@ -812,15 +824,31 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         } else {
             eprintln!("  gone: [{}]", review.gone.join(","));
         }
+        if !live_gone.is_empty() {
+            for inc in &live_gone {
+                if review.phase == "fenced" {
+                    eprintln!(
+                        "  WARNING: node {} ({inc}) in --gone is currently UP in the registry view (it may still answer; wait or inspect why it has not reported before giving up what it holds)",
+                        inc.node.0
+                    );
+                } else {
+                    eprintln!(
+                        "  WARNING: node {} ({inc}) in --gone is currently UP in the registry view (it may still hold a surviving copy and answer; wait or inspect before declaring loss)",
+                        inc.node.0
+                    );
+                }
+            }
+        }
         eprintln!("To apply this exact force-end, re-run with:\n  --confirm-force-end {token}");
         return EXIT_INVALID_ARG;
     };
 
     // Apply step: parse and verify the operator's confirmation token against
-    // the exact CLI flags, extracting the reviewed end/losses for fenced epochs
-    // without re-deriving fresh values.
-    let reviewed = match parse_force_end_confirm_token(
+    // the exact CLI flags (including generation), extracting the reviewed
+    // end/losses for fenced epochs without re-deriving fresh values.
+    let parsed_token = match parse_force_end_confirm_token(
         confirm_token,
+        parsed_preview.key.generation,
         args.shard,
         args.epoch,
         &args.expected_state,
@@ -828,7 +856,7 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         loss_range,
         &parsed_preview.gone,
     ) {
-        Ok(reviewed) => reviewed,
+        Ok(tok) => tok,
         Err(msg) => {
             eprintln!("autobus shard force-end: {msg}");
             return EXIT_INVALID_ARG;
@@ -848,7 +876,7 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         expected_state: args.expected_state,
         decision_version: args.decision_version,
         loss_range,
-        reviewed,
+        reviewed: parsed_token.reviewed,
         gone: args.gone,
         accept_loss: true,
         reason,
@@ -863,6 +891,43 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
         Ok(pair) => pair,
         Err(code) => return code,
     };
+
+    // Re-check node liveness before sending: a node that was down at review
+    // and is now up (or whose live state changed) invalidates the confirmation
+    // token so the operator must review again.
+    if !parsed_preview.gone.is_empty() {
+        let nodes = match fetch_all_nodes(&mut client, global, "shard force-end", op_timeout).await
+        {
+            Ok(nodes) => nodes,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+        let current_up: Vec<u64> = find_live_gone_nodes(&parsed_preview.gone, &nodes)
+            .into_iter()
+            .map(|inc| inc.node.0)
+            .collect();
+        if current_up != parsed_token.confirmed_up {
+            let newly_up: Vec<u64> = current_up
+                .iter()
+                .copied()
+                .filter(|id| !parsed_token.confirmed_up.contains(id))
+                .collect();
+            if !newly_up.is_empty() {
+                eprintln!(
+                    "autobus shard force-end: confirmation token no longer fits: node(s) [{}] are now UP in the registry view and may still answer; re-run without --confirm-force-end to review again",
+                    join_u64(&newly_up)
+                );
+            } else {
+                eprintln!(
+                    "autobus shard force-end: confirmation token no longer fits (live status of --gone nodes changed since review); re-run without --confirm-force-end to review again"
+                );
+            }
+            client.close().await;
+            return EXIT_INVALID_ARG;
+        }
+    }
 
     // Only the exact same request (same request_id, same reviewed/expect/range)
     // is ever retried on transient transport/503 errors. ReviewChanged and
@@ -964,7 +1029,21 @@ fn format_loss_ranges(losses: &[LossRangeInfo]) -> String {
         .join(",")
 }
 
-fn format_gone_pairs_from_strings(gone: &[String]) -> String {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedForceEndToken {
+    reviewed: Option<ReviewedEndInfo>,
+    confirmed_up: Vec<u64>,
+}
+
+fn find_live_gone_nodes(gone: &[Incarnation], nodes: &[NodeInfo]) -> Vec<Incarnation> {
+    let up_nodes: HashMap<u64, bool> = nodes.iter().map(|n| (n.node_id, n.up)).collect();
+    gone.iter()
+        .copied()
+        .filter(|inc| up_nodes.get(&inc.node.0).copied().unwrap_or(false))
+        .collect()
+}
+
+fn format_gone_pairs_from_strings(gone: &[String], nodes: &[NodeInfo]) -> String {
     if gone.is_empty() {
         return "none".to_owned();
     }
@@ -973,21 +1052,28 @@ fn format_gone_pairs_from_strings(gone: &[String]) -> String {
         .filter_map(|s| s.parse::<Incarnation>().ok())
         .collect();
     parsed.sort_by_key(|inc| (inc.node, inc.boot_slot));
-    format_gone_pairs(&parsed)
+    format_gone_pairs(&parsed, nodes)
 }
 
-fn format_gone_pairs(gone: &[Incarnation]) -> String {
+fn format_gone_pairs(gone: &[Incarnation], nodes: &[NodeInfo]) -> String {
     if gone.is_empty() {
         return "none".to_owned();
     }
+    let up_nodes: HashMap<u64, bool> = nodes.iter().map(|n| (n.node_id, n.up)).collect();
     gone.iter()
-        .map(|inc| format!("{}:{}", inc.node.0, inc.boot_slot.0))
+        .map(|inc| {
+            if up_nodes.get(&inc.node.0).copied().unwrap_or(false) {
+                format!("{}:{}=up", inc.node.0, inc.boot_slot.0)
+            } else {
+                format!("{}:{}", inc.node.0, inc.boot_slot.0)
+            }
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
 
-fn format_force_end_confirm_token(resp: &ShardForceEndResponse) -> String {
-    let gone_part = format_gone_pairs_from_strings(&resp.gone);
+fn format_force_end_confirm_token(resp: &ShardForceEndResponse, nodes: &[NodeInfo]) -> String {
+    let gone_part = format_gone_pairs_from_strings(&resp.gone, nodes);
     if resp.phase == "fenced" {
         let end = resp.end.unwrap_or(0);
         let losses_part = if resp.losses.is_empty() {
@@ -996,8 +1082,8 @@ fn format_force_end_confirm_token(resp: &ShardForceEndResponse) -> String {
             format_loss_ranges(&resp.losses)
         };
         format!(
-            "shard-{}/e{}:fenced:end={}:losses={}:gone={}",
-            resp.shard, resp.epoch, end, losses_part, gone_part
+            "shard-{}/{}/e{}:fenced:end={}:losses={}:gone={}",
+            resp.shard, resp.generation, resp.epoch, end, losses_part, gone_part
         )
     } else {
         let version = resp.decision_version.unwrap_or(0);
@@ -1005,31 +1091,58 @@ fn format_force_end_confirm_token(resp: &ShardForceEndResponse) -> String {
             .loss_range
             .expect("decided/recovered review includes loss_range");
         format!(
-            "shard-{}/e{}:{}:v{}:range={}:{}:gone={}",
-            resp.shard, resp.epoch, resp.phase, version, range.first, range.last, gone_part
+            "shard-{}/{}/e{}:{}:v{}:range={}:{}:gone={}",
+            resp.shard,
+            resp.generation,
+            resp.epoch,
+            resp.phase,
+            version,
+            range.first,
+            range.last,
+            gone_part
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_force_end_confirm_token(
     raw: &str,
+    generation: GenerationId,
     shard: u32,
     epoch: u32,
     expected_state: &str,
     decision_version: Option<u32>,
     loss_range: Option<OffsetRangeInfo>,
     gone: &[Incarnation],
-) -> Result<Option<ReviewedEndInfo>, String> {
+) -> Result<ParsedForceEndToken, String> {
     let mismatch = || {
         "invalid or mismatched --confirm-force-end token; re-run without --confirm-force-end to review again"
             .to_owned()
     };
-    let expected_gone = format_gone_pairs(gone);
-    let prefix = format!("shard-{shard}/e{epoch}:{expected_state}:");
+    let prefix = format!("shard-{shard}/{generation}/e{epoch}:{expected_state}:");
     let rest = raw.strip_prefix(&prefix).ok_or_else(mismatch)?;
     let (body, gone_part) = rest.rsplit_once(":gone=").ok_or_else(mismatch)?;
-    if gone_part != expected_gone {
-        return Err(mismatch());
+
+    let mut confirmed_up = Vec::new();
+    if gone.is_empty() {
+        if gone_part != "none" {
+            return Err(mismatch());
+        }
+    } else {
+        let items: Vec<&str> = gone_part.split(',').collect();
+        if items.len() != gone.len() {
+            return Err(mismatch());
+        }
+        for (item, inc) in items.iter().zip(gone.iter()) {
+            let base = format!("{}:{}", inc.node.0, inc.boot_slot.0);
+            if *item == base {
+                // Confirmed as down at review time.
+            } else if item.strip_suffix("=up") == Some(base.as_str()) {
+                confirmed_up.push(inc.node.0);
+            } else {
+                return Err(mismatch());
+            }
+        }
     }
 
     if expected_state == "fenced" {
@@ -1056,7 +1169,10 @@ fn parse_force_end_confirm_token(
         };
         let reviewed = ReviewedEndInfo { end, losses };
         reviewed.to_core().map_err(|_| mismatch())?;
-        Ok(Some(reviewed))
+        Ok(ParsedForceEndToken {
+            reviewed: Some(reviewed),
+            confirmed_up,
+        })
     } else {
         let expected_v = decision_version.ok_or_else(mismatch)?;
         let expected_range = loss_range.ok_or_else(mismatch)?;
@@ -1067,7 +1183,10 @@ fn parse_force_end_confirm_token(
         if body != expected_body {
             return Err(mismatch());
         }
-        Ok(None)
+        Ok(ParsedForceEndToken {
+            reviewed: None,
+            confirmed_up,
+        })
     }
 }
 
@@ -1128,9 +1247,13 @@ async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArg
     let mut named_incarnations = Vec::with_capacity(1 + parsed.members.len());
     named_incarnations.push(parsed.sequencer);
     named_incarnations.extend(parsed.members.iter().copied());
-    if let Some(warning) =
-        evaluate_abandon_risk(args.shard, args.epoch, &named_incarnations, &nodes)
-        && args.confirm_abandon_risk.as_deref() != Some(warning.confirm_token.as_str())
+    if let Some(warning) = evaluate_abandon_risk(
+        parsed.key.generation,
+        args.shard,
+        args.epoch,
+        &named_incarnations,
+        &nodes,
+    ) && args.confirm_abandon_risk.as_deref() != Some(warning.confirm_token.as_str())
     {
         let level = if warning.loses_voter_majority {
             "CRITICAL"
@@ -1138,8 +1261,8 @@ async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArg
             "WARNING"
         };
         eprintln!(
-            "autobus shard abandon-epoch: {level}: abandoning shard {} epoch {} carries live or quorum risks in the current registry view:",
-            args.shard, args.epoch
+            "autobus shard abandon-epoch: {level}: abandoning shard {} epoch {}/{} carries live or quorum risks in the current registry view:",
+            args.shard, parsed.key.generation, args.epoch
         );
         for line in &warning.lines {
             eprintln!("  - {line}");
@@ -1242,6 +1365,7 @@ async fn fetch_all_nodes(
 }
 
 fn evaluate_abandon_risk(
+    generation: GenerationId,
     shard: u32,
     epoch: u32,
     named: &[Incarnation],
@@ -1317,7 +1441,10 @@ fn evaluate_abandon_risk(
     }
     Some(AbandonRiskWarning {
         lines,
-        confirm_token: format!("shard-{shard}/e{epoch}:{}", token_parts.join(",")),
+        confirm_token: format!(
+            "shard-{shard}/{generation}/e{epoch}:{}",
+            token_parts.join(",")
+        ),
         loses_voter_majority,
     })
 }
@@ -2162,7 +2289,7 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use autobus_core::id::{GenerationId, NodeId, Slot};
+    use autobus_core::id::{NodeId, Slot};
 
     use super::*;
 
@@ -2195,19 +2322,22 @@ mod tests {
 
     #[test]
     fn abandon_risk_is_none_when_named_non_voters_are_down_on_same_boot() {
+        let gen_id = GenerationId([0xaa; 16]);
         let nodes = vec![
             mk_node(1, false, Some(11), false),
             mk_node(2, false, Some(12), false),
             mk_node(3, true, Some(13), true),
         ];
         assert_eq!(
-            evaluate_abandon_risk(1, 2, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes),
+            evaluate_abandon_risk(gen_id, 1, 2, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes),
             None
         );
     }
 
     #[test]
     fn abandon_risk_warns_for_up_incarnation_newer_boot_and_voter_quorum() {
+        let gen_id = GenerationId([0xaa; 16]);
+        let other_gen = GenerationId([0xbb; 16]);
         // 3 voters (1, 2, 3): node 1 is UP on named boot (voter), node 2 booted
         // since (12 -> 25, voter, not banning its current boot), node 3 is up voter.
         let nodes = vec![
@@ -2215,10 +2345,17 @@ mod tests {
             mk_node(2, true, Some(25), true),
             mk_node(3, true, Some(13), true),
         ];
-        let w = evaluate_abandon_risk(4, 1, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes)
+        let w = evaluate_abandon_risk(gen_id, 4, 1, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes)
             .expect("warning expected");
         assert!(!w.loses_voter_majority);
-        assert_eq!(w.confirm_token, "shard-4/e1:1:11=up,2:12->25,voters=2/3");
+        assert_eq!(
+            w.confirm_token,
+            format!("shard-4/{gen_id}/e1:1:11=up,2:12->25,voters=2/3")
+        );
+        let w_other =
+            evaluate_abandon_risk(other_gen, 4, 1, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes)
+                .expect("other gen warning expected");
+        assert_ne!(w.confirm_token, w_other.confirm_token);
         assert!(w.lines.iter().any(|l| l.contains("currently UP")));
         assert!(w.lines.iter().any(|l| l.contains("current boot slot 25")));
         assert!(w.lines.iter().any(|l| l.contains("2 of 3 voters")));
@@ -2229,10 +2366,19 @@ mod tests {
             mk_node(2, false, Some(12), true),
             mk_node(3, true, Some(13), true),
         ];
-        let w2 = evaluate_abandon_risk(4, 1, &[mk_inc(1, 11), mk_inc(2, 12)], &nodes_quorum_loss)
-            .expect("quorum loss warning expected");
+        let w2 = evaluate_abandon_risk(
+            gen_id,
+            4,
+            1,
+            &[mk_inc(1, 11), mk_inc(2, 12)],
+            &nodes_quorum_loss,
+        )
+        .expect("quorum loss warning expected");
         assert!(w2.loses_voter_majority);
-        assert_eq!(w2.confirm_token, "shard-4/e1:voters=1/3:no-majority");
+        assert_eq!(
+            w2.confirm_token,
+            format!("shard-4/{gen_id}/e1:voters=1/3:no-majority")
+        );
         assert!(w2.lines.iter().any(|l| l.contains("CRITICAL")));
         assert!(w2.lines.iter().any(|l| l.contains("1 of 3 voters")));
         assert!(w2.lines.iter().any(|l| l.contains("NO MAJORITY")));
@@ -2241,6 +2387,7 @@ mod tests {
     #[test]
     fn force_end_confirm_token_round_trips_and_rejects_mismatches() {
         let gen_id = GenerationId([0xaa; 16]);
+        let other_gen = GenerationId([0xbb; 16]);
         let g3 = Incarnation {
             generation: gen_id,
             node: NodeId(3),
@@ -2251,8 +2398,12 @@ mod tests {
             node: NodeId(1),
             boot_slot: Slot(11),
         };
+        let nodes_1_up_3_down = vec![
+            mk_node(1, true, Some(11), true),
+            mk_node(3, false, Some(20), true),
+        ];
 
-        // Fenced clean ("nothing would be lost").
+        // Fenced clean ("nothing would be lost") with node 3 down.
         let clean_resp = ShardForceEndResponse {
             dry_run: true,
             shard: 2,
@@ -2265,15 +2416,20 @@ mod tests {
             losses: Vec::new(),
             gone: vec![g3.to_string()],
         };
-        let tok_clean = format_force_end_confirm_token(&clean_resp);
-        assert_eq!(tok_clean, "shard-2/e4:fenced:end=100:losses=none:gone=3:20");
-        let parsed = parse_force_end_confirm_token(&tok_clean, 2, 4, "fenced", None, None, &[g3])
-            .expect("clean token parses")
-            .expect("reviewed");
-        assert_eq!(parsed.end, 100);
-        assert!(parsed.losses.is_empty());
+        let tok_clean = format_force_end_confirm_token(&clean_resp, &nodes_1_up_3_down);
+        assert_eq!(
+            tok_clean,
+            format!("shard-2/{gen_id}/e4:fenced:end=100:losses=none:gone=3:20")
+        );
+        let parsed =
+            parse_force_end_confirm_token(&tok_clean, gen_id, 2, 4, "fenced", None, None, &[g3])
+                .expect("clean token parses");
+        let reviewed = parsed.reviewed.expect("reviewed");
+        assert_eq!(reviewed.end, 100);
+        assert!(reviewed.losses.is_empty());
+        assert!(parsed.confirmed_up.is_empty());
 
-        // Fenced dirty with unknown tail.
+        // Fenced dirty with unknown tail and node 1 UP -> carries `1:11=up`.
         let dirty_resp = ShardForceEndResponse {
             losses: vec![LossRangeInfo {
                 first: 81,
@@ -2283,25 +2439,34 @@ mod tests {
             gone: vec![g1.to_string(), g3.to_string()],
             ..clean_resp.clone()
         };
-        let tok_dirty = format_force_end_confirm_token(&dirty_resp);
+        let tok_dirty = format_force_end_confirm_token(&dirty_resp, &nodes_1_up_3_down);
         assert_eq!(
             tok_dirty,
-            "shard-2/e4:fenced:end=80:losses=81:end:gone=1:11,3:20"
+            format!("shard-2/{gen_id}/e4:fenced:end=80:losses=81:end:gone=1:11=up,3:20")
         );
-        let parsed_dirty =
-            parse_force_end_confirm_token(&tok_dirty, 2, 4, "fenced", None, None, &[g1, g3])
-                .expect("dirty token parses")
-                .expect("reviewed");
-        assert_eq!(parsed_dirty.end, 80);
+        let parsed_dirty = parse_force_end_confirm_token(
+            &tok_dirty,
+            gen_id,
+            2,
+            4,
+            "fenced",
+            None,
+            None,
+            &[g1, g3],
+        )
+        .expect("dirty token parses");
+        let dirty_reviewed = parsed_dirty.reviewed.expect("reviewed");
+        assert_eq!(dirty_reviewed.end, 80);
         assert_eq!(
-            parsed_dirty.losses,
+            dirty_reviewed.losses,
             vec![LossRangeInfo {
                 first: 81,
                 last: None
             }]
         );
+        assert_eq!(parsed_dirty.confirmed_up, vec![1]);
 
-        // Decided/recovered form.
+        // Decided/recovered form with live node 1.
         let rec_resp = ShardForceEndResponse {
             dry_run: true,
             shard: 0,
@@ -2317,11 +2482,15 @@ mod tests {
             }],
             gone: vec![g1.to_string()],
         };
-        let tok_rec = format_force_end_confirm_token(&rec_resp);
-        assert_eq!(tok_rec, "shard-0/e1:recovered:v2:range=5:9:gone=1:11");
+        let tok_rec = format_force_end_confirm_token(&rec_resp, &nodes_1_up_3_down);
+        assert_eq!(
+            tok_rec,
+            format!("shard-0/{gen_id}/e1:recovered:v2:range=5:9:gone=1:11=up")
+        );
         assert_eq!(
             parse_force_end_confirm_token(
                 &tok_rec,
+                gen_id,
                 0,
                 1,
                 "recovered",
@@ -2329,22 +2498,33 @@ mod tests {
                 Some(OffsetRangeInfo { first: 5, last: 9 }),
                 &[g1],
             ),
-            Ok(None)
+            Ok(ParsedForceEndToken {
+                reviewed: None,
+                confirmed_up: vec![1],
+            })
         );
 
-        // Any mismatch on shard, epoch, state, version, range, or gone fails.
+        // Any mismatch on generation, shard, epoch, state, version, range, or gone fails.
         assert!(
-            parse_force_end_confirm_token(&tok_clean, 9, 4, "fenced", None, None, &[g3]).is_err()
+            parse_force_end_confirm_token(&tok_clean, other_gen, 2, 4, "fenced", None, None, &[g3])
+                .is_err()
         );
         assert!(
-            parse_force_end_confirm_token(&tok_clean, 2, 5, "fenced", None, None, &[g3]).is_err()
+            parse_force_end_confirm_token(&tok_clean, gen_id, 9, 4, "fenced", None, None, &[g3])
+                .is_err()
         );
         assert!(
-            parse_force_end_confirm_token(&tok_clean, 2, 4, "fenced", None, None, &[g1]).is_err()
+            parse_force_end_confirm_token(&tok_clean, gen_id, 2, 5, "fenced", None, None, &[g3])
+                .is_err()
+        );
+        assert!(
+            parse_force_end_confirm_token(&tok_clean, gen_id, 2, 4, "fenced", None, None, &[g1])
+                .is_err()
         );
         assert!(
             parse_force_end_confirm_token(
                 &tok_rec,
+                gen_id,
                 0,
                 1,
                 "recovered",
@@ -2357,6 +2537,7 @@ mod tests {
         assert!(
             parse_force_end_confirm_token(
                 &tok_rec,
+                gen_id,
                 0,
                 1,
                 "recovered",

@@ -2419,7 +2419,9 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         Err(AdminError::NotAdmin)
     );
 
-    // 3. Fenced dry-run: missing silent node 4 -> 409 incomplete_evidence naming node 4 & last boot 4:24;
+    // 3. Fenced dry-run: missing silent down node 4 -> 409 incomplete_evidence naming
+    //    node 4 as down with boot 4:24; if node 4 is UP -> says up and may still answer
+    //    without offering boot 4:24 (yet naming 4:24 directly is still allowed on the subject);
     //    stale boot 4:14 -> 409 stale_incarnation; clean preview -> end=100, losses=[].
     let mut missing_gone = fenced_preview.clone();
     missing_gone.gone.clear();
@@ -2428,9 +2430,46 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         Err(ClientError::Server(ref env))
             if env.error.code == 409
                 && env.error.reason == "incomplete_evidence"
-                && env.error.description.contains('4')
+                && env.error.description.contains("node 4 is down")
                 && env.error.description.contains(&format!("{GEN2}:4:24"))
     ));
+
+    // Flip node 4 to up: refusal states it is up and may still answer and does NOT offer 4:24,
+    // while explicitly naming 4:24 in the subject itself still succeeds.
+    {
+        let mut live_view = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut live_view.nodes)
+            .get_mut(&NodeId(4))
+            .expect("node 4")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(live_view)));
+    }
+    let live_err = admin_client
+        .force_end(&missing_gone)
+        .await
+        .expect_err("missing live node 4 refused");
+    assert!(matches!(
+        live_err,
+        ClientError::Server(ref env)
+            if env.error.code == 409
+                && env.error.reason == "incomplete_evidence"
+                && env.error.description.contains("node 4 is up")
+                && env.error.description.contains("may still answer")
+                && !env.error.description.contains(&format!("{GEN2}:4:24"))
+    ));
+    let live_named = admin_client
+        .force_end(&fenced_preview)
+        .await
+        .expect("subject still allows naming a live node as gone");
+    assert_eq!(live_named.end, Some(100));
+    {
+        let mut down_view = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut down_view.nodes)
+            .get_mut(&NodeId(4))
+            .expect("node 4")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(down_view)));
+    }
 
     let mut stale_gone = fenced_preview.clone();
     stale_gone.gone = vec![format!("{GEN2}:4:14")];
@@ -2587,6 +2626,20 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         .await
         .expect("confirm stop ok");
 
+    let mut rec_missing_both = rec_preview_req.clone();
+    rec_missing_both.gone.clear();
+    assert!(matches!(
+        admin_client.force_end(&rec_missing_both).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "incomplete_evidence"
+                && env.error.description.contains("node 1 is up")
+                && env.error.description.contains("surviving copy")
+                && !env.error.description.contains(&format!("{GEN2}:1:11"))
+                && env.error.description.contains("node 4 is down")
+                && env.error.description.contains(&format!("{GEN2}:4:24"))
+    ));
+
     let mut rec_missing_4 = rec_preview_req.clone();
     rec_missing_4.gone = vec![format!("{GEN2}:1:11")];
     assert!(matches!(
@@ -2594,7 +2647,8 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         Err(ClientError::Server(ref env))
             if env.error.code == 409
                 && env.error.reason == "incomplete_evidence"
-                && env.error.description.contains('4')
+                && env.error.description.contains("node 4 is down")
+                && env.error.description.contains(&format!("{GEN2}:4:24"))
     ));
 
     let rec_preview = admin_client
