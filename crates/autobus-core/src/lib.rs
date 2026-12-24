@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 pub mod codec;
+pub mod evidence;
 pub mod hash;
 pub mod id;
 pub mod ingress;

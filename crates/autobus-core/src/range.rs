@@ -156,6 +156,46 @@ pub fn retained(after: Offset, end: Offset, losses: &[LossRange]) -> Vec<OffsetR
     stretches
 }
 
+/// The offsets that `a` and `b` share.
+pub fn intersect(a: OffsetRange, b: OffsetRange) -> Option<OffsetRange> {
+    OffsetRange::new(a.first.max(b.first), a.last.min(b.last))
+}
+
+/// `ranges` in ascending order, with those that touch or overlap joined.
+pub fn union(mut ranges: Vec<OffsetRange>) -> Vec<OffsetRange> {
+    ranges.sort_unstable();
+    let mut joined: Vec<OffsetRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match joined.last_mut() {
+            Some(last) if last.last.next().is_none_or(|next| range.first <= next) => {
+                last.last = last.last.max(range.last);
+            }
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
+/// The parts of `ranges` outside `holes`. Both must be ascending and
+/// disjoint, and so is the result.
+pub fn without(ranges: &[OffsetRange], holes: &[OffsetRange]) -> Vec<OffsetRange> {
+    let mut left = Vec::new();
+    for range in ranges {
+        let mut rest = Some(*range);
+        for hole in holes {
+            let Some(whole) = rest.filter(|rest| intersect(*rest, *hole).is_some()) else {
+                continue;
+            };
+            let below = hole.first.get().checked_sub(1).and_then(Offset::new);
+            left.extend(below.and_then(|below| OffsetRange::new(whole.first, below)));
+            let above = hole.last.next();
+            rest = above.and_then(|above| OffsetRange::new(above, whole.last));
+        }
+        left.extend(rest);
+    }
+    left
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +241,25 @@ mod tests {
         assert!(tail.contains(offset(7)) && tail.contains(Offset::MAX));
         assert!(!tail.contains(offset(6)));
         assert_eq!(LossRange::unknown_tail(Offset::ZERO), None);
+    }
+
+    #[test]
+    fn ranges_join_where_they_touch_and_split_around_holes() {
+        assert_eq!(intersect(range(1, 5), range(5, 9)), Some(range(5, 5)));
+        assert_eq!(intersect(range(1, 4), range(5, 9)), None);
+        assert_eq!(
+            union(vec![range(7, 9), range(1, 3), range(4, 5), range(2, 2)]),
+            [range(1, 5), range(7, 9)]
+        );
+        let top = Offset::MAX.get();
+        assert_eq!(union(vec![range(1, top), range(9, top)]), [range(1, top)]);
+        assert_eq!(
+            without(&[range(1, 9), range(20, 30)], &[range(3, 4), range(9, 22)]),
+            [range(1, 2), range(5, 8), range(23, 30)]
+        );
+        assert_eq!(without(&[range(3, 4)], &[range(1, 9)]), []);
+        assert_eq!(without(&[range(1, top)], &[range(2, top)]), [range(1, 1)]);
+        assert_eq!(without(&[range(1, 9)], &[]), [range(1, 9)]);
     }
 
     #[test]

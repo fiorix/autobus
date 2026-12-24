@@ -1,0 +1,576 @@
+//! What the evidence of a closed epoch says.
+//!
+//! Apply decides on these rules, the recovery coordinator proposes by
+//! them, and whoever advises an operator shows what they give. Each rule
+//! is here once, over the types of the seam, so that the three cannot
+//! disagree. Nothing here changes any state.
+
+use std::collections::BTreeSet;
+
+use crate::id::{NodeId, Offset};
+use crate::range::{LossRange, OffsetRange, intersect, union, without};
+use crate::registry::{
+    EpochView, MemberEvidence, Phase, Rejected, ReviewedEnd, SealAnswer, TailReport,
+};
+
+/// The end that the tails of the members that count give an epoch.
+///
+/// One clean tail is enough, because it holds every record that all
+/// members accepted; the lowest needs the least repair. Without one,
+/// every member has to report before the longest verified prefix can stand
+/// for the epoch, and what followed it is unknown. With no member at all
+/// everything is lost.
+///
+/// # Errors
+///
+/// The members without a report, in the order given, if no tail is clean.
+pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Vec<NodeId>> {
+    let reports = || tails.iter().filter_map(|(_, tail)| *tail);
+    let clean = reports().filter(|tail| tail.clean).map(|tail| tail.tail);
+    if let Some(end) = clean.min() {
+        return Ok(ReviewedEnd {
+            end,
+            losses: Vec::new(),
+        });
+    }
+    let missing: Vec<NodeId> = tails
+        .iter()
+        .filter(|(_, tail)| tail.is_none())
+        .map(|(node, _)| *node)
+        .collect();
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    let end = reports()
+        .map(|tail| tail.tail)
+        .max()
+        .unwrap_or(Offset::ZERO);
+    let losses = end.next().and_then(LossRange::unknown_tail);
+    Ok(ReviewedEnd {
+        end,
+        losses: losses.into_iter().collect(),
+    })
+}
+
+impl MemberEvidence {
+    /// This evidence with `answer` of the same member added, where the
+    /// member is proven durable through `durable`.
+    ///
+    /// The first fence stays: the refusal is permanent and a repeat adds
+    /// nothing. A tail is checked against itself and against what the
+    /// member said before, and takes back whatever either says is damaged
+    /// or gone. Whether the answer counts at all is not looked at: that
+    /// takes the epoch's members, their boots and the bans.
+    ///
+    /// # Errors
+    ///
+    /// [`Rejected::Contradiction`] naming the member.
+    pub fn merged(&self, durable: Offset, answer: &SealAnswer) -> Result<Self, Rejected> {
+        let tail = match &answer.tail {
+            Some(said) => {
+                let merged = merge_tail(durable, self.tail.as_ref(), said);
+                let node = answer.fence.member.node;
+                Some(merged.ok_or(Rejected::Contradiction { node })?)
+            }
+            None => self.tail.clone(),
+        };
+        Ok(Self {
+            fence: self.fence.or(Some(answer.fence)),
+            tail,
+        })
+    }
+}
+
+impl EpochView {
+    /// Whether the record of this epoch would change if `answer` were
+    /// applied on its own, for an epoch that has no end yet.
+    ///
+    /// A proposal is worth making only for an answer that says something
+    /// new, and one refused answer refuses all that are proposed with it.
+    /// So each answer is held against the record by itself, and not
+    /// against others that wait to be proposed. As for
+    /// [`MemberEvidence::merged`], bans and boots are the caller's to look
+    /// at.
+    ///
+    /// # Errors
+    ///
+    /// Why apply would refuse it: [`Rejected::NotMember`], or
+    /// [`Rejected::Contradiction`], which can name another member than the
+    /// one that answered, where the answer carries a commit above that
+    /// member's clean tail.
+    pub fn would_learn(&self, answer: &SealAnswer) -> Result<bool, Rejected> {
+        let member = answer.fence.member;
+        let Some(at) = self.replicas.iter().position(|known| *known == member) else {
+            return Err(Rejected::NotMember { node: member.node });
+        };
+        let known = self.evidence.members.get(at).cloned().unwrap_or_default();
+        let durable = self.durable.get(at).copied().unwrap_or(Offset::ZERO);
+        let merged = known.merged(durable, answer)?;
+        let reported = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.committed);
+        let committed = self.committed_prefix.max(reported);
+        // A clean tail holds everything that was committed.
+        for (index, replica) in self.replicas.iter().enumerate() {
+            let evidence = match index == at {
+                true => Some(&merged),
+                false => self.evidence.members.get(index),
+            };
+            let tail = evidence.and_then(|evidence| evidence.tail.as_ref());
+            if tail.is_some_and(|tail| tail.clean && tail.tail < committed) {
+                return Err(Rejected::Contradiction { node: replica.node });
+            }
+        }
+        Ok(merged != known)
+    }
+
+    /// The end that a forced end would fix from the evidence on record,
+    /// with the members in `gone` given up. No losses means that a member
+    /// that is left holds everything.
+    ///
+    /// An operator who names the lost members vouches for the rest, so
+    /// even beside a clean tail each of those has to have reported.
+    ///
+    /// # Errors
+    ///
+    /// [`Rejected::WrongState`] unless the epoch is fenced and has no end
+    /// yet. [`Rejected::IncompleteEvidence`] with the members that are
+    /// neither in `gone` nor have reported their tail.
+    pub fn review(&self, gone: &BTreeSet<NodeId>) -> Result<ReviewedEnd, Rejected> {
+        if self.phase != Phase::Fenced {
+            return Err(Rejected::WrongState {
+                phase: self.phase,
+                version: self.decision.as_ref().map(|decision| decision.version),
+            });
+        }
+        let tails: Vec<(NodeId, Option<&TailReport>)> = self
+            .replicas
+            .iter()
+            .filter(|member| !gone.contains(&member.node))
+            .map(|member| {
+                let known = self.evidence_of(member.node);
+                (member.node, known.and_then(|known| known.tail.as_ref()))
+            })
+            .collect();
+        let missing: Vec<NodeId> = tails
+            .iter()
+            .filter(|(_, tail)| tail.is_none())
+            .map(|(node, _)| *node)
+            .collect();
+        if !missing.is_empty() {
+            return Err(Rejected::IncompleteEvidence { missing });
+        }
+        end_of(&tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+    }
+
+    /// The nodes that may still hold a record of `range`, for an epoch
+    /// whose end is fixed. All of them have to be named as gone before the
+    /// range can be declared lost.
+    pub fn may_hold(&self, range: OffsetRange) -> BTreeSet<NodeId> {
+        let sources = self.decision.iter().flat_map(|decision| &decision.sources);
+        let listed = sources
+            .chain(&self.locations)
+            .filter(|copy| intersect(copy.range, range).is_some())
+            .map(|copy| copy.node);
+        // A member that never reported its tail may still hold what it
+        // once proved durable.
+        let silent = self
+            .replicas
+            .iter()
+            .enumerate()
+            .filter(|(at, member)| {
+                let reported = self
+                    .evidence_of(member.node)
+                    .is_some_and(|known| known.tail.is_some());
+                let durable = self.durable.get(*at).copied().unwrap_or(Offset::ZERO);
+                !reported && durable >= range.first()
+            })
+            .map(|(_, member)| member.node);
+        listed.chain(silent).collect()
+    }
+}
+
+// `said` checked against itself and against `known`, what the member said
+// before, or `None` where they cannot both be true.
+fn merge_tail(
+    durable: Offset,
+    known: Option<&TailReport>,
+    said: &TailReport,
+) -> Option<TailReport> {
+    let mut said = said.clone();
+    said.beyond.sort_unstable();
+    said.unavailable.sort_unstable();
+    let mut above: Vec<OffsetRange> = Vec::new();
+    above.extend(&said.beyond);
+    above.extend(&said.unavailable);
+    above.sort_unstable();
+    let disjoint = above
+        .windows(2)
+        .all(|pair| pair[0].last() < pair[1].first());
+    let above_tail = above.iter().all(|range| range.first() > said.tail);
+    // A range that touches the tail would have extended it.
+    let after_hole = said
+        .beyond
+        .first()
+        .is_none_or(|range| Some(range.first()) > said.tail.next());
+    // Nothing is trimmed, so a report that starts above zero is missing
+    // records it should hold.
+    let from_start = said.floor == Offset::ZERO;
+    let sized = (said.tail == Offset::ZERO) == (said.retained_bytes == 0);
+    // Stores accept no hole, so a clean tail has nothing above it, and it
+    // cannot end below what the member proved durable.
+    let whole = !said.clean || (above.is_empty() && durable <= said.tail);
+    // A fenced member accepts nothing more: a clean tail never moves,
+    // damage can only shorten it, and nothing makes a dirty one clean.
+    let repeats = match known {
+        Some(earlier) if earlier.clean => {
+            said.tail == earlier.tail || (!said.clean && said.tail < earlier.tail)
+        }
+        Some(_) => !said.clean,
+        None => true,
+    };
+    if !(disjoint && above_tail && after_hole && from_start && sized && whole && repeats) {
+        return None;
+    }
+    Some(match known {
+        Some(earlier) => withdraw(earlier, said),
+        // Joined like every later one, so that a repeat of the first
+        // report leaves the record as it is.
+        None => TailReport {
+            beyond: union(said.beyond),
+            unavailable: union(said.unavailable),
+            ..said
+        },
+    })
+}
+
+// `later` without anything that `earlier` or it says is damaged or gone.
+//
+// Reports carry no order, so the later one can be a delayed copy from
+// before the damage. A fenced member gains no records, and what it verifies
+// again it can prove with a repair receipt.
+fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
+    let held = |report: &TailReport| {
+        let prefix = OffsetRange::after(Offset::ZERO, report.tail);
+        union(
+            prefix
+                .into_iter()
+                .chain(report.beyond.iter().copied())
+                .collect(),
+        )
+    };
+    let mut withdrawn = without(&held(earlier), &held(&later));
+    withdrawn.extend(&earlier.unavailable);
+    withdrawn.extend(&later.unavailable);
+    let withdrawn = union(withdrawn);
+    let mut beyond = without(&held(&later), &withdrawn);
+    let from_start = beyond.first().map(OffsetRange::first) == Offset::ZERO.next();
+    let tail = match from_start {
+        true => beyond.remove(0).last(),
+        false => Offset::ZERO,
+    };
+    TailReport {
+        clean: later.clean,
+        floor: later.floor,
+        tail,
+        beyond,
+        unavailable: withdrawn,
+        committed: earlier.committed.max(later.committed),
+        // Between two reported tails the size is unknown. The larger one
+        // can only shrink the write budget.
+        retained_bytes: if tail == Offset::ZERO {
+            0
+        } else if tail == earlier.tail {
+            earlier.retained_bytes
+        } else {
+            later.retained_bytes
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::id::{Epoch, EpochKey, GenerationId, Incarnation, ShardId, Slot};
+    use crate::registry::{Decision, EpochEvidence, FenceReceipt, Location};
+
+    fn offset(value: u64) -> Offset {
+        Offset::new(value).expect("offset")
+    }
+
+    fn range(first: u64, last: u64) -> OffsetRange {
+        OffsetRange::new(offset(first), offset(last)).expect("range")
+    }
+
+    fn key() -> EpochKey {
+        EpochKey {
+            generation: GenerationId([1; 16]),
+            shard: ShardId(0),
+            epoch: Epoch::new(1).expect("epoch"),
+        }
+    }
+
+    fn boot(node: u64, slot: u64) -> Incarnation {
+        Incarnation {
+            generation: GenerationId([1; 16]),
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        }
+    }
+
+    fn report(clean: bool, tail: u64) -> TailReport {
+        TailReport {
+            clean,
+            floor: Offset::ZERO,
+            tail: offset(tail),
+            beyond: Vec::new(),
+            unavailable: Vec::new(),
+            committed: Offset::ZERO,
+            retained_bytes: 100 * tail,
+        }
+    }
+
+    // What `node` answers, which was assigned at slot `node`.
+    fn answer(node: u64, tail: Option<TailReport>) -> SealAnswer {
+        SealAnswer {
+            fence: FenceReceipt {
+                key: key(),
+                member: boot(node, node),
+                answered_by: boot(node, node),
+                applied: Slot(20),
+            },
+            tail,
+        }
+    }
+
+    // A fenced epoch of nodes 1 to 3 with these answers on record.
+    fn fenced(answers: &[SealAnswer]) -> EpochView {
+        let mut members = vec![MemberEvidence::default(); 3];
+        for answer in answers {
+            let at = answer.fence.member.node.0 as usize - 1;
+            members[at] = members[at]
+                .merged(Offset::ZERO, answer)
+                .expect("no contradiction");
+        }
+        let tail = |known: &MemberEvidence| known.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
+        EpochView {
+            key: key(),
+            sequencer: boot(1, 1),
+            replicas: (1..=3).map(|node| boot(node, node)).collect(),
+            dedup_window_ms: 0,
+            created: Slot(8),
+            superseded: Some(Slot(9)),
+            phase: Phase::Fenced,
+            last_transition_ms: 0,
+            fenced: Vec::new(),
+            committed_prefix: Offset::ZERO,
+            durable: members.iter().map(tail).collect(),
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members,
+                ..EpochEvidence::default()
+            }),
+        }
+    }
+
+    fn lost_after(end: u64) -> ReviewedEnd {
+        ReviewedEnd {
+            end: offset(end),
+            losses: vec![LossRange::unknown_tail(offset(end + 1)).expect("tail")],
+        }
+    }
+
+    #[test]
+    fn an_end_is_the_lowest_clean_tail_or_the_longest_of_all() {
+        let (clean5, clean7) = (report(true, 5), report(true, 7));
+        let (dirty4, dirty9) = (report(false, 4), report(false, 9));
+        let nodes = |tails: [Option<&TailReport>; 3]| {
+            let numbered = (1..).map(NodeId).zip(tails);
+            end_of(&numbered.collect::<Vec<_>>())
+        };
+        // A clean tail holds everything that was accepted, so nothing is
+        // lost, whatever the others hold or do not say.
+        let kept = ReviewedEnd {
+            end: offset(5),
+            losses: Vec::new(),
+        };
+        assert_eq!(nodes([Some(&clean7), Some(&clean5), None]), Ok(kept));
+        assert_eq!(
+            nodes([Some(&dirty4), Some(&dirty9), Some(&dirty4)]),
+            Ok(lost_after(9))
+        );
+        assert_eq!(
+            nodes([None, Some(&dirty9), None]),
+            Err(vec![NodeId(1), NodeId(3)])
+        );
+        assert_eq!(end_of(&[]), Ok(lost_after(0)));
+    }
+
+    #[test]
+    fn a_later_report_takes_back_and_never_adds() {
+        let merge = |known: &MemberEvidence, tail: TailReport| {
+            known.merged(Offset::ZERO, &answer(1, Some(tail)))
+        };
+        let refused = Err(Rejected::Contradiction { node: NodeId(1) });
+        let long = merge(&MemberEvidence::default(), report(false, 8)).expect("the first");
+        let short = merge(&long, report(false, 4)).expect("damage since");
+        let tail = short.tail.as_ref().expect("a tail");
+        assert_eq!(tail.tail, offset(4));
+        assert_eq!(tail.unavailable, [range(5, 8)]);
+        // The first report again, delayed, brings nothing back.
+        assert_eq!(merge(&short, report(false, 8)), Ok(short.clone()));
+        // Dirt is for good, and a clean tail does not move.
+        assert_eq!(merge(&short, report(true, 8)), refused);
+        let clean = merge(&MemberEvidence::default(), report(true, 8)).expect("the first");
+        assert_eq!(merge(&clean, report(true, 9)), refused);
+        assert_eq!(merge(&clean, report(true, 8)), Ok(clean.clone()));
+        assert!(merge(&clean, report(false, 6)).is_ok());
+        assert_eq!(
+            merge(&clean, report(false, 8)).map(|e| e.tail.map(|t| t.clean)),
+            Ok(Some(false))
+        );
+        // A clean tail below what the member proved durable is none.
+        let short = answer(1, Some(report(true, 3)));
+        assert_eq!(MemberEvidence::default().merged(offset(4), &short), refused);
+        // The fence of the first answer stays, and one without a tail
+        // takes none away.
+        let mut later = answer(1, None);
+        later.fence.answered_by = boot(1, 15);
+        assert_eq!(clean.merged(offset(8), &later), Ok(clean));
+    }
+
+    #[test]
+    fn a_report_must_be_true_of_itself() {
+        let refused = |edit: fn(&mut TailReport)| {
+            let mut tail = report(false, 4);
+            edit(&mut tail);
+            let merged = MemberEvidence::default().merged(Offset::ZERO, &answer(1, Some(tail)));
+            assert_eq!(merged, Err(Rejected::Contradiction { node: NodeId(1) }));
+        };
+        // A range that touches the tail, overlapping ones, one below the
+        // tail, a floor nobody trimmed to, and a size without records.
+        refused(|tail| tail.beyond = vec![range(5, 6)]);
+        refused(|tail| {
+            tail.beyond = vec![range(7, 9)];
+            tail.unavailable = vec![range(9, 10)];
+        });
+        refused(|tail| tail.unavailable = vec![range(3, 3)]);
+        refused(|tail| tail.floor = offset(1));
+        refused(|tail| tail.tail = Offset::ZERO);
+        refused(|tail| {
+            tail.clean = true;
+            tail.unavailable = vec![range(5, 6)];
+        });
+    }
+
+    #[test]
+    fn an_answer_is_news_only_while_the_record_lacks_it() {
+        // Ranges that touch are one on record, however they were sent.
+        let mut split = report(false, 4);
+        split.unavailable = vec![range(5, 6), range(7, 9)];
+        split.beyond = vec![range(20, 22), range(23, 24)];
+        let split = answer(1, Some(split));
+        let fence = answer(2, None);
+        let empty = fenced(&[]);
+        assert_eq!(empty.would_learn(&split), Ok(true));
+        assert_eq!(empty.would_learn(&fence), Ok(true));
+        let epoch = fenced(&[split.clone(), fence.clone()]);
+        assert_eq!(epoch.would_learn(&split), Ok(false));
+        assert_eq!(epoch.would_learn(&fence), Ok(false));
+        // Another boot that says the same says nothing new. A tail for a
+        // fence, a shorter tail and a higher commit do.
+        let mut again = split.clone();
+        again.fence.answered_by = boot(1, 15);
+        assert_eq!(epoch.would_learn(&again), Ok(false));
+        let tail = answer(2, Some(report(false, 1)));
+        assert_eq!(epoch.would_learn(&tail), Ok(true));
+        assert_eq!(
+            epoch.would_learn(&answer(1, Some(report(false, 3)))),
+            Ok(true)
+        );
+        if let Some(tail) = &mut again.tail {
+            tail.committed = offset(2);
+        }
+        assert_eq!(epoch.would_learn(&again), Ok(true));
+        // Another boot than the one that was assigned is no member.
+        let mut stranger = split;
+        stranger.fence.member = boot(1, 15);
+        let refused = Err(Rejected::NotMember { node: NodeId(1) });
+        assert_eq!(epoch.would_learn(&stranger), refused);
+    }
+
+    #[test]
+    fn a_commit_above_a_clean_tail_contradicts_the_member_with_that_tail() {
+        let epoch = fenced(&[answer(2, Some(report(true, 5)))]);
+        let mut higher = report(false, 7);
+        higher.committed = offset(6);
+        // Node 1 answers, and node 2 is the one that cannot be right.
+        assert_eq!(
+            epoch.would_learn(&answer(1, Some(higher))),
+            Err(Rejected::Contradiction { node: NodeId(2) })
+        );
+    }
+
+    #[test]
+    fn a_review_needs_the_word_of_every_member_that_is_not_given_up() {
+        let gone = |nodes: &[u64]| nodes.iter().copied().map(NodeId).collect::<BTreeSet<_>>();
+        let missing = |nodes: &[u64]| {
+            Err(Rejected::IncompleteEvidence {
+                missing: nodes.iter().copied().map(NodeId).collect(),
+            })
+        };
+        let epoch = fenced(&[answer(1, Some(report(false, 4))), answer(2, None)]);
+        assert_eq!(epoch.review(&gone(&[])), missing(&[2, 3]));
+        assert_eq!(epoch.review(&gone(&[3])), missing(&[2]));
+        assert_eq!(epoch.review(&gone(&[2, 3])), Ok(lost_after(4)));
+        assert_eq!(epoch.review(&gone(&[1, 2, 3])), Ok(lost_after(0)));
+        // A clean tail does not excuse a member that says nothing.
+        let mut epoch = fenced(&[answer(1, Some(report(true, 4)))]);
+        assert_eq!(epoch.review(&gone(&[3])), missing(&[2]));
+        epoch.phase = Phase::Closing;
+        let refused = Err(Rejected::WrongState {
+            phase: Phase::Closing,
+            version: None,
+        });
+        assert_eq!(epoch.review(&gone(&[2, 3])), refused);
+    }
+
+    #[test]
+    fn whoever_is_listed_or_was_silent_may_hold_a_range() {
+        // Node 1 is a source of 1:9, node 4 got a copy of 5:6, and node 3
+        // never reported but proved 7 durable once.
+        let mut epoch = fenced(&[
+            answer(1, Some(report(false, 9))),
+            answer(2, Some(report(false, 2))),
+        ]);
+        let copy = |node, range| Location {
+            node: NodeId(node),
+            range,
+        };
+        epoch.phase = Phase::Decided;
+        epoch.durable[2] = offset(7);
+        epoch.locations = vec![copy(4, range(5, 6))];
+        epoch.decision = Some(Decision {
+            decided_at: Slot(30),
+            version: 0,
+            end: offset(9),
+            losses: Vec::new(),
+            sources: vec![copy(1, range(1, 9)), copy(2, range(1, 2))],
+            retained_bytes: 900,
+        });
+        let nodes = |range| {
+            epoch
+                .may_hold(range)
+                .iter()
+                .map(|n| n.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nodes(range(1, 1)), [1, 2, 3]);
+        assert_eq!(nodes(range(6, 7)), [1, 3, 4]);
+        assert_eq!(nodes(range(8, 9)), [1]);
+        assert_eq!(nodes(range(10, 12)), Vec::<u64>::new());
+    }
+}
