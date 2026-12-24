@@ -27,8 +27,8 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, CommitReport, HaltReason, Outcome, Phase, RegistryClient,
-    RegistryEvent, RegistryView, RequestId, Settings,
+    Applied, Bootstrap, Command, CommitReport, HaltReason, Outcome, Phase, ProposalId,
+    RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
 };
 use autobus_core::store::{ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
@@ -45,6 +45,9 @@ use crate::{Config, Core, Outbound, Status};
 
 // How many of the nodes vote. They come first.
 const VOTERS: usize = 3;
+
+// How long a registry waits for a proposal it cannot get decided.
+const GIVES_UP_MS: u64 = 5_000;
 
 // The one applied log and everything that was applied to it.
 struct Log {
@@ -68,6 +71,14 @@ struct Log {
     on_probed: VecDeque<Vec<Command>>,
     // What every node is told about leading, once a test says so.
     leads: Option<bool>,
+    // The nodes that reach a majority of the voters. The registry decides
+    // for them and shows them what was decided. The others get nothing of
+    // it, and what they propose waits. While unset, everybody is served at
+    // once, whoever is cut off.
+    served: Option<BTreeSet<NodeId>>,
+    // When a proposal of a node that is not served was first seen. Its
+    // registry gives up on it after a while, and it can land all the same.
+    stuck: BTreeMap<ProposalId, u64>,
 }
 
 // One node's handle on the shared log: a client of the scripted registry
@@ -102,6 +113,24 @@ impl Log {
     // Lands the next proposal of `node`, shows the node everything and
     // lets its barriers pass.
     fn serve(&mut self, node: NodeId) {
+        if let Some(served) = &self.served {
+            // The first voter that is served leads, and nobody else does.
+            let first = served.iter().find(|node| node.0 <= VOTERS as u64);
+            let leads = first == Some(&node);
+            self.registry.set_leads(node, leads);
+            if !served.contains(&node) {
+                let now = self.clock.0.0.get();
+                for flight in self.registry.flights() {
+                    if flight.node == node {
+                        let since = *self.stuck.entry(flight.id).or_insert(now);
+                        if flight.awaited && now - since >= GIVES_UP_MS {
+                            self.registry.expire(flight.id);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if let Some(leads) = self.leads {
             self.registry
                 .set_leads(node, leads && node.0 <= VOTERS as u64);
@@ -188,6 +217,14 @@ struct Cluster {
     // sequencer knows it, and the oracle judges reads by it, also when
     // that node is gone.
     commits: BTreeMap<EpochKey, Offset>,
+    // Whether the rig keeps to what a majority can do. Then a node that
+    // reaches none is not served, and the voters take one down that they
+    // have not heard from for the time the cluster sets.
+    strict: bool,
+    // How often the voters took a node down.
+    taken_down: u64,
+    // Since when a voter has not reached a node, by voter and node.
+    silent: BTreeMap<(u64, u64), u64>,
     // The log of the run: the registry's states, and what each node's
     // sequencers do, in the order they happen.
     trace: Trace,
@@ -198,6 +235,8 @@ struct Cluster {
     // How many reads were judged, and how many of them had to be whole.
     reads: u64,
     whole_reads: u64,
+    // And how many ended because nobody in reach had more.
+    short_reads: u64,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -290,13 +329,19 @@ impl Cluster {
                 probed: Vec::new(),
                 on_probed: VecDeque::new(),
                 leads: None,
+                served: None,
+                stuck: BTreeMap::new(),
             })),
             clock,
             trace,
+            strict: false,
+            taken_down: 0,
+            silent: BTreeMap::new(),
             held: BTreeMap::new(),
             duplicates: BTreeSet::new(),
             reads: 0,
             whole_reads: 0,
+            short_reads: 0,
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -462,9 +507,85 @@ impl Cluster {
         }
     }
 
+    // The same cluster, held to what a majority of the voters can do.
+    fn strict(count: usize) -> Self {
+        let mut cluster = Self::of(count);
+        cluster.strict = true;
+        cluster
+    }
+
+    fn reaches(&self, a: u64, b: u64) -> bool {
+        self.running(a) && self.running(b) && (a == b || !self.cut.contains(&(a, b)))
+    }
+
+    // Says whom the registry serves now, and has the voters report the
+    // nodes they have not heard from for too long, and take back what
+    // they reported of one they hear from again.
+    fn watch(&mut self) {
+        if !self.strict {
+            return;
+        }
+        let voters = 1..=VOTERS as u64;
+        let majority = |cluster: &Self, node: u64| {
+            let heard = voters.clone().filter(|voter| cluster.reaches(node, *voter));
+            2 * heard.count() > VOTERS
+        };
+        let served: BTreeSet<NodeId> = self
+            .nodes()
+            .filter(|node| majority(self, *node))
+            .map(NodeId)
+            .collect();
+        let now = self.clock.0.0.get();
+        let timeout = self.view().cluster.settings.node_timeout_ms;
+        for target in self.nodes() {
+            let mut out_of_reach = Vec::new();
+            let mut in_reach = Vec::new();
+            for voter in voters
+                .clone()
+                .filter(|voter| served.contains(&NodeId(*voter)))
+            {
+                if self.reaches(voter, target) {
+                    self.silent.remove(&(voter, target));
+                    in_reach.push(NodeId(voter));
+                } else if now - *self.silent.entry((voter, target)).or_insert(now) >= timeout {
+                    out_of_reach.push(NodeId(voter));
+                }
+            }
+            let up = self
+                .view()
+                .nodes
+                .get(&NodeId(target))
+                .is_some_and(|node| node.up);
+            let mut log = self.log.borrow_mut();
+            let steps = log.registry.steps().len();
+            if up {
+                let still_up = !log.registry.suspect(&out_of_reach, NodeId(target));
+                self.taken_down += u64::from(!still_up);
+            } else {
+                log.registry.unsuspect(&in_reach, NodeId(target));
+            }
+            // What the voters said is a state like any other.
+            let said: Vec<_> = log.registry.steps()[steps..]
+                .iter()
+                .map(|step| Arc::clone(&step.view))
+                .collect();
+            for view in said {
+                self.trace
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Traced::Applied {
+                        view,
+                        now: MonoTime::from_millis(now),
+                    });
+            }
+        }
+        self.log.borrow_mut().served = Some(served);
+    }
+
     // One round: every node looks at the registry and its store, and what
     // it then has to say is carried. Returns whether anything moved.
     fn round(&mut self) -> bool {
+        self.watch();
         let before = self.view().applied;
         let mut moved = false;
         for node in self.nodes() {
@@ -495,6 +616,9 @@ impl Cluster {
     }
 
     fn pass(&mut self, ms: u64) {
+        // Whoever fell silent since the last look did so before this time
+        // passes, and not after it.
+        self.watch();
         self.clock.0.0.set(self.clock.0.0.get() + ms);
         self.settle();
     }
@@ -684,6 +808,7 @@ impl Cluster {
                     batch,
                     view,
                     sequences,
+                    short,
                 } => {
                     // The oracle knows what a queue holds from its start.
                     if request.start != ReadStart::Oldest {
@@ -706,7 +831,9 @@ impl Cluster {
                         .iter()
                         .take_while(|epoch| Some(epoch.key) != shard.current)
                         .all(|epoch| epoch.phase == Phase::Recovered);
+                    self.short_reads += u64::from(short);
                     let complete = sequences
+                        && !short
                         && settled
                         && (batch.items.len() as u64) < u64::from(request.max_items);
                     self.reads += 1;
@@ -2000,6 +2127,9 @@ struct Covered {
     // reach the tip.
     reads: u64,
     whole: u64,
+    short: u64,
+    // Nodes that the voters took down for their silence.
+    taken_down: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2212,17 +2342,20 @@ fn check_served(seed: u64, history: &History) {
 // One schedule of publishes, pauses, stops, crashes and cut links, then
 // rest, then the checks every schedule must pass.
 fn run_schedule(seed: u64) -> (Covered, History) {
-    run_schedule_of(3, seed)
+    run_schedule_of(3, seed, false)
 }
 
-fn run_schedule_of(count: usize, seed: u64) -> (Covered, History) {
+fn run_schedule_of(count: usize, seed: u64, strict: bool) -> (Covered, History) {
     let nodes = count as u64;
     let pairs: Vec<(u64, u64)> = (1..=nodes)
         .flat_map(|a| (a + 1..=nodes).map(move |b| (a, b)))
         .collect();
     let mut covered = Covered::default();
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let mut cluster = Cluster::of(count);
+    let mut cluster = match strict {
+        true => Cluster::strict(count),
+        false => Cluster::of(count),
+    };
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
@@ -2277,7 +2410,13 @@ fn run_schedule_of(count: usize, seed: u64) -> (Covered, History) {
             94..=97 => {
                 let a = 1 + dice.roll(nodes);
                 let b = 1 + (a + dice.roll(nodes - 1)) % nodes;
-                if a != b && cluster.running(a) && cluster.running(b) {
+                if strict {
+                    // The whole node, from everybody.
+                    for b in (1..=nodes).filter(|b| *b != a) {
+                        cluster.cut(a, b);
+                    }
+                    covered.cuts += 1;
+                } else if a != b && cluster.running(a) && cluster.running(b) {
                     cluster.cut(a, b);
                     covered.cuts += 1;
                 }
@@ -2375,6 +2514,8 @@ fn run_schedule_of(count: usize, seed: u64) -> (Covered, History) {
         .count() as u64;
     covered.reads = cluster.reads;
     covered.whole = cluster.whole_reads;
+    covered.short = cluster.short_reads;
+    covered.taken_down = cluster.taken_down;
     covered.gaps = batch
         .items
         .iter()
@@ -2765,6 +2906,85 @@ fn a_read_goes_to_the_next_holder_when_one_does_not_serve_it() {
 }
 
 #[test]
+fn a_shard_goes_on_without_a_sequencer_that_died() {
+    let mut cluster = Cluster::strict(4);
+    let old = cluster.sequencer("orders").expect("an epoch");
+    for _ in 0..3 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+    }
+    cluster.crash(old);
+    // Within the timeout nobody takes over: it may only be slow.
+    let other = (1..=4).find(|node| *node != old).expect("another node");
+    cluster.pass(4_000);
+    assert_eq!(cluster.sequencer("orders"), Some(old));
+    let refused = cluster.publish(other, "orders", None);
+    assert!(refused.is_err(), "{refused:?}");
+    // Then the voters take it down, the epoch is closed by the members
+    // that are left, and the shard goes on with nothing lost.
+    for _ in 0..4 {
+        cluster.pass(1_000);
+    }
+    assert_ne!(cluster.sequencer("orders"), Some(old));
+    let acked = cluster.publish(other, "orders", None);
+    assert_eq!(acked, Ok((2, 1, false)));
+    // The old epoch has two of its three copies, and is recovered with the
+    // third: here, when the node is back.
+    cluster.start(old);
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    for node in 1..=4 {
+        assert_eq!(
+            cluster.read(node, "orders"),
+            ["1:1", "1:2", "1:3", "2:1"],
+            "at node {node}"
+        );
+    }
+}
+
+#[test]
+fn a_node_that_reaches_no_majority_serves_nobody_until_it_does() {
+    let mut cluster = Cluster::strict(4);
+    let alone = cluster.sequencer("orders").expect("an epoch");
+    cluster
+        .publish(alone, "orders", None)
+        .expect("acknowledged");
+    let others: Vec<u64> = (1..=4).filter(|node| *node != alone).collect();
+    for other in &others {
+        cluster.cut(alone, *other);
+    }
+    // What it takes now it cannot have stored by the others.
+    let token = cluster.submit(alone, "orders", None);
+    for _ in 0..9 {
+        cluster.pass(1_000);
+    }
+    let outcome = cluster.acked(alone, token);
+    assert!(!matches!(outcome, Some(Ok(_))), "{outcome:?}");
+    // It says itself that it is out of touch, and serves no read, while
+    // the others go on.
+    assert!(!cluster.core(alone).is_ready());
+    cluster
+        .core(alone)
+        .read(8, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    let reads = cluster.core(alone).take_reads();
+    assert_eq!(reads, [(8, Err(ReadError::Unavailable))]);
+    cluster
+        .publish(others[0], "orders", None)
+        .expect("acknowledged");
+    for other in &others {
+        cluster.heal(alone, *other);
+    }
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.core(alone).is_ready());
+    let back = cluster.read(alone, "orders");
+    assert_eq!(back, cluster.read(others[0], "orders"));
+    assert!(back.len() >= 2, "{back:?}");
+}
+
+#[test]
 fn a_node_without_a_copy_serves_what_was_acknowledged_a_moment_ago() {
     let (mut cluster, members, outsider) = with_an_outsider();
     cluster
@@ -2968,6 +3188,7 @@ fn a_read_of_the_sequencer_that_leaves_something_out_is_refused() {
             batch,
             view,
             sequences: true,
+            short: false,
         },
     );
 }
@@ -3176,17 +3397,25 @@ fn the_checks_of_a_schedule_refuse_a_history_that_is_wrong() {
 
 #[test]
 fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
-    random_schedules(3, 40);
+    random_schedules(3, 40, false);
 }
 
 // With a fourth node every shard has one that holds nothing of it, and
 // epochs of a shard end up on different nodes.
 #[test]
 fn random_schedules_of_four_nodes_lose_nothing_they_acknowledged() {
-    random_schedules(4, 20);
+    random_schedules(4, 20, false);
 }
 
-fn random_schedules(count: usize, runs: u64) {
+// The registry decides only for those who reach a majority of the voters,
+// and a node that is silent for too long is taken down and its epochs are
+// closed without it.
+#[test]
+fn random_schedules_under_a_majority_lose_nothing_they_acknowledged() {
+    random_schedules(4, 20, true);
+}
+
+fn random_schedules(count: usize, runs: u64, strict: bool) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
         .and_then(|runs| runs.parse().ok())
@@ -3206,7 +3435,7 @@ fn random_schedules(count: usize, runs: u64) {
     for seed in seeds {
         // A schedule that fails says which it was.
         let _named = Named(seed);
-        let (covered, _) = run_schedule_of(count, seed);
+        let (covered, _) = run_schedule_of(count, seed, strict);
         total.acked += covered.acked;
         total.duplicates += covered.duplicates;
         total.refused += covered.refused;
@@ -3219,8 +3448,10 @@ fn random_schedules(count: usize, runs: u64) {
         total.gaps += covered.gaps;
         total.reads += covered.reads;
         total.whole += covered.whole;
+        total.short += covered.short;
+        total.taken_down += covered.taken_down;
     }
-    println!("{runs} schedules: {total:?}, {count} nodes");
+    println!("{runs} schedules: {total:?}, {count} nodes, a majority needed: {strict}");
     if only.is_some() {
         return;
     }
@@ -3233,6 +3464,8 @@ fn random_schedules(count: usize, runs: u64) {
     assert!(total.decided >= 1, "{total:?}");
     assert!(total.reads >= 20 * runs, "{total:?}");
     assert!(total.whole >= runs, "{total:?}");
+    assert!(total.short * 20 <= total.reads, "{total:?}");
+    assert!(!strict || total.taken_down >= runs / 2, "{total:?}");
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.
@@ -3457,6 +3690,8 @@ mod hosts {
             probed: Vec::new(),
             on_probed: VecDeque::new(),
             leads: None,
+            served: None,
+            stuck: BTreeMap::new(),
         }));
         let shared = Rc::clone(&log);
         let voice = Voice::new(&log, NodeId(1), [1; 16]);

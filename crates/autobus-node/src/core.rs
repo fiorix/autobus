@@ -308,6 +308,9 @@ struct Read {
     ask: Option<(u64, MonoTime)>,
     // The holders that did not serve the stretch after this place.
     failed: (Option<(EpochKey, Offset)>, BTreeSet<NodeId>),
+    // Nobody served a stretch, and the read ends with what it has.
+    #[cfg(test)]
+    short: bool,
 }
 
 // Where a stretch for a read is on its way from.
@@ -450,6 +453,8 @@ pub struct Core<S, R, C> {
     noted: BTreeMap<EpochKey, Offset>,
     #[cfg(test)]
     asked: BTreeMap<ReadId, ReadRequest>,
+    #[cfg(test)]
+    shorts: BTreeSet<ReadId>,
 }
 
 /// One thing a harness is shown of a run. Nodes and the harness write
@@ -517,6 +522,9 @@ pub(crate) enum Traced {
         /// Whether the node runs the sequencer of the shard's current
         /// epoch, and so knows all that is committed.
         sequences: bool,
+        /// Whether it ended because nobody it could reach had the next
+        /// stretch. What it gives is right as far as it goes.
+        short: bool,
     },
 }
 
@@ -603,6 +611,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             noted: BTreeMap::new(),
             #[cfg(test)]
             asked: BTreeMap::new(),
+            #[cfg(test)]
+            shorts: BTreeSet::new(),
         }
     }
 
@@ -1599,6 +1609,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         reported,
                         ask: None,
                         failed: (None, BTreeSet::new()),
+                        #[cfg(test)]
+                        short: false,
                     },
                 );
                 self.step_read(id);
@@ -2864,6 +2876,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         // queue: what is owed is owed, and the client
                         // asks again.
                         read.reader.on_error(StoreError::Io);
+                        #[cfg(test)]
+                        {
+                            read.short = true;
+                        }
                         continue;
                     };
                     op.through = holder.through;
@@ -2917,6 +2933,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     return;
                 }
                 Step::Idle => {
+                    #[cfg(test)]
+                    self.note_short(id);
                     if let Some(read) = self.reads.remove(&id) {
                         self.end_read(id, read.reader.finish());
                     }
@@ -2930,11 +2948,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     read.reader.more_pages();
                 }
                 Step::Done(result) => {
+                    #[cfg(test)]
+                    self.note_short(id);
                     self.reads.remove(&id);
                     self.end_read(id, result);
                     return;
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn note_short(&mut self, id: ReadId) {
+        if self.reads.get(&id).is_some_and(|read| read.short) {
+            self.shorts.insert(id);
         }
     }
 
@@ -2958,6 +2985,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     batch: batch.clone(),
                     view: Arc::clone(&self.view),
                     sequences,
+                    short: self.shorts.remove(&id),
                 });
         }
         self.finished.push((id, result));
