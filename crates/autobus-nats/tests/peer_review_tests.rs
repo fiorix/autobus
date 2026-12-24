@@ -1985,6 +1985,9 @@ async fn down_event_is_not_dropped_when_queue_stays_full_past_shutdown_timeout()
     let _ = wait_for_up(&mut n2.rx.data, NodeId(1), true).await;
     let dialed_origin = n1_dialed.expect("n1 dialed");
     let accepted_origin = n1_accepted.expect("n1 accepted");
+    let up_now = n1.peers.links_up();
+    assert!(up_now.contains(&(NodeId(2), LinkClass::Data, true)));
+    assert!(up_now.contains(&(NodeId(2), LinkClass::Data, false)));
 
     // Fill node 1's 2-slot Data queue without draining it.
     let m1 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 10 });
@@ -2004,6 +2007,14 @@ async fn down_event_is_not_dropped_when_queue_stays_full_past_shutdown_timeout()
 
     // Wait well past 3x shutdown_timeout (80ms -> 300ms) before draining.
     tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Both Data links are already absent from links_up before Down is consumed.
+    assert!(
+        !n1.peers
+            .links_up()
+            .iter()
+            .any(|&(n, c, _)| n == NodeId(2) && c == LinkClass::Data)
+    );
 
     // Drain n1.rx.data and assert BOTH messages and BOTH Down events arrive.
     let mut got_msgs = Vec::new();
