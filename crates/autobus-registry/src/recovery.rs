@@ -851,12 +851,22 @@ impl EpochState {
     }
 
     /// The copies of the retained records through `through` that members
-    /// verified when they answered the seal.
+    /// are on record with: what each verified when it answered the seal, or
+    /// what it had proved durable before if it never answered. A copy can
+    /// be gone by now. Whoever wants it finds out and asks the next one.
     fn history_copies(&self, through: Offset) -> Vec<Copies> {
-        self.decision
-            .as_ref()
-            .map(|d| clip(&d.sources, &retained(Offset::ZERO, through, &d.losses)))
-            .unwrap_or_default()
+        let Some(decision) = &self.decision else {
+            return Vec::new();
+        };
+        let silent = self.members.iter().filter(|m| m.tail.is_none());
+        let proven = silent.filter_map(|member| {
+            let node = member.replica.node;
+            let range = OffsetRange::after(Offset::ZERO, member.durable)?;
+            Some(Copies { node, range })
+        });
+        let known = decision.sources.iter().cloned().chain(proven).collect();
+        let stretches = retained(Offset::ZERO, through, &decision.losses);
+        clip(&normalize(known), &stretches)
     }
 
     /// Adds `range` to the losses of a decided epoch.

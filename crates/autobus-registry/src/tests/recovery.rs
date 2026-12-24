@@ -1,5 +1,7 @@
 //! From closing to recovered: decisions, repair floors, loss and holds.
 
+use std::collections::BTreeSet;
+
 use autobus_core::id::{EpochKey, NodeId, Offset, Slot};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{
@@ -207,16 +209,42 @@ fn repair_starts_at_the_lowest_proven_offset_and_uses_the_original_r() {
                 all_recovered: true
             })
         );
-        // History before the repair range comes from the seal reports.
-        let mut expected = vec![at(a, 1, 100), at(spare, 51, 100)];
-        if silent {
-            expected.push(at(b, 51, 100));
-        } else {
-            expected.extend([at(b, 1, 100), at(c, 1, 50)]);
-        }
+        // History before the repair range is where the members said so when
+        // they answered, or proved it before if they never did.
+        let mut expected = vec![at(a, 1, 100), at(b, 1, 100), at(c, 1, 50)];
+        expected.push(at(spare, 51, 100));
         expected.sort_by_key(|location| location.node);
         assert_eq!(s.epoch(key).locations, expected);
     }
+}
+
+#[test]
+fn a_member_is_listed_with_what_it_reported_and_not_with_what_it_once_proved() {
+    let mut s = closing(100);
+    let [a, b, c] = s.members;
+    let (key, spare) = (s.key, s.spare);
+    // B has lost most of what it had synced. C never says a word, and had
+    // synced less than all three have in common otherwise.
+    let command = Command::Decided {
+        key,
+        answers: s.answers(key, &[(a, tail(true, 100, 100)), (b, tail(false, 10, 0))]),
+        commits: Vec::new(),
+        durable: vec![s.durable(key, b, 80), s.durable(key, c, 60)],
+    };
+    let Ok(Applied::Decided { repair, .. }) = s.run(command) else {
+        panic!("decided");
+    };
+    assert_eq!(repair, [range(61, 100)]);
+    let whole = [range(61, 100)];
+    let command = s.recovered(key, &[(a, &whole), (spare, &whole), (c, &whole)]);
+    s.run(command).expect("recovered");
+    let mut expected = vec![at(a, 1, 100), at(b, 1, 10), at(c, 1, 100)];
+    expected.push(at(spare, 61, 100));
+    expected.sort_by_key(|location| location.node);
+    assert_eq!(s.epoch(key).locations, expected);
+    // So whoever declares that history lost has to give up C as well.
+    let gone = s.epoch(key).may_hold(range(20, 30));
+    assert_eq!(gone, BTreeSet::from([a, c].map(NodeId)));
 }
 
 #[test]

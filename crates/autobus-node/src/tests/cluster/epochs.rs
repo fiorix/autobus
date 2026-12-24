@@ -1390,7 +1390,7 @@ fn ended_on_the_word_of_one() -> (Cluster, [u64; 3]) {
     let mut cluster = Cluster::strict(6);
     let members = cluster.copies("orders");
     let [old, others @ ..] = members;
-    let acked = cluster.publish(old, "orders", None);
+    let acked = cluster.publish(old, "orders", Some("first"));
     assert_eq!(acked, Ok((1, 1, false)));
     cluster.pass(1_000);
     // The second never gets to the others, and they are not heard until
@@ -1879,5 +1879,121 @@ fn one_clean_member_brings_back_what_the_two_others_lost() {
     }
     for node in cluster.nodes() {
         assert_eq!(cluster.read(node, "orders"), ["1:1", "1:2"], "at {node}");
+    }
+}
+
+#[test]
+fn what_one_disk_alone_held_is_lost_only_on_the_word_of_an_operator() {
+    let (mut cluster, [old, ..]) = ended_on_the_word_of_one();
+    cluster.crash(old);
+    cluster.full.clear();
+    cluster.seconds(600);
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.phase, Phase::Decided);
+    assert!(epoch.decision.as_ref().is_some_and(|d| d.losses.is_empty()));
+    let second = Offset::new(2).expect("an offset");
+    let range = OffsetRange::new(second, second).expect("a range");
+    let gone = cluster.boots(&[old]);
+    let lost = cluster.admin(2, declare_lost(&epoch, range, gone));
+    assert!(
+        matches!(lost, Ok(Applied::ForceEnd { version: 1, .. })),
+        "{lost:?}"
+    );
+    // It could still commit the record, so nobody is told before it is
+    // known to have stopped.
+    cluster.seconds(10);
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.phase, Phase::Decided);
+    assert_eq!(cluster.read(2, "orders"), ["1:1"]);
+    let done = cluster.admin(2, stopped(&epoch));
+    assert!(done.is_ok(), "{done:?}");
+    cluster.seconds(3);
+    // The end stays where it was, with a gap below it. The first record
+    // is served by the two that had it all along.
+    let epoch = cluster.shown(2);
+    let end = epoch.decision.as_ref().map(|d| d.end.get());
+    assert_eq!((epoch.phase, end), (Phase::Recovered, Some(2)));
+    for node in cluster.nodes().filter(|node| *node != old) {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "gap>1:2"], "at {node}");
+    }
+}
+
+#[test]
+fn history_is_read_from_members_that_never_answered_the_seal() {
+    let (mut cluster, [old, one, other]) = ended_on_the_word_of_one();
+    // The others are heard again, copy the last record and say nothing of
+    // the one before. Then the only one that did is gone.
+    cluster.full.clear();
+    let epoch = cluster.recovered_epoch();
+    assert_eq!(tails(&epoch), [(old, 2, true)]);
+    cluster.crash(old);
+    cluster.seconds(60);
+    for node in cluster.nodes().filter(|node| *node != old) {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2"], "at {node}");
+    }
+    // What was proved once is no promise. One of them has lost the record
+    // since, and whoever asks it goes on to the next, as it does itself.
+    cluster.crash(one);
+    cluster.damage(one, 1);
+    cluster.start(one);
+    cluster.seconds(10);
+    for node in cluster.nodes().filter(|node| *node != old) {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2"], "at {node}");
+    }
+    // The last copy is damaged too. That is an error, and no gap.
+    cluster.crash(other);
+    cluster.damage(other, 1);
+    cluster.start(other);
+    cluster.seconds(10);
+    for node in cluster.nodes().filter(|node| *node != old) {
+        cluster
+            .core(node)
+            .read(1, orders_from(ReadStart::Oldest, 0));
+        cluster.settle();
+        let reads = cluster.core(node).take_reads();
+        assert_eq!(reads, [(1, Err(ReadError::Unavailable))], "at {node}");
+        cluster.observe();
+    }
+}
+
+#[test]
+fn a_sequencer_knows_ids_it_never_reported_as_long_as_its_disk_has_them() {
+    for damaged in [false, true] {
+        let (mut cluster, [old, others @ ..]) = ended_on_the_word_of_one();
+        cluster.full.clear();
+        cluster.recovered_epoch();
+        if damaged {
+            for other in others {
+                cluster.crash(other);
+                cluster.damage(other, 1);
+                cluster.start(other);
+            }
+        }
+        // Sequencers come and go until it is the turn of one that never
+        // answered the seal.
+        cluster.crash(old);
+        cluster.seconds(8);
+        let mut next = cluster.sequencer("orders").expect("an epoch");
+        for _ in 0..8 {
+            if others.contains(&next) {
+                break;
+            }
+            cluster.crash(next);
+            cluster.seconds(8);
+            cluster.start(next);
+            cluster.seconds(3);
+            next = cluster.sequencer("orders").expect("an epoch");
+        }
+        assert!(others.contains(&next), "it is always another one: {next}");
+        let known = match damaged {
+            false => Ok((1, 1, true)),
+            // It cannot tell, and does not take the retry for a new one.
+            true => Err(PublishError::IdNotReady),
+        };
+        let acked = cluster.publish(next, "orders", Some("first"));
+        assert_eq!(acked, known, "damaged: {damaged}");
     }
 }
