@@ -180,11 +180,6 @@ const STORE_FAIL_GRACE: Duration = Duration::from_secs(5);
 /// Identifies one read to its caller.
 pub type ReadId = u64;
 
-/// How often a node proves anew that it is in contact with a majority of
-/// the registry's voters. Each proof holds for the node timeout, so a few
-/// may be lost before clients are turned away.
-const FRESHNESS_EVERY: Duration = Duration::from_secs(1);
-
 /// Identifies one question to the registry to its caller.
 pub type AskId = u64;
 
@@ -1101,6 +1096,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     /// What whoever runs the node has to be told, since the last call.
     pub fn take_alerts(&mut self) -> Vec<Alert> {
+        // A node that is over takes nothing further from the registry.
+        // What the registry had still to say of a state that differs is
+        // told all the same: it says it once.
+        if self.is_over() {
+            while let Some(event) = self.registry.poll() {
+                if let RegistryEvent::DigestDiffers { node, own, theirs } = event {
+                    self.alerts.push(Alert::DigestDiffers { node, own, theirs });
+                }
+            }
+        }
         std::mem::take(&mut self.alerts)
     }
 
@@ -2334,10 +2339,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // majority of the voters, one barrier at a time.
         if self.status == Status::Running && self.freshness.is_none() && now >= self.freshness_at {
             self.freshness = Some(self.registry.read_barrier(now));
-            // Several in every timeout, so that one proof that comes
-            // late does not leave a time without any.
-            let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
-            self.freshness_at = now + FRESHNESS_EVERY.min(timeout / 4);
+            // At the interval the cluster sets for it. Each proof holds
+            // for the node timeout, which is several intervals, so one
+            // that comes late leaves no time without any.
+            let every = self.view.cluster.settings.liveness_interval_ms;
+            self.freshness_at = now + Duration::from_millis(every);
         }
         // Registry time advances by what passed here since the last tick
         // applied. A tick that was lost is proposed again after a pause,

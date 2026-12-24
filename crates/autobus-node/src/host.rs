@@ -85,8 +85,10 @@ struct Shared {
     ready_until: AtomicU64,
     // How often readiness was gained. Clients that were admitted under
     // one gain are let go when it is lost, also when the next gain came
-    // before anybody looked.
-    gains: AtomicU64,
+    // before anybody looked. Whoever reads it with the time above holds
+    // this lock, and so does the loop while it writes both: no look
+    // finds one without the other.
+    gains: Mutex<u64>,
     // A stop was asked for. It is not a call in the queue: a full queue
     // must not delay it, and readiness is withdrawn the moment it is set.
     stopping: AtomicBool,
@@ -94,6 +96,17 @@ struct Shared {
     info: Mutex<ServerInfo>,
     // What whoever runs the node has yet to be told.
     alerts: Mutex<Vec<Alert>>,
+}
+
+/// Whether a node admits clients, as one look finds it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Readiness {
+    /// How much longer clients are admitted if nothing changes, or `None`
+    /// when none is admitted now.
+    pub left: Option<Duration>,
+    /// How often the node has begun to admit clients. Between two looks
+    /// with different counts there was a time in which it admitted none.
+    pub gains: u64,
 }
 
 /// Wakes the host loop. The registry handle and the store are built with
@@ -149,11 +162,19 @@ impl Handle {
         (left > 0).then(|| Duration::from_nanos(left))
     }
 
-    /// How often the node has begun to admit clients. Two looks that see
-    /// it ready with different counts had a time between them in which
-    /// it was not.
-    pub fn ready_gains(&self) -> u64 {
-        self.shared.gains.load(Ordering::Acquire)
+    /// Whether the node admits clients, and how often it has begun to,
+    /// read as one. A look that finds the node not ready under one count
+    /// is never followed by one that finds it ready under the same.
+    pub fn readiness(&self) -> Readiness {
+        let gains = self
+            .shared
+            .gains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Readiness {
+            left: self.ready_for(),
+            gains: *gains,
+        }
     }
 
     /// What whoever runs the node has to be told, since the last call.
@@ -490,7 +511,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         let (sender, calls) = mpsc::channel(1024);
         let shared = Arc::new(Shared {
             ready_until: AtomicU64::new(0),
-            gains: AtomicU64::new(0),
+            gains: Mutex::new(0),
             stopping: AtomicBool::new(false),
             view: Mutex::new(None),
             info: Mutex::new(info.clone()),
@@ -782,11 +803,22 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .extend(alerts);
         }
         let view = Arc::clone(self.core.view());
-        let now = self.clock.now().as_nanos();
         let until = self.core.ready_until().map_or(0, |until| until.as_nanos());
-        let before = self.shared.ready_until.swap(until, Ordering::AcqRel);
-        if before <= now && until > now {
-            self.shared.gains.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut gains = self
+                .shared
+                .gains
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let before = self.shared.ready_until.swap(until, Ordering::AcqRel);
+            // The clock is read once the new time is in place. Read
+            // before, a time that ran out between the reading and the
+            // writing would be taken for one that still held, and its
+            // clients would stay.
+            let now = self.clock.now().as_nanos();
+            if before <= now && until > now {
+                *gains += 1;
+            }
         }
         let urls = (self.advertise)(&view);
         if urls != self.info.connect_urls || view.cluster.max_payload != self.info.max_payload {
