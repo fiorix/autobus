@@ -1775,8 +1775,9 @@ fn proof_of_an_earlier_sync_stands_in_for_a_copy_that_nobody_can_make() {
     assert_eq!(read, ["1:1", "1:2", "1:3", "2:1"]);
 }
 
-#[test]
-fn an_epoch_is_put_together_from_disks_that_each_lost_another_record() {
+// The members of a decided epoch of four records come back with the disk
+// of each damaged at the record in `damaged`.
+fn put_together_from(damaged: [u64; 3]) {
     let mut cluster = Cluster::strict(6);
     let members = cluster.copies("orders");
     let [old, ..] = members;
@@ -1792,24 +1793,91 @@ fn an_epoch_is_put_together_from_disks_that_each_lost_another_record() {
     let epoch = &cluster.epochs("orders")[0];
     assert_eq!(epoch.phase, Phase::Decided);
     assert!(epoch.decision.as_ref().is_some_and(|d| d.losses.is_empty()));
-    // Each member is back with another record damaged, so that none has
-    // everything, and every record is on two disks.
     for node in members {
         if cluster.running(node) {
             cluster.crash(node);
         }
     }
-    for (node, token) in members.into_iter().zip(1..) {
+    for (node, token) in members.into_iter().zip(damaged) {
         cluster.damage(node, token);
     }
     for node in members {
         cluster.start(node);
     }
     cluster.lost.clear();
-    cluster.seconds(60);
-    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Recovered);
+    cluster.seconds(20);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(epoch.phase, Phase::Recovered, "{damaged:?}");
     for node in cluster.nodes() {
         let read = cluster.read(node, "orders");
-        assert_eq!(read, ["1:1", "1:2", "1:3", "1:4"], "at {node}");
+        assert_eq!(read, ["1:1", "1:2", "1:3", "1:4"], "{damaged:?} at {node}");
+    }
+    // Every member has every record now, each from whoever had it.
+    for token in 1..=4 {
+        for member in members {
+            let found = cluster.on_disk(member, token);
+            assert!(found.is_some(), "{damaged:?}: {token} at {member}");
+        }
+    }
+}
+
+#[test]
+fn an_epoch_is_put_together_from_disks_that_each_lost_a_record() {
+    // Nobody has it whole in any of these, and every record is somewhere:
+    // two members lost the same one, or each another.
+    for damaged in [[1, 1, 2], [1, 2, 2], [1, 2, 3]] {
+        put_together_from(damaged);
+    }
+}
+
+#[test]
+fn one_clean_member_brings_back_what_the_two_others_lost() {
+    let mut cluster = Cluster::strict(6);
+    let [old, others @ ..] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    cluster.pass(1_000);
+    // The second record is acknowledged by all three, and gets to the disk
+    // of its sequencer only.
+    for other in others {
+        cluster.core(other).store_mut().hold = true;
+    }
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    cluster.pass(1_000);
+    cluster.lost.extend(["Verify", "Repair"]);
+    for other in others {
+        cluster.crash(other);
+    }
+    for other in others {
+        cluster.start(other);
+    }
+    cluster.seconds(3);
+    let epoch = &cluster.epochs("orders")[0];
+    let mut known = tails(epoch);
+    known.sort_unstable_by_key(|(node, ..)| *node != old);
+    assert_eq!(known[0], (old, 2, true));
+    assert!(
+        known[1..]
+            .iter()
+            .all(|(_, tail, clean)| (*tail, *clean) == (1, false))
+    );
+    // The end is that of the clean one, and nothing is lost.
+    let end = epoch
+        .decision
+        .as_ref()
+        .map(|d| (d.end.get(), d.losses.len()));
+    assert_eq!((epoch.phase, end), (Phase::Decided, Some((2, 0))));
+    // It takes three disks all the same.
+    cluster.lost.clear();
+    let epoch = cluster.recovered_epoch();
+    let second = epoch
+        .locations
+        .iter()
+        .filter(|copy| copy.range.last().get() == 2);
+    assert_eq!(second.count(), 3);
+    for node in [old].into_iter().chain(others) {
+        assert!(cluster.on_disk(node, 2).is_some(), "at {node}");
+    }
+    for node in cluster.nodes() {
+        assert_eq!(cluster.read(node, "orders"), ["1:1", "1:2"], "at {node}");
     }
 }
