@@ -1023,7 +1023,7 @@ impl Backend for StubBackend {
                             if (derived.end, &derived.losses)
                                 != (reviewed_end.end, &reviewed_end.losses)
                             {
-                                return Ok(Err(Rejected::ReviewChanged { end: derived.end }));
+                                return Ok(Err(Rejected::ReviewChanged { now: derived }));
                             }
                             let view = Arc::make_mut(view_arc);
                             view.applied = Slot(view.applied.0 + 1);
@@ -1059,14 +1059,22 @@ impl Backend for StubBackend {
                                     }
                                 }
                             }
-                            let retained_bytes = epoch_mut
-                                .replicas
-                                .iter()
-                                .filter(|m| !gone_nodes.contains(&m.node))
-                                .filter_map(|m| epoch_mut.evidence_of(m.node)?.tail.as_ref())
-                                .map(|t| t.retained_bytes)
-                                .max()
-                                .unwrap_or(0);
+                            let retained_bytes = if derived.end == Offset::ZERO {
+                                Some(0)
+                            } else {
+                                epoch_mut
+                                    .replicas
+                                    .iter()
+                                    .filter(|m| !gone_nodes.contains(&m.node))
+                                    .filter_map(|m| epoch_mut.evidence_of(m.node)?.tail.as_ref())
+                                    .filter(|t| {
+                                        t.tail >= derived.end
+                                            && t.beyond.is_empty()
+                                            && t.unavailable.is_empty()
+                                    })
+                                    .map(|t| t.retained_bytes)
+                                    .max()
+                            };
                             epoch_mut.phase = Phase::Decided;
                             epoch_mut.decision = Some(Decision {
                                 decided_at: slot,
@@ -1306,7 +1314,7 @@ impl Backend for StubBackend {
                                 .expect("unknown tail"),
                         ],
                         sources: Vec::new(),
-                        retained_bytes: 0,
+                        retained_bytes: Some(0),
                     });
                     let ev = Arc::make_mut(&mut epoch_mut.evidence);
                     ev.stop.get_or_insert(StopEvidence::Operator {
