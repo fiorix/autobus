@@ -1580,6 +1580,130 @@ fn receipts_are_kept_as_they_were_given() {
 }
 
 #[test]
+fn a_tail_above_the_decided_end_counts_for_nothing() {
+    // A holds a record that B never had, and C says nothing. It makes no
+    // difference who of the two is heard first.
+    for early in [None, Some(0), Some(1)] {
+        let mut s = closing(95);
+        let [a, b, c] = s.members;
+        let key = s.key;
+        let mut tails = vec![(a, tail(true, 101, 95)), (b, tail(true, 100, 95))];
+        if let Some(early) = early {
+            let answers = s.answers(key, &[tails.remove(early)]);
+            s.run(Command::Fenced { key, answers }).expect("fenced");
+        }
+        let command = s.decided(key, &tails);
+        let Ok(Applied::Decided { end, losses, .. }) = s.run(command) else {
+            panic!("decided");
+        };
+        assert_eq!((end, losses), (offset(100), Vec::new()));
+
+        // Neither another report nor a copy brings the record back.
+        let answers = s.answers(key, &[(a, tail(true, 101, 101))]);
+        let command = Command::Fenced { key, answers };
+        assert_eq!(s.run(command), wrong(Phase::Decided, Some(0)));
+        let through = |last| [range(1, last)];
+        let command = s.recovered(key, &[(a, &through(101)), (b, &through(100))]);
+        assert_eq!(
+            s.run(command),
+            Err(Rejected::Contradiction { node: NodeId(a) })
+        );
+        let copies = through(100);
+        let command = s.recovered(key, &[a, b, c].map(|n| (n, &copies[..])));
+        s.run(command).expect("recovered");
+        let mut expected = [a, b, c].map(|n| at(n, 1, 100));
+        expected.sort_by_key(|location| location.node);
+        assert_eq!(s.epoch(key).locations, expected);
+        // Nothing was lost, so the identifier of the record can come back
+        // at once.
+        assert_eq!(s.shard().id_hold, None);
+    }
+}
+
+#[test]
+fn the_first_of_two_decisions_stands() {
+    for first in [0, 1] {
+        let mut s = closing(95);
+        let [a, b, c] = s.members;
+        let key = s.key;
+        let ends = [101, 100];
+        // Both were made before either applied, each from the only answer
+        // that its coordinator had.
+        let commands = [
+            s.decided(key, &[(a, tail(true, ends[0], 95))]),
+            s.decided(key, &[(b, tail(true, ends[1], 95))]),
+        ];
+        let decided_at = s.registry.next_slot();
+        let Ok(Applied::Decided { end, repair, .. }) = s.run(commands[first].clone()) else {
+            panic!("decided");
+        };
+        assert_eq!(end, offset(ends[first]));
+        assert_eq!(repair, [range(1, ends[first])]);
+        let before = s.state_bytes();
+        let late = commands[1 - first].clone();
+        assert_eq!(s.run(late), wrong(Phase::Decided, Some(0)));
+        assert_eq!(s.state_bytes(), before);
+        assert_eq!(s.shard().store_gate, Some(decided_at));
+
+        let copies = [range(1, ends[first])];
+        let command = s.recovered(key, &[a, b, c].map(|n| (n, &copies[..])));
+        s.run(command).expect("recovered");
+    }
+}
+
+#[test]
+fn every_epoch_keeps_the_settings_it_was_assigned_with() {
+    for (before, after) in [(3, 1), (1, 3)] {
+        let mut rig = Rig::new(before, 1, 4);
+        let first = rig.current();
+        rig.registry.edit(|state| {
+            state.cluster.settings.replication = after;
+            state.cluster.settings.dedup_window_ms = 60_000;
+        });
+        rig.restored = rig.registry.clone();
+        rig.reseat(&[], 0).expect("reseat");
+        let second = rig.current();
+        rig.tick(30_000).expect("the reseat leaves the cooldown");
+        rig.reseat(&[], 0).expect("reseat");
+
+        for (key, need, window_ms) in [(first, before, 120_000), (second, after, 60_000)] {
+            let epoch = rig.epoch(key);
+            let members = epoch.replicas.iter().map(|r| r.node.0).collect::<Vec<_>>();
+            assert_eq!(members.len(), usize::from(need));
+            assert_eq!(epoch.dedup_window_ms, window_ms);
+            // All of them are dirty, so what follows the end is lost.
+            let tails = members.iter().map(|n| (*n, tail(false, 9, 0)));
+            let command = rig.decided(key, &tails.collect::<Vec<_>>());
+            rig.run(command).expect("decided");
+            let command = rig.stop(key, 0);
+            rig.run(command).expect("stopped");
+            let whole = [range(1, 9)];
+            let receipts = (1..=u64::from(need)).map(|n| (n, &whole[..]));
+            let receipts = receipts.collect::<Vec<_>>();
+            let command = rig.recovered(key, &receipts[1..]);
+            let have = u32::from(need) - 1;
+            assert_eq!(
+                rig.run(command),
+                Err(Rejected::InsufficientCopies {
+                    range: whole[0],
+                    have,
+                    need: u32::from(need),
+                })
+            );
+            let command = rig.recovered(key, &receipts);
+            rig.run(command).expect("recovered");
+        }
+        // The longer window of the two is owed. It counts from the first
+        // tick after the recovery.
+        rig.elapse(1);
+        rig.elapse(119_999);
+        assert!(rig.shard().id_hold.is_some());
+        rig.elapse(1);
+        assert_eq!(rig.shard().id_hold, None);
+    }
+}
+
+#[test]
 fn a_member_that_was_blocked_can_be_declared_gone() {
     use autobus_core::registry::NodeState;
     for (state, decided) in [
