@@ -168,6 +168,61 @@ impl ErrorEnvelope {
     /// Builds an envelope from a registry [`Rejected`] outcome.
     pub fn from_rejected(rejected: Rejected) -> Self {
         let (code, err_code, retryable, reason, description) = match rejected {
+            Rejected::NotBootstrapped => (
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                true,
+                "not_bootstrapped",
+                "cluster registry is not bootstrapped".to_owned(),
+            ),
+            Rejected::AlreadyBootstrapped => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "already_bootstrapped",
+                "cluster registry is already bootstrapped".to_owned(),
+            ),
+            Rejected::StaleTick { seq } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "stale_tick",
+                format!("stale tick base (current seq {seq})"),
+            ),
+            Rejected::StaleBoot { current } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "stale_boot",
+                match current {
+                    Some(slot) => format!("stale boot expectation (current boot slot {})", slot.0),
+                    None => "stale boot expectation (node has no active boot)".to_owned(),
+                },
+            ),
+            Rejected::NonceConflict => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "nonce_conflict",
+                "request id or nonce reused with different parameters".to_owned(),
+            ),
+            Rejected::VersionTooOld { need } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "version_too_old",
+                format!("binary version too old (need cluster version {need})"),
+            ),
+            Rejected::StaleIncarnation { current } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "stale_incarnation",
+                match current {
+                    Some(slot) => format!("incarnation is stale (current boot slot {})", slot.0),
+                    None => "incarnation is stale (node has no active boot)".to_owned(),
+                },
+            ),
             Rejected::NotPermitted => (
                 403,
                 ERR_CODE_PERMISSION_DENIED,
@@ -217,6 +272,78 @@ impl ErrorEnvelope {
                 "not_found",
                 "unknown epoch".to_owned(),
             ),
+            Rejected::WrongState { phase, version } => {
+                let phase_name = crate::admin::phase_str(phase);
+                let desc = match version {
+                    Some(v) => format!(
+                        "epoch is in phase {phase_name} (decision version {v}); command does not apply to this state"
+                    ),
+                    None => format!(
+                        "epoch is in phase {phase_name}; command does not apply to this state"
+                    ),
+                };
+                (409, ERR_CODE_CONFLICT, false, "wrong_state", desc)
+            }
+            Rejected::NotMember { node } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "not_member",
+                format!("node {node} is not a member of this epoch"),
+            ),
+            Rejected::IncompleteEvidence { missing } => {
+                let ids: Vec<String> = missing.iter().map(|n| n.0.to_string()).collect();
+                (
+                    409,
+                    ERR_CODE_CONFLICT,
+                    false,
+                    "incomplete_evidence",
+                    format!(
+                        "command requires evidence from missing nodes [{}]",
+                        ids.join(",")
+                    ),
+                )
+            }
+            Rejected::Contradiction { node } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "contradiction",
+                format!("evidence for node {node} contradicts recorded epoch state"),
+            ),
+            Rejected::InsufficientCopies { range, have, need } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "insufficient_copies",
+                format!(
+                    "insufficient verified copies for range {range} (have {have}, need {need})"
+                ),
+            ),
+            Rejected::StopRequired => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "stop_required",
+                "epoch has loss and requires sequencer stop evidence first".to_owned(),
+            ),
+            Rejected::Exhausted => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "exhausted",
+                "identifier or version space exhausted".to_owned(),
+            ),
+            Rejected::ReviewChanged { end } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "review_changed",
+                format!(
+                    "epoch review changed (current derived end offset {})",
+                    end.get()
+                ),
+            ),
             Rejected::ChangePending => (
                 409,
                 ERR_CODE_CONFLICT,
@@ -234,12 +361,12 @@ impl ErrorEnvelope {
                     format!("voter set changed (current voters: [{}])", ids.join(",")),
                 )
             }
-            other => (
+            Rejected::StaleReport { seq } => (
                 409,
                 ERR_CODE_CONFLICT,
                 false,
-                "conflict",
-                format!("registry rejected command: {other:?}"),
+                "stale_report",
+                format!("stale liveness report (current seq {seq})"),
             ),
         };
         Self {
@@ -591,5 +718,66 @@ mod tests {
             ReadRequestPayload::parse_and_validate(bad_cursor, queue, &limits),
             Err(ReadError::InvalidCursor)
         );
+    }
+
+    #[test]
+    fn from_rejected_maps_stop_and_recovery_rejections_actionably() {
+        use autobus_core::id::{NodeId, Slot};
+        use autobus_core::registry::Phase;
+
+        let open = ErrorEnvelope::from_rejected(Rejected::WrongState {
+            phase: Phase::Open,
+            version: None,
+        });
+        assert_eq!(open.error.code, 409);
+        assert_eq!(open.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!open.error.retryable);
+        assert_eq!(open.error.reason, "wrong_state");
+        assert!(open.error.description.contains("open"));
+
+        let decided = ErrorEnvelope::from_rejected(Rejected::WrongState {
+            phase: Phase::Decided,
+            version: Some(3),
+        });
+        assert_eq!(decided.error.reason, "wrong_state");
+        assert!(decided.error.description.contains("decided"));
+        assert!(decided.error.description.contains("version 3"));
+
+        let not_member = ErrorEnvelope::from_rejected(Rejected::NotMember { node: NodeId(7) });
+        assert_eq!(not_member.error.code, 409);
+        assert_eq!(not_member.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!not_member.error.retryable);
+        assert_eq!(not_member.error.reason, "not_member");
+        assert!(not_member.error.description.contains('7'));
+
+        let contradiction =
+            ErrorEnvelope::from_rejected(Rejected::Contradiction { node: NodeId(9) });
+        assert_eq!(contradiction.error.code, 409);
+        assert_eq!(contradiction.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!contradiction.error.retryable);
+        assert_eq!(contradiction.error.reason, "contradiction");
+        assert!(contradiction.error.description.contains('9'));
+
+        let stale = ErrorEnvelope::from_rejected(Rejected::StaleIncarnation {
+            current: Some(Slot(55)),
+        });
+        assert_eq!(stale.error.code, 409);
+        assert!(!stale.error.retryable);
+        assert_eq!(stale.error.reason, "stale_incarnation");
+        assert!(stale.error.description.contains("55"));
+
+        let not_bootstrapped = ErrorEnvelope::from_rejected(Rejected::NotBootstrapped);
+        assert_eq!(not_bootstrapped.error.code, 503);
+        assert_eq!(
+            not_bootstrapped.error.err_code,
+            ERR_CODE_TEMPORARY_UNAVAILABLE
+        );
+        assert!(not_bootstrapped.error.retryable);
+        assert_eq!(not_bootstrapped.error.reason, "not_bootstrapped");
+
+        let stop_req = ErrorEnvelope::from_rejected(Rejected::StopRequired);
+        assert_eq!(stop_req.error.code, 409);
+        assert!(!stop_req.error.retryable);
+        assert_eq!(stop_req.error.reason, "stop_required");
     }
 }

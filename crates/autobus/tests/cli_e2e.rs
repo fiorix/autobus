@@ -2281,3 +2281,985 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
     handle.shutdown();
     server_task.await.expect("server stopped");
 }
+
+#[tokio::test]
+async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{
+        EpochKey, Incarnation, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::{
+        ClusterView, Command as RegCommand, EpochView, NodeState, NodeView, Phase, RegistryView,
+        Rejected, Settings, ShardView, StopEvidence,
+    };
+    use autobus_nats::{MAX_OPERATOR_REASON_BYTES, ShardConfirmStopResponse};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x6b; 16]);
+    let gen_id: GenerationId = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b".parse().expect("g");
+    let other_gen = "11111111111111111111111111111111";
+    let backend = StubBackend::new(cluster, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let read_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let admin_key = admin_path.to_str().expect("utf8");
+    let read_key = read_path.to_str().expect("utf8");
+
+    let inc = |n: u64, s: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(n),
+        boot_slot: Slot(s),
+    };
+    let mut nodes = BTreeMap::new();
+    for id in 1u64..=3 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("ws://127.0.0.1:{}", 17_000 + id),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                up: true,
+                boot: Some(Slot(10 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+            },
+        );
+    }
+    let ep1_key = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let ep2_key = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+    let shard0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(ep2_key),
+        epochs: vec![
+            Arc::new(EpochView {
+                key: ep1_key,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(30)),
+                phase: Phase::Decided,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1), NodeId(2)],
+                committed_prefix: Offset::new(10).expect("o"),
+                durable: vec![
+                    Offset::new(10).expect("o"),
+                    Offset::new(10).expect("o"),
+                    Offset::new(10).expect("o"),
+                ],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+            }),
+            Arc::new(EpochView {
+                key: ep2_key,
+                sequencer: inc(2, 12),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(30),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 10_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+            }),
+        ],
+        high_water: Epoch::new(2),
+        trim: None,
+        store_gate: Some(Slot(30)),
+        write_cap: None,
+        id_hold: None,
+    });
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(35),
+        time_ms: 15_000,
+        tick_seq: 3,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            voters: vec![ReplicaId(1)],
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![shard0],
+    })));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let gen_str = gen_id.to_string();
+    let seq1 = format!("{gen_str}:1:11");
+    let seq2 = format!("{gen_str}:2:12");
+    let long_reason = "r".repeat(MAX_OPERATOR_REASON_BYTES + 1);
+
+    // 1. CLI argument validation exits 2 without contacting Backend::admin.
+    let bad_invocations: Vec<Vec<&str>> = vec![
+        // Missing --confirm-fenced
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--reason",
+            "host dead",
+        ],
+        // Missing --reason
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+        ],
+        // Blank --reason
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "   ",
+        ],
+        // Oversize --reason
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            &long_reason,
+        ],
+        // Epoch 0
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "0",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "host dead",
+        ],
+        // Bad generation
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            "not-hex",
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "host dead",
+        ],
+        // Bad sequencer format
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            "bad-incarnation",
+            "--confirm-fenced",
+            "--reason",
+            "host dead",
+        ],
+        // Sequencer generation != --generation
+        vec![
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            other_gen,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "host dead",
+        ],
+    ];
+    for extra in bad_invocations {
+        let mut argv = vec!["--server", &url, "--key", admin_key];
+        argv.extend(extra);
+        let out = run_cli(&argv, None).await;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "argv={argv:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 2. Authenticated non-admin caller (READ only) exits 4.
+    let denied = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "host fenced",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(denied.status.code(), Some(4));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 3. Accepted confirmation (text mode) exits 0 and binds authenticated key.
+    let ok_text = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "host fenced via IPMI",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        ok_text.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_text.stderr)
+    );
+    let stdout_text = String::from_utf8_lossy(&ok_text.stdout);
+    assert!(stdout_text.contains("sequencer stop recorded"));
+    assert!(stdout_text.contains(&seq1));
+    assert_eq!(
+        backend.recorded_admin_commands(),
+        vec![(
+            admin_seed.client_key(),
+            RegCommand::StopSequencer {
+                key: ep1_key,
+                sequencer: inc(1, 11),
+                evidence: StopEvidence::Operator {
+                    key: admin_seed.client_key(),
+                    reason: "host fenced via IPMI".into(),
+                },
+            }
+        )]
+    );
+
+    // 4. Repeat on already-recorded stop (--json) succeeds idempotently (exit 0).
+    let ok_json = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "host fenced via IPMI",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        ok_json.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_json.stderr)
+    );
+    let parsed: ShardConfirmStopResponse =
+        serde_json::from_slice(&ok_json.stdout).expect("confirm-stop json");
+    assert_eq!(parsed.shard, 0);
+    assert_eq!(parsed.generation, gen_str);
+    assert_eq!(parsed.epoch, 1);
+    assert_eq!(parsed.sequencer, seq1);
+    assert!(parsed.stopped);
+
+    // 5. Rejections map to the expected exit codes and actionable stderr.
+    // Open epoch -> WrongState (409) -> exit 1.
+    let open_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "2",
+            "--sequencer",
+            &seq2,
+            "--confirm-fenced",
+            "--reason",
+            "too early",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(open_fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&open_fail.stderr).contains("open"));
+
+    // Unknown epoch -> 404 -> exit 1.
+    let unknown_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "99",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "missing",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(unknown_fail.status.code(), Some(1));
+
+    // Non-member node -> NotMember (409) -> exit 1.
+    let non_member_seq = format!("{gen_str}:99:11");
+    let non_member_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &non_member_seq,
+            "--confirm-fenced",
+            "--reason",
+            "wrong node",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(non_member_fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&non_member_fail.stderr).contains("99"));
+
+    // Replica (not sequencer) -> Invalid (400) -> exit 2.
+    let wrong_seq_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq2,
+            "--confirm-fenced",
+            "--reason",
+            "replica not sequencer",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_seq_fail.status.code(), Some(2));
+
+    // Contradiction -> 409 -> exit 1.
+    backend.script_admin(Ok(Err(Rejected::Contradiction { node: NodeId(1) })));
+    let contra_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "contradiction",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(contra_fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&contra_fail.stderr).contains("contradicts"));
+
+    // Backend AdminError::NotAdmin / Rejected::NotPermitted -> 403 -> exit 4.
+    backend.script_admin(Err(AdminError::NotAdmin));
+    let not_admin_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "not admin",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(not_admin_fail.status.code(), Some(4));
+
+    // AdminError::UnknownOutcome -> 504 -> exit 1.
+    backend.script_admin(Err(AdminError::UnknownOutcome));
+    let unknown_outcome = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "ambiguous",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(unknown_outcome.status.code(), Some(1));
+
+    // Transient NotReady retries once and succeeds; persistent NotReady past
+    // --timeout exits 3.
+    backend.script_admin(Err(AdminError::NotReady));
+    let retried_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--timeout",
+            "3s",
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "transient retry",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(retried_ok.status.code(), Some(0));
+
+    for _ in 0..8 {
+        backend.script_admin(Err(AdminError::NotReady));
+    }
+    let retry_exhausted = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--timeout",
+            "150ms",
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "not ready timeout",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(retry_exhausted.status.code(), Some(3));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_shard_confirm_stop_against_real_node() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    use autobus_nats::{ShardConfirmStopResponse, ShardInfoResponse};
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn stop_gracefully(mut self) {
+            if let Some(mut child) = self.0.take() {
+                let kill_status = Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .status()
+                    .expect("kill -TERM");
+                assert!(kill_status.success());
+                let exit = child.wait().expect("wait node");
+                assert!(exit.success(), "graceful stop failed: {exit:?}");
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let spawn_real_node = |data: &std::path::Path| -> ChildGuard {
+        let mut child = Command::new(BIN)
+            .args(["run", "--allow-unsafe-fs", "--data"])
+            .arg(data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn autobus run");
+        let stderr = child.stderr.take().expect("stderr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if line.contains("listening on") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(15))
+            .expect("node started listening");
+        ChildGuard(Some(child))
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let admin_key_path = dir.path().join("admin.nk");
+    let unpriv_seed = NKeySeed::generate_user();
+    let unpriv_key_path = write_seed_file(dir.path(), "unpriv.nk", &unpriv_seed);
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("free port")
+        .local_addr()
+        .expect("local_addr")
+        .port();
+    let listen = format!("127.0.0.1:{port}");
+    let url = format!("ws://{listen}");
+
+    let init = run_cli(
+        &[
+            "init",
+            "--allow-unsafe-fs",
+            "--shards",
+            "1",
+            "--replication",
+            "1",
+            "--data",
+            data.to_str().expect("utf8"),
+            "--advertise",
+            &url,
+            "--listen",
+            &listen,
+            "--admin-key-out",
+            admin_key_path.to_str().expect("utf8"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "init stderr={}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let admin_key = admin_key_path.to_str().expect("utf8");
+    let unpriv_key = unpriv_key_path.to_str().expect("utf8");
+
+    let wait_shard_info = |url: String, key: String| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let out = run_cli(
+                &[
+                    "--server", &url, "--key", &key, "--json", "shard", "info", "0",
+                ],
+                None,
+            )
+            .await;
+            if out.status.code() == Some(0) {
+                let info: ShardInfoResponse =
+                    serde_json::from_slice(&out.stdout).expect("shard info json");
+                if !info.epochs.is_empty() {
+                    return info;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for real node shard info; last stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    // Start 1: epoch 1 is Open.
+    let node1 = spawn_real_node(&data);
+    let info1 = wait_shard_info(url.clone(), admin_key.to_owned()).await;
+    let ep1 = &info1.epochs[0];
+    assert_eq!(ep1.phase, "open");
+    let gen_str = ep1.generation.clone();
+    let seq1 = ep1.sequencer.clone();
+
+    // Caller without admin permission in the real node's registry is refused (exit 4).
+    let unpriv_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            unpriv_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "unauthorized",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        unpriv_out.status.code(),
+        Some(4),
+        "stderr={}",
+        String::from_utf8_lossy(&unpriv_out.stderr)
+    );
+
+    // Real admin key against Open epoch 1 reaches real apply::stop_sequencer
+    // via Core::admin -> WrongState (open) -> exit 1.
+    let open_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "still open",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        open_out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&open_out.stderr).contains("open"));
+
+    // Real admin key against non-existent epoch 99 -> UnknownEpoch -> exit 1.
+    let missing_ep = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "99",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "no such epoch",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(missing_ep.status.code(), Some(1));
+
+    // Graceful stop (SIGTERM) so epoch 1 seals cleanly and becomes superseded.
+    node1.stop_gracefully();
+
+    // Start 2: epoch 1 is now Recovered (superseded) with stopped=false.
+    let node2 = spawn_real_node(&data);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let info2 = wait_shard_info(url.clone(), admin_key.to_owned()).await;
+        if info2.epochs.len() >= 2 && info2.epochs[0].phase == "recovered" {
+            assert!(!info2.epochs[0].stopped);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "epoch 1 did not reach recovered after restart"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Real registry NotMember (node 99) -> exit 1; Invalid (wrong boot slot) -> exit 2.
+    let non_member_seq = format!("{gen_str}:99:1");
+    let non_member = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &non_member_seq,
+            "--confirm-fenced",
+            "--reason",
+            "not member",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(non_member.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&non_member.stderr).contains("99"));
+
+    let wrong_slot_seq = format!("{gen_str}:1:999999");
+    let wrong_slot = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &wrong_slot_seq,
+            "--confirm-fenced",
+            "--reason",
+            "wrong boot slot",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_slot.status.code(), Some(2));
+
+    // Real accepted confirmation on recovered epoch 1 -> exit 0, stopped flips true.
+    let ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "external fencing verified",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let resp: ShardConfirmStopResponse =
+        serde_json::from_slice(&ok.stdout).expect("confirm-stop json");
+    assert!(resp.stopped);
+    assert_eq!(resp.sequencer, seq1);
+
+    let after = wait_shard_info(url.clone(), admin_key.to_owned()).await;
+    assert!(after.epochs[0].stopped);
+
+    // Repeating when already recorded succeeds idempotently against real registry.
+    let repeat = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "confirm-stop",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-fenced",
+            "--reason",
+            "external fencing verified",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(repeat.status.code(), Some(0));
+
+    node2.stop_gracefully();
+}

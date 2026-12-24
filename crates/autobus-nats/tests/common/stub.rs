@@ -18,7 +18,10 @@ use autobus_core::ingress::{
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
-use autobus_core::registry::{Applied, Command, Outcome, RegistryView, Rejected, TokenView};
+use autobus_core::registry::{
+    Applied, Command, Outcome, Phase, RegistryView, Rejected, StopEvidence, TokenView,
+};
+use autobus_nats::MAX_OPERATOR_REASON_BYTES;
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
 use bytes::Bytes;
@@ -799,7 +802,72 @@ impl Backend for StubBackend {
         if let Some(scripted) = s.admin_scripts.pop_front() {
             return scripted;
         }
+        if command.admin_key() != Some(caller) {
+            return Err(AdminError::NotAdmin);
+        }
         match command {
+            Command::StopSequencer {
+                key,
+                sequencer,
+                evidence:
+                    StopEvidence::Operator {
+                        key: op_key,
+                        reason,
+                    },
+            } => {
+                let is_admin = s
+                    .keys
+                    .get(&op_key)
+                    .copied()
+                    .unwrap_or(Permissions::NONE)
+                    .contains(Permissions::ADMIN);
+                if let Some(ref mut view_arc) = s.registry_view {
+                    let Some(shard_idx) =
+                        view_arc.shards.iter().position(|sh| sh.shard == key.shard)
+                    else {
+                        return Ok(Err(Rejected::UnknownEpoch));
+                    };
+                    let Some(epoch_idx) = view_arc.shards[shard_idx]
+                        .epochs
+                        .iter()
+                        .position(|ep| ep.key == key)
+                    else {
+                        return Ok(Err(Rejected::UnknownEpoch));
+                    };
+                    let epoch = &view_arc.shards[shard_idx].epochs[epoch_idx];
+                    if epoch.phase == Phase::Open {
+                        return Ok(Err(Rejected::WrongState {
+                            phase: Phase::Open,
+                            version: None,
+                        }));
+                    }
+                    if epoch.sequencer != sequencer {
+                        let named = epoch.sequencer.node == sequencer.node
+                            || epoch.replicas.iter().any(|r| r.node == sequencer.node);
+                        return Ok(Err(if named {
+                            Rejected::Invalid
+                        } else {
+                            Rejected::NotMember {
+                                node: sequencer.node,
+                            }
+                        }));
+                    }
+                    if epoch.stopped {
+                        return Ok(Ok(Applied::StopSequencer));
+                    }
+                    if !is_admin {
+                        return Ok(Err(Rejected::NotPermitted));
+                    }
+                    if !(1..=MAX_OPERATOR_REASON_BYTES).contains(&reason.len()) {
+                        return Ok(Err(Rejected::Invalid));
+                    }
+                    let view = Arc::make_mut(view_arc);
+                    let shard = Arc::make_mut(&mut view.shards[shard_idx]);
+                    let epoch_mut = Arc::make_mut(&mut shard.epochs[epoch_idx]);
+                    epoch_mut.stopped = true;
+                }
+                Ok(Ok(Applied::StopSequencer))
+            }
             Command::TokenCreate {
                 token,
                 secret_sha256,
