@@ -72,6 +72,10 @@ struct Sent {
     headers: Bytes,
     // Where its record was first sent to be stored.
     placed: Option<At>,
+    // The latest position any publish of the shard had been told about
+    // when this one was sent. Its record belongs after that position,
+    // by whatever route it comes to count as appended.
+    floor: Option<Position>,
 }
 
 // One thing a read is expected to deliver.
@@ -154,6 +158,7 @@ impl Oracle {
                 msg_id: publish.msg_id.clone(),
                 headers: publish.headers.clone(),
                 placed: None,
+                floor,
             },
         );
         assert!(
@@ -302,6 +307,13 @@ impl Oracle {
             ack.position
         );
         if ack.duplicate {
+            // The publish that placed a record is never told that the
+            // record was there before it.
+            ensure!(
+                self.sent.get(&invoked.payload).and_then(|sent| sent.placed) != Some(at),
+                "publish {token} was answered as a duplicate of its own record at {}",
+                ack.position
+            );
             let Some(msg_id) = &invoked.msg_id else {
                 return Err(format!(
                     "duplicate without a message ID at {}",
@@ -388,6 +400,18 @@ impl Oracle {
             return Ok(());
         }
         let record = &self.issued[&at];
+        // Order of success is order of position, also for a record whose
+        // publisher never hears of it: a commit or a recovery makes it
+        // count all the same.
+        if let Some(floor) = self.sent.get(record.payload()).and_then(|sent| sent.floor) {
+            ensure!(
+                floor
+                    .partial_cmp(&record.position())
+                    .is_none_or(|order| order.is_lt()),
+                "order inversion: {floor} succeeded before {} was sent",
+                record.position()
+            );
+        }
         if let Some(msg_id) = record.msg_id() {
             for (other, since) in &self.accepted {
                 let earlier = &self.issued[other];
@@ -425,6 +449,15 @@ impl Oracle {
         );
         for at in covered {
             self.accept(at, now_ms)?;
+            // A commit that comes after the end was fixed is held to it
+            // like one that came before.
+            if let Some(end) = self.ends.get(&key) {
+                ensure!(
+                    at.1 <= *end || self.lost(at),
+                    "committed record silently discarded: {key:?} offset {:?}",
+                    at.1
+                );
+            }
         }
         Ok(())
     }
@@ -486,11 +519,13 @@ impl Oracle {
                     }
                 }
                 let lost = |offset: Offset| decision.losses.iter().any(|l| l.contains(offset));
-                // Whatever a client was told is there or is declared lost.
-                for (acked_key, offset) in self.acked.keys() {
+                // Whatever a client was told, and whatever a sequencer
+                // committed without anybody being told, is there or is
+                // declared lost.
+                for (appended_key, offset) in self.accepted.keys() {
                     ensure!(
-                        *acked_key != key || *offset <= end || lost(*offset),
-                        "acknowledged record silently discarded: {key:?} offset {offset:?}"
+                        *appended_key != key || *offset <= end || lost(*offset),
+                        "appended record silently discarded: {key:?} offset {offset:?}"
                     );
                 }
                 if self.recovered.insert(key) {
@@ -972,6 +1007,24 @@ mod tests {
     }
 
     #[test]
+    fn success_order_holds_for_a_record_nobody_was_told_about() {
+        let mut oracle = Oracle::new(WINDOW);
+        publish(&mut oracle, 1, 5, None, 0).expect("first");
+        // Sent after the first succeeded, placed before it, and its
+        // publisher never hears of it. Recovery keeps it.
+        place(&mut oracle, 2, 1, 4, None, &open(), 1).expect("assigned");
+        let error = failure(oracle.applied(&ended(Phase::Recovered, 5, Vec::new(), false), 2));
+        assert!(error.contains("order inversion"), "{error}");
+        // Sent before the first succeeded, it may lie before it.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 2, 1, 4, None, &open(), 0).expect("assigned");
+        publish(&mut oracle, 1, 5, None, 1).expect("first");
+        oracle
+            .applied(&ended(Phase::Recovered, 5, Vec::new(), false), 2)
+            .expect("in order");
+    }
+
+    #[test]
     fn a_message_id_names_one_append_within_the_window() {
         let mut oracle = Oracle::new(WINDOW);
         publish(&mut oracle, 1, 1, Some("m"), 0).expect("first");
@@ -1040,6 +1093,15 @@ mod tests {
         place(&mut oracle, 1, 1, 1, None, &open(), 0).expect("assigned");
         let error = failure(oracle.committed(key(0, 1), offset(2), 0));
         assert!(error.contains("never assigned"), "{error}");
+        // The publish that placed the record is told it was a duplicate:
+        // of itself.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, Some("m"), &open(), 0).expect("assigned");
+        oracle
+            .committed(key(0, 1), offset(1), 0)
+            .expect("committed");
+        let error = failure(oracle.outcome(1, &ack(1, 1, true), &open(), 0));
+        assert!(error.contains("its own record"), "{error}");
         // The only append of the ID was lost. Long after the hold a retry
         // must not be pointed into the gap.
         let mut oracle = Oracle::new(WINDOW);
@@ -1111,6 +1173,47 @@ mod tests {
         oracle
             .applied(&ended(Phase::Recovered, 1, vec![tail], true), 2)
             .expect("declared");
+    }
+
+    #[test]
+    fn a_committed_record_is_kept_or_declared_lost_whoever_was_told() {
+        // Two records are committed and nobody hears of the second. The
+        // end is fixed below it with nothing declared lost.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, None, &open(), 0).expect("assigned");
+        place(&mut oracle, 2, 1, 2, None, &open(), 0).expect("assigned");
+        oracle
+            .committed(key(0, 1), offset(2), 1)
+            .expect("committed");
+        let error = failure(oracle.applied(&ended(Phase::Recovered, 1, Vec::new(), true), 2));
+        assert!(error.contains("silently discarded"), "{error}");
+        // With the tail declared lost the account balances.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, None, &open(), 0).expect("assigned");
+        place(&mut oracle, 2, 1, 2, None, &open(), 0).expect("assigned");
+        oracle
+            .committed(key(0, 1), offset(2), 1)
+            .expect("committed");
+        let tail = LossRange::unknown_tail(offset(2)).expect("tail");
+        oracle
+            .applied(&ended(Phase::Recovered, 1, vec![tail], true), 2)
+            .expect("declared");
+        // The commit is seen only after the end was fixed.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, None, &open(), 0).expect("assigned");
+        place(&mut oracle, 2, 1, 2, None, &open(), 0).expect("assigned");
+        oracle
+            .applied(&ended(Phase::Decided, 1, Vec::new(), false), 1)
+            .expect("decided");
+        let error = failure(oracle.committed(key(0, 1), offset(2), 2));
+        assert!(error.contains("silently discarded"), "{error}");
+        // A record that was only sent to be stored may be dropped.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, None, &open(), 0).expect("assigned");
+        place(&mut oracle, 2, 1, 2, None, &open(), 0).expect("assigned");
+        oracle
+            .applied(&ended(Phase::Recovered, 1, Vec::new(), false), 1)
+            .expect("the second never counted");
     }
 
     #[test]

@@ -2439,15 +2439,19 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         .ok()
         .and_then(|runs| runs.parse().ok())
         .unwrap_or(40);
-    // One seed alone, to look at a schedule that failed.
-    let only = std::env::var("AUTOBUS_RANDOM_SEED")
-        .ok()
-        .and_then(|seed| seed.parse::<u64>().ok());
+    // One seed alone, to look at a schedule that failed, whatever the
+    // number of runs is.
+    let only = std::env::var("AUTOBUS_RANDOM_SEED").ok().map(|seed| {
+        seed.parse::<u64>()
+            .expect("AUTOBUS_RANDOM_SEED is the number of a seed")
+    });
+    let seeds: Vec<u64> = match only {
+        Some(seed) => vec![seed],
+        None => (1..=runs).collect(),
+    };
+    let runs = seeds.len() as u64;
     let mut total = Covered::default();
-    for seed in 1..=runs {
-        if only.is_some_and(|only| only != seed) {
-            continue;
-        }
+    for seed in seeds {
         // A schedule that fails says which it was.
         let _named = Named(seed);
         let (covered, _) = run_schedule(seed);
