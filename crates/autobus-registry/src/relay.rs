@@ -112,7 +112,7 @@ impl Errands {
             }
             while let Some(voter) = errand.round.pop_front() {
                 if send(voter, *id, errand.payload.clone()) {
-                    errand.copies += 1;
+                    errand.copies = errand.copies.saturating_add(1);
                     if !errand.asked.contains(&voter) {
                         errand.asked.push(voter);
                     }
