@@ -1911,6 +1911,11 @@ fn a_copy_whose_page_was_lost_with_its_link_is_soon_made_from_elsewhere() {
                 .publish(sequencer, "orders", None)
                 .expect("acknowledged");
         }
+        let key = cluster
+            .view()
+            .shard(shard_of(&queue("orders"), SHARDS))
+            .and_then(|shard| shard.current)
+            .expect("an epoch");
         cluster.crash(member);
         let token = cluster.submit(sequencer, "orders", None);
         cluster.pass(3_001);
@@ -1942,8 +1947,8 @@ fn a_copy_whose_page_was_lost_with_its_link_is_soon_made_from_elsewhere() {
         for _ in 0..8 {
             cluster.pass(500);
         }
-        let proposed = cluster.proposed();
-        assert!(proposed.contains(&"Recovered"), "{leaves}: {proposed:?}");
+        let phase = cluster.view().epoch(key).expect("known").phase;
+        assert_eq!(phase, Phase::Recovered, "the request left: {leaves}");
     }
 }
 
