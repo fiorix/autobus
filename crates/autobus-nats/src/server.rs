@@ -1985,7 +1985,7 @@ fn handle_publish_op<B: Backend>(
                 }
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
-                    phase: Phase::Fenced | Phase::Closing,
+                    phase: Phase::Fenced,
                     ..
                 })) => ErrorEnvelope {
                     error: ErrorBody {
@@ -2000,6 +2000,31 @@ fn handle_publish_op<B: Backend>(
                     },
                 }
                 .to_json_bytes(),
+                Ok(Err(Rejected::WrongState {
+                    phase: phase @ (Phase::Decided | Phase::Recovered),
+                    version,
+                })) => {
+                    let phase_name = crate::admin::phase_str(phase);
+                    let description = match version {
+                        Some(v) => format!(
+                            "epoch already has an end (phase {phase_name}, decision version {v}); cannot abandon"
+                        ),
+                        None => {
+                            format!("epoch already has an end (phase {phase_name}); cannot abandon")
+                        }
+                    };
+                    ErrorEnvelope {
+                        error: ErrorBody {
+                            code: 409,
+                            err_code: ERR_CODE_CONFLICT,
+                            description,
+                            retryable: false,
+                            reason: "wrong_state".to_owned(),
+                            required_bytes: None,
+                        },
+                    }
+                    .to_json_bytes()
+                }
                 Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
                     "sequencer or member incarnations do not match this epoch (or request is invalid)",
                 )

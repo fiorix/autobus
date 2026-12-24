@@ -2928,7 +2928,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         Settings, ShardView, StopEvidence, TailReport,
     };
     use autobus_nats::{
-        ShardAbandonEpochResponse, ShardInfoResponse, ShardListResponse, encode_user_public_key,
+        MAX_OPERATOR_REASON_BYTES, ShardAbandonEpochResponse, ShardInfoResponse, ShardListResponse,
+        encode_user_public_key,
     };
     use std::collections::BTreeMap;
 
@@ -3304,7 +3305,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     assert_eq!(missing_accept.status.code(), Some(2));
     assert!(backend.recorded_admin_commands().is_empty());
 
-    let blank_reason = run_cli(
+    let too_long_reason = "r".repeat(MAX_OPERATOR_REASON_BYTES + 1);
+    let long_reason = run_cli(
         &[
             "--server",
             &url,
@@ -3324,12 +3326,12 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             "--waive-linearizability",
             "--accept-loss",
             "--reason",
-            "   ",
+            &too_long_reason,
         ],
         None,
     )
     .await;
-    assert_eq!(blank_reason.status.code(), Some(2));
+    assert_eq!(long_reason.status.code(), Some(2));
     assert!(backend.recorded_admin_commands().is_empty());
 
     // 5a. Preflight warning when named incarnations are up, superseded by a
@@ -3539,17 +3541,65 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     let cmds = backend.recorded_admin_commands();
     assert_eq!(cmds.len(), 2);
     let id0 = match &cmds[0].1 {
-        RegistryCommand::AbandonEpoch { request_id, .. } => *request_id,
+        RegistryCommand::AbandonEpoch {
+            request_id, reason, ..
+        } => {
+            assert!(
+                reason.is_empty(),
+                "omitted --reason must send empty reason, got {reason:?}"
+            );
+            *request_id
+        }
         other => panic!("expected AbandonEpoch, got {other:?}"),
     };
     let id1 = match &cmds[1].1 {
-        RegistryCommand::AbandonEpoch { request_id, .. } => *request_id,
+        RegistryCommand::AbandonEpoch {
+            request_id, reason, ..
+        } => {
+            assert!(
+                reason.is_empty(),
+                "retried omitted --reason must send empty reason, got {reason:?}"
+            );
+            *request_id
+        }
         other => panic!("expected AbandonEpoch, got {other:?}"),
     };
     assert_eq!(id0, id1, "retries must reuse one request_id per invocation");
 
-    // 7. When all named nodes are down non-voters, no warning flag is needed
-    //    and re-running on an already-recovered epoch returns exit 1 (409).
+    // Admin `shard info 1` prints `by=<admin_nkey>` and prints NO `reason=`
+    // when no reason was recorded.
+    let s1_admin_text = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(s1_admin_text.status.code(), Some(0));
+    let s1_stdout = String::from_utf8_lossy(&s1_admin_text.stdout);
+    let ab_line = s1_stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("abandoned:"))
+        .expect("abandoned line on shard 1");
+    assert!(ab_line.contains(&format!("by={admin_nkey}")), "{ab_line}");
+    assert!(
+        !ab_line.contains("reason="),
+        "empty reason must not be printed: {ab_line}"
+    );
+    let stop_line = s1_stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("stop_evidence:"))
+        .expect("stop_evidence line on shard 1");
+    assert!(
+        stop_line.contains(&format!("by={admin_nkey}")),
+        "{stop_line}"
+    );
+    assert!(
+        !stop_line.contains("reason="),
+        "empty stop reason must not be printed: {stop_line}"
+    );
+
+    // 7. When all named nodes are down non-voters, no warning flag is needed;
+    //    explicit --reason "" is accepted like omitting --reason, so re-running
+    //    on an already-recovered epoch reaches the server and exits 1 (409).
     {
         let mut non_voter = (*backend.registry_view_snapshot().expect("view")).clone();
         Arc::make_mut(&mut non_voter.cluster).voters = vec![ReplicaId(4), ReplicaId(5)];
@@ -3575,12 +3625,17 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             "--waive-linearizability",
             "--accept-loss",
             "--reason",
-            "second attempt",
+            "",
         ],
         None,
     )
     .await;
     assert_eq!(already_done.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&already_done.stderr).contains("already has an end"),
+        "stderr={}",
+        String::from_utf8_lossy(&already_done.stderr)
+    );
 
     handle.shutdown();
     task.await.expect("stopped");
@@ -3942,7 +3997,6 @@ async fn cli_shard_confirm_stop_against_real_node() {
 
 #[tokio::test]
 async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_from_saved_input() {
-    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use autobus_core::ingress::ReadStart;
@@ -4097,14 +4151,21 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
         Bytes::from_static(b"after-gap"),
     );
 
+    #[derive(Clone, Copy, Debug)]
+    enum FaultMode {
+        None,
+        Always(BatchFault),
+        Once(BatchFault),
+    }
+
     let (backend_addr, handle, server_task) = spawn_server(Arc::clone(&backend)).await;
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
-    let faults: Arc<Mutex<VecDeque<BatchFault>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let fault_mode: Arc<Mutex<FaultMode>> = Arc::new(Mutex::new(FaultMode::None));
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let gen_str = gen_id.to_string();
 
-    let proxy_faults = Arc::clone(&faults);
+    let proxy_faults = Arc::clone(&fault_mode);
     let proxy_gen = gen_str.clone();
     let proxy_task = tokio::spawn(async move {
         loop {
@@ -4164,7 +4225,15 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
                     let opcode = b0 & 0x0f;
                     if opcode == 0x2 && payload.starts_with(b"HMSG ") {
                         if active_fault.is_none() {
-                            active_fault = faults_conn.lock().expect("faults lock").pop_front();
+                            let mut mode = faults_conn.lock().expect("faults lock");
+                            active_fault = match *mode {
+                                FaultMode::None => None,
+                                FaultMode::Always(f) => Some(f),
+                                FaultMode::Once(f) => {
+                                    *mode = FaultMode::None;
+                                    Some(f)
+                                }
+                            };
                         }
                         let is_eob = payload
                             .windows(b"NATS/1.0 204 EOB".len())
@@ -4280,15 +4349,11 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
 
         // Part A: persistent failure produces zero stdout, leaves cursor file
         // byte-for-byte untouched, exits 3, and never advances the read input.
+        // Give connect + proxy hop + auth generous headroom (1500ms) so heavy
+        // concurrent host load cannot expire before the first read attempt.
         let initial_file = write_seed_cursor(&cursor_path, queue_name);
         backend.clear_read_log();
-        {
-            let mut q = faults.lock().expect("faults lock");
-            q.clear();
-            for _ in 0..16 {
-                q.push_back(*fault);
-            }
-        }
+        *fault_mode.lock().expect("faults lock") = FaultMode::Always(*fault);
         let failed = run_cli(
             &[
                 "--server",
@@ -4296,7 +4361,7 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
                 "--key",
                 key,
                 "--timeout",
-                "200ms",
+                "1500ms",
                 "read",
                 queue_name,
                 "--cursor-file",
@@ -4307,11 +4372,15 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
             None,
         )
         .await;
+        let failed_stderr = String::from_utf8_lossy(&failed.stderr);
         assert_eq!(
             failed.status.code(),
             Some(3),
-            "case {fault:?} persistent failure must exit 3; stderr={}",
-            String::from_utf8_lossy(&failed.stderr)
+            "case {fault:?} persistent failure must exit 3; stderr={failed_stderr}"
+        );
+        assert!(
+            failed_stderr.contains("batch verification failed"),
+            "case {fault:?} expected batch verification failure in stderr, got {failed_stderr:?}"
         );
         assert!(
             failed.stdout.is_empty(),
@@ -4326,7 +4395,7 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
         let failed_reads = backend.recorded_reads();
         assert!(
             !failed_reads.is_empty(),
-            "case {fault:?} expected at least one read attempt"
+            "case {fault:?} expected at least one read attempt; stderr={failed_stderr}"
         );
         for r in &failed_reads {
             assert_eq!(
@@ -4339,11 +4408,7 @@ async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_fr
         // Part B: single failure on attempt 1 retries cleanly from the saved
         // input cursor and delivers every item once.
         backend.clear_read_log();
-        {
-            let mut q = faults.lock().expect("faults lock");
-            q.clear();
-            q.push_back(*fault);
-        }
+        *fault_mode.lock().expect("faults lock") = FaultMode::Once(*fault);
         let recovered = run_cli(
             &[
                 "--server",

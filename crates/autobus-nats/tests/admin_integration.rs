@@ -1681,8 +1681,8 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
     empty_members.members.clear();
     let mut dup_member = valid_req.clone();
     dup_member.members.push(format!("{GEN2}:1:11"));
-    let mut blank_reason = valid_req.clone();
-    blank_reason.reason = "   ".into();
+    let mut long_reason = valid_req.clone();
+    long_reason.reason = "x".repeat(MAX_OPERATOR_REASON_BYTES + 1);
 
     for bad in [
         no_waive,
@@ -1690,7 +1690,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
         bad_req_id,
         empty_members,
         dup_member,
-        blank_reason,
+        long_reason,
     ] {
         assert!(matches!(
             admin_client.abandon_epoch(&bad).await,
@@ -1942,7 +1942,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 && env.error.description.contains("open")
     ));
 
-    // Already recovered epoch with fresh request_id -> 409 wrong_state.
+    // Already recovered epoch with fresh request_id -> 409 wrong_state saying it already has an end.
     let mut fresh_recovered = valid_req.clone();
     fresh_recovered.request_id = None;
     assert!(matches!(
@@ -1950,7 +1950,61 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
         Err(ClientError::Server(ref env))
             if env.error.code == 409
                 && env.error.reason == "wrong_state"
+                && env.error.description.contains("already has an end")
                 && env.error.description.contains("recovered")
+    ));
+
+    // Decided epoch -> 409 wrong_state saying it already has an end.
+    backend.script_admin(Ok(Err(Rejected::WrongState {
+        phase: Phase::Decided,
+        version: Some(2),
+    })));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "wrong_state"
+                && env.error.description.contains("already has an end")
+                && env.error.description.contains("decided")
+                && env.error.description.contains('2')
+    ));
+
+    // A Closing WrongState (if ever produced) falls through to the plain
+    // rejection text and never claims a member fence is on record.
+    backend.script_admin(Ok(Err(Rejected::WrongState {
+        phase: Phase::Closing,
+        version: None,
+    })));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "wrong_state"
+                && env.error.description.contains("closing")
+                && !env.error.description.contains("fence")
+    ));
+
+    // Empty reason is accepted on the wire and omitted from admin SHARD.INFO when unrecorded.
+    let empty_reason_req = ShardAbandonEpochRequest {
+        request_id: None,
+        reason: String::new(),
+        ..valid_req.clone()
+    };
+    backend.script_admin(Ok(Ok(autobus_core::registry::Applied::AbandonEpoch {
+        banned: vec![inc(1, 11)],
+    })));
+    let empty_ok = admin_client
+        .abandon_epoch(&empty_reason_req)
+        .await
+        .expect("empty reason accepted");
+    assert_eq!(empty_ok.banned, vec![format!("{GEN2}:1:11")]);
+    let last_cmd = backend
+        .recorded_admin_commands()
+        .pop()
+        .expect("recorded command");
+    assert!(matches!(
+        last_cmd.1,
+        Command::AbandonEpoch { ref reason, .. } if reason.is_empty()
     ));
 
     // Unknown epoch -> 404 not_found.

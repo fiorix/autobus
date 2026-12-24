@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{ClusterId, NodeId, NodeKey, ReplicaId, Slot};
+use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Genesis, NodeState, RegistryView};
 use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest};
@@ -391,16 +391,14 @@ async fn maybe_catch_up(
 /// Returns whether `(node, boot)` is listed in that node's permanently banned
 /// incarnations for the registry's active generation.
 pub(crate) fn is_incarnation_banned(view: &RegistryView, node: NodeId, boot: Option<Slot>) -> bool {
-    let (Some(gen_id), Some(boot_slot)) = (view.active_generation(), boot) else {
+    let (Some(generation), Some(boot_slot)) = (view.active_generation(), boot) else {
         return false;
     };
-    let Some(node_view) = view.nodes.get(&node) else {
-        return false;
-    };
-    node_view
-        .banned
-        .iter()
-        .any(|b| b.generation == gen_id && b.node == node && b.boot_slot == boot_slot)
+    view.is_banned(Incarnation {
+        generation,
+        node,
+        boot_slot,
+    })
 }
 
 pub(crate) fn validate_peer_in_view(
