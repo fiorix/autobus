@@ -235,6 +235,12 @@ impl Cluster {
     // Three nodes, all of them voters, storage and sequencer, at R = 3,
     // started and settled.
     fn new() -> Self {
+        Self::of(3)
+    }
+
+    // The same with `count` nodes. With more than three, every epoch has
+    // nodes that are none of its members.
+    fn of(count: usize) -> Self {
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
             generation: GENERATION,
@@ -258,8 +264,7 @@ impl Cluster {
             weight: 1,
             zone: None,
         };
-        let registry =
-            Registry::with_nodes(bootstrap, vec![other.clone(), other]).expect("a cluster");
+        let registry = Registry::with_nodes(bootstrap, vec![other; count - 1]).expect("a cluster");
         let clock = TestClock::default();
         let mut oracle = Oracle::new(120_000);
         hold(oracle.applied(&registry.view().expect("bootstrapped"), 0));
@@ -278,7 +283,7 @@ impl Cluster {
             })),
             clock,
             commits: BTreeMap::new(),
-            members: (0..3)
+            members: (0..count)
                 .map(|_| Process {
                     disk: Memory::default(),
                     core: None,
@@ -294,10 +299,14 @@ impl Cluster {
             token: 0,
             carried: Vec::new(),
         };
-        for node in 1..=3 {
+        for node in cluster.nodes() {
             cluster.start(node);
         }
         cluster
+    }
+
+    fn nodes(&self) -> std::ops::RangeInclusive<u64> {
+        1..=self.members.len() as u64
     }
 
     fn start(&mut self, node: u64) {
@@ -449,7 +458,7 @@ impl Cluster {
     fn round(&mut self) -> bool {
         let before = self.view().applied;
         let mut moved = false;
-        for node in 1..=3 {
+        for node in self.nodes() {
             if !self.running(node) {
                 continue;
             }
@@ -604,7 +613,7 @@ impl Cluster {
     // also where the answer to its publisher is lost on the way.
     fn sample_commits(&mut self) {
         let now_ms = self.clock.0.0.get();
-        for node in 1..=3 {
+        for node in self.nodes() {
             if !self.running(node) {
                 continue;
             }
@@ -1789,7 +1798,7 @@ enum Seen {
 
 impl Cluster {
     fn running_nodes(&self) -> Vec<u64> {
-        (1..=3).filter(|node| self.running(*node)).collect()
+        self.nodes().filter(|node| self.running(*node)).collect()
     }
 
     // Takes whatever outcomes the running nodes have.
@@ -2246,6 +2255,40 @@ fn run_schedule(seed: u64) -> (Covered, History) {
 
 // The checks of a schedule are worth what they refuse. Each history here
 // is one that passed, with one thing changed.
+#[test]
+fn with_four_nodes_any_takes_a_publish_and_every_member_serves_it() {
+    let mut cluster = Cluster::of(4);
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let view = cluster.view();
+    let epoch = view
+        .shard(shard)
+        .and_then(|shard| shard.current())
+        .expect("an epoch");
+    // Three hold the epoch, and one node of the cluster does not.
+    let members: BTreeSet<u64> = epoch.replicas.iter().map(|member| member.node.0).collect();
+    assert_eq!(members.len(), 3, "{members:?}");
+    let sequencer = epoch.sequencer.node.0;
+    // A publish is taken by any node, the one without a copy included,
+    // and lands in one order.
+    for node in 1..=4 {
+        let acked = cluster.publish(node, "orders", None);
+        assert_eq!(acked, Ok((1, node, false)), "through node {node}");
+    }
+    // The sequencer says what committed a moment after.
+    cluster.pass(25);
+    assert_eq!(
+        cluster.read(sequencer, "orders"),
+        ["1:1", "1:2", "1:3", "1:4"]
+    );
+    for member in members {
+        assert_eq!(
+            cluster.read(member, "orders"),
+            ["1:1", "1:2", "1:3", "1:4"],
+            "at member {member}"
+        );
+    }
+}
+
 #[test]
 #[should_panic(expected = "oracle: a record nobody sent was stored")]
 fn the_oracle_sees_every_record_that_is_stored() {
