@@ -914,7 +914,22 @@ impl Coordinator {
                 }
             } else {
                 // Fenced already, and no end yet: wait for more members.
-                return;
+                // What a member answered meanwhile is put on record all
+                // the same. Whoever has to end the epoch by force goes by
+                // the record, and must not take a member that answered
+                // for one that never did.
+                let news = recovery.answers.iter().any(|(node, answer)| {
+                    epoch.evidence_of(*node).is_none_or(|known| {
+                        known.fence.is_none() || (answer.tail.is_some() && known.tail.is_none())
+                    })
+                });
+                if !news {
+                    return;
+                }
+                Command::Fenced {
+                    key: epoch.key,
+                    answers,
+                }
             }
         };
         self.propose(now, recovery, vec![command], out);
@@ -1407,7 +1422,9 @@ pub fn exited(me: Incarnation, stop: &Stop) -> Option<Reply> {
 mod tests {
     use autobus_core::id::Offset;
     use autobus_core::range::LossRange;
-    use autobus_core::registry::{Decision, NodeView, Settings, TailReport};
+    use autobus_core::registry::{
+        Decision, EpochEvidence, MemberEvidence, NodeView, Settings, TailReport,
+    };
 
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, view};
@@ -4188,13 +4205,69 @@ mod tests {
         coordinator.on_view(at(0), view, &mut out);
         coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
         // The fence is recorded; the other two members stay silent.
-        coordinator.on_view(at(20), handoff(3, Phase::Fenced, 23, |_| {}), &mut out);
+        let fenced = handoff(3, Phase::Fenced, 23, on_record(vec![answer(2, false, 50)]));
+        coordinator.on_view(at(20), fenced, &mut out);
         out.clear();
         coordinator.on_timeout(at(10_000), &mut out);
         assert!(proposals(&out).is_empty());
         assert_eq!(seals(&out), [(1, 9), (3, 9)]);
         // Nothing but the next round of asking is due.
         assert_eq!(coordinator.next_deadline(), Some(at(10_500)));
+    }
+
+    // What the registry has on record of the members that gave `answers`,
+    // as the view of their epoch shows it.
+    fn on_record(answers: Vec<SealAnswer>) -> impl FnOnce(&mut EpochView) {
+        move |epoch| {
+            let mut members = vec![MemberEvidence::default(); epoch.replicas.len()];
+            for answer in answers {
+                let at = epoch
+                    .replicas
+                    .iter()
+                    .position(|member| *member == answer.fence.member)
+                    .expect("a member");
+                members[at] = MemberEvidence {
+                    fence: Some(answer.fence),
+                    tail: answer.tail,
+                };
+            }
+            epoch.evidence = Arc::new(EpochEvidence {
+                members,
+                ..EpochEvidence::default()
+            });
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_while_the_epoch_is_fenced_is_put_on_record() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
+        let fenced = handoff(3, Phase::Fenced, 23, on_record(vec![answer(2, false, 50)]));
+        coordinator.on_view(at(20), fenced, &mut out);
+        out.clear();
+        // A second member answers, dirty too. With the third silent there
+        // is no end yet, but the registry is told what the second holds:
+        // an operator who ends the epoch by force goes by that record.
+        coordinator.on_reply(at(30), Reply::Sealed(answer(3, false, 40)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Fenced { answers, .. }] = &commands[..] else {
+            panic!("expected Fenced, got {commands:?}");
+        };
+        let nodes: Vec<u64> = answers
+            .iter()
+            .map(|answer| answer.fence.member.node.0)
+            .collect();
+        assert_eq!(nodes, [2, 3]);
+        // Once that is on record there is nothing more to say.
+        let both = vec![answer(2, false, 50), answer(3, false, 40)];
+        let fenced = handoff(3, Phase::Fenced, 24, on_record(both));
+        out.clear();
+        coordinator.on_view(at(40), fenced, &mut out);
+        coordinator.on_timeout(at(10_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
     }
 
     // Node 2 as the registry shows it once the boot it was assigned with
