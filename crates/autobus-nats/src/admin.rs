@@ -1376,12 +1376,12 @@ impl ShardAbandonEpochRequest {
     }
 }
 
-/// Surviving prefix and accepted loss ranges reviewed by an operator before
+/// Reviewed end offset and accepted loss ranges reviewed by an operator before
 /// applying `$AB.API.SHARD.FORCE_END` on a fenced epoch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedEndInfo {
-    /// Surviving prefix offset (`0` if everything is lost).
+    /// Highest surviving offset (`0` if everything is lost).
     pub end: u64,
     /// Accepted loss ranges in ascending order (empty when nothing would be lost).
     #[serde(default)]
@@ -1877,7 +1877,8 @@ pub struct ForceEndPlanExcluded {
     pub phase: String,
     /// Machine-readable exclusion reason (`"no_fence"`, `"has_ordinary_path"`,
     /// `"needs_other_members"`, `"already_reported"`, `"needs_replacement_storage"`,
-    /// `"awaiting_stop"`).
+    /// `"awaiting_stop"`, `"recovery_searching"`, `"no_holder_on_record"`,
+    /// `"review_refused"`, `"missing_decision"`, `"decision_version_overflow"`).
     pub reason: String,
     /// Human-readable explanation of why this epoch was excluded.
     pub detail: String,
@@ -1918,6 +1919,14 @@ pub enum ForceEndPlanError {
     },
     /// Standard registry rejection (`UnknownNode`, `StaleIncarnation`, etc.).
     Rejected(Rejected),
+}
+
+fn format_core_offset_ranges(ranges: &[OffsetRange]) -> String {
+    ranges
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Computes one paginated page of a destroyed-node `$AB.API.SHARD.FORCE_END`
@@ -2100,11 +2109,33 @@ pub fn build_force_end_plan(
                                 detail: format_missing_gone_description(false, &missing_nodes),
                             });
                         }
-                        Err(_) => {}
+                        Err(other) => {
+                            let env = crate::envelope::ErrorEnvelope::from_rejected(other);
+                            shard_excluded.push(ForceEndPlanExcluded {
+                                generation: gen_str,
+                                shard: shard_id,
+                                epoch: epoch_num,
+                                phase: phase_str(Phase::Fenced).to_owned(),
+                                reason: "review_refused".to_owned(),
+                                detail: format!(
+                                    "epoch review refused ({}): {}",
+                                    env.error.reason, env.error.description
+                                ),
+                            });
+                        }
                     }
                 }
                 Phase::Decided => {
                     let Some(decision) = epoch.decision.as_ref() else {
+                        shard_excluded.push(ForceEndPlanExcluded {
+                            generation: gen_str,
+                            shard: shard_id,
+                            epoch: epoch_num,
+                            phase: phase_str(Phase::Decided).to_owned(),
+                            reason: "missing_decision".to_owned(),
+                            detail: "decided epoch has no recorded decision in the registry view"
+                                .to_owned(),
+                        });
                         continue;
                     };
                     let stretches = retained(epoch.repair_from(), decision.end, &decision.losses);
@@ -2131,30 +2162,42 @@ pub fn build_force_end_plan(
                         continue;
                     }
 
-                    let mut other_holder_ranges: Vec<OffsetRange> = decision
-                        .sources
-                        .iter()
-                        .chain(&epoch.locations)
-                        .filter(|copy| copy.node != destroyed.node)
-                        .map(|copy| copy.range)
-                        .collect();
-                    for (at, member) in epoch.replicas.iter().enumerate() {
-                        if member.node == destroyed.node {
-                            continue;
+                    let mut other_holder_ranges: Vec<OffsetRange> = Vec::new();
+                    let mut d_holder_ranges: Vec<OffsetRange> = Vec::new();
+                    for copy in decision.sources.iter().chain(&epoch.locations) {
+                        if copy.node == destroyed.node {
+                            d_holder_ranges.push(copy.range);
+                        } else {
+                            other_holder_ranges.push(copy.range);
                         }
+                    }
+                    for (at, member) in epoch.replicas.iter().enumerate() {
                         let reported = epoch
                             .evidence_of(member.node)
                             .is_some_and(|known| known.tail.is_some());
                         let durable = epoch.durable.get(at).copied().unwrap_or(Offset::ZERO);
                         if !reported && let Some(r) = OffsetRange::after(Offset::ZERO, durable) {
-                            other_holder_ranges.push(r);
+                            if member.node == destroyed.node {
+                                d_holder_ranges.push(r);
+                            } else {
+                                other_holder_ranges.push(r);
+                            }
                         }
                     }
                     let other_holders = union(other_holder_ranges);
-                    let sole_d_ranges: Vec<OffsetRange> = without(&stretches, &other_holders)
-                        .into_iter()
-                        .filter(|&range| epoch.may_hold(range) == gone_set)
-                        .collect();
+                    let d_holders = union(d_holder_ranges);
+                    let unheld_by_others = without(&stretches, &other_holders);
+                    let mut no_holder_ranges = without(&unheld_by_others, &d_holders);
+                    let mut sole_d_ranges: Vec<OffsetRange> = Vec::new();
+                    for range in without(&unheld_by_others, &no_holder_ranges) {
+                        let holders = epoch.may_hold(range);
+                        if holders == gone_set {
+                            sole_d_ranges.push(range);
+                        } else if holders.is_empty() {
+                            no_holder_ranges.push(range);
+                        }
+                    }
+                    let no_holder_ranges = union(no_holder_ranges);
 
                     let surviving_members = epoch
                         .replicas
@@ -2191,27 +2234,35 @@ pub fn build_force_end_plan(
                                 })
                         })
                         .count();
-                    let live_spare_storage = view
-                        .nodes
-                        .iter()
-                        .filter(|(id, n)| {
-                            let id = **id;
-                            epoch.replica(id).is_none()
-                                && n.up
-                                && n.state == NodeState::Active
-                                && n.weight > 0
-                                && n.roles.contains(Roles::STORAGE)
-                                && n.boot.is_some_and(|boot_slot| {
-                                    !view.is_banned(Incarnation {
-                                        generation: epoch.key.generation,
-                                        node: id,
-                                        boot_slot,
-                                    })
+                    let other_can_keep_data = view.nodes.iter().any(|(id, n)| {
+                        let id = *id;
+                        id != destroyed.node
+                            && matches!(n.state, NodeState::Active | NodeState::Draining)
+                            && (epoch.replica(id).is_some() || n.roles.contains(Roles::STORAGE))
+                            && n.boot.is_some_and(|boot_slot| {
+                                !view.is_banned(Incarnation {
+                                    generation: epoch.key.generation,
+                                    node: id,
+                                    boot_slot,
                                 })
-                        })
-                        .count();
+                            })
+                    });
 
                     if sole_d_ranges.is_empty() {
+                        if !no_holder_ranges.is_empty() {
+                            shard_excluded.push(ForceEndPlanExcluded {
+                                generation: gen_str,
+                                shard: shard_id,
+                                epoch: epoch_num,
+                                phase: phase_str(Phase::Decided).to_owned(),
+                                reason: "no_holder_on_record".to_owned(),
+                                detail: format!(
+                                    "nobody is on record for repair stretch(es) [{}] in the registry view",
+                                    format_core_offset_ranges(&no_holder_ranges)
+                                ),
+                            });
+                            continue;
+                        }
                         let (reason, detail) = if surviving_members + spare_storage
                             >= epoch.replicas.len()
                         {
@@ -2236,11 +2287,48 @@ pub fn build_force_end_plan(
                         continue;
                     }
 
+                    let wait_ms = view.cluster.settings.recovery_takeover_timeout_ms;
+                    let elapsed_ms = view.time_ms.saturating_sub(epoch.last_transition_ms);
+                    if other_can_keep_data && elapsed_ms < wait_ms {
+                        let remaining_s = (wait_ms - elapsed_ms).div_ceil(1_000);
+                        shard_excluded.push(ForceEndPlanExcluded {
+                            generation: gen_str,
+                            shard: shard_id,
+                            epoch: epoch_num,
+                            phase: phase_str(Phase::Decided).to_owned(),
+                            reason: "recovery_searching".to_owned(),
+                            detail: format!(
+                                "recovery is still looking for a copy, try again after {remaining_s} s"
+                            ),
+                        });
+                        continue;
+                    }
+
+                    let last_step = u32::try_from(sole_d_ranges.len().saturating_sub(1)).ok();
+                    if last_step
+                        .and_then(|d| decision.version.checked_add(d))
+                        .is_none()
+                    {
+                        shard_excluded.push(ForceEndPlanExcluded {
+                            generation: gen_str,
+                            shard: shard_id,
+                            epoch: epoch_num,
+                            phase: phase_str(Phase::Decided).to_owned(),
+                            reason: "decision_version_overflow".to_owned(),
+                            detail: format!(
+                                "decision version {} cannot chain {} forced-loss entries without overflowing u32",
+                                decision.version,
+                                sole_d_ranges.len()
+                            ),
+                        });
+                        continue;
+                    }
+
                     let mut sim_losses = decision.losses.clone();
                     let mut notes = Vec::new();
-                    if live_spare_storage > 0 {
+                    if other_can_keep_data {
                         notes.push(
-                            "live spare storage nodes exist; if recovery is still searching them for an unrecorded copy, let it finish before applying"
+                            "other storage nodes exist that may hold an unrecorded copy from an earlier recovery attempt; verify recovery is no longer searching before applying"
                                 .to_owned(),
                         );
                     }
@@ -2250,10 +2338,17 @@ pub fn build_force_end_plan(
                                 .to_owned(),
                         );
                     }
+                    if !no_holder_ranges.is_empty() {
+                        notes.push(format!(
+                            "nobody is on record for repair stretch(es) [{}] in the registry view",
+                            format_core_offset_ranges(&no_holder_ranges)
+                        ));
+                    }
                     for (idx, range) in sole_d_ranges.into_iter().enumerate() {
-                        let Some(ver) = decision.version.checked_add(idx as u32) else {
-                            break;
-                        };
+                        let ver = decision
+                            .version
+                            .checked_add(idx as u32)
+                            .expect("checked above");
                         sim_losses.push(LossRange::bounded(range));
                         sim_losses.sort_unstable();
                         let surviving_ranges: Vec<OffsetRangeInfo> =
@@ -4701,6 +4796,52 @@ mod tests {
         assert!(!p_apply.dry_run);
         assert_eq!(p_apply.reviewed.as_ref().expect("reviewed").end.get(), 100);
 
+        // Fenced apply with bounded loss(es) and an unknown tail (e.g. lost 1:1 and 5:end,
+        // kept 2:4) parses cleanly and retains the exact surviving stretch.
+        let mut fenced_multi_loss = fenced_apply.clone();
+        fenced_multi_loss.reviewed = Some(ReviewedEndInfo {
+            end: 4,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ],
+        });
+        let p_multi = fenced_multi_loss
+            .parse_and_validate()
+            .expect("fenced multi-loss apply ok");
+        let reviewed_multi = p_multi.reviewed.expect("reviewed");
+        assert_eq!(reviewed_multi.end.get(), 4);
+        assert_eq!(reviewed_multi.losses.len(), 2);
+        let kept: Vec<OffsetRangeInfo> =
+            retained(Offset::ZERO, reviewed_multi.end, &reviewed_multi.losses)
+                .into_iter()
+                .map(OffsetRangeInfo::from)
+                .collect();
+        assert_eq!(kept, vec![OffsetRangeInfo { first: 2, last: 4 }]);
+
+        // Unknown tail before a bounded loss is rejected.
+        let mut bad_tail_order = fenced_apply.clone();
+        bad_tail_order.reviewed = Some(ReviewedEndInfo {
+            end: 4,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: None,
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: Some(6),
+                },
+            ],
+        });
+        assert!(bad_tail_order.parse_and_validate().is_err());
+
         let mut fenced_dry_with_review = fenced_apply.clone();
         fenced_dry_with_review.dry_run = true;
         assert!(fenced_dry_with_review.parse_and_validate().is_err());
@@ -5562,8 +5703,10 @@ mod tests {
             }))
         );
 
-        // Down node 3 yields exact entries (shard 3 fenced + shard 5 decided v0 & v1)
-        // and exclusions (shards 0, 1, 2, 4).
+        // At time_ms = 20_000 (10 s since last_transition_ms = 10_000, less than
+        // recovery_takeover_timeout_ms = 15_000), shard 5 is held out with
+        // `recovery_searching` and remaining seconds (5 s) because other nodes
+        // could hold an unrecorded copy; only fenced shard 3 enters the plan.
         let req3 = ShardForceEndPlanRequest {
             destroyed_node: inc(3, 13).to_string(),
             dry_run: true,
@@ -5571,7 +5714,38 @@ mod tests {
         }
         .parse_and_validate()
         .expect("parse");
-        let plan = build_force_end_plan(&view, &req3, 1 << 20).expect("plan ok");
+        let early_plan = build_force_end_plan(&view, &req3, 1 << 20).expect("early plan ok");
+        assert_eq!(early_plan.entries.len(), 1);
+        assert_eq!(early_plan.entries[0].shard, 3);
+        assert_eq!(early_plan.excluded.len(), 5);
+        assert_eq!(
+            (
+                early_plan.excluded[4].shard,
+                early_plan.excluded[4].reason.as_str()
+            ),
+            (5, "recovery_searching")
+        );
+        assert_eq!(
+            early_plan.excluded[4].detail,
+            "recovery is still looking for a copy, try again after 5 s"
+        );
+
+        // One millisecond before the timeout expires still rounds up to 1 s.
+        let mut almost_ready_view = view.clone();
+        almost_ready_view.time_ms = 24_999;
+        let almost_plan =
+            build_force_end_plan(&almost_ready_view, &req3, 1 << 20).expect("almost ready ok");
+        assert_eq!(almost_plan.entries.len(), 1);
+        assert_eq!(
+            almost_plan.excluded[4].detail,
+            "recovery is still looking for a copy, try again after 1 s"
+        );
+
+        // Once recovery_takeover_timeout_ms has elapsed (time_ms = 25_000),
+        // shard 5 enters the plan as 2 chained entries (v0, v1) with its notes.
+        let mut ready_view = view.clone();
+        ready_view.time_ms = 25_000;
+        let plan = build_force_end_plan(&ready_view, &req3, 1 << 20).expect("plan ok");
         assert_eq!(plan.entries.len(), 3);
         assert_eq!(plan.entries[0].shard, 3);
         assert_eq!(plan.entries[0].expected_state, "fenced");
@@ -5611,7 +5785,10 @@ mod tests {
             ]
         );
         assert!(
-            plan.entries[1].notes.iter().any(|n| n.contains("spare")),
+            plan.entries[1]
+                .notes
+                .iter()
+                .any(|n| n.contains("unrecorded copy")),
             "notes={:?}",
             plan.entries[1].notes
         );
@@ -5666,7 +5843,7 @@ mod tests {
 
         // Removing spare node 4 changes shard 4's exclusion to `needs_replacement_storage`
         // (still excluded because surviving members hold 1..=100).
-        let mut no_spare_view = view.clone();
+        let mut no_spare_view = ready_view.clone();
         Arc::make_mut(&mut no_spare_view.nodes).remove(&NodeId(4));
         let plan_no_spare =
             build_force_end_plan(&no_spare_view, &req3, 1 << 20).expect("no-spare plan ok");
@@ -5689,7 +5866,7 @@ mod tests {
                 destroyed_node: inc(3, 13),
                 after_shard: cursor,
             };
-            let page = build_force_end_plan(&view, &page_req, 1400).expect("page ok");
+            let page = build_force_end_plan(&ready_view, &page_req, 1400).expect("page ok");
             pages += 1;
             paged_entries.extend(page.entries);
             paged_excluded.extend(page.excluded);
@@ -5701,5 +5878,372 @@ mod tests {
         assert!(pages >= 2, "expected multiple pages, got {pages}");
         assert_eq!(paged_entries, plan.entries);
         assert_eq!(paged_excluded, plan.excluded);
+    }
+
+    #[test]
+    fn build_force_end_plan_skips_wait_without_other_storage_and_reports_unheld_and_missing_decision()
+     {
+        use autobus_core::registry::{ClusterView, EpochEvidence, MemberEvidence};
+
+        let gen2 = GenerationId([0x44; 16]);
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen2,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+        let mk_tail = |clean: bool, tail: u64| TailReport {
+            clean,
+            floor: Offset::ZERO,
+            tail: off(tail),
+            beyond: Vec::new(),
+            unavailable: Vec::new(),
+            committed: off(tail),
+            retained_bytes: tail * 100,
+        };
+        let mk_key = |shard: u32| EpochKey {
+            generation: gen2,
+            shard: ShardId(shard),
+            epoch: Epoch::FIRST,
+        };
+
+        // Node 3 is destroyed (sole storage node that can keep data); node 1 is
+        // sequencer-only (no STORAGE role), node 2 is Blocked, node 4 is Removed.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                replica: ReplicaId(1),
+                key: NodeKey([1; 32]),
+                url: "ws://127.0.0.1:17101".into(),
+                zone: None,
+                roles: Roles::SEQUENCER,
+                weight: 0,
+                state: NodeState::Active,
+                up: true,
+                boot: Some(Slot(11)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                replica: ReplicaId(2),
+                key: NodeKey([2; 32]),
+                url: "ws://127.0.0.1:17102".into(),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Blocked,
+                up: false,
+                boot: Some(Slot(12)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        nodes.insert(
+            NodeId(3),
+            NodeView {
+                replica: ReplicaId(3),
+                key: NodeKey([3; 32]),
+                url: "ws://127.0.0.1:17103".into(),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                up: false,
+                boot: Some(Slot(13)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        nodes.insert(
+            NodeId(4),
+            NodeView {
+                replica: ReplicaId(4),
+                key: NodeKey([4; 32]),
+                url: "ws://127.0.0.1:17104".into(),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Removed,
+                up: false,
+                boot: Some(Slot(14)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+
+        // Shard 0: R=1 Decided with node 3 holding 1..=50 at elapsed_ms = 0
+        //          (no other node can keep data -> included immediately with no wait or note).
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                key: mk_key(0),
+                sequencer: inc(3, 13),
+                replicas: vec![inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                superseded: Some(Slot(20)),
+                phase: Phase::Decided,
+                last_transition_ms: 20_000,
+                fenced: vec![NodeId(3)],
+                committed_prefix: Offset::ZERO,
+                durable: vec![off(50)],
+                decision: Some(Decision {
+                    decided_at: Slot(22),
+                    version: 0,
+                    end: off(50),
+                    losses: Vec::new(),
+                    sources: vec![Location {
+                        node: NodeId(3),
+                        range: range(1, 50),
+                    }],
+                    retained_bytes: 5_000,
+                }),
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![MemberEvidence {
+                        fence: None,
+                        tail: Some(mk_tail(false, 50)),
+                    }],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            high_water: Epoch::new(1),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 1: Decided where 21..=60 has NO holder on record (neither surviving
+        //          nor destroyed) -> excluded with `no_holder_on_record`, never
+        //          claiming surviving holders.
+        let s1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                key: mk_key(1),
+                sequencer: inc(2, 12),
+                replicas: vec![inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                superseded: Some(Slot(20)),
+                phase: Phase::Decided,
+                last_transition_ms: 20_000,
+                fenced: vec![NodeId(2), NodeId(3)],
+                committed_prefix: Offset::ZERO,
+                durable: vec![off(20), off(20)],
+                decision: Some(Decision {
+                    decided_at: Slot(22),
+                    version: 0,
+                    end: off(60),
+                    losses: Vec::new(),
+                    sources: vec![
+                        Location {
+                            node: NodeId(2),
+                            range: range(1, 20),
+                        },
+                        Location {
+                            node: NodeId(3),
+                            range: range(1, 20),
+                        },
+                    ],
+                    retained_bytes: 6_000,
+                }),
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_tail(false, 20)),
+                        },
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_tail(false, 20)),
+                        },
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            high_water: Epoch::new(1),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 2: Decided where node 3 solely holds 21..=40 AND nobody is on
+        //          record for 41..=60 -> only 21..=40 enters the plan and notes
+        //          explicitly state that nobody is on record for 41:60.
+        let s2 = Arc::new(ShardView {
+            shard: ShardId(2),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                key: mk_key(2),
+                sequencer: inc(2, 12),
+                replicas: vec![inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                superseded: Some(Slot(20)),
+                phase: Phase::Decided,
+                last_transition_ms: 20_000,
+                fenced: vec![NodeId(2), NodeId(3)],
+                committed_prefix: Offset::ZERO,
+                durable: vec![off(20), off(40)],
+                decision: Some(Decision {
+                    decided_at: Slot(22),
+                    version: 0,
+                    end: off(60),
+                    losses: Vec::new(),
+                    sources: vec![
+                        Location {
+                            node: NodeId(2),
+                            range: range(1, 20),
+                        },
+                        Location {
+                            node: NodeId(3),
+                            range: range(1, 40),
+                        },
+                    ],
+                    retained_bytes: 6_000,
+                }),
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_tail(false, 20)),
+                        },
+                        MemberEvidence {
+                            fence: None,
+                            tail: Some(mk_tail(false, 40)),
+                        },
+                    ],
+                    ..EpochEvidence::default()
+                }),
+            })],
+            high_water: Epoch::new(1),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        // Shard 3: Decided with decision=None (malformed view) -> excluded with
+        //          `missing_decision` rather than silently dropped.
+        let s3 = Arc::new(ShardView {
+            shard: ShardId(3),
+            current: None,
+            epochs: vec![Arc::new(EpochView {
+                key: mk_key(3),
+                sequencer: inc(3, 13),
+                replicas: vec![inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(15),
+                superseded: Some(Slot(20)),
+                phase: Phase::Decided,
+                last_transition_ms: 20_000,
+                fenced: vec![NodeId(3)],
+                committed_prefix: Offset::ZERO,
+                durable: vec![off(10)],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            })],
+            high_water: Epoch::new(1),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        });
+
+        let view = RegistryView {
+            applied: Slot(30),
+            time_ms: 20_000,
+            tick_seq: 10,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x22; 16]),
+                cluster_version: 1,
+                generations: vec![gen2],
+                shard_count: 4,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                voters: vec![ReplicaId(1)],
+                change: None,
+                settings: Settings::default(),
+            }),
+            nodes: Arc::new(nodes),
+            shards: vec![s0, s1, s2, s3],
+            tokens: Arc::default(),
+            keys: Arc::default(),
+        };
+
+        let req3 = ShardForceEndPlanRequest {
+            destroyed_node: inc(3, 13).to_string(),
+            dry_run: true,
+            after_shard: None,
+        }
+        .parse_and_validate()
+        .expect("parse");
+
+        let plan = build_force_end_plan(&view, &req3, 1 << 20).expect("plan ok");
+        assert_eq!(plan.entries.len(), 2);
+        // Shard 0 included immediately at elapsed_ms = 0 with no notes.
+        assert_eq!(plan.entries[0].shard, 0);
+        assert_eq!(
+            plan.entries[0].loss_range,
+            Some(OffsetRangeInfo { first: 1, last: 50 })
+        );
+        assert!(plan.entries[0].notes.is_empty());
+
+        // Shard 2 includes only D-held 21..=40 and notes unheld 41:60.
+        assert_eq!(plan.entries[1].shard, 2);
+        assert_eq!(
+            plan.entries[1].loss_range,
+            Some(OffsetRangeInfo {
+                first: 21,
+                last: 40
+            })
+        );
+        assert!(
+            plan.entries[1]
+                .notes
+                .iter()
+                .any(|n| n.contains("nobody is on record") && n.contains("41:60")),
+            "notes={:?}",
+            plan.entries[1].notes
+        );
+
+        // Shards 1 and 3 are explicitly excluded with exact reasons.
+        assert_eq!(plan.excluded.len(), 2);
+        assert_eq!(
+            (plan.excluded[0].shard, plan.excluded[0].reason.as_str()),
+            (1, "no_holder_on_record")
+        );
+        assert!(plan.excluded[0].detail.contains("nobody is on record"));
+        assert!(plan.excluded[0].detail.contains("21:60"));
+        assert!(!plan.excluded[0].detail.contains("surviving holder"));
+
+        assert_eq!(
+            (plan.excluded[1].shard, plan.excluded[1].reason.as_str()),
+            (3, "missing_decision")
+        );
     }
 }

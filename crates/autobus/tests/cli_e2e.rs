@@ -5192,8 +5192,58 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
     assert!(String::from_utf8_lossy(&live_gen.stderr).contains("currently up"));
     assert!(!plan_path.exists());
 
-    // 2. Generate the plan for down node 3: proposes nothing, writes human-readable JSON,
-    //    lists shards 1, 3, 4 and explicitly explains shards 0 (no_fence) and 2 (has_ordinary_path).
+    // 2a. Before recovery_takeover_timeout_ms elapses (time_ms = 20_000, elapsed 10 s < 15 s),
+    //     decided shards 3 and 4 stay out with `recovery_searching` and remaining seconds (5 s);
+    //     only fenced shard 1 enters the early plan.
+    let early_plan_path = dir.path().join("node3-early-plan.json");
+    let early_plan_str = early_plan_path.to_str().expect("utf8");
+    let early_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &g3,
+            "--dry-run",
+            "--plan-out",
+            early_plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        early_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&early_out.stderr)
+    );
+    let early_stdout = String::from_utf8_lossy(&early_out.stdout);
+    assert!(
+        early_stdout.contains("entries: 1 (excluded: 4)"),
+        "out={early_stdout}"
+    );
+    assert!(
+        early_stdout.contains("excluded shard 3")
+            && early_stdout.contains("excluded shard 4")
+            && early_stdout.contains("recovery_searching")
+            && early_stdout.contains("recovery is still looking for a copy, try again after 5 s"),
+        "out={early_stdout}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // Advance registry time past recovery_takeover_timeout_ms (20 s >= 15 s).
+    {
+        let mut ready_view = (*backend.registry_view_snapshot().expect("view")).clone();
+        ready_view.time_ms = 30_000;
+        backend.set_registry_view(Some(Arc::new(ready_view)));
+    }
+
+    // 2b. Generate the plan for down node 3 after the wait: proposes nothing, writes
+    //     human-readable JSON, lists shards 1, 3, 4 and explicitly explains shards 0
+    //     (no_fence) and 2 (has_ordinary_path).
     let gen_out = run_cli(
         &[
             "--server",

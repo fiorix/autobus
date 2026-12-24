@@ -10,6 +10,7 @@ use autobus_core::id::{
     ClusterId, Epoch, GenerationId, Incarnation, JoinToken, NodeId, Offset, ShardId, TokenId,
 };
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained};
+use autobus_core::registry::ReviewedEnd;
 use autobus_nats::{
     Client, ClientError, ClusterInfoResponse, ForceEndPlanEntry, ForceEndPlanExcluded, KeyInfo,
     KeyListRequest, KeyListResponse, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NodeInfo,
@@ -806,6 +807,17 @@ enum EpochPlanTrack {
     },
 }
 
+fn fenced_reviewed_losses_valid(reviewed: &ReviewedEnd) -> bool {
+    reviewed.losses.iter().all(|loss| match loss.last() {
+        Some(last) => last < reviewed.end,
+        None => reviewed
+            .end
+            .next()
+            .and_then(LossRange::unknown_tail)
+            .is_some_and(|expected| *loss == expected),
+    })
+}
+
 fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForceEndPlan, String> {
     if plan.plan_version != FORCE_END_PLAN_VERSION {
         return Err(format!(
@@ -948,18 +960,7 @@ fn validate_force_end_plan_file(plan: &ForceEndPlanFile) -> Result<ValidatedForc
             let reviewed_core = reviewed
                 .to_core()
                 .map_err(|msg| format!("entries[{idx}]: {msg}"))?;
-            let valid_fenced_losses = if reviewed_core.losses.is_empty() {
-                true
-            } else if reviewed_core.losses.len() == 1 {
-                reviewed_core
-                    .end
-                    .next()
-                    .and_then(LossRange::unknown_tail)
-                    .is_some_and(|expected| reviewed_core.losses[0] == expected)
-            } else {
-                false
-            };
-            if !valid_fenced_losses {
+            if !fenced_reviewed_losses_valid(&reviewed_core) {
                 return Err(format!(
                     "entries[{idx}]: fenced reviewed losses do not match reviewed end {}",
                     reviewed.end
@@ -1293,53 +1294,8 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
 
         let live_gone = find_live_gone_nodes(&parsed_preview.gone, &nodes);
         let token = format_force_end_confirm_token(&review, &nodes);
-        eprintln!(
-            "autobus shard force-end: review required before applying (nothing was proposed):"
-        );
-        eprintln!("  shard: {}", review.shard);
-        eprintln!("  generation: {}", review.generation);
-        eprintln!("  epoch: {}", review.epoch);
-        match review.decision_version {
-            Some(v) => eprintln!("  expected_state: {} (decision version {v})", review.phase),
-            None => eprintln!("  expected_state: {}", review.phase),
-        }
-        if let Some(end) = review.end {
-            eprintln!("  end: {end}");
-        }
-        if let Some(r) = review.loss_range {
-            eprintln!("  loss_range: {}:{}", r.first, r.last);
-        }
-        if review.losses.is_empty() {
-            eprintln!("  losses: nothing would be lost");
-        } else {
-            let formatted = format_loss_ranges(&review.losses);
-            if review.loss_range.is_some() {
-                eprintln!("  losses_after: {formatted}");
-            } else {
-                eprintln!("  losses: {formatted}");
-            }
-        }
-        if review.gone.is_empty() {
-            eprintln!("  gone: []");
-        } else {
-            eprintln!("  gone: [{}]", review.gone.join(","));
-        }
-        if !live_gone.is_empty() {
-            for inc in &live_gone {
-                if review.phase == "fenced" {
-                    eprintln!(
-                        "  WARNING: node {} ({inc}) in --gone is currently UP in the registry view (it may still answer; wait or inspect why it has not reported before giving up what it holds)",
-                        inc.node.0
-                    );
-                } else {
-                    eprintln!(
-                        "  WARNING: node {} ({inc}) in --gone is currently UP in the registry view (it may still hold a surviving copy and answer; wait or inspect before declaring loss)",
-                        inc.node.0
-                    );
-                }
-            }
-        }
-        eprintln!("To apply this exact force-end, re-run with:\n  --confirm-force-end {token}");
+        let mut stderr = io::stderr().lock();
+        let _ = write_shard_force_end_review_text(&mut stderr, &review, &live_gone, &token);
         return EXIT_INVALID_ARG;
     };
 
@@ -1472,6 +1428,83 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
             write_shard_force_end_text(out, &resp)
         }
     })
+}
+
+fn write_shard_force_end_review_text(
+    out: &mut impl Write,
+    review: &ShardForceEndResponse,
+    live_gone: &[Incarnation],
+    token: &str,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "autobus shard force-end: review required before applying (nothing was proposed):"
+    )?;
+    writeln!(out, "  shard: {}", review.shard)?;
+    writeln!(out, "  generation: {}", review.generation)?;
+    writeln!(out, "  epoch: {}", review.epoch)?;
+    match review.decision_version {
+        Some(v) => writeln!(
+            out,
+            "  expected_state: {} (decision version {v})",
+            review.phase
+        )?,
+        None => writeln!(out, "  expected_state: {}", review.phase)?,
+    }
+    if let Some(end) = review.end {
+        writeln!(out, "  end: {end}")?;
+        if review.phase == "fenced"
+            && let Ok(reviewed_core) = (ReviewedEndInfo {
+                end,
+                losses: review.losses.clone(),
+            })
+            .to_core()
+        {
+            let surviving: Vec<OffsetRangeInfo> =
+                retained(Offset::ZERO, reviewed_core.end, &reviewed_core.losses)
+                    .into_iter()
+                    .map(OffsetRangeInfo::from)
+                    .collect();
+            writeln!(out, "  surviving: {}", format_offset_ranges(&surviving))?;
+        }
+    }
+    if let Some(r) = review.loss_range {
+        writeln!(out, "  loss_range: {}:{}", r.first, r.last)?;
+    }
+    if review.losses.is_empty() {
+        writeln!(out, "  losses: nothing would be lost")?;
+    } else {
+        let formatted = format_loss_ranges(&review.losses);
+        if review.loss_range.is_some() {
+            writeln!(out, "  losses_after: {formatted}")?;
+        } else {
+            writeln!(out, "  losses: {formatted}")?;
+        }
+    }
+    if review.gone.is_empty() {
+        writeln!(out, "  gone: []")?;
+    } else {
+        writeln!(out, "  gone: [{}]", review.gone.join(","))?;
+    }
+    for inc in live_gone {
+        if review.phase == "fenced" {
+            writeln!(
+                out,
+                "  WARNING: node {} ({inc}) in --gone is currently UP in the registry view (it may still answer; wait or inspect why it has not reported before giving up what it holds)",
+                inc.node.0
+            )?;
+        } else {
+            writeln!(
+                out,
+                "  WARNING: node {} ({inc}) in --gone is currently UP in the registry view (it may still hold a surviving copy and answer; wait or inspect before declaring loss)",
+                inc.node.0
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "To apply this exact force-end, re-run with:\n  --confirm-force-end {token}"
+    )
 }
 
 fn write_shard_force_end_text(
@@ -2208,7 +2241,10 @@ fn parse_force_end_confirm_token(
             out
         };
         let reviewed = ReviewedEndInfo { end, losses };
-        reviewed.to_core().map_err(|_| mismatch())?;
+        let reviewed_core = reviewed.to_core().map_err(|_| mismatch())?;
+        if !fenced_reviewed_losses_valid(&reviewed_core) {
+            return Err(mismatch());
+        }
         Ok(ParsedForceEndToken {
             reviewed: Some(reviewed),
             confirmed_up,
@@ -3506,6 +3542,78 @@ mod tests {
         );
         assert_eq!(parsed_dirty.confirmed_up, vec![1]);
 
+        // Fenced review with both bounded loss(es) and an unknown tail
+        // (lost 1:1 and 5:end, kept 2:4) round-trips cleanly through the token.
+        let multi_resp = ShardForceEndResponse {
+            end: Some(4),
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ],
+            gone: vec![g3.to_string()],
+            ..clean_resp.clone()
+        };
+        let tok_multi = format_force_end_confirm_token(&multi_resp, &nodes_1_up_3_down);
+        assert_eq!(
+            tok_multi,
+            format!("shard-2/{gen_id}/e4:fenced:end=4:losses=1:1,5:end:gone=3:20")
+        );
+        let parsed_multi =
+            parse_force_end_confirm_token(&tok_multi, gen_id, 2, 4, "fenced", None, None, &[g3])
+                .expect("multi-loss fenced token parses");
+        let multi_reviewed = parsed_multi.reviewed.expect("reviewed");
+        assert_eq!(multi_reviewed.end, 4);
+        assert_eq!(
+            multi_reviewed.losses,
+            vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ]
+        );
+        assert!(parsed_multi.confirmed_up.is_empty());
+
+        // Bounded loss reaching end or unknown tail not at end+1 is rejected in token.
+        let bad_tok_at_end = format!("shard-2/{gen_id}/e4:fenced:end=4:losses=1:4,5:end:gone=3:20");
+        assert!(
+            parse_force_end_confirm_token(
+                &bad_tok_at_end,
+                gen_id,
+                2,
+                4,
+                "fenced",
+                None,
+                None,
+                &[g3],
+            )
+            .is_err()
+        );
+        let bad_tok_tail = format!("shard-2/{gen_id}/e4:fenced:end=4:losses=1:1,6:end:gone=3:20");
+        assert!(
+            parse_force_end_confirm_token(
+                &bad_tok_tail,
+                gen_id,
+                2,
+                4,
+                "fenced",
+                None,
+                None,
+                &[g3],
+            )
+            .is_err()
+        );
+
         // Decided/recovered form with live node 1.
         let rec_resp = ShardForceEndResponse {
             dry_run: true,
@@ -3705,5 +3813,234 @@ mod tests {
         let mut bad_gone = valid_plan.clone();
         bad_gone.entries[0].gone = vec![format!("{gen_id}:2:12")];
         assert!(validate_force_end_plan_file(&bad_gone).is_err());
+
+        // Fenced entry with bounded losses and an unknown tail (lost 1:1 and 5:end,
+        // kept 2:4) validates cleanly.
+        let mut multi_loss_plan = valid_plan.clone();
+        multi_loss_plan.entries[0].reviewed = Some(ReviewedEndInfo {
+            end: 4,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ],
+        });
+        multi_loss_plan.entries[0].proposed_losses = multi_loss_plan.entries[0]
+            .reviewed
+            .as_ref()
+            .expect("reviewed")
+            .losses
+            .clone();
+        multi_loss_plan.entries[0].surviving_ranges = vec![OffsetRangeInfo { first: 2, last: 4 }];
+        assert!(validate_force_end_plan_file(&multi_loss_plan).is_ok());
+
+        // Multiple bounded losses + unknown tail (lost 1:2, 5:6, 11:end; kept 3:4, 7:10).
+        let mut two_holes_plan = valid_plan.clone();
+        two_holes_plan.entries[0].reviewed = Some(ReviewedEndInfo {
+            end: 10,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(2),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: Some(6),
+                },
+                LossRangeInfo {
+                    first: 11,
+                    last: None,
+                },
+            ],
+        });
+        two_holes_plan.entries[0].proposed_losses = two_holes_plan.entries[0]
+            .reviewed
+            .as_ref()
+            .expect("reviewed")
+            .losses
+            .clone();
+        two_holes_plan.entries[0].surviving_ranges = vec![
+            OffsetRangeInfo { first: 3, last: 4 },
+            OffsetRangeInfo { first: 7, last: 10 },
+        ];
+        assert!(validate_force_end_plan_file(&two_holes_plan).is_ok());
+
+        // Mismatched surviving_ranges for multi-loss review fails.
+        let mut bad_multi_surv = multi_loss_plan.clone();
+        bad_multi_surv.entries[0].surviving_ranges = vec![OffsetRangeInfo { first: 1, last: 4 }];
+        assert!(validate_force_end_plan_file(&bad_multi_surv).is_err());
+
+        // Bounded loss touching reviewed.end fails (end itself must be retained).
+        let mut bad_bounded_at_end = multi_loss_plan.clone();
+        bad_bounded_at_end.entries[0].reviewed = Some(ReviewedEndInfo {
+            end: 4,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(4),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ],
+        });
+        bad_bounded_at_end.entries[0].proposed_losses = bad_bounded_at_end.entries[0]
+            .reviewed
+            .as_ref()
+            .expect("reviewed")
+            .losses
+            .clone();
+        bad_bounded_at_end.entries[0].surviving_ranges.clear();
+        assert!(validate_force_end_plan_file(&bad_bounded_at_end).is_err());
+
+        // Bounded loss past reviewed.end fails.
+        let mut bad_bounded_past_end = multi_loss_plan.clone();
+        bad_bounded_past_end.entries[0].reviewed = Some(ReviewedEndInfo {
+            end: 4,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: Some(6),
+                },
+            ],
+        });
+        bad_bounded_past_end.entries[0].proposed_losses = bad_bounded_past_end.entries[0]
+            .reviewed
+            .as_ref()
+            .expect("reviewed")
+            .losses
+            .clone();
+        assert!(validate_force_end_plan_file(&bad_bounded_past_end).is_err());
+
+        // Unknown tail not starting at end + 1 fails.
+        let mut bad_multi_tail = multi_loss_plan;
+        bad_multi_tail.entries[0].reviewed = Some(ReviewedEndInfo {
+            end: 4,
+            losses: vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 6,
+                    last: None,
+                },
+            ],
+        });
+        bad_multi_tail.entries[0].proposed_losses = bad_multi_tail.entries[0]
+            .reviewed
+            .as_ref()
+            .expect("reviewed")
+            .losses
+            .clone();
+        assert!(validate_force_end_plan_file(&bad_multi_tail).is_err());
+    }
+
+    #[test]
+    fn multi_loss_fenced_review_formats_review_apply_and_plan_text() {
+        let gen_id = GenerationId([0xcc; 16]);
+        let g3 = format!("{gen_id}:3:20");
+        let losses = vec![
+            LossRangeInfo {
+                first: 1,
+                last: Some(1),
+            },
+            LossRangeInfo {
+                first: 5,
+                last: None,
+            },
+        ];
+        let review_resp = ShardForceEndResponse {
+            dry_run: true,
+            shard: 1,
+            generation: gen_id.to_string(),
+            epoch: 2,
+            phase: "fenced".into(),
+            decision_version: None,
+            end: Some(4),
+            loss_range: None,
+            losses: losses.clone(),
+            gone: vec![g3.clone()],
+        };
+        let nodes = vec![mk_node(3, false, Some(20), true)];
+        let token = format_force_end_confirm_token(&review_resp, &nodes);
+        let mut review_buf = Vec::new();
+        write_shard_force_end_review_text(&mut review_buf, &review_resp, &[], &token)
+            .expect("review text");
+        let review_text = String::from_utf8(review_buf).expect("utf8");
+        assert!(review_text.contains("  end: 4\n"), "text={review_text}");
+        assert!(
+            review_text.contains("  surviving: 2:4\n"),
+            "text={review_text}"
+        );
+        assert!(
+            review_text.contains("  losses: 1:1,5:end\n"),
+            "text={review_text}"
+        );
+        assert!(
+            review_text.contains(&format!(
+                "--confirm-force-end shard-1/{gen_id}/e2:fenced:end=4:losses=1:1,5:end:gone=3:20"
+            )),
+            "text={review_text}"
+        );
+
+        let apply_resp = ShardForceEndResponse {
+            dry_run: false,
+            phase: "decided".into(),
+            decision_version: Some(0),
+            ..review_resp
+        };
+        let mut apply_buf = Vec::new();
+        write_shard_force_end_text(&mut apply_buf, &apply_resp).expect("apply text");
+        let apply_text = String::from_utf8(apply_buf).expect("utf8");
+        assert!(
+            apply_text.contains("end=4 losses=[1:1,5:end]"),
+            "text={apply_text}"
+        );
+
+        let plan = ForceEndPlanFile {
+            plan_version: FORCE_END_PLAN_VERSION,
+            cluster_id: "11".repeat(16),
+            applied_slot: 40,
+            destroyed_node: g3.clone(),
+            entries: vec![ForceEndPlanFileEntry {
+                request_id: "ab".repeat(16),
+                generation: gen_id.to_string(),
+                shard: 1,
+                epoch: 2,
+                expected_state: "fenced".into(),
+                decision_version: None,
+                decided_end: None,
+                reviewed: Some(ReviewedEndInfo {
+                    end: 4,
+                    losses: losses.clone(),
+                }),
+                loss_range: None,
+                surviving_ranges: vec![OffsetRangeInfo { first: 2, last: 4 }],
+                proposed_losses: losses,
+                gone: vec![g3],
+                notes: Vec::new(),
+            }],
+            excluded: Vec::new(),
+        };
+        assert!(validate_force_end_plan_file(&plan).is_ok());
+        let mut plan_buf = Vec::new();
+        write_force_end_plan_text(&mut plan_buf, Path::new("/tmp/plan.json"), &plan)
+            .expect("plan text");
+        let plan_text = String::from_utf8(plan_buf).expect("utf8");
+        assert!(
+            plan_text.contains("surviving=[2:4] proposed_loss=[1:1,5:end]"),
+            "text={plan_text}"
+        );
     }
 }

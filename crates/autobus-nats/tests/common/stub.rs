@@ -19,7 +19,7 @@ use autobus_core::ingress::{
 };
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
-use autobus_core::range::{LossRange, OffsetRange, retained};
+use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
     Abandoned, Applied, Command, Decision, ForcedLoss, Location, Outcome, Phase, RegistryView,
@@ -1030,20 +1030,35 @@ impl Backend for StubBackend {
                             let slot = view.applied;
                             let shard = Arc::make_mut(&mut view.shards[shard_idx]);
                             let epoch_mut = Arc::make_mut(&mut shard.epochs[epoch_idx]);
-                            let sources: Vec<Location> = epoch_mut
-                                .replicas
-                                .iter()
-                                .filter(|m| !gone_nodes.contains(&m.node))
-                                .filter_map(|m| {
-                                    let tail = epoch_mut.evidence_of(m.node)?.tail.as_ref()?;
-                                    let end = tail.tail.min(derived.end);
-                                    let range = OffsetRange::after(Offset::ZERO, end)?;
-                                    Some(Location {
-                                        node: m.node,
-                                        range,
-                                    })
-                                })
-                                .collect();
+                            let kept = retained(Offset::ZERO, derived.end, &derived.losses);
+                            let mut sources: Vec<Location> = Vec::new();
+                            for member in &epoch_mut.replicas {
+                                if gone_nodes.contains(&member.node) {
+                                    continue;
+                                }
+                                let Some(tail) = epoch_mut
+                                    .evidence_of(member.node)
+                                    .and_then(|m| m.tail.as_ref())
+                                else {
+                                    continue;
+                                };
+                                let held = union(
+                                    OffsetRange::after(Offset::ZERO, tail.tail)
+                                        .into_iter()
+                                        .chain(tail.beyond.iter().copied())
+                                        .collect(),
+                                );
+                                for h in held {
+                                    for k in &kept {
+                                        if let Some(range) = intersect(h, *k) {
+                                            sources.push(Location {
+                                                node: member.node,
+                                                range,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                             let retained_bytes = epoch_mut
                                 .replicas
                                 .iter()

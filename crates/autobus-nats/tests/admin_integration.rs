@@ -3011,7 +3011,10 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             }),
         })];
     }
-    backend.set_registry_view(Some(Arc::new(view)));
+    // Start at time_ms = 20_000 (10 s after last_transition_ms = 10_000, less than
+    // recovery_takeover_timeout_ms = 15_000) so shard 2 is initially held out.
+    view.time_ms = 20_000;
+    backend.set_registry_view(Some(Arc::new(view.clone())));
 
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
@@ -3074,7 +3077,40 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             if env.error.code == 409 && env.error.reason == "node_is_up"
     ));
 
-    // 4. Down node 4 produces the exact 2 plan entries and 1 unfenced exclusion, proposing nothing.
+    // 4a. Before recovery_takeover_timeout_ms elapses (10 s < 15 s), decided shard 2
+    //     is excluded with `recovery_searching` and remaining seconds (5 s); only fenced
+    //     shard 1 enters the plan.
+    let early = admin_client
+        .force_end_plan(&plan_req)
+        .await
+        .expect("early plan ok");
+    assert!(early.dry_run);
+    assert_eq!(early.entries.len(), 1);
+    assert_eq!(
+        (
+            early.entries[0].shard,
+            early.entries[0].expected_state.as_str()
+        ),
+        (1, "fenced")
+    );
+    assert_eq!(early.excluded.len(), 2);
+    assert_eq!(
+        (early.excluded[0].shard, early.excluded[0].reason.as_str()),
+        (0, "no_fence")
+    );
+    assert_eq!(
+        (early.excluded[1].shard, early.excluded[1].reason.as_str()),
+        (2, "recovery_searching")
+    );
+    assert_eq!(
+        early.excluded[1].detail,
+        "recovery is still looking for a copy, try again after 5 s"
+    );
+
+    // 4b. Once recovery_takeover_timeout_ms has elapsed (20 s >= 15 s), down node 4
+    //     produces both plan entries and 1 unfenced exclusion, proposing nothing.
+    view.time_ms = 30_000;
+    backend.set_registry_view(Some(Arc::new(view)));
     let resp = admin_client
         .force_end_plan(&plan_req)
         .await
