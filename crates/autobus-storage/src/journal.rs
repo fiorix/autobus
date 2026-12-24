@@ -249,6 +249,15 @@ fn next(input: &mut &[u8], name: &str) -> io::Result<Option<(u64, Vec<u8>)>> {
     parse(input).map_err(|e| context("decode", name, e))
 }
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn appended(mut bytes: &[u8]) -> Vec<Entry> {
+    let (_, body) = parse(&mut bytes)
+        .expect("the writer encoded this frame")
+        .expect("the frame is complete");
+    assert!(bytes.is_empty());
+    Vec::<Entry>::from_slice(&body).expect("the writer encoded these entries")
+}
+
 fn parse(input: &mut &[u8]) -> io::Result<Option<(u64, Vec<u8>)>> {
     let data = *input;
     if data.len() < HEADER {

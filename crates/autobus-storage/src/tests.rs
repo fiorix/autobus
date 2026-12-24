@@ -2124,5 +2124,6 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
     assert_eq!(s.poll(), None);
 }
 
+mod crashes;
 mod install;
 mod pins;

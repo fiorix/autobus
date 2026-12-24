@@ -135,8 +135,11 @@ pub struct Store {
 impl Memory {
     /// Initializes an empty image or verifies and reopens a previous one.
     pub fn open(&self, config: Config) -> io::Result<Store> {
+        self.open_on(config, Device(Arc::new(self.clone())))
+    }
+
+    pub(crate) fn open_on(&self, config: Config, d: Device) -> io::Result<Store> {
         let guard = self.lock_dir()?;
-        let d = Device(Arc::new(self.clone()));
         config.validate(d.alignment())?;
         if self.bytes("meta.journal").is_none() {
             if !d.partitions()?.is_empty()

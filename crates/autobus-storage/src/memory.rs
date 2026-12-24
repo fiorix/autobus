@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::io::{AlignedBuf, Backend, PAGE, Transfer};
 
+#[cfg(any(test, feature = "testing"))]
+pub mod trace;
+
 /// A one-shot failure of the next matching operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -38,6 +41,7 @@ pub enum Fault {
 }
 
 #[derive(Default)]
+#[cfg_attr(any(test, feature = "testing"), derive(Clone))]
 struct Image {
     current: BTreeMap<String, Vec<u8>>,
     allocated: BTreeMap<String, u64>,

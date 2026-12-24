@@ -16,7 +16,7 @@ autobus-core = { path = "../autobus-core" }
 autobus-registry = { path = "../autobus-registry", features = ["testing"] }
 # Drive competing repair attempts through the actual coordinator timers.
 autobus-shard = { path = "../autobus-shard" }
-autobus-storage = { path = "../autobus-storage" }
+autobus-storage = { path = "../autobus-storage", features = ["testing"] }
 
 [lints]
 workspace = true

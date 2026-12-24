@@ -164,23 +164,29 @@ impl Host {
         Self::open(&Memory::default(), member().replica)
     }
 
+    fn config() -> Config {
+        Config {
+            shards: 1,
+            max_payload: 512,
+            buffer_bytes: 8192,
+            tail_bytes: 0,
+            segment_bytes: 4096,
+            partition_bytes: 8192,
+            index_bytes: 32768,
+            allocation_step: 4096,
+            cold_slots: 1,
+            ..Config::default()
+        }
+    }
+
     fn open(image: &Memory, boot: Incarnation) -> Self {
+        Self::start(image.open(Self::config()).unwrap(), boot)
+    }
+
+    fn start(store: Engine, boot: Incarnation) -> Self {
         let mut host = Self {
             replica: Replica::new(boot, view(epoch(), 8)),
-            store: image
-                .open(Config {
-                    shards: 1,
-                    max_payload: 512,
-                    buffer_bytes: 8192,
-                    tail_bytes: 0,
-                    segment_bytes: 4096,
-                    partition_bytes: 8192,
-                    index_bytes: 32768,
-                    allocation_step: 4096,
-                    cold_slots: 1,
-                    ..Config::default()
-                })
-                .unwrap(),
+            store,
             out: Vec::new(),
             now: NOW,
         };
@@ -331,6 +337,109 @@ fn a_capped_store_waits_for_the_pin_to_clear_then_retries_the_same_offset() {
             ..
         }] if *tail == offset(1)
     ));
+}
+
+#[test]
+fn a_store_on_either_side_of_the_idle_sync_waits_for_a_new_open_sync() {
+    use autobus_core::store::Marker;
+    use autobus_storage::trace::{JournalKind, Operation, Trace};
+
+    let link = origin(LinkClass::Data, 1);
+    for race_at in [Operation::WriteMeta, Operation::Sync] {
+        let disk = Memory::default();
+        let trace = Trace::default();
+        let mut host = Host::start(
+            disk.open_traced(Host::config(), &trace).unwrap(),
+            member().replica,
+        );
+        host.send(link, append(1));
+        host.drive();
+        host.store.submit(StoreOp::Flush, NOW).unwrap();
+        host.drive();
+        host.out.clear();
+        trace.take();
+
+        host.now = MonoTime::from_millis(30_000);
+        host.store.advance(host.now, 0);
+        let mut events = Vec::new();
+        let mut sent = false;
+        let mut replied = false;
+        for _ in 0..20 {
+            let running = host.store.step(Worker::Flusher);
+            events.extend(trace.take());
+            let seen = |operation: &Operation, kind| {
+                events.iter().any(|e| {
+                    e.io.operation == *operation && e.io.entries.contains(&kind) && e.result.is_ok()
+                })
+            };
+            let check = || {
+                for power_loss in [false, true] {
+                    let image = disk.after_process_loss();
+                    if power_loss {
+                        image.crash();
+                    }
+                    let op = if power_loss {
+                        Operation::Sync
+                    } else {
+                        Operation::WriteMeta
+                    };
+                    let idle = seen(&op, JournalKind::Quiesced) && !seen(&op, JournalKind::Open);
+                    let store = image.open(Host::config()).unwrap();
+                    let epoch = &store.startup().epochs[0];
+                    assert_eq!(epoch.durable, offset(1));
+                    assert_eq!(epoch.clean, idle);
+                    assert_eq!(
+                        epoch.marker,
+                        if idle {
+                            Marker::Quiesced { tail: offset(1) }
+                        } else {
+                            Marker::Open
+                        }
+                    );
+                }
+            };
+            check();
+            if !running {
+                break;
+            }
+            if !sent && seen(&race_at, JournalKind::Quiesced) {
+                assert_eq!(
+                    seen(&Operation::Sync, JournalKind::Quiesced),
+                    race_at == Operation::Sync
+                );
+                host.send(link, append(2));
+                sent = true;
+                check();
+            }
+            assert!(host.out.is_empty());
+            let opened = seen(&Operation::Sync, JournalKind::Open);
+            if seen(&Operation::WriteMeta, JournalKind::Open) {
+                assert!(seen(&Operation::Sync, JournalKind::Quiesced));
+            }
+            while let Some(event) = host.store.poll() {
+                host.replica
+                    .on_store_event(&mut host.store, host.now, event, &mut host.out);
+            }
+            if opened && !replied {
+                assert_eq!(
+                    host.out,
+                    [Output::Reply {
+                        origin: link,
+                        reply: Reply::Store {
+                            member: member(),
+                            responder: member().replica,
+                            answer: StoreAnswer::Stored { tail: offset(2) },
+                        },
+                    }]
+                );
+                host.out.clear();
+                replied = true;
+            }
+            assert!(host.out.is_empty());
+            check();
+        }
+        assert!(sent && replied);
+    }
 }
 
 mod ranges;
