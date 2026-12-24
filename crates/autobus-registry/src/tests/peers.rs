@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use autobus_core::codec::Decode;
@@ -300,6 +301,104 @@ fn a_boot_goes_on_when_nobody_can_say_whether_the_old_process_runs() {
         let took = network.now().saturating_since(asked);
         assert!(took >= 5 * SECOND && took < 7 * SECOND, "{node}: {took:?}");
     }
+}
+
+/// A cluster in which a new process of [`OTHER`] is about to replace the one
+/// that has booted, and the slot of that boot.
+fn cluster_to_boot_again(seed: u64) -> (Cluster, Option<Slot>) {
+    let mut network = cluster(3, 1, 4, seed);
+    network.boot_all();
+    let first = network.view(OTHER).nodes[&OTHER].boot;
+    network.crash(OTHER);
+    network.restart(OTHER).expect("opens");
+    network.catch_up(OTHER);
+    (network, first)
+}
+
+fn is_running(answer: Option<&RegistryEvent>) -> bool {
+    let reason = match answer {
+        Some(RegistryEvent::Refused { reason, .. }) => reason,
+        _ => return false,
+    };
+    matches!(reason, SubmitError::Running { .. })
+}
+
+#[test]
+fn a_refused_boot_does_not_come_back_through_a_voter_that_restarted() {
+    let (mut network, first) = cluster_to_boot_again(3);
+    network.twins.insert(OTHER);
+    // If the link brings it twice, then once before and once after.
+    network.set_weather(Weather {
+        repeated: 100,
+        ..Weather::default()
+    });
+    let late = network.now() + 3 * SECOND;
+    let mut copies = 0;
+    let (tell, voters) = mpsc::channel();
+    network.delay_by(move |to, _, message, now| {
+        if !matches!(message, RegistryMessage::Relay { .. }) {
+            return None;
+        }
+        copies += 1;
+        let _ = tell.send(to);
+        (copies == 2).then(|| late.saturating_since(now))
+    });
+    let command = network.boot_command(OTHER, 9);
+    let request = network.send(OTHER, command);
+    let answer = network.answer(OTHER, request);
+    assert!(is_running(answer.as_ref()), "{answer:?}");
+
+    // Neither the voter that refused it nor the old process is there any
+    // more to stop it.
+    let voter = voters.try_iter().next().expect("one was asked");
+    network.crash(voter);
+    network.restart(voter).expect("opens");
+    network.twins.clear();
+    network.pass(LONG);
+    network.catch_up(OTHER);
+    assert_eq!(network.view(OTHER).nodes[&OTHER].boot, first);
+}
+
+#[test]
+fn a_boot_that_can_still_be_decided_is_not_called_refused() {
+    let (mut network, first) = cluster_to_boot_again(3);
+    network.set_weather(Weather {
+        repeated: 100,
+        ..Weather::default()
+    });
+    let late = network.now() + 6 * SECOND;
+    let mut copies = 0;
+    network.delay_by(move |_, _, message, now| {
+        if !matches!(message, RegistryMessage::Relay { .. }) {
+            return None;
+        }
+        copies += 1;
+        (copies == 2).then(|| late.saturating_since(now))
+    });
+    // The voter that is asked puts it to consensus and gets no majority.
+    let voters = [1, 2, 3].map(NodeId);
+    for (from, to) in voters.iter().flat_map(|a| voters.map(|b| (*a, b))) {
+        network.cut(from, to);
+    }
+    let command = network.boot_command(OTHER, 9);
+    let request = network.send(OTHER, command);
+    network.pass(SECOND / 10);
+    assert_eq!(network.probes, 1);
+    // By the time that it hears of anything the voter has forgotten that,
+    // and would find the old process now.
+    let until = network.now() + 6 * SECOND + SECOND / 2;
+    network.stand_still(OTHER, until);
+    network.twins.insert(OTHER);
+    let answer = network.answer(OTHER, request);
+    network.heal();
+    network.pass(LONG);
+    network.catch_up(OTHER);
+    let boot = network.view(OTHER).nodes[&OTHER].boot;
+    assert!(boot > first, "nothing was left to decide");
+    assert!(
+        !is_running(answer.as_ref()),
+        "{answer:?}, and then {boot:?}"
+    );
 }
 
 /// Boots the voters, and leaves the first boot of the last node for later.

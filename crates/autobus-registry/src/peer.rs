@@ -13,8 +13,18 @@ use crate::client::Input;
 /// Takes messages for other nodes.
 ///
 /// A registry calls it from its own thread between two syncs, so it must
-/// not block. A message that cannot be sent at once is dropped, and the
-/// result then is `false`. Whatever matters is sent again later.
+/// not block.
+///
+/// `true` means that the message was put on one connection, once. It is
+/// delivered at most once, and only to the process at the other end of that
+/// connection as it was when the message was queued. A process that started
+/// later never receives it. `false` means that nothing was queued: a message
+/// that cannot be sent at once is dropped. Whatever matters is sent again
+/// later.
+///
+/// The registry relies on this. A node that sent its boot to a single voter,
+/// once, takes the refusal of that voter for final, because no copy is left
+/// that somebody could still propose.
 pub trait Outbox: Send {
     /// Sends a message that this node starts, on a link to `to`.
     fn send(&self, to: NodeId, class: LinkClass, message: RegistryMessage) -> bool;

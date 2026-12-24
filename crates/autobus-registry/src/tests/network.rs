@@ -1,8 +1,8 @@
 //! Several voters that agree on one log.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME, Origin, PeerId};
@@ -1480,5 +1480,65 @@ fn a_voter_goes_on_only_from_a_state_of_its_own_cluster() {
         }
         let went_on = voter.registry().applied() >= Some(snapshot.through);
         assert_eq!(went_on, fits, "{what}");
+    }
+}
+
+/// How many bytes wait for the first voter after one message for which
+/// `is_it` was sent to it, over links that repeat whatever they may. Before
+/// it arrives the voter `restarts` or not.
+fn bytes_that_wait(is_it: fn(&RegistryMessage) -> bool, repeated: u32, restarts: bool) -> usize {
+    let voter = NodeId(1);
+    let mut network = cluster(3, 1, 4, 5);
+    network.boot_all();
+    network.set_weather(Weather {
+        repeated,
+        ..Weather::default()
+    });
+    network.lose_if(move |to, _, _, _| to == voter);
+    network.pass(SECOND / 100);
+    let (tell, sent) = mpsc::channel();
+    let mut is_first = true;
+    network.lose_if(move |to, _, message, _| {
+        let passes = to != voter || is_first && is_it(message);
+        if to == voter && passes {
+            is_first = false;
+            let _ = tell.send(());
+        }
+        !passes
+    });
+    network.delay_by(move |to, _, _, _| (to == voter).then_some(SECOND / 2));
+    let now = network.now();
+    let other = network.registry(NodeId(2)).expect("running");
+    other.read_barrier(now);
+    assert!(network.wait(LONG, |_| sent.try_recv().is_ok()));
+    if restarts {
+        network.crash(voter);
+        network.restart(voter).expect("opens");
+    }
+    let until = network.now() + SECOND;
+    network.stand_still(voter, until);
+    network.pass(SECOND * 3 / 4);
+    network.inbox(voter).waiting_bytes()
+}
+
+#[test]
+fn a_link_brings_a_message_once_and_to_no_later_process() {
+    type Kind = fn(&RegistryMessage) -> bool;
+    let probe: Kind = |m| matches!(m, RegistryMessage::Probe(_));
+    let answer: Kind = |m| matches!(m, RegistryMessage::ProbeSeen(_));
+    let consensus: Kind = |m| matches!(m, RegistryMessage::Consensus(_));
+    for (what, is_it) in [
+        ("probe", probe),
+        ("answer", answer),
+        ("consensus", consensus),
+    ] {
+        let once = bytes_that_wait(is_it, 0, false);
+        assert!(once > 0, "{what}");
+        // Consensus has to bear more than the links do.
+        let bears = usize::from(what == "consensus");
+        let twice = bytes_that_wait(is_it, 100, false);
+        assert_eq!(twice, once * (1 + bears), "{what}");
+        let later = bytes_that_wait(is_it, 0, true);
+        assert_eq!(later, once * bears, "{what}");
     }
 }
