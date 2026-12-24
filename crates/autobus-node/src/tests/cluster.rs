@@ -2914,6 +2914,32 @@ fn a_read_goes_to_the_next_holder_when_one_does_not_serve_it() {
 }
 
 #[test]
+fn a_node_that_leaves_among_healthy_ones_hands_over_in_one_step() {
+    for count in 3..=6 {
+        let mut cluster = Cluster::strict(count);
+        let old = cluster.sequencer("orders").expect("an epoch");
+        let view = cluster.view();
+        let shard = shard_of(&queue("orders"), SHARDS);
+        let key = view.shard(shard).and_then(|shard| shard.current);
+        let key = key.expect("an epoch");
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(25);
+        cluster.core(old).stop();
+        cluster.settle();
+        // Whoever hears of it first asks the others before they have. They
+        // are asked again in time, and nothing has to be copied or checked.
+        for _ in 0..3 {
+            cluster.pass(50);
+        }
+        let epoch = cluster.view().epoch(key).expect("known").clone();
+        assert_eq!(epoch.phase, Phase::Recovered, "{count} nodes");
+        let checked = cluster.carried.iter().filter(|kind| **kind == "Verify");
+        assert_eq!(checked.count(), 0, "{count} nodes");
+        assert!(!cluster.proposed().contains(&"Decided"), "{count} nodes");
+    }
+}
+
+#[test]
 fn another_node_makes_the_copies_of_one_that_never_returns() {
     let mut cluster = Cluster::strict(4);
     let old = cluster.sequencer("orders").expect("an epoch");
