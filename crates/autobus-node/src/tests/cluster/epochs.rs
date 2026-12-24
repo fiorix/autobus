@@ -2,7 +2,7 @@
 //! and who is told.
 
 use autobus_core::range::LossRange;
-use autobus_core::registry::{EpochView, ExpectedState, Rejected, StopEvidence};
+use autobus_core::registry::{DurableReport, EpochView, ExpectedState, Rejected, StopEvidence};
 
 use crate::Answer;
 
@@ -1525,4 +1525,252 @@ fn an_id_that_a_clean_end_kept_is_not_taken_for_a_window_from_there() {
     let acked = cluster.publish(next, "orders", Some("m"));
     assert!(matches!(acked, Ok((_, 1, false))), "{acked:?}");
     assert_eq!(cluster.read(2, "orders")[0], "1:1");
+}
+
+#[test]
+fn a_loss_can_be_declared_in_an_epoch_that_recovered_without_one() {
+    let mut cluster = Cluster::strict(6);
+    let [old, ..] = cluster.copies("orders");
+    for _ in 0..3 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    cluster.crash(old);
+    let epoch = cluster.recovered_epoch();
+    let end = |epoch: &EpochView| epoch.decision.as_ref().map(|d| d.end.get());
+    assert_eq!(end(&epoch), Some(3));
+    // Long after that IDs are taken, and nobody has asked the sequencer
+    // to stop: nothing was lost.
+    cluster.seconds(130);
+    let next = cluster.sequencer("orders").expect("an epoch");
+    let acked = cluster.publish(next, "orders", Some("before"));
+    let Ok((after, 1, false)) = acked else {
+        panic!("{acked:?}");
+    };
+    cluster.pass(100);
+    let holders: Vec<u64> = epoch.locations.iter().map(|copy| copy.node.0).collect();
+    let second = Offset::new(2).expect("an offset");
+    let range = OffsetRange::new(second, second).expect("a range");
+    let shown = cluster.shown(2);
+    assert!(!shown.stopped);
+    let lose = declare_lost(&shown, range, cluster.boots(&holders));
+    assert_eq!(cluster.admin(2, lose.clone()), Err(Rejected::StopRequired));
+    let done = cluster.admin(2, stopped(&shown));
+    assert!(done.is_ok(), "{done:?}");
+    let lost = cluster.admin(2, lose);
+    assert!(
+        matches!(lost, Ok(Applied::ForceEnd { version: 1, .. })),
+        "{lost:?}"
+    );
+    // The end stays, and so does what lies on either side.
+    assert_eq!(end(&cluster.shown(2)), Some(3));
+    let last = format!("{after}:1");
+    for node in cluster.nodes().filter(|node| *node != old) {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "gap>1:2", "1:3", &last], "at {node}");
+    }
+    // The ID of the lost record is unknown, so none is taken for a whole
+    // window from here, also not one that was sent since.
+    let refused = Err(PublishError::IdNotReady);
+    for id in ["before", "after"] {
+        assert_eq!(cluster.publish(next, "orders", Some(id)), refused);
+    }
+    cluster.pass(119_999);
+    assert_eq!(cluster.publish(next, "orders", Some("after")), refused);
+    cluster.pass(1);
+    let acked = cluster.publish(next, "orders", Some("after"));
+    assert_eq!(acked, Ok((after, 2, false)));
+}
+
+impl Cluster {
+    // Sends one message to the sequencer that cannot be stored, and waits
+    // for the epoch that comes of it.
+    fn reseated(&mut self) -> [u64; 3] {
+        let before = self.epochs("orders").len();
+        let sequencer = self.sequencer("orders").expect("an epoch");
+        self.submit(sequencer, "orders", None);
+        let timeout = self.view().cluster.settings.store_timeout_ms;
+        self.pass(timeout - 1);
+        assert_eq!(self.epochs("orders").len(), before, "too early");
+        self.pass(1);
+        assert_eq!(self.epochs("orders").len(), before + 1);
+        self.copies("orders")
+    }
+}
+
+#[test]
+fn a_sequencer_goes_on_without_one_it_cannot_reach_and_not_a_second_time() {
+    let mut cluster = Cluster::strict(6);
+    let [old, first, _] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    // Everybody else reaches both ends of the link that is gone.
+    cluster.cut(old, first);
+    let members = cluster.reseated();
+    assert_eq!(members[0], old);
+    assert!(!members.contains(&first), "{members:?}");
+    cluster.seconds(1);
+    // The next one is out of its reach too, though not a majority of the
+    // voters. It is not the others that have trouble.
+    let no_voter = |node: &&u64| **node != old && **node > VOTERS as u64;
+    let second = *members.iter().find(no_voter).expect("one more");
+    cluster.cut(old, second);
+    let members = cluster.reseated();
+    assert_ne!(members[0], old);
+    let acked = cluster.publish(members[0], "orders", None);
+    assert!(matches!(acked, Ok((3, 1, false))), "{acked:?}");
+}
+
+#[test]
+fn a_sequencer_that_cannot_reach_two_is_replaced_at_once() {
+    let mut cluster = Cluster::strict(6);
+    let [old, others @ ..] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    for other in others {
+        cluster.cut(old, other);
+    }
+    let members = cluster.reseated();
+    assert_ne!(members[0], old);
+    cluster.seconds(1);
+    let acked = cluster.publish(members[0], "orders", None);
+    assert!(matches!(acked, Ok((2, 1, false))), "{acked:?}");
+}
+
+#[test]
+fn with_no_other_node_to_take_a_member_out_the_sequencer_moves() {
+    let mut cluster = Cluster::strict(3);
+    let [old, other, reaches_both] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    cluster.cut(old, other);
+    // There are three nodes for three copies, so nobody can be left out,
+    // and the same one tries again.
+    assert_eq!(cluster.reseated()[0], old);
+    cluster.seconds(1);
+    let members = cluster.reseated();
+    assert_eq!(members[0], reaches_both);
+    let acked = cluster.publish(members[0], "orders", None);
+    assert!(matches!(acked, Ok((3, 1, false))), "{acked:?}");
+}
+
+// Six nodes. The sequencer left, and one member of the epoch that follows
+// has not heard of that. A message is on its way to it. Returns the
+// sequencer now and the member that is behind.
+fn one_member_is_behind() -> (Cluster, u64, u64, u64) {
+    let mut cluster = Cluster::of(6);
+    let [old, _, behind] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    cluster.pass(1_000);
+    let hear = cluster.nodes().filter(|node| *node != behind);
+    let hear = Some(hear.map(NodeId).collect());
+    cluster.log.borrow_mut().served = hear;
+    cluster.leave(old, &mut BTreeMap::new());
+    let next = cluster.sequencer("orders").expect("an epoch");
+    assert_eq!(cluster.epochs("orders").len(), 2);
+    assert!(next != behind && cluster.copies("orders").contains(&behind));
+    let token = cluster.submit(next, "orders", None);
+    (cluster, next, behind, token)
+}
+
+#[test]
+fn a_member_that_is_behind_is_waited_for_longer_than_one_that_is_silent() {
+    let (mut cluster, next, _, token) = one_member_is_behind();
+    let settings = cluster.view().cluster.settings.clone();
+    // It answers all the time that it has yet to hear of the epoch.
+    let lag = settings.lag_reply_budget_ms - 1_000;
+    assert!(lag > settings.store_timeout_ms);
+    for _ in 0..lag / 100 {
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.epochs("orders").len(), 2);
+    assert_eq!(cluster.acked(next, token), None);
+    cluster.log.borrow_mut().served = None;
+    // It is asked again within that time.
+    for _ in 0..3 {
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.acked(next, token), Some(Ok((2, 1, false))));
+    assert_eq!(cluster.epochs("orders").len(), 2);
+}
+
+#[test]
+fn a_member_that_stays_behind_is_left_out_once_its_time_is_up() {
+    let (mut cluster, next, behind, token) = one_member_is_behind();
+    let budget = cluster.view().cluster.settings.lag_reply_budget_ms;
+    for _ in 0..budget / 100 - 1 {
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.epochs("orders").len(), 2);
+    for _ in 0..12 {
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.epochs("orders").len(), 3);
+    let members = cluster.copies("orders");
+    assert!(!members.contains(&behind), "{members:?}");
+    // Two members have the message, so it may come out either way.
+    let unknown = Some(Err(PublishError::UnknownOutcome));
+    assert_eq!(cluster.acked(next, token), unknown);
+    let acked = cluster.publish(members[0], "orders", None);
+    assert!(matches!(acked, Ok((3, 1, false))), "{acked:?}");
+}
+
+#[test]
+fn proof_of_an_earlier_sync_stands_in_for_a_copy_that_nobody_can_make() {
+    let mut cluster = Cluster::strict(3);
+    let [old, gone, _] = cluster.copies("orders");
+    for _ in 0..3 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    // One of three nodes is gone for good, and the operator goes on with
+    // a single copy of each message.
+    cluster.crash(gone);
+    cluster.seconds(10);
+    let single = |settings: &mut Settings| settings.replication = 1;
+    let changed = cluster.log.borrow_mut().registry.change_settings(single);
+    changed.expect("a valid number");
+    cluster.seconds(60);
+    let next = cluster.sequencer("orders").expect("an epoch");
+    let acked = cluster.publish(next, "orders", None);
+    assert!(matches!(acked, Ok((2, 1, false))), "{acked:?}");
+    // The epoch before still wants three copies, on two nodes. Readers
+    // get no further than that.
+    let epoch = cluster.epochs("orders")[0].clone();
+    assert_eq!(
+        (epoch.phase, epoch.repair_from()),
+        (Phase::Decided, Offset::ZERO)
+    );
+    assert_eq!(cluster.read(next, "orders"), ["1:1", "1:2", "1:3"]);
+    // Everything was committed, and the one that is gone had synced the
+    // first record at least. The other two still want their copies.
+    let proven = |through: u64| {
+        let through = Offset::new(through).expect("an offset");
+        let member = |replica: &Incarnation| DurableReport {
+            member: Member {
+                key: epoch.key,
+                sequencer: epoch.sequencer,
+                replica: *replica,
+            },
+            through,
+        };
+        Command::AdvanceProven {
+            key: epoch.key,
+            commits: Vec::new(),
+            durable: epoch.replicas.iter().map(member).collect(),
+        }
+    };
+    let last = Offset::new(3).expect("an offset");
+    assert_eq!(epoch.committed_prefix, last);
+    let rest = OffsetRange::new(Offset::new(2).expect("an offset"), last);
+    let applied = cluster.command(next, proven(1));
+    let Ok(Applied::AdvanceProven { repair, .. }) = applied else {
+        panic!("{applied:?}");
+    };
+    assert_eq!(repair, [rest.expect("a range")]);
+    cluster.seconds(60);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+    // It had synced all of them, so no copy is owed.
+    cluster.command(next, proven(3)).expect("good evidence");
+    cluster.seconds(1);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Recovered);
+    let read = cluster.read(next, "orders");
+    assert_eq!(read, ["1:1", "1:2", "1:3", "2:1"]);
 }
