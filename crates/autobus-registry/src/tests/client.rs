@@ -14,12 +14,13 @@ use autobus_core::registry::{
     SubmitError,
 };
 use autobus_core::time::MonoTime;
-use autobus_core::wire::RegistryMessage;
+use autobus_core::wire::{Digest, Health, RegistryMessage};
 
-use super::durable::create;
+use super::durable::{create, seat};
+use super::voters::lone_voter;
 use super::*;
 use crate::client::MAX_OPEN;
-use crate::engine::Seat;
+use crate::engine::{Engine, Seat};
 use crate::testing::disk::Memory;
 use crate::testing::network::Group;
 use crate::{Inbox, LocalRegistry, OpenError, Outbox};
@@ -436,6 +437,77 @@ fn a_panic_leaves_no_request_open() {
             "Halted(Storage)".to_owned(),
         ]
     );
+}
+
+#[test]
+fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
+    let (memory, rig) = lone_voter();
+    let engine = Engine::open(memory.clone(), seat(2)).expect("opens");
+    let mut registry = LocalRegistry::start(engine, waker()).expect("started");
+    booted(&mut registry, 9);
+    while registry.view().applied < Slot(1_023) {
+        let request = registry.submit(vec![tick(&registry)]);
+        answer(&mut registry, request);
+    }
+    while registry.poll().is_some() {}
+
+    // Another node tells of another state while the thread hangs, so nothing
+    // comes of that before the handle is closed.
+    memory.pause(true);
+    let written = registry.submit(vec![tick(&registry)]);
+    memory.wait_until_hanging();
+    let from = rig.incarnation(3);
+    let inbox = registry.inbox();
+    let tell = |sha256| {
+        let digest = Digest {
+            generation: GENERATION,
+            through: Slot(1_023),
+            schema: crate::state::SCHEMA_VERSION,
+            sha256,
+        };
+        let health = Health {
+            from,
+            round: 1,
+            applied: Slot(1_023),
+            digests: vec![digest],
+        };
+        let origin = Origin {
+            peer: PeerId {
+                node: from.node,
+                boot: Some(from.boot_slot),
+            },
+            class: LinkClass::Control,
+            dialed: false,
+            link: 0,
+        };
+        inbox.deliver(origin, RegistryMessage::Heartbeat(health));
+    };
+    tell([1; 32]);
+    assert!(registry.poll().is_none());
+    let disk = memory.clone();
+    let resumed = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        disk.pause(false);
+    });
+    registry.close();
+    resumed.join().expect("no panic");
+
+    let rest: Vec<_> = std::iter::from_fn(|| registry.poll()).collect();
+    let completed = |event: &RegistryEvent| matches!(event, RegistryEvent::Completed { request, .. } if *request == written);
+    assert!(rest.iter().any(completed), "{rest:?}");
+    let told = rest.iter().filter_map(|event| match event {
+        RegistryEvent::DigestDiffers { node, theirs, .. } => Some((*node, theirs.sha256)),
+        _ => None,
+    });
+    assert_eq!(told.collect::<Vec<_>>(), [(from.node, [1; 32])]);
+
+    // Nothing works behind it any more, and it can be closed only once.
+    tell([2; 32]);
+    registry.close();
+    assert!(registry.poll().is_none());
+    drop(registry);
+    let engine = Engine::open(memory, seat(3)).expect("opens");
+    assert!(engine.registry().applied() >= Some(Slot(1_024)));
 }
 
 #[test]
