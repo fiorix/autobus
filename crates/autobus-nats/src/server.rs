@@ -16,7 +16,7 @@ use std::time::Duration;
 use autobus_core::id::{ClientKey, Permissions, ShardId};
 use autobus_core::ingress::{Backend, InvalidPublish, Publish, ReadError};
 use autobus_core::queue::{QueueName, QueueNameError};
-use autobus_core::registry::{Applied, Command};
+use autobus_core::registry::{Applied, Command, Phase, Rejected, StopEvidence};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::{Body, Frame, Incoming};
@@ -38,13 +38,14 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
     AdminBuildError, KeyListRequest, NodeListRequest, NodePromoteRequest, NodePromoteResponse,
-    ShardInfoRequest, ShardListRequest, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
-    build_cluster_info, build_key_list, build_node_list, build_shard_info, build_shard_list,
-    build_token_list, parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
-    roles_to_strings,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardInfoRequest, ShardListRequest,
+    TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info, build_key_list,
+    build_node_list, build_shard_info, build_shard_list, build_token_list, parse_canonical_u32,
+    parse_empty_json_request, parse_optional_json_request, roles_to_strings,
 };
 use crate::envelope::{
-    ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload, invalid_publish_envelope,
+    ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
+    ReadRequestPayload, invalid_publish_envelope,
 };
 use crate::headers::{
     MAX_RECORD_DELIVERY_OVERHEAD, encode_eob_headers, frame_read_batch, parse_publish_headers,
@@ -69,6 +70,7 @@ const API_NODE_PROMOTE: &str = "$AB.API.NODE.PROMOTE";
 const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
+const API_SHARD_CONFIRM_STOP: &str = "$AB.API.SHARD.CONFIRM_STOP";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_TOKEN_LIST: &str = "$AB.API.TOKEN.LIST";
 const API_KEY_LIST: &str = "$AB.API.KEY.LIST";
@@ -1749,6 +1751,113 @@ fn handle_publish_op<B: Backend>(
                     Err(err) => admin_build_error_envelope(err).to_json_bytes(),
                 },
                 Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.SHARD.CONFIRM_STOP
+    if subject == API_SHARD_CONFIRM_STOP {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: ShardConfirmStopRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(format!(
+                    "invalid shard confirm-stop payload: {err}"
+                ));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let parsed = match req.parse_and_validate() {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let cmd = Command::StopSequencer {
+            key: parsed.key,
+            sequencer: parsed.sequencer,
+            evidence: StopEvidence::Operator {
+                key: caller,
+                reason: parsed.reason,
+            },
+        };
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let body = match backend.admin(caller, cmd).await {
+                Ok(Ok(Applied::StopSequencer)) => serde_json::to_vec(&ShardConfirmStopResponse {
+                    shard: parsed.key.shard.0,
+                    generation: parsed.key.generation.to_string(),
+                    epoch: parsed.key.epoch.get(),
+                    sequencer: parsed.sequencer.to_string(),
+                    stopped: true,
+                })
+                .expect("ShardConfirmStopResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for StopSequencer: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(Rejected::WrongState {
+                    phase: Phase::Open, ..
+                })) => ErrorEnvelope {
+                    error: ErrorBody {
+                        code: 409,
+                        err_code: ERR_CODE_CONFLICT,
+                        description: "epoch is still open (not superseded); only a superseded epoch can have its sequencer stop confirmed".to_owned(),
+                        retryable: false,
+                        reason: "wrong_state".to_owned(),
+                        required_bytes: None,
+                    },
+                }
+                .to_json_bytes(),
+                Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
+                    "sequencer incarnation does not match this epoch's sequencer (or request is invalid)",
+                )
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
             };
             CompletedOp {
                 reply: reply_subj,

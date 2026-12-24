@@ -13,20 +13,27 @@ use autobus_core::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
     Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
+use autobus_core::ingress::{AdminError, Backend};
 use autobus_core::position::Position;
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     ClusterView, Command, Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase,
-    RegistryView, Rejected, Settings, ShardView, Suspicion, TokenView, VoterChange, WriteCap,
+    RegistryView, Rejected, Settings, ShardView, StopEvidence, Suspicion, TokenView, VoterChange,
+    WriteCap,
 };
-use autobus_nats::envelope::{ERR_CODE_CONFLICT, ERR_CODE_INVALID_REQUEST, ERR_CODE_UNSUPPORTED};
+use autobus_nats::envelope::{
+    ERR_CODE_CONFLICT, ERR_CODE_INVALID_REQUEST, ERR_CODE_PERMISSION_DENIED,
+    ERR_CODE_TEMPORARY_UNAVAILABLE, ERR_CODE_TOO_LARGE, ERR_CODE_UNKNOWN_OUTCOME,
+    ERR_CODE_UNSUPPORTED,
+};
 use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, NKeySeed, NodeListRequest,
-    NodePromoteRequest, Server, ServerConfig, ShardInfoResponse, ShardListRequest,
-    TokenListRequest, encode_lower_hex, encode_user_public_key,
+    Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, MAX_OPERATOR_REASON_BYTES,
+    NKeySeed, NodeListRequest, NodePromoteRequest, Server, ServerConfig, ShardConfirmStopRequest,
+    ShardInfoResponse, ShardListRequest, TokenListRequest, encode_lower_hex,
+    encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -888,6 +895,380 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert_eq!(byte_paginated, vec![1, 2, 3, 4, 5, 6]);
 
     read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn shard_confirm_stop_api_enforces_permissions_validation_and_rejections() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    backend.set_registry_view(Some(build_rich_view()));
+
+    let admin_seed = NKeySeed::generate_user();
+    let other_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let pub_read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(other_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(
+        pub_read_seed.client_key(),
+        Permissions::PUBLISH.union(Permissions::READ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| async move {
+        Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(3),
+            verbose: false,
+        })
+        .await
+        .expect("connect")
+    };
+
+    let admin_client = connect(admin_seed.clone()).await;
+    let read_client = connect(read_seed).await;
+    let pub_read_client = connect(pub_read_seed).await;
+
+    let valid_req = ShardConfirmStopRequest {
+        shard: 1,
+        generation: GEN2.to_string(),
+        epoch: 1,
+        sequencer: format!("{GEN2}:1:11"),
+        confirm_fenced: true,
+        reason: "node 1 power cut and disk destroyed".into(),
+    };
+
+    // 1. Non-admin callers are refused with 403 and never reach Backend::admin.
+    for client in [&read_client, &pub_read_client] {
+        assert!(matches!(
+            client.confirm_stop(&valid_req).await,
+            Err(ClientError::Server(ref env))
+                if env.error.code == 403
+                    && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                    && !env.error.retryable
+        ));
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 2. Client-side / edge request validation rejects malformed inputs with 400.
+    let mut bad_unfenced = valid_req.clone();
+    bad_unfenced.confirm_fenced = false;
+    let mut bad_gen = valid_req.clone();
+    bad_gen.generation = "not-hex".into();
+    let mut bad_epoch = valid_req.clone();
+    bad_epoch.epoch = 0;
+    let mut bad_seq = valid_req.clone();
+    bad_seq.sequencer = format!("{GEN2}:01:11");
+    let mut wrong_seq_gen = valid_req.clone();
+    wrong_seq_gen.sequencer = format!("{GEN1}:1:11");
+    let mut blank_reason = valid_req.clone();
+    blank_reason.reason = "   ".into();
+    let mut long_reason = valid_req.clone();
+    long_reason.reason = "x".repeat(MAX_OPERATOR_REASON_BYTES + 1);
+
+    for bad in [
+        bad_unfenced,
+        bad_gen,
+        bad_epoch,
+        bad_seq,
+        wrong_seq_gen,
+        blank_reason,
+        long_reason,
+    ] {
+        assert!(matches!(
+            admin_client.confirm_stop(&bad).await,
+            Err(ClientError::Server(ref env))
+                if env.error.code == 400
+                    && env.error.err_code == ERR_CODE_INVALID_REQUEST
+                    && !env.error.retryable
+        ));
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 3. Raw wire JSON attempting to pass another caller's key is rejected (400).
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("ws");
+    let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+    let nonce = loop {
+        let Some(Ok(Message::Binary(data))) = ws.next().await else {
+            panic!("expected INFO");
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Info(info)) = parser.next_op().expect("info") {
+            break info.nonce.expect("nonce");
+        }
+    };
+    let conn = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(admin_seed.public_key()),
+        sig: Some(admin_seed.sign_nonce(&nonce).expect("sig")),
+        protocol: Some(1),
+        headers: true,
+        ..ConnectInfo::default()
+    };
+    let spoofed = format!(
+        r#"{{"shard":1,"generation":"{GEN2}","epoch":1,"sequencer":"{GEN2}:1:11","confirm_fenced":true,"reason":"ok","key":"{}"}}"#,
+        other_seed.client_key()
+    );
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&encode_connect(&conn));
+    raw.extend_from_slice(&encode_sub("_INBOX.cs.*", "1"));
+    raw.extend_from_slice(&encode_pub(
+        "$AB.API.SHARD.CONFIRM_STOP",
+        Some("_INBOX.cs.1"),
+        spoofed.as_bytes(),
+    ));
+    ws.send(Message::Binary(Bytes::from(raw)))
+        .await
+        .expect("send raw");
+    let spoof_err: ErrorEnvelope = loop {
+        let Some(Ok(Message::Binary(data))) = ws.next().await else {
+            panic!("expected reply");
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Msg { payload, .. }) = parser.next_op().expect("msg") {
+            break serde_json::from_slice(&payload).expect("err json");
+        }
+    };
+    assert_eq!(spoof_err.error.code, 400);
+    assert_eq!(spoof_err.error.err_code, ERR_CODE_INVALID_REQUEST);
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 4. Author mismatch at Backend::admin is refused with AdminError::NotAdmin,
+    //    and AdminError::NotAdmin / Rejected::NotPermitted map to 403 over wire.
+    let direct_mismatch = backend
+        .admin(
+            other_seed.client_key(),
+            Command::StopSequencer {
+                key: EpochKey {
+                    generation: GEN2,
+                    shard: ShardId(1),
+                    epoch: Epoch::FIRST,
+                },
+                sequencer: Incarnation {
+                    generation: GEN2,
+                    node: NodeId(1),
+                    boot_slot: Slot(11),
+                },
+                evidence: StopEvidence::Operator {
+                    key: admin_seed.client_key(),
+                    reason: "mismatched author".into(),
+                },
+            },
+        )
+        .await;
+    assert_eq!(direct_mismatch, Err(AdminError::NotAdmin));
+
+    backend.script_admin(Err(AdminError::NotAdmin));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403
+                && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                && !env.error.retryable
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::NotPermitted)));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403
+                && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                && !env.error.retryable
+    ));
+
+    // 5. Accepted confirmation records StopSequencer bound to caller's key and
+    //    flips epoch 1 stopped=true; repeating it when already recorded succeeds.
+    let before_cmds = backend.recorded_admin_commands().len();
+    let resp = admin_client
+        .confirm_stop(&valid_req)
+        .await
+        .expect("confirm stop ok");
+    assert_eq!(resp.shard, 1);
+    assert_eq!(resp.generation, GEN2.to_string());
+    assert_eq!(resp.epoch, 1);
+    assert_eq!(resp.sequencer, format!("{GEN2}:1:11"));
+    assert!(resp.stopped);
+
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), before_cmds + 1);
+    assert_eq!(
+        cmds[before_cmds],
+        (
+            admin_seed.client_key(),
+            Command::StopSequencer {
+                key: EpochKey {
+                    generation: GEN2,
+                    shard: ShardId(1),
+                    epoch: Epoch::FIRST,
+                },
+                sequencer: Incarnation {
+                    generation: GEN2,
+                    node: NodeId(1),
+                    boot_slot: Slot(11),
+                },
+                evidence: StopEvidence::Operator {
+                    key: admin_seed.client_key(),
+                    reason: "node 1 power cut and disk destroyed".into(),
+                },
+            }
+        )
+    );
+    let info = read_client
+        .shard_info(ShardId(1))
+        .await
+        .expect("shard info");
+    assert!(info.epochs[0].stopped);
+
+    // Repeating on an already-stopped epoch succeeds idempotently.
+    let repeat = admin_client
+        .confirm_stop(&valid_req)
+        .await
+        .expect("idempotent repeat ok");
+    assert_eq!(repeat, resp);
+
+    // 6. Registry and backend rejection mappings.
+    // Open epoch -> 409 wrong_state mentioning open.
+    let open_req = ShardConfirmStopRequest {
+        shard: 1,
+        generation: GEN2.to_string(),
+        epoch: 2,
+        sequencer: format!("{GEN2}:2:12"),
+        confirm_fenced: true,
+        reason: "still open".into(),
+    };
+    assert!(matches!(
+        admin_client.confirm_stop(&open_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "wrong_state"
+                && !env.error.retryable
+                && env.error.description.contains("open")
+    ));
+
+    // Unknown epoch -> 404 not_found.
+    let unknown_ep = ShardConfirmStopRequest {
+        epoch: 99,
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.confirm_stop(&unknown_ep).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 404 && env.error.reason == "not_found" && !env.error.retryable
+    ));
+
+    // Non-member node -> 409 not_member.
+    let non_member = ShardConfirmStopRequest {
+        sequencer: format!("{GEN2}:99:11"),
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.confirm_stop(&non_member).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "not_member"
+                && !env.error.retryable
+                && env.error.description.contains("99")
+    ));
+
+    // Member node that is not the sequencer (or wrong boot slot) -> 400 invalid_request.
+    let replica_not_seq = ShardConfirmStopRequest {
+        sequencer: format!("{GEN2}:2:12"),
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.confirm_stop(&replica_not_seq).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 400
+                && env.error.err_code == ERR_CODE_INVALID_REQUEST
+                && env.error.reason == "invalid_request"
+                && !env.error.retryable
+                && env.error.description.contains("sequencer")
+    ));
+
+    // Contradiction -> 409 contradiction.
+    backend.script_admin(Ok(Err(Rejected::Contradiction { node: NodeId(1) })));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "contradiction"
+                && !env.error.retryable
+                && env.error.description.contains('1')
+    ));
+
+    // StaleIncarnation -> 409 stale_incarnation.
+    backend.script_admin(Ok(Err(Rejected::StaleIncarnation {
+        current: Some(Slot(55)),
+    })));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "stale_incarnation"
+                && !env.error.retryable
+                && env.error.description.contains("55")
+    ));
+
+    // NotBootstrapped and AdminError::NotReady -> 503 retryable.
+    backend.script_admin(Ok(Err(Rejected::NotBootstrapped)));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 503
+                && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                && env.error.reason == "not_bootstrapped"
+                && env.error.retryable
+    ));
+
+    backend.script_admin(Err(AdminError::NotReady));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 503
+                && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                && env.error.reason == "not_ready"
+                && env.error.retryable
+    ));
+
+    // AdminError::TooLarge -> 413 too_large; AdminError::UnknownOutcome -> 504 unknown_outcome.
+    backend.script_admin(Err(AdminError::TooLarge));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 413
+                && env.error.err_code == ERR_CODE_TOO_LARGE
+                && !env.error.retryable
+    ));
+
+    backend.script_admin(Err(AdminError::UnknownOutcome));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 504
+                && env.error.err_code == ERR_CODE_UNKNOWN_OUTCOME
+                && env.error.reason == "unknown_outcome"
+                && !env.error.retryable
+    ));
+
+    admin_client.close().await;
+    read_client.close().await;
+    pub_read_client.close().await;
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }

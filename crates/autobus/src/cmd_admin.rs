@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use autobus_core::id::{ClusterId, JoinToken, ShardId, TokenId};
 use autobus_nats::{
     Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse, NodeInfo,
-    NodeListRequest, NodeListResponse, NodePromoteRequest, ShardInfoResponse, ShardListRequest,
-    ShardListResponse, ShardSummary, TokenCreateRequest, TokenInfo, TokenListRequest,
-    TokenListResponse, decode_user_public_key, parse_canonical_u32, parse_canonical_u64,
-    parse_lower_hex, parse_roles, roles_to_strings,
+    NodeListRequest, NodeListResponse, NodePromoteRequest, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
+    TokenCreateRequest, TokenInfo, TokenListRequest, TokenListResponse, decode_user_public_key,
+    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -71,6 +71,8 @@ enum ShardCommand {
     List(ShardListArgs),
     /// Show detailed epoch history and recovery state for one shard.
     Info(ShardInfoArgs),
+    /// Record operator confirmation that a superseded sequencer has been fenced externally.
+    ConfirmStop(ShardConfirmStopArgs),
 }
 
 /// Arguments for `autobus shard list`.
@@ -95,6 +97,34 @@ pub struct ShardInfoArgs {
     /// Numeric shard identifier to inspect.
     #[arg(value_name = "SHARD")]
     pub shard: u32,
+}
+
+/// Arguments for `autobus shard confirm-stop`.
+#[derive(Args, Debug)]
+pub struct ShardConfirmStopArgs {
+    /// Numeric shard identifier.
+    #[arg(value_name = "SHARD")]
+    pub shard: u32,
+
+    /// Recovery generation owning the epoch (32 lowercase hex digits).
+    #[arg(long, value_name = "G")]
+    pub generation: String,
+
+    /// Superseded epoch number.
+    #[arg(long, value_name = "E")]
+    pub epoch: u32,
+
+    /// Sequencer incarnation (`GENERATION:NODE:SLOT`).
+    #[arg(long, value_name = "GEN:NODE:SLOT")]
+    pub sequencer: String,
+
+    /// Required affirmation that the sequencer process was externally fenced or destroyed.
+    #[arg(long)]
+    pub confirm_fenced: bool,
+
+    /// Audit reason explaining how the sequencer was fenced or destroyed (1..=1024 bytes).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: String,
 }
 
 /// Arguments for `autobus token`.
@@ -368,6 +398,7 @@ pub async fn run_shard(global: &GlobalOpts, args: ShardArgs) -> u8 {
     match args.command {
         ShardCommand::List(list) => run_shard_list(global, list).await,
         ShardCommand::Info(info) => run_shard_info(global, info).await,
+        ShardCommand::ConfirmStop(confirm) => run_shard_confirm_stop(global, confirm).await,
     }
 }
 
@@ -500,6 +531,76 @@ async fn run_shard_info(global: &GlobalOpts, args: ShardInfoArgs) -> u8 {
             write_shard_info_text(out, &info)
         }
     })
+}
+
+async fn run_shard_confirm_stop(global: &GlobalOpts, args: ShardConfirmStopArgs) -> u8 {
+    if !args.confirm_fenced {
+        eprintln!(
+            "autobus shard confirm-stop: --confirm-fenced is required to confirm external sequencer fencing (confirm-stop cannot stop a running process)"
+        );
+        return EXIT_INVALID_ARG;
+    }
+    let req = ShardConfirmStopRequest {
+        shard: args.shard,
+        generation: args.generation,
+        epoch: args.epoch,
+        sequencer: args.sequencer,
+        confirm_fenced: args.confirm_fenced,
+        reason: args.reason,
+    };
+    if let Err(msg) = req.parse_and_validate() {
+        eprintln!("autobus shard confirm-stop: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "shard confirm-stop").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.confirm_stop(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "shard confirm-stop",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("shard confirm-stop", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_shard_confirm_stop_text(out, &resp)
+        }
+    })
+}
+
+fn write_shard_confirm_stop_text(
+    out: &mut impl Write,
+    resp: &ShardConfirmStopResponse,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "sequencer stop recorded: shard {} epoch {}/{} sequencer {}",
+        resp.shard, resp.generation, resp.epoch, resp.sequencer
+    )
 }
 
 /// Runs `autobus token ...` and returns the process exit code.

@@ -4,7 +4,8 @@
 use std::fmt;
 
 use autobus_core::id::{
-    ClientKey, JoinToken, NodeId, Paths, Permissions, ReplicaId, Roles, ShardId, TokenId,
+    ClientKey, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, NodeId, Paths, Permissions,
+    ReplicaId, Roles, ShardId, TokenId,
 };
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
@@ -1075,6 +1076,108 @@ pub fn build_shard_list(
         });
     }
     Ok(resp)
+}
+
+/// Maximum UTF-8 byte length of an operator reason string recorded in the
+/// registry (matches `autobus-registry`'s `MAX_REASON`).
+pub const MAX_OPERATOR_REASON_BYTES: usize = 1_024;
+
+/// JSON request payload for `$AB.API.SHARD.CONFIRM_STOP`.
+///
+/// Records operator confirmation that a superseded sequencer has been fenced
+/// externally. The authenticated caller's key is always bound server-side as
+/// the operator author; callers cannot supply another key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardConfirmStopRequest {
+    /// Shard identifier.
+    pub shard: u32,
+    /// Recovery generation owning the epoch (32 lowercase hex digits).
+    pub generation: String,
+    /// Superseded epoch number (`1..=Epoch::MAX`).
+    pub epoch: u32,
+    /// Sequencer incarnation (`GENERATION:NODE:SLOT`).
+    pub sequencer: String,
+    /// Explicit confirmation that the sequencer has been fenced externally;
+    /// must be `true`.
+    pub confirm_fenced: bool,
+    /// Non-empty operator reason (`1..=1024` UTF-8 bytes).
+    pub reason: String,
+}
+
+/// Validated fields extracted from [`ShardConfirmStopRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedShardConfirmStop {
+    /// Target epoch key.
+    pub key: EpochKey,
+    /// Target sequencer incarnation.
+    pub sequencer: Incarnation,
+    /// Operator reason text.
+    pub reason: String,
+}
+
+/// JSON reply payload for `$AB.API.SHARD.CONFIRM_STOP`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardConfirmStopResponse {
+    /// Shard identifier.
+    pub shard: u32,
+    /// Recovery generation owning the epoch.
+    pub generation: String,
+    /// Superseded epoch number.
+    pub epoch: u32,
+    /// Sequencer incarnation (`GENERATION:NODE:SLOT`).
+    pub sequencer: String,
+    /// Always `true`: stop evidence is on record for this epoch (whether
+    /// recorded by this call or already present).
+    pub stopped: bool,
+}
+
+impl ShardConfirmStopRequest {
+    /// Parses and validates the JSON request fields before proposing
+    /// `Command::StopSequencer`.
+    pub fn parse_and_validate(&self) -> Result<ParsedShardConfirmStop, String> {
+        if !self.confirm_fenced {
+            return Err(
+                "confirm_fenced must be true to confirm external sequencer fencing (confirm-stop cannot stop a running process)"
+                    .into(),
+            );
+        }
+        let generation: GenerationId = self
+            .generation
+            .parse()
+            .map_err(|_| "generation must be 32 lowercase hex digits".to_owned())?;
+        let epoch = Epoch::new(self.epoch).ok_or_else(|| {
+            format!(
+                "epoch {} is out of range (must be 1..={})",
+                self.epoch,
+                Epoch::MAX.get()
+            )
+        })?;
+        let sequencer: Incarnation = self
+            .sequencer
+            .parse()
+            .map_err(|_| "sequencer must be GENERATION:NODE:SLOT".to_owned())?;
+        if sequencer.generation != generation {
+            return Err("sequencer generation does not match epoch generation".into());
+        }
+        if self.reason.trim().is_empty() {
+            return Err("reason must not be empty".into());
+        }
+        if self.reason.len() > MAX_OPERATOR_REASON_BYTES {
+            return Err(format!(
+                "reason exceeds maximum length of {MAX_OPERATOR_REASON_BYTES} bytes"
+            ));
+        }
+        Ok(ParsedShardConfirmStop {
+            key: EpochKey {
+                generation,
+                shard: ShardId(self.shard),
+                epoch,
+            },
+            sequencer,
+            reason: self.reason.clone(),
+        })
+    }
 }
 
 /// JSON request payload for `$AB.API.SHARD.INFO`.
@@ -2435,5 +2538,71 @@ mod tests {
             build_shard_info(&view, ShardId(99)),
             Err(AdminBuildError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn shard_confirm_stop_request_validates_fields_and_bounds() {
+        let gen_hex = "7d91aa3f8e6d4920b65a741ac5500cef";
+        let other_gen_hex = "11111111111111111111111111111111";
+        let valid = ShardConfirmStopRequest {
+            shard: 17,
+            generation: gen_hex.into(),
+            epoch: 7,
+            sequencer: format!("{gen_hex}:3:42"),
+            confirm_fenced: true,
+            reason: "host powered off and disk wiped".into(),
+        };
+        let parsed = valid.parse_and_validate().expect("valid request");
+        assert_eq!(parsed.key.shard, ShardId(17));
+        assert_eq!(parsed.key.epoch.get(), 7);
+        assert_eq!(parsed.sequencer.node, NodeId(3));
+        assert_eq!(parsed.sequencer.boot_slot.0, 42);
+        assert_eq!(parsed.reason, "host powered off and disk wiped");
+
+        // Exact MAX_OPERATOR_REASON_BYTES boundary passes; +1 fails.
+        let mut at_max = valid.clone();
+        at_max.reason = "a".repeat(MAX_OPERATOR_REASON_BYTES);
+        assert!(at_max.parse_and_validate().is_ok());
+
+        let mut over_max = valid.clone();
+        over_max.reason = "a".repeat(MAX_OPERATOR_REASON_BYTES + 1);
+        assert!(over_max.parse_and_validate().is_err());
+
+        // confirm_fenced must be true.
+        let mut unfenced = valid.clone();
+        unfenced.confirm_fenced = false;
+        assert!(unfenced.parse_and_validate().is_err());
+
+        // Epoch 0 and above Epoch::MAX fail.
+        for bad_epoch in [0, Epoch::MAX.get() + 1] {
+            let mut bad = valid.clone();
+            bad.epoch = bad_epoch;
+            assert!(bad.parse_and_validate().is_err(), "epoch {bad_epoch}");
+        }
+
+        // Bad generation, bad sequencer, mismatched generation, empty/blank reason fail.
+        let mut bad_gen = valid.clone();
+        bad_gen.generation = "NOTHEX".into();
+        assert!(bad_gen.parse_and_validate().is_err());
+
+        let mut bad_seq = valid.clone();
+        bad_seq.sequencer = format!("{gen_hex}:03:42");
+        assert!(bad_seq.parse_and_validate().is_err());
+
+        let mut mismatch_gen = valid.clone();
+        mismatch_gen.sequencer = format!("{other_gen_hex}:3:42");
+        assert!(mismatch_gen.parse_and_validate().is_err());
+
+        for blank in ["", "   \t\n"] {
+            let mut bad_reason = valid.clone();
+            bad_reason.reason = blank.into();
+            assert!(bad_reason.parse_and_validate().is_err());
+        }
+
+        // Unknown fields (such as a spoofed caller key) are rejected by serde.
+        let spoofed = format!(
+            r#"{{"shard":17,"generation":"{gen_hex}","epoch":7,"sequencer":"{gen_hex}:3:42","confirm_fenced":true,"reason":"ok","key":"deadbeef"}}"#
+        );
+        assert!(serde_json::from_str::<ShardConfirmStopRequest>(&spoofed).is_err());
     }
 }
