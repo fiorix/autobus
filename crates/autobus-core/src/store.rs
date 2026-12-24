@@ -74,7 +74,8 @@ pub enum StoreOp {
     /// Closes admission for a member and syncs the refusal. Replies
     /// [`StoreReply::Fenced`]. The store fences an epoch it never stored
     /// into, and a later boot fences on behalf of the member's original
-    /// incarnation. Repeats return the persisted receipt.
+    /// incarnation. Repeats return the persisted receipt in the name of
+    /// the boot that is asked.
     Fence {
         /// The member.
         member: Member,

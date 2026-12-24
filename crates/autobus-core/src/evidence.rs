@@ -119,7 +119,10 @@ impl EpochView {
                 return Err(Rejected::Contradiction { node: replica.node });
             }
         }
-        Ok(merged != known)
+        // What a report verified is proven for good, also where it adds
+        // nothing to the tail on record.
+        let proven = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
+        Ok(merged != known || proven > durable)
     }
 
     /// The end that a forced end would fix from the evidence on record,
@@ -495,6 +498,15 @@ mod tests {
             tail.committed = offset(2);
         }
         assert_eq!(epoch.would_learn(&again), Ok(true));
+        // A tail longer than the one on record adds nothing to it, and
+        // still proves how far the member once was durable.
+        let mut gone = report(false, 4);
+        gone.unavailable = vec![range(5, 8)];
+        let mut epoch = fenced(&[answer(1, Some(gone))]);
+        let longer = answer(1, Some(report(false, 8)));
+        assert_eq!(epoch.would_learn(&longer), Ok(true));
+        epoch.durable[0] = offset(8);
+        assert_eq!(epoch.would_learn(&longer), Ok(false));
         // Another boot than the one that was assigned is no member.
         let mut stranger = split;
         stranger.fence.member = boot(1, 15);

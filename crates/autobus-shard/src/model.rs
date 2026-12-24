@@ -537,6 +537,13 @@ impl LocalStore for ModelStore {
                     .entry(member.key)
                     .or_insert_with(ModelEpoch::new);
                 if let Some(receipt) = epoch.fence {
+                    // The fence is the one on disk. Whoever holds the
+                    // store speaks for it.
+                    let answered_by = self.boot.expect("checked above");
+                    let receipt = FenceReceipt {
+                        answered_by,
+                        ..receipt
+                    };
                     return Ok(Started::Ready(StoreReply::Fenced(receipt)));
                 }
                 // One fence at a time: the first is still being synced.

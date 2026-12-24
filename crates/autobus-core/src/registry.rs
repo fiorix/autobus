@@ -180,8 +180,11 @@ pub struct FenceReceipt {
     pub key: EpochKey,
     /// The replica incarnation the assignment names.
     pub member: Incarnation,
-    /// The boot of that node which synced the fence: `member` itself, or a
-    /// later boot on the same continuous store.
+    /// The boot of that node which answers: `member` itself, or a later
+    /// boot on the same continuous store. A fence is synced once, and
+    /// whichever boot holds the store speaks for it from then on. So a
+    /// boot that is banned after it synced one leaves the fence, and not
+    /// its name, to the next.
     pub answered_by: Incarnation,
     /// The registry slot the node had applied when it fenced. It is at
     /// least the slot that superseded the epoch.
