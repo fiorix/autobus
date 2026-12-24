@@ -251,6 +251,8 @@ pub enum DisconnectReason {
     ProtocolError(String),
     /// Peer became `Blocked` or `Removed` in the registry.
     Blocked,
+    /// Peer's or local node's incarnation was banned in the registry.
+    Banned,
     /// Peer booted a newer slot superseding this link's incarnation.
     Superseded {
         /// The superseding boot slot.
@@ -605,6 +607,7 @@ mod tests {
                     boot: Some(Slot(5)),
                     stopped: false,
                     suspected_by: BTreeMap::new(),
+                    banned: Vec::new(),
                 },
             );
         }

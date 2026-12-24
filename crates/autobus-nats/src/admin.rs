@@ -9,8 +9,9 @@ use autobus_core::id::{
 };
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase, RegistryView, Settings,
-    ShardView, TokenView, VoterChange, WriteCap,
+    Abandoned, Decision, EpochView, FenceReceipt, ForcedLoss, IdHold, Location, NodeState,
+    NodeView, Phase, RegistryView, RepairReceipt, Settings, ShardView, StopEvidence, TailReport,
+    TokenView, VoterChange, WriteCap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -435,6 +436,9 @@ pub struct NodeInfo {
     pub voter: bool,
     /// Standing liveness suspicion reports for the node's current boot.
     pub suspected_by: Vec<SuspicionInfo>,
+    /// Permanently banned incarnations of this node (`generation:node:slot`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned: Vec<String>,
 }
 
 /// JSON reply payload for `$AB.API.NODE.LIST`.
@@ -569,6 +573,7 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
         stopped: node.stopped,
         voter: view.cluster.voters.contains(&node.replica),
         suspected_by,
+        banned: node.banned.iter().map(ToString::to_string).collect(),
     }
 }
 
@@ -963,6 +968,41 @@ pub struct ShardSummary {
     pub oldest_unresolved_age_ms: Option<u64>,
     /// Summary of outstanding blockers across the shard.
     pub blocked_on: Vec<String>,
+    /// Total recorded loss ranges across all retained epochs' decisions.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub loss_ranges_count: usize,
+    /// Total operator-declared forced losses across all retained epochs.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub forced_loss_count: usize,
+    /// Number of retained epochs ended by break-glass abandonment.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub abandoned_epochs: usize,
+    /// Total recovery repair receipts recorded across all retained epochs.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub receipt_count: usize,
+    /// Sum of decided `retained_bytes` across retained epochs.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retained_bytes: u64,
+    /// Sum of sequencer `reported_bytes` across retained epochs that reported usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_bytes: Option<u64>,
+    /// Sequencer stop evidence kind for the oldest unresolved epoch, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_unresolved_stop_kind: Option<String>,
+    /// Final commit offset recorded on the oldest unresolved epoch, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_unresolved_final_commit: Option<u64>,
+    /// Count of members with a recorded tail report on the oldest unresolved epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_unresolved_tails_reported: Option<usize>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// JSON reply payload for `$AB.API.SHARD.LIST`.
@@ -1180,6 +1220,158 @@ impl ShardConfirmStopRequest {
     }
 }
 
+/// JSON request payload for `$AB.API.SHARD.ABANDON_EPOCH`.
+///
+/// Break-glass abandonment of an unfenced superseded epoch whose sequencer and
+/// replica incarnations are confirmed destroyed or fenced externally. The
+/// authenticated caller's key is always bound server-side as the operator
+/// author; callers cannot supply another key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardAbandonEpochRequest {
+    /// Optional idempotency identifier (32 lowercase hex digits, 16 bytes)
+    /// reused across retries; when omitted the edge generates a fresh ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Shard identifier.
+    pub shard: u32,
+    /// Recovery generation owning the epoch (32 lowercase hex digits).
+    pub generation: String,
+    /// Epoch number (`1..=Epoch::MAX`).
+    pub epoch: u32,
+    /// Sequencer incarnation (`GENERATION:NODE:SLOT`).
+    pub sequencer: String,
+    /// Every replica member incarnation of the epoch (`GENERATION:NODE:SLOT`).
+    pub members: Vec<String>,
+    /// Explicit waiver of linearizability across the abandoned epoch; must be
+    /// `true`.
+    pub waive_linearizability: bool,
+    /// Explicit acceptance of loss of the entire epoch; must be `true`.
+    pub accept_loss: bool,
+    /// Non-empty operator reason (`1..=1024` UTF-8 bytes).
+    pub reason: String,
+}
+
+/// Validated fields extracted from [`ShardAbandonEpochRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedShardAbandonEpoch {
+    /// Optional client-supplied idempotency identifier (`None` means generate).
+    pub request_id: Option<[u8; 16]>,
+    /// Target epoch key.
+    pub key: EpochKey,
+    /// Target sequencer incarnation.
+    pub sequencer: Incarnation,
+    /// Canonical ascending-by-node list of replica member incarnations.
+    pub members: Vec<Incarnation>,
+    /// Operator reason text.
+    pub reason: String,
+}
+
+/// JSON reply payload for `$AB.API.SHARD.ABANDON_EPOCH`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardAbandonEpochResponse {
+    /// Shard identifier.
+    pub shard: u32,
+    /// Recovery generation owning the epoch.
+    pub generation: String,
+    /// Abandoned epoch number.
+    pub epoch: u32,
+    /// Sequencer incarnation (`GENERATION:NODE:SLOT`).
+    pub sequencer: String,
+    /// Incarnations permanently banned by the abandonment (`GENERATION:NODE:SLOT`).
+    pub banned: Vec<String>,
+}
+
+impl ShardAbandonEpochRequest {
+    /// Parses and validates the JSON request fields before proposing
+    /// `Command::AbandonEpoch`.
+    pub fn parse_and_validate(&self) -> Result<ParsedShardAbandonEpoch, String> {
+        if !self.waive_linearizability {
+            return Err(
+                "waive_linearizability must be true to abandon an epoch (abandonment waives linearizability across the epoch)"
+                    .into(),
+            );
+        }
+        if !self.accept_loss {
+            return Err(
+                "accept_loss must be true to abandon an epoch (abandonment declares the whole epoch lost)"
+                    .into(),
+            );
+        }
+        let request_id = match self.request_id.as_deref() {
+            Some(raw) => Some(
+                parse_lower_hex::<16>(raw)
+                    .ok_or_else(|| "request_id must be 32 lowercase hex digits".to_owned())?,
+            ),
+            None => None,
+        };
+        let generation: GenerationId = self
+            .generation
+            .parse()
+            .map_err(|_| "generation must be 32 lowercase hex digits".to_owned())?;
+        let epoch = Epoch::new(self.epoch).ok_or_else(|| {
+            format!(
+                "epoch {} is out of range (must be 1..={})",
+                self.epoch,
+                Epoch::MAX.get()
+            )
+        })?;
+        let sequencer: Incarnation = self
+            .sequencer
+            .parse()
+            .map_err(|_| "sequencer must be GENERATION:NODE:SLOT".to_owned())?;
+        if sequencer.generation != generation {
+            return Err("sequencer generation does not match epoch generation".into());
+        }
+        if self.members.is_empty() {
+            return Err("at least one member incarnation is required".into());
+        }
+        let mut members: Vec<Incarnation> = Vec::with_capacity(self.members.len());
+        for raw in &self.members {
+            let inc: Incarnation = raw
+                .parse()
+                .map_err(|_| format!("member incarnation {raw:?} must be GENERATION:NODE:SLOT"))?;
+            if inc.generation != generation {
+                return Err(format!(
+                    "member incarnation {raw:?} generation does not match epoch generation"
+                ));
+            }
+            members.push(inc);
+        }
+        members.sort_by_key(|inc| (inc.node, inc.boot_slot));
+        for pair in members.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(format!("duplicate member incarnation {}", pair[0]));
+            }
+            if pair[0].node == pair[1].node {
+                return Err(format!(
+                    "duplicate member node {} in members",
+                    pair[0].node.0
+                ));
+            }
+        }
+        if self.reason.trim().is_empty() {
+            return Err("reason must not be empty".into());
+        }
+        if self.reason.len() > MAX_OPERATOR_REASON_BYTES {
+            return Err(format!(
+                "reason exceeds maximum length of {MAX_OPERATOR_REASON_BYTES} bytes"
+            ));
+        }
+        Ok(ParsedShardAbandonEpoch {
+            request_id,
+            key: EpochKey {
+                generation,
+                shard: ShardId(self.shard),
+                epoch,
+            },
+            sequencer,
+            members,
+            reason: self.reason.clone(),
+        })
+    }
+}
+
 /// JSON request payload for `$AB.API.SHARD.INFO`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1287,6 +1479,240 @@ impl From<&Decision> for DecisionInfo {
     }
 }
 
+/// Recorded fence receipt from one original member of an epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FenceReceiptInfo {
+    /// Original member incarnation named in the epoch assignment (`generation:node:slot`).
+    pub member: String,
+    /// Boot of that node that synced the fence (`generation:node:slot`).
+    pub answered_by: String,
+    /// Registry slot applied when the node fenced.
+    pub applied_slot: u64,
+}
+
+impl From<&FenceReceipt> for FenceReceiptInfo {
+    fn from(f: &FenceReceipt) -> Self {
+        Self {
+            member: f.member.to_string(),
+            answered_by: f.answered_by.to_string(),
+            applied_slot: f.applied.0,
+        }
+    }
+}
+
+/// Flushed tail report submitted by a fenced member of an epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TailReportInfo {
+    /// Whether the member holds every record it accepted.
+    pub clean: bool,
+    /// Trim floor offset the report starts from.
+    pub floor: u64,
+    /// Verified contiguous durable prefix end offset.
+    pub tail: u64,
+    /// Verified durable ranges above `tail`, beyond a hole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beyond: Vec<OffsetRangeInfo>,
+    /// Ranges above `tail` proven durable previously that no longer verify.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<OffsetRangeInfo>,
+    /// Highest commit offset the member learned from its sequencer.
+    pub committed: u64,
+    /// Encoded bytes of records in `(floor, tail]`.
+    pub retained_bytes: u64,
+}
+
+impl From<&TailReport> for TailReportInfo {
+    fn from(t: &TailReport) -> Self {
+        Self {
+            clean: t.clean,
+            floor: t.floor.get(),
+            tail: t.tail.get(),
+            beyond: t
+                .beyond
+                .iter()
+                .copied()
+                .map(OffsetRangeInfo::from)
+                .collect(),
+            unavailable: t
+                .unavailable
+                .iter()
+                .copied()
+                .map(OffsetRangeInfo::from)
+                .collect(),
+            committed: t.committed.get(),
+            retained_bytes: t.retained_bytes,
+        }
+    }
+}
+
+/// Recorded close/seal evidence for one original replica of an epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MemberEvidenceInfo {
+    /// Replica node ID.
+    pub node_id: u64,
+    /// Replica incarnation (`generation:node:slot`).
+    pub incarnation: String,
+    /// Fence receipt, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<FenceReceiptInfo>,
+    /// Flushed tail report, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<TailReportInfo>,
+}
+
+/// Recorded proof that a superseded sequencer stopped advancing commit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StopEvidenceInfo {
+    /// Kind of stop proof (`"stopped"`, `"process_exited"`, or `"operator"`).
+    pub kind: String,
+    /// Sequencer incarnation from a `Stopped` receipt (`generation:node:slot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequencer: Option<String>,
+    /// Final committed offset carried by a `Stopped` receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed: Option<u64>,
+    /// Attesting later boot from a `ProcessExited` proof (`generation:node:slot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_by: Option<String>,
+    /// Admin key (`U...` user NKey) that confirmed an `operator` stop; omitted
+    /// for callers without `admin` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_key: Option<String>,
+    /// Operator-supplied reason for an `operator` stop; omitted for callers
+    /// without `admin` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl StopEvidenceInfo {
+    fn from_evidence(ev: &StopEvidence, include_operator_details: bool) -> Self {
+        match ev {
+            StopEvidence::Stopped {
+                sequencer,
+                committed,
+                ..
+            } => Self {
+                kind: "stopped".to_owned(),
+                sequencer: Some(sequencer.to_string()),
+                committed: Some(committed.get()),
+                attested_by: None,
+                operator_key: None,
+                reason: None,
+            },
+            StopEvidence::ProcessExited { attested_by } => Self {
+                kind: "process_exited".to_owned(),
+                sequencer: None,
+                committed: None,
+                attested_by: Some(attested_by.to_string()),
+                operator_key: None,
+                reason: None,
+            },
+            StopEvidence::Operator { key, reason } => Self {
+                kind: "operator".to_owned(),
+                sequencer: None,
+                committed: None,
+                attested_by: None,
+                operator_key: include_operator_details.then(|| encode_user_public_key(*key)),
+                reason: include_operator_details.then(|| reason.clone()),
+            },
+        }
+    }
+}
+
+fn stop_evidence_kind(ev: &StopEvidence) -> &'static str {
+    match ev {
+        StopEvidence::Stopped { .. } => "stopped",
+        StopEvidence::ProcessExited { .. } => "process_exited",
+        StopEvidence::Operator { .. } => "operator",
+    }
+}
+
+/// Verified copy receipt proving recovery of a decided epoch's ranges.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RepairReceiptInfo {
+    /// Registry slot that fixed the decision this receipt binds to.
+    pub decided_at_slot: u64,
+    /// Current boot of the node holding the copies (`generation:node:slot`).
+    pub holder: String,
+    /// Verified inclusive offset ranges held by `holder`.
+    pub ranges: Vec<OffsetRangeInfo>,
+}
+
+impl From<&RepairReceipt> for RepairReceiptInfo {
+    fn from(r: &RepairReceipt) -> Self {
+        Self {
+            decided_at_slot: r.decided_at.0,
+            holder: r.holder.to_string(),
+            ranges: r
+                .ranges
+                .iter()
+                .copied()
+                .map(OffsetRangeInfo::from)
+                .collect(),
+        }
+    }
+}
+
+/// One operator-declared loss recorded for an epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ForcedLossInfo {
+    /// Registry slot that applied the declaration.
+    pub slot: u64,
+    /// Declared offset range, or omitted when the declaration fixed the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<OffsetRangeInfo>,
+    /// Incarnations declared permanently gone (`generation:node:slot`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Admin key (`U...` user NKey) that declared the loss; omitted for callers
+    /// without `admin` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_key: Option<String>,
+    /// Operator-supplied reason; omitted for callers without `admin` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ForcedLossInfo {
+    fn from_forced(f: &ForcedLoss, include_operator_details: bool) -> Self {
+        Self {
+            slot: f.slot.0,
+            range: f.range.map(OffsetRangeInfo::from),
+            gone: f.gone.iter().map(ToString::to_string).collect(),
+            operator_key: include_operator_details.then(|| encode_user_public_key(f.by)),
+            reason: include_operator_details.then(|| f.reason.clone()),
+        }
+    }
+}
+
+/// Record of an epoch ended by break-glass abandonment.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AbandonedInfo {
+    /// Registry slot that applied the abandonment.
+    pub slot: u64,
+    /// Incarnations permanently banned by the abandonment (`generation:node:slot`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned: Vec<String>,
+    /// Admin key (`U...` user NKey) that issued the abandonment; omitted for
+    /// callers without `admin` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_key: Option<String>,
+    /// Operator-supplied reason; omitted for callers without `admin` permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AbandonedInfo {
+    fn from_abandoned(a: &Abandoned, include_operator_details: bool) -> Self {
+        Self {
+            slot: a.slot.0,
+            banned: a.banned.iter().map(ToString::to_string).collect(),
+            operator_key: include_operator_details.then(|| encode_user_public_key(a.by)),
+            reason: include_operator_details.then(|| a.reason.clone()),
+        }
+    }
+}
+
 /// Detailed view of one retained shard epoch returned by `$AB.API.SHARD.INFO`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EpochInfo {
@@ -1335,6 +1761,27 @@ pub struct EpochInfo {
     pub locations: Vec<LocationInfo>,
     /// Outstanding conditions blocking recovery of this epoch.
     pub blocked_on: Vec<String>,
+    /// Recorded per-member fence receipts and tail reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_evidence: Vec<MemberEvidenceInfo>,
+    /// Encoded bytes the sequencer reported as admitted when requesting a reseat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_bytes: Option<u64>,
+    /// First proof recorded that the sequencer stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_evidence: Option<StopEvidenceInfo>,
+    /// Final commit offset from the sequencer's own receipt, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_commit: Option<u64>,
+    /// Recovery repair receipts proving copies held for this epoch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<RepairReceiptInfo>,
+    /// Operator-declared forced losses in apply order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_losses: Vec<ForcedLossInfo>,
+    /// Abandonment record if this epoch was ended by break-glass abandonment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned: Option<AbandonedInfo>,
 }
 
 /// Detailed reply payload for `$AB.API.SHARD.INFO`.
@@ -1377,9 +1824,14 @@ pub struct ShardInfoResponse {
 }
 
 /// Builds a [`ShardInfoResponse`] for `shard` from an applied [`RegistryView`].
+///
+/// When `include_operator_details` is `false` (a `read`-only caller), operator
+/// keys and reasons recorded on stop, forced-loss, and abandonment evidence are
+/// omitted.
 pub fn build_shard_info(
     view: &RegistryView,
     shard: ShardId,
+    include_operator_details: bool,
 ) -> Result<ShardInfoResponse, AdminBuildError> {
     let Some(shard_view) = view.shard(shard) else {
         return Err(AdminBuildError::NotFound(format!(
@@ -1390,7 +1842,7 @@ pub fn build_shard_info(
     let epochs = shard_view
         .epochs
         .iter()
-        .map(|e| build_epoch_info(e))
+        .map(|e| build_epoch_info(e, include_operator_details))
         .collect();
     Ok(ShardInfoResponse {
         applied_slot: view.applied.0,
@@ -1453,6 +1905,43 @@ fn build_shard_summary(view: &RegistryView, shard: &ShardView) -> ShardSummary {
         }
     }
 
+    let mut loss_ranges_count: usize = 0;
+    let mut forced_loss_count: usize = 0;
+    let mut abandoned_epochs: usize = 0;
+    let mut receipt_count: usize = 0;
+    let mut retained_bytes: u64 = 0;
+    let mut reported_bytes_sum: u64 = 0;
+    let mut any_reported_bytes = false;
+    for ep in &shard.epochs {
+        if let Some(dec) = ep.decision.as_ref() {
+            loss_ranges_count += dec.losses.len();
+            retained_bytes = retained_bytes.saturating_add(dec.retained_bytes);
+        }
+        forced_loss_count += ep.evidence.forced.len();
+        if ep.evidence.abandoned.is_some() {
+            abandoned_epochs += 1;
+        }
+        receipt_count += ep.evidence.receipts.len();
+        if let Some(bytes) = ep.evidence.reported_bytes {
+            reported_bytes_sum = reported_bytes_sum.saturating_add(bytes);
+            any_reported_bytes = true;
+        }
+    }
+    let oldest_unresolved = unresolved.first().copied();
+    let oldest_unresolved_stop_kind = oldest_unresolved
+        .and_then(|e| e.evidence.stop.as_ref())
+        .map(stop_evidence_kind)
+        .map(str::to_owned);
+    let oldest_unresolved_final_commit = oldest_unresolved
+        .and_then(|e| e.evidence.final_commit)
+        .map(|o| o.get());
+    let oldest_unresolved_tails_reported = oldest_unresolved.map(|e| {
+        e.replicas
+            .iter()
+            .filter(|inc| e.evidence_of(inc.node).is_some_and(|m| m.tail.is_some()))
+            .count()
+    });
+
     ShardSummary {
         shard: shard.shard.0,
         current_generation: shard.current.map(|k| k.generation.to_string()),
@@ -1473,10 +1962,19 @@ fn build_shard_summary(view: &RegistryView, shard: &ShardView) -> ShardSummary {
         stalled: is_shard_stalled(shard),
         oldest_unresolved_age_ms,
         blocked_on,
+        loss_ranges_count,
+        forced_loss_count,
+        abandoned_epochs,
+        receipt_count,
+        retained_bytes,
+        reported_bytes: any_reported_bytes.then_some(reported_bytes_sum),
+        oldest_unresolved_stop_kind,
+        oldest_unresolved_final_commit,
+        oldest_unresolved_tails_reported,
     }
 }
 
-fn build_epoch_info(epoch: &EpochView) -> EpochInfo {
+fn build_epoch_info(epoch: &EpochView, include_operator_details: bool) -> EpochInfo {
     let repair_ranges = epoch_repair_ranges(epoch);
     let blocked_on = epoch_blocked_on(epoch);
     let durable = epoch
@@ -1489,6 +1987,23 @@ fn build_epoch_info(epoch: &EpochView) -> EpochInfo {
             offset: epoch.durable.get(i).map_or(0, |o| o.get()),
         })
         .collect();
+    let member_evidence = epoch
+        .replicas
+        .iter()
+        .filter_map(|inc| {
+            let me = epoch.evidence_of(inc.node)?;
+            if me.fence.is_none() && me.tail.is_none() {
+                return None;
+            }
+            Some(MemberEvidenceInfo {
+                node_id: inc.node.0,
+                incarnation: inc.to_string(),
+                fence: me.fence.as_ref().map(FenceReceiptInfo::from),
+                tail: me.tail.as_ref().map(TailReportInfo::from),
+            })
+        })
+        .collect();
+    let evidence = epoch.evidence.as_ref();
     EpochInfo {
         generation: epoch.key.generation.to_string(),
         shard: epoch.key.shard.0,
@@ -1519,6 +2034,27 @@ fn build_epoch_info(epoch: &EpochView) -> EpochInfo {
             .map(LocationInfo::from)
             .collect(),
         blocked_on,
+        member_evidence,
+        reported_bytes: evidence.reported_bytes,
+        stop_evidence: evidence
+            .stop
+            .as_ref()
+            .map(|s| StopEvidenceInfo::from_evidence(s, include_operator_details)),
+        final_commit: evidence.final_commit.map(|o| o.get()),
+        receipts: evidence
+            .receipts
+            .iter()
+            .map(RepairReceiptInfo::from)
+            .collect(),
+        forced_losses: evidence
+            .forced
+            .iter()
+            .map(|f| ForcedLossInfo::from_forced(f, include_operator_details))
+            .collect(),
+        abandoned: evidence
+            .abandoned
+            .as_ref()
+            .map(|a| AbandonedInfo::from_abandoned(a, include_operator_details)),
     }
 }
 
@@ -1774,6 +2310,7 @@ mod tests {
                     boot: if id == 5 { None } else { Some(Slot(5 + id)) },
                     stopped: false,
                     suspected_by,
+                    banned: Vec::new(),
                 },
             );
         }
@@ -1807,6 +2344,7 @@ mod tests {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         });
         let shard0 = Arc::new(ShardView {
             shard: ShardId(0),
@@ -1857,6 +2395,7 @@ mod tests {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         });
         let s1_ep2 = Arc::new(EpochView {
             key: s1_k2,
@@ -1874,6 +2413,7 @@ mod tests {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         });
         let shard1 = Arc::new(ShardView {
             shard: ShardId(1),
@@ -2505,7 +3045,7 @@ mod tests {
         assert_eq!(st2.next_cursor, None);
 
         // Detailed shard info for shard 1 surfaces decision, repair_ranges, and blocked_on.
-        let info = build_shard_info(&view, ShardId(1)).expect("shard 1 info");
+        let info = build_shard_info(&view, ShardId(1), false).expect("shard 1 info");
         assert_eq!(info.shard, 1);
         assert_eq!(info.current_epoch, Some(2));
         assert_eq!(info.epochs.len(), 2);
@@ -2535,7 +3075,7 @@ mod tests {
         );
 
         assert!(matches!(
-            build_shard_info(&view, ShardId(99)),
+            build_shard_info(&view, ShardId(99), false),
             Err(AdminBuildError::NotFound(_))
         ));
     }
@@ -2604,5 +3144,336 @@ mod tests {
             r#"{{"shard":17,"generation":"{gen_hex}","epoch":7,"sequencer":"{gen_hex}:3:42","confirm_fenced":true,"reason":"ok","key":"deadbeef"}}"#
         );
         assert!(serde_json::from_str::<ShardConfirmStopRequest>(&spoofed).is_err());
+    }
+
+    #[test]
+    fn shard_info_and_list_surface_epoch_evidence_and_redact_operator_fields_for_read() {
+        use autobus_core::registry::{EpochEvidence, MemberEvidence};
+
+        let mut view = sample_view();
+        let gen2 = view.active_generation().expect("gen2");
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen2,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let op_key = ClientKey([0xA5; 32]);
+        let op_key_nkey = encode_user_public_key(op_key);
+        let stop_reason = "SECRET-STOP-REASON-123";
+        let forced_reason = "SECRET-FORCED-REASON-456";
+        let abandon_reason = "SECRET-ABANDON-REASON-789";
+
+        // Add a banned incarnation on node 3 to confirm NODE.LIST surfaces it.
+        Arc::make_mut(&mut view.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .banned
+            .push(inc(3, 8));
+
+        // Populate rich EpochEvidence on shard 1 epoch 1 (decided) and add an
+        // abandoned epoch on shard 0 epoch 2.
+        let s1_k1 = view.shards[1].epochs[0].key;
+        let rich_evidence = Arc::new(EpochEvidence {
+            members: vec![
+                MemberEvidence {
+                    fence: Some(FenceReceipt {
+                        key: s1_k1,
+                        member: inc(1, 6),
+                        answered_by: inc(1, 6),
+                        applied: Slot(21),
+                    }),
+                    tail: Some(TailReport {
+                        clean: true,
+                        floor: Offset::ZERO,
+                        tail: off(100),
+                        beyond: vec![OffsetRange::new(off(105), off(110)).expect("beyond")],
+                        unavailable: vec![OffsetRange::new(off(101), off(104)).expect("unavail")],
+                        committed: off(100),
+                        retained_bytes: 8_192,
+                    }),
+                },
+                MemberEvidence {
+                    fence: Some(FenceReceipt {
+                        key: s1_k1,
+                        member: inc(2, 7),
+                        answered_by: inc(2, 19),
+                        applied: Slot(21),
+                    }),
+                    tail: None,
+                },
+                MemberEvidence::default(),
+            ],
+            reported_bytes: Some(12_345),
+            stop: Some(StopEvidence::Operator {
+                key: op_key,
+                reason: stop_reason.into(),
+            }),
+            final_commit: Some(off(100)),
+            receipts: vec![RepairReceipt {
+                key: s1_k1,
+                decided_at: Slot(22),
+                holder: inc(4, 9),
+                ranges: vec![OffsetRange::new(off(51), off(100)).expect("receipt")],
+            }],
+            forced: vec![ForcedLoss {
+                slot: Slot(22),
+                by: op_key,
+                range: Some(OffsetRange::new(off(101), off(104)).expect("forced")),
+                gone: vec![inc(3, 8)],
+                reason: forced_reason.into(),
+            }],
+            abandoned: Some(Abandoned {
+                slot: Slot(25),
+                by: op_key,
+                banned: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+                reason: abandon_reason.into(),
+            }),
+        });
+        let s1_mut = Arc::make_mut(&mut view.shards[1]);
+        let ep1_mut = Arc::make_mut(&mut s1_mut.epochs[0]);
+        ep1_mut.stopped = true;
+        ep1_mut.evidence = rich_evidence;
+
+        // 1. Read-only SHARD.INFO includes all non-admin evidence and strips
+        //    operator keys and reasons completely.
+        let read_info = build_shard_info(&view, ShardId(1), false).expect("read shard info");
+        let read_json = serde_json::to_string(&read_info).expect("read json");
+        assert!(!read_json.contains(&op_key_nkey));
+        assert!(!read_json.contains(stop_reason));
+        assert!(!read_json.contains(forced_reason));
+        assert!(!read_json.contains(abandon_reason));
+
+        let read_ep = &read_info.epochs[0];
+        assert_eq!(read_ep.reported_bytes, Some(12_345));
+        assert_eq!(read_ep.final_commit, Some(100));
+        assert_eq!(read_ep.member_evidence.len(), 2);
+        assert_eq!(read_ep.member_evidence[0].node_id, 1);
+        let f0 = read_ep.member_evidence[0].fence.as_ref().expect("fence 1");
+        assert_eq!(f0.applied_slot, 21);
+        let t0 = read_ep.member_evidence[0].tail.as_ref().expect("tail 1");
+        assert!(t0.clean);
+        assert_eq!(t0.tail, 100);
+        assert_eq!(
+            t0.beyond,
+            vec![OffsetRangeInfo {
+                first: 105,
+                last: 110
+            }]
+        );
+        assert_eq!(
+            t0.unavailable,
+            vec![OffsetRangeInfo {
+                first: 101,
+                last: 104
+            }]
+        );
+        assert_eq!(t0.retained_bytes, 8_192);
+        assert_eq!(read_ep.member_evidence[1].node_id, 2);
+        assert!(read_ep.member_evidence[1].fence.is_some());
+        assert!(read_ep.member_evidence[1].tail.is_none());
+
+        let read_stop = read_ep.stop_evidence.as_ref().expect("stop");
+        assert_eq!(read_stop.kind, "operator");
+        assert_eq!(read_stop.operator_key, None);
+        assert_eq!(read_stop.reason, None);
+
+        assert_eq!(read_ep.receipts.len(), 1);
+        assert_eq!(read_ep.receipts[0].holder, inc(4, 9).to_string());
+        assert_eq!(read_ep.receipts[0].decided_at_slot, 22);
+
+        assert_eq!(read_ep.forced_losses.len(), 1);
+        assert_eq!(read_ep.forced_losses[0].slot, 22);
+        assert_eq!(
+            read_ep.forced_losses[0].range,
+            Some(OffsetRangeInfo {
+                first: 101,
+                last: 104
+            })
+        );
+        assert_eq!(read_ep.forced_losses[0].gone, vec![inc(3, 8).to_string()]);
+        assert_eq!(read_ep.forced_losses[0].operator_key, None);
+        assert_eq!(read_ep.forced_losses[0].reason, None);
+
+        let read_ab = read_ep.abandoned.as_ref().expect("abandoned");
+        assert_eq!(read_ab.slot, 25);
+        assert_eq!(read_ab.banned.len(), 3);
+        assert_eq!(read_ab.operator_key, None);
+        assert_eq!(read_ab.reason, None);
+
+        // 2. Admin SHARD.INFO includes operator keys (canonical U... NKey) and reasons.
+        let admin_info = build_shard_info(&view, ShardId(1), true).expect("admin shard info");
+        let admin_ep = &admin_info.epochs[0];
+        let admin_stop = admin_ep.stop_evidence.as_ref().expect("admin stop");
+        assert_eq!(admin_stop.kind, "operator");
+        assert_eq!(
+            admin_stop.operator_key.as_deref(),
+            Some(op_key_nkey.as_str())
+        );
+        assert_eq!(admin_stop.reason.as_deref(), Some(stop_reason));
+        assert_eq!(
+            admin_ep.forced_losses[0].operator_key.as_deref(),
+            Some(op_key_nkey.as_str())
+        );
+        assert_eq!(
+            admin_ep.forced_losses[0].reason.as_deref(),
+            Some(forced_reason)
+        );
+        let admin_ab = admin_ep.abandoned.as_ref().expect("admin abandoned");
+        assert_eq!(admin_ab.operator_key.as_deref(), Some(op_key_nkey.as_str()));
+        assert_eq!(admin_ab.reason.as_deref(), Some(abandon_reason));
+
+        // 3. SHARD.LIST summarizes evidence without leaking operator keys or reasons.
+        let list = build_shard_list(&view, &ShardListRequest::default(), 1 << 20).expect("list");
+        let list_json = serde_json::to_string(&list).expect("list json");
+        assert!(!list_json.contains(&op_key_nkey));
+        assert!(!list_json.contains(stop_reason));
+        assert!(!list_json.contains(forced_reason));
+        assert!(!list_json.contains(abandon_reason));
+        let sum1 = &list.shards[1];
+        assert_eq!(sum1.loss_ranges_count, 1);
+        assert_eq!(sum1.forced_loss_count, 1);
+        assert_eq!(sum1.abandoned_epochs, 1);
+        assert_eq!(sum1.receipt_count, 1);
+        assert_eq!(sum1.retained_bytes, 8_192);
+        assert_eq!(sum1.reported_bytes, Some(12_345));
+        assert_eq!(
+            sum1.oldest_unresolved_stop_kind.as_deref(),
+            Some("operator")
+        );
+        assert_eq!(sum1.oldest_unresolved_final_commit, Some(100));
+        assert_eq!(sum1.oldest_unresolved_tails_reported, Some(1));
+
+        // 4. NODE.LIST surfaces banned incarnations on node 3.
+        let nodes = build_node_list(&view, &NodeListRequest::default(), 1 << 20).expect("nodes");
+        assert_eq!(nodes.nodes[2].node_id, 3);
+        assert_eq!(nodes.nodes[2].banned, vec![inc(3, 8).to_string()]);
+        assert!(nodes.nodes[0].banned.is_empty());
+
+        // 5. Stopped and ProcessExited stop evidence variants serialize cleanly.
+        let stopped_ev = StopEvidenceInfo::from_evidence(
+            &StopEvidence::Stopped {
+                key: s1_k1,
+                sequencer: inc(1, 6),
+                committed: off(77),
+            },
+            false,
+        );
+        assert_eq!(stopped_ev.kind, "stopped");
+        assert_eq!(
+            stopped_ev.sequencer.as_deref(),
+            Some(inc(1, 6).to_string().as_str())
+        );
+        assert_eq!(stopped_ev.committed, Some(77));
+
+        let exited_ev = StopEvidenceInfo::from_evidence(
+            &StopEvidence::ProcessExited {
+                attested_by: inc(1, 15),
+            },
+            false,
+        );
+        assert_eq!(exited_ev.kind, "process_exited");
+        assert_eq!(
+            exited_ev.attested_by.as_deref(),
+            Some(inc(1, 15).to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn shard_abandon_epoch_request_validates_fields_flags_and_canonicalizes_members() {
+        let gen_hex = "7d91aa3f8e6d4920b65a741ac5500cef";
+        let other_gen_hex = "11111111111111111111111111111111";
+        let req_id_hex = "0123456789abcdef0123456789abcdef";
+        let valid = ShardAbandonEpochRequest {
+            request_id: Some(req_id_hex.into()),
+            shard: 4,
+            generation: gen_hex.into(),
+            epoch: 2,
+            sequencer: format!("{gen_hex}:1:11"),
+            members: vec![
+                format!("{gen_hex}:3:13"),
+                format!("{gen_hex}:1:11"),
+                format!("{gen_hex}:2:12"),
+            ],
+            waive_linearizability: true,
+            accept_loss: true,
+            reason: "entire rack lost permanently".into(),
+        };
+        let parsed = valid.parse_and_validate().expect("valid abandon request");
+        assert_eq!(
+            parsed.request_id,
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ])
+        );
+        assert_eq!(parsed.key.shard, ShardId(4));
+        assert_eq!(parsed.key.epoch.get(), 2);
+        assert_eq!(parsed.sequencer.node, NodeId(1));
+        assert_eq!(
+            parsed.members.iter().map(|m| m.node.0).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Omitted request_id is allowed (server generates a fresh ID).
+        let mut no_id = valid.clone();
+        no_id.request_id = None;
+        assert_eq!(no_id.parse_and_validate().expect("no id").request_id, None);
+
+        // Both safety flags are mandatory.
+        let mut no_waive = valid.clone();
+        no_waive.waive_linearizability = false;
+        assert!(no_waive.parse_and_validate().is_err());
+
+        let mut no_loss = valid.clone();
+        no_loss.accept_loss = false;
+        assert!(no_loss.parse_and_validate().is_err());
+
+        // Bad request_id, generation, epoch, sequencer, members, duplicates, reason.
+        let mut bad_req_id = valid.clone();
+        bad_req_id.request_id = Some("ABCD".into());
+        assert!(bad_req_id.parse_and_validate().is_err());
+
+        let mut bad_gen = valid.clone();
+        bad_gen.generation = "bad".into();
+        assert!(bad_gen.parse_and_validate().is_err());
+
+        let mut bad_epoch = valid.clone();
+        bad_epoch.epoch = 0;
+        assert!(bad_epoch.parse_and_validate().is_err());
+
+        let mut wrong_seq_gen = valid.clone();
+        wrong_seq_gen.sequencer = format!("{other_gen_hex}:1:11");
+        assert!(wrong_seq_gen.parse_and_validate().is_err());
+
+        let mut empty_members = valid.clone();
+        empty_members.members.clear();
+        assert!(empty_members.parse_and_validate().is_err());
+
+        let mut wrong_member_gen = valid.clone();
+        wrong_member_gen.members[0] = format!("{other_gen_hex}:3:13");
+        assert!(wrong_member_gen.parse_and_validate().is_err());
+
+        let mut dup_inc = valid.clone();
+        dup_inc.members.push(format!("{gen_hex}:1:11"));
+        assert!(dup_inc.parse_and_validate().is_err());
+
+        let mut dup_node = valid.clone();
+        dup_node.members.push(format!("{gen_hex}:1:99"));
+        assert!(dup_node.parse_and_validate().is_err());
+
+        let mut blank_reason = valid.clone();
+        blank_reason.reason = "  \n ".into();
+        assert!(blank_reason.parse_and_validate().is_err());
+
+        let mut over_max = valid.clone();
+        over_max.reason = "r".repeat(MAX_OPERATOR_REASON_BYTES + 1);
+        assert!(over_max.parse_and_validate().is_err());
+
+        // Unknown fields (such as spoofed author `by` or `key`) fail deserialization.
+        let spoofed = format!(
+            r#"{{"shard":4,"generation":"{gen_hex}","epoch":2,"sequencer":"{gen_hex}:1:11","members":["{gen_hex}:1:11"],"waive_linearizability":true,"accept_loss":true,"reason":"ok","by":"deadbeef"}}"#
+        );
+        assert!(serde_json::from_str::<ShardAbandonEpochRequest>(&spoofed).is_err());
     }
 }

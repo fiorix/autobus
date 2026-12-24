@@ -388,6 +388,21 @@ async fn maybe_catch_up(
     }
 }
 
+/// Returns whether `(node, boot)` is listed in that node's permanently banned
+/// incarnations for the registry's active generation.
+pub(crate) fn is_incarnation_banned(view: &RegistryView, node: NodeId, boot: Option<Slot>) -> bool {
+    let (Some(gen_id), Some(boot_slot)) = (view.active_generation(), boot) else {
+        return false;
+    };
+    let Some(node_view) = view.nodes.get(&node) else {
+        return false;
+    };
+    node_view
+        .banned
+        .iter()
+        .any(|b| b.generation == gen_id && b.node == node && b.boot_slot == boot_slot)
+}
+
 pub(crate) fn validate_peer_in_view(
     view: &RegistryView,
     local: PeerId,
@@ -398,6 +413,9 @@ pub(crate) fn validate_peer_in_view(
     if remote_node == local.node {
         return Err(HandshakeReject::Protocol("self peer connection".into()));
     }
+    if is_incarnation_banned(view, local.node, local.boot) {
+        return Err(HandshakeReject::NodeNotAllowed);
+    }
     if (remote_boot.is_none() || local.boot.is_none()) && class == LinkClass::Data {
         return Err(HandshakeReject::ClassNotAllowedBeforeBoot);
     }
@@ -405,6 +423,9 @@ pub(crate) fn validate_peer_in_view(
         return Err(HandshakeReject::UnknownNode);
     };
     if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
+        return Err(HandshakeReject::NodeNotAllowed);
+    }
+    if is_incarnation_banned(view, remote_node, remote_boot) {
         return Err(HandshakeReject::NodeNotAllowed);
     }
     if let Some(claimed) = remote_boot {

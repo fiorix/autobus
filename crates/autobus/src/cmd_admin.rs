@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use autobus_core::id::{ClusterId, JoinToken, ShardId, TokenId};
 use autobus_nats::{
     Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse, NodeInfo,
-    NodeListRequest, NodeListResponse, NodePromoteRequest, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
-    TokenCreateRequest, TokenInfo, TokenListRequest, TokenListResponse, decode_user_public_key,
+    NodeListRequest, NodeListResponse, NodePromoteRequest, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary, TokenCreateRequest,
+    TokenInfo, TokenListRequest, TokenListResponse, decode_user_public_key, encode_lower_hex,
     parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
@@ -73,6 +74,8 @@ enum ShardCommand {
     Info(ShardInfoArgs),
     /// Record operator confirmation that a superseded sequencer has been fenced externally.
     ConfirmStop(ShardConfirmStopArgs),
+    /// Break-glass abandonment of an unfenced superseded epoch whose incarnations are destroyed.
+    AbandonEpoch(ShardAbandonEpochArgs),
 }
 
 /// Arguments for `autobus shard list`.
@@ -125,6 +128,47 @@ pub struct ShardConfirmStopArgs {
     /// Audit reason explaining how the sequencer was fenced or destroyed (1..=1024 bytes).
     #[arg(long, value_name = "TEXT")]
     pub reason: String,
+}
+
+/// Arguments for `autobus shard abandon-epoch`.
+#[derive(Args, Debug)]
+pub struct ShardAbandonEpochArgs {
+    /// Numeric shard identifier.
+    #[arg(value_name = "SHARD")]
+    pub shard: u32,
+
+    /// Recovery generation owning the epoch (32 lowercase hex digits).
+    #[arg(long, value_name = "G")]
+    pub generation: String,
+
+    /// Superseded unfenced epoch number.
+    #[arg(long, value_name = "E")]
+    pub epoch: u32,
+
+    /// Sequencer incarnation (`GENERATION:NODE:SLOT`).
+    #[arg(long, value_name = "GEN:NODE:SLOT")]
+    pub sequencer: String,
+
+    /// Comma-separated replica incarnations confirmed destroyed or fenced (`GEN:NODE:SLOT,...`).
+    #[arg(
+        long,
+        required = true,
+        value_delimiter = ',',
+        value_name = "GEN:NODE:SLOT,..."
+    )]
+    pub confirm_destroyed_incarnations: Vec<String>,
+
+    /// Required waiver of linearizability across the abandoned epoch.
+    #[arg(long)]
+    pub waive_linearizability: bool,
+
+    /// Required acceptance of loss of the entire epoch.
+    #[arg(long)]
+    pub accept_loss: bool,
+
+    /// Optional audit reason explaining why the epoch was abandoned (1..=1024 bytes).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
 }
 
 /// Arguments for `autobus token`.
@@ -399,6 +443,7 @@ pub async fn run_shard(global: &GlobalOpts, args: ShardArgs) -> u8 {
         ShardCommand::List(list) => run_shard_list(global, list).await,
         ShardCommand::Info(info) => run_shard_info(global, info).await,
         ShardCommand::ConfirmStop(confirm) => run_shard_confirm_stop(global, confirm).await,
+        ShardCommand::AbandonEpoch(abandon) => run_shard_abandon_epoch(global, abandon).await,
     }
 }
 
@@ -600,6 +645,96 @@ fn write_shard_confirm_stop_text(
         out,
         "sequencer stop recorded: shard {} epoch {}/{} sequencer {}",
         resp.shard, resp.generation, resp.epoch, resp.sequencer
+    )
+}
+
+async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArgs) -> u8 {
+    if !args.waive_linearizability {
+        eprintln!(
+            "autobus shard abandon-epoch: --waive-linearizability is required to abandon an epoch"
+        );
+        return EXIT_INVALID_ARG;
+    }
+    if !args.accept_loss {
+        eprintln!("autobus shard abandon-epoch: --accept-loss is required to abandon an epoch");
+        return EXIT_INVALID_ARG;
+    }
+    let reason = args
+        .reason
+        .unwrap_or_else(|| "operator abandoned epoch".to_owned());
+
+    let mut req_id = [0u8; 16];
+    if let Err(err) = getrandom::fill(&mut req_id) {
+        eprintln!("autobus shard abandon-epoch: failed to generate request_id: {err}");
+        return EXIT_ERR;
+    }
+    let req = ShardAbandonEpochRequest {
+        request_id: Some(encode_lower_hex(&req_id)),
+        shard: args.shard,
+        generation: args.generation,
+        epoch: args.epoch,
+        sequencer: args.sequencer,
+        members: args.confirm_destroyed_incarnations,
+        waive_linearizability: args.waive_linearizability,
+        accept_loss: args.accept_loss,
+        reason,
+    };
+    if let Err(msg) = req.parse_and_validate() {
+        eprintln!("autobus shard abandon-epoch: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "shard abandon-epoch").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.abandon_epoch(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "shard abandon-epoch",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("shard abandon-epoch", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_shard_abandon_epoch_text(out, &resp)
+        }
+    })
+}
+
+fn write_shard_abandon_epoch_text(
+    out: &mut impl Write,
+    resp: &ShardAbandonEpochResponse,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "epoch abandoned: shard {} epoch {}/{} sequencer {} banned=[{}]",
+        resp.shard,
+        resp.generation,
+        resp.epoch,
+        resp.sequencer,
+        resp.banned.join(",")
     )
 }
 
@@ -1044,12 +1179,12 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
 fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
     writeln!(
         out,
-        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tURL"
+        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL"
     )?;
     for n in &resp.nodes {
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             n.node_id,
             n.replica_id,
             n.state,
@@ -1065,6 +1200,7 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
             n.boot_slot
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
             n.suspected_by.len(),
+            n.banned.len(),
             n.url
         )?;
     }
@@ -1119,12 +1255,36 @@ fn write_key_list_text(out: &mut impl Write, resp: &KeyListResponse) -> io::Resu
 fn write_shard_list_text(out: &mut impl Write, resp: &ShardListResponse) -> io::Result<()> {
     writeln!(
         out,
-        "SHARD\tEPOCH\tPHASE\tUNRESOLVED\tSTORE_GATE\tID_READY\tSTALLED\tSEQUENCER\tBLOCKED"
+        "SHARD\tEPOCH\tPHASE\tUNRESOLVED\tSTORE_GATE\tID_READY\tSTALLED\tSEQUENCER\tBLOCKED\tEVIDENCE"
     )?;
     for s in &resp.shards {
+        let mut ev_parts: Vec<String> = Vec::new();
+        if s.loss_ranges_count > 0 {
+            ev_parts.push(format!("losses={}", s.loss_ranges_count));
+        }
+        if s.forced_loss_count > 0 {
+            ev_parts.push(format!("forced={}", s.forced_loss_count));
+        }
+        if s.abandoned_epochs > 0 {
+            ev_parts.push(format!("abandoned={}", s.abandoned_epochs));
+        }
+        if s.receipt_count > 0 {
+            ev_parts.push(format!("receipts={}", s.receipt_count));
+        }
+        if let Some(kind) = &s.oldest_unresolved_stop_kind {
+            ev_parts.push(format!("stop={kind}"));
+        }
+        if let Some(fc) = s.oldest_unresolved_final_commit {
+            ev_parts.push(format!("final_commit={fc}"));
+        }
+        if let Some(tails) = s.oldest_unresolved_tails_reported
+            && tails > 0
+        {
+            ev_parts.push(format!("tails={tails}"));
+        }
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.shard,
             s.current_epoch
                 .map_or_else(|| "-".to_owned(), |e| e.to_string()),
@@ -1139,6 +1299,11 @@ fn write_shard_list_text(out: &mut impl Write, resp: &ShardListResponse) -> io::
                 "-".to_owned()
             } else {
                 s.blocked_on.join(",")
+            },
+            if ev_parts.is_empty() {
+                "-".to_owned()
+            } else {
+                ev_parts.join(",")
             }
         )?;
     }
@@ -1238,6 +1403,113 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
         }
         if !ep.blocked_on.is_empty() {
             writeln!(out, "  blocked_on: {}", ep.blocked_on.join(","))?;
+        }
+        if let Some(reported) = ep.reported_bytes {
+            writeln!(out, "  reported_bytes: {reported}")?;
+        }
+        if let Some(final_commit) = ep.final_commit {
+            writeln!(out, "  final_commit: {final_commit}")?;
+        }
+        if let Some(stop) = &ep.stop_evidence {
+            write!(out, "  stop_evidence: kind={}", stop.kind)?;
+            if let Some(seq) = &stop.sequencer {
+                write!(out, " sequencer={seq}")?;
+            }
+            if let Some(committed) = stop.committed {
+                write!(out, " committed={committed}")?;
+            }
+            if let Some(attested_by) = &stop.attested_by {
+                write!(out, " attested_by={attested_by}")?;
+            }
+            if let Some(op_key) = &stop.operator_key {
+                write!(out, " by={op_key}")?;
+            }
+            if let Some(reason) = &stop.reason {
+                write!(out, " reason={reason}")?;
+            }
+            writeln!(out)?;
+        }
+        for me in &ep.member_evidence {
+            write!(out, "  member {} ({}):", me.node_id, me.incarnation)?;
+            if let Some(f) = &me.fence {
+                write!(out, " fence={}@{}", f.answered_by, f.applied_slot)?;
+            } else {
+                write!(out, " fence=-")?;
+            }
+            if let Some(t) = &me.tail {
+                write!(
+                    out,
+                    " clean={} floor={} tail={} committed={} retained_bytes={}",
+                    t.clean, t.floor, t.tail, t.committed, t.retained_bytes
+                )?;
+                if !t.beyond.is_empty() {
+                    let ranges: Vec<String> = t
+                        .beyond
+                        .iter()
+                        .map(|r| format!("{}:{}", r.first, r.last))
+                        .collect();
+                    write!(out, " beyond=[{}]", ranges.join(","))?;
+                }
+                if !t.unavailable.is_empty() {
+                    let ranges: Vec<String> = t
+                        .unavailable
+                        .iter()
+                        .map(|r| format!("{}:{}", r.first, r.last))
+                        .collect();
+                    write!(out, " unavailable=[{}]", ranges.join(","))?;
+                }
+            } else {
+                write!(out, " tail=-")?;
+            }
+            writeln!(out)?;
+        }
+        for r in &ep.receipts {
+            let ranges: Vec<String> = r
+                .ranges
+                .iter()
+                .map(|x| format!("{}:{}", x.first, x.last))
+                .collect();
+            writeln!(
+                out,
+                "  receipt: holder={} decided_at={} ranges=[{}]",
+                r.holder,
+                r.decided_at_slot,
+                ranges.join(",")
+            )?;
+        }
+        for fl in &ep.forced_losses {
+            let range_str = fl
+                .range
+                .map_or_else(|| "end".to_owned(), |r| format!("{}:{}", r.first, r.last));
+            write!(
+                out,
+                "  forced_loss: slot={} range={} gone=[{}]",
+                fl.slot,
+                range_str,
+                fl.gone.join(",")
+            )?;
+            if let Some(op_key) = &fl.operator_key {
+                write!(out, " by={op_key}")?;
+            }
+            if let Some(reason) = &fl.reason {
+                write!(out, " reason={reason}")?;
+            }
+            writeln!(out)?;
+        }
+        if let Some(ab) = &ep.abandoned {
+            write!(
+                out,
+                "  abandoned: slot={} banned=[{}]",
+                ab.slot,
+                ab.banned.join(",")
+            )?;
+            if let Some(op_key) = &ab.operator_key {
+                write!(out, " by={op_key}")?;
+            }
+            if let Some(reason) = &ab.reason {
+                write!(out, " reason={reason}")?;
+            }
+            writeln!(out)?;
         }
     }
     Ok(())
