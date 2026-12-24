@@ -948,6 +948,37 @@ fn the_next_voter_leads_when_the_first_is_silent() {
 }
 
 #[test]
+fn a_voter_that_stood_still_does_not_lead_for_that() {
+    let [first, second, third] = [1, 2, 3].map(NodeId);
+    let mut network = cluster(3, 1, 4, 10);
+    network.boot_all();
+    // The second voter leads for a while, and goes on to in consensus. So the
+    // first one shows only by its heartbeats that it is back.
+    network.crash(first);
+    for _ in 0..8 {
+        let command = network.tick(second);
+        network.submit(second, command).expect("applies");
+        network.pass(SECOND);
+    }
+    network.restart(first).expect("opens");
+    network.boot(first, 9);
+    network.pass(SECOND);
+    for node in [second, third] {
+        assert_eq!(leads(&mut network, node), Some(false), "{node}");
+    }
+
+    // Never for so long that it is reported.
+    for _ in 0..5 {
+        let until = network.now() + 3 * SECOND;
+        network.stand_still(second, until);
+        network.pass(6 * SECOND);
+        for node in [second, third] {
+            assert_eq!(leads(&mut network, node), None, "{node}");
+        }
+    }
+}
+
+#[test]
 fn a_voter_that_has_yet_to_boot_leads_while_it_speaks() {
     let [first, second, third] = [1, 2, 3].map(NodeId);
     let mut network = cluster(3, 0, 4, 15);

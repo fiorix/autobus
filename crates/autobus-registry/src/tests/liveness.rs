@@ -405,6 +405,11 @@ fn a_node_has_caught_up_when_it_says_so_itself() {
     post.liveness.heartbeat(post.now, &health);
     assert!(caught_up(&post, after(9), after(10)));
 
+    // However long this voter stood still, that says nothing of the others.
+    post.now = post.now + Duration::from_secs(60);
+    post.second();
+    assert!(caught_up(&post, applied, after(0)));
+
     // One that is silent may be gone.
     post.dead.insert(4, BOTH);
     for _ in 0..4 {
@@ -684,11 +689,12 @@ fn a_voter_that_stood_still_blames_nobody_for_it() {
 
 #[test]
 fn what_was_missed_before_a_cut_counts_only_if_that_was_short() {
-    for (interval, timeout) in [(1, 3), (1, 5)] {
-        for missed in 0..timeout {
-            for cut in 1..=2 * timeout {
+    for timeout in [3_000_u64, 3_500, 5_000] {
+        let spans = timeout.div_ceil(1_000);
+        for missed in 0..spans {
+            for cut in 1..=2 * spans {
                 let mut post = Post::new(3, 4);
-                post.set(1_000 * interval, 1_000 * timeout);
+                post.set(1_000, timeout);
                 post.quiet_seconds(10);
                 post.dead = [(4, BOTH)].into();
                 post.quiet_seconds(missed);
@@ -696,10 +702,10 @@ fn what_was_missed_before_a_cut_counts_only_if_that_was_short() {
                 post.quiet_seconds(cut);
                 // The second voter comes back at once, and node 4 does not.
                 post.connected = true;
-                let left = if cut >= timeout {
-                    timeout
+                let left = if cut >= spans {
+                    spans
                 } else {
-                    timeout - missed - 1
+                    spans - missed - 1
                 };
                 post.quiet_seconds(left);
                 let command = post.suspect(4, 1, BOTH);

@@ -164,15 +164,10 @@ impl Liveness {
             return;
         }
         self.observed = Some((me, view.applied));
-        let had_company = self.has_company;
         let settings = &view.cluster.settings;
         self.interval = Duration::from_millis(settings.liveness_interval_ms);
         self.timeout = Duration::from_millis(settings.node_timeout_ms);
         self.has_company = me.is_some() && view.nodes.len() > 1;
-        if !had_company {
-            // Nothing was due until now.
-            self.round_from = self.round_from.max(self.unbound_clock(now));
-        }
         let now = self.clock(now);
         let mut known = std::mem::take(&mut self.watched);
         let all = view.nodes.keys().copied();
@@ -199,16 +194,8 @@ impl Liveness {
 
     /// What the clock of this shows at `now`.
     fn clock(&self, now: MonoTime) -> MonoTime {
-        let at = self.unbound_clock(now);
-        if self.has_company {
-            at.min(self.round_from)
-        } else {
-            at
-        }
-    }
-
-    fn unbound_clock(&self, now: MonoTime) -> MonoTime {
-        MonoTime::ZERO + now.saturating_since(MonoTime::ZERO + self.stopped)
+        let at = MonoTime::ZERO + now.saturating_since(MonoTime::ZERO + self.stopped);
+        at.min(self.round_from)
     }
 
     /// Begins the next round of heartbeats and probes, if one is due.
