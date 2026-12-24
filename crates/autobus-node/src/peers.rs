@@ -10,7 +10,7 @@
 //! the newcomer and so runs beside the loop, never in it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use autobus_core::id::{ClusterId, NodeId, NodeKey};
@@ -275,13 +275,12 @@ fn differs(known: &autobus_core::registry::NodeView, request: &JoinRequest) -> O
     })
 }
 
-// Keeps which links are up, and says every one that comes up or goes
-// down where that was asked for. Those lines are a convenience and may
-// be dropped when nobody reads them fast enough. What matters of the
-// links is said from their state, by [`LinkLog`].
+// Says every link that comes up or goes down, where that was asked for.
+// These lines are a convenience and may be dropped when nobody reads
+// them fast enough. What matters of the links is said from their state,
+// by [`LinkLog`].
 struct Voice {
     said: Said,
-    announced: Announced,
 }
 
 /// Where the node says what happens to its links, and how much of it.
@@ -293,7 +292,6 @@ pub(crate) struct Said {
 
 impl Voice {
     fn link(&self, origin: Origin, up: bool) {
-        self.announced.note(origin, up);
         if self.said.every_link {
             let _ = self.said.notices.try_send(Notice::Link {
                 node: origin.peer.node,
@@ -302,37 +300,6 @@ impl Voice {
                 up,
             });
         }
-    }
-}
-
-/// The links that are up, as the transport announced them. It announces
-/// each link when it comes up and when it goes down and drops neither,
-/// so this is what the node's loop was told of them, or is about to be.
-#[derive(Clone, Default)]
-pub(crate) struct Announced(Arc<Mutex<BTreeSet<(Link, u64)>>>);
-
-impl Announced {
-    fn note(&self, origin: Origin, up: bool) {
-        let link = ((origin.peer.node, origin.class, origin.dialed), origin.link);
-        let mut links = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if up {
-            links.insert(link);
-        } else {
-            links.remove(&link);
-        }
-    }
-
-    // Whether a link of `class` with `node` is up in one direction. Each
-    // is kept under the transport's own name for it: when one takes the
-    // place of another, the end of the old one does not take the new one
-    // away.
-    fn up(&self, node: NodeId, class: LinkClass, dialed: bool) -> bool {
-        let links = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let link = (node, class, dialed);
-        links
-            .range((link, u64::MIN)..=(link, u64::MAX))
-            .next()
-            .is_some()
     }
 }
 
@@ -436,12 +403,18 @@ fn kind_of(error: &HandshakeError) -> String {
 }
 
 /// How every link with every other node of `view` stands now.
+///
+/// Which links are up is read from the transport in one piece, so that
+/// part of the answer is one moment's: a link that went and another that
+/// came cannot both count. What failed is read after, link by link. A
+/// link that came up in between is neither up nor failing here, and is
+/// up at the next look.
 pub(crate) fn links(
     peer: &PeerHandle,
-    announced: &Announced,
     view: &RegistryView,
     me: NodeId,
 ) -> BTreeMap<Link, LinkState> {
+    let up: BTreeSet<Link> = peer.links_up().into_iter().collect();
     let mut links = BTreeMap::new();
     for (node, known) in view.nodes.iter() {
         if *node == me || matches!(known.state, NodeState::Removed) {
@@ -449,7 +422,8 @@ pub(crate) fn links(
         }
         for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
             for dialed in [true, false] {
-                let state = if announced.up(*node, class, dialed) {
+                let link = (*node, class, dialed);
+                let state = if up.contains(&link) {
                     LinkState::Up
                 } else {
                     match peer.last_handshake_error_in(*node, class, dialed) {
@@ -457,7 +431,7 @@ pub(crate) fn links(
                         None => LinkState::Between,
                     }
                 };
-                links.insert((*node, class, dialed), state);
+                links.insert(link, state);
             }
         }
     }
@@ -465,10 +439,9 @@ pub(crate) fn links(
 }
 
 /// Fits the transport to the node: the links for the host loop, and the
-/// queues its events arrive on. Requests to join go to `desk`, what
-/// happens to a link is said as `said` has it, and the links that are up
-/// are kept in `announced`. Must be called inside the runtime that runs
-/// the loop.
+/// queues its events arrive on. Requests to join go to `desk`, and what
+/// happens to a link is said as `said` has it. Must be called inside the
+/// runtime that runs the loop.
 pub(crate) fn fit(
     peer: PeerHandle,
     receivers: PeerReceivers,
@@ -476,7 +449,6 @@ pub(crate) fn fit(
     desk: Desk,
     clock: SystemClock,
     said: Said,
-    announced: Announced,
 ) -> (NodeLinks, LinkEvents) {
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
@@ -486,7 +458,7 @@ pub(crate) fn fit(
         inbox,
         answers: control.clone(),
     };
-    let voice = Arc::new(Voice { said, announced });
+    let voice = Arc::new(Voice { said });
     for (from, to) in [
         (receivers.control, control),
         (receivers.data, data),
@@ -716,33 +688,5 @@ mod tests {
         let said = log.changes(&links);
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said.contains(&Notice::LinkUp(NodeId(3))), "{said:?}");
-    }
-
-    #[test]
-    fn the_links_that_are_up_are_kept_by_their_own_names() {
-        let announced = Announced::default();
-        let origin = |link, dialed| Origin {
-            peer: PeerId {
-                node: NodeId(2),
-                boot: None,
-            },
-            class: Control,
-            dialed,
-            link,
-        };
-        assert!(!announced.up(NodeId(2), Control, true));
-        announced.note(origin(7, true), true);
-        assert!(announced.up(NodeId(2), Control, true));
-        // Neither the other direction, nor another class or node.
-        assert!(!announced.up(NodeId(2), Control, false));
-        assert!(!announced.up(NodeId(2), Data, true));
-        assert!(!announced.up(NodeId(3), Control, true));
-        // A second link takes the place of the first. The end of the
-        // first does not take the second away.
-        announced.note(origin(9, true), true);
-        announced.note(origin(7, true), false);
-        assert!(announced.up(NodeId(2), Control, true));
-        announced.note(origin(9, true), false);
-        assert!(!announced.up(NodeId(2), Control, true));
     }
 }

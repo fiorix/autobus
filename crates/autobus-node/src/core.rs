@@ -1100,13 +1100,30 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // What the registry had still to say of a state that differs is
         // told all the same: it says it once.
         if self.is_over() {
-            while let Some(event) = self.registry.poll() {
-                if let RegistryEvent::DigestDiffers { node, own, theirs } = event {
-                    self.alerts.push(Alert::DigestDiffers { node, own, theirs });
-                }
-            }
+            self.keep_differences();
         }
         std::mem::take(&mut self.alerts)
+    }
+
+    /// The same, for a host that is about to let go of the node. The
+    /// registry is ended first: it may find a difference while the node
+    /// stops, after the last look anybody took, and nobody would hear of
+    /// that one again.
+    pub fn last_alerts(&mut self) -> Vec<Alert> {
+        self.registry.close();
+        self.keep_differences();
+        std::mem::take(&mut self.alerts)
+    }
+
+    // Takes everything the registry has to say and keeps what it says of
+    // states that differ. Only for a node that acts on nothing else any
+    // more.
+    fn keep_differences(&mut self) {
+        while let Some(event) = self.registry.poll() {
+            if let RegistryEvent::DigestDiffers { node, own, theirs } = event {
+                self.alerts.push(Alert::DigestDiffers { node, own, theirs });
+            }
+        }
     }
 
     /// What the registry wants asked of other nodes' addresses since the

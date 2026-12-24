@@ -1245,16 +1245,7 @@ pub async fn run(
         notices: link_notices,
         every_link: options.verbose,
     };
-    let announced = peers::Announced::default();
-    let (links, events) = peers::fit(
-        peer.clone(),
-        receivers,
-        inbox,
-        desk,
-        clock,
-        said,
-        announced.clone(),
-    );
+    let (links, events) = peers::fit(peer.clone(), receivers, inbox, desk, clock, said);
     let host = host.with_links(Box::new(links), events);
     let edge = ServerConfig {
         peer: Some(acceptor),
@@ -1305,7 +1296,7 @@ pub async fn run(
             () = &mut shutdown => break Ended::Asked,
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
-            _ = look.tick() => told.look(&handle, &peer, &announced, node.node_id, &notify),
+            _ = look.tick() => told.look(&handle, &peer, node.node_id, &notify),
             Some(notice) = link_noticed.recv() => notify(notice),
         }
     };
@@ -1384,19 +1375,32 @@ pub async fn run(
     };
     let status = core.status();
     // The store and the registry close before the locks are released.
+    // The registry is ended first, and what it found while the node was
+    // stopping is the last thing the node tells.
     let close = move || {
+        let mut core = core;
+        let alerts = core.last_alerts();
         drop(core);
         drop(lock);
+        alerts
     };
-    if status == Status::Stopped {
-        close();
-    } else if !closed_within(TEARDOWN_WAIT, close).await {
-        // The locks stay with the teardown that is still running. They
-        // go when it ends or when the process does, never before the
-        // store is through.
-        return Err(Error::new(format!(
-            "the node ended as {status:?} and its store did not close"
-        )));
+    let alerts = if status == Status::Stopped {
+        close()
+    } else {
+        match closed_within(TEARDOWN_WAIT, close).await {
+            Some(alerts) => alerts,
+            // The locks stay with the teardown that is still running.
+            // They go when it ends or when the process does, never
+            // before the store is through.
+            None => {
+                return Err(Error::new(format!(
+                    "the node ended as {status:?} and its store did not close"
+                )));
+            }
+        }
+    };
+    for alert in alerts {
+        notify(Notice::StateDiffers(alert));
     }
     match (status, edge_failure) {
         (Status::Stopped, None) => Ok(()),
@@ -1414,13 +1418,17 @@ pub async fn run(
 // Closing a store joins its workers, and a device that stopped answering
 // can keep one for ever. A node that already failed does not hang on
 // that as well. A close that is still running keeps whatever it owns.
-async fn closed_within(wait: Duration, close: impl FnOnce() + Send + 'static) -> bool {
+// What the close returns is given back, or `None` when it did not end in
+// time.
+async fn closed_within<T: Send + 'static>(
+    wait: Duration,
+    close: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (done, finished) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        close();
-        let _ = done.send(());
+        let _ = done.send(close());
     });
-    matches!(tokio::time::timeout(wait, finished).await, Ok(Ok(())))
+    tokio::time::timeout(wait, finished).await.ok()?.ok()
 }
 
 // Which clients were let go. Clients are admitted under a gain of
@@ -1459,19 +1467,19 @@ struct ReadyLog {
 }
 
 impl ReadyLog {
-    // What there is to say, in order: `true` for ready. A gain that
-    // nobody saw is said with its end, so that the log has every time
-    // clients were admitted, however short.
+    // What there is to say, in order: `true` for ready. Each gain since
+    // the last look is said, with the loss that came before it, so that
+    // the log has every time clients were admitted, however short.
     fn changes(&mut self, found: Readiness) -> Vec<bool> {
         let mut say = Vec::new();
-        if found.gains > self.gains {
+        for _ in self.gains..found.gains {
             if self.ready {
                 say.push(false);
             }
             say.push(true);
             self.ready = true;
-            self.gains = found.gains;
         }
+        self.gains = self.gains.max(found.gains);
         if self.ready && found.left.is_none() {
             say.push(false);
             self.ready = false;
@@ -1488,20 +1496,13 @@ struct Told {
 }
 
 impl Told {
-    fn look(
-        &mut self,
-        handle: &Handle,
-        peer: &PeerHandle,
-        announced: &peers::Announced,
-        me: u64,
-        notify: &impl Fn(Notice),
-    ) {
+    fn look(&mut self, handle: &Handle, peer: &PeerHandle, me: u64, notify: &impl Fn(Notice)) {
         self.alerts(handle, notify);
         for ready in self.ready.changes(handle.readiness()) {
             notify(Notice::Ready(ready));
         }
         if let Some(view) = handle.view() {
-            let links = peers::links(peer, announced, &view, NodeId(me));
+            let links = peers::links(peer, &view, NodeId(me));
             for notice in self.links.changes(&links) {
                 notify(notice);
             }
@@ -1657,6 +1658,9 @@ mod tests {
         assert_eq!(log.changes(ready(4)), [false, true]);
         // Lost, gained and lost again.
         assert_eq!(log.changes(unready(5)), [false, true, false]);
+        // Two gains came and went between two looks: both are said.
+        assert_eq!(log.changes(unready(7)), [true, false, true, false]);
+        assert_eq!(log.changes(ready(9)), [true, false, true]);
     }
 
     // A cluster whose nodes 1 to 3 are up, with `voters`, and a change
@@ -1745,7 +1749,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_that_ends_is_waited_for() {
-        assert!(closed_within(TEARDOWN_WAIT, || {}).await);
+        assert_eq!(closed_within(TEARDOWN_WAIT, || 7).await, Some(7));
     }
 
     // Time is virtual here, so the wait runs out without a real second
@@ -1757,7 +1761,7 @@ mod tests {
         let stuck = move || {
             let _ = held.recv();
         };
-        assert!(!closed_within(TEARDOWN_WAIT, stuck).await);
+        assert_eq!(closed_within(TEARDOWN_WAIT, stuck).await, None);
         drop(release);
     }
 

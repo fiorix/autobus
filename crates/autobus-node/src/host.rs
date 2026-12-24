@@ -98,6 +98,18 @@ struct Shared {
     alerts: Mutex<Vec<Alert>>,
 }
 
+// Whether clients may have been admitted anew when the time until which
+// they are admitted went from `old` to `new`. The edge reads that time
+// without waiting for the loop, so of the moment it changed only this is
+// known: it lies between two readings of the clock, `earliest` and
+// `latest`. If the time was moved on, the old one may have run out by
+// then, and the new one may still have held, that is a gain. It errs to
+// one side on purpose. A gain that was none lets clients go that could
+// have stayed. A gain that is missed keeps clients that have to go.
+fn gained(old: u64, new: u64, earliest: u64, latest: u64) -> bool {
+    new > old && old <= latest && new > earliest
+}
+
 /// Whether a node admits clients, as one look finds it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Readiness {
@@ -810,13 +822,10 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .gains
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let earliest = self.clock.now().as_nanos();
             let before = self.shared.ready_until.swap(until, Ordering::AcqRel);
-            // The clock is read once the new time is in place. Read
-            // before, a time that ran out between the reading and the
-            // writing would be taken for one that still held, and its
-            // clients would stay.
-            let now = self.clock.now().as_nanos();
-            if before <= now && until > now {
+            let latest = self.clock.now().as_nanos();
+            if gained(before, until, earliest, latest) {
                 *gains += 1;
             }
         }
@@ -843,5 +852,35 @@ async fn next_event(queue: &mut Option<mpsc::Receiver<LinkEvent>>) -> Option<Lin
     match queue {
         Some(queue) => queue.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gained;
+
+    #[test]
+    fn a_change_of_the_time_counts_as_a_gain_whenever_it_may_have_been_one() {
+        // Not ready before, ready for a while to come.
+        assert!(gained(0, 500, 100, 101));
+        // The time is moved on while it still holds: the same gain.
+        assert!(!gained(300, 500, 100, 101));
+        // Readiness is taken away, or was never there.
+        assert!(!gained(300, 0, 100, 101));
+        assert!(!gained(0, 0, 100, 101));
+        // The old time had run out before it was moved on.
+        assert!(gained(90, 500, 100, 101));
+        // The loop stood still between its two looks at the clock. The
+        // old time ran out meanwhile: the edge may have seen that before
+        // the new time was there.
+        assert!(gained(105, 500, 100, 110));
+        // A late proof with little time left, and the loop stood still
+        // past its end. The edge may have admitted a client in between.
+        assert!(gained(0, 130, 100, 140));
+        // A proof that had run out before it was written admits nobody.
+        assert!(!gained(0, 130, 140, 141));
+        // A time that is written again as it was begins nothing, also
+        // when it runs out while the loop stands still.
+        assert!(!gained(105, 105, 100, 110));
     }
 }

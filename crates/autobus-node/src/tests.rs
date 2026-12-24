@@ -95,6 +95,8 @@ struct Durable {
     // The registry says that another node's state differs from this
     // one's, and goes on.
     differs: Option<(NodeId, Digest, Digest)>,
+    // The same, found only while the handle is being ended.
+    differs_at_close: Option<(NodeId, Digest, Digest)>,
     // Proposals of somebody else, which the handle only sees applied.
     foreign: VecDeque<Vec<Command>>,
     // How many barriers were asked for.
@@ -262,6 +264,13 @@ impl RegistryClient for Handle {
             }
         }
         self.events.pop_front()
+    }
+
+    fn close(&mut self) {
+        let mut durable = self.durable.borrow_mut();
+        if let Some(late) = durable.differs_at_close.take() {
+            durable.differs = Some(late);
+        }
     }
 }
 
@@ -740,6 +749,33 @@ fn a_difference_the_registry_had_still_to_say_is_told_after_the_node_is_over() {
     };
     assert_eq!(machine.core().take_alerts(), [expected]);
     assert!(machine.core().take_alerts().is_empty());
+}
+
+#[test]
+fn a_difference_the_registry_finds_while_it_is_ended_is_the_last_thing_told() {
+    let mut machine = Machine::init();
+    let digest = |sha256| Digest {
+        generation: GENERATION,
+        through: Slot(7),
+        schema: SCHEMA_VERSION,
+        sha256,
+    };
+    let (own, theirs) = (digest([1; 32]), digest([2; 32]));
+    machine.core().stop();
+    machine.poll();
+    assert_eq!(machine.core().status(), Status::Stopped);
+    assert!(machine.core().take_alerts().is_empty());
+    // What works behind the handle goes on until it is ended, and finds
+    // a difference after the last look anybody took.
+    machine.durable.borrow_mut().differs_at_close = Some((NodeId(2), own, theirs));
+    assert!(machine.core().take_alerts().is_empty());
+    let expected = Alert::DigestDiffers {
+        node: NodeId(2),
+        own,
+        theirs,
+    };
+    assert_eq!(machine.core().last_alerts(), [expected]);
+    assert!(machine.core().last_alerts().is_empty());
 }
 
 #[test]
