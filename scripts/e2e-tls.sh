@@ -7,13 +7,14 @@
 # epoch, and clients publish and read through any. Whoever does not trust
 # the CA gets nowhere: a client, a join, and a node that runs without it.
 #
-# nginx plays the proxies and openssl the CA. Where either is missing the
-# script says so and checks nothing. The data directories must be on a
+# nginx plays the proxies and openssl the CA, and curl asks a node whether
+# it is ready. Where one of them is missing the script says so and checks
+# nothing. The data directories must be on a
 # filesystem the store accepts, so they are created under target/.
 set -eu
 
 cd "$(dirname "$0")/.."
-for tool in nginx openssl; do
+for tool in nginx openssl curl; do
     command -v "$tool" > /dev/null || {
         echo "e2e: skipped, nothing was checked: $tool is not installed"
         exit 0
@@ -232,6 +233,9 @@ join --ca "$DIR/ca.pem" || fail "join of node 2: $(cat "$DIR/join.log")"
 echo "== a node that does not trust the CA links with nobody, and says so"
 start 2
 says 2 "link to node 1: .*certificate"
+# It listens, and it admits no client: it never got far enough to boot.
+expect "$(curl -s -o /dev/null -w '%{http_code}' "http://$(plain 2)/_autobus/ready" || true)" 503 \
+    "readiness of a node that links with nobody"
 stop 2
 
 echo "== with the CA the three link, and serve through any proxy"

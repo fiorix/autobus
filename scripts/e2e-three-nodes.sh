@@ -117,6 +117,13 @@ stop() {
     [ "$code" = "$3" ] || fail "node $1 ended with $code after SIG$2, expected $3: $(cat "$DIR/run$1.old")"
 }
 
+# Column $3 of the row of node $2 in the list of nodes as node $1 shows
+# it: 4 is whether it is up, 9 its boot.
+row() {
+    "$BIN" --server "$(url "$1")" node list 2> /dev/null \
+        | awk -F '\t' -v node="$2" -v column="$3" 'NR > 1 && $1 == node { print $column }'
+}
+
 # Waits until the registry, as node $1 shows it, lists $2 nodes that are
 # up.
 nodes_up() {
@@ -170,11 +177,17 @@ echo "== two nodes join with a token for two"
 pid=$!
 PIDS="$PIDS $pid"
 echo "$pid" > "$DIR/pid2"
+served=""
 for _ in $(seq 1 300); do
-    grep -q "listening on" "$DIR/run2.log" && break
+    if grep -q "listening on" "$DIR/run2.log" \
+        && "$BIN" --server "$(url 2)" info > /dev/null 2>&1; then
+        served=yes
+        break
+    fi
     kill -0 "$pid" 2>/dev/null || fail "the join of node 2 ended"
     sleep 0.1
 done
+[ -n "$served" ] || fail "node 2 joined and does not serve"
 grep -q "joined cluster" "$DIR/run2.log" || fail "node 2 did not say that it joined"
 nodes_up 1 2
 # A node that does not answer at the address it advertises is not
@@ -190,6 +203,7 @@ grep -q "did not reach this node" "$DIR/join4.log" \
 # thing a join writes, so without it the directory is an unfinished join.
 join 3 2 || fail "join of node 3: $(cat "$DIR/join3.log")"
 FIRST=$(sed -n 's/.*"node_id": *\([0-9]*\).*/\1/p' "$DIR/n3/node.json")
+[ -n "$FIRST" ] || fail "the node file of node 3 names no node"
 rm "$DIR/n3/node.json"
 # The key says which cluster the directory was being joined to, and was
 # published whole under its final name.
@@ -289,11 +303,20 @@ echo "== a node that falls silent is counted down, and up again when it answers"
 # The process stands still: it holds its connections and says nothing.
 # The voters stop hearing it, and when the node timeout has passed the
 # registry has it down, without anybody having said so.
+BOOT=$(row 1 3 9)
+[ -n "$BOOT" ] || fail "node 1 lists no boot for node 3"
 kill -STOP "$(cat "$DIR/pid3")"
-nodes_up 1 2
+# Within twice the node timeout, and it is the third that is down.
+for _ in $(seq 1 100); do
+    [ "$(row 1 3 4)" = no ] && break
+    sleep 0.1
+done
+expect "$(row 1 3 4)" no "node 3 as the registry has it while it stands still"
+expect "$(row 1 1 4)$(row 1 2 4)" yesyes "the two that answer, meanwhile"
 # It goes on under the same boot, and is up again once it is heard.
 kill -CONT "$(cat "$DIR/pid3")"
 nodes_up 1 3
+expect "$(row 1 3 9)" "$BOOT" "the boot of node 3 after it went on"
 shards_open 1
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 

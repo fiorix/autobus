@@ -1,8 +1,8 @@
 #!/bin/sh
 # End-to-end check of one node with the real binary: init, run, publish and
 # read, a graceful restart that loses nothing, an unclean restart that
-# ends in an explicit loss gap, and a cluster created and run in one
-# step.
+# ends in an explicit loss gap, a cluster created and run in one step, and
+# one whose first node has a single role.
 #
 # The data directory must be on a filesystem the store accepts, so it is
 # created under target/ and not under /tmp.
@@ -82,7 +82,10 @@ echo "== init"
     --shards 4 --replication 1 2> "$DIR/init.log" || fail "init: $(cat "$DIR/init.log")"
 expect "$(stat -c %a "$DIR/admin.nk")" 600 "admin key mode"
 "$BIN" init --data "$DIR/data" --advertise "ws://127.0.0.1:$PORT" \
-    --admin-key-out "$DIR/admin2.nk" 2> /dev/null && fail "init accepted a used data directory"
+    --admin-key-out "$DIR/admin2.nk" 2> "$DIR/init.log" && fail "init accepted a used data directory"
+grep -q "cannot provision over" "$DIR/init.log" \
+    || fail "the second init was refused for another reason: $(cat "$DIR/init.log")"
+[ ! -e "$DIR/admin2.nk" ] || fail "the refused init wrote an admin key"
 
 export AUTOBUS_SERVER="ws://127.0.0.1:$PORT"
 export AUTOBUS_KEY="$DIR/admin.nk"
@@ -145,5 +148,23 @@ echo "$OUT" | grep -qx "max_dedup_window_ms: 600000" || fail "the largest window
 OUT=$(client pub orders once)
 OUT=$(client read orders)
 expect "$(joined "$OUT")" "once " "read from the node that init ran"
+stop TERM 0
+
+echo "== a node with one role"
+# The roles a cluster is created with are the first node's, not the
+# default: one that only stores is listed so, and still answers.
+export AUTOBUS_KEY="$DIR/two.nk"
+"$BIN" init --data "$DIR/two" --advertise "ws://127.0.0.1:$PORT" \
+    --admin-key-out "$DIR/two.nk" --listen "127.0.0.1:$PORT" --shards 2 --replication 1 \
+    --roles storage --run > "$DIR/run.log" 2>&1 &
+NODE=$!
+ROLES=""
+for _ in $(seq 1 100); do
+    ROLES=$("$BIN" node list 2> /dev/null | awk -F '\t' 'NR > 1 && $1 == 1 { print $6 }')
+    [ -n "$ROLES" ] && break
+    kill -0 "$NODE" 2>/dev/null || fail "the node exited: $(cat "$DIR/run.log")"
+    sleep 0.1
+done
+expect "$ROLES" storage "the roles of a node created with one"
 stop TERM 0
 echo "e2e: ok"
