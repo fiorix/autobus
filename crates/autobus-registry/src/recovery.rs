@@ -646,7 +646,7 @@ impl EpochState {
             end: found.end,
             losses: found.losses,
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         self.recovered == Some(abandonment.slot)
             && decision.is_ok_and(|decision| self.decision == Some(decision))
@@ -816,7 +816,7 @@ impl EpochState {
         gone: &BTreeSet<NodeId>,
     ) -> Vec<OffsetRange> {
         let mut sources = Vec::new();
-        let mut retained_bytes = 0;
+        let mut retained_bytes = (found.end == Offset::ZERO).then_some(0);
         for member in &self.members {
             let node = member.replica.node;
             let Some(tail) = member.tail.as_ref().filter(|_| !gone.contains(&node)) else {
@@ -826,7 +826,7 @@ impl EpochState {
             let held = prefix.into_iter().chain(tail.beyond.iter().copied());
             sources.extend(held.map(|range| Copies { node, range }));
             if tail.tail == found.end {
-                retained_bytes = retained_bytes.max(tail.retained_bytes);
+                retained_bytes = retained_bytes.max(Some(tail.retained_bytes));
             }
         }
         let stretches = retained(Offset::ZERO, found.end, &found.losses);
@@ -851,12 +851,29 @@ impl EpochState {
     }
 
     /// The copies of the retained records through `through` that members
-    /// verified when they answered the seal.
+    /// are on record with: what each verified when it answered the seal, or
+    /// what it had proved durable before if it never answered. A copy can
+    /// be gone by now. Whoever wants it finds out and asks the next one.
+    /// Whom an operator gave up to fix the end is left out, like its
+    /// report.
     fn history_copies(&self, through: Offset) -> Vec<Copies> {
-        self.decision
-            .as_ref()
-            .map(|d| clip(&d.sources, &retained(Offset::ZERO, through, &d.losses)))
-            .unwrap_or_default()
+        let Some(decision) = &self.decision else {
+            return Vec::new();
+        };
+        let ended = self.forced.iter().filter(|f| f.range.is_none());
+        let gone: BTreeSet<NodeId> = ended.flat_map(|f| &f.gone).map(|g| g.node).collect();
+        let silent = self
+            .members
+            .iter()
+            .filter(|m| m.tail.is_none() && !gone.contains(&m.replica.node));
+        let proven = silent.filter_map(|member| {
+            let node = member.replica.node;
+            let range = OffsetRange::after(Offset::ZERO, member.durable)?;
+            Some(Copies { node, range })
+        });
+        let known = decision.sources.iter().cloned().chain(proven).collect();
+        let stretches = retained(Offset::ZERO, through, &decision.losses);
+        clip(&normalize(known), &stretches)
     }
 
     /// Adds `range` to the losses of a decided epoch.

@@ -1,5 +1,7 @@
 //! From closing to recovered: decisions, repair floors, loss and holds.
 
+use std::collections::BTreeSet;
+
 use autobus_core::id::{EpochKey, NodeId, Offset, Slot};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{
@@ -207,16 +209,42 @@ fn repair_starts_at_the_lowest_proven_offset_and_uses_the_original_r() {
                 all_recovered: true
             })
         );
-        // History before the repair range comes from the seal reports.
-        let mut expected = vec![at(a, 1, 100), at(spare, 51, 100)];
-        if silent {
-            expected.push(at(b, 51, 100));
-        } else {
-            expected.extend([at(b, 1, 100), at(c, 1, 50)]);
-        }
+        // History before the repair range is where the members said so when
+        // they answered, or proved it before if they never did.
+        let mut expected = vec![at(a, 1, 100), at(b, 1, 100), at(c, 1, 50)];
+        expected.push(at(spare, 51, 100));
         expected.sort_by_key(|location| location.node);
         assert_eq!(s.epoch(key).locations, expected);
     }
+}
+
+#[test]
+fn a_member_is_listed_with_what_it_reported_and_not_with_what_it_once_proved() {
+    let mut s = closing(100);
+    let [a, b, c] = s.members;
+    let (key, spare) = (s.key, s.spare);
+    // B has lost most of what it had synced. C never says a word, and had
+    // synced less than all three have in common otherwise.
+    let command = Command::Decided {
+        key,
+        answers: s.answers(key, &[(a, tail(true, 100, 100)), (b, tail(false, 10, 0))]),
+        commits: Vec::new(),
+        durable: vec![s.durable(key, b, 80), s.durable(key, c, 60)],
+    };
+    let Ok(Applied::Decided { repair, .. }) = s.run(command) else {
+        panic!("decided");
+    };
+    assert_eq!(repair, [range(61, 100)]);
+    let whole = [range(61, 100)];
+    let command = s.recovered(key, &[(a, &whole), (spare, &whole), (c, &whole)]);
+    s.run(command).expect("recovered");
+    let mut expected = vec![at(a, 1, 100), at(b, 1, 10), at(c, 1, 100)];
+    expected.push(at(spare, 61, 100));
+    expected.sort_by_key(|location| location.node);
+    assert_eq!(s.epoch(key).locations, expected);
+    // So whoever declares that history lost has to give up C as well.
+    let gone = s.epoch(key).may_hold(range(20, 30));
+    assert_eq!(gone, BTreeSet::from([a, c].map(NodeId)));
 }
 
 #[test]
@@ -330,12 +358,12 @@ fn evidence_from_before_the_decision_outlives_its_member() {
 }
 
 #[test]
-fn all_dirty_keeps_the_longest_prefix_and_waits_for_the_sequencer() {
+fn all_dirty_keeps_what_any_of_them_has_and_waits_for_the_sequencer() {
     let mut s = closing(120);
     let [a, b, c] = s.members;
     let key = s.key;
     let mut longest = tail(false, 90, 100);
-    // Evidence above the end is recorded and does not move it.
+    // Nobody has 93 and 94. What lies beyond is kept all the same.
     longest.beyond = vec![range(95, 99)];
     longest.unavailable = vec![range(91, 94)];
     let mut holed = tail(false, 40, 0);
@@ -350,20 +378,29 @@ fn all_dirty_keeps_the_longest_prefix_and_waits_for_the_sequencer() {
     else {
         panic!("decided");
     };
-    assert_eq!((end, repair), (offset(90), vec![range(1, 90)]));
-    assert_eq!(losses, [unknown_tail(91)]);
+    let kept = [range(1, 92), range(95, 99)];
+    assert_eq!((end, &repair[..]), (offset(99), &kept[..]));
+    let hole = LossRange::bounded(range(93, 94));
+    assert_eq!(losses, [hole, unknown_tail(100)]);
     let epoch = s.epoch(key);
-    // The sequencer committed more than survives. The gap says so.
-    assert_eq!(epoch.committed_prefix, offset(90));
+    // The sequencer committed more than survives. The gaps say so.
+    assert_eq!(epoch.committed_prefix, offset(99));
     let decision = epoch.decision.expect("decided");
     assert_eq!(
         decision.sources,
-        [at(a, 1, 90), at(b, 1, 40), at(b, 60, 90)]
+        [at(a, 1, 90), at(a, 95, 99), at(b, 1, 40), at(b, 60, 92)]
     );
-    assert_eq!(decision.retained_bytes, 9_000);
 
-    let whole = [range(1, 90)];
-    let receipts: [(u64, &[_]); 3] = [(a, &whole), (b, &whole), (c, &whole)];
+    // Both sides of the hole need their copies, and the hole needs none.
+    let receipts: [(u64, &[_]); 3] = [(a, &kept), (b, &kept), (c, &kept[..1])];
+    let command = s.recovered(key, &receipts);
+    let short = Err(Rejected::InsufficientCopies {
+        range: range(95, 99),
+        have: 2,
+        need: 3,
+    });
+    assert_eq!(s.run(command), short);
+    let receipts: [(u64, &[_]); 3] = [(a, &kept), (b, &kept), (c, &kept)];
     let command = s.recovered(key, &receipts);
     assert_eq!(s.run(command.clone()), Err(Rejected::StopRequired));
     let stop = s.stop(key, 130);
@@ -1454,10 +1491,76 @@ fn known_damage_survives_a_delayed_copy_of_an_earlier_report() {
     let command = rig.decided(key, &[]);
     rig.run(command).expect("decided");
     let decision = rig.epoch(key).decision.expect("decided");
-    assert_eq!(decision.end, offset(30));
-    assert_eq!(decision.losses, [unknown_tail(31)]);
-    assert_eq!(decision.sources, [at(1, 1, 30)]);
-    assert_eq!(decision.retained_bytes, 3_000);
+    assert_eq!(decision.end, offset(60));
+    let hole = LossRange::bounded(range(31, 50));
+    assert_eq!(decision.losses, [hole, unknown_tail(61)]);
+    assert_eq!(decision.sources, [at(1, 1, 30), at(1, 51, 60)]);
+}
+
+#[test]
+fn an_end_that_no_member_reaches_unbroken_has_no_size_of_its_own() {
+    // The second epoch of a chain ends on copies that are put together.
+    // The report of a member covers what it has up to its first hole, so
+    // nobody has said how large the whole is.
+    for admitted in [None, Some(640)] {
+        let mut s = closing(0);
+        let second = s.current();
+        let epoch = s.epoch(second);
+        s.tick(30_000).expect("tick");
+        if let Some(unreleased_bytes) = admitted {
+            let command = Command::Reseat {
+                key: second,
+                sequencer: epoch.sequencer,
+                timed_out: Vec::new(),
+                committed: Offset::ZERO,
+                durable: Vec::new(),
+                unreleased_bytes,
+            };
+            s.apply(Some(epoch.sequencer), command).expect("reseat");
+        } else {
+            s.boot(epoch.sequencer.node.0);
+        }
+        let used = |s: &Shard| s.shard().write_cap.expect("unresolved").used_bytes;
+        assert_eq!(used(&s), admitted);
+        let mut holed = tail(false, 2, 0);
+        holed.beyond = vec![range(4, 5)];
+        let nodes = epoch.replicas.iter().map(|member| member.node.0);
+        let tails = [holed, tail(false, 3, 0), tail(false, 0, 0)];
+        let tails: Vec<_> = nodes.zip(tails).collect();
+        let command = s.decided(second, &tails);
+        s.run(command).expect("decided");
+        let decision = s.epoch(second).decision.expect("decided");
+        assert_eq!(decision.end, offset(5));
+        // What the sequencer admitted is as much as it can be. Without
+        // that nothing says how much of the budget is left.
+        assert_eq!(used(&s), admitted);
+    }
+}
+
+#[test]
+fn a_member_that_was_given_up_is_not_listed_with_what_it_once_proved() {
+    let mut s = closing(100);
+    let [a, b, c] = s.members;
+    let (key, spare) = (s.key, s.spare);
+    let durable = vec![s.durable(key, b, 80), s.durable(key, c, 60)];
+    s.run(Command::AdvanceProven {
+        key,
+        commits: Vec::new(),
+        durable,
+    })
+    .expect("advanced");
+    let answers = s.answers(key, &[(a, tail(false, 100, 100)), (b, tail(false, 90, 0))]);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    let command = force(&s, None, &[c], 1);
+    s.run(command).expect("forced");
+    let stop = s.stop(key, 100);
+    s.run(stop).expect("stopped");
+    let rest = [range(61, 100)];
+    let command = s.recovered(key, &[(a, &rest), (b, &rest), (spare, &rest)]);
+    s.run(command).expect("recovered");
+    let mut expected = vec![at(a, 1, 100), at(b, 1, 100), at(spare, 61, 100)];
+    expected.sort_by_key(|location| location.node);
+    assert_eq!(s.epoch(key).locations, expected);
 }
 
 #[test]

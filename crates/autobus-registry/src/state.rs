@@ -503,7 +503,7 @@ impl EpochState {
     pub fn used_bytes(&self) -> Option<u64> {
         self.decision
             .as_ref()
-            .map(|d| d.retained_bytes)
+            .and_then(|d| d.retained_bytes)
             .or(self.reported_bytes)
     }
 }
@@ -549,7 +549,10 @@ pub(crate) struct DecisionState {
     pub losses: Vec<LossRange>,
     /// Ascending by node, then range.
     pub sources: Vec<Copies>,
-    pub retained_bytes: u64,
+    /// The size a member reported whose copy has no hole up to the end.
+    /// `None` if there is no such member: what a report says of its size
+    /// ends at the first hole.
+    pub retained_bytes: Option<u64>,
 }
 
 codec_struct!(DecisionState {

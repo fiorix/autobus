@@ -2029,16 +2029,16 @@ fn an_epoch_is_closed_though_no_node_leads() {
     assert_eq!(cluster.proposed().len(), before, "{:?}", cluster.proposed());
     // Then the nodes that stayed step in, one after the other as the
     // registry's time passes without a transition. The ends of all four
-    // epochs are fixed from what the two of them hold, and the epochs
-    // that hold nothing are closed. The one with records needs its third
-    // holder, and waits for it.
+    // epochs are fixed from what the two of them hold, and all four are
+    // closed. The one with records does not wait for its third holder:
+    // its sequencer had heard that everybody synced them, and says so.
     for _ in 0..12 {
         cluster.pass(5_000);
     }
     assert_eq!(since(&cluster, "Decided"), 4, "{:?}", cluster.proposed());
-    assert_eq!(since(&cluster, "Recovered"), 3, "{:?}", cluster.proposed());
-    // The member returns. The last epoch is closed, the shard is given a
-    // new one, and nothing that was acknowledged is missing on any node.
+    assert_eq!(since(&cluster, "Recovered"), 4, "{:?}", cluster.proposed());
+    // The member returns. The shard is given a new epoch, and nothing that
+    // was acknowledged is missing on any node.
     cluster.start(member);
     for _ in 0..12 {
         cluster.pass(5_000);
