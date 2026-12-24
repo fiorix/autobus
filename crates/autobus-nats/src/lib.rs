@@ -16,18 +16,20 @@ pub mod retry;
 pub mod server;
 
 pub use admin::{
-    AdminBuildError, ClusterInfoResponse, ClusterSettingsInfo, DecisionInfo, EpochInfo, IdHoldInfo,
-    KeyInfo, KeyListRequest, KeyListResponse, LocationInfo, LossRangeInfo,
-    MAX_OPERATOR_REASON_BYTES, MemberDurableInfo, NodeInfo, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, NodePromoteResponse, OffsetRangeInfo, ParsedNodePromote,
-    ParsedShardConfirmStop, ParsedTokenCreate, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
-    SuspicionInfo, TokenCreateRequest, TokenCreateResponse, TokenInfo, TokenListRequest,
-    TokenListResponse, VoterChangeInfo, WriteCapInfo, build_cluster_info, build_key_list,
-    build_node_list, build_shard_info, build_shard_list, build_token_list, encode_lower_hex,
-    node_state_str, parse_canonical_u32, parse_canonical_u64, parse_empty_json_request,
-    parse_lower_hex, parse_optional_json_request, parse_roles, paths_to_strings,
-    permissions_to_strings, phase_str, roles_to_strings, token_hash,
+    AbandonedInfo, AdminBuildError, ClusterInfoResponse, ClusterSettingsInfo, DecisionInfo,
+    EpochInfo, FenceReceiptInfo, ForcedLossInfo, IdHoldInfo, KeyInfo, KeyListRequest,
+    KeyListResponse, LocationInfo, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, MemberDurableInfo,
+    MemberEvidenceInfo, NodeInfo, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    NodePromoteResponse, OffsetRangeInfo, ParsedNodePromote, ParsedShardAbandonEpoch,
+    ParsedShardConfirmStop, ParsedTokenCreate, RepairReceiptInfo, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse, ShardInfoRequest,
+    ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary, StopEvidenceInfo,
+    SuspicionInfo, TailReportInfo, TokenCreateRequest, TokenCreateResponse, TokenInfo,
+    TokenListRequest, TokenListResponse, VoterChangeInfo, WriteCapInfo, build_cluster_info,
+    build_key_list, build_node_list, build_shard_info, build_shard_list, build_token_list,
+    encode_lower_hex, node_state_str, parse_canonical_u32, parse_canonical_u64,
+    parse_empty_json_request, parse_lower_hex, parse_optional_json_request, parse_roles,
+    paths_to_strings, permissions_to_strings, phase_str, roles_to_strings, token_hash,
 };
 pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
 pub use client::{Client, ClientConfig, ClientError, ClientPublish};

@@ -332,7 +332,7 @@ pub enum HandshakeReject {
     },
     /// Node is absent from the registry even after catch-up.
     UnknownNode,
-    /// Node is blocked or removed.
+    /// Node is blocked or removed, or the presented incarnation is banned.
     NodeNotAllowed,
     /// Peer presented a boot slot older than the registry's current boot.
     StaleBoot {

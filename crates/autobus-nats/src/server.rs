@@ -38,9 +38,10 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
     AdminBuildError, KeyListRequest, NodeListRequest, NodePromoteRequest, NodePromoteResponse,
-    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardInfoRequest, ShardListRequest,
-    TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info, build_key_list,
-    build_node_list, build_shard_info, build_shard_list, build_token_list, parse_canonical_u32,
+    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
+    TokenCreateResponse, TokenListRequest, build_cluster_info, build_key_list, build_node_list,
+    build_shard_info, build_shard_list, build_token_list, parse_canonical_u32,
     parse_empty_json_request, parse_optional_json_request, roles_to_strings,
 };
 use crate::envelope::{
@@ -71,6 +72,7 @@ const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
 const API_SHARD_CONFIRM_STOP: &str = "$AB.API.SHARD.CONFIRM_STOP";
+const API_SHARD_ABANDON_EPOCH: &str = "$AB.API.SHARD.ABANDON_EPOCH";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_TOKEN_LIST: &str = "$AB.API.TOKEN.LIST";
 const API_KEY_LIST: &str = "$AB.API.KEY.LIST";
@@ -1732,9 +1734,10 @@ fn handle_publish_op<B: Backend>(
         }
         let backend = Arc::clone(&rt.shared.backend);
         let max_payload = rt.shared.backend.server_info().max_payload as usize;
+        let is_admin = perms.contains(Permissions::ADMIN);
         rt.inflight.spawn(async move {
             let body = match backend.registry().await {
-                Ok(view) => match build_shard_info(&view, shard_id) {
+                Ok(view) => match build_shard_info(&view, shard_id, is_admin) {
                     Ok(resp) => {
                         let bytes = serde_json::to_vec(&resp)
                             .expect("ShardInfoResponse serialization cannot fail");
@@ -1854,6 +1857,151 @@ fn handle_publish_op<B: Backend>(
                 .to_json_bytes(),
                 Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
                     "sequencer incarnation does not match this epoch's sequencer (or request is invalid)",
+                )
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.SHARD.ABANDON_EPOCH
+    if subject == API_SHARD_ABANDON_EPOCH {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: ShardAbandonEpochRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(format!(
+                    "invalid shard abandon-epoch payload: {err}"
+                ));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let parsed = match req.parse_and_validate() {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let request_id = match parsed.request_id {
+            Some(id) => id,
+            None => {
+                let mut id = [0u8; 16];
+                if let Err(err) = getrandom::fill(&mut id) {
+                    if verbose && !rt.out.send_wire(encode_ok()) {
+                        rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                        return DispatchResult::Fatal;
+                    }
+                    let env =
+                        ErrorEnvelope::internal(format!("failed to generate request_id: {err}"));
+                    return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+                }
+                id
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let cmd = Command::AbandonEpoch {
+            request_id,
+            by: caller,
+            key: parsed.key,
+            sequencer: parsed.sequencer,
+            members: parsed.members,
+            waive_order: true,
+            accept_loss: true,
+            reason: parsed.reason,
+        };
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let body = match backend.admin(caller, cmd).await {
+                Ok(Ok(Applied::AbandonEpoch { banned })) => {
+                    serde_json::to_vec(&ShardAbandonEpochResponse {
+                        shard: parsed.key.shard.0,
+                        generation: parsed.key.generation.to_string(),
+                        epoch: parsed.key.epoch.get(),
+                        sequencer: parsed.sequencer.to_string(),
+                        banned: banned.iter().map(ToString::to_string).collect(),
+                    })
+                    .expect("ShardAbandonEpochResponse serialization cannot fail")
+                }
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for AbandonEpoch: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(Rejected::WrongState {
+                    phase: Phase::Open, ..
+                })) => ErrorEnvelope {
+                    error: ErrorBody {
+                        code: 409,
+                        err_code: ERR_CODE_CONFLICT,
+                        description:
+                            "epoch is still open; only a superseded unfenced epoch can be abandoned"
+                                .to_owned(),
+                        retryable: false,
+                        reason: "wrong_state".to_owned(),
+                        required_bytes: None,
+                    },
+                }
+                .to_json_bytes(),
+                Ok(Err(Rejected::WrongState {
+                    phase: Phase::Closing,
+                    ..
+                })) => ErrorEnvelope {
+                    error: ErrorBody {
+                        code: 409,
+                        err_code: ERR_CODE_CONFLICT,
+                        description:
+                            "epoch already has a member fence on record; use force-end instead of abandon-epoch"
+                                .to_owned(),
+                        retryable: false,
+                        reason: "wrong_state".to_owned(),
+                        required_bytes: None,
+                    },
+                }
+                .to_json_bytes(),
+                Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
+                    "sequencer or member incarnations do not match this epoch (or request is invalid)",
                 )
                 .to_json_bytes(),
                 Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
