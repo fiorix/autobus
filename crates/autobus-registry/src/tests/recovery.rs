@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use autobus_core::id::{EpochKey, NodeId, Offset, Slot};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{
-    Applied, Command, ExpectedState, IdHold, Location, Phase, Rejected, StopEvidence, WriteCap,
+    Applied, Command, EpochView, ExpectedState, IdHold, Location, Phase, Rejected, ReviewedEnd,
+    StopEvidence, TailReport, WriteCap,
 };
 
 use super::*;
@@ -102,7 +103,7 @@ fn seal_clean_ends_at_the_lowest_tail_without_copying() {
     assert_eq!(epoch.recovered, Some(decided_at));
     let decision = epoch.decision.expect("decided");
     assert_eq!((decision.version, decision.end), (0, end));
-    assert_eq!(decision.retained_bytes, 10_000);
+    assert_eq!(decision.retained_bytes, Some(10_000));
     let copies = [at(a, 1, 100), at(b, 1, 100), at(c, 1, 100)];
     assert_eq!(epoch.locations, copies);
     let shard = s.shard();
@@ -1415,26 +1416,31 @@ fn a_delayed_forced_end_never_declares_more_than_was_reviewed() {
     shorter.unavailable = vec![range(31, 100)];
     let answers = s.answers(key, &[(a, shorter)]);
     s.run(Command::Fenced { key, answers }).expect("damaged");
-    let changed = Err(Rejected::ReviewChanged { end: offset(30) });
-    assert_eq!(s.run(delayed.clone()), changed);
+    let now = |end: u64| {
+        Err(Rejected::ReviewChanged {
+            now: ReviewedEnd {
+                end: offset(end),
+                losses: vec![unknown_tail(end + 1)],
+            },
+        })
+    };
+    assert_eq!(s.run(delayed.clone()), now(30));
     assert_eq!(s.epoch(key).phase, Phase::Fenced);
 
     // The answers of the command itself count too.
     let mut answered = force(&s, None, &[b, c], 1);
     let answer = s.answer(key, a, Some(tail(false, 20, 0)));
     set(&mut answered, |f| f.answers.push(answer));
-    let changed = Err(Rejected::ReviewChanged { end: offset(20) });
-    assert_eq!(s.run(answered), changed);
+    assert_eq!(s.run(answered), now(20));
     // So does a loss that differs while the end is the same.
     let good = force(&s, None, &[b, c], 1);
-    let changed = Err(Rejected::ReviewChanged { end: offset(30) });
     for losses in [vec![], vec![LossRange::bounded(range(31, 100))]] {
         let command = edited(good.clone(), |c| {
             set(c, |f| {
                 f.reviewed.as_mut().expect("reviewed").losses = losses
             });
         });
-        assert_eq!(s.run(command), changed);
+        assert_eq!(s.run(command), now(30));
     }
     let unreviewed = edited(good.clone(), |c| set(c, |f| *f.reviewed = None));
     assert_eq!(s.run(unreviewed), Err(Rejected::Invalid));
@@ -1534,6 +1540,7 @@ fn an_end_that_no_member_reaches_unbroken_has_no_size_of_its_own() {
         // What the sequencer admitted is as much as it can be. Without
         // that nothing says how much of the budget is left.
         assert_eq!(used(&s), admitted);
+        assert_eq!(decision.retained_bytes, admitted);
     }
 }
 
@@ -1741,10 +1748,23 @@ fn a_tail_above_the_decided_end_counts_for_nothing() {
         };
         assert_eq!((end, losses), (offset(100), Vec::new()));
 
-        // Neither another report nor a copy brings the record back.
-        let answers = s.answers(key, &[(a, tail(true, 101, 101))]);
-        let command = Command::Fenced { key, answers };
-        assert_eq!(s.run(command), wrong(Phase::Decided, Some(0)));
+        // Neither another report nor a copy brings the record back. It was
+        // never committed, or B would have it.
+        let fixed = s.epoch(key);
+        let report = |s: &Shard, committed| Command::Fenced {
+            key,
+            answers: s.answers(key, &[(a, tail(true, 101, committed))]),
+        };
+        let contradiction = Err(Rejected::Contradiction { node: NodeId(b) });
+        let command = report(&s, 101);
+        assert_eq!(s.run(command), contradiction);
+        let command = report(&s, 95);
+        let phase = Phase::Decided;
+        assert_eq!(s.run(command), Ok(Applied::Fenced { phase }));
+        let epoch = s.epoch(key);
+        assert_eq!(epoch.decision, fixed.decision);
+        assert_eq!(epoch.durable, fixed.durable);
+        assert_eq!(epoch.committed_prefix, fixed.committed_prefix);
         let through = |last| [range(1, last)];
         let command = s.recovered(key, &[(a, &through(101)), (b, &through(100))]);
         assert_eq!(
@@ -1761,6 +1781,127 @@ fn a_tail_above_the_decided_end_counts_for_nothing() {
         // at once.
         assert_eq!(s.shard().id_hold, None);
     }
+}
+
+/// An epoch that ended at 7 on the clean tails of two members, the third
+/// of which was never heard.
+fn ended_at_seven() -> (Shard, EpochView) {
+    let mut s = closing(5);
+    let [a, b, _] = s.members;
+    let key = s.key;
+    let command = s.decided(key, &[(a, tail(true, 7, 5)), (b, tail(true, 7, 5))]);
+    s.run(command).expect("decided");
+    let decided = s.epoch(key);
+    (s, decided)
+}
+
+/// What a member says that has lost the fifth of seven records.
+fn without_the_fifth() -> TailReport {
+    let mut holed = tail(false, 4, 5);
+    holed.beyond = vec![range(6, 7)];
+    holed.unavailable = vec![range(5, 5)];
+    holed
+}
+
+#[test]
+fn a_member_takes_back_what_it_lost_after_the_end_was_fixed() {
+    let (mut s, decided) = ended_at_seven();
+    let [a, b, c] = s.members;
+    let key = s.key;
+    let early = s.answers(key, &[(a, tail(true, 7, 5))]);
+    let fifth = range(5, 5);
+    let both = BTreeSet::from([NodeId(a), NodeId(b)]);
+    assert_eq!(decided.may_hold(fifth), both);
+
+    s.boot(a);
+    let answers = s.answers(key, &[(a, without_the_fifth())]);
+    let phase = Phase::Decided;
+    let said = s.run(Command::Fenced { key, answers });
+    assert_eq!(said, Ok(Applied::Fenced { phase }));
+    // The end, its losses, its sources and its version stay, and so does
+    // what each member once proved.
+    let epoch = s.epoch(key);
+    assert_eq!(epoch.decision, decided.decision);
+    assert_eq!(epoch.durable, decided.durable);
+    assert_eq!(epoch.committed_prefix, decided.committed_prefix);
+    assert_eq!(epoch.last_transition_ms, decided.last_transition_ms);
+    assert_eq!(epoch.may_hold(fifth), BTreeSet::from([NodeId(b)]));
+    assert_eq!(epoch.may_hold(range(4, 5)), both);
+
+    // What the member said before does not come true again.
+    let contradiction = Err(Rejected::Contradiction { node: NodeId(a) });
+    let delayed = Command::Fenced {
+        key,
+        answers: early,
+    };
+    assert_eq!(s.run(delayed), contradiction);
+    // But what was proved before still counts.
+    let proved = Command::AdvanceProven {
+        key,
+        commits: vec![s.commit(key, 7)],
+        durable: vec![s.durable(key, a, 7), s.durable(key, b, 7)],
+    };
+    s.run(proved).expect("as good as before");
+    assert_eq!(s.epoch(key).committed_prefix, offset(7));
+
+    // The other one loses it too. Then nobody has to be given up for it.
+    let command = force(&s, Some(fifth), &[a, c], 1);
+    let missing = vec![NodeId(b)];
+    assert_eq!(
+        s.run(command),
+        Err(Rejected::IncompleteEvidence { missing })
+    );
+    s.boot(b);
+    let answers = s.answers(key, &[(b, without_the_fifth())]);
+    s.run(Command::Fenced { key, answers }).expect("on record");
+    let command = force(&s, Some(fifth), &[], 2);
+    let losses = vec![LossRange::bounded(fifth)];
+    assert_eq!(s.run(command), Ok(Applied::ForceEnd { version: 1, losses }));
+}
+
+#[test]
+fn a_recovered_epoch_lists_what_its_members_said_last_and_what_was_copied() {
+    let (mut s, _) = ended_at_seven();
+    let [a, b, c] = s.members;
+    let key = s.key;
+    // One member lost a record and does not get it back. Another is heard
+    // for the first time, and holds more than the epoch keeps.
+    s.boot(a);
+    let answers = s.answers(key, &[(a, without_the_fifth()), (c, tail(true, 9, 5))]);
+    s.run(Command::Fenced { key, answers }).expect("on record");
+    assert_eq!(s.epoch(key).durable, [offset(7); 3]);
+    // With the commit nobody owes a copy of anything any more.
+    let proved = Command::AdvanceProven {
+        key,
+        commits: vec![s.commit(key, 7)],
+        durable: Vec::new(),
+    };
+    s.run(proved).expect("no contradiction");
+    assert_eq!(s.epoch(key).repair_from(), offset(7));
+    let mut copied = s.registry.clone();
+    let command = s.recovered(key, &[]);
+    s.run(command).expect("recovered");
+    let sorted = |mut listed: Vec<Location>| {
+        listed.sort_by_key(|copy| (copy.node, copy.range));
+        listed
+    };
+    let others = [at(b, 1, 7), at(c, 1, 7)];
+    let mut listed = vec![at(a, 1, 4), at(a, 6, 7)];
+    listed.extend(others);
+    assert_eq!(s.epoch(key).locations, sorted(listed));
+    // Nothing is taken back once the epoch is recovered.
+    let answers = s.answers(key, &[(b, without_the_fifth())]);
+    let command = Command::Fenced { key, answers };
+    assert_eq!(s.run(command), wrong(Phase::Recovered, Some(0)));
+
+    // The same, where it did get the record back.
+    std::mem::swap(&mut s.rig.registry, &mut copied);
+    s.rig.restored = s.rig.registry.clone();
+    let command = s.recovered(key, &[(a, &[range(5, 5)])]);
+    s.run(command).expect("recovered");
+    let mut listed = vec![at(a, 1, 7)];
+    listed.extend(others);
+    assert_eq!(s.epoch(key).locations, sorted(listed));
 }
 
 #[test]

@@ -123,7 +123,7 @@ fn an_abandoned_epoch_is_lost_whole_and_its_incarnations_are_banned() {
         end: Offset::ZERO,
         losses: everything_lost(),
         sources: Vec::new(),
-        retained_bytes: 0,
+        retained_bytes: Some(0),
     };
     assert_eq!(epoch.decision, Some(decision));
     assert_eq!(epoch.committed_prefix, Offset::ZERO);
