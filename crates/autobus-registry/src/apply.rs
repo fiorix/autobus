@@ -348,19 +348,27 @@ impl State {
     /// Requires `incarnation` to be the current boot of a node that takes
     /// part in the cluster.
     pub(crate) fn require_current(&self, incarnation: Incarnation) -> Result<(), Rejected> {
+        if self.require_last_boot(incarnation)?.is_member() {
+            Ok(())
+        } else {
+            Err(Rejected::NotPermitted)
+        }
+    }
+
+    /// Requires `incarnation` to be the current boot of its node, which can
+    /// have been blocked or removed since.
+    pub(crate) fn require_last_boot(&self, incarnation: Incarnation) -> Result<&Node, Rejected> {
         let node = self
             .nodes
             .get(&incarnation.node)
             .ok_or(Rejected::UnknownNode)?;
-        if !self.is_current(incarnation) {
-            return Err(Rejected::StaleIncarnation {
+        if self.is_current(incarnation) {
+            Ok(node)
+        } else {
+            Err(Rejected::StaleIncarnation {
                 current: node.boot_slot(),
-            });
+            })
         }
-        if !node.is_member() {
-            return Err(Rejected::NotPermitted);
-        }
-        Ok(())
     }
 
     pub(crate) fn require_admin(&self, key: &ClientKey) -> Result<(), Rejected> {

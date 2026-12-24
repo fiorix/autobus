@@ -1578,3 +1578,45 @@ fn receipts_are_kept_as_they_were_given() {
     );
     assert_eq!(receipts(&s), expected);
 }
+
+#[test]
+fn a_member_that_was_blocked_can_be_declared_gone() {
+    use autobus_core::registry::NodeState;
+    for (state, decided) in [
+        (NodeState::Blocked, false),
+        (NodeState::Blocked, true),
+        (NodeState::Removed, false),
+        (NodeState::Removed, true),
+    ] {
+        let mut s = closing(0);
+        // Node 1 speaks for the operator, so it is not the one that goes.
+        s.members.sort_unstable();
+        let [a, b, c] = s.members;
+        let key = s.key;
+        let answers = s.answers(key, &[(a, tail(false, 30, 0)), (b, tail(false, 20, 0))]);
+        s.run(Command::Fenced { key, answers }).expect("fenced");
+        if decided {
+            let command = s.decided(key, &[(c, tail(true, 40, 0))]);
+            s.run(command).expect("decided");
+        }
+        s.registry.edit(|all| {
+            all.nodes.get_mut(&NodeId(c)).expect("a member").state = state;
+        });
+        s.restored = s.registry.clone();
+
+        // The boot has to be the last one all the same. A later one could
+        // still answer.
+        let lost = decided.then(|| range(31, 40));
+        let stale = edited(force(&s, lost, &[c], 1), |command| {
+            set(command, |fields| fields.gone[0].boot_slot = Slot(0));
+        });
+        let current = Some(s.incarnation(c).boot_slot);
+        assert_eq!(s.run(stale), Err(Rejected::StaleIncarnation { current }));
+        let command = force(&s, lost, &[c], 1);
+        let Ok(Applied::ForceEnd { losses, .. }) = s.run(command) else {
+            panic!("{state:?}, decided: {decided}");
+        };
+        let expected = lost.map_or_else(|| unknown_tail(31), LossRange::bounded);
+        assert_eq!(losses, [expected]);
+    }
+}
