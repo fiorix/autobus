@@ -25,8 +25,8 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::Record;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Outcome, RegistryClient, RegistryEvent, RegistryView,
-    RequestId, Settings,
+    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, RegistryClient, RegistryEvent,
+    RegistryView, RequestId, Settings,
 };
 use autobus_core::store::StoreEvent;
 use autobus_core::time::MonoTime;
@@ -189,6 +189,13 @@ struct Cluster {
     // The log of the run: the registry's states, and what each node's
     // sequencers do, in the order they happen.
     trace: Trace,
+    // How far each member of an epoch told its sequencer that it holds it.
+    held: BTreeMap<(EpochKey, Incarnation), Offset>,
+    // The positions a sequencer called a publish a duplicate of.
+    duplicates: BTreeSet<String>,
+    // How many reads were judged, and how many of them had to be whole.
+    reads: u64,
+    whole_reads: u64,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -284,6 +291,10 @@ impl Cluster {
             })),
             clock,
             trace,
+            held: BTreeMap::new(),
+            duplicates: BTreeSet::new(),
+            reads: 0,
+            whole_reads: 0,
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -566,21 +577,26 @@ impl Cluster {
     // reaches a node.
     fn sent(&mut self, token: u64, publish: &Publish) {
         let shard = shard_of(&publish.queue, SHARDS);
-        let now_ms = self.clock.0.0.get();
-        self.log
-            .borrow_mut()
-            .oracle
-            .invoke(token, shard, publish, now_ms);
+        self.log.borrow_mut().oracle.invoke(token, shard, publish);
     }
 
     // The outcomes `node` has for its clients, each shown to the oracle.
     fn acks(&mut self, node: u64) -> Vec<(u64, Result<PublishAck, PublishError>)> {
         self.sample_commits();
         let acks = self.core(node).take_acks();
-        let (view, now_ms) = (self.view(), self.clock.0.0.get());
+        let now_ms = self.clock.0.0.get();
         let mut log = self.log.borrow_mut();
         for (token, result) in &acks {
-            hold(log.oracle.outcome(*token, result, &view, now_ms));
+            // Whether it could be called a duplicate was judged when its
+            // sequencer did so. What it says is judged now: a publisher
+            // is told when it hears of it.
+            if let Ok(ack) = result
+                && ack.duplicate
+            {
+                let judged = self.duplicates.contains(&ack.position.to_string());
+                assert!(judged, "nobody saw {} called a duplicate", ack.position);
+            }
+            hold(log.oracle.told(*token, result, now_ms));
         }
         acks
     }
@@ -631,9 +647,72 @@ impl Cluster {
                     view,
                     now,
                 } => hold(log.oracle.assigned(key, &record, &view, ms(now))),
+                Traced::Stored { member, through } => {
+                    let held = self.held.entry((member.key, member.replica));
+                    let held = held.or_insert(Offset::ZERO);
+                    *held = through.max(*held);
+                }
+                Traced::Duplicate { ack, view, now } => {
+                    self.duplicates.insert(ack.position.to_string());
+                    hold(log.oracle.duplicate(&ack, &view, ms(now)));
+                }
                 Traced::Committed { key, through, now } => {
+                    // A commit says that every member holds the record,
+                    // and rests on the word of each.
+                    let members = log
+                        .registry
+                        .view()
+                        .epoch(key)
+                        .expect("known")
+                        .replicas
+                        .clone();
+                    for member in members {
+                        let held = self.held.get(&(key, member)).copied();
+                        assert!(
+                            held.is_some_and(|held| held >= through),
+                            "oracle: commit {through:?} of {key:?} without the word of {member}, \
+                             which holds it through {held:?}"
+                        );
+                    }
                     self.commits.insert(key, through);
                     hold(log.oracle.committed(key, through, ms(now)));
+                }
+                Traced::Read {
+                    request,
+                    batch,
+                    view,
+                    sequences,
+                } => {
+                    // The oracle knows what a queue holds from its start.
+                    if request.start != ReadStart::Oldest {
+                        continue;
+                    }
+                    let shard = view
+                        .shard(shard_of(&request.queue, SHARDS))
+                        .expect("the node had the shard");
+                    let committed = shard
+                        .current
+                        .and_then(|current| self.commits.get(&current))
+                        .copied()
+                        .unwrap_or(Offset::ZERO);
+                    // The node that sequences the shard knows all that is
+                    // committed, and has every epoch before its own once
+                    // they are recovered. Its read ends at the tip, unless
+                    // the batch was full. Any other node may know less.
+                    let settled = shard
+                        .epochs
+                        .iter()
+                        .take_while(|epoch| Some(epoch.key) != shard.current)
+                        .all(|epoch| epoch.phase == Phase::Recovered);
+                    let complete = sequences
+                        && settled
+                        && (batch.items.len() as u64) < u64::from(request.max_items);
+                    self.reads += 1;
+                    self.whole_reads += u64::from(complete);
+                    hold(
+                        log.oracle
+                            .read(shard, &request.queue, committed, &batch, complete),
+                    );
                 }
             }
         }
@@ -709,11 +788,18 @@ impl Cluster {
             },
         );
         self.settle();
-        let mut reads = self.core(node).take_reads();
-        let (_, result) = reads.pop().expect("a batch");
-        let batch = result.expect("readable");
-        self.judge(name, &batch);
-        batch
+        self.read_of(node, 1)
+    }
+
+    // What `node` has for the read `id`, judged as it was when it ended.
+    // Other reads that ended are dropped with it: they were judged too.
+    fn read_of(&mut self, node: u64, id: u64) -> ReadBatch {
+        let ended = self.core(node).take_reads();
+        self.observe();
+        let mut own = ended.into_iter().filter(|(ended, _)| *ended == id);
+        let (_, result) = own.next().expect("a batch");
+        assert_eq!(own.next(), None, "one answer to read {id}");
+        result.expect("readable")
     }
 
     fn read(&mut self, node: u64, name: &str) -> Vec<String> {
@@ -728,11 +814,7 @@ impl Cluster {
             },
         );
         self.settle();
-        let mut reads = self.core(node).take_reads();
-        let (_, result) = reads.pop().expect("a batch");
-        let batch = result.expect("readable");
-        self.judge(name, &batch);
-        delivered(&batch)
+        delivered(&self.read_of(node, 1))
     }
 
     // A graceful stop of one node, to the end, with the others answering.
@@ -1309,11 +1391,7 @@ fn a_read_waiting_on_a_member_wakes_when_the_commit_arrives() {
     // The sequencer says so a moment later, with no other publish, tick
     // or registry change to carry the news.
     cluster.pass(30);
-    let reads = cluster.core(member).take_reads();
-    let [(7, Ok(batch))] = &reads[..] else {
-        panic!("the read did not end: {reads:?}");
-    };
-    assert_eq!(delivered(batch), ["1:1"]);
+    assert_eq!(delivered(&cluster.read_of(member, 7)), ["1:1"]);
 }
 
 #[test]
@@ -1824,6 +1902,8 @@ impl Cluster {
     fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
         let now = self.clock.0.0.get();
         for node in self.running_nodes() {
+            // The reads that ended are judged by now.
+            self.core(node).take_reads();
             for (token, result) in self.acks(node) {
                 let outcome = match result {
                     Ok(ack) => Seen::Acked(ack, now),
@@ -1914,6 +1994,10 @@ struct Covered {
     copies: u64,
     decided: u64,
     gaps: u64,
+    // Reads that were judged as they ended, and how many of them had to
+    // reach the tip.
+    reads: u64,
+    whole: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2132,8 +2216,22 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
-    for _ in 0..40 {
+    for step in 0..40 {
         let running = cluster.running_nodes();
+        // Somebody reads all the while, from each node in turn. Every
+        // other read waits for something to deliver. The dice have no
+        // part in it, so a seed stands for the same schedule as before.
+        let reader = running[step as usize % running.len()];
+        cluster.core(reader).read(
+            100 + step,
+            ReadRequest {
+                queue: queue("orders"),
+                start: ReadStart::Oldest,
+                max_items: 1_000,
+                max_bytes: 1 << 20,
+                wait_ms: (step % 2) * 2_000,
+            },
+        );
         match dice.roll(100) {
             0..=54 => {
                 let node = running[dice.roll(running.len() as u64) as usize];
@@ -2264,6 +2362,8 @@ fn run_schedule(seed: u64) -> (Covered, History) {
         .iter()
         .filter(|name| **name == "Decided")
         .count() as u64;
+    covered.reads = cluster.reads;
+    covered.whole = cluster.whole_reads;
     covered.gaps = batch
         .items
         .iter()
@@ -2533,6 +2633,120 @@ fn the_oracle_sees_every_record_that_is_stored() {
 }
 
 #[test]
+fn a_read_is_judged_by_what_its_node_knew_when_it_ended() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    let whole = |wait_ms| ReadRequest {
+        queue: queue("orders"),
+        start: ReadStart::Oldest,
+        max_items: 100,
+        max_bytes: 1 << 20,
+        wait_ms,
+    };
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    cluster.core(sequencer).read(5, whole(0));
+    // Its answer lies there while another record is committed. It had all
+    // there was when it was given.
+    cluster
+        .publish(sequencer, "orders", None)
+        .expect("acknowledged");
+    assert_eq!(delivered(&cluster.read_of(sequencer, 5)), ["1:1"]);
+    assert_eq!(cluster.whole_reads, 1);
+}
+
+// Has the oracle look at one more thing that a node is said to have done.
+fn says(cluster: &mut Cluster, traced: Traced) {
+    cluster.observe();
+    cluster.trace.lock().expect("not poisoned").push(traced);
+    cluster.observe();
+}
+
+#[test]
+#[should_panic(expected = "oracle: read stopped before the release tip")]
+fn a_read_of_the_sequencer_that_leaves_something_out_is_refused() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    let mut batch = {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+        cluster.read_whole(sequencer, "orders")
+    };
+    batch.items.clear();
+    let view = cluster.view();
+    let request = ReadRequest {
+        queue: queue("orders"),
+        start: ReadStart::Oldest,
+        max_items: 100,
+        max_bytes: 1 << 20,
+        wait_ms: 0,
+    };
+    says(
+        &mut cluster,
+        Traced::Read {
+            request,
+            batch,
+            view,
+            sequences: true,
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "without the word of")]
+fn a_commit_that_a_member_never_vouched_for_is_refused() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    // The record is with the sequencer's own store and on its way to the
+    // others, who have not answered.
+    cluster.submit(sequencer, "orders", None);
+    let key = cluster
+        .view()
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    says(
+        &mut cluster,
+        Traced::Committed {
+            key,
+            through: Offset::new(1).expect("offset"),
+            now: MonoTime::ZERO,
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "does not point at the latest surviving append")]
+fn a_duplicate_is_judged_where_its_sequencer_calls_it_one() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    // A record that is on its way to the members is in no log yet, and
+    // nothing is a duplicate of it.
+    cluster.submit(sequencer, "orders", Some("m"));
+    let view = cluster.view();
+    let key = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    let position = Position::new(key.generation, key.epoch, Offset::new(1).expect("offset"));
+    let ack = PublishAck {
+        shard: key.shard,
+        position: position.expect("a position"),
+        duplicate: true,
+    };
+    says(
+        &mut cluster,
+        Traced::Duplicate {
+            ack,
+            view,
+            now: MonoTime::ZERO,
+        },
+    );
+}
+
+#[test]
 #[should_panic(expected = "oracle: read passed")]
 fn the_oracle_judges_what_a_node_serves() {
     let mut cluster = Cluster::new();
@@ -2714,6 +2928,8 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         total.copies += covered.copies;
         total.decided += covered.decided;
         total.gaps += covered.gaps;
+        total.reads += covered.reads;
+        total.whole += covered.whole;
     }
     println!("{runs} schedules: {total:?}");
     if only.is_some() {
@@ -2726,6 +2942,8 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
     assert!(total.leaves >= runs / 4, "{total:?}");
     assert!(total.copies >= 1, "{total:?}");
     assert!(total.decided >= 1, "{total:?}");
+    assert!(total.reads >= 20 * runs, "{total:?}");
+    assert!(total.whole >= runs, "{total:?}");
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

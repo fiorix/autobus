@@ -529,8 +529,7 @@ impl Rig {
             expected_generation: None,
             min_dedup_ms: None,
         };
-        let now_ms = self.now_ms();
-        self.oracle.invoke(token, shard, &publish, now_ms);
+        self.oracle.invoke(token, shard, &publish);
         let now = self.now;
         let current = view.shard(shard).and_then(|shard| shard.current);
         let process = self.process.as_mut().expect("a running process");

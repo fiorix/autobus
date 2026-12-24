@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use autobus_core::id::{EpochKey, Offset, ShardId};
+use autobus_core::id::{EpochKey, Offset, ShardId, Slot};
 use autobus_core::ingress::{GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem};
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
@@ -57,7 +57,6 @@ struct Invoked {
     msg_id: Option<Bytes>,
     headers: Bytes,
     payload: Bytes,
-    at_ms: u64,
     // The latest position any publish of the shard had been told about when
     // this one was invoked.
     floor: Option<Position>,
@@ -99,11 +98,11 @@ struct Expected {
     first: Place,
 }
 
-// A hold on message IDs after a loss was released: when it began and when
-// it ends.
+// A hold on message IDs after a loss was released: the slot that began it
+// and when it ends.
 #[derive(Clone, Copy, Debug)]
 struct Hold {
-    since_ms: u64,
+    since: Slot,
     until_ms: u64,
 }
 
@@ -148,7 +147,7 @@ impl Oracle {
     }
 
     /// A client sends `publish` to `shard` at local time `now_ms`.
-    pub fn invoke(&mut self, token: Token, shard: ShardId, publish: &Publish, now_ms: u64) {
+    pub fn invoke(&mut self, token: Token, shard: ShardId, publish: &Publish) {
         let floor = self.succeeded.get(&shard).copied();
         let before = self.sent.insert(
             publish.payload.clone(),
@@ -173,7 +172,6 @@ impl Oracle {
                 msg_id: publish.msg_id.clone(),
                 headers: publish.headers.clone(),
                 payload: publish.payload.clone(),
-                at_ms: now_ms,
                 floor,
             },
         );
@@ -256,6 +254,88 @@ impl Oracle {
         view: &RegistryView,
         now_ms: u64,
     ) -> Result<(), String> {
+        if let Ok(ack) = result
+            && ack.duplicate
+        {
+            self.duplicate(ack, view, now_ms)?;
+        }
+        self.told(token, result, now_ms)
+    }
+
+    /// A sequencer, whose node had applied `view`, called a publish a
+    /// duplicate in `ack` at local time `now_ms`. Part of
+    /// [`outcome`](Self::outcome), for a harness in which the answer
+    /// travels before its publisher has it.
+    pub fn duplicate(
+        &self,
+        ack: &PublishAck,
+        view: &RegistryView,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let at = (ack.position.epoch_key(ack.shard), ack.position.offset());
+        let Some(record) = self.issued.get(&at) else {
+            return Err(format!(
+                "duplicate of a position never assigned: {}",
+                ack.position
+            ));
+        };
+        let Some(msg_id) = record.msg_id() else {
+            return Err(format!(
+                "duplicate of a record without a message ID at {}",
+                ack.position
+            ));
+        };
+        // A duplicate is answered by the current epoch, on complete
+        // history and outside any hold, like an append.
+        let shard = view.shard(ack.shard).ok_or("ack for an unknown shard")?;
+        let complete = shard
+            .epochs
+            .iter()
+            .take_while(|epoch| Some(epoch.key) != shard.current)
+            .all(|epoch| epoch.phase == Phase::Recovered);
+        ensure!(
+            complete || shard.current.is_none(),
+            "message ID decided during recovery at {}",
+            ack.position
+        );
+        // A node that has yet to apply the loss knows of no hold.
+        ensure!(
+            self.holds
+                .get(&ack.shard)
+                .is_none_or(|hold| view.applied < hold.since || now_ms >= hold.until_ms),
+            "message ID decided inside the hold after a loss at {}",
+            ack.position
+        );
+        // It points at the latest append of the ID that is still in the
+        // log, not at an older one and not into a loss.
+        let latest = self
+            .accepted
+            .keys()
+            .filter(|other| {
+                let known = &self.issued[*other];
+                other.0.shard == ack.shard
+                    && known.queue() == record.queue()
+                    && known.msg_id() == Some(msg_id)
+                    && !self.lost(**other)
+            })
+            .max();
+        ensure!(
+            latest == Some(&at),
+            "duplicate at {} does not point at the latest surviving append of its ID",
+            ack.position
+        );
+        Ok(())
+    }
+
+    /// The publisher of `token` was told `result` at local time `now_ms`.
+    /// Part of [`outcome`](Self::outcome): everything but whether a
+    /// duplicate could be called one.
+    pub fn told(
+        &mut self,
+        token: Token,
+        result: &Result<PublishAck, PublishError>,
+        now_ms: u64,
+    ) -> Result<(), String> {
         let Some(invoked) = self.invoked.remove(&token) else {
             return Err(format!("outcome for a publish never sent: {token}"));
         };
@@ -314,48 +394,9 @@ impl Oracle {
                 "publish {token} was answered as a duplicate of its own record at {}",
                 ack.position
             );
-            let Some(msg_id) = &invoked.msg_id else {
-                return Err(format!(
-                    "duplicate without a message ID at {}",
-                    ack.position
-                ));
-            };
-            // A duplicate is answered by the current epoch, on complete
-            // history and outside any hold, like an append.
-            let shard = view.shard(ack.shard).ok_or("ack for an unknown shard")?;
-            let complete = shard
-                .epochs
-                .iter()
-                .take_while(|epoch| Some(epoch.key) != shard.current)
-                .all(|epoch| epoch.phase == Phase::Recovered);
             ensure!(
-                complete || shard.current.is_none(),
-                "message ID decided during recovery at {}",
-                ack.position
-            );
-            ensure!(
-                self.holds
-                    .get(&ack.shard)
-                    .is_none_or(|hold| invoked.at_ms < hold.since_ms || now_ms >= hold.until_ms),
-                "message ID decided inside the hold after a loss at {}",
-                ack.position
-            );
-            // It points at the latest append of the ID that is still in
-            // the log, not at an older one and not into a loss.
-            let latest = self
-                .accepted
-                .keys()
-                .filter(|other| {
-                    let record = &self.issued[*other];
-                    other.0.shard == ack.shard
-                        && record.queue() == &invoked.queue
-                        && record.msg_id() == Some(msg_id)
-                        && !self.lost(**other)
-                })
-                .max();
-            ensure!(
-                latest == Some(&at),
-                "duplicate at {} does not point at the latest surviving append of its ID",
+                invoked.msg_id.is_some(),
+                "duplicate without a message ID at {}",
                 ack.position
             );
         } else {
@@ -511,7 +552,7 @@ impl Oracle {
                     if self.released.insert((key, *loss)) {
                         let until_ms = now_ms + epoch.dedup_window_ms;
                         let hold = self.holds.entry(key.shard).or_insert(Hold {
-                            since_ms: now_ms,
+                            since: view.applied,
                             until_ms,
                         });
                         hold.until_ms = hold.until_ms.max(until_ms);
@@ -743,6 +784,17 @@ impl Oracle {
             "watermark {} is past what is released",
             batch.next_after
         );
+        // A read that ended for want of more has seen everything, the
+        // records of other queues too. One that says less has the next
+        // read go over them again, and one that waits never get past
+        // them. An epoch that holds nothing yet has no place of its own.
+        ensure!(
+            !complete
+                || mark == tip
+                || (tip.1 == 0 && mark >= last_before(shard, tip.0, open_committed)),
+            "watermark {} stops short of what is released",
+            batch.next_after
+        );
         // An acknowledgment means every member held the record, so the
         // commit of the open epoch covers it.
         if let Some(current) = shard.current {
@@ -778,6 +830,22 @@ fn limit(
     }
 }
 
+// The last place released in the epochs of `shard` before the one at
+// `index`, or its start.
+fn last_before(shard: &ShardView, index: usize, open_committed: Offset) -> Place {
+    let mut last = (0, 0);
+    for (at, epoch) in shard.epochs.iter().enumerate().take(index) {
+        let losses = epoch.decision.as_ref().map_or(&[][..], |d| &d.losses);
+        let end = limit(shard, epoch, open_committed).get();
+        if losses.iter().any(|loss| loss.last().is_none()) {
+            last = (at, u64::MAX);
+        } else if end > 0 {
+            last = (at, end);
+        }
+    }
+    last
+}
+
 // Where a cursor stands in the history of `shard`.
 fn place(shard: &ShardView, cursor: &Cursor) -> Result<Place, String> {
     let index = |generation, epoch| {
@@ -793,6 +861,12 @@ fn place(shard: &ShardView, cursor: &Cursor) -> Result<Place, String> {
                 .epochs
                 .iter()
                 .position(|e| e.key.generation == generation);
+            // Before the shard has an epoch at all there is one start.
+            if first.is_none() && !shard.epochs.is_empty() {
+                return Err(format!(
+                    "cursor {cursor} names a generation the shard does not hold"
+                ));
+            }
             (first.unwrap_or(0), 0)
         }
         Cursor::At {
@@ -808,7 +882,6 @@ fn place(shard: &ShardView, cursor: &Cursor) -> Result<Place, String> {
 mod tests {
     use std::sync::Arc;
 
-    use autobus_core::id::Slot;
     use autobus_core::ingress::Gap;
     use autobus_core::range::OffsetRange;
     use autobus_core::record::RecordFields;
@@ -903,7 +976,7 @@ mod tests {
         now_ms: u64,
     ) -> Result<(), String> {
         let key = key(0, epoch);
-        oracle.invoke(token, key.shard, &sent(body(epoch, offset), msg_id), now_ms);
+        oracle.invoke(token, key.shard, &sent(body(epoch, offset), msg_id));
         oracle.assigned(key, &record(epoch, offset, msg_id), view, now_ms)
     }
 
@@ -929,7 +1002,7 @@ mod tests {
         now_ms: u64,
     ) -> Result<(), String> {
         let again = sent(Bytes::from(format!("retry-{token}")), Some(msg_id));
-        oracle.invoke(token, key(0, 1).shard, &again, now_ms);
+        oracle.invoke(token, key(0, 1).shard, &again);
         oracle.outcome(token, &ack(1, offset, true), view, now_ms)
     }
 
@@ -957,7 +1030,7 @@ mod tests {
             .assigned(shard, &record(1, 1, None), &open(), 0)
             .expect("the same record sent again");
         // Another publish stored at the position already taken.
-        oracle.invoke(2, shard.shard, &sent(body(1, 2), None), 0);
+        oracle.invoke(2, shard.shard, &sent(body(1, 2), None));
         let other = carrying(1, 1, None, body(1, 2));
         let error = failure(oracle.assigned(shard, &other, &open(), 0));
         assert!(error.contains("position reused"), "{error}");
@@ -969,13 +1042,13 @@ mod tests {
         // A body nobody sent. No acknowledgement is needed to see it: the
         // publisher may never hear back and recovery keep the record.
         let mut oracle = Oracle::new(WINDOW);
-        oracle.invoke(1, shard.shard, &sent(body(1, 1), None), 0);
+        oracle.invoke(1, shard.shard, &sent(body(1, 1), None));
         let forged = carrying(1, 1, None, body(1, 7));
         let error = failure(oracle.assigned(shard, &forged, &open(), 0));
         assert!(error.contains("nobody sent"), "{error}");
         // The body that was sent, under a message ID that was not.
         let mut oracle = Oracle::new(WINDOW);
-        oracle.invoke(1, shard.shard, &sent(body(1, 1), None), 0);
+        oracle.invoke(1, shard.shard, &sent(body(1, 1), None));
         let relabelled = carrying(1, 1, Some("x"), body(1, 1));
         let error = failure(oracle.assigned(shard, &relabelled, &open(), 0));
         assert!(error.contains("other content"), "{error}");
@@ -1227,7 +1300,7 @@ mod tests {
         assert!(error.contains("was refused after"), "{error}");
         // Refused first and sent to the members afterwards.
         let mut oracle = Oracle::new(WINDOW);
-        oracle.invoke(1, shard.shard, &sent(body(1, 1), None), 0);
+        oracle.invoke(1, shard.shard, &sent(body(1, 1), None));
         oracle.outcome(1, &refused, &open(), 0).expect("a refusal");
         let error = failure(oracle.assigned(shard, &record(1, 1, None), &open(), 0));
         assert!(error.contains("refused publish was sent"), "{error}");
@@ -1395,6 +1468,57 @@ mod tests {
         let repeating = marked(vec![data(1, 1), data(1, 2)], at(1, 1).cursor());
         let error = failure(oracle.read(shard, &orders, offset(2), &repeating, false));
         assert!(error.contains("behind the last item"), "{error}");
+    }
+
+    #[test]
+    fn a_read_that_ended_for_want_of_more_has_seen_everything() {
+        let oracle = filled(2, 2);
+        let state = ended(Phase::Recovered, 2, Vec::new(), true);
+        let shard = &state.shards[0];
+        let none = queue("nothing-here");
+        // Every record is of another queue. The next read must not go
+        // over them again.
+        let seen = marked(Vec::new(), at(2, 2).cursor());
+        oracle
+            .read(shard, &none, offset(2), &seen, true)
+            .expect("nothing to deliver, and all of it seen");
+        let short = marked(Vec::new(), at(2, 1).cursor());
+        let error = failure(oracle.read(shard, &none, offset(2), &short, true));
+        assert!(error.contains("stops short"), "{error}");
+        oracle
+            .read(shard, &none, offset(2), &short, false)
+            .expect("a node that may know less");
+        // Nothing in the open epoch yet: the end of the one before is as
+        // far as there is to see.
+        let seen = marked(Vec::new(), at(1, 2).cursor());
+        oracle
+            .read(shard, &none, Offset::ZERO, &seen, true)
+            .expect("the end of the epoch before");
+        let start = Cursor::GenerationStart(key(0, 1).generation);
+        let error =
+            failure(oracle.read(shard, &none, Offset::ZERO, &marked(Vec::new(), start), true));
+        assert!(error.contains("stops short"), "{error}");
+        // A start of a generation that the shard never had.
+        let nowhere = Cursor::GenerationStart(autobus_core::id::GenerationId([0xee; 16]));
+        let error =
+            failure(oracle.read(shard, &none, offset(2), &marked(Vec::new(), nowhere), false));
+        assert!(error.contains("names a generation"), "{error}");
+    }
+
+    #[test]
+    fn a_node_that_has_yet_to_hear_of_a_loss_knows_of_no_hold() {
+        // Offset 2 of epoch 1 is lost, and the hold begins. A retry of the
+        // ID at offset 1 is answered by a sequencer whose node applied the
+        // loss, and by one whose node has not.
+        let mut oracle = Oracle::new(WINDOW);
+        publish(&mut oracle, 1, 1, Some("m"), 0).expect("kept");
+        let tail = LossRange::unknown_tail(offset(2)).expect("tail");
+        let recovered = ended(Phase::Recovered, 1, vec![tail], true);
+        oracle.applied(&recovered, 10_000).expect("recovered");
+        assert!(open().applied < recovered.applied);
+        let error = failure(retry(&mut oracle, 2, "m", 1, &recovered, 11_000));
+        assert!(error.contains("inside the hold"), "{error}");
+        retry(&mut oracle, 3, "m", 1, &open(), 11_000).expect("as far as that node knew");
     }
 
     #[test]

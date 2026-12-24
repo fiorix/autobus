@@ -393,6 +393,8 @@ pub struct Core<S, R, C> {
     trace: Option<Trace>,
     #[cfg(test)]
     noted: BTreeMap<EpochKey, Offset>,
+    #[cfg(test)]
+    asked: BTreeMap<ReadId, ReadRequest>,
 }
 
 /// One thing a harness is shown of a run. Nodes and the harness write
@@ -428,6 +430,38 @@ pub(crate) enum Traced {
         through: Offset,
         /// The node's time.
         now: MonoTime,
+    },
+    /// A member's word that it holds the epoch through an offset came to
+    /// the sequencer, which goes by it from here on.
+    Stored {
+        /// The member.
+        member: autobus_core::id::Member,
+        /// The offset.
+        through: Offset,
+    },
+    /// A sequencer told a publisher that its message is a duplicate. It is
+    /// right or wrong by what the sequencer's node had applied then,
+    /// whenever the publisher hears of it.
+    Duplicate {
+        /// The answer.
+        ack: PublishAck,
+        /// The state the node had applied.
+        view: Arc<RegistryView>,
+        /// The node's time.
+        now: MonoTime,
+    },
+    /// A node finished a read. It is right or wrong by what the node had
+    /// applied then, whenever somebody collects it.
+    Read {
+        /// What was asked for.
+        request: ReadRequest,
+        /// What it gives.
+        batch: ReadBatch,
+        /// The state the node had applied.
+        view: Arc<RegistryView>,
+        /// Whether the node runs the sequencer of the shard's current
+        /// epoch, and so knows all that is committed.
+        sequences: bool,
     },
 }
 
@@ -510,6 +544,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             trace: None,
             #[cfg(test)]
             noted: BTreeMap::new(),
+            #[cfg(test)]
+            asked: BTreeMap::new(),
         }
     }
 
@@ -548,19 +584,28 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
         }
         for output in out {
-            if let sequencer::Output::Send {
-                request: Request::Store(store),
-                ..
-            } = output
-            {
-                for record in &store.records {
-                    trace.push(Traced::Assigned {
-                        key: store.member.key,
-                        record: record.clone(),
-                        view: Arc::clone(&self.view),
-                        now: self.now,
-                    });
+            match output {
+                sequencer::Output::Send {
+                    request: Request::Store(store),
+                    ..
+                } => {
+                    for record in &store.records {
+                        trace.push(Traced::Assigned {
+                            key: store.member.key,
+                            record: record.clone(),
+                            view: Arc::clone(&self.view),
+                            now: self.now,
+                        });
+                    }
                 }
+                sequencer::Output::Ack {
+                    result: Ok(ack), ..
+                } if ack.duplicate => trace.push(Traced::Duplicate {
+                    ack: *ack,
+                    view: Arc::clone(&self.view),
+                    now: self.now,
+                }),
+                _ => {}
             }
         }
     }
@@ -570,13 +615,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.status
     }
 
-    /// Whether the node admits clients: it is running and its store has
-    /// room.
     /// The identity the registry gave this node.
     pub fn node(&self) -> NodeId {
         self.config.node
     }
 
+    /// Whether the node admits clients: it is running and its store has
+    /// room.
     pub fn is_ready(&self) -> bool {
         // By the last reading of the clock, which every call of the host
         // refreshes: a look at readiness does not read it again.
@@ -1348,6 +1393,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             return;
         };
         let deadline = self.now + Duration::from_millis(request.wait_ms);
+        #[cfg(test)]
+        self.asked.insert(id, request.clone());
         match Reader::new(request, &self.view, shard, self.committed(shard_id)) {
             Ok(reader) => {
                 let reader = reader.limit_local(self.saved_commits.clone());
@@ -1965,6 +2012,22 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 if from.is_some_and(|boot| self.view.is_banned(boot)) {
                     return;
                 }
+                #[cfg(test)]
+                if let Some(trace) = &self.trace
+                    && let Reply::Store {
+                        member,
+                        answer: autobus_core::wire::StoreAnswer::Stored { tail },
+                        ..
+                    } = &reply
+                {
+                    trace
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Traced::Stored {
+                            member: *member,
+                            through: *tail,
+                        });
+                }
                 let mut out = Vec::new();
                 if let Some(process) = &mut self.process {
                     for sequencer in process.sequencers.values_mut() {
@@ -2554,7 +2617,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 Step::Idle if !read.reader.has_items() && now < read.deadline => return,
                 Step::Idle => {
                     if let Some(read) = self.reads.remove(&id) {
-                        self.finished.push((id, read.reader.finish()));
+                        self.end_read(id, read.reader.finish());
                     }
                     return;
                 }
@@ -2567,11 +2630,36 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
                 Step::Done(result) => {
                     self.reads.remove(&id);
-                    self.finished.push((id, result));
+                    self.end_read(id, result);
                     return;
                 }
             }
         }
+    }
+
+    // A read has come to its end under the state applied now. That is what
+    // releases it: it says what held then, whenever it is collected.
+    fn end_read(&mut self, id: ReadId, result: Result<ReadBatch, ReadError>) {
+        #[cfg(test)]
+        if let Some(trace) = &self.trace
+            && let (Some(request), Ok(batch)) = (self.asked.remove(&id), &result)
+        {
+            let shard = shard_of(&request.queue, self.view.cluster.shard_count);
+            let current = self.view.shard(shard).and_then(|shard| shard.current);
+            let running = self.process.as_ref().zip(current);
+            let sequences =
+                running.is_some_and(|(process, key)| process.sequencers.contains_key(&key));
+            trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Traced::Read {
+                    request,
+                    batch: batch.clone(),
+                    view: Arc::clone(&self.view),
+                    sequences,
+                });
+        }
+        self.finished.push((id, result));
     }
 
     fn on_read(&mut self, id: ReadId, result: Result<StoreReply, StoreError>) {
