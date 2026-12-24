@@ -1,7 +1,7 @@
 //! Nodes that fall silent in a running cluster, and what the others make of
 //! it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -846,6 +846,57 @@ fn a_probe_that_returns_during_a_cut_brings_nobody_back() {
             assert!(!network.view(FIRST).nodes[&OTHER].up, "{crashes}");
         }
     }
+}
+
+#[test]
+fn a_node_whose_heartbeats_arrive_with_the_rounds_comes_back() {
+    let mut network = healthy(2, 2);
+    let voters = [1, 2, 3].map(NodeId);
+    let is_away = Rc::new(Cell::new(true));
+    let (tell, beats) = mpsc::channel();
+    let away = is_away.clone();
+    network.lose_if(move |to, origin, message, _| {
+        let is_beat = matches!(message, RegistryMessage::Heartbeat(_));
+        if to.0 > 3 || origin.peer.node != OTHER || !is_health(message) {
+            return false;
+        }
+        if is_beat {
+            let _ = tell.send(());
+        }
+        away.get()
+    });
+    network.delay_by(|to, origin, message, _| match message {
+        RegistryMessage::ProbeSeen(_) if to.0 <= 3 && origin.peer.node.0 <= 3 => {
+            Some(Duration::from_millis(6_490))
+        }
+        RegistryMessage::Heartbeat(_) if origin.peer.node == OTHER => Some(Duration::ZERO),
+        _ => None,
+    });
+    // The voters run for a while in each step, and every other step begins
+    // when that node sends its heartbeat.
+    assert!(network.wait(LONG, |_| beats.try_iter().count() > 0));
+    let still = |network: &mut Cluster, time: Duration| {
+        let until = network.now() + time;
+        for voter in voters {
+            network.stand_still(voter, until);
+        }
+        network.pass(time);
+    };
+    still(&mut network, SECOND);
+    let mut back = None;
+    for step in 0..40 {
+        if step == 14 {
+            assert_eq!(reports(&mut network, OTHER), [1, 2, 3].map(|id| (id, BOTH)));
+            is_away.set(false);
+        }
+        network.pass(SECOND * 4 / 5);
+        still(&mut network, SECOND * 7 / 10);
+        if step > 14 && network.view(FIRST).nodes[&OTHER].up {
+            back = back.or(Some(step));
+        }
+    }
+    assert!(back.is_some_and(|step| step <= 14 + 7), "{back:?}");
+    assert_eq!(reports(&mut network, OTHER), []);
 }
 
 #[test]

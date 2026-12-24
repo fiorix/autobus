@@ -147,19 +147,21 @@ struct Watched {
     proposed: Option<(Paths, MonoTime)>,
 }
 
-/// When something came over a path, in order. Of what came between two rounds
-/// only the last is kept, and only as much as the rounds need that can still
-/// count.
+/// When something came over a path, in order. There is no more than one time
+/// for each round, and only as many as the rounds need that can still count.
 #[derive(Debug, Default)]
 struct Heard(VecDeque<MonoTime>);
 
 impl Heard {
-    /// Notes what came `at` a time. The last round left at `round`, and no
-    /// more than `most` are kept.
-    fn note(&mut self, at: MonoTime, round: MonoTime, most: usize) {
-        if at > round {
-            self.0.pop_back_if(|last| *last > round);
-        }
+    /// Notes what came `at` a time, in place of what came before it but
+    /// after `round`, and keeps no more than `most`.
+    fn renew(&mut self, at: MonoTime, round: MonoTime, most: usize) {
+        self.0.pop_back_if(|last| *last > round);
+        self.note(at, most);
+    }
+
+    /// Notes what came `at` a time, and keeps no more than `most`.
+    fn note(&mut self, at: MonoTime, most: usize) {
         let place = self.0.partition_point(|other| *other < at);
         if self.0.get(place) != Some(&at) {
             self.0.insert(place, at);
@@ -309,12 +311,17 @@ impl Liveness {
     /// Takes the heartbeat of another node.
     pub fn heartbeat(&mut self, now: MonoTime, health: &Health) {
         let now = self.clock(now);
-        let (round, most) = (self.last_round(), self.kept());
+        // One that arrives at the time of a round belongs to the time before
+        // it, whether that round has left by now or not. The rounds that
+        // count end like that, too.
+        let mut rounds = self.sent.iter().rev().map(|round| round.left);
+        let round = rounds.find(|left| *left < now).unwrap_or(MonoTime::ZERO);
+        let most = self.kept();
         if let Some(watched) = self.speaker(health.from)
             && watched.beat.is_none_or(|beat| beat < health.round)
         {
             watched.beat = Some(health.round);
-            watched.heartbeats.note(now, round, most);
+            watched.heartbeats.renew(now, round, most);
             watched.applied = watched.applied.max(health.applied);
         }
     }
@@ -330,11 +337,11 @@ impl Liveness {
             return;
         };
         let left = self.sent[at].left;
-        let (round, most) = (self.last_round(), self.kept());
+        let most = self.kept();
         let Some(watched) = self.speaker(health.from) else {
             return;
         };
-        watched.probes.note(left, round, most);
+        watched.probes.note(left, most);
         watched.applied = watched.applied.max(health.applied);
         watched.answers_after(now, now.saturating_since(left), timeout);
         if self.voters.contains(&health.from.node) {
@@ -356,12 +363,6 @@ impl Liveness {
     /// When `node` was last known to run, if it was heard at all.
     pub fn last_heard(&self, node: NodeId) -> Option<MonoTime> {
         Some(self.watched.get(&node)?.last_heard()? + self.stopped)
-    }
-
-    /// When the latest round left.
-    fn last_round(&self) -> MonoTime {
-        let last = self.sent.back().map(|round| round.left);
-        last.unwrap_or(MonoTime::ZERO)
     }
 
     /// How many times to keep of when something came over a path. A round
