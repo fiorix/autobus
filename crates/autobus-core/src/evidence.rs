@@ -43,14 +43,7 @@ pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Ve
     if !missing.is_empty() {
         return Err(missing);
     }
-    let held = union(
-        reports()
-            .flat_map(|tail| {
-                let prefix = OffsetRange::after(Offset::ZERO, tail.tail);
-                prefix.into_iter().chain(tail.beyond.iter().copied())
-            })
-            .collect(),
-    );
+    let held = union(reports().flat_map(TailReport::held).collect());
     let end = held.last().map_or(Offset::ZERO, OffsetRange::last);
     let all: Vec<OffsetRange> = OffsetRange::after(Offset::ZERO, end).into_iter().collect();
     let holes = without(&all, &held).into_iter().map(LossRange::bounded);
@@ -59,6 +52,15 @@ pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Ve
         end,
         losses: holes.chain(rest).collect(),
     })
+}
+
+impl TailReport {
+    /// What the member holds: its prefix, and what it has beyond a hole.
+    pub fn held(&self) -> Vec<OffsetRange> {
+        let prefix = OffsetRange::after(Offset::ZERO, self.tail);
+        let all = prefix.into_iter().chain(self.beyond.iter().copied());
+        union(all.collect())
+    }
 }
 
 impl MemberEvidence {
@@ -92,7 +94,7 @@ impl MemberEvidence {
 
 impl EpochView {
     /// Whether the record of this epoch would change if `answer` were
-    /// applied on its own, for an epoch that has no end yet.
+    /// applied on its own.
     ///
     /// A proposal is worth making only for an answer that says something
     /// new, and one refused answer refuses all that are proposed with it.
@@ -176,9 +178,20 @@ impl EpochView {
     /// The nodes that may still hold a record of `range`, for an epoch
     /// whose end is fixed. All of them have to be named as gone before the
     /// range can be declared lost.
+    ///
+    /// The end was fixed from what its sources held then. One that has
+    /// said since that it lacks the range is none any more.
     pub fn may_hold(&self, range: OffsetRange) -> BTreeSet<NodeId> {
         let sources = self.decision.iter().flat_map(|decision| &decision.sources);
-        let listed = sources
+        let still = sources.filter(|copy| {
+            let known = self.evidence_of(copy.node);
+            let tail = known.and_then(|known| known.tail.as_ref());
+            tail.is_none_or(|tail| {
+                let mut held = tail.held().into_iter();
+                held.any(|held| intersect(held, range).is_some())
+            })
+        });
+        let listed = still
             .chain(&self.locations)
             .filter(|copy| intersect(copy.range, range).is_some())
             .map(|copy| copy.node);
@@ -260,20 +273,11 @@ fn merge_tail(
 // before the damage. A fenced member gains no records, and what it verifies
 // again it can prove with a repair receipt.
 fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
-    let held = |report: &TailReport| {
-        let prefix = OffsetRange::after(Offset::ZERO, report.tail);
-        union(
-            prefix
-                .into_iter()
-                .chain(report.beyond.iter().copied())
-                .collect(),
-        )
-    };
-    let mut withdrawn = without(&held(earlier), &held(&later));
+    let mut withdrawn = without(&earlier.held(), &later.held());
     withdrawn.extend(&earlier.unavailable);
     withdrawn.extend(&later.unavailable);
     let withdrawn = union(withdrawn);
-    let mut beyond = without(&held(&later), &withdrawn);
+    let mut beyond = without(&later.held(), &withdrawn);
     let from_start = beyond.first().map(OffsetRange::first) == Offset::ZERO.next();
     let tail = match from_start {
         true => beyond.remove(0).last(),
@@ -623,7 +627,7 @@ mod tests {
             end: offset(9),
             losses: Vec::new(),
             sources: vec![copy(1, range(1, 9)), copy(2, range(1, 2))],
-            retained_bytes: 900,
+            retained_bytes: Some(900),
         });
         let nodes = |range| {
             epoch
@@ -636,5 +640,38 @@ mod tests {
         assert_eq!(nodes(range(6, 7)), [1, 3, 4]);
         assert_eq!(nodes(range(8, 9)), [1]);
         assert_eq!(nodes(range(10, 12)), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_source_that_has_lost_a_record_since_does_not_hold_it() {
+        // The end was fixed from the clean tail of node 1. Then it lost the
+        // fifth record, and said so when it was asked again.
+        let mut epoch = fenced(&[answer(1, Some(report(true, 7)))]);
+        epoch.phase = Phase::Decided;
+        epoch.decision = Some(Decision {
+            decided_at: Slot(30),
+            version: 0,
+            end: offset(7),
+            losses: Vec::new(),
+            sources: vec![Location {
+                node: NodeId(1),
+                range: range(1, 7),
+            }],
+            retained_bytes: Some(700),
+        });
+        let only = BTreeSet::from([NodeId(1)]);
+        assert_eq!(epoch.may_hold(range(5, 5)), only);
+        let mut holed = report(false, 4);
+        holed.beyond = vec![range(6, 7)];
+        holed.unavailable = vec![range(5, 5)];
+        let said = answer(1, Some(holed));
+        assert_eq!(epoch.would_learn(&said), Ok(true));
+        let record = &mut Arc::make_mut(&mut epoch.evidence).members[0];
+        *record = record.merged(offset(0), &said).expect("it can be");
+        assert_eq!(epoch.would_learn(&said), Ok(false));
+        assert_eq!(epoch.may_hold(range(5, 5)), BTreeSet::new());
+        for held in [range(1, 4), range(4, 5), range(6, 6)] {
+            assert_eq!(epoch.may_hold(held), only, "{held}");
+        }
     }
 }

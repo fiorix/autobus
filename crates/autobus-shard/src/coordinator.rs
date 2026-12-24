@@ -997,18 +997,16 @@ impl Coordinator {
         self.recoveries.retain(|key, _| live.contains(key));
     }
 
-    // Before the end is fixed: fence the members and propose an end as soon
-    // as the evidence allows one.
-    fn seal(
+    // Asks the members for what they hold, except those that said so since
+    // they booted last.
+    fn ask_members(
         &self,
         now: MonoTime,
         epoch: &EpochView,
+        superseded: Slot,
         recovery: &mut Recovery,
         out: &mut Vec<Output>,
     ) {
-        let Some(superseded) = epoch.superseded else {
-            return;
-        };
         // Everybody who owes an answer is asked at a pace. One that was
         // behind is asked again as soon as it can have caught up: the
         // wait for clean answers is as long as that pace, and a member
@@ -1053,9 +1051,26 @@ impl Coordinator {
                 }),
             });
         }
-        if due {
-            recovery.seal_asked_at = owed.then_some(now);
+        if !owed {
+            recovery.seal_asked_at = None;
+        } else if due {
+            recovery.seal_asked_at = Some(now);
         }
+    }
+
+    // Before the end is fixed: fence the members and propose an end as soon
+    // as the evidence allows one.
+    fn seal(
+        &self,
+        now: MonoTime,
+        epoch: &EpochView,
+        recovery: &mut Recovery,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(superseded) = epoch.superseded else {
+            return;
+        };
+        self.ask_members(now, epoch, superseded, recovery, out);
 
         let answers: Vec<SealAnswer> = recovery.answers.values().cloned().collect();
         // What each member is known to hold: its answer to this node, or
@@ -1173,9 +1188,6 @@ impl Coordinator {
         let (Some(decision), Some(superseded)) = (&epoch.decision, epoch.superseded) else {
             return;
         };
-        // Nobody is asked to seal any more.
-        recovery.seal_asked_at = None;
-        recovery.behind.clear();
         recovery.waited = true;
         let stop_due = recovery
             .stop_asked_at
@@ -1240,6 +1252,21 @@ impl Coordinator {
         }
         stretches = pieces(&whole, &recovery.cuts);
         let lost = stretches.iter().any(|stretch| nobody(recovery, stretch));
+        // The end stands, and it can rest on a record that its source has
+        // lost since, with its power or with its disk. Only the member can
+        // say so, and the record has to say it: whoever may declare a
+        // record lost goes by who is known to hold it. As long as all is
+        // found there is no need to ask.
+        let mut news: Vec<SealAnswer> = Vec::new();
+        if lost {
+            self.ask_members(now, epoch, superseded, recovery, out);
+            let answers = recovery.answers.values();
+            let new = answers.filter(|answer| epoch.would_learn(answer) == Ok(true));
+            news.extend(new.cloned());
+        } else {
+            recovery.seal_asked_at = None;
+            recovery.behind.clear();
+        }
         let (spares, needed) = self.spares(epoch, recovery, lost);
         // The others are only looked through. They are given no copy to
         // make: it would be given up when the search is over, and that
@@ -1516,6 +1543,14 @@ impl Coordinator {
         if !needs_stop || recovery.stop.is_some() {
             recovery.stop_asked_at = None;
             recovery.stop_behind = None;
+        }
+        if !news.is_empty() {
+            let command = Command::Fenced {
+                key: epoch.key,
+                answers: news,
+            };
+            self.propose(now, recovery, vec![command], out);
+            return;
         }
         if needs_stop && recovery.stop.is_none() {
             return;
@@ -2015,7 +2050,7 @@ mod tests {
                 end: offset(end),
                 losses,
                 sources: Vec::new(),
-                retained_bytes: 0,
+                retained_bytes: Some(0),
             });
         }
     }
@@ -3860,7 +3895,11 @@ mod tests {
 
     #[test]
     fn holders_that_lacked_a_stretch_nobody_holds_are_asked_again_after_a_pause() {
-        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let view = handoff(3, Phase::Decided, 23, |epoch| {
+            on_record((1..=3).map(|node| answer(node, false, 38)).collect())(epoch);
+            decided(40, Vec::new(), 38)(epoch);
+            epoch.durable = vec![offset(40); 3];
+        });
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
@@ -3869,6 +3908,13 @@ mod tests {
         for call in verifications(&out) {
             coordinator.on_reply(at(1), lacks(call), &mut out);
         }
+        // What each holds is on record already, and it says the same again.
+        assert_eq!(seals(&out).len(), 3);
+        for node in 1..=3 {
+            let again = Reply::Sealed(answer(node, false, 38));
+            coordinator.on_reply(at(1), again, &mut out);
+        }
+        assert!(proposals(&out).is_empty(), "{out:?}");
         out.clear();
         coordinator.on_timeout(at(2), &mut out);
         assert!(out.is_empty(), "{out:?}");
@@ -4941,6 +4987,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_member_that_lost_a_record_after_the_end_was_fixed_says_so_on_record() {
+        // The end is that of a clean member. It booted since, and nobody
+        // has the last two records any more.
+        let known = |answers: Vec<SealAnswer>| {
+            handoff(3, Phase::Decided, 23, |epoch| {
+                on_record(answers)(epoch);
+                decided(40, Vec::new(), 38)(epoch);
+                epoch.durable = vec![offset(40); 3];
+            })
+        };
+        let first = vec![answer(1, true, 40)];
+        let view = known(first.clone());
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert!(seals(&out).is_empty(), "nothing is missing yet");
+        for call in verifications(&out) {
+            coordinator.on_reply(at(1), lacks(call), &mut out);
+        }
+        // Now all of them are asked, and what is new goes on record.
+        let asked: Vec<u64> = seals(&out).iter().map(|(node, _)| *node).collect();
+        assert_eq!(asked, [1, 2, 3]);
+        out.clear();
+        let shorter = answer(1, false, 38);
+        coordinator.on_reply(at(2), Reply::Sealed(shorter.clone()), &mut out);
+        let told = |out: &[Output]| {
+            let mut proposed = proposals(out).into_iter();
+            match (proposed.next().as_deref(), proposed.next()) {
+                (Some([Command::Fenced { answers, .. }]), None) => answers.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(told(&out), std::slice::from_ref(&shorter));
+        // It is said once, and not again when it shows.
+        out.clear();
+        let mut record = first;
+        record.push(shorter);
+        coordinator.on_view(at(3), known(record), &mut out);
+        coordinator.on_timeout(at(2_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The one that answered is not asked again, the others are.
+        let asked: BTreeSet<u64> = seals(&out).iter().map(|(node, _)| *node).collect();
+        assert_eq!(asked, BTreeSet::from([2, 3]));
+    }
+
     // Runs a coordinator for an epoch that ends at 40 with 37 to 40 in
     // doubt, against three stores that each hold what `held` says of those
     // four, by bit. Returns after how many seconds the epoch was
@@ -4980,6 +5072,11 @@ mod tests {
                         request: Request::Repair(repair),
                         ..
                     } => (repair.call, Some(repair.source)),
+                    // Whoever says nothing of its tail holds nobody up.
+                    Output::Send {
+                        request: Request::Seal(_),
+                        ..
+                    } => continue,
                     other => panic!("unexpected {other:?}"),
                 };
                 let (node, wanted) = (call.to.node.0 as usize - 1, bits(&call.range));

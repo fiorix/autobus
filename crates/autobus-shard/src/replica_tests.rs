@@ -263,7 +263,7 @@ fn a_successor_stores_only_once_every_earlier_end_is_fixed() {
                 end: offset(3),
                 losses: Vec::new(),
                 sources: Vec::new(),
-                retained_bytes: 0,
+                retained_bytes: Some(0),
             });
         }
         view(
@@ -681,7 +681,7 @@ fn a_superseded_epoch_keeps_the_gate_of_the_decisions_before_it() {
         end: offset(3),
         losses: Vec::new(),
         sources: Vec::new(),
-        retained_bytes: 0,
+        retained_bytes: Some(0),
     });
     let mut second = epoch_view(2, sequencer, &replicas, 9, Phase::Closing);
     second.superseded = Some(Slot(14));

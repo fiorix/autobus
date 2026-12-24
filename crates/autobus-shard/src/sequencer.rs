@@ -1538,7 +1538,7 @@ mod tests {
                 end: offset(3),
                 losses: Vec::new(),
                 sources: Vec::new(),
-                retained_bytes: 0,
+                retained_bytes: Some(0),
             });
         }
         let new = epoch_view(2, me(), &replicas(1), 9, Phase::Open);
@@ -2017,7 +2017,7 @@ mod tests {
                 end: offset(1),
                 losses: Vec::new(),
                 sources: Vec::new(),
-                retained_bytes: 0,
+                retained_bytes: Some(0),
             });
             epoch.committed_prefix = offset(1);
             epoch.durable = vec![offset(1); 3];
@@ -2104,7 +2104,7 @@ mod tests {
             end: Offset::ZERO,
             losses: Vec::new(),
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         out.clear();
         seq.on_view(at(1), view(12, vec![decided]), &mut out);
@@ -2169,7 +2169,7 @@ mod tests {
             end: offset(9),
             losses: Vec::new(),
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         let mut new = epoch_view(2, me(), &replicas(1), 9, Phase::Open);
         new.dedup_window_ms = 10_000;
@@ -2232,7 +2232,7 @@ mod tests {
             end: offset(9),
             losses: Vec::new(),
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         let view = view(
             13,
