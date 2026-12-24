@@ -4754,6 +4754,800 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
 }
 
 #[tokio::test]
+async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_replays_idempotently()
+ {
+    use autobus_core::id::{
+        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Command as RegistryCommand, Decision, EpochEvidence, EpochView, FenceReceipt,
+        Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
+        TailReport,
+    };
+    use std::collections::BTreeMap;
+
+    let cluster = ClusterId([0x91; 16]);
+    let gen_id = GenerationId([0xa2; 16]);
+    let dir = tempdir().expect("tempdir");
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let admin_key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let read_key_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let admin_key = admin_key_path.to_str().expect("utf8");
+    let read_key = read_key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let inc = |n: u64, s: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(n),
+        boot_slot: Slot(s),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let mk_tail = |clean: bool, tail: u64| TailReport {
+        clean,
+        floor: Offset::ZERO,
+        tail: off(tail),
+        beyond: Vec::new(),
+        unavailable: Vec::new(),
+        committed: off(tail),
+        retained_bytes: tail * 100,
+    };
+    let mk_fence = |key: EpochKey, member: Incarnation| FenceReceipt {
+        key,
+        member,
+        answered_by: member,
+        applied: Slot(21),
+    };
+    let mk_key = |shard: u32| EpochKey {
+        generation: gen_id,
+        shard: ShardId(shard),
+        epoch: Epoch::FIRST,
+    };
+
+    // Nodes 1, 2, 4 are UP; node 3 is DOWN (destroyed).
+    let mut nodes = BTreeMap::new();
+    for id in 1u64..=4 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("ws://127.0.0.1:{}", 19_500 + id),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                up: id != 3,
+                boot: Some(Slot(10 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+    let reps = vec![inc(1, 11), inc(2, 12), inc(3, 13)];
+
+    // Shard 0: Closing (unfenced) -> MUST stay excluded (`no_fence`) and never become a ForceEnd.
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: mk_key(0),
+            sequencer: inc(1, 11),
+            replicas: reps.clone(),
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            superseded: Some(Slot(20)),
+            phase: Phase::Closing,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(30),
+            durable: vec![off(30), off(30), off(30)],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::default(),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 1: Fenced with members 1 & 2 dirty and node 3 silent -> INCLUDED (`end=80, 81:end`).
+    let k1 = mk_key(1);
+    let s1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k1,
+            sequencer: inc(1, 11),
+            replicas: reps.clone(),
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            superseded: Some(Slot(20)),
+            phase: Phase::Fenced,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(60),
+            durable: vec![off(80), off(60), off(50)],
+            decision: None,
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(mk_fence(k1, inc(1, 11))),
+                        tail: Some(mk_tail(false, 80)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k1, inc(2, 12))),
+                        tail: Some(mk_tail(false, 60)),
+                    },
+                    MemberEvidence::default(),
+                ],
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 2: Decided where surviving members 1 & 2 already hold 1..=100 (spare node 4 can copy)
+    //          -> EXCLUDED (`has_ordinary_path`).
+    let k2 = mk_key(2);
+    let s2 = Arc::new(ShardView {
+        shard: ShardId(2),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k2,
+            sequencer: inc(1, 11),
+            replicas: reps.clone(),
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            superseded: Some(Slot(20)),
+            phase: Phase::Decided,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(50),
+            durable: vec![off(100), off(100), off(50)],
+            decision: Some(Decision {
+                decided_at: Slot(22),
+                version: 0,
+                end: off(100),
+                losses: Vec::new(),
+                sources: vec![
+                    Location {
+                        node: NodeId(1),
+                        range: range(1, 100),
+                    },
+                    Location {
+                        node: NodeId(2),
+                        range: range(1, 100),
+                    },
+                    Location {
+                        node: NodeId(3),
+                        range: range(1, 100),
+                    },
+                ],
+                retained_bytes: 10_000,
+            }),
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(mk_fence(k2, inc(1, 11))),
+                        tail: Some(mk_tail(true, 100)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k2, inc(2, 12))),
+                        tail: Some(mk_tail(true, 100)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k2, inc(3, 13))),
+                        tail: Some(mk_tail(false, 100)),
+                    },
+                ],
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 3: Decided with node 3 sole holder of 71..=100 -> INCLUDED, then races completed repair!
+    let k3 = mk_key(3);
+    let s3 = Arc::new(ShardView {
+        shard: ShardId(3),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k3,
+            sequencer: inc(1, 11),
+            replicas: reps.clone(),
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            superseded: Some(Slot(20)),
+            phase: Phase::Decided,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+            committed_prefix: off(70),
+            durable: vec![off(70), off(70), off(100)],
+            decision: Some(Decision {
+                decided_at: Slot(22),
+                version: 0,
+                end: off(100),
+                losses: Vec::new(),
+                sources: vec![
+                    Location {
+                        node: NodeId(1),
+                        range: range(1, 70),
+                    },
+                    Location {
+                        node: NodeId(2),
+                        range: range(1, 70),
+                    },
+                    Location {
+                        node: NodeId(3),
+                        range: range(1, 100),
+                    },
+                ],
+                retained_bytes: 10_000,
+            }),
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(mk_fence(k3, inc(1, 11))),
+                        tail: Some(mk_tail(false, 70)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k3, inc(2, 12))),
+                        tail: Some(mk_tail(false, 70)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k3, inc(3, 13))),
+                        tail: Some(mk_tail(false, 100)),
+                    },
+                ],
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 4: Decided with node 3 sole holder of 41..=60 -> INCLUDED and applies cleanly.
+    let k4 = mk_key(4);
+    let s4 = Arc::new(ShardView {
+        shard: ShardId(4),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            key: k4,
+            sequencer: inc(1, 11),
+            replicas: reps,
+            dedup_window_ms: 120_000,
+            created: Slot(15),
+            superseded: Some(Slot(20)),
+            phase: Phase::Decided,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+            committed_prefix: off(40),
+            durable: vec![off(40), off(40), off(60)],
+            decision: Some(Decision {
+                decided_at: Slot(22),
+                version: 0,
+                end: off(60),
+                losses: Vec::new(),
+                sources: vec![
+                    Location {
+                        node: NodeId(1),
+                        range: range(1, 40),
+                    },
+                    Location {
+                        node: NodeId(2),
+                        range: range(1, 40),
+                    },
+                    Location {
+                        node: NodeId(3),
+                        range: range(1, 60),
+                    },
+                ],
+                retained_bytes: 6_000,
+            }),
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(mk_fence(k4, inc(1, 11))),
+                        tail: Some(mk_tail(false, 40)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k4, inc(2, 12))),
+                        tail: Some(mk_tail(false, 40)),
+                    },
+                    MemberEvidence {
+                        fence: Some(mk_fence(k4, inc(3, 13))),
+                        tail: Some(mk_tail(false, 60)),
+                    },
+                ],
+                ..EpochEvidence::default()
+            }),
+        })],
+        high_water: Epoch::new(1),
+        trim: None,
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 20_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 5,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            change: None,
+            settings: Settings::default(),
+        }),
+        nodes: Arc::new(nodes),
+        shards: vec![s0, s1, s2, s3, s4],
+        tokens: Arc::default(),
+        keys: Arc::default(),
+    })));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let g1 = inc(1, 11).to_string();
+    let g3 = inc(3, 13).to_string();
+    let plan_path = dir.path().join("node3-plan.json");
+    let plan_str = plan_path.to_str().expect("utf8");
+
+    // 1. Plan-generation refusals: missing --dry-run, read-only key, live node 1.
+    let no_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &g3,
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_dry.status.code(), Some(2));
+    assert!(!plan_path.exists());
+
+    let denied_gen = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &g3,
+            "--dry-run",
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(denied_gen.status.code(), Some(4));
+    assert!(!plan_path.exists());
+
+    let live_gen = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &g1,
+            "--dry-run",
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(live_gen.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&live_gen.stderr).contains("currently up"));
+    assert!(!plan_path.exists());
+
+    // 2. Generate the plan for down node 3: proposes nothing, writes human-readable JSON,
+    //    lists shards 1, 3, 4 and explicitly explains shards 0 (no_fence) and 2 (has_ordinary_path).
+    let gen_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--destroyed-node",
+            &g3,
+            "--dry-run",
+            "--plan-out",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gen_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let gen_stdout = String::from_utf8_lossy(&gen_out.stdout);
+    assert!(
+        gen_stdout.contains("entries: 3 (excluded: 2)"),
+        "out={gen_stdout}"
+    );
+    assert!(gen_stdout.contains("excluded shard 0"), "out={gen_stdout}");
+    assert!(gen_stdout.contains("no_fence"), "out={gen_stdout}");
+    assert!(gen_stdout.contains("excluded shard 2"), "out={gen_stdout}");
+    assert!(gen_stdout.contains("has_ordinary_path"), "out={gen_stdout}");
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let plan_raw = std::fs::read_to_string(&plan_path).expect("read plan");
+    let plan_json: serde_json::Value = serde_json::from_str(&plan_raw).expect("parse plan json");
+    assert_eq!(plan_json["entries"].as_array().expect("entries").len(), 3);
+    assert_eq!(plan_json["excluded"].as_array().expect("excluded").len(), 2);
+
+    // 3. Plan-apply refusals (every one exits 2 and sends ZERO proposals):
+    //    missing --accept-loss, inconsistent edit, unfenced closing entry, wrong cluster, live node.
+    let no_accept = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(no_accept.status.code(), Some(2));
+
+    let bad_edit_path = dir.path().join("bad-edit.json");
+    let mut edited = plan_json.clone();
+    edited["entries"][0]["reviewed"]["end"] = serde_json::json!(99);
+    std::fs::write(
+        &bad_edit_path,
+        serde_json::to_vec_pretty(&edited).expect("ser"),
+    )
+    .expect("write");
+    let bad_edit = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--plan",
+            bad_edit_path.to_str().expect("utf8"),
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_edit.status.code(), Some(2));
+
+    let unfenced_path = dir.path().join("unfenced-edit.json");
+    let mut unfenced = plan_json.clone();
+    unfenced["entries"][0]["expected_state"] = serde_json::json!("closing");
+    std::fs::write(
+        &unfenced_path,
+        serde_json::to_vec_pretty(&unfenced).expect("ser"),
+    )
+    .expect("write");
+    let bad_unfenced = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--plan",
+            unfenced_path.to_str().expect("utf8"),
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_unfenced.status.code(), Some(2));
+
+    let other_cluster_path = dir.path().join("other-cluster.json");
+    let mut other_cluster = plan_json.clone();
+    other_cluster["cluster_id"] = serde_json::json!("ff".repeat(16));
+    std::fs::write(
+        &other_cluster_path,
+        serde_json::to_vec_pretty(&other_cluster).expect("ser"),
+    )
+    .expect("write");
+    let bad_cluster = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--plan",
+            other_cluster_path.to_str().expect("utf8"),
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_cluster.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_cluster.stderr).contains("belongs to cluster"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_cluster.stderr)
+    );
+
+    // Flip node 3 to UP before applying: refused with exit 2 and zero proposals.
+    {
+        let mut live3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut live3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(live3)));
+    }
+    let up_refused = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(up_refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&up_refused.stderr).contains("currently UP"),
+        "stderr={}",
+        String::from_utf8_lossy(&up_refused.stderr)
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // Flip node 3 back down AND race a completed repair on shard 3 epoch 1
+    // (shard 3 transitions to Recovered before the plan applies).
+    {
+        let mut raced = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut raced.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = false;
+        let s3_mut = Arc::make_mut(&mut raced.shards[3]);
+        let ep3 = Arc::make_mut(&mut s3_mut.epochs[0]);
+        ep3.phase = Phase::Recovered;
+        ep3.recovered = Some(Slot(35));
+        backend.set_registry_view(Some(Arc::new(raced)));
+    }
+
+    // 4. Apply the plan: shard 1 applies, shard 3 is skipped (completed repair),
+    //    shard 4 applies, shard 0 (unfenced) is untouched, exit code is 1 (not all applied).
+    let apply1 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+            "--reason",
+            "node 3 disk destroyed",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply1.status.code(),
+        Some(1),
+        "partial apply with a skipped entry must exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&apply1.stdout),
+        String::from_utf8_lossy(&apply1.stderr)
+    );
+    let rep1: serde_json::Value = serde_json::from_slice(&apply1.stdout).expect("apply1 json");
+    assert_eq!(rep1["total"], 3);
+    assert_eq!(rep1["applied"], 2);
+    assert_eq!(rep1["skipped"], 1);
+    assert_eq!(rep1["failed"], 0);
+    assert_eq!(rep1["outcomes"][0]["shard"], 1);
+    assert_eq!(rep1["outcomes"][0]["status"], "applied");
+    assert_eq!(rep1["outcomes"][1]["shard"], 3);
+    assert_eq!(rep1["outcomes"][1]["status"], "skipped");
+    assert_eq!(rep1["outcomes"][2]["shard"], 4);
+    assert_eq!(rep1["outcomes"][2]["status"], "applied");
+
+    // Verify no AbandonEpoch was ever proposed and shard 0 stayed Closing, shard 3 stayed Recovered.
+    let cmds1 = backend.recorded_admin_commands();
+    assert_eq!(cmds1.len(), 3);
+    assert!(
+        cmds1
+            .iter()
+            .all(|(_, c)| matches!(c, RegistryCommand::ForceEnd { .. })),
+        "plan must never propose AbandonEpoch or expand beyond ForceEnd"
+    );
+    let snap1 = backend.registry_view_snapshot().expect("snap1");
+    assert_eq!(snap1.shards[0].epochs[0].phase, Phase::Closing);
+    assert_eq!(snap1.shards[1].epochs[0].phase, Phase::Decided);
+    assert_eq!(snap1.shards[1].epochs[0].evidence.forced.len(), 1);
+    assert_eq!(snap1.shards[3].epochs[0].phase, Phase::Recovered);
+    assert!(snap1.shards[3].epochs[0].evidence.forced.is_empty());
+    assert_eq!(
+        snap1.shards[4].epochs[0]
+            .decision
+            .as_ref()
+            .expect("d")
+            .version,
+        1
+    );
+    assert_eq!(snap1.shards[4].epochs[0].evidence.forced.len(), 1);
+
+    // 5. Second run of the exact same plan: request_ids from the file replay idempotently
+    //    without applying anything twice (forced count and decision versions do not move).
+    let apply2 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            plan_str,
+            "--accept-loss",
+            "--reason",
+            "node 3 disk destroyed",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(apply2.status.code(), Some(1));
+    let rep2: serde_json::Value = serde_json::from_slice(&apply2.stdout).expect("apply2 json");
+    assert_eq!(rep2["applied"], 2);
+    assert_eq!(rep2["skipped"], 1);
+    assert_eq!(rep2["failed"], 0);
+    let snap2 = backend.registry_view_snapshot().expect("snap2");
+    assert_eq!(snap2.shards[1].epochs[0].evidence.forced.len(), 1);
+    assert_eq!(snap2.shards[4].epochs[0].evidence.forced.len(), 1);
+    assert_eq!(
+        snap2.shards[4].epochs[0]
+            .decision
+            .as_ref()
+            .expect("d")
+            .version,
+        1
+    );
+
+    // 6. All-applied plan (dropping the skipped shard 3 entry): exits 0 on replay because
+    //    every entry in the file is applied idempotently, and exits 1 with NonceConflict if
+    //    re-run with a different --reason.
+    let subset_path = dir.path().join("applied-only.json");
+    let mut subset = plan_json.clone();
+    subset["entries"] = serde_json::json!([plan_json["entries"][0], plan_json["entries"][2]]);
+    std::fs::write(
+        &subset_path,
+        serde_json::to_vec_pretty(&subset).expect("ser"),
+    )
+    .expect("write");
+
+    let all_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            subset_path.to_str().expect("utf8"),
+            "--accept-loss",
+            "--reason",
+            "node 3 disk destroyed",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        all_ok.status.code(),
+        Some(0),
+        "all-applied plan must exit 0; stdout={}",
+        String::from_utf8_lossy(&all_ok.stdout)
+    );
+    let rep_ok: serde_json::Value = serde_json::from_slice(&all_ok.stdout).expect("rep_ok");
+    assert_eq!(rep_ok["applied"], 2);
+    assert_eq!(rep_ok["skipped"], 0);
+    assert_eq!(rep_ok["failed"], 0);
+
+    let diff_reason = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "force-end",
+            "--plan",
+            subset_path.to_str().expect("utf8"),
+            "--accept-loss",
+            "--reason",
+            "different reason causes nonce conflict",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(diff_reason.status.code(), Some(1));
+    let rep_conf: serde_json::Value =
+        serde_json::from_slice(&diff_reason.stdout).expect("rep_conf");
+    assert_eq!(rep_conf["failed"], 2);
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
 async fn cli_shard_force_end_against_real_node() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;

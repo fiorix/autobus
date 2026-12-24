@@ -2785,3 +2785,326 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
+
+#[tokio::test]
+async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusions() {
+    use autobus_core::id::{Epoch, EpochKey, Incarnation, NodeId, Offset, ShardId, Slot};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        Decision, EpochEvidence, EpochView, FenceReceipt, Location, MemberEvidence, NodeState,
+        Phase, TailReport,
+    };
+    use autobus_nats::ShardForceEndPlanRequest;
+
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let mut view = (*build_rich_view()).clone();
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    // Node 4 is down at boot 24.
+    {
+        let nm = Arc::make_mut(&mut view.nodes);
+        let n4 = nm.get_mut(&NodeId(4)).expect("node 4");
+        n4.boot = Some(Slot(24));
+        n4.state = NodeState::Blocked;
+        n4.up = false;
+    }
+
+    // Shard 0 epoch 1: Closing (unfenced) naming node 4 -> excluded (`no_fence`).
+    let s0_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    {
+        let s0 = Arc::make_mut(&mut view.shards[0]);
+        s0.epochs = vec![Arc::new(EpochView {
+            key: s0_k1,
+            sequencer: inc(1, 11),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: Some(Slot(25)),
+            phase: Phase::Closing,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(30),
+            durable: vec![off(30), off(30), off(30)],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::default(),
+        })];
+    }
+
+    // Shard 1 epoch 1: Fenced with members 1 & 2 dirty and node 4 silent -> INCLUDED.
+    let s1_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(1),
+        epoch: Epoch::FIRST,
+    };
+    {
+        let s1 = Arc::make_mut(&mut view.shards[1]);
+        s1.epochs = vec![Arc::new(EpochView {
+            key: s1_k1,
+            sequencer: inc(1, 11),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: Some(Slot(25)),
+            phase: Phase::Fenced,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2)],
+            committed_prefix: off(50),
+            durable: vec![off(70), off(50), off(40)],
+            decision: None,
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s1_k1,
+                            member: inc(1, 11),
+                            answered_by: inc(1, 11),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(70),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(70),
+                            retained_bytes: 7_000,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s1_k1,
+                            member: inc(2, 12),
+                            answered_by: inc(2, 12),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(50),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(50),
+                            retained_bytes: 5_000,
+                        }),
+                    },
+                    MemberEvidence::default(),
+                ],
+                ..EpochEvidence::default()
+            }),
+        })];
+    }
+
+    // Shard 2 epoch 1: Decided with node 4 sole holder of 41..=60 -> INCLUDED.
+    let s2_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(2),
+        epoch: Epoch::FIRST,
+    };
+    {
+        let s2 = Arc::make_mut(&mut view.shards[2]);
+        s2.epochs = vec![Arc::new(EpochView {
+            key: s2_k1,
+            sequencer: inc(1, 11),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            superseded: Some(Slot(25)),
+            phase: Phase::Decided,
+            last_transition_ms: 10_000,
+            fenced: vec![NodeId(1), NodeId(2), NodeId(4)],
+            committed_prefix: off(40),
+            durable: vec![off(40), off(40), off(60)],
+            decision: Some(Decision {
+                decided_at: Slot(27),
+                version: 0,
+                end: off(60),
+                losses: Vec::new(),
+                sources: vec![
+                    Location {
+                        node: NodeId(1),
+                        range: OffsetRange::new(off(1), off(40)).expect("r"),
+                    },
+                    Location {
+                        node: NodeId(2),
+                        range: OffsetRange::new(off(1), off(40)).expect("r"),
+                    },
+                    Location {
+                        node: NodeId(4),
+                        range: OffsetRange::new(off(1), off(60)).expect("r"),
+                    },
+                ],
+                retained_bytes: 6_000,
+            }),
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s2_k1,
+                            member: inc(1, 11),
+                            answered_by: inc(1, 11),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(40),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(40),
+                            retained_bytes: 4_000,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s2_k1,
+                            member: inc(2, 12),
+                            answered_by: inc(2, 12),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(40),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(40),
+                            retained_bytes: 4_000,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: Some(FenceReceipt {
+                            key: s2_k1,
+                            member: inc(4, 14),
+                            answered_by: inc(4, 14),
+                            applied: Slot(26),
+                        }),
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(60),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(60),
+                            retained_bytes: 6_000,
+                        }),
+                    },
+                ],
+                ..EpochEvidence::default()
+            }),
+        })];
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| async move {
+        Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(3),
+            verbose: false,
+        })
+        .await
+        .expect("connect")
+    };
+    let admin_client = connect(admin_seed).await;
+    let read_client = connect(read_seed).await;
+
+    let plan_req = ShardForceEndPlanRequest {
+        destroyed_node: format!("{GEN2}:4:24"),
+        dry_run: true,
+        after_shard: None,
+    };
+
+    // 1. Non-admin is refused with 403.
+    assert!(matches!(
+        read_client.force_end_plan(&plan_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+    ));
+
+    // 2. dry_run=false is refused with 400.
+    let mut bad_dry = plan_req.clone();
+    bad_dry.dry_run = false;
+    assert!(matches!(
+        admin_client.force_end_plan(&bad_dry).await,
+        Err(ClientError::Server(ref env)) if env.error.code == 400
+    ));
+
+    // 3. Live node 1 is refused with 409 node_is_up.
+    let live_req = ShardForceEndPlanRequest {
+        destroyed_node: format!("{GEN2}:1:11"),
+        dry_run: true,
+        after_shard: None,
+    };
+    assert!(matches!(
+        admin_client.force_end_plan(&live_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409 && env.error.reason == "node_is_up"
+    ));
+
+    // 4. Down node 4 produces the exact 2 plan entries and 1 unfenced exclusion, proposing nothing.
+    let resp = admin_client
+        .force_end_plan(&plan_req)
+        .await
+        .expect("plan ok");
+    assert!(resp.dry_run);
+    assert_eq!(resp.cluster_id, CLUSTER.to_string());
+    assert_eq!(resp.entries.len(), 2);
+    assert_eq!(
+        (
+            resp.entries[0].shard,
+            resp.entries[0].expected_state.as_str()
+        ),
+        (1, "fenced")
+    );
+    assert_eq!(
+        (
+            resp.entries[1].shard,
+            resp.entries[1].expected_state.as_str()
+        ),
+        (2, "decided")
+    );
+    assert_eq!(resp.excluded.len(), 1);
+    assert_eq!(
+        (resp.excluded[0].shard, resp.excluded[0].reason.as_str()),
+        (0, "no_fence")
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    admin_client.close().await;
+    read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
