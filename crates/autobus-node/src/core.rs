@@ -1952,6 +1952,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             Work::Request(request) => self.request(request),
             Work::ToSequencer(reply) => {
+                // The answer waited here while the registry's events were
+                // taken, and its member may have been banned since it
+                // came in. The word of a banned boot commits nothing,
+                // whenever it was given: a publish is acknowledged on the
+                // answers of members that may still take part.
+                let from = match &reply {
+                    Reply::Store { responder, .. } => Some(*responder),
+                    Reply::Durable { member, .. } => Some(member.replica),
+                    _ => None,
+                };
+                if from.is_some_and(|boot| self.view.is_banned(boot)) {
+                    return;
+                }
                 let mut out = Vec::new();
                 if let Some(process) = &mut self.process {
                     for sequencer in process.sequencers.values_mut() {

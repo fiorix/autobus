@@ -2383,6 +2383,107 @@ fn nothing_is_taken_from_a_boot_that_was_banned_with_its_epoch() {
 }
 
 #[test]
+fn an_answer_that_waited_while_its_member_was_banned_commits_nothing() {
+    let mut cluster = Cluster::of(4);
+    let view = cluster.view();
+    let current = |shard: u32| {
+        view.shards
+            .get(shard as usize)
+            .and_then(|shard| shard.current())
+            .expect("an epoch")
+            .clone()
+    };
+    // Two epochs: one to abandon, and one that its owners do not
+    // sequence but two of them hold a copy of.
+    let (given_up, kept) = (0..SHARDS)
+        .flat_map(|a| (0..SHARDS).map(move |b| (a, b)))
+        .map(|(a, b)| (current(a), current(b)))
+        .find(|(given_up, kept)| given_up.replica(kept.sequencer.node).is_none())
+        .expect("two such epochs among the shards");
+    let name = (0..64)
+        .map(|n| format!("q{n}"))
+        .find(|name| shard_of(&queue(name), SHARDS) == kept.key.shard)
+        .expect("a queue of the shard");
+    let sequencer = kept.sequencer.node.0;
+    let (first, second) = {
+        let mut rest = kept
+            .replicas
+            .iter()
+            .map(|member| member.node.0)
+            .filter(|node| *node != sequencer);
+        (
+            rest.next().expect("a member"),
+            rest.next().expect("another"),
+        )
+    };
+    // A publish is stored by all three. The second member's answer
+    // arrives, the first member's is still on its way.
+    let token = cluster.submit(sequencer, &name, None);
+    for outbound in cluster.core(sequencer).take_outbound() {
+        cluster.carry(sequencer, outbound);
+    }
+    cluster.core(sequencer).poll();
+    let mut held = Vec::new();
+    for member in [first, second] {
+        cluster.core(member).poll();
+        for outbound in cluster.core(member).take_outbound() {
+            if member == first {
+                held.push(outbound);
+            } else {
+                cluster.carry(member, outbound);
+            }
+        }
+    }
+    assert_eq!(cluster.acked(sequencer, token), None);
+    // The other epoch is given up, and with it the boots of both
+    // members are banned. The sequencer has still to hear of it when the
+    // first member's answer comes in.
+    let abandon = Command::AbandonEpoch {
+        request_id: [4; 16],
+        by: ADMIN,
+        key: given_up.key,
+        sequencer: given_up.sequencer,
+        members: given_up.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: "the rack burned".to_owned(),
+    };
+    let all: Vec<NodeId> = cluster.nodes().map(NodeId).collect();
+    {
+        let mut log = cluster.log.borrow_mut();
+        assert!(log.registry.suspect(&all, given_up.sequencer.node));
+        log.registry
+            .propose(NodeId(sequencer), vec![abandon])
+            .expect("a process that may propose");
+        log.serve(NodeId(sequencer));
+    }
+    assert!(
+        cluster
+            .view()
+            .is_banned(kept.replica(NodeId(first)).expect("a member"))
+    );
+    let mut answers = 0;
+    for outbound in held {
+        let Outbound::Reply { origin, message } = outbound else {
+            continue;
+        };
+        let back = Origin {
+            peer: cluster.peer_id(first),
+            class: origin.class,
+            dialed: true,
+            link: origin.link,
+        };
+        cluster.core(sequencer).peer(back, message);
+        answers += 1;
+    }
+    assert!(answers > 0, "the member answered");
+    // The answer was taken in before the ban was known and is used after:
+    // the publish is not acknowledged on it.
+    let outcome = cluster.acked(sequencer, token);
+    assert!(!matches!(outcome, Some(Ok(_))), "{outcome:?}");
+}
+
+#[test]
 fn a_commit_is_seen_though_its_sequencer_dies_before_anybody_looks() {
     let mut cluster = Cluster::new();
     let (sequencer, _, _) = others(&cluster, "orders");
