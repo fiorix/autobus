@@ -320,6 +320,30 @@ impl State {
         Ok(Applied::StopSequencer)
     }
 
+    /// Puts copies on record while the epoch still waits for others. It
+    /// only ever adds, so neither the order nor the number of times that a
+    /// copy is told of makes a difference.
+    pub(crate) fn repaired(
+        &mut self,
+        key: EpochKey,
+        receipts: &[RepairReceipt],
+        changes: &mut Changes,
+    ) -> Outcome {
+        let (at, mut epoch) = self.draft(key, &[Phase::Decided])?;
+        let Some(decision) = &epoch.decision else {
+            return Err(epoch.wrong_state());
+        };
+        if receipts.is_empty() {
+            return Err(Rejected::Invalid);
+        }
+        let told = self.check_receipts(&epoch, decision, receipts)?;
+        epoch.add_copies(told);
+        if epoch != *self.epoch(at) {
+            self.commit(at, epoch, changes);
+        }
+        Ok(Applied::Repaired)
+    }
+
     pub(crate) fn recovered(
         &mut self,
         slot: Slot,
@@ -337,16 +361,8 @@ impl State {
             return Err(epoch.wrong_state());
         };
         let receipts = self.check_receipts(&epoch, decision, receipts)?;
-        let copies: Vec<Copies> = receipts
-            .iter()
-            .flat_map(|receipt| {
-                let node = receipt.holder.node;
-                receipt.ranges.iter().map(move |range| Copies {
-                    node,
-                    range: *range,
-                })
-            })
-            .collect();
+        // Only what is vouched for now counts, and not what is on record.
+        let copies: Vec<Copies> = receipts.iter().flat_map(Receipt::copies).collect();
         let need = u32::try_from(epoch.members.len()).unwrap_or(u32::MAX);
         for stretch in epoch.repair() {
             if let Some((range, have)) = first_shortfall(stretch, &copies, need) {
@@ -360,10 +376,11 @@ impl State {
             return Err(Rejected::StopRequired);
         }
 
-        let mut locations = epoch.history_copies(epoch.repair_from());
-        locations.extend(clip(&copies, &epoch.retained()));
-        epoch.locations = normalize(locations);
-        epoch.receipts = receipts;
+        // What was put on record before stays. It can lie where no copy is
+        // asked for any more, because more was proven since.
+        let history = epoch.history_copies(epoch.repair_from());
+        epoch.locations.extend(history);
+        epoch.add_copies(receipts);
         let window_ms = epoch.dedup_window_ms;
         let shard = &mut self.shards[at.shard];
         if lossy {
@@ -881,6 +898,49 @@ impl EpochState {
         clip(&normalize(copies), &stretches)
     }
 
+    /// Adds what `told` proves of the retained records to the receipts and
+    /// the locations.
+    fn add_copies(&mut self, told: Vec<Receipt>) {
+        let stretches = self.retained();
+        let mut proven: BTreeMap<Incarnation, Vec<OffsetRange>> = BTreeMap::new();
+        for receipt in told {
+            let kept = clip(&receipt.copies().collect::<Vec<_>>(), &stretches);
+            if !kept.is_empty() {
+                let ranges = proven.entry(receipt.holder).or_default();
+                ranges.extend(kept.iter().map(|copy| copy.range));
+                self.locations.extend(kept);
+            }
+        }
+        for receipt in self.receipts.drain(..) {
+            let ranges = proven.entry(receipt.holder).or_default();
+            ranges.extend(receipt.ranges);
+        }
+        let receipts = proven.into_iter().map(|(holder, ranges)| Receipt {
+            holder,
+            ranges: union(ranges),
+        });
+        self.receipts = receipts.collect();
+        self.locations = normalize(std::mem::take(&mut self.locations));
+    }
+
+    /// Whether the locations lie in what is retained, in order and joined
+    /// where they touch.
+    pub(crate) fn has_sound_locations(&self) -> bool {
+        let kept = clip(&self.locations, &self.retained());
+        normalize(kept) == self.locations
+    }
+
+    /// Whether the receipts are in order, one of each holder, and none
+    /// without a range.
+    pub(crate) fn has_sound_receipts(&self) -> bool {
+        let mut holders = self.receipts.windows(2);
+        let mut receipts = self.receipts.iter();
+        holders.all(|pair| pair[0].holder < pair[1].holder)
+            && receipts.all(|receipt| {
+                !receipt.ranges.is_empty() && union(receipt.ranges.clone()) == receipt.ranges
+            })
+    }
+
     /// Adds `range` to the losses of a decided epoch.
     ///
     /// Apply cannot test whether a copy survives. It requires the operator
@@ -913,6 +973,16 @@ impl EpochState {
         decision.sources = clip(&decision.sources, &stretches);
         self.locations = clip(&self.locations, &stretches);
         Ok(())
+    }
+}
+
+impl Receipt {
+    fn copies(&self) -> impl Iterator<Item = Copies> {
+        let node = self.holder.node;
+        self.ranges.iter().map(move |range| Copies {
+            node,
+            range: *range,
+        })
     }
 }
 

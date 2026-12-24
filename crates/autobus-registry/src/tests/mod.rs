@@ -368,6 +368,14 @@ impl Rig {
         }
     }
 
+    /// What tells of the same receipts before the epoch is recovered.
+    pub fn repaired(&self, key: EpochKey, receipts: &[(u64, &[OffsetRange])]) -> Command {
+        let Command::Recovered { receipts, .. } = self.recovered(key, receipts) else {
+            unreachable!("made above");
+        };
+        Command::Repaired { key, receipts }
+    }
+
     /// `command`, a forced end, with what an operator would be shown right
     /// now, its own answers included, as the reviewed end and losses.
     pub fn review(&self, mut command: Command) -> Command {

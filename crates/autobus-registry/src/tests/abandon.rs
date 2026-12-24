@@ -544,8 +544,9 @@ fn nothing_is_taken_from_a_banned_incarnation() {
     rig.by(speaker, command).expect("decided");
     let whole = [range(1, 6)];
     let nodes = [speaker, sequencer, silent].map(|node| (node, &whole[..]));
-    let command = rig.recovered(y, &nodes);
-    assert_eq!(rig.by(speaker, command), REFUSED, "a copy of a banned boot");
+    for command in [rig.recovered(y, &nodes), rig.repaired(y, &nodes)] {
+        assert_eq!(rig.by(speaker, command), REFUSED, "a copy of a banned boot");
+    }
     rig.boot(silent);
     let command = rig.recovered(y, &nodes);
     rig.by(speaker, command).expect("recovered");
