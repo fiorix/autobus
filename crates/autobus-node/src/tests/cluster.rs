@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::Waker;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
@@ -24,13 +25,13 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::Record;
 use autobus_core::registry::{
-    Applied, Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId,
-    RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
+    Applied, Bootstrap, Command, HaltReason, Outcome, RegistryClient, RegistryEvent, RegistryView,
+    RequestId, Settings,
 };
 use autobus_core::store::StoreEvent;
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Request, Seal};
-use autobus_registry::{Registry, SCHEMA_VERSION, TestNode};
+use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
 use autobus_shard::oracle::{Oracle, hold};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::Memory;
@@ -39,9 +40,12 @@ use bytes::Bytes;
 use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
 use crate::{Config, Core, Outbound, Status};
 
+// How many of the nodes vote. They come first.
+const VOTERS: usize = 3;
+
 // The one applied log and everything that was applied to it.
 struct Log {
-    registry: Registry,
+    registry: ScriptedRegistry,
     // The account of the run that is kept apart from the nodes: every
     // state the log goes through is shown to it, in order.
     oracle: Oracle,
@@ -61,41 +65,76 @@ struct Log {
     leads: Option<bool>,
 }
 
-// One node's handle on the shared log.
+// One node's handle on the shared log: a client of the scripted registry
+// that has consensus at its best whenever the node looks.
 struct Voice {
     log: Rc<RefCell<Log>>,
-    pending: VecDeque<(RequestId, Vec<Command>)>,
-    barriers: VecDeque<(RequestId, MonoTime)>,
-    events: VecDeque<RegistryEvent>,
-    requests: u64,
+    node: NodeId,
     process: [u8; 16],
-    boot: Option<Incarnation>,
-    // The last slot this node was shown.
-    seen: Slot,
-    // What this node was last told about leading.
-    told_leads: Option<bool>,
+    client: ScriptedClient,
+}
+
+impl Voice {
+    fn new(log: &Rc<RefCell<Log>>, node: NodeId, process: [u8; 16]) -> Self {
+        let mut inner = log.borrow_mut();
+        // Nodes without a vote never lead, whatever a test says.
+        let votes = node.0 <= VOTERS as u64;
+        let leads = votes && inner.leads.unwrap_or(true);
+        inner.registry.set_leads(node, leads);
+        let client = inner.registry.start(node, Waker::noop().clone());
+        inner.registry.advance(node, u64::MAX);
+        drop(inner);
+        Self {
+            log: Rc::clone(log),
+            node,
+            process,
+            client,
+        }
+    }
+}
+
+impl Log {
+    // Lands the next proposal of `node`, shows the node everything and
+    // lets its barriers pass.
+    fn serve(&mut self, node: NodeId) {
+        if let Some(leads) = self.leads {
+            self.registry
+                .set_leads(node, leads && node.0 <= VOTERS as u64);
+        }
+        let flights = self.registry.flights();
+        if let Some(flight) = flights.iter().find(|flight| flight.node == node) {
+            self.registry.land(&[flight.id]);
+            let step = self.registry.steps().last().expect("it landed");
+            hold(self.oracle.applied(&step.view, self.clock.0.0.get()));
+            for landed in &step.landed {
+                let settled = landed.settled.clone().expect("on record");
+                let commands = landed.commands.iter().cloned();
+                self.applied.extend(commands.zip(settled.outcomes));
+            }
+        }
+        self.registry.advance(node, u64::MAX);
+        for barrier in self.registry.barriers() {
+            if barrier.node == node {
+                self.registry.pass_barrier(node, barrier.request);
+            }
+        }
+    }
 }
 
 impl RegistryClient for Voice {
     fn view(&self) -> Arc<RegistryView> {
-        self.log.borrow().registry.view().expect("bootstrapped")
+        self.client.view()
     }
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
-        self.requests += 1;
-        let request = RequestId(self.requests);
-        self.pending.push_back((request, commands));
-        request
+        self.client.submit(commands)
     }
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
-        self.requests += 1;
-        let request = RequestId(self.requests);
-        self.barriers.push_back((request, now));
         let mut log = self.log.borrow_mut();
         log.barriers += 1;
         *log.barriers_by.entry(self.process).or_default() += 1;
-        request
+        self.client.read_barrier(now)
     }
 
     fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
@@ -105,83 +144,21 @@ impl RegistryClient for Voice {
             log.on_probed.pop_front()
         };
         if let Some(commands) = follows {
-            self.requests += 1;
-            self.pending.push_back((RequestId(self.requests), commands));
+            self.client.submit(commands);
         }
     }
 
     fn poll(&mut self) -> Option<RegistryEvent> {
-        if let Some(event) = self.events.pop_front() {
+        if let Some(event) = self.client.poll() {
             return Some(event);
         }
-        if let Some(question) = self.log.borrow_mut().probes.pop_front() {
+        let mut log = self.log.borrow_mut();
+        if let Some(question) = log.probes.pop_front() {
             return Some(question);
         }
-        let leads = self.log.borrow().leads;
-        if leads != self.told_leads {
-            self.told_leads = leads;
-            if let Some(leads) = leads {
-                return Some(RegistryEvent::Leads(leads));
-            }
-        }
-        if let Some((request, commands)) = self.pending.pop_front() {
-            let booting = matches!(commands[..], [Command::Boot { .. }]);
-            let proposal = Proposal {
-                version: SCHEMA_VERSION,
-                id: ProposalId {
-                    process: self.process,
-                    seq: request.0,
-                },
-                from: if booting { None } else { self.boot },
-                commands: commands.clone(),
-            };
-            let mut log = self.log.borrow_mut();
-            let slot = log.registry.next_slot();
-            let entry = log.registry.apply(slot, &proposal).expect("in order");
-            if let [Ok(Applied::Boot { incarnation })] = entry.outcomes[..] {
-                self.boot = Some(incarnation);
-            }
-            log.applied
-                .extend(commands.into_iter().zip(entry.outcomes.iter().cloned()));
-            let (state, now_ms) = (
-                log.registry.view().expect("bootstrapped"),
-                log.clock.0.0.get(),
-            );
-            hold(log.oracle.applied(&state, now_ms));
-            self.seen = slot;
-            // The view also holds what others applied since this node
-            // last looked.
-            self.events.push_back(RegistryEvent::Applied {
-                view: log.registry.view().expect("bootstrapped"),
-                changed: Changed {
-                    all: true,
-                    ..Changed::default()
-                },
-            });
-            self.events.push_back(RegistryEvent::Completed {
-                request,
-                slot,
-                outcomes: entry.outcomes,
-            });
-            return self.events.pop_front();
-        }
-        let view = self.view();
-        if view.applied > self.seen {
-            self.seen = view.applied;
-            return Some(RegistryEvent::Applied {
-                view,
-                changed: Changed {
-                    all: true,
-                    ..Changed::default()
-                },
-            });
-        }
-        let (request, started) = self.barriers.pop_front()?;
-        Some(RegistryEvent::Barrier {
-            request,
-            started,
-            slot: self.seen,
-        })
+        log.serve(self.node);
+        drop(log);
+        self.client.poll()
     }
 }
 
@@ -264,10 +241,18 @@ impl Cluster {
             weight: 1,
             zone: None,
         };
-        let registry = Registry::with_nodes(bootstrap, vec![other; count - 1]).expect("a cluster");
+        let registry = {
+            let voters = count.min(VOTERS);
+            ScriptedRegistry::new(
+                bootstrap,
+                vec![other.clone(); voters - 1],
+                vec![other; count - voters],
+            )
+            .expect("a cluster")
+        };
         let clock = TestClock::default();
         let mut oracle = Oracle::new(120_000);
-        hold(oracle.applied(&registry.view().expect("bootstrapped"), 0));
+        hold(oracle.applied(&registry.view(), 0));
         let mut cluster = Self {
             log: Rc::new(RefCell::new(Log {
                 registry,
@@ -310,23 +295,13 @@ impl Cluster {
     }
 
     fn start(&mut self, node: u64) {
-        let seen = self.view().applied;
+        let log = Rc::clone(&self.log);
         let member = &mut self.members[node as usize - 1];
         assert!(member.core.is_none(), "one process at a time");
         member.starts += 1;
         let nonce = [node as u8 * 16 + member.starts; 16];
         let store = Stepped::new(member.disk.open(storage_config()).expect("opens"));
-        let voice = Voice {
-            log: Rc::clone(&self.log),
-            pending: VecDeque::new(),
-            barriers: VecDeque::new(),
-            events: VecDeque::new(),
-            requests: 0,
-            process: nonce,
-            boot: None,
-            seen,
-            told_leads: None,
-        };
+        let voice = Voice::new(&log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
             nonce,
@@ -341,7 +316,7 @@ impl Cluster {
     }
 
     fn view(&self) -> Arc<RegistryView> {
-        self.log.borrow().registry.view().expect("bootstrapped")
+        self.log.borrow().registry.view()
     }
 
     fn core(&mut self, node: u64) -> &mut Core<Stepped, Voice, TestClock> {
@@ -2464,15 +2439,19 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         .ok()
         .and_then(|runs| runs.parse().ok())
         .unwrap_or(40);
-    // One seed alone, to look at a schedule that failed.
-    let only = std::env::var("AUTOBUS_RANDOM_SEED")
-        .ok()
-        .and_then(|seed| seed.parse::<u64>().ok());
+    // One seed alone, to look at a schedule that failed, whatever the
+    // number of runs is.
+    let only = std::env::var("AUTOBUS_RANDOM_SEED").ok().map(|seed| {
+        seed.parse::<u64>()
+            .expect("AUTOBUS_RANDOM_SEED is the number of a seed")
+    });
+    let seeds: Vec<u64> = match only {
+        Some(seed) => vec![seed],
+        None => (1..=runs).collect(),
+    };
+    let runs = seeds.len() as u64;
     let mut total = Covered::default();
-    for seed in 1..=runs {
-        if only.is_some_and(|only| only != seed) {
-            continue;
-        }
+    for seed in seeds {
         // A schedule that fails says which it was.
         let _named = Named(seed);
         let (covered, _) = run_schedule(seed);
@@ -2616,17 +2595,7 @@ mod hosts {
     fn start(cluster: &Cluster, wire: &Arc<Mutex<Wire>>, node: u64) -> Handle {
         let store = Stepped::new(Memory::default().open(storage_config()).expect("opens"));
         let nonce = [node as u8; 16];
-        let voice = Voice {
-            log: Rc::clone(&cluster.log),
-            pending: VecDeque::new(),
-            barriers: VecDeque::new(),
-            events: VecDeque::new(),
-            requests: 0,
-            process: nonce,
-            boot: None,
-            seen: cluster.view().applied,
-            told_leads: None,
-        };
+        let voice = Voice::new(&cluster.log, NodeId(node), nonce);
         let config = Config {
             node: NodeId(node),
             nonce,
@@ -2717,8 +2686,7 @@ mod hosts {
             weight: 1,
             admin_key: ADMIN,
         };
-        let registry = Registry::with_nodes(bootstrap, Vec::new()).expect("a cluster");
-        let seen = registry.view().expect("bootstrapped").applied;
+        let registry = ScriptedRegistry::new(bootstrap, Vec::new(), Vec::new()).expect("a cluster");
         let log = Rc::new(RefCell::new(Log {
             registry,
             // Publishes reach this host through its handle, past the rig,
@@ -2734,17 +2702,7 @@ mod hosts {
             leads: None,
         }));
         let shared = Rc::clone(&log);
-        let voice = Voice {
-            log,
-            pending: VecDeque::new(),
-            barriers: VecDeque::new(),
-            events: VecDeque::new(),
-            requests: 0,
-            process: [1; 16],
-            boot: None,
-            seen,
-            told_leads: None,
-        };
+        let voice = Voice::new(&log, NodeId(1), [1; 16]);
         let config = Config {
             node: NodeId(1),
             nonce: [1; 16],
