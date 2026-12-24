@@ -367,39 +367,46 @@ impl Rig {
         }
     }
 
-    /// `command`, a forced end, with what the registry derives right now as
-    /// the reviewed end and losses.
+    /// `command`, a forced end, with what an operator would be shown right
+    /// now, its own answers included, as the reviewed end and losses.
     pub fn review(&self, mut command: Command) -> Command {
-        let view = self.view();
-        let mut booted = view.nodes.keys().filter(|id| view.nodes[id].boot.is_some());
-        let from = booted.find_map(|node| {
-            let by = self.incarnation(node.0);
-            (!view.is_banned(by)).then_some(by)
-        });
-        let mut changed = |end: Offset, losses: Vec<LossRange>| {
-            if let Command::ForceEnd { reviewed, .. } = &mut command {
-                *reviewed = Some(ReviewedEnd { end, losses });
-            }
-            let mut registry = self.registry.clone();
-            let seq = registry.next_slot().0;
+        let Command::ForceEnd {
+            key,
+            reviewed,
+            gone,
+            answers,
+            ..
+        } = &mut command
+        else {
+            return command;
+        };
+        let mut registry = self.registry.clone();
+        if !answers.is_empty() {
+            let nodes = self.view().nodes.clone();
+            let mut booted = nodes.keys().filter(|id| nodes[id].boot.is_some());
+            let slot = registry.next_slot();
+            let fenced = Command::Fenced {
+                key: *key,
+                answers: answers.clone(),
+            };
             let proposal = Proposal {
                 version: 1,
-                id: ProposalId { seq, ..ID },
-                from,
-                commands: vec![command.clone()],
+                id: ProposalId { seq: slot.0, ..ID },
+                from: booted.find_map(|node| {
+                    let by = self.incarnation(node.0);
+                    (!self.view().is_banned(by)).then_some(by)
+                }),
+                commands: vec![fenced],
             };
-            let entry = registry.apply(registry.next_slot(), &proposal);
-            match entry.expect("next slot").outcomes[0] {
-                Err(Rejected::ReviewChanged { end }) => Some(end),
-                _ => None,
-            }
-        };
-        if let Some(end) = changed(Offset::MAX, Vec::new())
-            && changed(end, Vec::new()).is_some()
-        {
-            let tail = end.next().and_then(LossRange::unknown_tail);
-            changed(end, tail.into_iter().collect());
+            registry.apply(slot, &proposal).expect("next slot");
         }
+        let view = registry.view().expect("bootstrapped");
+        let gone = gone.iter().map(|boot| boot.node).collect();
+        let found = view.epoch(*key).and_then(|epoch| epoch.review(&gone).ok());
+        *reviewed = Some(found.unwrap_or(ReviewedEnd {
+            end: Offset::MAX,
+            losses: Vec::new(),
+        }));
         command
     }
 

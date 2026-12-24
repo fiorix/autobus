@@ -115,11 +115,14 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         durable,
     };
     run(&mut rig, 2, command).expect("decided");
-    let (low, high) = (range(4, 4), range(5, 5));
+    // Two members never had the seventh record, and nobody has the sixth
+    // and the eighth.
+    let (low, high) = (range(4, 5), range(7, 7));
+    let last = range(9, 9);
     let receipts: [(u64, &[OffsetRange]); 4] = [
-        (a, &[low, high]),
-        (b, &[high]),
-        (c, &[high, low]),
+        (a, &[low, last, high]),
+        (b, &[high, last]),
+        (c, &[last, high, low]),
         (b, &[low]),
     ];
     let command = rig.recovered(first, &receipts[..2]);
@@ -455,9 +458,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "214c41b10aeab8464b7efd35beb6fff0ae177d6c4aabdfd33216e5280ac4cf8d",
-    "f6f609d63241509afc8a9255661c7f61b308bbff42820020110d44b4d6c7f838",
-    "0f5e595fe9ddeab78b55b07394e9db8b0c4166009377f19bede653755b9e18cd",
+    "b6dcee3ae82eb153efceb54d6596f3ce8b8767d46252654e6c6e8ef25b3688ad",
+    "df804ba5eb37358e1fe673b5053d4baa1560cfad5222fdb2c204521847dc1e80",
+    "84a12cf3e08fbe1848b45b39ddf677508a2986419b3a82edfde1748e6cad638e",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -614,7 +617,7 @@ fn an_abandonment_is_restored_only_as_it_was_written() {
             });
         }),
         ("a source", |s| end_of(s).sources.push(copies())),
-        ("retained bytes", |s| end_of(s).retained_bytes = 1),
+        ("retained bytes", |s| end_of(s).retained_bytes = Some(1)),
         ("a location", |s| abandoned_in(s).locations.push(copies())),
         ("a receipt", |s| {
             let holder = abandoned_in(s).sequencer;

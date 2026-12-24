@@ -211,13 +211,7 @@ impl World {
         let phase = self.rig.epoch(key).phase;
         match self.random.below(27) {
             0..=4 => self.store(e, n),
-            5 => {
-                let epoch = &mut self.epochs[e];
-                if self.alive[n] && epoch.members[n].is_some() && epoch.clean[n] {
-                    epoch.durable[n] |= through(epoch.stored[n]);
-                    epoch.history[n] = epoch.history[n].max(epoch.stored[n]);
-                }
-            }
+            5 => self.sync(e, n),
             6 => self.learn(e, n),
             7 => self.crash(n),
             8 | 9 => self.restart(n),
@@ -286,6 +280,14 @@ impl World {
         epoch.issued = epoch.issued.max(next);
         epoch.stored[n] = next;
         epoch.accepted[n] = epoch.accepted[n].max(next);
+    }
+
+    fn sync(&mut self, e: usize, n: usize) {
+        let epoch = &mut self.epochs[e];
+        if self.alive[n] && epoch.members[n].is_some() && epoch.clean[n] {
+            epoch.durable[n] |= through(epoch.stored[n]);
+            epoch.history[n] = epoch.history[n].max(epoch.stored[n]);
+        }
     }
 
     /// A delayed store reply can still advance the commit of a sequencer
@@ -406,6 +408,42 @@ impl World {
             // Only a store that no longer accepts anything, so that the
             // model does not have to repair its own journal.
             if epoch.fenced[n] && epoch.durable[n] & bit != 0 && epoch.end.is_none() {
+                epoch.durable[n] &= !bit;
+                epoch.damaged[n] |= bit;
+                epoch.clean[n] = false;
+            }
+        }
+        if self.aside.below(3) == 0 {
+            self.lose_power(e);
+        }
+    }
+
+    /// All members of an epoch crash at once and come back with damaged
+    /// disks, some of them at the same record.
+    fn lose_power(&mut self, e: usize) {
+        let members = (0..NODES).filter(|n| self.epochs[e].members[*n].is_some());
+        let members: Vec<usize> = members.collect();
+        for n in &members {
+            for _ in 0..self.aside.below(8) {
+                self.store(e, *n);
+            }
+            self.sync(e, *n);
+            self.kill(*n, false);
+        }
+        for n in &members {
+            self.restart(*n);
+        }
+        if self.epochs[e].end.is_some() {
+            return;
+        }
+        let same = 1 << self.aside.below(6);
+        for n in members {
+            let own = 1 << self.aside.below(6);
+            let bit = if self.aside.below(2) == 0 { own } else { same };
+            // In a later boot than the assigned one the store accepts
+            // nothing more for this epoch.
+            let epoch = &mut self.epochs[e];
+            if epoch.durable[n] & bit != 0 {
                 epoch.durable[n] &= !bit;
                 epoch.damaged[n] |= bit;
                 epoch.clean[n] = false;
@@ -676,6 +714,21 @@ impl World {
             };
             gate = gate.map(|slot| slot.max(decision.decided_at));
             let end = decision.end.get();
+            let unasked = epoch.evidence.forced.is_empty() && epoch.evidence.abandoned.is_none();
+            if truth.end.is_none() && unasked && !decision.losses.is_empty() {
+                // Nobody gave anything up, so a record is lost only if it
+                // is on no disk.
+                let kept = truth.durable.iter().fold(0, |all, held| all | held);
+                let mut lost = decision.losses.iter();
+                let wrong = lost
+                    .find(|l| (1..=MAX_OFFSET).any(|at| l.contains(offset(at)) && holds(kept, at)));
+                assert_eq!(wrong, None, "some disk still has it");
+                let name = match decision.losses.len() {
+                    1 => "lost tail",
+                    _ => "lost between",
+                };
+                *self.applied.entry(name).or_default() += 1;
+            }
             assert_eq!(*truth.end.get_or_insert(end), end, "the end moved");
             for loss in &truth.losses {
                 assert!(decision.losses.contains(loss), "a loss changed");
@@ -998,6 +1051,8 @@ fn random_schedules_keep_what_the_stores_hold() {
         "early loss",
         "fenced",
         "forced",
+        "lost between",
+        "lost tail",
         "missing holder",
         "news",
         "no news",

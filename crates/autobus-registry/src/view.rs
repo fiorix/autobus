@@ -236,7 +236,7 @@ fn epoch_view(epoch: &EpochState) -> EpochView {
             end: d.end,
             losses: d.losses.clone(),
             sources: locations(&d.sources),
-            retained_bytes: d.retained_bytes,
+            retained_bytes: epoch.used_bytes().unwrap_or(0),
         }),
         stopped: epoch.stop.is_some(),
         recovered: epoch.recovered,

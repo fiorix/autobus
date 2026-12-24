@@ -732,7 +732,7 @@ fn the_view_shows_everything_that_was_recorded_of_an_epoch() {
     .expect("confirmed");
     let stop = rig.stop(key, 4);
     rig.run(stop).expect("its own receipt");
-    let whole = [range(1, 5)];
+    let whole = [range(1, 5), range(7, 8)];
     let command = rig.recovered(key, &[a, b, c].map(|node| (node, &whole[..])));
     rig.run(command.clone()).expect("recovered");
     let Command::Recovered { mut receipts, .. } = command else {
