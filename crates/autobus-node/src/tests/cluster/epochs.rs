@@ -2115,3 +2115,118 @@ fn readers_wait_one_turn_for_a_sequencer_that_cannot_reach_a_member() {
         assert_eq!(epoch.phase, Phase::Recovered, "{nodes} nodes");
     }
 }
+
+// A member dies, and the epoch goes on without it: once its sequencer has
+// waited for it long enough, or if there is nothing to store, once the
+// voters take it down. Returns how long the members that are left take
+// from there to an end, whether the member was still up then, and the
+// answers of each proposal that was accepted, with whether each has a tail.
+fn without_one_that_died(busy: bool) -> (u64, bool, Vec<(&'static str, Vec<bool>)>) {
+    let mut cluster = Cluster::strict(4);
+    let [old, _, silent] = cluster.copies("orders");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    cluster.pass(1_000);
+    let key = cluster.epochs("orders")[0].key;
+    cluster.crash(silent);
+    if busy {
+        cluster.submit(old, "orders", None);
+    }
+    let mut closed = None;
+    for step in 0..200 {
+        cluster.pass(50);
+        let epochs = cluster.epochs("orders");
+        if epochs.len() == 1 {
+            continue;
+        }
+        let closed = *closed.get_or_insert(step);
+        if epochs[0].decision.is_none() {
+            continue;
+        }
+        let up = cluster.view().nodes[&NodeId(silent)].up;
+        let log = cluster.log.borrow();
+        let accepted = log.applied.iter().filter(|(_, outcome)| outcome.is_ok());
+        let proposed = accepted.filter_map(|(command, _)| {
+            let (name, of, answers) = match command {
+                Command::Fenced { key, answers } => ("Fenced", key, answers),
+                Command::Decided { key, answers, .. } => ("Decided", key, answers),
+                Command::SealClean { key, answers, .. } => ("SealClean", key, answers),
+                _ => return None,
+            };
+            let tails = answers.iter().map(|answer| answer.tail.is_some());
+            (*of == key).then(|| (name, tails.collect()))
+        });
+        return ((step - closed) * 50, up, proposed.collect());
+    }
+    panic!("the epoch never ends");
+}
+
+#[test]
+fn a_handoff_waits_for_a_silent_member_only_until_the_voters_take_it_down() {
+    let settings = Settings::default();
+    // It may only be slow, so it gets its time to answer clean, and the
+    // two others are heard meanwhile.
+    let (waited, up, proposed) = without_one_that_died(true);
+    assert_eq!((waited, up), (settings.seal_clean_wait_ms, true));
+    assert_eq!(proposed, [("Decided", vec![true, true])]);
+    // It was taken down. The first fence goes on record by itself, before
+    // the member that sent it has read its tail, and that tail is the end.
+    let (waited, up, proposed) = without_one_that_died(false);
+    assert_eq!((waited, up), (0, false));
+    assert_eq!(proposed, [("Fenced", vec![false]), ("Decided", vec![true])]);
+}
+
+#[test]
+fn copies_are_made_while_no_majority_of_the_voters_is_left() {
+    let mut cluster = Cluster::strict(7);
+    let members = cluster.copies("orders");
+    let [old, ..] = members;
+    let voters: Vec<u64> = (1..=3).filter(|node| !members.contains(node)).collect();
+    assert!(voters.len() == 2 && old > 3, "{members:?}");
+    for _ in 0..3 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    // The end is fixed without the sequencer, which comes back without the
+    // second record. Nobody gets to find that out.
+    cluster.lost.extend(["Verify", "Repair"]);
+    cluster.crash(old);
+    cluster.seconds(10);
+    cluster.damage(old, 2);
+    cluster.start(old);
+    cluster.seconds(2);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+    for voter in &voters {
+        cluster.crash(*voter);
+    }
+    cluster.seconds(10);
+    let left: Vec<u64> = cluster.nodes().filter(|n| cluster.running(*n)).collect();
+    for node in &left {
+        assert!(!cluster.core(*node).is_ready(), "{node}");
+    }
+    assert_eq!(cluster.on_disk(old, 2), None);
+    let applied = cluster.view().applied;
+    let carried = cluster.carried.len();
+    // The nodes that are left serve nobody, and work for each other.
+    cluster.lost.clear();
+    cluster.seconds(60);
+    assert!(cluster.on_disk(old, 2).is_some());
+    for node in &left {
+        assert!(!cluster.core(*node).is_ready(), "{node}");
+    }
+    assert_eq!(cluster.view().applied, applied);
+    let repairs = |cluster: &Cluster| {
+        let kinds = cluster.carried[carried..].iter();
+        kinds.filter(|kind| **kind == "Repair").count()
+    };
+    assert_eq!(repairs(&cluster), 1);
+    // A majority only has to put it on record.
+    cluster.start(voters[0]);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Recovered);
+    assert_eq!(repairs(&cluster), 1);
+    cluster.seconds(2);
+    for node in left {
+        assert!(cluster.core(node).is_ready(), "{node}");
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2", "1:3"], "at {node}");
+    }
+}

@@ -843,6 +843,88 @@ fn a_nonce_names_one_process_for_good() {
     assert_eq!(rig.apply(None, command), Err(Rejected::NonceConflict));
 }
 
+/// The boots of processes that started one after the other, and which of
+/// them were accepted.
+#[derive(Clone)]
+struct Processes {
+    rig: Rig,
+    boots: Vec<Command>,
+    accepted: Vec<Option<Incarnation>>,
+    /// The process that has the node.
+    current: Option<usize>,
+}
+
+impl Processes {
+    /// Every order in which processes can start and copies of what they
+    /// sent can be decided, `steps` long.
+    fn go_on(&self, steps: usize, orders: &mut usize) {
+        if steps == 0 {
+            *orders += 1;
+            return;
+        }
+        if self.boots.len() < 3 {
+            let mut next = self.clone();
+            let mut boot = next.rig.boot_command(1);
+            if let Command::Boot { nonce, .. } = &mut boot {
+                *nonce = [next.boots.len() as u8 + 1; 16];
+            }
+            next.boots.push(boot);
+            next.accepted.push(None);
+            next.go_on(steps - 1, orders);
+        }
+        for process in 0..self.boots.len() {
+            let mut next = self.clone();
+            next.decide(process);
+            next.go_on(steps - 1, orders);
+        }
+    }
+
+    /// One more copy of the boot of `process` is decided.
+    fn decide(&mut self, process: usize) {
+        let before = self.rig.state_bytes();
+        let slot = self.rig.registry.next_slot();
+        let outcome = self.rig.apply(None, self.boots[process].clone());
+        match outcome {
+            Ok(Applied::Boot { incarnation }) => {
+                if let Some(first) = self.accepted[process] {
+                    // A copy is told what the first one did, and only
+                    // while nobody else has the node.
+                    assert_eq!((incarnation, self.current), (first, Some(process)));
+                    assert_eq!(self.rig.state_bytes(), before);
+                } else {
+                    assert_eq!(incarnation.boot_slot, slot);
+                    assert!(self.current < Some(process), "an older one is back");
+                    self.accepted[process] = Some(incarnation);
+                    self.current = Some(process);
+                }
+            }
+            Err(Rejected::StaleBoot { current }) => {
+                assert_ne!(self.current, Some(process));
+                assert_eq!(current, self.rig.view().nodes[&NodeId(1)].boot);
+            }
+            other => panic!("{other:?}"),
+        }
+        let has = self.current.and_then(|process| self.accepted[process]);
+        assert_eq!(
+            self.rig.view().nodes[&NodeId(1)].boot,
+            has.map(|incarnation| incarnation.boot_slot)
+        );
+    }
+}
+
+#[test]
+fn a_copy_of_a_boot_gets_the_first_answer_and_never_undoes_a_later_boot() {
+    let start = Processes {
+        rig: Rig::cold(bootstrap(1, 1), Vec::new()),
+        boots: Vec::new(),
+        accepted: Vec::new(),
+        current: None,
+    };
+    let mut orders = 0;
+    start.go_on(8, &mut orders);
+    assert_eq!(orders, 1_094);
+}
+
 #[test]
 fn only_a_voter_advances_time() {
     let mut rig = Rig::new(1, 1, 2);
