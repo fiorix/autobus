@@ -18,19 +18,21 @@ use autobus_core::id::{
     ClusterId, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
 };
 use autobus_core::ingress::{
-    Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
+    Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
+    ReadStart,
 };
-use autobus_core::peer::{Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
+use autobus_core::peer::{Commits, Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
+use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, HaltReason, Outcome, Phase, RegistryClient, RegistryEvent,
-    RegistryView, RequestId, Settings,
+    Applied, Bootstrap, Command, CommitReport, HaltReason, Outcome, Phase, RegistryClient,
+    RegistryEvent, RegistryView, RequestId, Settings,
 };
-use autobus_core::store::StoreEvent;
+use autobus_core::store::{ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{Request, Seal};
+use autobus_core::wire::{RangeCall, RangeDone, RangeReply, Reply, Request, Seal};
 use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
 use autobus_shard::oracle::{Oracle, hold};
 use autobus_shard::sequencer::Limits;
@@ -2210,9 +2212,17 @@ fn check_served(seed: u64, history: &History) {
 // One schedule of publishes, pauses, stops, crashes and cut links, then
 // rest, then the checks every schedule must pass.
 fn run_schedule(seed: u64) -> (Covered, History) {
+    run_schedule_of(3, seed)
+}
+
+fn run_schedule_of(count: usize, seed: u64) -> (Covered, History) {
+    let nodes = count as u64;
+    let pairs: Vec<(u64, u64)> = (1..=nodes)
+        .flat_map(|a| (a + 1..=nodes).map(move |b| (a, b)))
+        .collect();
     let mut covered = Covered::default();
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let mut cluster = Cluster::new();
+    let mut cluster = Cluster::of(count);
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
@@ -2249,32 +2259,32 @@ fn run_schedule(seed: u64) -> (Covered, History) {
                 let ms = [1, 25, 600, 3_100, 5_100][dice.roll(5) as usize];
                 cluster.pass(ms);
             }
-            70..=77 if running.len() == 3 => {
-                let node = running[dice.roll(3) as usize];
+            70..=77 if running.len() == count => {
+                let node = running[dice.roll(nodes) as usize];
                 cluster.drop_node(node, true, &mut seen);
                 covered.crashes += 1;
             }
-            78..=85 if running.len() == 3 => {
-                let node = running[dice.roll(3) as usize];
+            78..=85 if running.len() == count => {
+                let node = running[dice.roll(nodes) as usize];
                 cluster.leave(node, &mut seen);
                 covered.leaves += 1;
             }
             86..=93 => {
-                if let Some(node) = (1..=3).find(|node| !cluster.running(*node)) {
+                if let Some(node) = (1..=nodes).find(|node| !cluster.running(*node)) {
                     cluster.start(node);
                 }
             }
             94..=97 => {
-                let a = 1 + dice.roll(3);
-                let b = 1 + (a + dice.roll(2)) % 3;
+                let a = 1 + dice.roll(nodes);
+                let b = 1 + (a + dice.roll(nodes - 1)) % nodes;
                 if a != b && cluster.running(a) && cluster.running(b) {
                     cluster.cut(a, b);
                     covered.cuts += 1;
                 }
             }
             _ => {
-                for (a, b) in [(1, 2), (1, 3), (2, 3)] {
-                    cluster.heal(a, b);
+                for (a, b) in &pairs {
+                    cluster.heal(*a, *b);
                 }
             }
         }
@@ -2282,10 +2292,10 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     }
     // Rest: every link is back, every node runs, and time passes for
     // whatever recovery is owed.
-    for (a, b) in [(1, 2), (1, 3), (2, 3)] {
-        cluster.heal(a, b);
+    for (a, b) in &pairs {
+        cluster.heal(*a, *b);
     }
-    for node in 1..=3 {
+    for node in 1..=nodes {
         if !cluster.running(node) {
             cluster.start(node);
         }
@@ -2303,7 +2313,7 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     }
     // At rest every node runs, and the shard takes a publish and serves
     // it: whatever recovery was owed is done.
-    for node in 1..=3 {
+    for node in 1..=nodes {
         assert_eq!(cluster.core(node).status(), Status::Running, "seed {seed}");
     }
     let last = cluster.submit(1, "orders", None);
@@ -2321,11 +2331,12 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     );
     // Every node serves the same queue: every record with all it
     // carries, every gap, and the same cursor to go on from.
-    let mut batches: Vec<ReadBatch> = (1..=3)
+    let mut batches: Vec<ReadBatch> = (1..=nodes)
         .map(|node| cluster.read_whole(node, "orders"))
         .collect();
-    assert_eq!(batches[0], batches[1], "seed {seed}");
-    assert_eq!(batches[0], batches[2], "seed {seed}");
+    for other in &batches[1..] {
+        assert_eq!(batches[0], *other, "seed {seed}");
+    }
     let history = History {
         view: cluster.view(),
         sent,
@@ -2337,7 +2348,7 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     let History { seen, batch, .. } = &history;
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
-    for node in 1..=3 {
+    for node in 1..=nodes {
         let due = cluster.core(node).next_deadline();
         assert!(
             due.is_none_or(|due| due > now),
@@ -2375,7 +2386,7 @@ fn run_schedule(seed: u64) -> (Covered, History) {
 // The checks of a schedule are worth what they refuse. Each history here
 // is one that passed, with one thing changed.
 #[test]
-fn with_four_nodes_any_takes_a_publish_and_every_member_serves_it() {
+fn with_four_nodes_any_takes_a_publish_and_any_serves_it() {
     let mut cluster = Cluster::of(4);
     let shard = shard_of(&queue("orders"), SHARDS);
     let view = cluster.view();
@@ -2393,18 +2404,26 @@ fn with_four_nodes_any_takes_a_publish_and_every_member_serves_it() {
         let acked = cluster.publish(node, "orders", None);
         assert_eq!(acked, Ok((1, node, false)), "through node {node}");
     }
-    // The sequencer says what committed a moment after.
+    // The sequencer tells the members what is committed a moment after.
     cluster.pass(25);
-    assert_eq!(
-        cluster.read(sequencer, "orders"),
-        ["1:1", "1:2", "1:3", "1:4"]
-    );
-    for member in members {
+    assert_eq!(cluster.read(sequencer, "orders").len(), 4);
+    // Every node serves all of it, the one without a copy included: it
+    // asks the sequencer for the commit and a member for the records.
+    for node in 1..=4 {
         assert_eq!(
-            cluster.read(member, "orders"),
+            cluster.read(node, "orders"),
             ["1:1", "1:2", "1:3", "1:4"],
-            "at member {member}"
+            "at node {node}"
         );
+    }
+    // A queue of the shard that holds nothing is empty there too, and not
+    // unavailable.
+    let empty = (0..64)
+        .map(|n| format!("empty-{n}"))
+        .find(|name| shard_of(&queue(name), SHARDS) == shard)
+        .expect("a queue of the shard");
+    for node in 1..=4 {
+        assert!(cluster.read(node, &empty).is_empty(), "at node {node}");
     }
 }
 
@@ -2630,6 +2649,265 @@ fn the_oracle_sees_every_record_that_is_stored() {
     };
     cluster.core(sequencer).publish(900, publish);
     cluster.settle();
+}
+
+// Four nodes, with the members of the open epoch of the shard of "orders"
+// and the node that has no part in it. The sequencer comes first.
+fn with_an_outsider() -> (Cluster, Vec<u64>, u64) {
+    let cluster = Cluster::of(4);
+    let view = cluster.view();
+    let epoch = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current())
+        .expect("an epoch");
+    let mut members: Vec<u64> = epoch.replicas.iter().map(|member| member.node.0).collect();
+    members.sort_by_key(|node| *node != epoch.sequencer.node.0);
+    let outsider = (1..=4).find(|node| !members.contains(node));
+    (cluster, members, outsider.expect("a node without a copy"))
+}
+
+fn orders_from(start: ReadStart, wait_ms: u64) -> ReadRequest {
+    ReadRequest {
+        queue: queue("orders"),
+        start,
+        max_items: 100,
+        max_bytes: 1 << 20,
+        wait_ms,
+    }
+}
+
+#[test]
+fn a_node_without_a_copy_starts_at_the_tail_and_waits_for_what_comes() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    for _ in 0..2 {
+        cluster
+            .publish(members[0], "orders", None)
+            .expect("acknowledged");
+    }
+    // From the tail: neither of the two that are there is new.
+    let tail = orders_from(ReadStart::Tail, 10_000);
+    cluster.core(outsider).read(8, tail);
+    cluster.settle();
+    for _ in 0..10 {
+        cluster.pass(100);
+    }
+    assert!(cluster.core(outsider).take_reads().is_empty());
+    // The next one is, and nobody but the sequencer can tell this node.
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    for _ in 0..3 {
+        cluster.pass(100);
+    }
+    assert_eq!(delivered(&cluster.read_of(outsider, 8)), ["1:3"]);
+    // A wait that brings nothing ends empty, at its time.
+    cluster
+        .core(outsider)
+        .read(9, orders_from(ReadStart::Tail, 1_000));
+    for _ in 0..12 {
+        cluster.pass(100);
+    }
+    assert!(cluster.read_of(outsider, 9).items.is_empty());
+}
+
+#[test]
+fn a_read_goes_to_the_next_holder_when_one_does_not_serve_it() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    cluster.pass(25);
+    // The page requests of the first try are lost on the way. Each holder
+    // has its time to answer, and then another is asked.
+    cluster.lost.insert("Fetch");
+    cluster
+        .core(outsider)
+        .read(8, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    assert!(cluster.core(outsider).take_reads().is_empty());
+    cluster.lost.clear();
+    cluster.pass(2_000);
+    assert_eq!(delivered(&cluster.read_of(outsider, 8)), ["1:1"]);
+    // One that cannot be reached at all is passed over at once.
+    cluster.cut(outsider, members[0]);
+    cluster.cut(outsider, members[1]);
+    let view = cluster.view();
+    let key = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    // The commit it asks the sequencer for is all it lacks then.
+    cluster
+        .core(outsider)
+        .read(9, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    let asked = cluster.core(outsider).asked_commit();
+    let report = CommitReport {
+        key,
+        sequencer: view.epoch(key).expect("known").sequencer,
+        committed: Offset::new(1).expect("offset"),
+    };
+    let origin = Origin {
+        peer: cluster.peer_id(members[0]),
+        class: LinkClass::Data,
+        dialed: true,
+        link: 9_000,
+    };
+    let answer = Commits {
+        id: asked.expect("a question"),
+        report: Some(report),
+    };
+    cluster
+        .core(outsider)
+        .peer(origin, PeerMessage::Commits(answer));
+    cluster.settle();
+    assert_eq!(delivered(&cluster.read_of(outsider, 9)), ["1:1"]);
+}
+
+#[test]
+fn a_node_without_a_copy_serves_what_was_acknowledged_a_moment_ago() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    // No time has passed: only the sequencer knows that it is committed,
+    // and its own replica not even that.
+    assert_eq!(cluster.read(outsider, "orders"), ["1:1"]);
+}
+
+#[test]
+fn a_page_that_is_no_answer_is_not_taken() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let other = (0..64)
+        .map(|n| format!("other-{n}"))
+        .find(|name| shard_of(&queue(name), SHARDS) == shard)
+        .expect("another queue of the shard");
+    cluster
+        .publish(members[0], &other, None)
+        .expect("acknowledged");
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    cluster.pass(25);
+    let foreign = cluster.read_whole(members[0], &other).items.remove(0);
+    let ReadItem::Record(foreign) = foreign else {
+        panic!("expected a record, got {foreign:?}");
+    };
+    // The request for a page goes out, and is answered with a record of
+    // the other queue.
+    cluster.lost.insert("Fetch");
+    cluster
+        .core(outsider)
+        .read(8, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    cluster.lost.clear();
+    let (id, holder) = cluster.core(outsider).asked_page().expect("a request");
+    let view = cluster.view();
+    let key = view
+        .shard(shard)
+        .and_then(|shard| shard.current)
+        .expect("an epoch");
+    let to = view.epoch(key).and_then(|epoch| epoch.replica(holder));
+    let offset = |value| Offset::new(value).expect("offset");
+    let call = RangeCall {
+        id,
+        to: to.expect("a member"),
+        key,
+        required_slot: Slot(1),
+        decision: None,
+        range: OffsetRange::new(offset(1), offset(2)).expect("a range"),
+        timeout_ms: 1_000,
+    };
+    let page = ReadPage {
+        items: ReadItems::Records(vec![foreign]),
+        scanned_through: offset(2),
+    };
+    let origin = Origin {
+        peer: cluster.peer_id(holder.0),
+        class: LinkClass::Bulk,
+        dialed: true,
+        link: 9_000,
+    };
+    let reply = Reply::Range(Box::new(RangeReply {
+        call,
+        result: Ok(RangeDone::Page(page)),
+    }));
+    cluster
+        .core(outsider)
+        .peer(origin, PeerMessage::Reply(reply));
+    cluster.settle();
+    // Another holder has the right one.
+    assert_eq!(delivered(&cluster.read_of(outsider, 8)), ["1:2"]);
+}
+
+#[test]
+fn a_read_that_nobody_can_serve_is_unavailable_and_not_empty() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    cluster
+        .publish(members[0], "orders", None)
+        .expect("acknowledged");
+    cluster.pass(25);
+    // Nobody answers a request for a page. Every holder is asked once.
+    cluster.lost.insert("Fetch");
+    cluster
+        .core(outsider)
+        .read(8, orders_from(ReadStart::Oldest, 0));
+    for _ in 0..7 {
+        cluster.pass(1_000);
+    }
+    let reads = cluster.core(outsider).take_reads();
+    assert_eq!(reads, [(8, Err(ReadError::Unavailable))]);
+    // Nor does the sequencer say what is committed.
+    cluster.lost.clear();
+    for member in &members {
+        cluster.cut(outsider, *member);
+    }
+    cluster
+        .core(outsider)
+        .read(9, orders_from(ReadStart::Tail, 0));
+    for _ in 0..6 {
+        cluster.pass(1_000);
+    }
+    let reads = cluster.core(outsider).take_reads();
+    assert_eq!(reads, [(9, Err(ReadError::Unavailable))]);
+}
+
+#[test]
+fn only_the_sequencer_says_what_it_has_committed() {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    cluster.cut(outsider, members[0]);
+    cluster
+        .core(outsider)
+        .read(8, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    let view = cluster.view();
+    let epoch = view
+        .shard(shard_of(&queue("orders"), SHARDS))
+        .and_then(|shard| shard.current())
+        .expect("an epoch");
+    let id = cluster.core(outsider).asked_commit().expect("a question");
+    // Another member says it in the sequencer's name.
+    let origin = Origin {
+        peer: cluster.peer_id(members[1]),
+        class: LinkClass::Data,
+        dialed: true,
+        link: 9_000,
+    };
+    let report = CommitReport {
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        committed: Offset::ZERO,
+    };
+    let said = Commits {
+        id,
+        report: Some(report),
+    };
+    cluster
+        .core(outsider)
+        .peer(origin, PeerMessage::Commits(said));
+    cluster.settle();
+    assert!(cluster.core(outsider).take_reads().is_empty());
 }
 
 #[test]
@@ -2898,10 +3176,21 @@ fn the_checks_of_a_schedule_refuse_a_history_that_is_wrong() {
 
 #[test]
 fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
+    random_schedules(3, 40);
+}
+
+// With a fourth node every shard has one that holds nothing of it, and
+// epochs of a shard end up on different nodes.
+#[test]
+fn random_schedules_of_four_nodes_lose_nothing_they_acknowledged() {
+    random_schedules(4, 20);
+}
+
+fn random_schedules(count: usize, runs: u64) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
         .and_then(|runs| runs.parse().ok())
-        .unwrap_or(40);
+        .unwrap_or(runs);
     // One seed alone, to look at a schedule that failed, whatever the
     // number of runs is.
     let only = std::env::var("AUTOBUS_RANDOM_SEED").ok().map(|seed| {
@@ -2917,7 +3206,7 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
     for seed in seeds {
         // A schedule that fails says which it was.
         let _named = Named(seed);
-        let (covered, _) = run_schedule(seed);
+        let (covered, _) = run_schedule_of(count, seed);
         total.acked += covered.acked;
         total.duplicates += covered.duplicates;
         total.refused += covered.refused;
@@ -2931,7 +3220,7 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         total.reads += covered.reads;
         total.whole += covered.whole;
     }
-    println!("{runs} schedules: {total:?}");
+    println!("{runs} schedules: {total:?}, {count} nodes");
     if only.is_some() {
         return;
     }

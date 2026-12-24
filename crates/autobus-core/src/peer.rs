@@ -9,8 +9,9 @@
 //! This module names the two ends and the messages. How a link is made,
 //! framed, bounded and kept alive belongs to the transport.
 
-use crate::id::{GenerationId, Incarnation, NodeId, Slot};
+use crate::id::{EpochKey, GenerationId, Incarnation, NodeId, Slot};
 use crate::ingress::{Publish, PublishAck, PublishError};
+use crate::registry::CommitReport;
 use crate::wire::{RegistryMessage, Reply, Request};
 use crate::{codec_enum, codec_struct};
 
@@ -156,6 +157,32 @@ pub struct Forwarded {
 
 codec_struct!(Forwarded { id, result });
 
+/// A node that serves a read of an epoch it has no part in asks its
+/// sequencer how far it is committed. The members hear that with every
+/// store; nobody else does. It travels on the data link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AskCommit {
+    /// Names the question among those of one node.
+    pub id: u64,
+    /// The epoch.
+    pub key: EpochKey,
+}
+
+codec_struct!(AskCommit { id, key });
+
+/// The answer to an [`AskCommit`], on the link the question came on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Commits {
+    /// The question.
+    pub id: u64,
+    /// The commit, where nothing committed yet is a commit too. `None`
+    /// from a node that does not sequence the epoch, or not any more. It
+    /// counts only from the sequencer it names.
+    pub report: Option<CommitReport>,
+}
+
+codec_struct!(Commits { id, report });
+
 /// One message between two nodes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerMessage {
@@ -169,6 +196,10 @@ pub enum PeerMessage {
     Forward(Forward),
     /// The outcome of a forwarded publish.
     Forwarded(Forwarded),
+    /// Asks the sequencer of an open epoch how far it has committed.
+    AskCommit(AskCommit),
+    /// What the node that was asked knows of it.
+    Commits(Commits),
 }
 
 codec_enum!(PeerMessage {
@@ -177,6 +208,8 @@ codec_enum!(PeerMessage {
     2 => Registry(message),
     3 => Forward(forward),
     4 => Forwarded(forwarded),
+    5 => AskCommit(ask),
+    6 => Commits(commits),
 });
 
 impl PeerMessage {
@@ -206,7 +239,7 @@ mod tests {
 
     use super::*;
     use crate::codec::{Decode, Encode};
-    use crate::id::{Epoch, EpochKey, Member, Offset, ShardId};
+    use crate::id::{Epoch, Member, Offset, ShardId};
     use crate::ingress::InvalidPublish;
     use crate::position::Position;
     use crate::queue::QueueName;
@@ -273,6 +306,15 @@ mod tests {
                     shard: ShardId(3),
                     position,
                     duplicate: true,
+                }),
+            }),
+            PeerMessage::AskCommit(AskCommit { id: 8, key }),
+            PeerMessage::Commits(Commits {
+                id: 8,
+                report: Some(CommitReport {
+                    key,
+                    sequencer: incarnation(1, 5),
+                    committed: Offset::ZERO,
                 }),
             }),
         ];

@@ -9,6 +9,7 @@ mod core;
 pub mod daemon;
 pub mod host;
 mod peers;
+mod remote;
 
 pub use crate::core::{Alert, Answer, AskId, Clock, Config, Core, Outbound, Probe, ReadId, Status};
 
