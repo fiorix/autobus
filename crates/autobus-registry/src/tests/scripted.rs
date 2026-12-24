@@ -413,7 +413,15 @@ fn a_node_goes_down_by_the_word_of_the_voters_and_comes_back() {
         assert!(registry.suspect(node), "it is down already");
         assert!(registry.unsuspect(node));
         assert!(registry.unsuspect(node), "it is up already");
+        // Only the other voters spoke, and nothing they said was refused.
+        let [.., reports, returns] = registry.steps() else {
+            panic!("two slots");
+        };
         assert_eq!(registry.steps().len(), slots + 2);
+        for landed in reports.landed.iter().chain(&returns.landed) {
+            let settled = landed.settled.as_ref().expect("on record");
+            assert!(settled.outcomes[0].is_ok(), "{landed:?}");
+        }
     }
 
     // One voter alone brings nobody down, and what it said earlier does not
@@ -421,7 +429,9 @@ fn a_node_goes_down_by_the_word_of_the_voters_and_comes_back() {
     assert!(registry.suspect(N4));
     let [one, two, three, four] = clients;
     drop((two, three));
-    assert!(!registry.suspect(N1));
+    let slots = registry.steps().len();
+    assert!(!registry.suspect(N3));
+    assert_eq!(registry.steps().len(), slots, "it says nothing at all");
     assert!(!registry.unsuspect(N4), "two reports stand");
     drop((one, four));
     let _two = boot(&mut registry, N2);
@@ -445,7 +455,9 @@ fn registry_time_stands_still_until_a_tick_lands() {
     let mut registry = four(1);
     assert!(!registry.tick(10), "nobody runs");
     let _four = boot(&mut registry, N4);
+    let slots = registry.steps().len();
     assert!(!registry.tick(10), "only a voter may");
+    assert_eq!(registry.steps().len(), slots);
     let mut one = boot(&mut registry, N1);
     one.submit(vec![tick(&one.view())]);
     let withheld = registry.flights()[0].id;
