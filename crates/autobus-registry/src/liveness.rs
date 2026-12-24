@@ -494,5 +494,7 @@ fn votes(view: &RegistryView, node: NodeId) -> bool {
 /// The boot of `node`, if that has reason to answer.
 fn running(node: &NodeView) -> Option<Slot> {
     let takes_part = matches!(node.state, NodeState::Active | NodeState::Draining);
-    node.boot.filter(|_| takes_part && !node.stopped)
+    let is_banned = |boot| node.banned.iter().any(|banned| banned.boot_slot == boot);
+    node.boot
+        .filter(|boot| takes_part && !node.stopped && !is_banned(*boot))
 }

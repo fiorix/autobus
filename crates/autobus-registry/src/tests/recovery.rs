@@ -1187,7 +1187,7 @@ fn a_lossy_restart_of_a_lone_node_recovers_in_three_steps() {
 
 /// Two superseded epochs of different shards with the same sequencer and
 /// the same members.
-fn twins() -> (Rig, EpochKey, EpochKey) {
+pub(super) fn twins() -> (Rig, EpochKey, EpochKey) {
     let mut rig = Rig::new(3, 8, 3);
     let view = rig.view();
     let first: Vec<_> = view.shards.iter().filter_map(|s| s.current()).collect();
