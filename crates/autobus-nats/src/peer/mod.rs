@@ -386,6 +386,14 @@ impl PeerHandle {
         self.state.last_handshake_error_in(node, class, dialed)
     }
 
+    /// The links with other nodes that are up now: registered, and announced
+    /// with [`PeerEvent::Up`]. Each is named by the other node, its class, and
+    /// whether this node dialed it. Read under one lock, so the answer is one
+    /// moment's: no link in it had gone when another came.
+    pub fn links_up(&self) -> Vec<(NodeId, LinkClass, bool)> {
+        self.state.links_up()
+    }
+
     /// Total count of unauthenticated/anonymous inbound `/_autobus/peer`
     /// handshake failures observed since startup.
     pub fn anonymous_handshake_failures(&self) -> u64 {
@@ -569,8 +577,12 @@ mod tests {
 
     use autobus_core::id::{ClusterId, GenerationId, ReplicaId, Roles, Slot};
     use autobus_core::registry::{ClusterView, NodeState, NodeView, Settings};
+    use tokio::sync::watch;
 
     use super::*;
+    use crate::peer::link::LinkOutbound;
+    use crate::peer::manager::LinkAdmission;
+    use crate::peer::proto::peer_endpoint_url;
 
     fn test_handle() -> PeerHandle {
         let s1 = NodeSigner::generate();
@@ -668,5 +680,92 @@ mod tests {
             Some(in_err)
         );
         assert_eq!(handle.last_handshake_error(node, class), Some(out_err));
+    }
+
+    #[test]
+    fn links_up_reflects_announced_registrations_and_clears_on_unregister() {
+        let handle = test_handle();
+        let local = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        let generation = GenerationId([0x22; 16]);
+
+        // Nothing up initially.
+        assert!(handle.links_up().is_empty());
+
+        // Registered but not yet announced does not appear in links_up.
+        let out_origin = Origin {
+            peer: PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(5)),
+            },
+            class: LinkClass::Control,
+            dialed: true,
+            link: handle.state.next_link_id(),
+        };
+        let (max_bytes, max_msgs) = handle.state.limits.queue_bounds(LinkClass::Control);
+        let out_outbound = LinkOutbound::for_test(LinkClass::Control, max_bytes, max_msgs);
+        let (out_close_tx, _out_close_rx) = watch::channel(None);
+        let out_admission = LinkAdmission {
+            local,
+            generation: Some(generation),
+            dialed_url: Some(peer_endpoint_url("ws://127.0.0.1:2").expect("url")),
+            catch_up_view: None,
+            from_join: false,
+        };
+        handle
+            .state
+            .register_link(out_origin, out_outbound, out_close_tx, &out_admission)
+            .expect("register outbound control");
+        assert!(handle.links_up().is_empty());
+
+        // Once announced, it appears with its node, class, and direction.
+        handle.state.mark_link_announced(out_origin.link);
+        assert_eq!(
+            handle.links_up(),
+            vec![(NodeId(2), LinkClass::Control, true)]
+        );
+
+        // A promoted join Bulk link (boot = None, incoming) counts once announced.
+        let join_origin = Origin {
+            peer: PeerId {
+                node: NodeId(3),
+                boot: None,
+            },
+            class: LinkClass::Bulk,
+            dialed: false,
+            link: handle.state.next_link_id(),
+        };
+        let (b_bytes, b_msgs) = handle.state.limits.queue_bounds(LinkClass::Bulk);
+        let join_outbound = LinkOutbound::for_test(LinkClass::Bulk, b_bytes, b_msgs);
+        let (join_close_tx, _join_close_rx) = watch::channel(None);
+        let join_admission = LinkAdmission {
+            local,
+            generation: None,
+            dialed_url: None,
+            catch_up_view: None,
+            from_join: true,
+        };
+        handle
+            .state
+            .register_link(join_origin, join_outbound, join_close_tx, &join_admission)
+            .expect("register promoted join bulk");
+        assert_eq!(
+            handle.links_up(),
+            vec![(NodeId(2), LinkClass::Control, true)]
+        );
+        handle.state.mark_link_announced(join_origin.link);
+        let up = handle.links_up();
+        assert_eq!(up.len(), 2);
+        assert!(up.contains(&(NodeId(2), LinkClass::Control, true)));
+        assert!(up.contains(&(NodeId(3), LinkClass::Bulk, false)));
+
+        // Unregistering immediately removes the link without consuming any Down.
+        handle.state.unregister_link(out_origin);
+        assert_eq!(handle.links_up(), vec![(NodeId(3), LinkClass::Bulk, false)]);
+
+        handle.state.unregister_link(join_origin);
+        assert!(handle.links_up().is_empty());
     }
 }

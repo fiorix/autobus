@@ -124,6 +124,11 @@ impl LinkOutbound {
         OutboundPair { outbound, rx }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(class: LinkClass, max_bytes: usize, max_msgs: usize) -> Self {
+        Self::create(class, max_bytes, max_msgs).outbound
+    }
+
     pub(crate) fn try_send(&self, message: PeerMessage) -> Result<(), PeerSendError> {
         let mut stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frames = encode_message_frames(self.class, &message, &mut stream_id).map_err(|e| {

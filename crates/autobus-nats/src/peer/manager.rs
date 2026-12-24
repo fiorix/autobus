@@ -466,6 +466,16 @@ impl PeerState {
             .cloned()
     }
 
+    pub(crate) fn links_up(&self) -> Vec<(NodeId, LinkClass, bool)> {
+        let links = self.links.lock().expect("peer links lock poisoned");
+        links
+            .by_link_id
+            .values()
+            .filter(|reg| reg.announced)
+            .map(|reg| (reg.origin.peer.node, reg.origin.class, reg.origin.dialed))
+            .collect()
+    }
+
     /// Runs at most one catch-up hook invocation in flight across all
     /// concurrent handshakes without mutating `self.view` (which stays driven
     /// strictly by host `update()` calls so URL/state transitions are never
