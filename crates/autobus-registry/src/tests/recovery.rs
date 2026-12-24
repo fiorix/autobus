@@ -1860,6 +1860,41 @@ fn a_member_takes_back_what_it_lost_after_the_end_was_fixed() {
 }
 
 #[test]
+fn a_member_that_speaks_up_after_the_end_was_fixed_has_to_be_given_up() {
+    // One was silent when the end was fixed on the word of the others, and
+    // one had been given up to fix it. Both come back with the record.
+    let (silent, _) = ended_at_seven();
+    let mut given_up = closing(5);
+    let [a, b, c] = given_up.members;
+    let key = given_up.key;
+    let tails = [(a, tail(false, 7, 5)), (b, tail(false, 7, 5))];
+    let answers = given_up.answers(key, &tails);
+    given_up
+        .run(Command::Fenced { key, answers })
+        .expect("fenced");
+    let command = force(&given_up, None, &[c], 1);
+    given_up.run(command).expect("ended");
+    for mut s in [silent, given_up] {
+        let sixth = range(6, 6);
+        s.boot(c);
+        let lost = |node| {
+            let mut left = tail(false, 5, 5);
+            left.unavailable = vec![range(6, 7)];
+            (node, left)
+        };
+        let answers = s.answers(key, &[lost(a), lost(b), (c, tail(true, 7, 5))]);
+        s.run(Command::Fenced { key, answers }).expect("on record");
+        assert_eq!(s.epoch(key).may_hold(sixth), BTreeSet::from([NodeId(c)]));
+        let command = force(&s, Some(sixth), &[], 2);
+        let missing = vec![NodeId(c)];
+        assert_eq!(
+            s.run(command),
+            Err(Rejected::IncompleteEvidence { missing })
+        );
+    }
+}
+
+#[test]
 fn a_recovered_epoch_lists_what_its_members_said_last_and_what_was_copied() {
     let (mut s, _) = ended_at_seven();
     let [a, b, c] = s.members;

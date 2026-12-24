@@ -816,6 +816,7 @@ impl World {
                 self.compare_answers(e, epoch);
             }
             self.compare_holders(epoch);
+            self.compare_disks(e, epoch);
         }
         self.compared.clone_from(&shard.epochs);
     }
@@ -863,6 +864,35 @@ impl World {
             answers: Vec::new(),
             accept_loss: true,
             reason: String::new(),
+        }
+    }
+
+    /// Whoever has told of a record that is still on its disk may hold it,
+    /// and has to be given up before the record can be declared lost.
+    fn compare_disks(&mut self, e: usize, epoch: &EpochView) {
+        let Some(decision) = &epoch.decision else {
+            return;
+        };
+        for at in 1..=decision.end.get() {
+            let range = range(at, at);
+            let lost = |loss: &LossRange| loss.contains(range.first());
+            if decision.losses.iter().any(lost) {
+                continue;
+            }
+            let may_hold = epoch.may_hold(range);
+            for member in &epoch.replicas {
+                let told = epoch.evidence_of(member.node);
+                let n = usize::try_from(member.node.0 - 1).expect("a small number");
+                if told.is_some_and(|told| told.tail.is_some())
+                    && holds(self.epochs[e].durable[n], at)
+                {
+                    assert!(
+                        may_hold.contains(&member.node),
+                        "{member:?} has {at}: {epoch:?}"
+                    );
+                    *self.applied.entry("on a disk").or_default() += 1;
+                }
+            }
         }
     }
 
