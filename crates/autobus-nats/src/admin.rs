@@ -1485,7 +1485,9 @@ pub struct FenceReceiptInfo {
     /// Original member incarnation named in the epoch assignment (`generation:node:slot`).
     pub member: String,
     /// Boot of that node that synced the fence (`generation:node:slot`).
-    pub answered_by: String,
+    /// This identifies who fenced the epoch, not necessarily who later
+    /// supplied or amended the tail report.
+    pub fenced_by: String,
     /// Registry slot applied when the node fenced.
     pub applied_slot: u64,
 }
@@ -1494,7 +1496,7 @@ impl From<&FenceReceipt> for FenceReceiptInfo {
     fn from(f: &FenceReceipt) -> Self {
         Self {
             member: f.member.to_string(),
-            answered_by: f.answered_by.to_string(),
+            fenced_by: f.answered_by.to_string(),
             applied_slot: f.applied.0,
         }
     }
@@ -3250,6 +3252,7 @@ mod tests {
         assert_eq!(read_ep.member_evidence.len(), 2);
         assert_eq!(read_ep.member_evidence[0].node_id, 1);
         let f0 = read_ep.member_evidence[0].fence.as_ref().expect("fence 1");
+        assert_eq!(f0.fenced_by, inc(1, 6).to_string());
         assert_eq!(f0.applied_slot, 21);
         let t0 = read_ep.member_evidence[0].tail.as_ref().expect("tail 1");
         assert!(t0.clean);
@@ -3269,8 +3272,12 @@ mod tests {
             }]
         );
         assert_eq!(t0.retained_bytes, 8_192);
+        let tail_json = serde_json::to_string(t0).expect("tail json");
+        assert!(!tail_json.contains("fenced_by"));
+        assert!(!tail_json.contains("answered_by"));
         assert_eq!(read_ep.member_evidence[1].node_id, 2);
-        assert!(read_ep.member_evidence[1].fence.is_some());
+        let f1 = read_ep.member_evidence[1].fence.as_ref().expect("fence 2");
+        assert_eq!(f1.fenced_by, inc(2, 19).to_string());
         assert!(read_ep.member_evidence[1].tail.is_none());
 
         let read_stop = read_ep.stop_evidence.as_ref().expect("stop");

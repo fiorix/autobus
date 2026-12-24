@@ -1555,8 +1555,8 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
         ];
     }
 
-    // Shard 0 epoch 1: Closing epoch with ONE member already fenced so we
-    // verify refusal once any member has a fence on record.
+    // Shard 0 epoch 1: Fenced epoch with ONE member fenced so we verify
+    // refusal once any member has a fence on record (ForceEnd is the way).
     let s0_k1 = EpochKey {
         generation: GEN2,
         shard: ShardId(0),
@@ -1579,7 +1579,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 dedup_window_ms: 120_000,
                 created: Slot(20),
                 superseded: Some(Slot(35)),
-                phase: Phase::Closing,
+                phase: Phase::Fenced,
                 last_transition_ms: 18_000,
                 fenced: vec![NodeId(1)],
                 committed_prefix: Offset::ZERO,
@@ -1793,6 +1793,41 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 && env.error.reason == "wrong_state"
                 && !env.error.retryable
                 && env.error.description.contains("force-end")
+    ));
+
+    // 5b. Missing member -> 409 incomplete_evidence; wrong boot of a member -> 409 not_member.
+    let missing_member_req = ShardAbandonEpochRequest {
+        request_id: None,
+        members: vec![format!("{GEN2}:1:11"), format!("{GEN2}:2:12")],
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&missing_member_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "incomplete_evidence"
+                && !env.error.retryable
+                && env.error.description.contains('3')
+    ));
+
+    let wrong_boot_member_req = ShardAbandonEpochRequest {
+        request_id: None,
+        members: vec![
+            format!("{GEN2}:1:11"),
+            format!("{GEN2}:2:99"),
+            format!("{GEN2}:3:13"),
+        ],
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&wrong_boot_member_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "not_member"
+                && !env.error.retryable
+                && env.error.description.contains('2')
     ));
 
     // 6. Accepted abandon-epoch binds `by: caller`, canonicalizes `members`,

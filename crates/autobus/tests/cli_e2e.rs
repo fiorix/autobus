@@ -2935,7 +2935,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     let cluster = ClusterId([0x4c; 16]);
     let gen_id = GenerationId([0x5d; 16]);
     let gen_str = gen_id.to_string();
-    let dir = TempDir::new().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let admin_key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
@@ -2956,7 +2956,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     let off = |v: u64| Offset::new(v).expect("offset");
 
     let mut nodes = BTreeMap::new();
-    for id in 1u64..=4 {
+    for id in 1u64..=5 {
         nodes.insert(
             NodeId(id),
             NodeView {
@@ -3170,7 +3170,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
     let url = format!("ws://{addr}");
 
-    // 1. Read-only `shard info` (text & JSON) shows evidence but omits operator keys and reasons.
+    // 1. Read-only `shard info` (text & JSON) shows evidence, separates fence
+    //    `fenced_by` from tail output, and omits operator keys and reasons.
     let read_text = run_cli(
         &["--server", &url, "--key", read_key, "shard", "info", "0"],
         None,
@@ -3182,6 +3183,16 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     assert!(read_stdout.contains("final_commit: 40"));
     assert!(read_stdout.contains("reported_bytes: 8000"));
     assert!(read_stdout.contains("member 1 ("));
+    assert!(read_stdout.contains(&format!(
+        "    fence: fenced_by={gen_str}:1:11 applied_slot=31"
+    )));
+    let tail_line = read_stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("tail:"))
+        .expect("separate tail line");
+    assert!(tail_line.contains("clean=true"));
+    assert!(!tail_line.contains("fenced_by"));
+    assert!(!tail_line.contains("answered_by"));
     assert!(read_stdout.contains("receipt: holder="));
     assert!(read_stdout.contains("forced_loss: slot=32"));
     assert!(read_stdout.contains("abandoned: slot=34"));
@@ -3321,7 +3332,141 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     assert_eq!(blank_reason.status.code(), Some(2));
     assert!(backend.recorded_admin_commands().is_empty());
 
-    // 5. Read-only key gets exit 4 (403).
+    // 5a. Preflight warning when named incarnations are up, superseded by a
+    //     newer boot, or lose voter majority (2 of 3 voters): refuses with exit
+    //     2 and proposes nothing until exact --confirm-abandon-risk matches.
+    {
+        let mut risky = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut risky.cluster).voters = vec![ReplicaId(1), ReplicaId(2), ReplicaId(4)];
+        let nm = Arc::make_mut(&mut risky.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").up = true;
+        nm.get_mut(&NodeId(2)).expect("n2").up = true;
+        nm.get_mut(&NodeId(3)).expect("n3").boot = Some(Slot(25));
+        backend.set_registry_view(Some(Arc::new(risky)));
+    }
+    let warn_majority_loss = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(warn_majority_loss.status.code(), Some(2));
+    let warn_stderr = String::from_utf8_lossy(&warn_majority_loss.stderr);
+    assert!(warn_stderr.contains("CRITICAL:"), "stderr={warn_stderr}");
+    assert!(warn_stderr.contains("currently UP"), "stderr={warn_stderr}");
+    assert!(
+        warn_stderr.contains("current boot slot 25"),
+        "stderr={warn_stderr}"
+    );
+    assert!(
+        warn_stderr.contains("1 of 3 voters"),
+        "stderr={warn_stderr}"
+    );
+    assert!(warn_stderr.contains("NO MAJORITY"), "stderr={warn_stderr}");
+    assert!(
+        warn_stderr.contains(
+            "--confirm-abandon-risk shard-1/e1:1:11=up,2:12=up,3:13->25,voters=1/3:no-majority"
+        ),
+        "stderr={warn_stderr}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // Wrong confirmation token is also refused with exit 2 and zero proposals.
+    let wrong_token = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+            "--confirm-abandon-risk",
+            "shard-1/e1:wrong",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_token.status.code(), Some(2));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 5b. With named nodes down and 1 of 3 voters named (leaving 2 of 3 voters
+    //     up), CLI still warns with the voter count (WARNING, not CRITICAL) and
+    //     requires --confirm-abandon-risk shard-1/e1:voters=2/3.
+    {
+        let mut voter_ok = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut voter_ok.cluster).voters =
+            vec![ReplicaId(1), ReplicaId(4), ReplicaId(5)];
+        let nm = Arc::make_mut(&mut voter_ok.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").up = false;
+        nm.get_mut(&NodeId(2)).expect("n2").up = false;
+        nm.get_mut(&NodeId(3)).expect("n3").up = false;
+        nm.get_mut(&NodeId(3)).expect("n3").boot = Some(Slot(13));
+        backend.set_registry_view(Some(Arc::new(voter_ok)));
+    }
+    let warn_voter_count = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(warn_voter_count.status.code(), Some(2));
+    let v_stderr = String::from_utf8_lossy(&warn_voter_count.stderr);
+    assert!(v_stderr.contains("WARNING:"), "stderr={v_stderr}");
+    assert!(!v_stderr.contains("CRITICAL:"), "stderr={v_stderr}");
+    assert!(v_stderr.contains("2 of 3 voters"), "stderr={v_stderr}");
+    assert!(
+        v_stderr.contains("--confirm-abandon-risk shard-1/e1:voters=2/3"),
+        "stderr={v_stderr}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 5c. Read-only key passing the confirmation token reaches the endpoint and
+    //     gets exit 4 (403).
     let denied = run_cli(
         &[
             "--server",
@@ -3341,6 +3486,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             &members1,
             "--waive-linearizability",
             "--accept-loss",
+            "--confirm-abandon-risk",
+            "shard-1/e1:voters=2/3",
         ],
         None,
     )
@@ -3348,8 +3495,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     assert_eq!(denied.status.code(), Some(4));
     assert!(backend.recorded_admin_commands().is_empty());
 
-    // 6. Retry reuses the exact same generated request_id and succeeds cleanly
-    //    even when --reason is omitted (per design.md [--reason TEXT]).
+    // 6. Admin passing the exact confirmation token retries with the same
+    //    generated request_id and succeeds cleanly even when --reason is omitted.
     backend.script_admin(Err(AdminError::NotReady));
     let abandoned_out = run_cli(
         &[
@@ -3371,6 +3518,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             &members1,
             "--waive-linearizability",
             "--accept-loss",
+            "--confirm-abandon-risk",
+            "shard-1/e1:voters=2/3",
         ],
         None,
     )
@@ -3399,8 +3548,13 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     };
     assert_eq!(id0, id1, "retries must reuse one request_id per invocation");
 
-    // 7. Re-running on an already-recovered epoch (new invocation = fresh
-    //    request_id) returns exit 1 (409 wrong_state).
+    // 7. When all named nodes are down non-voters, no warning flag is needed
+    //    and re-running on an already-recovered epoch returns exit 1 (409).
+    {
+        let mut non_voter = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut non_voter.cluster).voters = vec![ReplicaId(4), ReplicaId(5)];
+        backend.set_registry_view(Some(Arc::new(non_voter)));
+    }
     let already_done = run_cli(
         &[
             "--server",

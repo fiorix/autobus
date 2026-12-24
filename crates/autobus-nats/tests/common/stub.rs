@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, Epoch, GenerationId, Offset, Permissions, ShardId, Slot,
+    ClientKey, ClusterId, Epoch, GenerationId, NodeId, Offset, Permissions, ShardId, Slot,
 };
 use autobus_core::ingress::{
     AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
@@ -19,9 +19,11 @@ use autobus_core::ingress::{
 };
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
+use autobus_core::range::LossRange;
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Outcome, Phase, RegistryView, Rejected, StopEvidence, TokenView,
+    Abandoned, Applied, Command, Decision, Outcome, Phase, RegistryView, Rejected, StopEvidence,
+    TokenView,
 };
 use autobus_nats::MAX_OPERATOR_REASON_BYTES;
 use autobus_nats::batch::compare_within_generation;
@@ -64,7 +66,7 @@ struct StubState {
     registry_view: Option<Arc<RegistryView>>,
     admin_scripts: VecDeque<Result<Outcome, AdminError>>,
     admin_log: Vec<(ClientKey, Command)>,
-    abandon_results: HashMap<[u8; 16], (Command, Applied)>,
+    abandon_results: HashMap<(ClientKey, [u8; 16]), (Command, Applied)>,
     read_log: Vec<ReadRequest>,
     release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
@@ -936,17 +938,19 @@ impl Backend for StubBackend {
                 if !is_admin {
                     return Ok(Err(Rejected::NotPermitted));
                 }
+                let mut canonical_members = members.clone();
+                canonical_members.sort_unstable();
                 let recorded_cmd = Command::AbandonEpoch {
                     request_id,
                     by,
                     key,
                     sequencer,
-                    members: members.clone(),
+                    members: canonical_members.clone(),
                     waive_order,
                     accept_loss,
                     reason: reason.clone(),
                 };
-                if let Some((prev_cmd, prev_applied)) = s.abandon_results.get(&request_id) {
+                if let Some((prev_cmd, prev_applied)) = s.abandon_results.get(&(by, request_id)) {
                     if prev_cmd == &recorded_cmd {
                         return Ok(Ok(prev_applied.clone()));
                     }
@@ -974,8 +978,14 @@ impl Backend for StubBackend {
                     };
                     let epoch = &view_arc.shards[shard_idx].epochs[epoch_idx];
                     if epoch.phase != Phase::Closing || !epoch.fenced.is_empty() {
+                        let reported_phase =
+                            if epoch.phase == Phase::Closing && !epoch.fenced.is_empty() {
+                                Phase::Fenced
+                            } else {
+                                epoch.phase
+                            };
                         return Ok(Err(Rejected::WrongState {
-                            phase: epoch.phase,
+                            phase: reported_phase,
                             version: epoch.decision.as_ref().map(|d| d.version),
                         }));
                     }
@@ -990,44 +1000,72 @@ impl Backend for StubBackend {
                             }
                         }));
                     }
-                    for m in &members {
-                        if !epoch.replicas.iter().any(|r| r.node == m.node) {
-                            return Ok(Err(Rejected::NotMember { node: m.node }));
-                        }
-                    }
-                    let mut sorted_members = members.clone();
-                    sorted_members.sort_by_key(|inc| (inc.node, inc.boot_slot));
-                    sorted_members.dedup();
-                    let mut expected_replicas = epoch.replicas.clone();
-                    expected_replicas.sort_by_key(|inc| (inc.node, inc.boot_slot));
-                    if sorted_members != expected_replicas {
+                    let mut sorted_by_node = canonical_members.clone();
+                    sorted_by_node.sort_by_key(|inc| (inc.node, inc.boot_slot));
+                    if sorted_by_node.windows(2).any(|w| w[0].node == w[1].node) {
                         return Ok(Err(Rejected::Invalid));
+                    }
+                    if let Some(stranger) = canonical_members
+                        .iter()
+                        .find(|m| !epoch.replicas.contains(*m))
+                    {
+                        return Ok(Err(Rejected::NotMember {
+                            node: stranger.node,
+                        }));
+                    }
+                    let missing: Vec<NodeId> = epoch
+                        .replicas
+                        .iter()
+                        .map(|r| r.node)
+                        .filter(|node| !canonical_members.iter().any(|m| m.node == *node))
+                        .collect();
+                    if !missing.is_empty() {
+                        return Ok(Err(Rejected::IncompleteEvidence { missing }));
                     }
 
                     banned.push(sequencer);
-                    for m in &sorted_members {
+                    for m in &canonical_members {
                         if !banned.contains(m) {
                             banned.push(*m);
                         }
                     }
-                    banned.sort_by_key(|inc| (inc.node, inc.boot_slot));
+                    banned.sort_unstable();
 
                     let view = Arc::make_mut(view_arc);
                     view.applied = Slot(view.applied.0 + 1);
                     let slot = view.applied;
                     let nodes = Arc::make_mut(&mut view.nodes);
                     for inc in &banned {
-                        if let Some(nv) = nodes.get_mut(&inc.node)
-                            && !nv.banned.contains(inc)
-                        {
-                            nv.banned.push(*inc);
+                        if let Some(nv) = nodes.get_mut(&inc.node) {
+                            if !nv.banned.contains(inc) {
+                                nv.banned.push(*inc);
+                            }
+                            if nv.boot == Some(inc.boot_slot) {
+                                nv.up = false;
+                            }
                         }
                     }
                     let shard = Arc::make_mut(&mut view.shards[shard_idx]);
                     let epoch_mut = Arc::make_mut(&mut shard.epochs[epoch_idx]);
                     epoch_mut.phase = Phase::Recovered;
+                    epoch_mut.stopped = true;
                     epoch_mut.recovered = Some(slot);
+                    epoch_mut.decision = Some(Decision {
+                        decided_at: slot,
+                        version: 0,
+                        end: Offset::ZERO,
+                        losses: vec![
+                            LossRange::unknown_tail(Offset::new(1).expect("offset 1"))
+                                .expect("unknown tail"),
+                        ],
+                        sources: Vec::new(),
+                        retained_bytes: 0,
+                    });
                     let ev = Arc::make_mut(&mut epoch_mut.evidence);
+                    ev.stop.get_or_insert(StopEvidence::Operator {
+                        key: by,
+                        reason: reason.clone(),
+                    });
                     ev.abandoned = Some(Abandoned {
                         slot,
                         by,
@@ -1037,7 +1075,7 @@ impl Backend for StubBackend {
                 }
                 let applied = Applied::AbandonEpoch { banned };
                 s.abandon_results
-                    .insert(request_id, (recorded_cmd, applied.clone()));
+                    .insert((by, request_id), (recorded_cmd, applied.clone()));
                 Ok(Ok(applied))
             }
             Command::TokenCreate {
