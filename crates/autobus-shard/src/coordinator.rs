@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use autobus_core::hash::takeover_rank;
 
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Roles, Slot};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Roles, Slot};
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
     Command, EpochView, FenceReceipt, NodeState, Phase, RegistryView, RepairReceipt, SealAnswer,
@@ -37,6 +37,10 @@ use autobus_core::wire::{
 
 /// How long the coordinator waits for an answer before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
+
+/// How many times the stretches of an epoch are cut at most. Each cut makes
+/// one more piece, which every member is asked about by itself.
+const MAX_CUTS: usize = 256;
 
 /// How long a node that has yet to hear of a decision is left to catch up
 /// before it is asked again. It said so itself, and will be there soon.
@@ -126,6 +130,14 @@ struct Recovery {
     phase: Option<Phase>,
     // The latest answer of each original member, by node.
     answers: BTreeMap<NodeId, SealAnswer>,
+    // The boot each of them had when its answer came. One that has booted
+    // again may hold less than it said, and is asked once more.
+    answered_at_boot: BTreeMap<NodeId, Option<Slot>>,
+    // What each holder said it lacks of a stretch, where that is a part of
+    // it, and the places at which stretches are cut because of it: each is
+    // the first offset of a piece.
+    holes: BTreeMap<Held, OffsetRange>,
+    cuts: BTreeSet<u64>,
     first_receipt_at: Option<MonoTime>,
     // The wait for clean answers has run out or was skipped.
     waited: bool,
@@ -350,6 +362,7 @@ impl Coordinator {
                 }
                 let node = answer.fence.member.node;
                 let refuted = Self::refuted(&self.view, &answer);
+                let boot = self.view.nodes.get(&node).and_then(|known| known.boot);
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     recovery.first_receipt_at.get_or_insert(now);
                     // A member that reported dirty never becomes clean. A
@@ -363,6 +376,7 @@ impl Coordinator {
                     let earlier = known_dirty && clean;
                     if !refuted && !earlier {
                         recovery.answers.insert(node, answer);
+                        recovery.answered_at_boot.insert(node, boot);
                     }
                 }
             }
@@ -607,6 +621,7 @@ impl Coordinator {
                             None => {
                                 distrust(recovery, held);
                                 recovery.lacking.insert(held);
+                                recovery.holes.insert(held, found);
                             }
                             // Its source did not have what it had said it
                             // held. The source verifies again before its
@@ -1002,7 +1017,13 @@ impl Coordinator {
                 .answers
                 .get(&replica.node)
                 .is_some_and(|answer| answer.tail.is_some());
-            if answered {
+            let known = self
+                .view
+                .nodes
+                .get(&replica.node)
+                .and_then(|node| node.boot);
+            let same = recovery.answered_at_boot.get(&replica.node) == Some(&known);
+            if answered && same {
                 recovery.behind.remove(&replica.node);
                 continue;
             }
@@ -1155,7 +1176,8 @@ impl Coordinator {
             .stop_asked_at
             .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN)
             || recovery.stop_behind.is_some_and(|at| now >= at);
-        let stretches = retained(epoch.repair_from(), decision.end, &decision.losses);
+        let whole = retained(epoch.repair_from(), decision.end, &decision.losses);
+        let mut stretches = pieces(&whole, &recovery.cuts);
         // The boot that holds each member's store now. A receipt counts
         // only from that boot, so that is the one to ask. A node that has
         // not booted, or is blocked or removed, or whose boot is banned,
@@ -1178,12 +1200,41 @@ impl Coordinator {
         // The registry wants as many copies as the epoch had members, on
         // as many stores, and does not mind whose they are. For a member
         // that is away another node makes one.
-        let lost = stretches.iter().any(|stretch| {
-            !holders.is_empty()
-                && holders
+        // The members that can say something now.
+        let here: Vec<Incarnation> = holders
+            .iter()
+            .filter(|holder| self.view.nodes.get(&holder.node).is_none_or(|node| node.up))
+            .copied()
+            .collect();
+        let nobody = |recovery: &Recovery, stretch: &OffsetRange| {
+            let made = &recovery.receipts;
+            !here.is_empty()
+                && !made.iter().any(|by| holds(made, by.holder.node, stretch))
+                && here
                     .iter()
                     .all(|holder| recovery.lacking.contains(&(*holder, *stretch)))
-        });
+        };
+        // A stretch that nobody has whole can still be there in pieces:
+        // each member lacks another part of it. It is cut where their
+        // damage begins and ends, and each piece has its own holders.
+        for stretch in &stretches {
+            if recovery.cuts.len() >= MAX_CUTS || !nobody(recovery, stretch) {
+                continue;
+            }
+            for holder in &here {
+                if let Some(hole) = recovery.holes.get(&(*holder, *stretch)) {
+                    let ends = [Some(hole.first()), hole.last().next()];
+                    let inside = ends.into_iter().flatten().map(Offset::get);
+                    recovery.cuts.extend(
+                        inside.filter(|at| {
+                            *at > stretch.first().get() && *at <= stretch.last().get()
+                        }),
+                    );
+                }
+            }
+        }
+        stretches = pieces(&whole, &recovery.cuts);
+        let lost = stretches.iter().any(|stretch| nobody(recovery, stretch));
         let (spares, needed) = self.spares(epoch, recovery, lost);
         // The others are only looked through. They are given no copy to
         // make: it would be given up when the search is over, and that
@@ -1270,6 +1321,7 @@ impl Coordinator {
         recovery.earned.retain(|held, _| current(held));
         recovery.expired.retain(|held, _| current(held));
         recovery.lacking.retain(current);
+        recovery.holes.retain(|held, _| current(held));
         recovery.last_source.retain(|held, _| current(held));
         recovery.same_source.retain(|held, _| current(held));
         recovery.patience.retain(|held, _| current(held));
@@ -1598,6 +1650,21 @@ fn retire(recovery: &mut Recovery, asked: Asked) {
     while recovery.retired.len() > recovery.room.max(RETIRED) {
         recovery.retired.pop_first();
     }
+}
+
+// `whole`, cut at each of `cuts`: the first offset of a piece.
+fn pieces(whole: &[OffsetRange], cuts: &BTreeSet<u64>) -> Vec<OffsetRange> {
+    let mut pieces = Vec::with_capacity(whole.len() + cuts.len());
+    for stretch in whole {
+        let mut first = stretch.first();
+        for at in cuts.range(first.get() + 1..=stretch.last().get()) {
+            let before = Offset::new(at - 1).and_then(|last| OffsetRange::new(first, last));
+            pieces.extend(before);
+            first = Offset::new(*at).unwrap_or(first);
+        }
+        pieces.extend(OffsetRange::new(first, stretch.last()));
+    }
+    pieces
 }
 
 // Whether two stretches share an offset.
@@ -4845,6 +4912,131 @@ mod tests {
             matches!(&commands[..], [Command::Recovered { .. }]),
             "{commands:?}"
         );
+    }
+
+    // Runs a coordinator for an epoch that ends at 40 with 37 to 40 in
+    // doubt, against three stores that each hold what `held` says of those
+    // four, by bit. Returns after how many seconds the epoch was
+    // recovered, or `None` if it was not within `limit`.
+    fn recovers_from(held: [u8; 3], limit: u64) -> Option<u64> {
+        let view = || {
+            let nodes: Vec<(u64, NodeView)> = (1..=3)
+                .map(|node| (node, node_view(true, 4 + node)))
+                .collect();
+            with_nodes(
+                handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 36)),
+                &nodes,
+            )
+        };
+        let mut held = held;
+        let bits = |range: &OffsetRange| {
+            (range.first().get()..=range.last().get()).fold(0u8, |bits, at| bits | 1 << (at - 37))
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        for turn in 1..=2 * limit {
+            let said = std::mem::take(&mut out);
+            for output in said {
+                let (call, source) = match output {
+                    Output::Propose(commands) => {
+                        // It may not say so before three stores hold it all.
+                        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+                        assert_eq!(held, [0b1111; 3], "recovered too early");
+                        return Some(turn / 2);
+                    }
+                    Output::Send {
+                        request: Request::Verify(call),
+                        ..
+                    } => (call, None),
+                    Output::Send {
+                        request: Request::Repair(repair),
+                        ..
+                    } => (repair.call, Some(repair.source)),
+                    other => panic!("unexpected {other:?}"),
+                };
+                let (node, wanted) = (call.to.node.0 as usize - 1, bits(&call.range));
+                if let Some(source) = source {
+                    let source = source.node.0 as usize - 1;
+                    assert_eq!(held[source] & wanted, wanted, "a source that lacks it");
+                    held[node] |= wanted;
+                }
+                let missing = wanted & !held[node];
+                let reply = if missing == 0 {
+                    verified(call, 23)
+                } else {
+                    // The store names the first damage it meets.
+                    let first = 37 + u64::from(missing.trailing_zeros());
+                    let run = u64::from((missing >> missing.trailing_zeros()).trailing_ones());
+                    let hole = OffsetRange::new(offset(first), offset(first + run - 1));
+                    Reply::Range(Box::new(RangeReply {
+                        call,
+                        result: Err(RangeError::Corrupt(hole.expect("a range"))),
+                    }))
+                };
+                coordinator.on_reply(at(turn * 500), reply, &mut out);
+            }
+            coordinator.on_timeout(at(turn * 500 + 250), &mut out);
+        }
+        None
+    }
+
+    #[test]
+    fn an_epoch_recovers_exactly_when_every_record_has_a_good_copy_somewhere() {
+        // Every way in which three disks can be damaged, for four records.
+        for damage in 0..1u16 << 12 {
+            let held = [0, 4, 8].map(|shift| (damage >> shift) as u8 & 0b1111);
+            let there = held[0] | held[1] | held[2];
+            // It takes four seconds at most. Three times that is enough
+            // to say that it will not happen.
+            let took = recovers_from(held, 12);
+            assert_eq!(took.is_some(), there == 0b1111, "{held:?}");
+            assert!(
+                took.is_none_or(|seconds| seconds <= 5),
+                "{held:?}: {took:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_that_boots_again_before_the_end_is_fixed_is_asked_again() {
+        let with_boot = |applied, second: u64, record: Vec<SealAnswer>| {
+            with_nodes(
+                handoff(3, Phase::Fenced, applied, on_record(record)),
+                &[
+                    (1, node_view(true, 20)),
+                    (2, node_view(true, second)),
+                    (3, node_view(true, 7)),
+                ],
+            )
+        };
+        let view = with_boot(23, 6, Vec::new());
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(1), Reply::Sealed(answer(2, false, 50)), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(600), &mut out);
+        assert_eq!(seals(&out), [(1, 9), (3, 9)], "it has answered");
+        // It crashes and comes back: it may hold less than it said.
+        let record = vec![answer(2, false, 50)];
+        coordinator.on_view(at(700), with_boot(24, 30, record.clone()), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(1_300), &mut out);
+        assert_eq!(seals(&out), [(1, 9), (2, 9), (3, 9)]);
+        let mut shorter = answer(2, false, 40);
+        shorter.fence.answered_by = incarnation(2, 30);
+        out.clear();
+        coordinator.on_reply(at(1_301), Reply::Sealed(shorter), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { .. }]),
+            "{commands:?}"
+        );
+        // And that is that until it boots once more.
+        out.clear();
+        coordinator.on_timeout(at(2_000), &mut out);
+        assert!(!seals(&out).iter().any(|(node, _)| *node == 2), "{out:?}");
     }
 
     #[test]
