@@ -1,7 +1,9 @@
 //! Epochs that end in every way one can: what is kept, what is given up,
 //! and who is told.
 
-use autobus_core::registry::{EpochView, ExpectedState, Rejected};
+use autobus_core::registry::{EpochView, ExpectedState, Rejected, StopEvidence};
+
+use crate::Answer;
 
 use super::*;
 
@@ -112,6 +114,51 @@ impl Cluster {
             }
         }
         panic!("it never applied: {command:?}");
+    }
+
+    // What `node` tells an admin about the oldest epoch of the shard of
+    // "orders".
+    fn shown(&mut self, node: u64) -> EpochView {
+        self.core(node).fresh_view(50);
+        self.settle();
+        let answers = self.core(node).take_answers();
+        let [(50, Answer::View(Ok(view)))] = &answers[..] else {
+            panic!("{answers:?}");
+        };
+        let shard = view
+            .shard(shard_of(&queue("orders"), SHARDS))
+            .expect("known");
+        (*shard.epochs[0]).clone()
+    }
+
+    // An admin has `node` do something, and is told what came of it.
+    fn admin(&mut self, node: u64, command: Command) -> Outcome {
+        self.core(node).admin(51, ADMIN, command);
+        self.settle();
+        let mut answers = self.core(node).take_answers();
+        match answers.pop() {
+            Some((51, Answer::Outcome(Ok(outcome)))) => outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Flips a bit of the record of publish `token` on the disk of a node
+    // that is down.
+    fn damage(&mut self, node: u64, token: u64) {
+        assert!(!self.running(node));
+        let disk = &self.members[node as usize - 1].disk;
+        let body = format!("payload-{token}");
+        for file in (0..64).map(|id| format!("log/p-{id:08}.data")) {
+            let bytes = disk.bytes(&file).unwrap_or_default();
+            let found = bytes
+                .windows(body.len())
+                .position(|part| part == body.as_bytes());
+            if let Some(at) = found {
+                disk.corrupt(&file, at, 1).expect("a byte that is there");
+                return;
+            }
+        }
+        panic!("publish {token} is not on the disk of node {node}");
     }
 
     // Who proposed the commands that `of` picks, and what each came to.
@@ -1027,5 +1074,153 @@ fn ids_are_taken_again_after_a_window_though_history_cannot_be_read() {
         cluster.settle();
         let read = delivered(&cluster.read_of(node, 3));
         assert_eq!(read, [format!("{now}:1"), format!("{now}:2")], "at {node}");
+    }
+}
+
+// An epoch without a clean tail and with one member gone: its sequencer,
+// which had all three records on its disk. Of the two that came back one
+// has two of them and the other has one. Returns the members in that
+// order.
+fn one_gone_and_nobody_clean() -> (Cluster, [u64; 3]) {
+    let mut cluster = Cluster::strict(6);
+    let [old, short, longer] = cluster.copies("orders");
+    for stuck in [Some(short), Some(longer), None] {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(1_000);
+        if let Some(stuck) = stuck {
+            cluster.core(stuck).store_mut().hold = true;
+        }
+    }
+    for node in [old, short, longer] {
+        cluster.crash(node);
+    }
+    cluster.start(short);
+    cluster.start(longer);
+    cluster.seconds(8);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(epoch.phase, Phase::Fenced);
+    let mut known = tails(epoch);
+    known.sort_unstable_by_key(|(_, tail, _)| *tail);
+    assert_eq!(known, [(short, 1, false), (longer, 2, false)]);
+    (cluster, [old, longer, short])
+}
+
+#[test]
+fn an_operator_ends_an_epoch_whose_longest_copy_is_gone() {
+    let (mut cluster, [old, ..]) = one_gone_and_nobody_clean();
+    // Two that cannot say what they lack do not make up for the third,
+    // however long it stays away.
+    cluster.seconds(60);
+    let next = cluster.sequencer("orders").expect("an epoch");
+    let refused = Err(PublishError::RecoveryInProgress);
+    assert_eq!(cluster.publish(next, "orders", None), refused);
+    // A node without a copy shows the operator what there is. As long as
+    // the one that is gone is not named there is nothing to accept.
+    let epoch = cluster.shown(2);
+    let missing = vec![NodeId(old)];
+    assert_eq!(
+        epoch.review(&BTreeSet::new()),
+        Err(Rejected::IncompleteEvidence { missing })
+    );
+    let ended = cluster.admin(2, force(&epoch, &[old]));
+    let Ok(Applied::ForceEnd { version: 0, losses }) = &ended else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(losses.len(), 1);
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.decision.as_ref().map(|d| d.end.get()), Some(2));
+    // The shard takes messages again. The loss is told once the operator
+    // vouches for the sequencer too, which nobody can ask any more.
+    let acked = cluster.publish(next, "orders", None);
+    let Ok((after, 1, false)) = acked else {
+        panic!("{acked:?}");
+    };
+    cluster.seconds(30);
+    let epoch = cluster.shown(2);
+    assert_eq!((epoch.phase, epoch.stopped), (Phase::Decided, false));
+    let stopped = cluster.admin(
+        2,
+        Command::StopSequencer {
+            key: epoch.key,
+            sequencer: epoch.sequencer,
+            evidence: StopEvidence::Operator {
+                key: ADMIN,
+                reason: "the board is in the bin".to_owned(),
+            },
+        },
+    );
+    assert!(stopped.is_ok(), "{stopped:?}");
+    cluster.seconds(3);
+    // The one that had the longest copy after all is found and started.
+    // It serves what the operator decided, like everybody else.
+    cluster.start(old);
+    cluster.seconds(3);
+    let last = format!("{after}:1");
+    for node in 1..=6 {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2", "gap>1:end", &last], "at {node}");
+    }
+}
+
+#[test]
+fn a_forced_end_that_was_reviewed_on_other_evidence_changes_nothing() {
+    let (mut cluster, [old, longer, _]) = one_gone_and_nobody_clean();
+    let reviewed = force(&cluster.shown(2), &[old]);
+    // While the operator reads, the longer of the two copies is damaged.
+    // Its node is back, and in time the record says so.
+    cluster.crash(longer);
+    cluster.damage(longer, 2);
+    cluster.start(longer);
+    for _ in 0..60 {
+        if tails(&cluster.epochs("orders")[0]).contains(&(longer, 1, false)) {
+            break;
+        }
+        cluster.seconds(1);
+    }
+    // What was accepted is not what would be lost now.
+    let end = Offset::new(1).expect("an offset");
+    assert_eq!(
+        cluster.admin(2, reviewed),
+        Err(Rejected::ReviewChanged { end })
+    );
+    let epoch = cluster.shown(2);
+    assert_eq!((epoch.phase, &epoch.decision), (Phase::Fenced, &None));
+    assert!(epoch.evidence.forced.is_empty());
+    // The operator reads again and accepts that.
+    let ended = cluster.admin(2, force(&epoch, &[old]));
+    assert!(matches!(ended, Ok(Applied::ForceEnd { .. })), "{ended:?}");
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.decision.as_ref().map(|d| d.end.get()), Some(1));
+}
+
+#[test]
+fn a_forced_end_does_not_give_up_a_member_that_came_back() {
+    let (mut cluster, [old, ..]) = one_gone_and_nobody_clean();
+    let reviewed = force(&cluster.shown(2), &[old]);
+    // The member is back, and nobody has asked it yet what it holds. The
+    // operator gave up the boot before this one.
+    cluster.unasked(old);
+    cluster.start(old);
+    let refused = cluster.admin(2, reviewed.clone());
+    assert!(
+        matches!(refused, Err(Rejected::StaleIncarnation { .. })),
+        "{refused:?}"
+    );
+    // It is asked, and has more than the others. The epoch ends by itself
+    // with all of that, and the command that comes late still does
+    // nothing.
+    cluster.full.clear();
+    cluster.seconds(3);
+    let refused = cluster.admin(2, reviewed);
+    assert!(
+        matches!(refused, Err(Rejected::WrongState { .. })),
+        "{refused:?}"
+    );
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.phase, Phase::Recovered);
+    assert!(epoch.evidence.forced.is_empty());
+    for node in 1..=6 {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2", "1:3", "gap>1:end"], "at {node}");
     }
 }
