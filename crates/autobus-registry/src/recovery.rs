@@ -253,6 +253,12 @@ impl State {
         evidence: &StopEvidence,
         changes: &mut Changes,
     ) -> Outcome {
+        // Before anything else, so that nobody without the permission is
+        // told that a stop is on record already.
+        if let StopEvidence::Operator { key, reason } = evidence {
+            self.require_admin(key)?;
+            require_reason(reason)?;
+        }
         let phases = [
             Phase::Closing,
             Phase::Fenced,
@@ -297,10 +303,7 @@ impl State {
                     });
                 }
             }
-            StopEvidence::Operator { key, reason } => {
-                self.require_admin(key)?;
-                require_reason(reason)?;
-            }
+            StopEvidence::Operator { .. } => {}
         }
         epoch.stop.get_or_insert_with(|| evidence.clone());
         self.commit(at, epoch, changes);
