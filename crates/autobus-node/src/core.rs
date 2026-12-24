@@ -5,7 +5,9 @@
 //! could have answered would end a message ID's window early, and one call
 //! can spend long enough on other work for that to matter.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +44,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
-use crate::remote::{answers, holders};
+use crate::remote::{Holder, answers, before_hole, holders};
 
 /// The clocks of the machine a node runs on.
 pub trait Clock {
@@ -307,12 +309,17 @@ struct Read {
     // While the read is parked on such an epoch: the last question to its
     // sequencer, and when the next one is due.
     ask: Option<(u64, MonoTime)>,
-    // The holders that did not serve the stretch after this place.
-    failed: (Option<(EpochKey, Offset)>, BTreeSet<NodeId>),
+    // The holders that did not serve the stretch after this place, and
+    // how far they said they can.
+    failed: (Option<(EpochKey, Offset)>, ServedBy),
     // Nobody served a stretch, and the read ends with what it has.
     #[cfg(test)]
     short: bool,
 }
+
+// The nodes that turned a stretch down, each with how far it can serve it
+// all the same.
+type ServedBy = BTreeMap<NodeId, Option<Offset>>;
 
 // Where a stretch for a read is on its way from.
 enum Fetching {
@@ -1707,7 +1714,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         deadline,
                         reported,
                         ask: None,
-                        failed: (None, BTreeSet::new()),
+                        failed: (None, BTreeMap::new()),
                         #[cfg(test)]
                         short: false,
                     },
@@ -3006,14 +3013,19 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 Step::Read(mut op) => {
                     let place = Some((op.key, op.after));
                     if read.failed.0 != place {
-                        read.failed = (place, BTreeSet::new());
+                        read.failed = (place, BTreeMap::new());
                     }
                     let me = self.config.node;
                     let saved = self.saved_commits.get(&op.key).copied();
                     let holder = shard.epoch(op.key).and_then(|epoch| {
-                        holders(&view, epoch, &op, me, saved)
-                            .into_iter()
-                            .find(|holder| !read.failed.1.contains(&holder.boot.node))
+                        let mut found = holders(&view, epoch, &op, me, saved).into_iter();
+                        found.find_map(|holder| match read.failed.1.get(&holder.boot.node) {
+                            None => Some(holder),
+                            Some(before) => before.map(|last| Holder {
+                                through: holder.through.min(last),
+                                ..holder
+                            }),
+                        })
                     });
                     let Some(holder) = holder else {
                         // Nobody serves it now. That is no end of the
@@ -3056,7 +3068,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                             return;
                         }
                         Ok(Started::Ready(_)) => read.reader.on_error(StoreError::Invalid),
-                        Err(error) => self.local_failed(id, error),
+                        Err(error) => self.local_failed(id, &op, error),
                     }
                 }
                 // A read that may wait stays until it has something to
@@ -3152,7 +3164,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     read.reader.on_page(shard, committed, &op, page);
                 }
                 (Ok(_), _) => read.reader.on_error(StoreError::Invalid),
-                (Err(error), _) => self.local_failed(id, error),
+                (Err(error), _) => self.local_failed(id, &op, error),
             }
         }
         self.step_read(id);
@@ -3160,14 +3172,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     // The own store did not serve a stretch. Another holder may, unless
     // the client's room is what was short.
-    fn local_failed(&mut self, id: ReadId, error: StoreError) {
+    fn local_failed(&mut self, id: ReadId, op: &ReadOp, error: StoreError) {
         if let Some(read) = self.reads.get_mut(&id) {
-            match error {
-                StoreError::TooLarge { .. } => read.reader.on_error(error),
-                _ => {
-                    read.failed.1.insert(self.config.node);
-                }
-            }
+            let hole = match error {
+                StoreError::TooLarge { .. } => return read.reader.on_error(error),
+                StoreError::Unavailable(hole) | StoreError::Corrupt(hole) => Some(hole),
+                _ => None,
+            };
+            let before = hole.and_then(|hole| before_hole(op, hole));
+            read.failed.1.insert(self.config.node, before);
         }
     }
 
@@ -3195,8 +3208,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 (Err(RangeError::TooLarge { required }), _) => {
                     read.reader.on_error(StoreError::TooLarge { required });
                 }
-                _ => {
-                    read.failed.1.insert(holder);
+                (result, _) => {
+                    let before = match result {
+                        Err(RangeError::Unavailable(hole) | RangeError::Corrupt(hole)) => {
+                            before_hole(&op, hole)
+                        }
+                        _ => None,
+                    };
+                    read.failed.1.insert(holder, before);
                 }
             }
         }
