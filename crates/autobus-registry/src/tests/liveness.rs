@@ -1,6 +1,6 @@
 //! What a voter reports of the nodes around it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use autobus_core::id::Paths;
@@ -40,6 +40,18 @@ impl Post {
             round: 0,
             dead: BTreeMap::new(),
             connected: true,
+        }
+    }
+
+    /// Has every round take `interval` and silence count after `timeout`, in
+    /// milliseconds.
+    fn set(&mut self, interval: u64, timeout: u64) {
+        for registry in [&mut self.rig.registry, &mut self.rig.restored] {
+            registry.edit(|state| {
+                state.cluster.settings.liveness_interval_ms = interval;
+                state.cluster.settings.node_timeout_ms = timeout;
+                state.cluster.settings.store_timeout_ms = timeout / 2;
+            });
         }
     }
 
@@ -227,15 +239,19 @@ fn nothing_is_reported_before_a_majority_ever_answered() {
 }
 
 #[test]
-fn a_voter_that_stood_still_counts_from_when_it_goes_on() {
-    let mut post = Post::new(1, 2);
-    post.quiet_seconds(10);
-    // Its last proof is still good, and what it missed is on its way.
-    post.dead.insert(2, BOTH);
-    post.quiet_seconds(1);
-    post.now = post.now + Duration::from_millis(2_900);
-    post.quiet_seconds(5);
-    assert_eq!(post.applied_second(), [post.suspect(2, 1, BOTH)]);
+fn time_in_which_a_voter_stood_still_is_nobodys_silence() {
+    for voters in [1, 3] {
+        for still in [500, 1_500, 2_900, 4_900, 6_000, 60_000] {
+            let mut post = Post::new(voters, 4);
+            post.quiet_seconds(10);
+            post.dead.insert(4, BOTH);
+            post.now = post.now + Duration::from_millis(still);
+            // However long that was, it counts for one round.
+            post.quiet_seconds(4);
+            let found = (0..2).find_map(|_| post.applied_second().pop());
+            assert_eq!(found, Some(post.suspect(4, 1, BOTH)), "{still}");
+        }
+    }
 }
 
 #[test]
@@ -313,7 +329,8 @@ fn only_a_voter_watches_and_only_others_that_run() {
 fn an_answer_counts_for_the_time_when_its_probe_left() {
     // Round n leaves after n seconds, and silence counts from the first.
     for (what, round, last_boot, silent_at) in [
-        ("round 2", 2, false, 7),
+        // That took two seconds, so the next one gets as long.
+        ("round 2", 2, false, 9),
         ("round 4", 4, false, 9),
         ("no round of this process", 5, false, 6),
         ("round 4 of the boot before", 4, true, 6),
@@ -405,54 +422,201 @@ fn a_node_has_caught_up_when_it_says_so_itself() {
 }
 
 /// How long it takes to report node 4 once it is silent, if every round takes
-/// `interval`, silence counts after `timeout`, and every answer is `late`. In
+/// `interval` and silence counts after `timeout`. `comes` tells when the
+/// answers to a round arrive that left at a time, if they do. In
 /// milliseconds.
-fn found_after(interval: u64, timeout: u64, late: u64) -> Option<u64> {
+fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) -> Option<u64> {
     const LAST: u64 = 30_000;
     let mut post = Post::new(3, 4);
-    for registry in [&mut post.rig.registry, &mut post.rig.restored] {
-        registry.edit(|state| {
-            state.cluster.settings.liveness_interval_ms = interval;
-            state.cluster.settings.node_timeout_ms = timeout;
-        });
-    }
+    post.set(interval, timeout);
     let start = post.now;
-    let mut asked = VecDeque::new();
+    let mut answers = BTreeSet::new();
     post.observe();
     let (me, view) = (post.me(), post.rig.view());
-    for ms in (0..LAST + 4 * timeout).step_by(10) {
+    for ms in (0..LAST + 12 * timeout).step_by(10) {
         let now = start + Duration::from_millis(ms);
         let others = |then| (2..=4).filter(move |node| *node != 4 || then <= LAST);
         if let Some(round) = post.liveness.next_round(now) {
-            asked.push_back((ms, round));
+            answers.extend(comes(ms).map(|at| (at, round, ms)));
             for node in others(ms) {
                 let health = post.health(node, round);
                 post.liveness.heartbeat(now, &health);
             }
         }
-        if let Some((then, round)) = asked.pop_front_if(|(then, _)| *then + late <= ms) {
+        while answers.first().is_some_and(|(at, _, _)| *at <= ms) {
+            let (_, round, then) = answers.pop_first().expect("there is one");
             for node in others(then) {
                 let health = post.health(node, round);
                 post.liveness.answered(now, &health);
             }
         }
         if let Some(command) = post.liveness.poll(now, me, &view).first() {
-            assert_eq!(*command, post.suspect(4, 1, BOTH));
+            let Command::Suspect { target, .. } = command else {
+                panic!("{command:?}");
+            };
+            assert_eq!(*target, post.rig.incarnation(4));
             return ms.checked_sub(LAST);
         }
     }
     None
 }
 
+const PACES: [(u64, u64); 3] = [(1_000, 3_000), (1_000, 5_000), (500, 5_000)];
+
 #[test]
 fn answers_that_take_long_hide_no_silence() {
-    for (interval, timeout) in [(1_000, 3_000), (1_000, 5_000), (500, 5_000)] {
+    for (interval, timeout) in PACES {
         for late in (0..timeout).step_by(100) {
             // It is found with the first round that leaves after the whole
             // silence.
-            let found = found_after(interval, timeout, late).expect("found");
+            let found = found_after(interval, timeout, |ms| Some(ms + late)).expect("found");
             let expected = timeout + late..=timeout + late + interval;
             assert!(expected.contains(&found), "{timeout}, {late}: {found}");
+        }
+    }
+}
+
+#[test]
+fn answers_that_come_together_or_at_random_hide_no_silence() {
+    for (interval, timeout) in PACES {
+        // All that left since the last time arrive at once.
+        let batches = (interval..timeout + interval).step_by(500);
+        for every in batches {
+            let found = found_after(interval, timeout, |ms| Some(ms.next_multiple_of(every)));
+            let found = found.expect("found");
+            let expected = timeout..=2 * timeout + 2 * interval;
+            assert!(expected.contains(&found), "{timeout}, {every}: {found}");
+        }
+        for seed in 1..50 {
+            let late = |ms: u64| (ms / 10 + seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+            let found = found_after(interval, timeout, |ms| Some(ms + late(ms) % timeout));
+            let found = found.expect("found");
+            let expected = timeout..=2 * timeout + interval;
+            assert!(expected.contains(&found), "{timeout}, seed {seed}: {found}");
+        }
+    }
+}
+
+#[test]
+fn rounds_that_nobody_answers_put_silence_off_and_do_not_hide_it() {
+    for (interval, timeout) in PACES {
+        for every in 2..=timeout / interval {
+            let is_answered = |ms: &u64| (ms / interval).is_multiple_of(every);
+            let found = found_after(interval, timeout, |ms| Some(ms).filter(is_answered));
+            // Only answered rounds count, and as many as ever.
+            let expected = timeout..=(timeout + interval) * every;
+            let is_expected = found.is_some_and(|found| expected.contains(&found));
+            assert!(is_expected, "{interval}, {timeout}, {every}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn one_lost_answer_of_a_slow_node_is_no_silence() {
+    for (interval, timeout) in PACES {
+        for (voters, late) in [1, 2, 3, 5].into_iter().flat_map(|voters| {
+            let all = (0..timeout).step_by(100);
+            all.map(move |late| (voters, late))
+        }) {
+            let mut post = Post::new(voters, 6);
+            post.set(interval, timeout);
+            let start = post.now;
+            let mut answers = VecDeque::new();
+            post.observe();
+            let (me, view) = (post.me(), post.rig.view());
+            for ms in (0..12 * timeout).step_by(50) {
+                let now = start + Duration::from_millis(ms);
+                if let Some(round) = post.liveness.next_round(now) {
+                    // All but the last node answer at once.
+                    for node in 2..=6 {
+                        let health = post.health(node, round);
+                        post.liveness.heartbeat(now, &health);
+                        if node != 6 {
+                            post.liveness.answered(now, &health);
+                        }
+                    }
+                    if ms / interval != 20 {
+                        answers.push_back((ms + late, round));
+                    }
+                }
+                if let Some((_, round)) = answers.pop_front_if(|(at, _)| *at <= ms) {
+                    let health = post.health(6, round);
+                    post.liveness.answered(now, &health);
+                }
+                let commands = post.liveness.poll(now, me, &view);
+                assert_eq!(commands, [], "{voters} voters, {timeout}, {late}, at {ms}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_voter_waits_only_as_long_as_answers_took_lately() {
+    for slow in [&[2, 3][..], &[4]] {
+        for (later, quiet) in [(0, 6), (12, 4)] {
+            let mut post = Post::new(3, 4);
+            post.quiet_seconds(10);
+            // The answers to three rounds come at once.
+            post.dead = slow.iter().map(|node| (*node, Paths::PROBE)).collect();
+            post.quiet_seconds(3);
+            for round in post.round - 2..=post.round {
+                for node in slow {
+                    let health = post.health(*node, round);
+                    post.liveness.answered(post.now, &health);
+                }
+            }
+            post.dead.clear();
+            post.quiet_seconds(later);
+            post.dead.insert(4, BOTH);
+            post.quiet_seconds(quiet);
+            assert_eq!(post.applied_second(), [post.suspect(4, 1, BOTH)]);
+        }
+    }
+}
+
+#[test]
+fn one_more_answer_to_a_round_bridges_no_gap() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(9);
+    // The third voter is late with this one.
+    post.dead.insert(3, Paths::PROBE);
+    post.quiet_seconds(1);
+    let late = post.health(3, post.round);
+    post.connected = false;
+    post.quiet_seconds(2);
+    post.liveness.answered(post.now, &late);
+    post.quiet_seconds(2);
+    // The second one is the first to be heard again.
+    post.connected = true;
+    post.dead = [(3, BOTH), (4, BOTH)].into();
+    post.quiet_seconds(3);
+    post.dead.clear();
+    post.quiet_seconds(20);
+}
+
+#[test]
+fn after_a_cut_the_others_have_time_to_come_back() {
+    for (interval, timeout) in [(1, 3), (1, 5)] {
+        for seconds in 1..=12 {
+            let mut post = Post::new(3, 4);
+            post.set(1_000 * interval, 1_000 * timeout);
+            post.quiet_seconds(10);
+            post.connected = false;
+            let first = post.round + 1;
+            post.quiet_seconds(seconds);
+            // One voter answers all that it can at once, and goes on. The
+            // others are never heard again.
+            post.connected = true;
+            post.dead = [(3, BOTH), (4, BOTH)].into();
+            for round in first..=post.round {
+                let health = post.health(2, round);
+                post.liveness.answered(post.now, &health);
+            }
+            let (me, view) = (post.me(), post.rig.view());
+            assert_eq!(post.liveness.poll(post.now, me, &view), []);
+            post.quiet_seconds(timeout - interval - 1);
+            let found = (0..4).any(|_| !post.applied_second().is_empty());
+            assert!(found, "{seconds} of {timeout}");
         }
     }
 }

@@ -82,12 +82,19 @@ pub struct Network {
     largest: usize,
     #[cfg(test)]
     sieve: Option<Sieve>,
+    #[cfg(test)]
+    lag: Option<Lag>,
 }
 
 /// Tells of a message, with its encoding and who is to get it, whether it
 /// gets lost.
 #[cfg(test)]
 type Sieve = Box<dyn FnMut(NodeId, Origin, &RegistryMessage, &[u8]) -> bool>;
+
+/// Tells of a message, with who is to get it and the time, how long it
+/// takes, if that is not left to the weather.
+#[cfg(test)]
+type Lag = Box<dyn FnMut(NodeId, Origin, &RegistryMessage, MonoTime) -> Option<Duration>>;
 
 struct Host {
     replica: ReplicaId,
@@ -185,6 +192,8 @@ impl Network {
             largest: 0,
             #[cfg(test)]
             sieve: None,
+            #[cfg(test)]
+            lag: None,
             genesis: group.genesis.clone(),
         };
         for (id, node) in state.nodes.iter() {
@@ -377,6 +386,15 @@ impl Network {
         self.sieve = Some(Box::new(sieve));
     }
 
+    /// Has every message take as long as `lag` says, until the next call.
+    #[cfg(test)]
+    pub(crate) fn delay_by(
+        &mut self,
+        lag: impl FnMut(NodeId, Origin, &RegistryMessage, MonoTime) -> Option<Duration> + 'static,
+    ) {
+        self.lag = Some(Box::new(lag));
+    }
+
     /// Ends every cut.
     pub fn heal(&mut self) {
         self.cuts.clear();
@@ -511,6 +529,12 @@ impl Network {
             let (least, most) = self.weather.delay;
             let spread = most.saturating_sub(least).as_nanos() as u64;
             let delay = least + Duration::from_nanos(self.random.below(spread + 1));
+            #[cfg(test)]
+            let lag = self.lag.as_mut();
+            #[cfg(test)]
+            let delay = lag
+                .and_then(|lag| lag(to, origin, &message, self.now))
+                .unwrap_or(delay);
             self.sent += 1;
             let flight = Flight {
                 to,

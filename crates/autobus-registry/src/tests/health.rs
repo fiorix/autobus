@@ -2,6 +2,7 @@
 //! it.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -385,6 +386,44 @@ fn a_node_that_gets_to_a_slot_last_sees_all_that_differ_there() {
 }
 
 #[test]
+fn a_message_from_before_a_slot_takes_no_difference_back() {
+    let mut network = damaged(&[OTHER]);
+    // Of the voters it gets the probes of two, and one answer of the first,
+    // from before the slot, that takes a minute.
+    let from_first = |origin: Origin, message: &RegistryMessage| {
+        let is_answer = matches!(message, RegistryMessage::HeartbeatSeen(_));
+        is_answer && origin.peer.node == FIRST
+    };
+    let minute = 60 * SECOND;
+    let arrives = network.now() + minute;
+    network.delay_by(move |to, origin, message, _| {
+        (to == OTHER && from_first(origin, message)).then_some(minute)
+    });
+    let mut answers = 0;
+    network.lose_if(move |to, origin, message, _| {
+        answers += u32::from(to == OTHER && from_first(origin, message));
+        let is_probe = matches!(message, RegistryMessage::Probe(_));
+        let is_heard = is_probe && origin.peer.node != NodeId(3);
+        let is_the_answer = from_first(origin, message) && answers == 1;
+        to == OTHER && !is_heard && !is_the_answer
+    });
+    network.pass(2 * SECOND);
+    assert!(network.view(FIRST).applied < Slot(1_000));
+    tick_through(&mut network, 1_023);
+    network.pass(3 * SECOND);
+    assert!(network.now() < arrives);
+
+    // From then on it hears nothing but the slots that it is behind.
+    network.lose_if(|to, _, _, _| to == OTHER);
+    network.pass(minute);
+    assert_eq!(differences(&mut network, 4), (vec![], None));
+    network.lose_if(|to, _, message, _| to == OTHER && is_health(message));
+    network.pass(LONG);
+    let mismatch = Some(HaltReason::DigestMismatch);
+    assert_eq!(differences(&mut network, 4), (vec![1, 2], mismatch));
+}
+
+#[test]
 fn a_voter_goes_on_when_the_one_that_differed_started_again() {
     let (second, third) = (NodeId(2), NodeId(3));
     let mut network = damaged(&[second]);
@@ -628,6 +667,64 @@ fn a_dead_node_is_found_however_long_messages_take() {
             assert_eq!(view.nodes[&OTHER].suspected_by.len(), 3, "{delay:?}");
             let mut others = view.nodes.iter().filter(|(id, _)| **id != OTHER);
             assert!(others.all(|(_, node)| node.up), "{delay:?}");
+        }
+    }
+}
+
+#[test]
+fn a_dead_node_is_found_although_answers_come_in_batches() {
+    let mut network = healthy(2, 5);
+    // Everything else is fast. All answers arrive within the timeout.
+    let start = network.now();
+    network.delay_by(move |_, _, message, now| {
+        let every = (4 * SECOND).as_nanos() as u64;
+        let sent = now.saturating_since(start).as_nanos() as u64;
+        let is_answer = matches!(message, RegistryMessage::ProbeSeen(_));
+        is_answer.then(|| Duration::from_nanos(sent.next_multiple_of(every) - sent))
+    });
+    network.pass(LONG);
+    assert_well(&mut network);
+    network.crash(OTHER);
+    let found = until(&mut network, OTHER, false);
+    assert!(found < 11 * SECOND, "{found:?}");
+    network.pass(LONG);
+    let view = network.view(FIRST);
+    assert_eq!(view.nodes[&OTHER].suspected_by.len(), 3);
+    assert!(view.nodes.iter().all(|(id, node)| node.up || *id == OTHER));
+}
+
+#[test]
+fn one_lost_answer_on_a_slow_path_takes_nobody_down() {
+    let mut brief = bootstrap(3, 4);
+    brief.settings.node_timeout_ms = 3_000;
+    brief.settings.store_timeout_ms = 500;
+    for voters in [1, 3] {
+        let mut network = cluster_of(brief.clone(), voters, 5 - voters, 2);
+        network.boot_all();
+        network.pass(5 * SECOND);
+        // The voters hear each other at once, and the fourth node late.
+        let is_answer = |origin: Origin, message: &RegistryMessage| {
+            let from = origin.peer.node;
+            matches!(message, RegistryMessage::ProbeSeen(_)) && from == OTHER
+        };
+        let mut sent = 0;
+        network.delay_by(move |_, origin, message, _| {
+            is_answer(origin, message).then(|| {
+                sent += 1;
+                Duration::from_millis(1_300 + 17 * sent % 100)
+            })
+        });
+        network.pass(5 * SECOND);
+        // Each voter loses one.
+        let mut lost = BTreeSet::new();
+        network.lose_if(move |to, origin, message, _| {
+            is_answer(origin, message) && to.0 <= voters as u64 && lost.insert(to)
+        });
+        for _ in 0..100 {
+            network.pass(SECOND / 10);
+            let node = network.view(FIRST).nodes[&OTHER].clone();
+            let is_well = node.up && node.suspected_by.is_empty();
+            assert!(is_well, "{voters} voters");
         }
     }
 }
