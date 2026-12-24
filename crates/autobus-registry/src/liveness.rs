@@ -258,11 +258,6 @@ impl Liveness {
     /// Notes that a majority answered the round that `left` at a time.
     fn proved(&mut self, now: MonoTime, left: MonoTime) {
         let took = now.saturating_since(left);
-        // After such a gap this voter knows nothing of how the others were.
-        let last = self.proofs.back();
-        if last.is_some_and(|last| last.left + self.timeout < left) {
-            self.proofs.clear();
-        }
         let at = self.proofs.partition_point(|proof| proof.left < left);
         self.proofs.insert(at, Proof { left, took });
         // No answer takes longer than the timeout, so enough later ones

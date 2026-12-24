@@ -88,8 +88,7 @@ impl Digests {
                 }),
             }
         }
-        let rank = |reported: &Reported| (reported.held, key(&reported.digest));
-        report.digests.sort_by_key(rank);
+        report.digests.sort_by_key(|reported| key(&reported.digest));
         let excess = report.digests.len().saturating_sub(MAX_REPORTED);
         report.digests.drain(..excess);
         self.compared = None;

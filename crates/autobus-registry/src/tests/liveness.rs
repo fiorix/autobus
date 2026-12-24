@@ -189,7 +189,6 @@ fn a_voter_that_is_cut_off_repeats_nothing() {
         assert_eq!(post.second(), []);
     }
     post.connected = true;
-    post.quiet_seconds(5);
     assert_eq!(post.applied_second(), [post.suspect(4, 2, BOTH)]);
 }
 
@@ -199,11 +198,11 @@ fn nobody_is_silent_while_this_voter_is_cut_off() {
     post.quiet_seconds(10);
     post.connected = false;
     post.quiet_seconds(60);
-    // It is not their silence that ends, so it starts over. One other voter
-    // is enough for that.
+    // It is not their silence that ends. All of that time is one round, and
+    // the answers of one other voter are enough to count more.
     post.connected = true;
     post.dead = [(3, BOTH), (4, BOTH)].into();
-    post.quiet_seconds(5);
+    post.quiet_seconds(4);
     let expected = [post.suspect(3, 1, BOTH), post.suspect(4, 2, BOTH)];
     assert_eq!(post.applied_second(), expected);
 }
@@ -435,8 +434,10 @@ fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) 
     let (me, view) = (post.me(), post.rig.view());
     for ms in (0..LAST + 12 * timeout).step_by(10) {
         let now = start + Duration::from_millis(ms);
+        let mut is_turn = false;
         let others = |then| (2..=4).filter(move |node| *node != 4 || then <= LAST);
         if let Some(round) = post.liveness.next_round(now) {
+            is_turn = true;
             answers.extend(comes(ms).map(|at| (at, round, ms)));
             for node in others(ms) {
                 let health = post.health(node, round);
@@ -445,10 +446,15 @@ fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) 
         }
         while answers.first().is_some_and(|(at, _, _)| *at <= ms) {
             let (_, round, then) = answers.pop_first().expect("there is one");
+            is_turn = true;
             for node in others(then) {
                 let health = post.health(node, round);
                 post.liveness.answered(now, &health);
             }
+        }
+        // Nothing else has the engine look.
+        if !is_turn {
+            continue;
         }
         if let Some(command) = post.liveness.poll(now, me, &view).first() {
             let Command::Suspect { target, .. } = command else {
@@ -461,7 +467,7 @@ fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) 
     None
 }
 
-const PACES: [(u64, u64); 3] = [(1_000, 3_000), (1_000, 5_000), (500, 5_000)];
+const PACES: [(u64, u64); 4] = [(1_000, 3_000), (1_000, 3_500), (1_000, 5_000), (500, 5_000)];
 
 #[test]
 fn answers_that_take_long_hide_no_silence() {
@@ -491,8 +497,29 @@ fn answers_that_come_together_or_at_random_hide_no_silence() {
             let late = |ms: u64| (ms / 10 + seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
             let found = found_after(interval, timeout, |ms| Some(ms + late(ms) % timeout));
             let found = found.expect("found");
-            let expected = timeout..=2 * timeout + interval;
+            let expected = timeout..=2 * (timeout + interval);
             assert!(expected.contains(&found), "{timeout}, seed {seed}: {found}");
+        }
+    }
+}
+
+#[test]
+fn a_slow_answer_now_and_then_hides_no_silence() {
+    for (interval, timeout) in PACES {
+        // The last one comes too late to count.
+        for slow in [timeout / 2, timeout - 100, timeout + 100] {
+            let rare = 2 * timeout / interval;
+            let late = |ms: u64| {
+                if (ms / interval).is_multiple_of(rare) {
+                    slow
+                } else {
+                    0
+                }
+            };
+            let found = found_after(interval, timeout, |ms| Some(ms + late(ms)));
+            let expected = timeout..=2 * (timeout + interval);
+            let is_expected = found.is_some_and(|found| expected.contains(&found));
+            assert!(is_expected, "{interval}, {timeout}, {slow}: {found:?}");
         }
     }
 }
