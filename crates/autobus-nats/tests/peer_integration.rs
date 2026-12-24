@@ -63,6 +63,7 @@ fn node_view(id: u64, key: NodeKey, url: String, state: NodeState, boot: Option<
         boot,
         stopped: false,
         suspected_by: BTreeMap::new(),
+        banned: Vec::new(),
     }
 }
 
@@ -2095,8 +2096,8 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
 }
 
 #[tokio::test]
-async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
-    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (3, 3));
+async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
+    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (4, 4));
 
     let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
     let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
@@ -2128,7 +2129,7 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
     );
     let view = build_view(CLUSTER, GEN, Slot(10), nodes);
 
-    // Node 1 uses the default wire version range (3..=3); Node 2 offers only 2..=2.
+    // Node 1 uses the default wire version range (4..=4); Node 2 offers only 3..=3.
     let cfg1 = PeerConfig::new(
         s1,
         Arc::clone(&view),
@@ -2137,7 +2138,7 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
             boot: Some(Slot(5)),
         },
     );
-    assert_eq!((cfg1.min_version, cfg1.max_version), (3, 3));
+    assert_eq!((cfg1.min_version, cfg1.max_version), (4, 4));
 
     let mut cfg2 = PeerConfig::new(
         s2,
@@ -2147,17 +2148,17 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
             boot: Some(Slot(6)),
         },
     );
-    cfg2.min_version = 2;
-    cfg2.max_version = 2;
+    cfg2.min_version = 3;
+    cfg2.max_version = 3;
 
-    let mut node_v3 = spawn_peer_node(
+    let mut node_v4 = spawn_peer_node(
         l1,
         StubBackend::new(CLUSTER, GEN),
         EdgeLimits::default(),
         cfg1,
     )
     .await;
-    let mut node_v2 = spawn_peer_node(
+    let mut node_v3 = spawn_peer_node(
         l2,
         StubBackend::new(CLUSTER, GEN),
         EdgeLimits::default(),
@@ -2165,12 +2166,12 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
     )
     .await;
 
-    // 1. Node offering only version 2 dialing version-3 node is refused with
-    //    IncompatibleVersion { 3..=3 } and emits the operator-facing error.
-    let v2_err = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = node_v2.rx.control.recv().await {
+    // 1. Node offering only version 3 dialing version-4 node is refused with
+    //    IncompatibleVersion { 4..=4 } and emits the operator-facing error.
+    let v3_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v3.rx.control.recv().await {
             match ev {
-                PeerEvent::Up { .. } => panic!("incompatible version-2 peer must never reach Up"),
+                PeerEvent::Up { .. } => panic!("incompatible version-3 peer must never reach Up"),
                 PeerEvent::HandshakeFailed {
                     node: Some(n),
                     class: Some(LinkClass::Control),
@@ -2186,30 +2187,30 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
         panic!("control receiver closed before HandshakeFailed");
     })
     .await
-    .expect("timed out waiting for version-2 HandshakeFailed");
+    .expect("timed out waiting for version-3 HandshakeFailed");
     assert_eq!(
-        v2_err,
+        v3_err,
         HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
-            local_min: 3,
-            local_max: 3,
+            local_min: 4,
+            local_max: 4,
         })
     );
     assert_eq!(
-        v2_err.to_string(),
-        "peer rejected handshake: incompatible wire protocol version (supported 3..=3)"
+        v3_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 4..=4)"
     );
     assert_eq!(
-        node_v2
+        node_v3
             .peers
             .last_handshake_error(NodeId(1), LinkClass::Control),
-        Some(v2_err)
+        Some(v3_err)
     );
 
-    // 2. Version-3 node dialing version-2 node is likewise refused with 2..=2.
-    let v3_err = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = node_v3.rx.control.recv().await {
+    // 2. Version-4 node dialing version-3 node is likewise refused with 3..=3.
+    let v4_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v4.rx.control.recv().await {
             match ev {
-                PeerEvent::Up { .. } => panic!("incompatible version-3 peer must never reach Up"),
+                PeerEvent::Up { .. } => panic!("incompatible version-4 peer must never reach Up"),
                 PeerEvent::HandshakeFailed {
                     node: Some(n),
                     class: Some(LinkClass::Control),
@@ -2225,27 +2226,27 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
         panic!("control receiver closed before HandshakeFailed");
     })
     .await
-    .expect("timed out waiting for version-3 HandshakeFailed");
+    .expect("timed out waiting for version-4 HandshakeFailed");
     assert_eq!(
-        v3_err,
+        v4_err,
         HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
-            local_min: 2,
-            local_max: 2,
+            local_min: 3,
+            local_max: 3,
         })
     );
     assert_eq!(
-        v3_err.to_string(),
-        "peer rejected handshake: incompatible wire protocol version (supported 2..=2)"
+        v4_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 3..=3)"
     );
 
-    // 3. A join offering only version 2 is refused by the version-3 seed with
-    //    IncompatibleVersion { 3..=3 }.
+    // 3. A join offering only version 3 is refused by the version-4 seed with
+    //    IncompatibleVersion { 4..=4 }.
     let peer_url1 = peer_endpoint_url(&url1).expect("peer url");
     let joiner = NodeSigner::generate();
     let (mut ws, _) = connect_async(&peer_url1).await.expect("connect join");
     let join_hello = JoinHello {
-        min_version: 2,
-        max_version: 2,
+        min_version: 3,
+        max_version: 3,
         key: joiner.node_key(),
         nonce: [0x55; 32],
         dialed_url: peer_url1,
@@ -2267,17 +2268,334 @@ async fn version_2_peer_is_refused_by_version_3_node_for_links_and_joins() {
     assert_eq!(
         join_reply,
         JoinServerHello::Reject(HandshakeReject::IncompatibleVersion {
-            local_min: 3,
-            local_max: 3,
+            local_min: 4,
+            local_max: 4,
         })
     );
     if let JoinServerHello::Reject(reject) = join_reply {
         assert_eq!(
             reject.to_string(),
-            "incompatible wire protocol version (supported 3..=3)"
+            "incompatible wire protocol version (supported 4..=4)"
         );
     }
 
-    node_v2.stop().await;
     node_v3.stop().await;
+    node_v4.stop().await;
+}
+
+#[tokio::test]
+async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows_next_boot() {
+    use autobus_core::id::Incarnation;
+    use autobus_nats::peer::proto::LOCAL_CAPABILITIES;
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr 1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr 2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    let mut nodes_initial = BTreeMap::new();
+    nodes_initial.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(10)),
+        ),
+    );
+    nodes_initial.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(12)),
+        ),
+    );
+    let view_initial = build_view(CLUSTER, GEN, Slot(15), nodes_initial.clone());
+
+    let limits = PeerLimits {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(50),
+        ..Default::default()
+    };
+
+    let mut cfg1 = PeerConfig::new(
+        s1.clone(),
+        Arc::clone(&view_initial),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(10)),
+        },
+    );
+    cfg1.limits = limits.clone();
+    let mut cfg2 = PeerConfig::new(
+        s2.clone(),
+        Arc::clone(&view_initial),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(12)),
+        },
+    );
+    cfg2.limits = limits;
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    async fn wait_for_both_up(
+        rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+        peer_node: NodeId,
+        expected_boot: Option<Slot>,
+    ) -> (Origin, Origin) {
+        let mut out_origin = None;
+        let mut in_origin = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while out_origin.is_none() || in_origin.is_none() {
+                let ev = rx.recv().await.expect("event channel open");
+                if let PeerEvent::Up { origin } = ev
+                    && origin.peer.node == peer_node
+                    && origin.peer.boot == expected_boot
+                {
+                    if origin.dialed {
+                        out_origin = Some(origin);
+                    } else {
+                        in_origin = Some(origin);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for both outbound and inbound Up");
+        (out_origin.expect("out"), in_origin.expect("in"))
+    }
+
+    // 1. Establish live Control and Data links in both directions.
+    let (n1_ctrl_out, n1_ctrl_in) =
+        wait_for_both_up(&mut n1.rx.control, NodeId(2), Some(Slot(12))).await;
+    let (n1_data_out, n1_data_in) =
+        wait_for_both_up(&mut n1.rx.data, NodeId(2), Some(Slot(12))).await;
+
+    // 2. Apply a registry update that bans node 2's boot slot 12 while keeping
+    //    node 2 Active (only that incarnation is banned, not the node itself).
+    let banned_inc = Incarnation {
+        generation: GEN,
+        node: NodeId(2),
+        boot_slot: Slot(12),
+    };
+    let mut nodes_banned = nodes_initial;
+    nodes_banned
+        .get_mut(&NodeId(2))
+        .expect("node 2")
+        .banned
+        .push(banned_inc);
+    let view_banned = build_view(CLUSTER, GEN, Slot(20), nodes_banned.clone());
+    n1.peers.update(
+        Arc::clone(&view_banned),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(10)),
+        },
+    );
+
+    // All four live links on node 1 close with DisconnectReason::Banned.
+    let mut expected_ctrl_down: std::collections::HashSet<u64> =
+        [n1_ctrl_out.link, n1_ctrl_in.link].into_iter().collect();
+    let mut saw_outbound_local_reject = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !expected_ctrl_down.is_empty() || !saw_outbound_local_reject {
+            let ev = n1.rx.control.recv().await.expect("n1 control channel open");
+            match ev {
+                PeerEvent::Down { origin, reason } if expected_ctrl_down.remove(&origin.link) => {
+                    assert_eq!(reason, DisconnectReason::Banned);
+                }
+                PeerEvent::Up { origin } if origin.peer.boot == Some(Slot(12)) => {
+                    panic!("banned incarnation must never reach Up again: {origin:?}");
+                }
+                PeerEvent::HandshakeFailed {
+                    node: Some(NodeId(2)),
+                    class: Some(LinkClass::Control),
+                    dialed: true,
+                    error,
+                } => {
+                    assert_eq!(
+                        error,
+                        HandshakeError::LocalReject(HandshakeReject::NodeNotAllowed)
+                    );
+                    saw_outbound_local_reject = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for control close and outbound reject of banned incarnation");
+
+    let mut expected_data_down: std::collections::HashSet<u64> =
+        [n1_data_out.link, n1_data_in.link].into_iter().collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !expected_data_down.is_empty() {
+            let ev = n1.rx.data.recv().await.expect("n1 data channel open");
+            match ev {
+                PeerEvent::Down { origin, reason } if expected_data_down.remove(&origin.link) => {
+                    assert_eq!(reason, DisconnectReason::Banned);
+                }
+                PeerEvent::Up { origin } if origin.peer.boot == Some(Slot(12)) => {
+                    panic!("banned incarnation must never reach Data Up again: {origin:?}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for data links to close with Banned");
+
+    assert!(
+        n1.peers.links_up().is_empty(),
+        "node 1 must hold no active link to banned incarnation"
+    );
+    assert_eq!(
+        n1.peers.last_handshake_error(NodeId(2), LinkClass::Control),
+        Some(HandshakeError::LocalReject(HandshakeReject::NodeNotAllowed))
+    );
+
+    // 3. Inbound handshake from the banned boot slot 12 is refused directly
+    //    with HandshakeReject::NodeNotAllowed.
+    let peer_url1 = peer_endpoint_url(&url1).expect("peer url1");
+    let (mut ws, _) = connect_async(&peer_url1).await.expect("connect n1");
+    let banned_hello = ClientHello {
+        min_version: WIRE_VERSION_MIN,
+        max_version: WIRE_VERSION_MAX,
+        capabilities: LOCAL_CAPABILITIES,
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        node: NodeId(2),
+        boot_slot: Some(Slot(12)),
+        nonce: [0x33; 32],
+        dialed_url: peer_url1.clone(),
+        class: LinkClass::Control,
+        registry_slot: Slot(20),
+    };
+    ws.send(Message::Binary(Bytes::from(
+        ConnectHello::Link(banned_hello).to_bytes(),
+    )))
+    .await
+    .expect("send banned hello");
+    let Message::Binary(reply) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("inbound reject timeout")
+        .expect("ws stream")
+        .expect("ws frame")
+    else {
+        panic!("expected binary ServerHandshakeMsg");
+    };
+    assert_eq!(
+        ServerHandshakeMsg::from_slice(&reply).expect("decode ServerHandshakeMsg"),
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+    );
+    let _ = ws.close(None).await;
+
+    // 4. Node 2's outbound dialer (still presenting banned boot 12) observes
+    //    HandshakeError::Rejected(HandshakeReject::NodeNotAllowed) from node 1.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n2.rx.control.recv().await {
+            if let PeerEvent::HandshakeFailed {
+                node: Some(n),
+                class: Some(LinkClass::Control),
+                dialed: true,
+                error: HandshakeError::Rejected(HandshakeReject::NodeNotAllowed),
+            } = ev
+                && n == NodeId(1)
+            {
+                return;
+            }
+        }
+        panic!("n2 control channel closed before remote NodeNotAllowed rejection");
+    })
+    .await
+    .expect("timed out waiting for n2 to observe inbound rejection from n1");
+
+    // 5. A later non-banned boot (slot 30) of node 2 is allowed in both
+    //    directions while the old banned boot (slot 12) stays rejected with
+    //    NodeNotAllowed (not merely StaleBoot).
+    let mut nodes_restarted = nodes_banned;
+    nodes_restarted.get_mut(&NodeId(2)).expect("node 2").boot = Some(Slot(30));
+    let view_restarted = build_view(CLUSTER, GEN, Slot(30), nodes_restarted);
+    n1.peers.update(
+        Arc::clone(&view_restarted),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(10)),
+        },
+    );
+    n2.peers.update(
+        Arc::clone(&view_restarted),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(30)),
+        },
+    );
+
+    let (new_ctrl_out, new_ctrl_in) =
+        wait_for_both_up(&mut n1.rx.control, NodeId(2), Some(Slot(30))).await;
+    let (new_data_out, new_data_in) =
+        wait_for_both_up(&mut n1.rx.data, NodeId(2), Some(Slot(30))).await;
+    assert_eq!(new_ctrl_out.peer.boot, Some(Slot(30)));
+    assert_eq!(new_ctrl_in.peer.boot, Some(Slot(30)));
+    assert_eq!(new_data_out.peer.boot, Some(Slot(30)));
+    assert_eq!(new_data_in.peer.boot, Some(Slot(30)));
+
+    // Even after boot 30 is active, presenting banned boot 12 still gets
+    // HandshakeReject::NodeNotAllowed.
+    let (mut ws2, _) = connect_async(&peer_url1).await.expect("connect n1 again");
+    let old_banned_hello = ClientHello {
+        min_version: WIRE_VERSION_MIN,
+        max_version: WIRE_VERSION_MAX,
+        capabilities: LOCAL_CAPABILITIES,
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        node: NodeId(2),
+        boot_slot: Some(Slot(12)),
+        nonce: [0x44; 32],
+        dialed_url: peer_url1,
+        class: LinkClass::Control,
+        registry_slot: Slot(30),
+    };
+    ws2.send(Message::Binary(Bytes::from(
+        ConnectHello::Link(old_banned_hello).to_bytes(),
+    )))
+    .await
+    .expect("send old banned hello");
+    let Message::Binary(reply2) = tokio::time::timeout(Duration::from_secs(5), ws2.next())
+        .await
+        .expect("old banned reject timeout")
+        .expect("ws2 stream")
+        .expect("ws2 frame")
+    else {
+        panic!("expected binary ServerHandshakeMsg");
+    };
+    assert_eq!(
+        ServerHandshakeMsg::from_slice(&reply2).expect("decode ServerHandshakeMsg"),
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+    );
+    let _ = ws2.close(None).await;
+
+    n1.stop().await;
+    n2.stop().await;
 }

@@ -26,9 +26,10 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
     ClusterInfoResponse, KeyListRequest, KeyListResponse, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, NodePromoteResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardInfoRequest, ShardInfoResponse, ShardListRequest, ShardListResponse, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, TokenListResponse,
+    NodePromoteRequest, NodePromoteResponse, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardInfoRequest, ShardInfoResponse,
+    ShardListRequest, ShardListResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
+    TokenListResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -486,6 +487,24 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<ShardConfirmStopResponse>(&payload)
+    }
+
+    /// Abandons an unfenced superseded epoch via `$AB.API.SHARD.ABANDON_EPOCH`
+    /// (admin permission).
+    pub async fn abandon_epoch(
+        &self,
+        req: &ShardAbandonEpochRequest,
+    ) -> Result<ShardAbandonEpochResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ShardAbandonEpochRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.SHARD.ABANDON_EPOCH",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ShardAbandonEpochResponse>(&payload)
     }
 
     /// Publishes one record with a reply inbox and awaits the JetStream-shaped

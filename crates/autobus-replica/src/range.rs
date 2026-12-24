@@ -10,7 +10,9 @@ use autobus_core::hash::shard_of;
 use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
 use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
-use autobus_core::registry::{EpochView, Location, NodeState, Phase, RepairReceipt, ShardView};
+use autobus_core::registry::{
+    EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
+};
 use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{DecisionRef, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply};
@@ -71,6 +73,18 @@ impl Work {
             self.step,
             Step::Seal | Step::Verify | Step::Copy | Step::Page { .. }
         );
+    }
+
+    // A ban can come from another epoch while all three boots still
+    // match this call. A later boot can serve the remaining history.
+    fn banned(&self, view: &RegistryView) -> bool {
+        let banned = |boot: Incarnation| {
+            view.nodes
+                .get(&boot.node)
+                .is_some_and(|node| node.banned.contains(&boot))
+        };
+        let requester = self.origin.peer.incarnation(self.call.to.generation);
+        banned(self.call.to) || requester.is_some_and(banned) || self.source.is_some_and(banned)
     }
 
     fn verify(&mut self) -> StoreOp {
@@ -254,6 +268,7 @@ impl Replica {
         }
         if call.to != self.boot
             || self.view.active_generation() != Some(self.boot.generation)
+            || work.banned(&self.view)
             || !current(self.boot.node, self.boot.boot_slot)
             || !work
                 .origin

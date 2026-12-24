@@ -65,6 +65,7 @@ fn epoch() -> EpochView {
         stopped: false,
         recovered: None,
         locations: Vec::new(),
+        evidence: Arc::default(),
     }
 }
 
@@ -109,6 +110,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
                             boot: Some(Slot(4 + n)),
                             stopped: false,
                             suspected_by: BTreeMap::new(),
+                            banned: Vec::new(),
                         },
                     )
                 })

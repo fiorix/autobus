@@ -1131,6 +1131,14 @@ impl RegistryView {
     pub fn active_generation(&self) -> Option<GenerationId> {
         self.cluster.generations.last().copied()
     }
+
+    /// Whether `boot` is banned for good, because an epoch it held was
+    /// abandoned. Nothing that boot says is taken, whoever passes it on.
+    pub fn is_banned(&self, boot: Incarnation) -> bool {
+        self.nodes
+            .get(&boot.node)
+            .is_some_and(|node| node.banned.contains(&boot))
+    }
 }
 
 /// Cluster-wide registry state.

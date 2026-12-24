@@ -1439,6 +1439,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
                 boot: Some(Slot(5 + id)),
                 stopped: false,
                 suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
             },
         );
     }
@@ -1475,6 +1476,7 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -2331,6 +2333,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                 boot: Some(Slot(10 + id)),
                 stopped: false,
                 suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
             },
         );
     }
@@ -2368,6 +2371,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                 stopped: false,
                 recovered: None,
                 locations: Vec::new(),
+                evidence: Arc::default(),
             }),
             Arc::new(EpochView {
                 key: ep2_key,
@@ -2385,6 +2389,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                 stopped: false,
                 recovered: None,
                 locations: Vec::new(),
+                evidence: Arc::default(),
             }),
         ],
         high_water: Epoch::new(2),
@@ -2905,6 +2910,677 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     )
     .await;
     assert_eq!(retry_exhausted.status.code(), Some(3));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn cli_shard_evidence_inspection_and_abandon_epoch() {
+    use autobus_core::id::{
+        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::ingress::AdminError;
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        Abandoned, ClusterView, Command as RegistryCommand, EpochEvidence, EpochView, FenceReceipt,
+        ForcedLoss, MemberEvidence, NodeState, NodeView, Phase, RegistryView, RepairReceipt,
+        Settings, ShardView, StopEvidence, TailReport,
+    };
+    use autobus_nats::{
+        ShardAbandonEpochResponse, ShardInfoResponse, ShardListResponse, encode_user_public_key,
+    };
+    use std::collections::BTreeMap;
+
+    let cluster = ClusterId([0x4c; 16]);
+    let gen_id = GenerationId([0x5d; 16]);
+    let gen_str = gen_id.to_string();
+    let dir = tempdir().expect("tempdir");
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let admin_key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let read_key_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let admin_key = admin_key_path.to_str().expect("utf8");
+    let read_key = read_key_path.to_str().expect("utf8");
+    let admin_nkey = encode_user_public_key(admin_seed.client_key());
+
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let inc = |n: u64, s: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(n),
+        boot_slot: Slot(s),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    let mut nodes = BTreeMap::new();
+    for id in 1u64..=5 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("ws://127.0.0.1:{}", 18_000 + id),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                up: true,
+                boot: Some(Slot(10 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    let s0_k1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0_k2 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+    let s1_k1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(1),
+        epoch: Epoch::FIRST,
+    };
+    let s1_k2 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(1),
+        epoch: Epoch::new(2).expect("e2"),
+    };
+
+    let stop_secret = "cli-stop-secret-note";
+    let forced_secret = "cli-forced-secret-note";
+    let abandon_secret = "cli-abandon-secret-note";
+
+    // Shard 0 epoch 1: rich EpochEvidence for read vs admin CLI inspection.
+    let shard0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(s0_k2),
+        epochs: vec![
+            Arc::new(EpochView {
+                key: s0_k1,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(30)),
+                phase: Phase::Decided,
+                last_transition_ms: 10_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: off(40),
+                durable: vec![off(40), off(20), off(20)],
+                decision: None,
+                stopped: true,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::new(EpochEvidence {
+                    members: vec![
+                        MemberEvidence {
+                            fence: Some(FenceReceipt {
+                                key: s0_k1,
+                                member: inc(1, 11),
+                                answered_by: inc(1, 11),
+                                applied: Slot(31),
+                            }),
+                            tail: Some(TailReport {
+                                clean: true,
+                                floor: Offset::ZERO,
+                                tail: off(40),
+                                beyond: Vec::new(),
+                                unavailable: Vec::new(),
+                                committed: off(40),
+                                retained_bytes: 4_096,
+                            }),
+                        },
+                        MemberEvidence::default(),
+                        MemberEvidence::default(),
+                    ],
+                    reported_bytes: Some(8_000),
+                    stop: Some(StopEvidence::Operator {
+                        key: admin_seed.client_key(),
+                        reason: stop_secret.into(),
+                    }),
+                    final_commit: Some(off(40)),
+                    receipts: vec![RepairReceipt {
+                        key: s0_k1,
+                        decided_at: Slot(32),
+                        holder: inc(4, 14),
+                        ranges: vec![OffsetRange::new(off(21), off(40)).expect("r")],
+                    }],
+                    forced: vec![ForcedLoss {
+                        slot: Slot(32),
+                        by: admin_seed.client_key(),
+                        range: Some(OffsetRange::new(off(41), off(45)).expect("f")),
+                        gone: vec![inc(3, 13)],
+                        reason: forced_secret.into(),
+                    }],
+                    abandoned: Some(Abandoned {
+                        slot: Slot(34),
+                        by: admin_seed.client_key(),
+                        banned: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                        reason: abandon_secret.into(),
+                    }),
+                }),
+            }),
+            Arc::new(EpochView {
+                key: s0_k2,
+                sequencer: inc(2, 12),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+                dedup_window_ms: 120_000,
+                created: Slot(30),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 10_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+        ],
+        high_water: Epoch::new(2),
+        trim: None,
+        store_gate: Some(Slot(30)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    // Shard 1 epoch 1: unfenced Closing epoch ready for abandon-epoch.
+    let shard1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: Some(s1_k2),
+        epochs: vec![
+            Arc::new(EpochView {
+                key: s1_k1,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(35)),
+                phase: Phase::Closing,
+                last_transition_ms: 12_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+            Arc::new(EpochView {
+                key: s1_k2,
+                sequencer: inc(4, 14),
+                replicas: vec![inc(2, 12), inc(3, 13), inc(4, 14)],
+                dedup_window_ms: 120_000,
+                created: Slot(35),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 12_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+        ],
+        high_water: Epoch::new(2),
+        trim: None,
+        store_gate: Some(Slot(35)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(40),
+        time_ms: 20_000,
+        tick_seq: 4,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 2,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            voters: vec![ReplicaId(1)],
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![shard0, shard1],
+    })));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Read-only `shard info` (text & JSON) shows evidence, separates fence
+    //    `fenced_by` from tail output, and omits operator keys and reasons.
+    let read_text = run_cli(
+        &["--server", &url, "--key", read_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(read_text.status.code(), Some(0));
+    let read_stdout = String::from_utf8_lossy(&read_text.stdout);
+    assert!(read_stdout.contains("stop_evidence: kind=operator"));
+    assert!(read_stdout.contains("final_commit: 40"));
+    assert!(read_stdout.contains("reported_bytes: 8000"));
+    assert!(read_stdout.contains("member 1 ("));
+    assert!(read_stdout.contains(&format!(
+        "    fence: fenced_by={gen_str}:1:11 applied_slot=31"
+    )));
+    let tail_line = read_stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("tail:"))
+        .expect("separate tail line");
+    assert!(tail_line.contains("clean=true"));
+    assert!(!tail_line.contains("fenced_by"));
+    assert!(!tail_line.contains("answered_by"));
+    assert!(read_stdout.contains("receipt: holder="));
+    assert!(read_stdout.contains("forced_loss: slot=32"));
+    assert!(read_stdout.contains("abandoned: slot=34"));
+    assert!(!read_stdout.contains(&admin_nkey));
+    assert!(!read_stdout.contains(stop_secret));
+    assert!(!read_stdout.contains(forced_secret));
+    assert!(!read_stdout.contains(abandon_secret));
+
+    let read_json_out = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "--json", "shard", "info", "0",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(read_json_out.status.code(), Some(0));
+    let read_json_str = String::from_utf8_lossy(&read_json_out.stdout);
+    assert!(!read_json_str.contains(&admin_nkey));
+    assert!(!read_json_str.contains(stop_secret));
+    let read_info: ShardInfoResponse =
+        serde_json::from_slice(&read_json_out.stdout).expect("read shard info json");
+    assert_eq!(read_info.epochs[0].final_commit, Some(40));
+
+    // 2. Admin `shard info` (text & JSON) includes operator keys and reasons.
+    let admin_text = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(admin_text.status.code(), Some(0));
+    let admin_stdout = String::from_utf8_lossy(&admin_text.stdout);
+    assert!(admin_stdout.contains(&admin_nkey));
+    assert!(admin_stdout.contains(stop_secret));
+    assert!(admin_stdout.contains(forced_secret));
+    assert!(admin_stdout.contains(abandon_secret));
+
+    // 3. `shard list` surfaces evidence summary without leaking operator details.
+    let list_json_out = run_cli(
+        &[
+            "--server", &url, "--key", read_key, "--json", "shard", "list",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(list_json_out.status.code(), Some(0));
+    let list_json_str = String::from_utf8_lossy(&list_json_out.stdout);
+    assert!(!list_json_str.contains(&admin_nkey));
+    assert!(!list_json_str.contains(stop_secret));
+    let list_resp: ShardListResponse =
+        serde_json::from_slice(&list_json_out.stdout).expect("shard list json");
+    assert_eq!(list_resp.shards[0].forced_loss_count, 1);
+    assert_eq!(list_resp.shards[0].abandoned_epochs, 1);
+    assert_eq!(
+        list_resp.shards[0].oldest_unresolved_stop_kind.as_deref(),
+        Some("operator")
+    );
+
+    // 4. `shard abandon-epoch` requires both --waive-linearizability and
+    //    --accept-loss locally (exit 2, zero server calls).
+    let seq1 = format!("{gen_str}:1:11");
+    let members1 = format!("{gen_str}:1:11,{gen_str}:2:12,{gen_str}:3:13");
+    let missing_waive = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(missing_waive.status.code(), Some(2));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let missing_accept = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(missing_accept.status.code(), Some(2));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let blank_reason = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+            "--reason",
+            "   ",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(blank_reason.status.code(), Some(2));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 5a. Preflight warning when named incarnations are up, superseded by a
+    //     newer boot, or lose voter majority (2 of 3 voters): refuses with exit
+    //     2 and proposes nothing until exact --confirm-abandon-risk matches.
+    {
+        let mut risky = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut risky.cluster).voters = vec![ReplicaId(1), ReplicaId(2), ReplicaId(4)];
+        let nm = Arc::make_mut(&mut risky.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").up = true;
+        nm.get_mut(&NodeId(2)).expect("n2").up = true;
+        nm.get_mut(&NodeId(3)).expect("n3").boot = Some(Slot(25));
+        backend.set_registry_view(Some(Arc::new(risky)));
+    }
+    let warn_majority_loss = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(warn_majority_loss.status.code(), Some(2));
+    let warn_stderr = String::from_utf8_lossy(&warn_majority_loss.stderr);
+    assert!(warn_stderr.contains("CRITICAL:"), "stderr={warn_stderr}");
+    assert!(warn_stderr.contains("currently UP"), "stderr={warn_stderr}");
+    assert!(
+        warn_stderr.contains("current boot slot 25"),
+        "stderr={warn_stderr}"
+    );
+    assert!(
+        warn_stderr.contains("1 of 3 voters"),
+        "stderr={warn_stderr}"
+    );
+    assert!(warn_stderr.contains("NO MAJORITY"), "stderr={warn_stderr}");
+    assert!(
+        warn_stderr.contains(
+            "--confirm-abandon-risk shard-1/e1:1:11=up,2:12=up,3:13->25,voters=1/3:no-majority"
+        ),
+        "stderr={warn_stderr}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // Wrong confirmation token is also refused with exit 2 and zero proposals.
+    let wrong_token = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+            "--confirm-abandon-risk",
+            "shard-1/e1:wrong",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_token.status.code(), Some(2));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 5b. With named nodes down and 1 of 3 voters named (leaving 2 of 3 voters
+    //     up), CLI still warns with the voter count (WARNING, not CRITICAL) and
+    //     requires --confirm-abandon-risk shard-1/e1:voters=2/3.
+    {
+        let mut voter_ok = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut voter_ok.cluster).voters =
+            vec![ReplicaId(1), ReplicaId(4), ReplicaId(5)];
+        let nm = Arc::make_mut(&mut voter_ok.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").up = false;
+        nm.get_mut(&NodeId(2)).expect("n2").up = false;
+        nm.get_mut(&NodeId(3)).expect("n3").up = false;
+        nm.get_mut(&NodeId(3)).expect("n3").boot = Some(Slot(13));
+        backend.set_registry_view(Some(Arc::new(voter_ok)));
+    }
+    let warn_voter_count = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(warn_voter_count.status.code(), Some(2));
+    let v_stderr = String::from_utf8_lossy(&warn_voter_count.stderr);
+    assert!(v_stderr.contains("WARNING:"), "stderr={v_stderr}");
+    assert!(!v_stderr.contains("CRITICAL:"), "stderr={v_stderr}");
+    assert!(v_stderr.contains("2 of 3 voters"), "stderr={v_stderr}");
+    assert!(
+        v_stderr.contains("--confirm-abandon-risk shard-1/e1:voters=2/3"),
+        "stderr={v_stderr}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 5c. Read-only key passing the confirmation token reaches the endpoint and
+    //     gets exit 4 (403).
+    let denied = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            read_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+            "--confirm-abandon-risk",
+            "shard-1/e1:voters=2/3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(denied.status.code(), Some(4));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 6. Admin passing the exact confirmation token retries with the same
+    //    generated request_id and succeeds cleanly even when --reason is omitted.
+    backend.script_admin(Err(AdminError::NotReady));
+    let abandoned_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+            "--confirm-abandon-risk",
+            "shard-1/e1:voters=2/3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        abandoned_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&abandoned_out.stderr)
+    );
+    let resp: ShardAbandonEpochResponse =
+        serde_json::from_slice(&abandoned_out.stdout).expect("abandon json");
+    assert_eq!(resp.shard, 1);
+    assert_eq!(resp.epoch, 1);
+    assert_eq!(resp.banned.len(), 3);
+
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2);
+    let id0 = match &cmds[0].1 {
+        RegistryCommand::AbandonEpoch { request_id, .. } => *request_id,
+        other => panic!("expected AbandonEpoch, got {other:?}"),
+    };
+    let id1 = match &cmds[1].1 {
+        RegistryCommand::AbandonEpoch { request_id, .. } => *request_id,
+        other => panic!("expected AbandonEpoch, got {other:?}"),
+    };
+    assert_eq!(id0, id1, "retries must reuse one request_id per invocation");
+
+    // 7. When all named nodes are down non-voters, no warning flag is needed
+    //    and re-running on an already-recovered epoch returns exit 1 (409).
+    {
+        let mut non_voter = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut non_voter.cluster).voters = vec![ReplicaId(4), ReplicaId(5)];
+        backend.set_registry_view(Some(Arc::new(non_voter)));
+    }
+    let already_done = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "abandon-epoch",
+            "1",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "1",
+            "--sequencer",
+            &seq1,
+            "--confirm-destroyed-incarnations",
+            &members1,
+            "--waive-linearizability",
+            "--accept-loss",
+            "--reason",
+            "second attempt",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(already_done.status.code(), Some(1));
 
     handle.shutdown();
     task.await.expect("stopped");
