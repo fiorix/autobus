@@ -1,19 +1,21 @@
 //! Deterministic apply: the way of a superseded epoch from closing to
 //! recovered, and what an operator declares lost or gives up.
 //!
-//! The end, the loss and the repair range are derived here from recorded
-//! and supplied evidence. Evidence is merged into a copy of the epoch,
-//! which replaces the original only once the whole command is valid.
+//! What the evidence says of a member and of the end is stated in
+//! `autobus_core::evidence`, for apply and for whoever proposes by it. Here
+//! it is merged into a copy of the epoch, which replaces the original only
+//! once the whole command is valid.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
+use autobus_core::evidence::end_of;
 use autobus_core::id::{ClientKey, EpochKey, Incarnation, Member, NodeId, Offset, Slot};
-use autobus_core::range::{LossRange, OffsetRange, retained};
+use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::registry::{
-    Applied, Command, CommitReport, DurableReport, FenceReceipt, Outcome, Phase, Rejected,
-    RepairReceipt, SealAnswer, StopEvidence, TailReport,
+    Applied, Command, CommitReport, DurableReport, FenceReceipt, MemberEvidence, Outcome, Phase,
+    Rejected, RepairReceipt, ReviewedEnd, SealAnswer, StopEvidence,
 };
 use sha2::{Digest, Sha256};
 
@@ -28,23 +30,6 @@ use crate::state::{
 pub(crate) struct Place {
     pub shard: usize,
     pub epoch: usize,
-}
-
-/// What the evidence says about the end of an epoch.
-struct End {
-    offset: Offset,
-    losses: Vec<LossRange>,
-}
-
-impl End {
-    /// The end at `offset` of an epoch that can have held more.
-    fn unknown_after(offset: Offset) -> Self {
-        let lost = offset.next().and_then(LossRange::unknown_tail);
-        Self {
-            offset,
-            losses: lost.into_iter().collect(),
-        }
-    }
 }
 
 impl State {
@@ -111,15 +96,16 @@ impl State {
         }
         for answer in answers {
             self.check_fence(epoch, slot, &answer.fence)?;
+            let key = epoch.key;
             let member = epoch.member_mut(answer.fence.member)?;
-            // The refusal of an epoch is permanent, so the first receipt
-            // stays and a repeat adds nothing.
-            member.fence.get_or_insert(Fence {
-                answered_by: answer.fence.answered_by,
-                applied: answer.fence.applied,
+            let merged = member.evidence(key).merged(member.durable, answer)?;
+            member.fence = merged.fence.map(|fence| Fence {
+                answered_by: fence.answered_by,
+                applied: fence.applied,
             });
+            member.tail = merged.tail;
             if let Some(tail) = &answer.tail {
-                member.merge_tail(tail)?;
+                member.durable = member.durable.max(tail.tail);
                 epoch.committed = epoch.committed.max(tail.committed);
             }
         }
@@ -201,14 +187,14 @@ impl State {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
-        let end = epoch.find_end(&BTreeSet::new())?;
-        let offset = end.offset;
-        epoch.decide(slot, end, &BTreeSet::new());
-        epoch.locations = epoch.history_copies(offset);
+        let found = epoch.end_without(&BTreeSet::new())?;
+        let end = found.end;
+        epoch.decide(slot, found, &BTreeSet::new());
+        epoch.locations = epoch.history_copies(end);
         self.transition(at, epoch, Phase::Recovered, slot, changes);
         Ok(Applied::SealClean {
             decided_at: slot,
-            end: offset,
+            end,
         })
     }
 
@@ -224,13 +210,13 @@ impl State {
         let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
         self.merge_answers(&mut epoch, slot, answers)?;
         self.merge_progress(&mut epoch, commits, durable)?;
-        let end = epoch.find_end(&BTreeSet::new())?;
+        let found = epoch.end_without(&BTreeSet::new())?;
         let applied = Applied::Decided {
             decided_at: slot,
             version: 0,
-            end: end.offset,
-            losses: end.losses.clone(),
-            repair: epoch.decide(slot, end, &BTreeSet::new()),
+            end: found.end,
+            losses: found.losses.clone(),
+            repair: epoch.decide(slot, found, &BTreeSet::new()),
         };
         self.transition(at, epoch, Phase::Decided, slot, changes);
         Ok(applied)
@@ -482,11 +468,11 @@ impl State {
                 // An admin who names the lost members vouches for the rest,
                 // so even a clean tail does not excuse a silent one.
                 epoch.require_tails(&gone)?;
-                let end = epoch.find_end(&gone)?;
-                if (end.offset, &end.losses) != (reviewed.end, &reviewed.losses) {
-                    return Err(Rejected::ReviewChanged { end: end.offset });
+                let found = epoch.end_without(&gone)?;
+                if found != *reviewed {
+                    return Err(Rejected::ReviewChanged { end: found.end });
                 }
-                epoch.decide(slot, end, &gone);
+                epoch.decide(slot, found, &gone);
                 Phase::Decided
             }
             (Phase::Decided | Phase::Recovered, Some(range), None) if answers.is_empty() => {
@@ -551,8 +537,8 @@ impl State {
 
         let banned: BTreeSet<Incarnation> = epoch.incarnations().collect();
         let banned: Vec<Incarnation> = banned.into_iter().collect();
-        let nobody_left = epoch.nodes().collect();
-        epoch.decide(slot, End::unknown_after(Offset::ZERO), &nobody_left);
+        let all: BTreeSet<NodeId> = epoch.nodes().collect();
+        epoch.decide(slot, epoch.end_without(&all)?, &all);
         epoch.stop.get_or_insert_with(|| StopEvidence::Operator {
             key: *by,
             reason: reason.clone(),
@@ -653,17 +639,17 @@ impl EpochState {
     /// needs a stop like any loss.
     pub(crate) fn is_abandoned_as(&self, abandonment: &Abandonment) -> bool {
         let owners: BTreeSet<Incarnation> = self.incarnations().collect();
-        let end = End::unknown_after(Offset::ZERO);
-        let decision = DecisionState {
+        let nothing_left = self.end_without(&self.nodes().collect());
+        let decision = nothing_left.map(|found| DecisionState {
             decided_at: abandonment.slot,
             version: 0,
-            end: end.offset,
-            losses: end.losses,
+            end: found.end,
+            losses: found.losses,
             sources: Vec::new(),
             retained_bytes: 0,
-        };
+        });
         self.recovered == Some(abandonment.slot)
-            && self.decision == Some(decision)
+            && decision.is_ok_and(|decision| self.decision == Some(decision))
             && self.members.iter().all(|member| member.fence.is_none())
             && self.locations.is_empty()
             && self.receipts.is_empty()
@@ -812,35 +798,23 @@ impl EpochState {
         }
     }
 
-    /// Derives the end from the tail reports of every member not in `gone`.
-    ///
-    /// One clean tail is enough, because it holds every record that all
-    /// members accepted; the lowest needs the least repair. Without one,
-    /// every member has to answer before the longest verified prefix can
-    /// stand for the epoch, and what followed it is unknown.
-    fn find_end(&self, gone: &BTreeSet<NodeId>) -> Result<End, Rejected> {
-        let members = || {
-            self.members
-                .iter()
-                .filter(|m| !gone.contains(&m.replica.node))
-        };
-        if let Some(offset) = members().filter_map(MemberState::clean_tail).min() {
-            return Ok(End {
-                offset,
-                losses: Vec::new(),
-            });
-        }
-        self.require_tails(gone)?;
-        let offset = members()
-            .filter_map(|m| m.tail.as_ref())
-            .map(|tail| tail.tail)
-            .max()
-            .unwrap_or(Offset::ZERO);
-        Ok(End::unknown_after(offset))
+    /// The end that the tail reports of the members not in `gone` give.
+    fn end_without(&self, gone: &BTreeSet<NodeId>) -> Result<ReviewedEnd, Rejected> {
+        let counted = self
+            .members
+            .iter()
+            .filter(|m| !gone.contains(&m.replica.node));
+        let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
+        end_of(&tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// Fixes the end. Returns the stretches that need verified copies.
-    fn decide(&mut self, slot: Slot, end: End, gone: &BTreeSet<NodeId>) -> Vec<OffsetRange> {
+    fn decide(
+        &mut self,
+        slot: Slot,
+        found: ReviewedEnd,
+        gone: &BTreeSet<NodeId>,
+    ) -> Vec<OffsetRange> {
         let mut sources = Vec::new();
         let mut retained_bytes = 0;
         for member in &self.members {
@@ -851,16 +825,16 @@ impl EpochState {
             let prefix = OffsetRange::after(Offset::ZERO, tail.tail);
             let held = prefix.into_iter().chain(tail.beyond.iter().copied());
             sources.extend(held.map(|range| Copies { node, range }));
-            if tail.tail == end.offset {
+            if tail.tail == found.end {
                 retained_bytes = retained_bytes.max(tail.retained_bytes);
             }
         }
-        let stretches = retained(Offset::ZERO, end.offset, &end.losses);
+        let stretches = retained(Offset::ZERO, found.end, &found.losses);
         self.decision = Some(DecisionState {
             decided_at: slot,
             version: 0,
-            end: end.offset,
-            losses: end.losses,
+            end: found.end,
+            losses: found.losses,
             sources: clip(&normalize(sources), &stretches),
             retained_bytes,
         });
@@ -937,105 +911,24 @@ impl EpochState {
 }
 
 impl MemberState {
+    /// What is on record of this member of `key`.
+    pub(crate) fn evidence(&self, key: EpochKey) -> MemberEvidence {
+        MemberEvidence {
+            fence: self.fence.map(|fence| FenceReceipt {
+                key,
+                member: self.replica,
+                answered_by: fence.answered_by,
+                applied: fence.applied,
+            }),
+            tail: self.tail.clone(),
+        }
+    }
+
     fn clean_tail(&self) -> Option<Offset> {
         self.tail
             .as_ref()
             .filter(|tail| tail.clean)
             .map(|tail| tail.tail)
-    }
-
-    /// Records a tail report after checking it against itself and against
-    /// what the member said before.
-    fn merge_tail(&mut self, tail: &TailReport) -> Result<(), Rejected> {
-        let contradiction = Rejected::Contradiction {
-            node: self.replica.node,
-        };
-        let mut tail = tail.clone();
-        tail.beyond.sort_unstable();
-        tail.unavailable.sort_unstable();
-        let mut above: Vec<OffsetRange> = Vec::new();
-        above.extend(&tail.beyond);
-        above.extend(&tail.unavailable);
-        above.sort_unstable();
-        let disjoint = above
-            .windows(2)
-            .all(|pair| pair[0].last() < pair[1].first());
-        let above_tail = above.iter().all(|range| range.first() > tail.tail);
-        // A range that touches the tail would have extended it.
-        let after_hole = tail
-            .beyond
-            .first()
-            .is_none_or(|range| Some(range.first()) > tail.tail.next());
-        // Nothing is trimmed, so a report that starts above zero is missing
-        // records it should hold.
-        let from_start = tail.floor == Offset::ZERO;
-        let sized = (tail.tail == Offset::ZERO) == (tail.retained_bytes == 0);
-        // Stores accept no hole, so a clean tail has nothing above it, and
-        // it cannot end below what the member proved durable.
-        let whole = !tail.clean || (above.is_empty() && self.durable <= tail.tail);
-        // A fenced member accepts nothing more: a clean tail never moves,
-        // damage can only shorten it, and nothing makes a dirty one clean.
-        let repeats = match &self.tail {
-            Some(earlier) if earlier.clean => {
-                tail.tail == earlier.tail || (!tail.clean && tail.tail < earlier.tail)
-            }
-            Some(_) => !tail.clean,
-            None => true,
-        };
-        if !(disjoint && above_tail && after_hole && from_start && sized && whole && repeats) {
-            return Err(contradiction);
-        }
-        self.durable = self.durable.max(tail.tail);
-        self.tail = Some(match &self.tail {
-            Some(earlier) => withdraw(earlier, tail),
-            None => tail,
-        });
-        Ok(())
-    }
-}
-
-/// `later` without anything that `earlier` or it says is damaged or gone.
-///
-/// Reports carry no order, so the later one can be a delayed copy from
-/// before the damage. A fenced member gains no records, and what it verifies
-/// again it can prove with a repair receipt.
-fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
-    let held = |report: &TailReport| {
-        let prefix = OffsetRange::after(Offset::ZERO, report.tail);
-        union(
-            prefix
-                .into_iter()
-                .chain(report.beyond.iter().copied())
-                .collect(),
-        )
-    };
-    let mut withdrawn = without(&held(earlier), &held(&later));
-    withdrawn.extend(&earlier.unavailable);
-    withdrawn.extend(&later.unavailable);
-    let withdrawn = union(withdrawn);
-    let mut beyond = without(&held(&later), &withdrawn);
-    let from_start = beyond.first().map(OffsetRange::first) == Offset::ZERO.next();
-    let tail = if from_start {
-        beyond.remove(0).last()
-    } else {
-        Offset::ZERO
-    };
-    TailReport {
-        clean: later.clean,
-        floor: later.floor,
-        tail,
-        beyond,
-        unavailable: withdrawn,
-        committed: earlier.committed.max(later.committed),
-        // Between two reported tails the size is unknown. The larger one
-        // can only shrink the write budget.
-        retained_bytes: if tail == Offset::ZERO {
-            0
-        } else if tail == earlier.tail {
-            earlier.retained_bytes
-        } else {
-            later.retained_bytes
-        },
     }
 }
 
@@ -1076,49 +969,6 @@ fn check_reason(reason: &str) -> Result<(), Rejected> {
     } else {
         Err(Rejected::Invalid)
     }
-}
-
-fn intersect(a: OffsetRange, b: OffsetRange) -> Option<OffsetRange> {
-    OffsetRange::new(a.first().max(b.first()), a.last().min(b.last()))
-}
-
-/// `ranges` in ascending order, with those that touch joined.
-fn union(mut ranges: Vec<OffsetRange>) -> Vec<OffsetRange> {
-    ranges.sort_unstable();
-    let mut joined: Vec<OffsetRange> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let touching = joined
-            .last()
-            .filter(|last| last.last().next().is_none_or(|next| range.first() <= next));
-        match touching.and_then(|t| OffsetRange::new(t.first(), t.last().max(range.last()))) {
-            Some(whole) => {
-                joined.pop();
-                joined.push(whole);
-            }
-            None => joined.push(range),
-        }
-    }
-    joined
-}
-
-/// The parts of `ranges` outside `holes`. Both must be ascending and
-/// disjoint, and so is the result.
-fn without(ranges: &[OffsetRange], holes: &[OffsetRange]) -> Vec<OffsetRange> {
-    let mut left = Vec::new();
-    for range in ranges {
-        let mut rest = Some(*range);
-        for hole in holes {
-            let Some(whole) = rest.filter(|rest| intersect(*rest, *hole).is_some()) else {
-                continue;
-            };
-            let below = hole.first().get().checked_sub(1).and_then(Offset::new);
-            left.extend(below.and_then(|below| OffsetRange::new(whole.first(), below)));
-            let above = hole.last().next();
-            rest = above.and_then(|above| OffsetRange::new(above, whole.last()));
-        }
-        left.extend(rest);
-    }
-    left
 }
 
 /// The parts of `copies` inside `stretches`, in the order of `copies`.

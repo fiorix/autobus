@@ -824,6 +824,27 @@ fn force_end_needs_a_fence_and_the_missing_members_declared_gone() {
 }
 
 #[test]
+fn a_repeated_report_leaves_the_record_as_it_was() {
+    let mut s = closing(0);
+    let [a, ..] = s.members;
+    let key = s.key;
+    let mut split = tail(false, 10, 0);
+    split.beyond = vec![range(20, 21), range(22, 24)];
+    split.unavailable = vec![range(14, 15), range(11, 13)];
+    let answers = s.answers(key, &[(a, split)]);
+    let command = Command::Fenced { key, answers };
+    s.run(command.clone()).expect("the first report");
+    let evidence = s.epoch(key).evidence;
+    let known = evidence.members.iter().find_map(|m| m.tail.as_ref());
+    let known = known.expect("a tail on record");
+    assert_eq!(known.beyond, [range(20, 24)]);
+    assert_eq!(known.unavailable, [range(11, 15)]);
+    let before = s.state_bytes();
+    s.run(command).expect("the same again");
+    assert_eq!(s.state_bytes(), before);
+}
+
+#[test]
 fn an_end_can_be_forced_without_a_reason() {
     for reason in [String::new(), "x".repeat(1_024)] {
         let mut s = closing(0);
