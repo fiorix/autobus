@@ -1141,7 +1141,8 @@ pub struct ShardConfirmStopRequest {
     /// Explicit confirmation that the sequencer has been fenced externally;
     /// must be `true`.
     pub confirm_fenced: bool,
-    /// Non-empty operator reason (`1..=1024` UTF-8 bytes).
+    /// Optional operator reason (`0..=1024` UTF-8 bytes; empty when omitted).
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -1248,7 +1249,8 @@ pub struct ShardAbandonEpochRequest {
     pub waive_linearizability: bool,
     /// Explicit acceptance of loss of the entire epoch; must be `true`.
     pub accept_loss: bool,
-    /// Non-empty operator reason (`1..=1024` UTF-8 bytes).
+    /// Optional operator reason (`0..=1024` UTF-8 bytes; empty when omitted).
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -1349,9 +1351,6 @@ impl ShardAbandonEpochRequest {
                     pair[0].node.0
                 ));
             }
-        }
-        if self.reason.trim().is_empty() {
-            return Err("reason must not be empty".into());
         }
         if self.reason.len() > MAX_OPERATOR_REASON_BYTES {
             return Err(format!(
@@ -1615,7 +1614,7 @@ impl StopEvidenceInfo {
                 committed: None,
                 attested_by: None,
                 operator_key: include_operator_details.then(|| encode_user_public_key(*key)),
-                reason: include_operator_details.then(|| reason.clone()),
+                reason: (include_operator_details && !reason.is_empty()).then(|| reason.clone()),
             },
         }
     }
@@ -1682,7 +1681,7 @@ impl ForcedLossInfo {
             range: f.range.map(OffsetRangeInfo::from),
             gone: f.gone.iter().map(ToString::to_string).collect(),
             operator_key: include_operator_details.then(|| encode_user_public_key(f.by)),
-            reason: include_operator_details.then(|| f.reason.clone()),
+            reason: (include_operator_details && !f.reason.is_empty()).then(|| f.reason.clone()),
         }
     }
 }
@@ -1710,7 +1709,7 @@ impl AbandonedInfo {
             slot: a.slot.0,
             banned: a.banned.iter().map(ToString::to_string).collect(),
             operator_key: include_operator_details.then(|| encode_user_public_key(a.by)),
-            reason: include_operator_details.then(|| a.reason.clone()),
+            reason: (include_operator_details && !a.reason.is_empty()).then(|| a.reason.clone()),
         }
     }
 }
@@ -3469,13 +3468,51 @@ mod tests {
         dup_node.members.push(format!("{gen_hex}:1:99"));
         assert!(dup_node.parse_and_validate().is_err());
 
-        let mut blank_reason = valid.clone();
-        blank_reason.reason = "  \n ".into();
-        assert!(blank_reason.parse_and_validate().is_err());
+        // Empty or omitted reason is accepted (reason is optional for abandonment),
+        // while a reason over MAX_OPERATOR_REASON_BYTES is still refused.
+        let mut empty_reason = valid.clone();
+        empty_reason.reason = String::new();
+        assert_eq!(
+            empty_reason
+                .parse_and_validate()
+                .expect("empty reason allowed")
+                .reason,
+            ""
+        );
+        let no_reason_json = format!(
+            r#"{{"shard":4,"generation":"{gen_hex}","epoch":2,"sequencer":"{gen_hex}:1:11","members":["{gen_hex}:1:11"],"waive_linearizability":true,"accept_loss":true}}"#
+        );
+        let parsed_no_reason: ShardAbandonEpochRequest =
+            serde_json::from_str(&no_reason_json).expect("omitted reason deserializes");
+        assert_eq!(parsed_no_reason.reason, "");
+        assert!(parsed_no_reason.parse_and_validate().is_ok());
 
         let mut over_max = valid.clone();
         over_max.reason = "r".repeat(MAX_OPERATOR_REASON_BYTES + 1);
         assert!(over_max.parse_and_validate().is_err());
+
+        // Empty recorded reason on Abandoned / ForcedLoss / StopEvidence::Operator
+        // is omitted from JSON even for admin callers, while operator_key stays.
+        let op_key = ClientKey([0x77; 32]);
+        let ab_empty = AbandonedInfo::from_abandoned(
+            &Abandoned {
+                slot: Slot(9),
+                by: op_key,
+                banned: Vec::new(),
+                reason: String::new(),
+            },
+            true,
+        );
+        assert_eq!(
+            ab_empty.operator_key.as_deref(),
+            Some(encode_user_public_key(op_key).as_str())
+        );
+        assert_eq!(ab_empty.reason, None);
+        assert!(
+            !serde_json::to_string(&ab_empty)
+                .expect("ab json")
+                .contains("\"reason\"")
+        );
 
         // Unknown fields (such as spoofed author `by` or `key`) fail deserialization.
         let spoofed = format!(

@@ -665,9 +665,7 @@ async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArg
         eprintln!("autobus shard abandon-epoch: --accept-loss is required to abandon an epoch");
         return EXIT_INVALID_ARG;
     }
-    let reason = args
-        .reason
-        .unwrap_or_else(|| "operator abandoned epoch".to_owned());
+    let reason = args.reason.unwrap_or_default();
 
     let mut req_id = [0u8; 16];
     if let Err(err) = getrandom::fill(&mut req_id) {
@@ -1593,7 +1591,9 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
             if let Some(op_key) = &stop.operator_key {
                 write!(out, " by={op_key}")?;
             }
-            if let Some(reason) = &stop.reason {
+            if let Some(reason) = &stop.reason
+                && !reason.is_empty()
+            {
                 write!(out, " reason={reason}")?;
             }
             writeln!(out)?;
@@ -1664,7 +1664,9 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
             if let Some(op_key) = &fl.operator_key {
                 write!(out, " by={op_key}")?;
             }
-            if let Some(reason) = &fl.reason {
+            if let Some(reason) = &fl.reason
+                && !reason.is_empty()
+            {
                 write!(out, " reason={reason}")?;
             }
             writeln!(out)?;
@@ -1679,7 +1681,9 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
             if let Some(op_key) = &ab.operator_key {
                 write!(out, " by={op_key}")?;
             }
-            if let Some(reason) = &ab.reason {
+            if let Some(reason) = &ab.reason
+                && !reason.is_empty()
+            {
                 write!(out, " reason={reason}")?;
             }
             writeln!(out)?;

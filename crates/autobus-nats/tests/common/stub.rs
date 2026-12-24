@@ -956,10 +956,7 @@ impl Backend for StubBackend {
                     }
                     return Ok(Err(Rejected::NonceConflict));
                 }
-                if !waive_order
-                    || !accept_loss
-                    || !(1..=MAX_OPERATOR_REASON_BYTES).contains(&reason.len())
-                {
+                if !waive_order || !accept_loss || reason.len() > MAX_OPERATOR_REASON_BYTES {
                     return Ok(Err(Rejected::Invalid));
                 }
                 let mut banned = Vec::new();
