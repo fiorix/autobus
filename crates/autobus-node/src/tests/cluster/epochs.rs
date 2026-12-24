@@ -1774,3 +1774,42 @@ fn proof_of_an_earlier_sync_stands_in_for_a_copy_that_nobody_can_make() {
     let read = cluster.read(next, "orders");
     assert_eq!(read, ["1:1", "1:2", "1:3", "2:1"]);
 }
+
+#[test]
+fn an_epoch_is_put_together_from_disks_that_each_lost_another_record() {
+    let mut cluster = Cluster::strict(6);
+    let members = cluster.copies("orders");
+    let [old, ..] = members;
+    for _ in 0..4 {
+        cluster.publish(old, "orders", None).expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    // The end is fixed with nothing lost, and nobody gets to verify what
+    // there is.
+    cluster.lost.extend(["Verify", "Repair"]);
+    cluster.crash(old);
+    cluster.seconds(10);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(epoch.phase, Phase::Decided);
+    assert!(epoch.decision.as_ref().is_some_and(|d| d.losses.is_empty()));
+    // Each member is back with another record damaged, so that none has
+    // everything, and every record is on two disks.
+    for node in members {
+        if cluster.running(node) {
+            cluster.crash(node);
+        }
+    }
+    for (node, token) in members.into_iter().zip(1..) {
+        cluster.damage(node, token);
+    }
+    for node in members {
+        cluster.start(node);
+    }
+    cluster.lost.clear();
+    cluster.seconds(60);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Recovered);
+    for node in cluster.nodes() {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "1:2", "1:3", "1:4"], "at {node}");
+    }
+}
