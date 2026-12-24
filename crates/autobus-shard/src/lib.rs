@@ -21,7 +21,9 @@ mod closed_loop;
 mod harness;
 #[cfg(test)]
 mod model;
-#[cfg(test)]
-mod oracle;
+// The checks every run is held to. Other crates that run these machines
+// under a harness of their own hold their runs to the same ones.
+#[cfg(any(test, feature = "testing"))]
+pub mod oracle;
 #[cfg(test)]
 mod replica_tests;

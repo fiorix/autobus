@@ -28,6 +28,8 @@ tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 [dev-dependencies]
 # Constructors that skip admission, for tests on the registry state machine.
 autobus-registry = { path = "../autobus-registry", features = ["testing"] }
+# The oracle of the shard protocol, to judge runs of several nodes by.
+autobus-shard = { path = "../autobus-shard", features = ["testing"] }
 bytes = "1.12"
 # Virtual time for the tests of waits that must not really be waited for.
 tokio = { version = "1", features = ["test-util"] }
