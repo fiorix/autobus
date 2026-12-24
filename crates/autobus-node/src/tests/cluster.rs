@@ -786,9 +786,9 @@ impl Cluster {
                     let held = held.or_insert(Offset::ZERO);
                     *held = through.max(*held);
                 }
-                Traced::Duplicate { ack, view, now } => {
+                Traced::Duplicate { by, ack, view, now } => {
                     self.duplicates.insert(ack.position.to_string());
-                    hold(log.oracle.duplicate(&ack, &view, ms(now)));
+                    hold(log.oracle.duplicate(by, &ack, &view, ms(now)));
                 }
                 Traced::Committed { key, through, now } => {
                     // A commit says that every member holds the record,
@@ -1896,6 +1896,55 @@ fn a_verification_lost_with_its_link_is_asked_again_on_the_next() {
         cluster.pass(500);
     }
     assert_eq!(recovered(&cluster), before + 1, "{:?}", cluster.proposed());
+}
+
+#[test]
+fn a_copy_whose_page_was_lost_with_its_link_is_soon_made_from_elsewhere() {
+    // A member comes back without its tail, and is told to copy it. Its
+    // request for the page leaves and is lost, and then the connection it
+    // left on goes away: or it never gets to leave at all.
+    for leaves in [true, false] {
+        let mut cluster = Cluster::new();
+        let (sequencer, member, third) = others(&cluster, "orders");
+        for _ in 0..3 {
+            cluster
+                .publish(sequencer, "orders", None)
+                .expect("acknowledged");
+        }
+        cluster.crash(member);
+        let token = cluster.submit(sequencer, "orders", None);
+        cluster.pass(3_001);
+        let _ = cluster.acked(sequencer, token);
+        cluster.pass(1_000);
+        if leaves {
+            cluster.lost.insert("Fetch");
+        } else {
+            for source in [sequencer, third] {
+                cluster.full.insert((member, source, LinkClass::Bulk));
+            }
+        }
+        cluster.start(member);
+        cluster.pass(600);
+        assert!(cluster.carried.contains(&"Repair"), "it was told to copy");
+        if leaves {
+            assert!(cluster.carried.contains(&"Fetch"), "it asked for the page");
+            for source in [sequencer, third] {
+                cluster.cut(member, source);
+            }
+        }
+        cluster.lost.clear();
+        cluster.full.clear();
+        for source in [sequencer, third] {
+            cluster.heal(member, source);
+        }
+        // A copy may take a minute, and the replica makes one at a time.
+        // It does not wait that long for a page that cannot come.
+        for _ in 0..8 {
+            cluster.pass(500);
+        }
+        let proposed = cluster.proposed();
+        assert!(proposed.contains(&"Recovered"), "{leaves}: {proposed:?}");
+    }
 }
 
 #[test]
@@ -3354,6 +3403,7 @@ fn a_duplicate_is_judged_where_its_sequencer_calls_it_one() {
     says(
         &mut cluster,
         Traced::Duplicate {
+            by: key,
             ack,
             view,
             now: MonoTime::ZERO,
@@ -3542,9 +3592,14 @@ fn random_schedules(count: usize, runs: u64, strict: bool) {
         seed.parse::<u64>()
             .expect("AUTOBUS_RANDOM_SEED is the number of a seed")
     });
+    // The first seed of a run, so that several can share a long one.
+    let first = std::env::var("AUTOBUS_RANDOM_FROM")
+        .ok()
+        .and_then(|first| first.parse().ok())
+        .unwrap_or(1);
     let seeds: Vec<u64> = match only {
         Some(seed) => vec![seed],
-        None => (1..=runs).collect(),
+        None => (first..first + runs).collect(),
     };
     let runs = seeds.len() as u64;
     let mut total = Covered::default();

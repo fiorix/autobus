@@ -257,17 +257,20 @@ impl Oracle {
         if let Ok(ack) = result
             && ack.duplicate
         {
-            self.duplicate(ack, view, now_ms)?;
+            let shard = view.shard(ack.shard).ok_or("ack for an unknown shard")?;
+            let own = ack.position.epoch_key(ack.shard);
+            self.duplicate(shard.current.unwrap_or(own), ack, view, now_ms)?;
         }
         self.told(token, result, now_ms)
     }
 
-    /// A sequencer, whose node had applied `view`, called a publish a
-    /// duplicate in `ack` at local time `now_ms`. Part of
+    /// The sequencer of `by`, whose node had applied `view`, called a
+    /// publish a duplicate in `ack` at local time `now_ms`. Part of
     /// [`outcome`](Self::outcome), for a harness in which the answer
     /// travels before its publisher has it.
     pub fn duplicate(
         &self,
+        by: EpochKey,
         ack: &PublishAck,
         view: &RegistryView,
         now_ms: u64,
@@ -285,17 +288,25 @@ impl Oracle {
                 ack.position
             ));
         };
-        // A duplicate is answered by the current epoch, on complete
-        // history and outside any hold, like an append.
+        // A duplicate is answered on complete history and outside any
+        // hold, like an append: every epoch before that of the sequencer
+        // is recovered.
         let shard = view.shard(ack.shard).ok_or("ack for an unknown shard")?;
-        let complete = shard
-            .epochs
-            .iter()
-            .take_while(|epoch| Some(epoch.key) != shard.current)
-            .all(|epoch| epoch.phase == Phase::Recovered);
         ensure!(
-            complete || shard.current.is_none(),
+            shard
+                .epochs
+                .iter()
+                .take_while(|epoch| epoch.key != by)
+                .all(|epoch| epoch.phase == Phase::Recovered),
             "message ID decided during recovery at {}",
+            ack.position
+        );
+        // A sequencer whose epoch was closed still answers for what it had
+        // taken before: a retry that joined a record on its way to the
+        // members. That record is in its own log and nowhere else.
+        ensure!(
+            shard.current.is_none_or(|current| current == by) || at.0 == by,
+            "duplicate at {} by the sequencer of a closed epoch before it",
             ack.position
         );
         // A node that has yet to apply the loss knows of no hold.
@@ -1503,6 +1514,35 @@ mod tests {
         let error =
             failure(oracle.read(shard, &none, offset(2), &marked(Vec::new(), nowhere), false));
         assert!(error.contains("names a generation"), "{error}");
+    }
+
+    #[test]
+    fn a_sequencer_answers_for_what_it_took_before_its_epoch_was_closed() {
+        // A record of epoch 1 with an ID, committed. The epoch is closed
+        // and not recovered, and epoch 2 is open.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, Some("m"), &open(), 0).expect("assigned");
+        oracle
+            .committed(key(0, 1), offset(1), 0)
+            .expect("committed");
+        let closing = ended(Phase::Decided, 1, Vec::new(), false);
+        let said = ack(1, 1, true).expect("an answer");
+        // The old sequencer says it to a retry that had joined the record.
+        oracle
+            .duplicate(key(0, 1), &said, &closing, 1_000)
+            .expect("its own log");
+        // The new one cannot know what the epoch before it holds.
+        let error = failure(oracle.duplicate(key(0, 2), &said, &closing, 1_000));
+        assert!(error.contains("during recovery"), "{error}");
+        // And the old one knows nothing of what came after it.
+        let recovered = ended(Phase::Recovered, 1, Vec::new(), false);
+        place(&mut oracle, 2, 2, 1, Some("n"), &recovered, 0).expect("assigned");
+        oracle
+            .committed(key(0, 2), offset(1), 0)
+            .expect("committed");
+        let later = ack(2, 1, true).expect("an answer");
+        let error = failure(oracle.duplicate(key(0, 1), &later, &closing, 1_000));
+        assert!(error.contains("of a closed epoch"), "{error}");
     }
 
     #[test]

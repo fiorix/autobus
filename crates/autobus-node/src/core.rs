@@ -33,7 +33,8 @@ use autobus_core::store::{
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    Commit, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, Reply, Request,
+    Commit, DecisionRef, Digest, Fetch, RangeCall, RangeDone, RangeError, RangeReply, Reply,
+    Request,
 };
 use autobus_registry::TickTimer;
 use autobus_shard::coordinator::{self, Coordinator};
@@ -326,6 +327,15 @@ enum Fetching {
     },
 }
 
+// A page that the replica asked another node for, to make a copy.
+struct Pull {
+    call: RangeCall,
+    // The connection the request left on.
+    link: Option<u64>,
+    // When the replica gives up on it by itself.
+    until: MonoTime,
+}
+
 // What waits for a state with everything in it that was decided before.
 #[derive(Clone, Copy, Debug)]
 enum Question {
@@ -437,6 +447,8 @@ pub struct Core<S, R, C> {
     reads: BTreeMap<ReadId, Read>,
     // Reads that wait to hear what is committed.
     asking: BTreeMap<ReadId, Asking>,
+    // The replica's requests for pages that are out, by their number.
+    pulls: BTreeMap<u64, Pull>,
     // Reads whose cursor may only be too new for this node.
     doubted: BTreeMap<ReadId, Opening>,
     // Numbers this process's questions and page requests for its reads.
@@ -521,6 +533,9 @@ pub(crate) enum Traced {
     /// right or wrong by what the sequencer's node had applied then,
     /// whenever the publisher hears of it.
     Duplicate {
+        /// The epoch of that sequencer. It answers for the publishes it
+        /// took before its epoch was closed, too.
+        by: EpochKey,
         /// The answer.
         ack: PublishAck,
         /// The state the node had applied.
@@ -610,6 +625,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             reads: BTreeMap::new(),
             asking: BTreeMap::new(),
             doubted: BTreeMap::new(),
+            pulls: BTreeMap::new(),
             read_seq: 0,
             acks: Vec::new(),
             finished: Vec::new(),
@@ -663,7 +679,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // then every record sent to be stored. A node that fails later in the
     // same turn has said it by then.
     #[cfg(test)]
-    fn note(&mut self, out: &[sequencer::Output]) {
+    fn note(&mut self, by: EpochKey, out: &[sequencer::Output]) {
         let Some(trace) = &self.trace else {
             return;
         };
@@ -703,6 +719,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 sequencer::Output::Ack {
                     result: Ok(ack), ..
                 } if ack.duplicate => trace.push(Traced::Duplicate {
+                    by,
                     ack: *ack,
                     view: Arc::clone(&self.view),
                     now: self.now,
@@ -901,8 +918,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .and_then(|(process, epoch)| process.sequencers.get_mut(&epoch.key));
         if let Some(sequencer) = local {
             let mut out = Vec::new();
+            let key = sequencer.key();
             sequencer.publish(now, wall_ms, token, publish, &mut out);
-            self.route_sequencer(out);
+            self.route_sequencer(key, out);
             return;
         }
         // No sequencer for the current epoch runs here.
@@ -1038,7 +1056,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         });
                     }
                 }
-                self.route_sequencer(rest);
+                self.route_sequencer(stop.key, rest);
             }
             PeerMessage::Request(request) => {
                 if let Request::Fetch(fetch) = &request {
@@ -1077,6 +1095,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 if let Reply::Range(answer) = &reply
                     && answer.call.id & REPLICA_CALLS != 0
                 {
+                    self.pulls.remove(&answer.call.id);
                     let mut out = Vec::new();
                     if let Some(process) = &mut self.process {
                         process
@@ -1191,6 +1210,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             ..
         } = message
         {
+            if let Some(pull) = self.pulls.get_mut(&fetch.call.id) {
+                pull.link = Some(origin.link);
+            }
             for read in self.reads.values_mut() {
                 if let Some((Fetching::Peer { id, link, .. }, _)) = &mut read.waiting
                     && *id == fetch.call.id
@@ -1215,13 +1237,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        let mut out = Vec::new();
-        if let Some(process) = &mut self.process {
-            for sequencer in process.sequencers.values_mut() {
-                sequencer.on_link_up(peer, &mut out);
-            }
-        }
-        self.route_sequencer(out);
+        self.each_sequencer(|sequencer, out| sequencer.on_link_up(peer, out));
         self.settle();
     }
 
@@ -1264,6 +1280,45 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         for id in cut {
             self.on_fetched(id, Err(RangeError::Unfinished));
         }
+        let cut: Vec<u64> = self
+            .pulls
+            .iter()
+            .filter(|(_, pull)| pull.link == Some(origin.link))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in cut {
+            self.pull_lost(id);
+        }
+    }
+
+    // A page that the replica asked for does not come. It hears so as if
+    // the other node had turned it away, and goes on to its next source.
+    // Left to itself it waits as long as a whole copy may take, and makes
+    // no other in that time.
+    fn pull_lost(&mut self, id: u64) {
+        let (Some(pull), now) = (self.pulls.remove(&id), self.now) else {
+            return;
+        };
+        let origin = Origin {
+            peer: PeerId {
+                node: pull.call.to.node,
+                boot: Some(pull.call.to.boot_slot),
+            },
+            class: LinkClass::Bulk,
+            dialed: true,
+            link: pull.link.unwrap_or(LOCAL_LINK),
+        };
+        let reply = Reply::Range(Box::new(RangeReply {
+            call: pull.call,
+            result: Err(RangeError::Busy),
+        }));
+        let mut out = Vec::new();
+        if let Some(process) = &mut self.process {
+            process
+                .replica
+                .on_reply(&mut self.store, now, origin, reply, &mut out);
+        }
+        self.route_replica(out);
     }
 
     /// The transport could not take `message`: its queue was full, or the
@@ -1315,8 +1370,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     process.coordinator.on_unsent(now, &request);
                 }
             }
-            // The replica gives a copy of its own its time; a read asks
-            // the next holder at once.
+            // Whoever asked for a page goes to the next holder at once.
+            Outbound::To {
+                message: PeerMessage::Request(Request::Fetch(fetch)),
+                ..
+            } if fetch.call.id & REPLICA_CALLS != 0 => self.pull_lost(fetch.call.id),
             Outbound::To {
                 message: PeerMessage::Request(Request::Fetch(fetch)),
                 ..
@@ -2302,13 +2360,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                             through: *tail,
                         });
                 }
-                let mut out = Vec::new();
-                if let Some(process) = &mut self.process {
-                    for sequencer in process.sequencers.values_mut() {
-                        sequencer.on_reply(now, reply.clone(), &mut out);
-                    }
-                }
-                self.route_sequencer(out);
+                self.each_sequencer(|sequencer, out| sequencer.on_reply(now, reply.clone(), out));
                 self.wake_reads();
             }
             Work::ToCoordinator(reply) => {
@@ -2340,7 +2392,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     }
                 }
             }
-            self.route_sequencer(out);
+            self.route_sequencer(stop.key, out);
             return;
         }
         // The node asks itself, as a link to itself would carry it.
@@ -2395,9 +2447,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 Sequencer::new(current, process.boot, Arc::clone(&view), limits, ids, now);
             process.sequencers.insert(current.key, sequencer);
         }
-        let mut out = Vec::new();
-        for sequencer in process.sequencers.values_mut() {
+        let mut said = Vec::new();
+        for (key, sequencer) in &mut process.sequencers {
+            let mut out = Vec::new();
             sequencer.on_view(now, Arc::clone(&view), &mut out);
+            said.push((*key, out));
         }
         // Once its epoch is recovered, or gone from the view, a sequencer
         // has answered every publish it held and is asked nothing more.
@@ -2442,7 +2496,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 retry_at: None,
             });
         }
-        self.route_sequencer(out);
+        for (key, out) in said {
+            self.route_sequencer(key, out);
+        }
         self.route_coordinator(recovery);
         self.scan_ids();
         self.wake_reads();
@@ -2643,9 +2699,28 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    fn route_sequencer(&mut self, out: Vec<sequencer::Output>) {
+    // Has each sequencer of this node act, and sees to what it says before
+    // the next one does.
+    fn each_sequencer(&mut self, mut act: impl FnMut(&mut Sequencer, &mut Vec<sequencer::Output>)) {
+        let process = self.process.iter();
+        let keys: Vec<EpochKey> = process
+            .flat_map(|process| process.sequencers.keys().copied())
+            .collect();
+        for key in keys {
+            let mut out = Vec::new();
+            let process = self.process.as_mut();
+            if let Some(sequencer) = process.and_then(|p| p.sequencers.get_mut(&key)) {
+                act(sequencer, &mut out);
+            }
+            self.route_sequencer(key, out);
+        }
+    }
+
+    // Sees to what the sequencer of `by` has to say.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn route_sequencer(&mut self, by: EpochKey, out: Vec<sequencer::Output>) {
         #[cfg(test)]
-        self.note(&out);
+        self.note(by, &out);
         for output in out {
             match output {
                 sequencer::Output::Send { to, request } if to == self.config.node => {
@@ -2716,11 +2791,22 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 replica::Output::Ask { to, request } if to == self.config.node => {
                     self.work.push_back(Work::Request(request));
                 }
-                replica::Output::Ask { to, request } => self.outbound.push(Outbound::To {
-                    to,
-                    class: request.class(),
-                    message: PeerMessage::Request(request),
-                }),
+                replica::Output::Ask { to, request } => {
+                    if let Request::Fetch(fetch) = &request {
+                        let until = self.now + Duration::from_millis(fetch.call.timeout_ms);
+                        let pull = Pull {
+                            call: fetch.call,
+                            link: None,
+                            until,
+                        };
+                        self.pulls.insert(fetch.call.id, pull);
+                    }
+                    self.outbound.push(Outbound::To {
+                        to,
+                        class: request.class(),
+                        message: PeerMessage::Request(request),
+                    });
+                }
                 replica::Output::CatchUp { through } => self.catch_up(through),
             }
         }
@@ -2733,15 +2819,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let now = self.now;
         self.store.advance(now, self.view.time_ms);
         if let Some(process) = &mut self.process {
-            let mut out = Vec::new();
-            for sequencer in process.sequencers.values_mut() {
-                sequencer.on_timeout(now, &mut out);
-            }
             let mut recovery = Vec::new();
             process.coordinator.on_timeout(now, &mut recovery);
             let mut copies = Vec::new();
             process.replica.on_timeout(now, &mut copies);
-            self.route_sequencer(out);
+            self.each_sequencer(|sequencer, out| sequencer.on_timeout(now, out));
             self.route_coordinator(recovery);
             self.route_replica(copies);
         }
@@ -2861,6 +2943,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 );
             }
         }
+        self.pulls.retain(|_, pull| now < pull.until);
         // Holders that did not answer in time.
         let late: Vec<u64> = self
             .reads
