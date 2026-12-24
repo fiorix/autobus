@@ -1437,6 +1437,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // The commit of the shard's current epoch as this node knows it: from
     // the sequencer when it runs here, and otherwise from what the
     // sequencer told this node's replica.
+    // Every epoch this node runs a sequencer for, with its commit, for a
+    // harness that judges a run by what was committed. A sequencer that
+    // was superseded is among them for as long as it finishes what it
+    // sent.
+    #[cfg(test)]
+    pub(crate) fn sequenced(&self) -> Vec<(EpochKey, Offset)> {
+        self.process.as_ref().map_or_else(Vec::new, |process| {
+            process
+                .sequencers
+                .iter()
+                .map(|(key, sequencer)| (*key, sequencer.committed()))
+                .collect()
+        })
+    }
+
     fn committed(&self, shard: ShardId) -> Offset {
         let current = self.view.shard(shard).and_then(|s| s.current);
         let Some((process, key)) = self.process.as_ref().zip(current) else {

@@ -278,6 +278,9 @@ impl RegistryClient for Handle {
 // IO completes as soon as it is asked for, unless a test holds it.
 struct Stepped {
     store: Store,
+    // Every record a sequencer had this store append, by its epoch, for
+    // a harness that keeps its own account. Copies are not among them.
+    appended: Vec<(autobus_core::id::EpochKey, autobus_core::record::Record)>,
     // An event the store reports next.
     inject: Option<StoreEvent>,
     // While set, no IO completes.
@@ -304,6 +307,7 @@ impl Stepped {
     fn new(store: Store) -> Self {
         Self {
             store,
+            appended: Vec::new(),
             inject: None,
             hold: false,
             fail_shutdown: false,
@@ -346,6 +350,11 @@ impl LocalStore for Stepped {
                 scanned_through: next,
             };
             return Ok(Started::Ready(StoreReply::Page(page)));
+        }
+        if let StoreOp::Append(append) = &op {
+            let key = append.member.key;
+            self.appended
+                .extend(append.records.iter().map(|record| (key, record.clone())));
         }
         let started = self.store.submit(op, now)?;
         if closing {

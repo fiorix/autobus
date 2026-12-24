@@ -13,7 +13,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
-use autobus_core::id::{ClusterId, Incarnation, Member, NodeId, NodeKey, Roles, Slot};
+use autobus_core::id::{
+    ClusterId, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Roles, Slot,
+};
 use autobus_core::ingress::{
     Gap, GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadRequest, ReadStart,
 };
@@ -29,6 +31,7 @@ use autobus_core::store::StoreEvent;
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Request, Seal};
 use autobus_registry::{Registry, SCHEMA_VERSION, TestNode};
+use autobus_shard::oracle::{Oracle, hold};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::Memory;
 use bytes::Bytes;
@@ -39,6 +42,10 @@ use crate::{Config, Core, Outbound, Status};
 // The one applied log and everything that was applied to it.
 struct Log {
     registry: Registry,
+    // The account of the run that is kept apart from the nodes: every
+    // state the log goes through is shown to it, in order.
+    oracle: Oracle,
+    clock: TestClock,
     applied: Vec<(Command, Outcome)>,
     // How often a node asked for a barrier, in all and by process.
     barriers: u64,
@@ -136,6 +143,11 @@ impl RegistryClient for Voice {
             }
             log.applied
                 .extend(commands.into_iter().zip(entry.outcomes.iter().cloned()));
+            let (state, now_ms) = (
+                log.registry.view().expect("bootstrapped"),
+                log.clock.0.0.get(),
+            );
+            hold(log.oracle.applied(&state, now_ms));
             self.seen = slot;
             // The view also holds what others applied since this node
             // last looked.
@@ -182,6 +194,10 @@ struct Process {
 struct Cluster {
     log: Rc<RefCell<Log>>,
     clock: TestClock,
+    // The commit of each epoch as its sequencer last had it. Only the
+    // sequencer knows it, and the oracle judges reads by it, also when
+    // that node is gone.
+    commits: BTreeMap<EpochKey, Offset>,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -244,9 +260,14 @@ impl Cluster {
         };
         let registry =
             Registry::with_nodes(bootstrap, vec![other.clone(), other]).expect("a cluster");
+        let clock = TestClock::default();
+        let mut oracle = Oracle::new(120_000);
+        hold(oracle.applied(&registry.view().expect("bootstrapped"), 0));
         let mut cluster = Self {
             log: Rc::new(RefCell::new(Log {
                 registry,
+                oracle,
+                clock: clock.clone(),
                 applied: Vec::new(),
                 barriers: 0,
                 barriers_by: BTreeMap::new(),
@@ -255,7 +276,8 @@ impl Cluster {
                 on_probed: VecDeque::new(),
                 leads: None,
             })),
-            clock: TestClock::default(),
+            clock,
+            commits: BTreeMap::new(),
             members: (0..3)
                 .map(|_| Process {
                     disk: Memory::default(),
@@ -338,6 +360,19 @@ impl Cluster {
     // Carries one message of `from` to where it goes. What cannot be
     // carried is handed back, as a transport does.
     fn carry(&mut self, from: u64, outbound: Outbound) {
+        // A record counts as sent to be stored whether or not the link
+        // takes it: the sequencer's own store has it by then.
+        if let Outbound::To {
+            message: PeerMessage::Request(Request::Store(store)),
+            ..
+        } = &outbound
+        {
+            let (view, now_ms) = (self.view(), self.clock.0.0.get());
+            let mut log = self.log.borrow_mut();
+            for record in &store.records {
+                hold(log.oracle.assigned(store.member.key, record, &view, now_ms));
+            }
+        }
         match outbound {
             Outbound::To { to, class, .. } => {
                 let to = to.0;
@@ -387,6 +422,7 @@ impl Cluster {
                     }
                 }
                 self.core(to).peer(origin, message);
+                self.stored(to);
             }
             Outbound::Reply { origin, message } => {
                 let to = origin.peer.node.0;
@@ -403,6 +439,7 @@ impl Cluster {
                     link: origin.link,
                 };
                 self.core(to).peer(back, message);
+                self.stored(to);
             }
         }
     }
@@ -417,11 +454,13 @@ impl Cluster {
                 continue;
             }
             self.core(node).poll();
+            self.stored(node);
             for outbound in self.core(node).take_outbound() {
                 moved = true;
                 self.carry(node, outbound);
             }
         }
+        self.sample_commits();
         moved || self.view().applied != before
     }
 
@@ -504,23 +543,108 @@ impl Cluster {
     fn submit(&mut self, node: u64, name: &str, msg_id: Option<&str>) -> u64 {
         self.token += 1;
         let token = self.token;
-        self.core(node).publish(
-            token,
-            Publish {
-                queue: queue(name),
-                msg_id: msg_id.map(|id| Bytes::copy_from_slice(id.as_bytes())),
-                headers: Bytes::new(),
-                payload: Bytes::from(format!("payload-{token}")),
-                expected_generation: None,
-                min_dedup_ms: None,
-            },
-        );
+        let publish = Publish {
+            queue: queue(name),
+            msg_id: msg_id.map(|id| Bytes::copy_from_slice(id.as_bytes())),
+            headers: Bytes::new(),
+            payload: Bytes::from(format!("payload-{token}")),
+            expected_generation: None,
+            min_dedup_ms: None,
+        };
+        self.sent(token, &publish);
+        self.core(node).publish(token, publish);
+        self.stored(node);
         token
     }
 
+    // Tells the oracle of a publish a client sends, however it then
+    // reaches a node.
+    fn sent(&mut self, token: u64, publish: &Publish) {
+        let shard = shard_of(&publish.queue, SHARDS);
+        let now_ms = self.clock.0.0.get();
+        self.log
+            .borrow_mut()
+            .oracle
+            .invoke(token, shard, publish, now_ms);
+    }
+
+    // The outcomes `node` has for its clients, each shown to the oracle.
+    fn acks(&mut self, node: u64) -> Vec<(u64, Result<PublishAck, PublishError>)> {
+        self.sample_commits();
+        let acks = self.core(node).take_acks();
+        let (view, now_ms) = (self.view(), self.clock.0.0.get());
+        let mut log = self.log.borrow_mut();
+        for (token, result) in &acks {
+            hold(log.oracle.outcome(*token, result, &view, now_ms));
+        }
+        acks
+    }
+
+    // Shows the oracle every record a sequencer had the store of `node`
+    // append since the last look. The sequencer's own store is among
+    // them: a record can be there and nowhere else, and come back with a
+    // copy after that node is gone.
+    fn stored(&mut self, node: u64) {
+        if !self.running(node) {
+            return;
+        }
+        let appended = std::mem::take(&mut self.core(node).store_mut().appended);
+        if appended.is_empty() {
+            return;
+        }
+        let (view, now_ms) = (self.view(), self.clock.0.0.get());
+        let mut log = self.log.borrow_mut();
+        for (key, record) in &appended {
+            hold(log.oracle.assigned(*key, record, &view, now_ms));
+        }
+    }
+
+    // Notes the commit of every epoch that has a sequencer running, and
+    // tells the oracle of what is new: what is committed is in the log,
+    // also where the answer to its publisher is lost on the way.
+    fn sample_commits(&mut self) {
+        let now_ms = self.clock.0.0.get();
+        for node in 1..=3 {
+            if !self.running(node) {
+                continue;
+            }
+            self.stored(node);
+            for (key, committed) in self.core(node).sequenced() {
+                let known = self.commits.entry(key).or_insert(Offset::ZERO);
+                if committed > *known {
+                    *known = committed;
+                    let mut log = self.log.borrow_mut();
+                    hold(log.oracle.committed(key, committed, now_ms));
+                }
+            }
+        }
+    }
+
+    // Has the oracle judge what `node` served of a queue.
+    fn judge(&mut self, name: &str, batch: &ReadBatch) {
+        self.sample_commits();
+        let view = self.view();
+        let name = QueueName::new(name).expect("valid");
+        let Some(shard) = view.shard(shard_of(&name, SHARDS)) else {
+            return;
+        };
+        let committed = shard
+            .current
+            .and_then(|current| self.commits.get(&current))
+            .copied()
+            .unwrap_or(Offset::ZERO);
+        // A node other than the sequencer may know less than is
+        // released, so a read is not held to delivering all of it.
+        let verdict = self
+            .log
+            .borrow()
+            .oracle
+            .read(shard, &name, committed, batch, false);
+        hold(verdict);
+    }
+
     fn acked(&mut self, node: u64, token: u64) -> Option<Acked> {
-        self.core(node)
-            .take_acks()
+        self.acks(node)
             .into_iter()
             .find(|(acked, _)| *acked == token)
             .map(|(_, result)| {
@@ -559,7 +683,9 @@ impl Cluster {
         self.settle();
         let mut reads = self.core(node).take_reads();
         let (_, result) = reads.pop().expect("a batch");
-        result.expect("readable")
+        let batch = result.expect("readable");
+        self.judge(name, &batch);
+        batch
     }
 
     fn read(&mut self, node: u64, name: &str) -> Vec<String> {
@@ -576,7 +702,9 @@ impl Cluster {
         self.settle();
         let mut reads = self.core(node).take_reads();
         let (_, result) = reads.pop().expect("a batch");
-        delivered(&result.expect("readable"))
+        let batch = result.expect("readable");
+        self.judge(name, &batch);
+        delivered(&batch)
     }
 
     // A graceful stop of one node, to the end, with the others answering.
@@ -970,10 +1098,11 @@ fn a_publish_is_charged_the_time_it_waits_to_leave_for_the_sequencer() {
             queue: queue("orders"),
             msg_id: None,
             headers: Bytes::new(),
-            payload: Bytes::from_static(b"waits"),
+            payload: Bytes::from(format!("waits-{token}")),
             expected_generation: None,
             min_dedup_ms: None,
         };
+        cluster.sent(token, &publish);
         cluster.core(ingress).publish_within(token, publish, 50);
     };
     let left = |outbound: &[Outbound]| {
@@ -998,7 +1127,7 @@ fn a_publish_is_charged_the_time_it_waits_to_leave_for_the_sequencer() {
     cluster.clock.0.0.set(cluster.clock.0.0.get() + 60);
     let said = cluster.core(ingress).take_outbound();
     assert_eq!(left(&said), None);
-    let acks = cluster.core(ingress).take_acks();
+    let acks = cluster.acks(ingress);
     assert!(
         acks.contains(&(72, Err(PublishError::CapacityExhausted))),
         "{acks:?}"
@@ -1667,7 +1796,7 @@ impl Cluster {
     fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
         let now = self.clock.0.0.get();
         for node in self.running_nodes() {
-            for (token, result) in self.core(node).take_acks() {
+            for (token, result) in self.acks(node) {
                 let outcome = match result {
                     Ok(ack) => Seen::Acked(ack, now),
                     Err(error) => Seen::Refused(error),
@@ -2118,6 +2247,43 @@ fn run_schedule(seed: u64) -> (Covered, History) {
 // The checks of a schedule are worth what they refuse. Each history here
 // is one that passed, with one thing changed.
 #[test]
+#[should_panic(expected = "oracle: a record nobody sent was stored")]
+fn the_oracle_sees_every_record_that_is_stored() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    // A publish that reaches a node behind the oracle's back. Its record
+    // goes to a store, and no client is known to have sent it.
+    let publish = Publish {
+        queue: queue("orders"),
+        msg_id: None,
+        headers: Bytes::new(),
+        payload: Bytes::from_static(b"from nowhere"),
+        expected_generation: None,
+        min_dedup_ms: None,
+    };
+    cluster.core(sequencer).publish(900, publish);
+    cluster.settle();
+}
+
+#[test]
+#[should_panic(expected = "oracle: read passed")]
+fn the_oracle_judges_what_a_node_serves() {
+    let mut cluster = Cluster::new();
+    let (sequencer, _, _) = others(&cluster, "orders");
+    for _ in 0..2 {
+        cluster
+            .publish(sequencer, "orders", None)
+            .expect("acknowledged");
+    }
+    let mut batch = cluster.read_whole(sequencer, "orders");
+    assert_eq!(batch.items.len(), 2);
+    // The same records the other way round are no prefix of what is
+    // released.
+    batch.items.reverse();
+    cluster.judge("orders", &batch);
+}
+
+#[test]
 fn the_checks_of_a_schedule_refuse_a_history_that_is_wrong() {
     let served = |history: &History, ack: &PublishAck| {
         history.batch.items.iter().any(
@@ -2255,8 +2421,17 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         .ok()
         .and_then(|runs| runs.parse().ok())
         .unwrap_or(40);
+    // One seed alone, to look at a schedule that failed.
+    let only = std::env::var("AUTOBUS_RANDOM_SEED")
+        .ok()
+        .and_then(|seed| seed.parse::<u64>().ok());
     let mut total = Covered::default();
     for seed in 1..=runs {
+        if only.is_some_and(|only| only != seed) {
+            continue;
+        }
+        // A schedule that fails says which it was.
+        let _named = Named(seed);
         let (covered, _) = run_schedule(seed);
         total.acked += covered.acked;
         total.duplicates += covered.duplicates;
@@ -2270,6 +2445,9 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
         total.gaps += covered.gaps;
     }
     println!("{runs} schedules: {total:?}");
+    if only.is_some() {
+        return;
+    }
     // A run that never crashed a node, never copied a stretch or never
     // acknowledged anything proves nothing about any of it.
     assert!(total.acked >= 5 * runs, "{total:?}");
@@ -2277,6 +2455,17 @@ fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
     assert!(total.leaves >= runs / 4, "{total:?}");
     assert!(total.copies >= 1, "{total:?}");
     assert!(total.decided >= 1, "{total:?}");
+}
+
+// Names the seed of a schedule that panics, so that it can be run alone.
+struct Named(u64);
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("the schedule of seed {} failed", self.0);
+        }
+    }
 }
 
 // The same three nodes, each in its own host loop, with links that are
@@ -2489,6 +2678,10 @@ mod hosts {
         let seen = registry.view().expect("bootstrapped").applied;
         let log = Rc::new(RefCell::new(Log {
             registry,
+            // Publishes reach this host through its handle, past the rig,
+            // so the oracle is shown the registry's states and no more.
+            oracle: Oracle::new(120_000),
+            clock: TestClock::default(),
             applied: Vec::new(),
             barriers: 0,
             barriers_by: BTreeMap::new(),

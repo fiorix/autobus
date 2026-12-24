@@ -406,6 +406,29 @@ impl Oracle {
         Ok(())
     }
 
+    /// The sequencer of `key` has committed through `through`, seen at
+    /// local time `now_ms`.
+    ///
+    /// What is committed is appended, whether or not its publisher ever
+    /// hears of it: an answer can be lost on the way, and a retry is then
+    /// rightly told of a record nobody was told about. A harness whose
+    /// answers always arrive need not report commits.
+    pub fn committed(&mut self, key: EpochKey, through: Offset, now_ms: u64) -> Result<(), String> {
+        let covered: Vec<At> = self
+            .issued
+            .range((key, Offset::ZERO)..=(key, through))
+            .map(|(at, _)| *at)
+            .collect();
+        ensure!(
+            covered.len() as u64 == through.get(),
+            "commit of {key:?} at {through:?} covers a position never assigned"
+        );
+        for at in covered {
+            self.accept(at, now_ms)?;
+        }
+        Ok(())
+    }
+
     /// The registry applied `view`, seen at local time `now_ms`.
     pub fn applied(&mut self, view: &RegistryView, now_ms: u64) -> Result<(), String> {
         for shard in &view.shards {
@@ -998,6 +1021,25 @@ mod tests {
         let error = failure(retry(&mut oracle, 3, "m", 1, &open(), WINDOW));
         assert!(error.contains("latest surviving"), "{error}");
         retry(&mut oracle, 4, "m", 2, &open(), WINDOW).expect("the later one");
+        // Assigned and committed, and the answer to its publisher never
+        // arrived. The record is in the log, and a retry is told so.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, Some("m"), &open(), 0).expect("assigned");
+        oracle
+            .committed(key(0, 1), offset(1), 0)
+            .expect("committed");
+        retry(&mut oracle, 2, "m", 1, &open(), 0).expect("a duplicate of it");
+        // And the ID is then taken for a window like any other.
+        let error = failure(
+            place(&mut oracle, 3, 1, 2, Some("m"), &open(), 1_000)
+                .and_then(|()| oracle.committed(key(0, 1), offset(2), 1_000)),
+        );
+        assert!(error.contains("appended twice"), "{error}");
+        // A commit cannot cover what no sequencer sent.
+        let mut oracle = Oracle::new(WINDOW);
+        place(&mut oracle, 1, 1, 1, None, &open(), 0).expect("assigned");
+        let error = failure(oracle.committed(key(0, 1), offset(2), 0));
+        assert!(error.contains("never assigned"), "{error}");
         // The only append of the ID was lost. Long after the hold a retry
         // must not be pointed into the gap.
         let mut oracle = Oracle::new(WINDOW);
