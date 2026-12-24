@@ -618,6 +618,10 @@ fn nothing_but_a_reseat_applies_to_an_open_epoch() {
             version: 0,
             receipts: Vec::new(),
         },
+        Command::Repaired {
+            key,
+            receipts: Vec::new(),
+        },
         Command::ForceEnd {
             request_id: [1; 16],
             by: ADMIN,

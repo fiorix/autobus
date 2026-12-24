@@ -1222,15 +1222,44 @@ fn receipts_must_be_current_and_match_the_decision() {
         }
         assert_eq!(s.run(command), wrong(Phase::Decided, Some(0)));
     }
+    // Told of before the recovery they have to meet the same.
+    let told = |edit: fn(&mut RepairReceipt)| {
+        let Command::Recovered { mut receipts, .. } = good.clone() else {
+            unreachable!("made above");
+        };
+        edit(&mut receipts[0]);
+        Command::Repaired { key, receipts }
+    };
+    let before = s.state_bytes();
+    for (command, refusal) in [
+        (told(|r| r.decided_at = Slot(0)), Rejected::Invalid),
+        (told(|r| r.key.shard = ShardId(7)), Rejected::Invalid),
+        (
+            told(|r| r.ranges = vec![range(1, 5)]),
+            Rejected::Contradiction { node: NodeId(a) },
+        ),
+        (told(|r| r.holder.node = NodeId(9)), Rejected::UnknownNode),
+        (
+            Command::Repaired {
+                key,
+                receipts: Vec::new(),
+            },
+            Rejected::Invalid,
+        ),
+    ] {
+        assert_eq!(s.run(command.clone()), Err(refusal), "{command:?}");
+    }
+    assert_eq!(s.state_bytes(), before);
+    let replaced = told(|_| {});
     // A receipt from a boot that has been replaced has to be renewed.
     let by = if b == 1 { c } else { 1 };
     let current = s.boot(b).boot_slot;
-    assert_eq!(
-        s.by(by, good),
-        Err(Rejected::StaleIncarnation {
-            current: Some(current)
-        })
-    );
+    let stale = Err(Rejected::StaleIncarnation {
+        current: Some(current),
+    });
+    assert_eq!(s.by(by, good), stale);
+    assert_eq!(s.by(by, replaced), stale);
+    assert!(s.epoch(key).locations.is_empty(), "all or nothing");
 }
 
 #[test]
@@ -1894,13 +1923,13 @@ fn a_member_that_speaks_up_after_the_end_was_fixed_has_to_be_given_up() {
     }
 }
 
-#[test]
-fn a_recovered_epoch_lists_what_its_members_said_last_and_what_was_copied() {
+/// An epoch that ended at 7. Since then one member told that it lost the
+/// fifth record, another was heard for the first time, and the commit
+/// became known.
+fn told_after_the_end() -> Shard {
     let (mut s, _) = ended_at_seven();
-    let [a, b, c] = s.members;
+    let [a, _, c] = s.members;
     let key = s.key;
-    // One member lost a record and does not get it back. Another is heard
-    // for the first time, and holds more than the epoch keeps.
     s.boot(a);
     let answers = s.answers(key, &[(a, without_the_fifth()), (c, tail(true, 9, 5))]);
     s.run(Command::Fenced { key, answers }).expect("on record");
@@ -1913,30 +1942,221 @@ fn a_recovered_epoch_lists_what_its_members_said_last_and_what_was_copied() {
     };
     s.run(proved).expect("no contradiction");
     assert_eq!(s.epoch(key).repair_from(), offset(7));
-    let mut copied = s.registry.clone();
+    s
+}
+
+/// The copies on record of the epoch of `s`, by their node.
+fn listed(s: &Shard) -> BTreeSet<(u64, OffsetRange)> {
+    let copies = s.epoch(s.key).locations;
+    copies
+        .iter()
+        .map(|copy| (copy.node.0, copy.range))
+        .collect()
+}
+
+#[test]
+fn a_recovered_epoch_lists_what_its_members_said_last() {
+    let mut s = told_after_the_end();
+    let [a, b, c] = s.members;
+    let key = s.key;
     let command = s.recovered(key, &[]);
     s.run(command).expect("recovered");
-    let sorted = |mut listed: Vec<Location>| {
-        listed.sort_by_key(|copy| (copy.node, copy.range));
-        listed
-    };
-    let others = [at(b, 1, 7), at(c, 1, 7)];
-    let mut listed = vec![at(a, 1, 4), at(a, 6, 7)];
-    listed.extend(others);
-    assert_eq!(s.epoch(key).locations, sorted(listed));
+    // Nothing is listed past the end, whoever has it.
+    let whole = range(1, 7);
+    let left = [(a, range(1, 4)), (a, range(6, 7)), (b, whole), (c, whole)];
+    assert_eq!(listed(&s), BTreeSet::from(left));
     // Nothing is taken back once the epoch is recovered.
     let answers = s.answers(key, &[(b, without_the_fifth())]);
     let command = Command::Fenced { key, answers };
     assert_eq!(s.run(command), wrong(Phase::Recovered, Some(0)));
+}
 
-    // The same, where it did get the record back.
-    std::mem::swap(&mut s.rig.registry, &mut copied);
-    s.rig.restored = s.rig.registry.clone();
-    let command = s.recovered(key, &[(a, &[range(5, 5)])]);
+#[test]
+fn a_copy_made_after_the_damage_was_told_has_to_be_given_up_like_any_other() {
+    let mut s = told_after_the_end();
+    let [a, b, c] = s.members;
+    let key = s.key;
+    let fifth = range(5, 5);
+    let holders = |nodes: &[u64]| nodes.iter().copied().map(NodeId).collect::<BTreeSet<_>>();
+    assert_eq!(s.epoch(key).may_hold(fifth), holders(&[b, c]));
+    // It gets a copy in the same boot in which it told of the damage.
+    let command = s.recovered(key, &[(a, &[fifth])]);
     s.run(command).expect("recovered");
-    let mut listed = vec![at(a, 1, 7)];
-    listed.extend(others);
-    assert_eq!(s.epoch(key).locations, sorted(listed));
+    let whole = range(1, 7);
+    let all = [(a, whole), (b, whole), (c, whole)];
+    assert_eq!(listed(&s), BTreeSet::from(all));
+
+    let stop = s.stop(key, 7);
+    s.run(stop).expect("stopped");
+    assert_eq!(s.epoch(key).may_hold(fifth), holders(&[a, b, c]));
+    let command = force(&s, Some(fifth), &[b, c], 1);
+    let missing = vec![NodeId(a)];
+    assert_eq!(
+        s.run(command),
+        Err(Rejected::IncompleteEvidence { missing })
+    );
+    let command = force(&s, Some(fifth), &[a, b, c], 2);
+    s.run(command).expect("all of them are given up");
+}
+
+/// An epoch that ended at 7, all of whose members lost the fifth record
+/// afterwards and said so.
+fn without_a_fifth() -> Shard {
+    let (mut s, _) = ended_at_seven();
+    let key = s.key;
+    let members = s.members;
+    for node in members {
+        s.boot(node);
+    }
+    let answers = s.answers(key, &members.map(|node| (node, without_the_fifth())));
+    s.run(Command::Fenced { key, answers }).expect("on record");
+    assert_eq!(s.epoch(key).may_hold(range(5, 5)), BTreeSet::new());
+    s
+}
+
+/// Copies on record: what each boot vouched for, and which node has what.
+type OnRecord = (
+    Vec<(Incarnation, Vec<OffsetRange>)>,
+    BTreeSet<(u64, OffsetRange)>,
+);
+
+/// What is on record of the copies of the epoch of `s`.
+fn on_record(s: &Shard) -> OnRecord {
+    let epoch = s.epoch(s.key);
+    let receipts = epoch.evidence.receipts.iter();
+    let told = receipts.map(|told| (told.holder, told.ranges.clone()));
+    (told.collect(), listed(s))
+}
+
+#[test]
+fn a_copy_that_was_told_of_has_to_be_given_up_before_its_record_is_lost() {
+    let mut s = without_a_fifth();
+    let (key, spare) = (s.key, s.spare);
+    let fifth = range(5, 5);
+    let before = s.epoch(key);
+    let command = s.repaired(key, &[(spare, &[range(4, 5)])]);
+    assert_eq!(s.run(command.clone()), Ok(Applied::Repaired));
+
+    // It joins the locations, and nothing else changes.
+    let epoch = s.epoch(key);
+    let holder = s.incarnation(spare);
+    let copy = range(4, 5);
+    let told = (vec![(holder, vec![copy])], BTreeSet::from([(spare, copy)]));
+    assert_eq!(on_record(&s), told);
+    let mut evidence = (*epoch.evidence).clone();
+    evidence.receipts.clear();
+    let mut same = epoch.clone();
+    same.locations.clear();
+    same.evidence = Arc::new(evidence);
+    assert_eq!(format!("{same:?}"), format!("{before:?}"));
+
+    // The node goes down, and is the one that has to be named.
+    s.down(spare).expect("down");
+    let without = force(&s, Some(fifth), &[], 1);
+    let missing = vec![NodeId(spare)];
+    let refused = Err(Rejected::IncompleteEvidence { missing });
+    assert_eq!(s.run(without), refused);
+    let gone = force(&s, Some(fifth), &[spare], 2);
+    s.run(gone).expect("it is given up");
+    let left = BTreeSet::from([(spare, range(4, 4))]);
+    assert_eq!(on_record(&s), (told.0.clone(), left));
+
+    // Told of again it fills no gap, and there is nothing else to add.
+    let bytes = s.state_bytes();
+    let from = s.incarnation(1);
+    let changed = s.entry(Some(from), vec![command]);
+    assert_eq!(changed.outcomes, [Ok(Applied::Repaired)]);
+    assert!(changed.changed.shards.is_empty());
+    assert_eq!(s.state_bytes(), bytes);
+    let command = s.repaired(key, &[(1, &[fifth])]);
+    assert_eq!(s.run(command), Ok(Applied::Repaired));
+    assert_eq!(s.state_bytes(), bytes);
+}
+
+#[test]
+fn copies_are_told_of_in_any_order_and_as_often_as_it_takes() {
+    let start = without_a_fifth();
+    let (key, spare) = (start.key, start.spare);
+    let [a, b, _] = start.members;
+    let commands = [
+        start.repaired(key, &[(spare, &[range(5, 5)])]),
+        start.repaired(key, &[(spare, &[range(6, 7)]), (a, &[range(5, 5)])]),
+        start.repaired(key, &[(b, &[range(4, 5)]), (spare, &[range(4, 6)])]),
+    ];
+    let holders = |s: &Shard| {
+        let mut told = vec![
+            (s.incarnation(a), vec![range(5, 5)]),
+            (s.incarnation(b), vec![range(4, 5)]),
+            (s.incarnation(spare), vec![range(4, 7)]),
+        ];
+        told.sort_unstable();
+        told
+    };
+    let copies = [(a, range(5, 5)), (b, range(4, 5)), (spare, range(4, 7))];
+    for order in [
+        [0, 1, 2, 0],
+        [0, 2, 1, 2],
+        [1, 0, 2, 1],
+        [1, 2, 0, 0],
+        [2, 0, 1, 1],
+        [2, 1, 0, 2],
+    ] {
+        let mut s = without_a_fifth();
+        for at in order {
+            let told = s.run(commands[at].clone());
+            assert_eq!(told, Ok(Applied::Repaired), "{order:?}");
+        }
+        assert_eq!(on_record(&s), (holders(&s), BTreeSet::from(copies)));
+        // A later boot vouches for itself, beside what the earlier one said.
+        let earlier = s.incarnation(spare);
+        s.boot(spare);
+        let command = s.repaired(key, &[(spare, &[range(5, 5)])]);
+        s.run(command).expect("on record");
+        let mut told = holders(&s);
+        told.retain(|(holder, _)| holder.node != earlier.node);
+        told.push((earlier, vec![range(4, 7)]));
+        told.push((s.incarnation(spare), vec![range(5, 5)]));
+        told.sort_unstable();
+        assert_eq!(on_record(&s), (told, BTreeSet::from(copies)));
+    }
+}
+
+#[test]
+fn a_copy_that_was_told_of_outlives_the_recovery_and_does_not_count_for_it() {
+    let (mut s, _) = ended_at_seven();
+    let (key, spare) = (s.key, s.spare);
+    let [a, b, c] = s.members;
+    let whole = range(1, 7);
+    let command = s.repaired(key, &[(spare, &[whole])]);
+    s.run(command).expect("on record");
+
+    // As many as the epoch had members have to vouch for it now. What is on
+    // record can be gone.
+    let command = s.recovered(key, &[(a, &[whole]), (b, &[whole])]);
+    let few = Err(Rejected::InsufficientCopies {
+        range: whole,
+        have: 2,
+        need: 3,
+    });
+    assert_eq!(s.run(command), few);
+
+    // Once the commit is known and everybody proved it, nobody has to. The
+    // copy outside of the members is still one.
+    let proved = Command::AdvanceProven {
+        key,
+        commits: vec![s.commit(key, 7)],
+        durable: vec![s.durable(key, c, 7)],
+    };
+    s.run(proved).expect("no contradiction");
+    let command = s.recovered(key, &[]);
+    s.run(command).expect("recovered");
+    let copies = [a, b, c, spare].map(|node| (node, whole));
+    let told = vec![(s.incarnation(spare), vec![whole])];
+    assert_eq!(on_record(&s), (told, BTreeSet::from(copies)));
+
+    // Now it comes too late.
+    let late = s.repaired(key, &[(a, &[whole])]);
+    assert_eq!(s.run(late), wrong(Phase::Recovered, Some(0)));
 }
 
 #[test]

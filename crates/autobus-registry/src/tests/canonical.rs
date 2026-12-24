@@ -129,6 +129,10 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     run(&mut rig, 2, command).expect_err("two copies are missing");
     let command = rig.stop(first, 6);
     run(&mut rig, 2, command).expect("stopped");
+    // The fourth node made a copy for one of them, and two are told of.
+    let copies: [(u64, &[OffsetRange]); 3] = [(4, &[last, low]), (c, &[high, low]), (4, &[high])];
+    let command = rig.repaired(first, &copies);
+    run(&mut rig, 2, command).expect("on record");
     let command = rig.recovered(first, &receipts);
     run(&mut rig, 2, command).expect("recovered");
     let force = |rig: &Rig, range, gone: Vec<Incarnation>| Command::ForceEnd {
@@ -257,7 +261,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=17).filter(|kind| *kind != 2).collect();
+    let all: Vec<u8> = (1..=18).filter(|kind| *kind != 2).collect();
     assert_eq!(kinds, all);
 }
 
@@ -296,7 +300,7 @@ fn the_order_of_evidence_lists_changes_nothing() {
                 random.shuffle(commits);
                 random.shuffle(durable);
             }
-            Command::Recovered { receipts, .. } => {
+            Command::Recovered { receipts, .. } | Command::Repaired { receipts, .. } => {
                 random.shuffle(receipts);
                 for receipt in receipts {
                     random.shuffle(&mut receipt.ranges);
@@ -458,9 +462,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "b6dcee3ae82eb153efceb54d6596f3ce8b8767d46252654e6c6e8ef25b3688ad",
-    "df804ba5eb37358e1fe673b5053d4baa1560cfad5222fdb2c204521847dc1e80",
-    "84a12cf3e08fbe1848b45b39ddf677508a2986419b3a82edfde1748e6cad638e",
+    "26097a7f09dcc509b18a5346805547fee54a6fdf7ef14a124fa0486f9bd784ab",
+    "e75434fea581741a926d9270496a0c7da72e9f5904691fb883070f7bb4aa95c0",
+    "cdf6869c3cb5cdb170bdb52d02ebead0f4d77dd8440c931e030b588c4049c8a5",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -581,6 +585,11 @@ fn end_of(state: &mut crate::state::State) -> &mut crate::state::DecisionState {
     abandoned_in(state).decision.as_mut().expect("decided")
 }
 
+/// The first epoch, which was repaired.
+fn copied_in(state: &mut crate::state::State) -> &mut crate::state::EpochState {
+    Arc::make_mut(&mut state.shards[0].epochs[0])
+}
+
 fn copies() -> crate::state::Copies {
     crate::state::Copies {
         node: NodeId(1),
@@ -671,7 +680,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 44] = [
+    let edits: [Edit; 50] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -748,6 +757,27 @@ fn impossible_states_are_refused() {
                 answered_by: member,
                 applied: epoch.created,
             });
+        },
+        // Copies in another order, of a lost record, past the end, and of
+        // an epoch that has none.
+        |s| copied_in(s).locations.reverse(),
+        |s| {
+            let range = range(2, 2);
+            copied_in(s).locations = vec![crate::state::Copies { range, ..copies() }];
+        },
+        |s| {
+            let range = range(10, 10);
+            copied_in(s).locations = vec![crate::state::Copies { range, ..copies() }];
+        },
+        |s| {
+            let last = Arc::make_mut(s.shards[0].epochs.last_mut().expect("open"));
+            last.locations.push(copies());
+        },
+        |s| copied_in(s).receipts.reverse(),
+        |s| {
+            let told = copied_in(s).receipts[0].clone();
+            let last = Arc::make_mut(s.shards[0].epochs.last_mut().expect("open"));
+            last.receipts.push(told);
         },
     ];
     let (rig, _) = trace(|_| {});

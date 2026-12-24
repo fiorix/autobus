@@ -165,6 +165,15 @@ fn an_abandoned_epoch_is_lost_whole_and_its_incarnations_are_banned() {
         assert!(rig.view().nodes[&NodeId(*node)].up);
         assert_eq!(rig.view().nodes[&NodeId(*node)].banned.len(), 1);
     }
+    // For the abandoned epoch itself they come too late.
+    let members = rig.epoch(key).replicas;
+    let tails = members.iter().map(|m| (m.node.0, tail(true, 38, 38)));
+    let tails: Vec<_> = tails.collect();
+    let before = rig.state_bytes();
+    let answers = rig.answers(key, &tails);
+    let late = Command::Fenced { key, answers };
+    assert_eq!(rig.run(late), wrong(Phase::Recovered, Some(0)));
+    assert_eq!(rig.state_bytes(), before);
     let members = rig.epoch(next).replicas;
     let tails = members.iter().map(|m| (m.node.0, tail(true, 0, 0)));
     let tails: Vec<_> = tails.collect();
@@ -535,8 +544,9 @@ fn nothing_is_taken_from_a_banned_incarnation() {
     rig.by(speaker, command).expect("decided");
     let whole = [range(1, 6)];
     let nodes = [speaker, sequencer, silent].map(|node| (node, &whole[..]));
-    let command = rig.recovered(y, &nodes);
-    assert_eq!(rig.by(speaker, command), REFUSED, "a copy of a banned boot");
+    for command in [rig.recovered(y, &nodes), rig.repaired(y, &nodes)] {
+        assert_eq!(rig.by(speaker, command), REFUSED, "a copy of a banned boot");
+    }
     rig.boot(silent);
     let command = rig.recovered(y, &nodes);
     rig.by(speaker, command).expect("recovered");

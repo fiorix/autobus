@@ -64,6 +64,10 @@ struct Truth {
     /// What was copied from others once the end was fixed. A store keeps it
     /// aside, and its report does not tell of it.
     copied: [u64; NODES],
+    /// What came on record of each node by a receipt.
+    told: [u64; NODES],
+    /// Receipts that were taken, as a delayed command can carry them.
+    receipts: Vec<RepairReceipt>,
     /// Highest contiguous offset ever synced.
     history: [u64; NODES],
     learned: [u64; NODES],
@@ -280,6 +284,7 @@ impl World {
             23 if phase >= Phase::Fenced => self.force(e, phase),
             24 if self.chance(20) => (0..NODES).for_each(|n| self.kill(n, false)),
             25 if phase == Phase::Closing => self.abandon(e),
+            26 if phase >= Phase::Decided => self.tell(e),
             _ => {}
         }
     }
@@ -555,7 +560,94 @@ impl World {
             .map(|(node, ranges)| (*node, ranges.as_slice()))
             .collect();
         let command = self.rig.recovered(self.epochs[e].key, &receipts);
-        self.submit("recovered", command);
+        if self.submit("recovered", command) {
+            for (node, ranges) in receipts {
+                self.is_told(e, node as usize - 1, ranges);
+            }
+            self.compare_disks(e, &self.rig.epoch(self.epochs[e].key));
+        }
+    }
+
+    /// Tells of copies before the epoch is recovered. A receipt can be told
+    /// of long after it was taken, and more than once. By then its holder
+    /// may be down, may have booted again or may have lost the copy, and the
+    /// record may be declared lost or the epoch recovered.
+    fn tell(&mut self, e: usize) {
+        let key = self.epochs[e].key;
+        let epoch = self.rig.epoch(key);
+        let decision = epoch.decision.as_ref().expect("decided");
+        for n in 0..NODES {
+            let part = self.aside.below(1 << decision.end.get().min(MAX_OFFSET));
+            let whole = self.aside.below(2) == 0;
+            if self.alive[n] && self.aside.below(2) == 0 {
+                let held = self.epochs[e].held(n) & through(decision.end.get());
+                let ranges = runs(if whole { held } else { held & part });
+                let receipt = RepairReceipt {
+                    key,
+                    decided_at: decision.decided_at,
+                    holder: self.incarnation(n),
+                    ranges,
+                };
+                self.epochs[e].receipts.push(receipt);
+            }
+        }
+        let taken = &self.epochs[e].receipts;
+        if taken.is_empty() {
+            return;
+        }
+        let some = 1 + self.aside.below(3);
+        let receipts: Vec<RepairReceipt> = (0..some)
+            .map(|_| taken[self.aside.below(taken.len() as u64) as usize].clone())
+            .collect();
+
+        let over = receipts.iter().any(|receipt| {
+            let holder = receipt.holder;
+            self.is_banned(holder) || self.incarnation(holder.node.0 as usize - 1) != holder
+        });
+        let Some(from) = self.speaker() else { return };
+        let command = Command::Repaired {
+            key,
+            receipts: receipts.clone(),
+        };
+        let outcome = self.rig.apply(Some(from), command.clone());
+        let name = if epoch.phase == Phase::Recovered {
+            assert!(matches!(outcome, Err(Rejected::WrongState { .. })));
+            "copy too late"
+        } else if over {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(Rejected::StaleIncarnation { .. } | Rejected::NotPermitted)
+                ),
+                "{outcome:?}"
+            );
+            "copy of an earlier boot"
+        } else {
+            assert_eq!(outcome, Ok(Applied::Repaired));
+            for receipt in &receipts {
+                let n = receipt.holder.node.0 as usize - 1;
+                self.is_told(e, n, &receipt.ranges);
+            }
+            let published = |world: &Self| {
+                let shard = world.rig.shard();
+                shard.epochs.iter().find(|known| known.key == key).cloned()
+            };
+            let before = published(self).expect("retained");
+            let again = self.rig.apply(Some(from), command);
+            assert_eq!(again, Ok(Applied::Repaired));
+            let after = published(self).expect("retained");
+            assert!(Arc::ptr_eq(&before, &after), "told twice");
+            "copy on record"
+        };
+        *self.applied.entry(name).or_default() += 1;
+        self.observe();
+        self.compare_disks(e, &self.rig.epoch(key));
+    }
+
+    fn is_told(&mut self, e: usize, n: usize, ranges: &[OffsetRange]) {
+        let held = |at: &u64| ranges.iter().any(|range| range.contains(offset(*at)));
+        let told = (1..=MAX_OFFSET).filter(held);
+        self.epochs[e].told[n] |= told.fold(0, |mask, at| mask | 1 << (at - 1));
     }
 
     fn stop(&mut self, e: usize) {
@@ -700,6 +792,8 @@ impl World {
                 durable: [0; NODES],
                 damaged: [0; NODES],
                 copied: [0; NODES],
+                told: [0; NODES],
+                receipts: Vec::new(),
                 history: [0; NODES],
                 learned: [0; NODES],
                 fenced: [false; NODES],
@@ -868,7 +962,9 @@ impl World {
     }
 
     /// Whoever has told of a record that is still on its disk may hold it,
-    /// and has to be given up before the record can be declared lost.
+    /// and has to be given up before the record can be declared lost. That
+    /// goes for the report of a member and for a copy that was made since,
+    /// whichever node has it.
     fn compare_disks(&mut self, e: usize, epoch: &EpochView) {
         let Some(decision) = &epoch.decision else {
             return;
@@ -880,17 +976,16 @@ impl World {
                 continue;
             }
             let may_hold = epoch.may_hold(range);
-            for member in &epoch.replicas {
-                let told = epoch.evidence_of(member.node);
-                let n = usize::try_from(member.node.0 - 1).expect("a small number");
-                if told.is_some_and(|told| told.tail.is_some())
-                    && holds(self.epochs[e].durable[n], at)
-                {
-                    assert!(
-                        may_hold.contains(&member.node),
-                        "{member:?} has {at}: {epoch:?}"
-                    );
-                    *self.applied.entry("on a disk").or_default() += 1;
+            for n in 0..NODES {
+                let node = NodeId(n as u64 + 1);
+                let truth = &self.epochs[e];
+                let told = epoch.evidence_of(node);
+                let reported = told.is_some_and(|told| told.tail.is_some());
+                let copied = holds(truth.told[n] & truth.held(n), at);
+                if copied || reported && holds(truth.durable[n], at) {
+                    assert!(may_hold.contains(&node), "{node:?} has {at}: {epoch:?}");
+                    let name = if copied { "copy named" } else { "on a disk" };
+                    *self.applied.entry(name).or_default() += 1;
                 }
             }
         }
@@ -1113,6 +1208,10 @@ fn random_schedules_keep_what_the_stores_hold() {
         "stopped",
         "tick",
         "told late",
+        "copy on record",
+        "copy too late",
+        "copy of an earlier boot",
+        "copy named",
     ];
     for name in names {
         let count = applied.get(name).copied().unwrap_or(0);

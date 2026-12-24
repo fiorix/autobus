@@ -341,10 +341,12 @@ pub(crate) struct EpochState {
     /// arrive after another proof.
     pub final_commit: Option<Offset>,
     pub recovered: Option<Slot>,
-    /// What the receipts of the recovery proved, ascending by holder. It
-    /// stays as it was when locations are withdrawn later.
+    /// What receipts proved once the end was fixed, ascending by holder. A
+    /// node has one entry for each boot that vouched for copies. It stays
+    /// as it was when locations are withdrawn later.
     pub receipts: Vec<Receipt>,
-    /// Ascending by node, then range.
+    /// Ascending by node, then range. Before the epoch is recovered they
+    /// are only the copies that were made since the end was fixed.
     pub locations: Vec<Copies>,
     /// What an operator declared lost, in the order it applied.
     pub forced: Vec<Forced>,
@@ -768,9 +770,12 @@ impl State {
                     "final commit without a stop",
                 )?;
                 ensure(
-                    epoch.phase == Phase::Recovered || epoch.receipts.is_empty(),
-                    "receipts before recovery",
+                    epoch.phase >= Phase::Decided || epoch.receipts.is_empty(),
+                    "receipts before a decision",
                 )?;
+                ensure(epoch.has_sound_receipts(), "receipts out of order")?;
+                // Nothing is retained of an epoch without an end.
+                ensure(epoch.has_sound_locations(), "locations out of order")?;
                 if let Some(decision) = &epoch.decision {
                     ensure(
                         epoch.committed <= decision.end
