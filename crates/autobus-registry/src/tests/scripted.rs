@@ -20,6 +20,8 @@ const N1: NodeId = NodeId(1);
 const N2: NodeId = NodeId(2);
 const N3: NodeId = NodeId(3);
 const N4: NodeId = NodeId(4);
+/// Nobody is cut off.
+const ALL: [NodeId; 4] = [N1, N2, N3, N4];
 
 fn noop() -> Waker {
     Waker::noop().clone()
@@ -181,7 +183,7 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                     // What was asked for before the slot was decided needs
                     // no more than what was there.
                     for barrier in barriers {
-                        assert!(registry.pass_barrier(N1, barrier.request));
+                        assert!(registry.pass_barrier(barrier));
                     }
                     registry.advance(N1, u64::MAX);
                 }
@@ -241,7 +243,7 @@ fn two_coordinators_on_different_slots_make_one_decision() {
 
     // One member goes silent. Only the node of the first coordinator learns
     // that this ended the epoch and that somebody has fenced it since.
-    assert!(registry.suspect(c));
+    assert!(registry.suspect(&ALL, c));
     let fenced = Command::Fenced {
         key: first,
         answers: vec![sealed(&registry.view(), first, a, tail(true, 101, 0))],
@@ -359,6 +361,41 @@ fn a_proposal_lands_when_the_test_says_so() {
 }
 
 #[test]
+fn what_took_too_long_is_unknown_even_if_it_was_decided() {
+    let (mut registry, [mut one, ..]) = running(1);
+    let first = one.submit(vec![tick(&one.view())]);
+    let id = registry.flights()[0].id;
+    registry.land(&[id]);
+    let barrier = one.read_barrier(MonoTime::ZERO);
+    let open = registry.barriers()[0];
+    assert!(registry.pass_barrier(open));
+    assert!(one.poll().is_none(), "it was shown neither");
+
+    assert!(registry.expire(id));
+    assert!(registry.fail_barrier(open));
+    let again = one.submit(vec![tick(&one.view())]);
+    let id = registry.flights()[0].id;
+    registry.land(&[id]);
+    registry.advance(N1, u64::MAX);
+    let events = drain(&mut one);
+    let last = Some(registry.view().applied);
+    assert_eq!(
+        events.iter().map(brief).collect::<Vec<_>>(),
+        [
+            ("unknown", Some(first), None),
+            ("unknown", Some(barrier), None),
+            ("applied", None, last),
+            ("completed", Some(again), last),
+        ]
+    );
+    assert_eq!(
+        outcomes(&events, again),
+        [Err(Rejected::StaleTick { seq: 1 })]
+    );
+    assert!(!registry.expire(id) && !registry.fail_barrier(open));
+}
+
+#[test]
 #[should_panic = "cannot land"]
 fn what_was_refused_never_lands() {
     let (mut registry, [mut one, ..]) = running(1);
@@ -370,23 +407,27 @@ fn what_was_refused_never_lands() {
 
 #[test]
 fn a_barrier_waits_for_the_test_and_for_the_slots_it_proves() {
-    let (mut registry, [mut one, ..]) = running(1);
-    assert!(registry.tick(10));
+    let (mut registry, [mut one, _two, ..]) = running(1);
+    assert!(registry.tick(&ALL, 10));
     let needs = registry.view().applied;
     let [held, passed, failed] = [1, 2, 3].map(|ms| one.read_barrier(MonoTime::from_millis(ms)));
     // What is decided afterwards is not part of the proof.
-    assert!(registry.tick(10));
+    registry.advance(N2, u64::MAX);
+    assert!(registry.tick(&ALL, 10));
     let open = registry.barriers();
+    let [to_hold, to_pass, to_fail] = open[..] else {
+        panic!("{open:?}");
+    };
     assert_eq!(
         open.iter()
             .map(|b| (b.request, b.needs))
             .collect::<Vec<_>>(),
         [(held, needs), (passed, needs), (failed, needs)]
     );
-    assert!(registry.fail_barrier(N1, failed));
-    assert!(!registry.fail_barrier(N1, failed));
-    assert!(registry.pass_barrier(N1, passed));
-    assert!(!registry.pass_barrier(N1, passed));
+    assert!(registry.fail_barrier(to_fail));
+    assert!(!registry.fail_barrier(to_fail));
+    assert!(registry.pass_barrier(to_pass));
+    assert!(!registry.pass_barrier(to_pass));
     assert_eq!(briefs(&mut one), [("unknown", Some(failed), None)]);
     registry.advance(N1, u64::MAX);
     let last = registry.view().applied;
@@ -399,8 +440,76 @@ fn a_barrier_waits_for_the_test_and_for_the_slots_it_proves() {
         ]
     );
     assert_eq!(registry.barriers().len(), 1);
-    registry.pass_barrier(N1, held);
+    registry.pass_barrier(to_hold);
     assert_eq!(briefs(&mut one), [("barrier", Some(held), Some(needs))]);
+}
+
+#[test]
+fn an_answer_to_a_barrier_is_for_the_process_that_asked() {
+    let mut registry = four(1);
+    let mut old = boot(&mut registry, N1);
+    let earlier = old.read_barrier(MonoTime::from_millis(10));
+    let answer = registry.barriers()[0];
+    drop(old);
+
+    // The next process is cut off when it asks, under the same name.
+    let mut new = boot(&mut registry, N1);
+    let request = new.read_barrier(MonoTime::from_millis(50));
+    assert_eq!(request, earlier);
+    let open = registry.barriers();
+    assert_eq!(open.len(), 1);
+    assert_ne!(open[0], answer);
+    assert!(!registry.pass_barrier(answer));
+    assert!(!registry.fail_barrier(answer));
+    assert!(new.poll().is_none(), "nothing was proven to it");
+    assert_eq!(registry.barriers(), open);
+
+    assert!(registry.pass_barrier(open[0]));
+    let events = drain(&mut new);
+    let [RegistryEvent::Barrier { started, .. }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*started, MonoTime::from_millis(50));
+
+    // Nor does it wait any longer once the registry has halted.
+    new.read_barrier(MonoTime::from_millis(60));
+    let answer = registry.barriers()[0];
+    registry.halt(N1, HaltReason::Storage);
+    assert!(!registry.pass_barrier(answer) && !registry.fail_barrier(answer));
+}
+
+#[test]
+fn proposals_fly_in_the_order_they_were_submitted() {
+    let (mut registry, mut clients) = running(1);
+    let mut expected = Vec::new();
+    for (index, delta_ms) in [(2, 1), (0, 2), (1, 3), (0, 4), (3, 5), (2, 6)] {
+        let client = &mut clients[index];
+        let base_seq = client.view().tick_seq;
+        client.submit(vec![Command::Tick { base_seq, delta_ms }]);
+        // What is refused at once is in nobody's way.
+        client.submit(vec![boot_command(&client.view(), ALL[(index + 1) % 4])]);
+        client.read_barrier(MonoTime::ZERO);
+        expected.push((ALL[index], delta_ms));
+    }
+    let ticks = |commands: &[Command]| match commands {
+        [Command::Tick { delta_ms, .. }] => *delta_ms,
+        other => panic!("{other:?}"),
+    };
+    let flights = registry.flights();
+    let flying = flights.iter().map(|f| (f.node, ticks(&f.commands)));
+    assert_eq!(flying.collect::<Vec<_>>(), expected);
+
+    // One that the registry submits itself comes after what is there.
+    clients[3].submit(vec![tick(&clients[3].view())]);
+    let own = registry.propose(N1, Vec::new()).expect("it runs");
+    assert_eq!(registry.flights().last().expect("two more").id, own);
+    let slots = registry.steps().len();
+    registry.settle();
+    let landed = registry.steps()[slots..].iter().flat_map(|s| &s.landed);
+    let landed = landed.map(|landed| landed.node).collect::<Vec<_>>();
+    assert_eq!(landed, [N3, N1, N2, N1, N4, N3, N4, N1]);
+    // The first of them was in time.
+    assert_eq!(registry.view().time_ms, 1);
 }
 
 #[test]
@@ -436,15 +545,18 @@ fn a_node_goes_down_by_the_word_of_the_voters_and_comes_back() {
     };
     for node in [N4, N1] {
         let slots = registry.steps().len();
-        assert!(registry.suspect(node));
+        assert!(registry.suspect(&ALL, node));
         let down = view(&registry, node);
         assert!(!down.up && !down.stopped, "{down:?}");
         let epoch = registry.view().shards[0].current.expect("three are left");
         let epoch = registry.view().epoch(epoch).expect("open").clone();
         assert!(epoch.replica(node).is_none() && epoch.sequencer.node != node);
-        assert!(registry.suspect(node), "it is down already");
-        assert!(registry.unsuspect(node));
-        assert!(registry.unsuspect(node), "it is up already");
+        assert!(registry.suspect(&ALL, node), "it is down already");
+        for voter in ALL {
+            registry.advance(voter, u64::MAX);
+        }
+        assert!(registry.unsuspect(&ALL, node));
+        assert!(registry.unsuspect(&ALL, node), "it is up already");
         // Only the other voters spoke, and nothing they said was refused.
         let [.., reports, returns] = registry.steps() else {
             panic!("two slots");
@@ -458,16 +570,20 @@ fn a_node_goes_down_by_the_word_of_the_voters_and_comes_back() {
 
     // One voter alone brings nobody down, and what it said earlier does not
     // keep a node down either.
-    assert!(registry.suspect(N4));
+    assert!(registry.suspect(&ALL, N4));
     let [one, two, three, four] = clients;
     drop((two, three));
     let slots = registry.steps().len();
-    assert!(!registry.suspect(N3));
+    assert!(!registry.suspect(&ALL, N3));
     assert_eq!(registry.steps().len(), slots, "it says nothing at all");
-    assert!(!registry.unsuspect(N4), "two reports stand");
+    assert!(!registry.unsuspect(&ALL, N4), "two reports stand");
     drop((one, four));
     let _two = boot(&mut registry, N2);
-    assert!(registry.unsuspect(N4));
+    let slots = registry.steps().len();
+    assert!(!registry.unsuspect(&ALL, N4));
+    assert_eq!(registry.steps().len(), slots, "nobody decides with it");
+    let _three = boot(&mut registry, N3);
+    assert!(registry.unsuspect(&ALL, N4));
 
     // A node that stopped itself is down for another reason.
     let stopped = registry.view().nodes[&N2].boot.expect("booted");
@@ -479,25 +595,148 @@ fn a_node_goes_down_by_the_word_of_the_voters_and_comes_back() {
     let down = registry.propose(N2, vec![Command::Down { incarnation }]);
     registry.land(&[down.expect("it runs")]);
     assert!(view(&registry, N2).stopped);
-    assert!(!registry.unsuspect(N2));
+    assert!(!registry.unsuspect(&ALL, N2));
+}
+
+#[test]
+fn voters_report_only_the_boot_that_they_were_shown() {
+    // Each of them knows of nothing that came after its own boot.
+    let mut registry = four(1);
+    let _clients = [N1, N2, N3].map(|node| boot(&mut registry, node));
+    let slots = registry.steps().len();
+    assert!(!registry.suspect(&ALL, N3), "nobody was shown it");
+    registry.advance(N1, u64::MAX);
+    assert!(!registry.suspect(&ALL, N3), "one voter was");
+    assert_eq!(registry.steps().len(), slots);
+    registry.advance(N2, u64::MAX);
+    assert!(registry.suspect(&ALL, N3));
+
+    // And a report that it was not shown stands for all it knows.
+    let slots = registry.steps().len();
+    assert!(!registry.unsuspect(&ALL, N3));
+    assert_eq!(registry.steps().len(), slots);
+    registry.advance(N2, u64::MAX);
+    assert!(registry.unsuspect(&ALL, N3));
+    let landed = &registry.steps()[slots].landed;
+    let voters = landed.iter().map(|landed| landed.node);
+    assert_eq!(voters.collect::<Vec<_>>(), [N2]);
+
+    // The other report still stands. A new boot has none against it, and
+    // what a voter knows of the old one does not touch it.
+    registry.advance(N1, u64::MAX);
+    let _three = boot(&mut registry, N3);
+    let slots = registry.steps().len();
+    assert!(!registry.suspect(&ALL, N3));
+    assert!(registry.unsuspect(&ALL, N3));
+    assert_eq!(registry.steps().len(), slots);
+}
+
+#[test]
+fn nothing_is_decided_without_a_majority() {
+    let (mut registry, mut clients) = running(3);
+    let slots = registry.steps().len();
+    // On the side with a single voter, and with a node that has no vote.
+    for side in [&[][..], &[N1], &[N3, N4], &[N2, N2]] {
+        assert!(!registry.tick(side, 10), "{side:?}");
+        assert!(!registry.suspect(side, N1), "{side:?}");
+    }
+    // Two voters are a majority, but not if they report one of themselves.
+    assert!(!registry.suspect(&[N1, N2], N2));
+    assert_eq!(registry.steps().len(), slots);
+    assert!(registry.suspect(&[N1, N2], N3));
+    while registry.settle() {}
+    assert!(!registry.unsuspect(&[N1, N4], N3), "a report cannot land");
+    assert_eq!(registry.steps().len(), slots + 1);
+    assert!(
+        registry.unsuspect(&[N1, N3], N3),
+        "one report is no majority"
+    );
+
+    // A tick is measured from the one before, which somebody has to know.
+    let time_ms = registry.view().time_ms;
+    assert!(registry.tick(&[N1, N2], 10));
+    assert!(!registry.tick(&[N1, N2], 10));
+    registry.advance(N3, u64::MAX);
+    assert!(
+        !registry.tick(&[N1, N2], 10),
+        "the one that knows is cut off"
+    );
+    assert!(registry.tick(&[N1, N3], 10));
+    assert_eq!(registry.view().time_ms, time_ms + 20);
+    // Two of three voters have to run as well.
+    while registry.settle() {}
+    registry.halt(N1, HaltReason::Storage);
+    assert!(registry.tick(&ALL, 10));
+    while registry.settle() {}
+    clients[1].close();
+    assert!(!registry.tick(&ALL, 10));
+}
+
+#[test]
+fn half_of_the_voters_are_no_majority() {
+    let voters = vec![plain_node(); 3];
+    let registry = ScriptedRegistry::new(bootstrap(1, 1), voters, Vec::new());
+    let mut registry = registry.expect("valid");
+    let _clients = ALL.map(|node| boot(&mut registry, node));
+    while registry.settle() {}
+    let slots = registry.steps().len();
+    assert!(!registry.tick(&[N1, N2], 10));
+    assert!(!registry.suspect(&[N1, N2], N4));
+    assert!(!registry.suspect(&[N1, N2, N4], N4), "two reports");
+    assert_eq!(registry.steps().len(), slots);
+    assert!(registry.tick(&[N1, N2, N3], 10));
+    assert!(registry.suspect(&[N1, N2, N3], N4));
+}
+
+#[test]
+fn a_banned_voter_says_nothing_about_anybody() {
+    let (mut registry, _clients) = running(1);
+    let view = registry.view();
+    let epoch = view.shards[0].current().expect("assigned").clone();
+    let banned = epoch.sequencer.node;
+    registry.suspect(&ALL, banned);
+    let command = Command::AbandonEpoch {
+        request_id: [7; 16],
+        by: ADMIN,
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas,
+        waive_order: true,
+        accept_loss: true,
+        reason: "disk destroyed".to_owned(),
+    };
+    let id = registry.propose(N4, vec![command]).expect("it runs");
+    registry.land(&[id]);
+    while registry.settle() {}
+    assert_eq!(registry.view().nodes[&banned].banned, [epoch.sequencer]);
+    let slots = registry.steps().len();
+    let voters = [N1, N2, N3].into_iter().filter(|voter| *voter != banned);
+    let others = voters.collect::<Vec<_>>();
+    // Of the two that are left each is reported by one.
+    assert!(!registry.suspect(&ALL, others[0]));
+    assert!(!registry.unsuspect(&ALL, banned));
+    assert_eq!(registry.steps().len(), slots);
+    assert!(registry.tick(&ALL, 10), "another voter does that");
 }
 
 #[test]
 fn registry_time_stands_still_until_a_tick_lands() {
     let mut registry = four(1);
-    assert!(!registry.tick(10), "nobody runs");
+    assert!(!registry.tick(&ALL, 10), "nobody runs");
     let _four = boot(&mut registry, N4);
     let slots = registry.steps().len();
-    assert!(!registry.tick(10), "only a voter may");
+    assert!(!registry.tick(&ALL, 10), "only a voter may");
     assert_eq!(registry.steps().len(), slots);
+    let _two = boot(&mut registry, N2);
     let mut one = boot(&mut registry, N1);
     one.submit(vec![tick(&one.view())]);
     let withheld = registry.flights()[0].id;
     assert_eq!(registry.view().time_ms, 0);
-    assert!(registry.tick(1_000));
+    assert!(registry.tick(&ALL, 1_000));
     assert_eq!(registry.view().time_ms, 1_000);
+    registry.advance(N2, u64::MAX);
     let longest = registry.view().cluster.settings.max_tick_delta_ms;
-    assert!(registry.tick(longest + 1));
+    assert!(registry.tick(&ALL, longest + 1));
     let now = 1_000 + longest;
     assert_eq!(registry.view().time_ms, now);
     // It names a time that has passed.
@@ -529,7 +768,7 @@ fn settings_change_between_two_epochs() {
     assert!(changed.cluster && !changed.all);
 
     let sequencer = registry.view().epoch(first).expect("open").sequencer.node;
-    assert!(registry.suspect(sequencer));
+    assert!(registry.suspect(&ALL, sequencer));
     let view = registry.view();
     let second = view.shards[0].current.expect("assigned again");
     let of = |key| {
@@ -541,13 +780,14 @@ fn settings_change_between_two_epochs() {
 
 #[test]
 fn a_node_reads_on_after_a_restart_and_its_old_proposals_stay_in_flight() {
-    let (mut registry, [mut one, mut two, ..]) = running(1);
+    let (mut registry, [mut one, mut two, _three, _four]) = running(1);
     let old = one.submit(vec![tick(&one.view())]);
-    registry.tick(10);
+    assert!(registry.tick(&ALL, 10));
     registry.advance(N1, 1);
+    registry.advance(N3, 1);
     let shown = registry.position(N1);
     one.close();
-    registry.tick(10);
+    assert!(registry.tick(&ALL, 10));
     assert_eq!(
         registry.advance(N1, u64::MAX),
         0,
@@ -648,7 +888,7 @@ fn a_node_is_asked_who_answers_for_another() {
 fn wander(seed: u64) -> Vec<String> {
     let mut random = Random(seed);
     let mut registry = four(3);
-    let nodes = [N1, N2, N3, N4];
+    let nodes = ALL;
     let mut clients = nodes.map(|node| boot(&mut registry, node));
     let mut asked = nodes.map(|_| BTreeSet::new());
     let mut known = Vec::new();
@@ -681,17 +921,17 @@ fn wander(seed: u64) -> Vec<String> {
             11 => {
                 for barrier in registry.barriers() {
                     match random.below(3) {
-                        0 => registry.pass_barrier(barrier.node, barrier.request),
-                        1 => registry.fail_barrier(barrier.node, barrier.request),
+                        0 => registry.pass_barrier(barrier),
+                        1 => registry.fail_barrier(barrier),
                         _ => false,
                     };
                 }
             }
             12 => {
-                let _ = registry.suspect(node);
+                let _ = registry.suspect(&ALL[random.below(2) as usize..], node);
             }
             13 => {
-                let _ = registry.unsuspect(node);
+                let _ = registry.unsuspect(&ALL[random.below(2) as usize..], node);
             }
             14 if node != N4 => registry.set_leads(node, random.below(2) == 0),
             14 => {}

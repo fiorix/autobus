@@ -126,7 +126,7 @@ impl Log {
         self.registry.advance(node, u64::MAX);
         for barrier in self.registry.barriers() {
             if barrier.node == node {
-                self.registry.pass_barrier(node, barrier.request);
+                self.registry.pass_barrier(barrier);
             }
         }
     }
@@ -2336,9 +2336,10 @@ fn nothing_is_taken_from_a_boot_that_was_banned_with_its_epoch() {
         accept_loss: true,
         reason: "the rack burned".to_owned(),
     };
+    let all: Vec<NodeId> = cluster.nodes().map(NodeId).collect();
     {
         let mut log = cluster.log.borrow_mut();
-        assert!(log.registry.suspect(NodeId(owner)));
+        assert!(log.registry.suspect(&all, NodeId(owner)));
         log.registry
             .propose(NodeId(outsider), vec![abandon])
             .expect("a process that may propose");
