@@ -910,11 +910,9 @@ impl World {
             let Some((outcome, after)) = self.try_on(&mut copy, epoch.key, command) else {
                 return;
             };
-            // Not what members proved durable: a report that is otherwise
-            // no news can still raise that.
             let record = |epoch: &EpochView| {
                 let members = epoch.evidence.members.clone();
-                (members, epoch.committed_prefix)
+                (members, epoch.committed_prefix, epoch.durable.clone())
             };
             let changes = record(&epoch) != record(&after);
             let (name, expected) = match epoch.would_learn(&answer) {
