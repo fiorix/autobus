@@ -304,14 +304,22 @@ echo "== a node that falls silent is counted down, and up again when it answers"
 # The voters stop hearing it, and when the node timeout has passed the
 # registry has it down, without anybody having said so.
 BOOT=$(row 1 3 9)
-[ -n "$BOOT" ] || fail "node 1 lists no boot for node 3"
+case "$BOOT" in
+    '' | *[!0-9]*) fail "node 1 lists no boot for node 3: '$BOOT'" ;;
+esac
 kill -STOP "$(cat "$DIR/pid3")"
-# Within twice the node timeout, and it is the third that is down.
+# It is the third that is down, within twice the node timeout by the
+# clock, and no sooner than most of one: a heartbeat that is late is no
+# silence.
+since=$(date +%s%N)
 for _ in $(seq 1 100); do
     [ "$(row 1 3 4)" = no ] && break
     sleep 0.1
 done
+took=$((($(date +%s%N) - since) / 1000000))
 expect "$(row 1 3 4)" no "node 3 as the registry has it while it stands still"
+[ "$took" -le 10000 ] || fail "node 3 was counted down only after $took ms"
+[ "$took" -ge 3000 ] || fail "node 3 was counted down after $took ms"
 expect "$(row 1 1 4)$(row 1 2 4)" yesyes "the two that answer, meanwhile"
 # It goes on under the same boot, and is up again once it is heard.
 kill -CONT "$(cat "$DIR/pid3")"

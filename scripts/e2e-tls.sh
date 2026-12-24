@@ -231,11 +231,18 @@ grep -qi "certificate" "$DIR/join.log" \
 join --ca "$DIR/ca.pem" || fail "join of node 2: $(cat "$DIR/join.log")"
 
 echo "== a node that does not trust the CA links with nobody, and says so"
-start 2
+start 2 -v
 says 2 "link to node 1: .*certificate"
 # It listens, and it admits no client: it never got far enough to boot.
 expect "$(curl -s -o /dev/null -w '%{http_code}' "http://$(plain 2)/_autobus/ready" || true)" 503 \
     "readiness of a node that links with nobody"
+BOOT=$("$BIN" --ca "$DIR/ca.pem" --server "$(url 1)" node list 2> /dev/null \
+    | awk -F '\t' 'NR > 1 && $1 == 2 { print $9 }')
+expect "$BOOT" - "the boot of a node that links with nobody, as the cluster has it"
+# Asked to name every link, it named none that it dialed.
+if grep -q "link to node 1 is up" "$DIR/run2.log"; then
+    fail "a node that does not trust the CA made a link: $(grep "is up" "$DIR/run2.log")"
+fi
 stop 2
 
 echo "== with the CA the three link, and serve through any proxy"
