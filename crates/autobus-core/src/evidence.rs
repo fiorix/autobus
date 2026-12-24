@@ -17,9 +17,11 @@ use crate::registry::{
 ///
 /// One clean tail is enough, because it holds every record that all
 /// members accepted; the lowest needs the least repair. Without one,
-/// every member has to report before the longest verified prefix can stand
-/// for the epoch, and what followed it is unknown. With no member at all
-/// everything is lost.
+/// every member has to report, and what they hold is put together: all
+/// copies come from one sequencer, so they agree. The end is the last
+/// record that any of them has. What none of them has before it is lost,
+/// and so is whatever followed it, which nobody knows. With no member at
+/// all everything is lost.
 ///
 /// # Errors
 ///
@@ -41,14 +43,21 @@ pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Ve
     if !missing.is_empty() {
         return Err(missing);
     }
-    let end = reports()
-        .map(|tail| tail.tail)
-        .max()
-        .unwrap_or(Offset::ZERO);
-    let losses = end.next().and_then(LossRange::unknown_tail);
+    let held = union(
+        reports()
+            .flat_map(|tail| {
+                let prefix = OffsetRange::after(Offset::ZERO, tail.tail);
+                prefix.into_iter().chain(tail.beyond.iter().copied())
+            })
+            .collect(),
+    );
+    let end = held.last().map_or(Offset::ZERO, OffsetRange::last);
+    let all: Vec<OffsetRange> = OffsetRange::after(Offset::ZERO, end).into_iter().collect();
+    let holes = without(&all, &held).into_iter().map(LossRange::bounded);
+    let rest = end.next().and_then(LossRange::unknown_tail);
     Ok(ReviewedEnd {
         end,
-        losses: losses.into_iter().collect(),
+        losses: holes.chain(rest).collect(),
     })
 }
 
@@ -410,6 +419,49 @@ mod tests {
             Err(vec![NodeId(1), NodeId(3)])
         );
         assert_eq!(end_of(&[]), Ok(lost_after(0)));
+    }
+
+    #[test]
+    fn what_the_members_hold_is_put_together() {
+        // Four records. Each member lacks some, and reports what it has
+        // beyond the first hole.
+        let holds = |tail: u64, beyond: &[(u64, u64)]| {
+            let mut report = report(false, tail);
+            report.beyond = beyond.iter().map(|(a, b)| range(*a, *b)).collect();
+            report
+        };
+        let end = |reports: [TailReport; 3]| {
+            let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
+            end_of(&numbered.collect::<Vec<_>>()).expect("all have reported")
+        };
+        let without = |lost: &[(u64, u64)], last: u64| {
+            let rest = LossRange::unknown_tail(offset(last + 1)).expect("tail");
+            let holes = lost.iter().map(|(a, b)| LossRange::bounded(range(*a, *b)));
+            ReviewedEnd {
+                end: offset(last),
+                losses: holes.chain([rest]).collect(),
+            }
+        };
+        // Another record is damaged on each disk: nothing is lost.
+        let one_each = [
+            holds(0, &[(2, 4)]),
+            holds(1, &[(3, 4)]),
+            holds(2, &[(4, 4)]),
+        ];
+        assert_eq!(end(one_each), without(&[], 4));
+        // Nobody has the first. The others are kept, and it is a gap.
+        let same = || holds(0, &[(2, 4)]);
+        assert_eq!(end([same(), same(), same()]), without(&[(1, 1)], 4));
+        // Two holes, and copies of different length.
+        let mixed = [holds(1, &[(4, 4)]), holds(0, &[]), holds(1, &[(7, 9)])];
+        assert_eq!(end(mixed), without(&[(2, 3), (5, 6)], 9));
+        // A clean tail is the end whatever the others have beside it.
+        let clean = [report(true, 2), holds(0, &[(2, 4)]), holds(1, &[(3, 4)])];
+        let kept = ReviewedEnd {
+            end: offset(2),
+            losses: Vec::new(),
+        };
+        assert_eq!(end(clean), kept);
     }
 
     #[test]

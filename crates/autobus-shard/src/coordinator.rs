@@ -933,11 +933,15 @@ impl Coordinator {
             .filter(|(_, known)| self.view.cluster.voters.contains(&known.replica))
             .map(|(node, _)| *node)
             .collect();
+        // The sequencer of the current epoch acts for the shard as it is.
+        // The others are there for when it gets nowhere, and a turn of its
+        // own would only make them wait.
+        let acting = shard.current().map(|current| current.sequencer.node);
         let mut ordered = Vec::new();
         for mut group in [successor, nodes(&epoch.replicas), voters] {
             group.sort_by_key(|node| (Reverse(takeover_rank(epoch.key, *node)), *node));
             for node in group {
-                if able(&node) && !ordered.contains(&node) {
+                if Some(node) != acting && able(&node) && !ordered.contains(&node) {
                     ordered.push(node);
                 }
             }
@@ -4282,11 +4286,11 @@ mod tests {
     }
 
     // The place of node 1 among those that may step in for epoch 1 of
-    // `stuck`, counted from one: node 2 comes first as the member of the
-    // epoch after, then nodes 1 and 3 by their rank.
+    // `stuck`, counted from one. Node 2 runs the current epoch and acts
+    // already, so nodes 1 and 3 have their turns by their rank.
     fn my_turn() -> u64 {
         let rank = |node| takeover_rank(key(0, 1), NodeId(node));
-        if rank(1) > rank(3) { 2 } else { 3 }
+        if rank(1) > rank(3) { 1 } else { 2 }
     }
 
     #[test]
@@ -4374,11 +4378,12 @@ mod tests {
     #[test]
     fn a_node_that_is_known_to_be_away_has_no_turn() {
         let step = Settings::default().recovery_takeover_timeout_ms;
-        // With node 2 down, everybody after it moves up by one.
-        let due = 1_000 + (my_turn() - 1) * step;
+        // Node 3 is down. Whatever its rank, node 1 does not wait for it:
+        // the first turn is its own.
+        let due = 1_000 + step;
         let down = |view: &mut RegistryView| {
             let mut nodes = (*view.nodes).clone();
-            nodes.get_mut(&NodeId(2)).expect("node 2").up = false;
+            nodes.get_mut(&NodeId(3)).expect("node 3").up = false;
             view.nodes = Arc::new(nodes);
         };
         let mut out = Vec::new();

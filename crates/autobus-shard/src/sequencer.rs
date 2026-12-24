@@ -18,7 +18,9 @@ use autobus_core::peer::{MAX_CHUNKED, STORE_ENVELOPE};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
-use autobus_core::registry::{Command, DurableReport, EpochView, RegistryView};
+use autobus_core::registry::{
+    Command, CommitReport, DurableReport, EpochView, Phase, RegistryView,
+};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{Commit, Lag, Refusal, Reply, Request, Stop, Store, StoreAnswer};
 use bytes::Bytes;
@@ -34,6 +36,13 @@ const STALLED_RETRY: Duration = Duration::from_millis(500);
 const COMMIT_IDLE: Duration = Duration::from_millis(20);
 /// Retries of one message ID that may wait on the append in flight.
 const MAX_JOINED: usize = 64;
+
+/// How long a closed epoch may take to recover before its sequencer puts on
+/// record what it heard. Most are done long before, and need none of it.
+const TELL_AFTER: Duration = Duration::from_secs(1);
+
+/// How long it waits before it offers the registry the same again.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
 
 /// Identifies one publish to its caller.
 pub type Token = u64;
@@ -215,6 +224,9 @@ pub struct Sequencer {
     // When to send the commit on its own.
     commit_due: Option<MonoTime>,
     reseat_at: Option<MonoTime>,
+    // When the registry is told what this sequencer heard of its closed
+    // epoch.
+    tell_at: Option<MonoTime>,
 }
 
 impl Sequencer {
@@ -265,6 +277,7 @@ impl Sequencer {
             required_slot: epoch.created,
             commit_due: None,
             reseat_at: None,
+            tell_at: None,
         };
         let mut out = Vec::new();
         sequencer.on_view(now, view, &mut out);
@@ -362,6 +375,9 @@ impl Sequencer {
             Some(epoch) if epoch.decision.is_some() => self.freeze(out),
             Some(epoch) if epoch.superseded.is_some() => self.close(),
             Some(_) => {}
+        }
+        if let Some(epoch) = shard.epoch(self.key) {
+            self.put_on_record(now, epoch, out);
         }
         if let Some(gate) = shard.store_gate {
             self.required_slot = self.required_slot.max(gate);
@@ -1054,6 +1070,60 @@ impl Sequencer {
         }
     }
 
+    // Tells the registry what this sequencer heard of its closed epoch and
+    // the record lacks: how far it committed, and how far each member
+    // synced. Nobody else heard all of that. What all members are known to
+    // have synced needs no new copies, and a member that is gone for good
+    // cannot say it again.
+    fn put_on_record(&mut self, now: MonoTime, epoch: &EpochView, out: &mut Vec<Output>) {
+        let open_end = matches!(epoch.phase, Phase::Closing | Phase::Fenced | Phase::Decided);
+        if epoch.superseded.is_none() || !open_end {
+            return;
+        }
+        // Past the end that was fixed nothing means anything any more.
+        let end = epoch
+            .decision
+            .as_ref()
+            .map_or(Offset::MAX, |decision| decision.end);
+        let committed = self.committed.min(end);
+        let commits: Vec<CommitReport> = (committed > epoch.committed_prefix)
+            .then_some(CommitReport {
+                key: self.key,
+                sequencer: self.me,
+                committed,
+            })
+            .into_iter()
+            .collect();
+        let durable: Vec<DurableReport> = self
+            .members
+            .iter()
+            .zip(&self.progress)
+            .enumerate()
+            .filter_map(|(at, (member, progress))| {
+                let through = progress.durable?.min(end);
+                let known = epoch.durable.get(at).copied().unwrap_or(Offset::ZERO);
+                (through > known).then_some(DurableReport {
+                    member: *member,
+                    through,
+                })
+            })
+            .collect();
+        if commits.is_empty() && durable.is_empty() {
+            return;
+        }
+        // Once told it shows in the record soon, or it was turned down,
+        // and then saying it again at once does not help.
+        if now < *self.tell_at.get_or_insert(now + TELL_AFTER) {
+            return;
+        }
+        self.tell_at = Some(now + TELL_AGAIN);
+        out.push(Output::Propose(Command::AdvanceProven {
+            key: self.key,
+            commits,
+            durable,
+        }));
+    }
+
     // Freezes commit for good. Whatever is in flight has an unknown
     // outcome: recovery decides it.
     fn freeze(&mut self, out: &mut Vec<Output>) {
@@ -1128,7 +1198,7 @@ impl Sequencer {
 
 #[cfg(test)]
 mod tests {
-    use autobus_core::registry::{Decision, IdHold, Phase, WriteCap};
+    use autobus_core::registry::{Decision, IdHold, WriteCap};
 
     use super::*;
     use crate::model::{epoch_view, generation, incarnation, key, offset, queue, view};
@@ -1868,6 +1938,82 @@ mod tests {
         out.clear();
         stored(&mut seq, at(3), 1, 1, &mut out);
         assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+    }
+
+    #[test]
+    fn a_closed_sequencer_puts_on_record_what_nobody_else_heard() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        let durable = |node: u64, through| Reply::Durable {
+            member: Member {
+                key: key(0, 1),
+                sequencer: me(),
+                replica: incarnation(node, 4 + node),
+            },
+            through: offset(through),
+        };
+        for token in 1..=2 {
+            seq.publish(at(0), WALL, token, message("orders", None), &mut out);
+            for node in 1..=3 {
+                stored(&mut seq, at(1), node, token, &mut out);
+            }
+        }
+        seq.on_reply(at(2), durable(2, 1), &mut out);
+        seq.on_reply(at(2), durable(3, 2), &mut out);
+        // The epoch is closed, and most are recovered within moments.
+        let state = |applied, edit: fn(&mut EpochView)| {
+            let mut epoch = epoch_view(1, me(), &replicas(3), 8, Phase::Decided);
+            epoch.superseded = Some(Slot(11));
+            edit(&mut epoch);
+            view(applied, vec![epoch])
+        };
+        let told = |out: &[Output]| {
+            out.iter().find_map(|output| match output {
+                Output::Propose(Command::AdvanceProven {
+                    commits, durable, ..
+                }) => {
+                    let commits: Vec<u64> = commits.iter().map(|c| c.committed.get()).collect();
+                    let named = |r: &DurableReport| (r.member.replica.node.0, r.through.get());
+                    Some((commits, durable.iter().map(named).collect::<Vec<_>>()))
+                }
+                _ => None,
+            })
+        };
+        out.clear();
+        seq.on_view(at(10), state(12, |_| {}), &mut out);
+        seq.on_view(at(1_009), state(13, |_| {}), &mut out);
+        assert_eq!(told(&out), None);
+        // This one is not. Nobody else heard how far it was committed, and
+        // which member had synced what.
+        seq.on_view(at(1_010), state(14, |_| {}), &mut out);
+        assert_eq!(told(&out), Some((vec![2], vec![(2, 1), (3, 2)])));
+        // What is on record is not said again, and what is not only after
+        // a while.
+        out.clear();
+        let partly = |epoch: &mut EpochView| {
+            epoch.committed_prefix = offset(2);
+            epoch.durable = vec![offset(2), offset(2), offset(1)];
+        };
+        seq.on_view(at(2_010), state(15, partly), &mut out);
+        assert_eq!(told(&out), None);
+        seq.on_view(at(6_010), state(16, partly), &mut out);
+        assert_eq!(told(&out), Some((vec![], vec![(3, 2)])));
+        // Nothing past an end that was fixed below it.
+        out.clear();
+        let ended = |epoch: &mut EpochView| {
+            epoch.decision = Some(Decision {
+                decided_at: Slot(12),
+                version: 0,
+                end: offset(1),
+                losses: Vec::new(),
+                sources: Vec::new(),
+                retained_bytes: 0,
+            });
+            epoch.committed_prefix = offset(1);
+            epoch.durable = vec![offset(1); 3];
+        };
+        seq.on_view(at(20_000), state(17, ended), &mut out);
+        assert_eq!(told(&out), None);
     }
 
     #[test]
