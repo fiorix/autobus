@@ -386,10 +386,11 @@ impl PeerHandle {
         self.state.last_handshake_error_in(node, class, dialed)
     }
 
-    /// The links with other nodes that are up now: registered, and announced
-    /// with [`PeerEvent::Up`]. Each is named by the other node, its class, and
-    /// whether this node dialed it. Read under one lock, so the answer is one
-    /// moment's: no link in it had gone when another came.
+    /// The links with other nodes that are up now: current (not replaced),
+    /// announced with [`PeerEvent::Up`], and not ordered closed. Each is named
+    /// by the other node, its class, and whether this node dialed it. Read
+    /// under one lock, so the answer is one moment's: no link in it had gone
+    /// when another came.
     pub fn links_up(&self) -> Vec<(NodeId, LinkClass, bool)> {
         self.state.links_up()
     }
@@ -767,5 +768,134 @@ mod tests {
 
         handle.state.unregister_link(join_origin);
         assert!(handle.links_up().is_empty());
+    }
+
+    #[test]
+    fn links_up_excludes_closing_and_replaced_registrations() {
+        let handle = test_handle();
+        let local = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        let generation = GenerationId([0x22; 16]);
+        let dialed_url = peer_endpoint_url("ws://127.0.0.1:2").expect("url");
+
+        let register_announced = |boot: Slot, class: LinkClass, dialed: bool| {
+            let origin = Origin {
+                peer: PeerId {
+                    node: NodeId(2),
+                    boot: Some(boot),
+                },
+                class,
+                dialed,
+                link: handle.state.next_link_id(),
+            };
+            let (max_bytes, max_msgs) = handle.state.limits.queue_bounds(class);
+            let outbound = LinkOutbound::for_test(class, max_bytes, max_msgs);
+            let (close_tx, close_rx) = watch::channel(None);
+            let admission = LinkAdmission {
+                local,
+                generation: Some(generation),
+                dialed_url: dialed.then(|| dialed_url.clone()),
+                catch_up_view: None,
+                from_join: false,
+            };
+            handle
+                .state
+                .register_link(origin, outbound, close_tx, &admission)
+                .expect("register link");
+            handle.state.mark_link_announced(origin.link);
+            (origin, close_rx)
+        };
+
+        // 1. Five links with node 2 at boot 5 are registered and announced
+        //    (incoming bulk is missing). Keep all close_rx receivers alive so
+        //    none of these registrations have unregistered yet.
+        let five = [
+            (LinkClass::Control, true),
+            (LinkClass::Control, false),
+            (LinkClass::Data, true),
+            (LinkClass::Data, false),
+            (LinkClass::Bulk, true),
+        ];
+        let _old_links: Vec<_> = five
+            .into_iter()
+            .map(|(class, dialed)| register_announced(Slot(5), class, dialed))
+            .collect();
+        let up = handle.links_up();
+        assert_eq!(up.len(), 5);
+        for (class, dialed) in five {
+            assert!(up.contains(&(NodeId(2), class, dialed)));
+        }
+
+        // 2. Apply boot 11 for node 2: all five old links are ordered closed,
+        //    so links_up immediately drops all five before any task unregisters.
+        let (old_view, _) = handle.state.snapshot();
+        let mut new_nodes = (*old_view.nodes).clone();
+        new_nodes.get_mut(&NodeId(2)).expect("node 2").boot = Some(Slot(11));
+        let view_boot11 = Arc::new(RegistryView {
+            applied: Slot(11),
+            nodes: Arc::new(new_nodes),
+            ..(*old_view).clone()
+        });
+        handle.update(view_boot11, local);
+        assert!(handle.links_up().is_empty());
+
+        // 3. Incoming bulk at boot 11 is registered and announced while all
+        //    five old boot-5 registrations remain in by_link_id: links_up
+        //    returns only the one new link.
+        let (_new_in_bulk, _new_in_bulk_rx) = register_announced(Slot(11), LinkClass::Bulk, false);
+        assert_eq!(handle.links_up(), vec![(NodeId(2), LinkClass::Bulk, false)]);
+
+        // 4. Outgoing control at boot 11 is registered, announced, and then
+        //    replaced by a newer outgoing control registration without
+        //    unregistering the old one.
+        let (_old_out_ctrl, _old_out_ctrl_rx) =
+            register_announced(Slot(11), LinkClass::Control, true);
+        let up = handle.links_up();
+        assert_eq!(up.len(), 2);
+        assert!(up.contains(&(NodeId(2), LinkClass::Bulk, false)));
+        assert!(up.contains(&(NodeId(2), LinkClass::Control, true)));
+
+        let new_out_origin = Origin {
+            peer: PeerId {
+                node: NodeId(2),
+                boot: Some(Slot(11)),
+            },
+            class: LinkClass::Control,
+            dialed: true,
+            link: handle.state.next_link_id(),
+        };
+        let (max_bytes, max_msgs) = handle.state.limits.queue_bounds(LinkClass::Control);
+        let new_outbound = LinkOutbound::for_test(LinkClass::Control, max_bytes, max_msgs);
+        let (new_close_tx, _new_close_rx) = watch::channel(None);
+        let new_admission = LinkAdmission {
+            local,
+            generation: Some(generation),
+            dialed_url: Some(dialed_url),
+            catch_up_view: None,
+            from_join: false,
+        };
+        handle
+            .state
+            .register_link(new_out_origin, new_outbound, new_close_tx, &new_admission)
+            .expect("register replacement outgoing control");
+
+        // Replaced outgoing link is gone immediately even before the
+        // replacement is announced.
+        assert_eq!(handle.links_up(), vec![(NodeId(2), LinkClass::Bulk, false)]);
+
+        // Once the replacement is announced, only the replacement counts (no
+        // duplicate entry from the old un-unregistered registration).
+        handle.state.mark_link_announced(new_out_origin.link);
+        let up = handle.links_up();
+        assert_eq!(up.len(), 2);
+        assert!(up.contains(&(NodeId(2), LinkClass::Bulk, false)));
+        assert!(up.contains(&(NodeId(2), LinkClass::Control, true)));
+
+        // Unregistering the replacement leaves the old replaced registration
+        // excluded as well.
+        handle.state.unregister_link(new_out_origin);
+        assert_eq!(handle.links_up(), vec![(NodeId(2), LinkClass::Bulk, false)]);
     }
 }
