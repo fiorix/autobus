@@ -39,7 +39,7 @@ use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Alert, Config, Core, Status};
-use crate::host::{Handle, Host, SystemClock, Wakeup};
+use crate::host::{Handle, Host, Readiness, SystemClock, Wakeup};
 use crate::peers::{self, Wire};
 
 const NODE_FILE: &str = "node.json";
@@ -1245,7 +1245,16 @@ pub async fn run(
         notices: link_notices,
         every_link: options.verbose,
     };
-    let (links, events) = peers::fit(peer.clone(), receivers, inbox, desk, clock, said);
+    let announced = peers::Announced::default();
+    let (links, events) = peers::fit(
+        peer.clone(),
+        receivers,
+        inbox,
+        desk,
+        clock,
+        said,
+        announced.clone(),
+    );
     let host = host.with_links(Box::new(links), events);
     let edge = ServerConfig {
         peer: Some(acceptor),
@@ -1264,19 +1273,15 @@ pub async fn run(
     let watching = tokio::spawn({
         let (handle, ingress) = (handle.clone(), ingress.clone());
         async move {
-            // Which gain of readiness the clients that are connected
-            // were admitted under, if any.
-            let mut admitted: Option<u64> = None;
+            let mut let_go = LetGo::default();
             loop {
-                // No later than the moment the last proof runs out.
-                let left = handle.ready_for().unwrap_or(READY_LOOK);
-                tokio::time::sleep(left.clamp(READY_SOONEST, READY_LOOK)).await;
-                let now = handle.is_ready().then(|| handle.ready_gains());
-                // Lost, or lost and gained again since the last look.
-                if admitted.is_some() && admitted != now {
+                let found = handle.readiness();
+                if let_go.due(found) {
                     ingress.close_all_clients(CLIENT_CLOSE_JITTER);
                 }
-                admitted = now;
+                // No later than the moment the last proof runs out.
+                let left = found.left.unwrap_or(READY_LOOK);
+                tokio::time::sleep(left.clamp(READY_SOONEST, READY_LOOK)).await;
             }
         }
     });
@@ -1288,14 +1293,20 @@ pub async fn run(
     // be lost on the way.
     let mut told = Told::default();
     let mut look = tokio::time::interval(STATE_LOOK);
+    // A look that was missed is not made up for: the next one finds the
+    // same state.
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(shutdown);
     let ended = loop {
         tokio::select! {
+            // An end goes before anything there is to say, and what has
+            // to be said before what is said for convenience.
+            biased;
             () = &mut shutdown => break Ended::Asked,
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
+            _ = look.tick() => told.look(&handle, &peer, &announced, node.node_id, &notify),
             Some(notice) = link_noticed.recv() => notify(notice),
-            _ = look.tick() => told.look(&handle, &peer, node.node_id, &notify),
         }
     };
     let (core, edge) = match ended {
@@ -1412,32 +1423,86 @@ async fn closed_within(wait: Duration, close: impl FnOnce() + Send + 'static) ->
     matches!(tokio::time::timeout(wait, finished).await, Ok(Ok(())))
 }
 
+// Which clients were let go. Clients are admitted under a gain of
+// readiness and have to go when it is lost. Looks are apart, and what
+// happened between two of them is read from the count of gains: every
+// gain but one that holds now is over, whether or not a look fell into
+// it.
+#[derive(Default)]
+struct LetGo {
+    // The latest gain whose clients were let go.
+    through: u64,
+}
+
+impl LetGo {
+    // Whether clients may be connected that were admitted under a gain
+    // that is over. All clients are closed at once, so those of a gain
+    // that began since the last look go with them, and dial again.
+    fn due(&mut self, found: Readiness) -> bool {
+        let over = match found.left {
+            Some(_) => found.gains.saturating_sub(1),
+            None => found.gains,
+        };
+        let due = over > self.through;
+        self.through = self.through.max(over);
+        due
+    }
+}
+
+// What was last said of whether the node admits clients.
+#[derive(Default)]
+struct ReadyLog {
+    // Whether the last word was that it does.
+    ready: bool,
+    // The gains that are accounted for in what was said.
+    gains: u64,
+}
+
+impl ReadyLog {
+    // What there is to say, in order: `true` for ready. A gain that
+    // nobody saw is said with its end, so that the log has every time
+    // clients were admitted, however short.
+    fn changes(&mut self, found: Readiness) -> Vec<bool> {
+        let mut say = Vec::new();
+        if found.gains > self.gains {
+            if self.ready {
+                say.push(false);
+            }
+            say.push(true);
+            self.ready = true;
+            self.gains = found.gains;
+        }
+        if self.ready && found.left.is_none() {
+            say.push(false);
+            self.ready = false;
+        }
+        say
+    }
+}
+
 // What whoever started the node was last told of its state.
 #[derive(Default)]
 struct Told {
-    // Whether the node admitted clients, and under which gain of
-    // readiness.
-    ready: Option<u64>,
+    ready: ReadyLog,
     links: peers::LinkLog,
 }
 
 impl Told {
-    fn look(&mut self, handle: &Handle, peer: &PeerHandle, me: u64, notify: &impl Fn(Notice)) {
+    fn look(
+        &mut self,
+        handle: &Handle,
+        peer: &PeerHandle,
+        announced: &peers::Announced,
+        me: u64,
+        notify: &impl Fn(Notice),
+    ) {
         self.alerts(handle, notify);
-        let ready = handle.is_ready().then(|| handle.ready_gains());
-        if ready != self.ready {
-            // Lost, also when it was gained again before this look.
-            if self.ready.is_some() {
-                notify(Notice::Ready(false));
-            }
-            if ready.is_some() {
-                notify(Notice::Ready(true));
-            }
-            self.ready = ready;
+        for ready in self.ready.changes(handle.readiness()) {
+            notify(Notice::Ready(ready));
         }
         if let Some(view) = handle.view() {
-            let failing = peers::failing(peer, &view, NodeId(me));
-            for notice in self.links.changes(&failing) {
+            let links = peers::links(peer, announced, &view, NodeId(me));
+            for notice in self.links.changes(&links) {
                 notify(notice);
             }
         }
@@ -1469,11 +1534,13 @@ pub enum Notice {
         node: NodeId,
         /// The classes of link that fail in this way.
         classes: Vec<LinkClass>,
+        /// Whether they are the links this node dials, or the ones the
+        /// other node dials.
+        dialed: bool,
         /// What the last attempt ran into.
         reason: String,
     },
-    /// No link with a node of which `LinkFailed` was said is failing
-    /// any more.
+    /// Every link with a node of which `LinkFailed` was said is up.
     LinkUp(NodeId),
     /// A link came up or went down. Said only when asked for: a
     /// cluster that forms or a node that restarts makes many of them.
@@ -1536,6 +1603,61 @@ mod tests {
     use autobus_core::registry::{ClusterView, VoterChange};
 
     use super::*;
+
+    fn ready(gains: u64) -> Readiness {
+        Readiness {
+            left: Some(Duration::from_secs(1)),
+            gains,
+        }
+    }
+
+    fn unready(gains: u64) -> Readiness {
+        Readiness { left: None, gains }
+    }
+
+    #[test]
+    fn clients_of_a_gain_that_nobody_saw_are_let_go() {
+        // A node that never admitted anybody has nobody to let go.
+        let mut let_go = LetGo::default();
+        assert!(!let_go.due(unready(0)));
+        // It is ready at one look and the next: its clients stay.
+        assert!(!let_go.due(ready(1)));
+        assert!(!let_go.due(ready(1)));
+        // It is not at the next: they go, once.
+        assert!(let_go.due(unready(1)));
+        assert!(!let_go.due(unready(1)));
+        // Between two looks that find it not ready it was ready for a
+        // moment, and a client came in that sends nothing: it goes too.
+        assert!(let_go.due(unready(2)));
+        assert!(!let_go.due(unready(2)));
+        // Ready again, with nothing lost since: nobody goes.
+        assert!(!let_go.due(ready(3)));
+        // Lost and gained again between two looks that find it ready:
+        // the clients of the gain that is over go.
+        assert!(let_go.due(ready(4)));
+        assert!(!let_go.due(ready(4)));
+        // Two gains came and went unseen, and a third holds.
+        assert!(let_go.due(ready(7)));
+        assert!(!let_go.due(ready(7)));
+        assert!(let_go.due(unready(7)));
+    }
+
+    #[test]
+    fn the_log_has_every_time_clients_were_admitted() {
+        let mut log = ReadyLog::default();
+        assert!(log.changes(unready(0)).is_empty());
+        assert_eq!(log.changes(ready(1)), [true]);
+        assert!(log.changes(ready(1)).is_empty());
+        assert_eq!(log.changes(unready(1)), [false]);
+        assert!(log.changes(unready(1)).is_empty());
+        // A gain that came and went between two looks.
+        assert_eq!(log.changes(unready(2)), [true, false]);
+        assert_eq!(log.changes(ready(3)), [true]);
+        // A loss that came and went between two looks.
+        assert_eq!(log.changes(ready(4)), [false, true]);
+        // Lost, gained and lost again.
+        assert_eq!(log.changes(unready(5)), [false, true, false]);
+    }
 
     // A cluster whose nodes 1 to 3 are up, with `voters`, and a change
     // of them if one is recorded.

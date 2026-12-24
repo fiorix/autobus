@@ -2595,7 +2595,7 @@ mod hosts {
                 let _ = host.run().await;
             });
             ready(&handle).await;
-            assert!(handle.ready_gains() >= 1);
+            assert_eq!(handle.readiness().gains, 1);
             // The loop stops where it stands: nothing writes the node's
             // state for the edge any more.
             running.abort();
@@ -2608,6 +2608,10 @@ mod hosts {
             tokio::time::sleep(left + Duration::from_millis(20)).await;
             assert!(!handle.is_ready());
             assert_eq!(handle.ready_for(), None);
+            // Nothing was gained meanwhile: whoever lets clients go
+            // reads that the one gain there was is over.
+            let found = handle.readiness();
+            assert_eq!((found.left, found.gains), (None, 1));
         });
         done.await;
     }

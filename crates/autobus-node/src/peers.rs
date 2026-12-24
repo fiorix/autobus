@@ -10,7 +10,7 @@
 //! the newcomer and so runs beside the loop, never in it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use autobus_core::id::{ClusterId, NodeId, NodeKey};
@@ -275,12 +275,13 @@ fn differs(known: &autobus_core::registry::NodeView, request: &JoinRequest) -> O
     })
 }
 
-// Says every link that comes up or goes down, where that was asked for.
-// These lines are a convenience and may be dropped when nobody reads
-// them fast enough. What matters of the links is said from their state,
-// by [`LinkLog`].
+// Keeps which links are up, and says every one that comes up or goes
+// down where that was asked for. Those lines are a convenience and may
+// be dropped when nobody reads them fast enough. What matters of the
+// links is said from their state, by [`LinkLog`].
 struct Voice {
     said: Said,
+    announced: Announced,
 }
 
 /// Where the node says what happens to its links, and how much of it.
@@ -292,6 +293,7 @@ pub(crate) struct Said {
 
 impl Voice {
     fn link(&self, origin: Origin, up: bool) {
+        self.announced.note(origin, up);
         if self.said.every_link {
             let _ = self.said.notices.try_send(Notice::Link {
                 node: origin.peer.node,
@@ -303,61 +305,121 @@ impl Voice {
     }
 }
 
-/// What was last said of the links to each node. The transport keeps
-/// dialing a node that does not answer, and what it last ran into is
-/// read from it again and again: only a change is said, so nothing is
-/// lost when nobody listens for a while, and nothing is said twice.
+/// The links that are up, as the transport announced them. It announces
+/// each link when it comes up and when it goes down and drops neither,
+/// so this is what the node's loop was told of them, or is about to be.
+#[derive(Clone, Default)]
+pub(crate) struct Announced(Arc<Mutex<BTreeSet<(Link, u64)>>>);
+
+impl Announced {
+    fn note(&self, origin: Origin, up: bool) {
+        let link = ((origin.peer.node, origin.class, origin.dialed), origin.link);
+        let mut links = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if up {
+            links.insert(link);
+        } else {
+            links.remove(&link);
+        }
+    }
+
+    // Whether a link of `class` with `node` is up in one direction. Each
+    // is kept under the transport's own name for it: when one takes the
+    // place of another, the end of the old one does not take the new one
+    // away.
+    fn up(&self, node: NodeId, class: LinkClass, dialed: bool) -> bool {
+        let links = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let link = (node, class, dialed);
+        links
+            .range((link, u64::MIN)..=(link, u64::MAX))
+            .next()
+            .is_some()
+    }
+}
+
+/// One link with another node: the node, the class, and whether this
+/// node dials it.
+pub(crate) type Link = (NodeId, LinkClass, bool);
+
+/// How a link with another node stands.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LinkState {
+    /// It is up.
+    Up,
+    /// It is not, and the last handshake for it ran into this.
+    Failing(HandshakeError),
+    /// It is not, and nothing has failed: it is being made, or it has
+    /// just gone.
+    Between,
+}
+
+/// What was last said of the links with each node. The transport keeps
+/// dialing a node that does not answer, and how its links stand is read
+/// from it again and again: only a change is said, so nothing is lost
+/// when nobody listens for a while, and nothing is said twice.
 #[derive(Default)]
 pub(crate) struct LinkLog {
-    // The kind of failure last said, for each link that is failing.
-    said: BTreeMap<(NodeId, LinkClass), String>,
+    // The kind of failure last said, for each link of which one was said
+    // and that has not been seen up since.
+    said: BTreeMap<Link, String>,
+    // The nodes of which a failure was said and that have not been called
+    // linked since.
+    owed: BTreeSet<NodeId>,
 }
 
 impl LinkLog {
-    /// Takes the links that are failing now, with what each last ran
-    /// into, and returns what is new: a failure of a kind not yet said
-    /// of that link, and a node all of whose links are well again.
-    pub(crate) fn changes(
-        &mut self,
-        failing: &BTreeMap<(NodeId, LinkClass), HandshakeError>,
-    ) -> Vec<Notice> {
-        // The classes of one node that newly fail in the same way are
-        // said in one line.
-        let mut fresh: BTreeMap<(NodeId, String), (Vec<LinkClass>, String)> = BTreeMap::new();
-        for ((node, class), error) in failing {
-            let kind = kind_of(error);
-            if self.said.get(&(*node, *class)) == Some(&kind) {
-                continue;
+    /// Takes how every link with every other node stands and returns what
+    /// is new: a failure of a kind not yet said of that link, and a node
+    /// of which a failure was said and every link with which is up.
+    ///
+    /// That nothing fails any more does not make a link: the transport
+    /// forgets a failure as soon as a handshake succeeds, and the link
+    /// may be gone again before anybody used it. A node that is no
+    /// longer among `links` has left the cluster, and is forgotten
+    /// without a word.
+    pub(crate) fn changes(&mut self, links: &BTreeMap<Link, LinkState>) -> Vec<Notice> {
+        // The classes of one node that newly fail in one direction and
+        // with the same words are said in one line.
+        let mut fresh: BTreeMap<(NodeId, bool, String), Vec<LinkClass>> = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let mut short = BTreeSet::new();
+        for (link, state) in links {
+            let (node, class, dialed) = *link;
+            known.insert(node);
+            match state {
+                LinkState::Up => {
+                    self.said.remove(link);
+                    continue;
+                }
+                LinkState::Failing(error) => {
+                    let kind = kind_of(error);
+                    if self.said.get(link) != Some(&kind) {
+                        self.said.insert(*link, kind);
+                        self.owed.insert(node);
+                        fresh
+                            .entry((node, dialed, error.to_string()))
+                            .or_default()
+                            .push(class);
+                    }
+                }
+                LinkState::Between => {}
             }
-            self.said.insert((*node, *class), kind.clone());
-            let (classes, _) = fresh
-                .entry((*node, kind))
-                .or_insert_with(|| (Vec::new(), error.to_string()));
-            classes.push(*class);
+            short.insert(node);
         }
+        self.said.retain(|link, _| known.contains(&link.0));
+        self.owed.retain(|node| known.contains(node));
         let mut notices: Vec<Notice> = fresh
             .into_iter()
-            .map(|((node, _), (classes, reason))| Notice::LinkFailed {
+            .map(|((node, dialed, reason), classes)| Notice::LinkFailed {
                 node,
                 classes,
+                dialed,
                 reason,
             })
             .collect();
-        let over: Vec<(NodeId, LinkClass)> = self
-            .said
-            .keys()
-            .filter(|link| !failing.contains_key(link))
-            .copied()
-            .collect();
-        let mut back = BTreeSet::new();
-        for link in over {
-            self.said.remove(&link);
-            back.insert(link.0);
-        }
+        let back: Vec<NodeId> = self.owed.difference(&short).copied().collect();
         for node in back {
-            if !self.said.keys().any(|(other, _)| *other == node) {
-                notices.push(Notice::LinkUp(node));
-            }
+            self.owed.remove(&node);
+            notices.push(Notice::LinkUp(node));
         }
         notices
     }
@@ -373,31 +435,40 @@ fn kind_of(error: &HandshakeError) -> String {
     }
 }
 
-/// The links to the other nodes of `view` that are failing now, with
-/// what each last ran into.
-pub(crate) fn failing(
+/// How every link with every other node of `view` stands now.
+pub(crate) fn links(
     peer: &PeerHandle,
+    announced: &Announced,
     view: &RegistryView,
     me: NodeId,
-) -> BTreeMap<(NodeId, LinkClass), HandshakeError> {
-    let mut failing = BTreeMap::new();
+) -> BTreeMap<Link, LinkState> {
+    let mut links = BTreeMap::new();
     for (node, known) in view.nodes.iter() {
         if *node == me || matches!(known.state, NodeState::Removed) {
             continue;
         }
         for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
-            if let Some(error) = peer.last_handshake_error(*node, class) {
-                failing.insert((*node, class), error);
+            for dialed in [true, false] {
+                let state = if announced.up(*node, class, dialed) {
+                    LinkState::Up
+                } else {
+                    match peer.last_handshake_error_in(*node, class, dialed) {
+                        Some(error) => LinkState::Failing(error),
+                        None => LinkState::Between,
+                    }
+                };
+                links.insert((*node, class, dialed), state);
             }
         }
     }
-    failing
+    links
 }
 
 /// Fits the transport to the node: the links for the host loop, and the
-/// queues its events arrive on. Requests to join go to `desk`, and what
-/// happens to a link is said as `said` has it. Must be called inside the
-/// runtime that runs the loop.
+/// queues its events arrive on. Requests to join go to `desk`, what
+/// happens to a link is said as `said` has it, and the links that are up
+/// are kept in `announced`. Must be called inside the runtime that runs
+/// the loop.
 pub(crate) fn fit(
     peer: PeerHandle,
     receivers: PeerReceivers,
@@ -405,6 +476,7 @@ pub(crate) fn fit(
     desk: Desk,
     clock: SystemClock,
     said: Said,
+    announced: Announced,
 ) -> (NodeLinks, LinkEvents) {
     let (control, control_events) = mpsc::channel(EVENTS);
     let (data, data_events) = mpsc::channel(EVENTS);
@@ -414,7 +486,7 @@ pub(crate) fn fit(
         inbox,
         answers: control.clone(),
     };
-    let voice = Arc::new(Voice { said });
+    let voice = Arc::new(Voice { said, announced });
     for (from, to) in [
         (receivers.control, control),
         (receivers.data, data),
@@ -492,65 +564,185 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use LinkClass::{Bulk, Control, Data};
 
     fn refused() -> HandshakeError {
         HandshakeError::Transport("connection refused".to_owned())
     }
 
+    // Every link with each of `nodes`, up.
+    fn all_up(nodes: &[u64]) -> BTreeMap<Link, LinkState> {
+        let mut links = BTreeMap::new();
+        for node in nodes {
+            for class in [Control, Data, Bulk] {
+                for dialed in [true, false] {
+                    links.insert((NodeId(*node), class, dialed), LinkState::Up);
+                }
+            }
+        }
+        links
+    }
+
+    // Node 3 is gone: nothing comes from it, and every dial is refused.
+    fn third_gone() -> BTreeMap<Link, LinkState> {
+        let mut links = all_up(&[2, 3]);
+        for class in [Control, Data, Bulk] {
+            links.insert((NodeId(3), class, true), LinkState::Failing(refused()));
+            links.insert((NodeId(3), class, false), LinkState::Between);
+        }
+        links
+    }
+
     #[test]
     fn a_node_that_cannot_be_reached_is_named_once_until_something_changes() {
-        use LinkClass::{Bulk, Control, Data};
         let mut log = LinkLog::default();
-        let mut failing = BTreeMap::new();
-        // All three classes are refused by node 3: one line.
-        for class in [Control, Data, Bulk] {
-            failing.insert((NodeId(3), class), refused());
-        }
+        // Links that are up, or that are being made, are nothing to say.
+        let mut links = all_up(&[2, 3]);
+        links.insert((NodeId(2), Data, false), LinkState::Between);
+        assert!(log.changes(&links).is_empty());
+        // All three dials to node 3 are refused: one line.
+        let mut links = third_gone();
         let expected = Notice::LinkFailed {
             node: NodeId(3),
             classes: vec![Control, Data, Bulk],
+            dialed: true,
             reason: refused().to_string(),
         };
-        assert_eq!(log.changes(&failing), [expected]);
+        assert_eq!(log.changes(&links), [expected]);
         // The transport dials again and again and runs into the same,
         // or into another detail of the same kind: nothing is said.
-        assert!(log.changes(&failing).is_empty());
+        assert!(log.changes(&links).is_empty());
         let reset = HandshakeError::Transport("connection reset".to_owned());
-        failing.insert((NodeId(3), Control), reset);
-        assert!(log.changes(&failing).is_empty());
-        // Another node is another matter, and so is another kind.
-        failing.insert((NodeId(2), Control), refused());
-        failing.insert((NodeId(3), Data), HandshakeError::Timeout);
-        let said = log.changes(&failing);
-        assert_eq!(said.len(), 2, "{said:?}");
-        // The node is linked again when no class is failing any more,
-        // and that is said once.
-        failing.remove(&(NodeId(3), Control));
-        failing.remove(&(NodeId(3), Data));
-        assert!(log.changes(&failing).is_empty());
-        failing.remove(&(NodeId(3), Bulk));
-        assert_eq!(log.changes(&failing), [Notice::LinkUp(NodeId(3))]);
-        assert!(log.changes(&failing).is_empty());
+        links.insert((NodeId(3), Control, true), LinkState::Failing(reset));
+        assert!(log.changes(&links).is_empty());
+        // Another kind is news, and so is the other direction.
+        links.insert(
+            (NodeId(3), Data, true),
+            LinkState::Failing(HandshakeError::Timeout),
+        );
+        links.insert((NodeId(3), Bulk, false), LinkState::Failing(refused()));
+        let said = log.changes(&links);
+        let timeout = Notice::LinkFailed {
+            node: NodeId(3),
+            classes: vec![Data],
+            dialed: true,
+            reason: HandshakeError::Timeout.to_string(),
+        };
+        let incoming = Notice::LinkFailed {
+            node: NodeId(3),
+            classes: vec![Bulk],
+            dialed: false,
+            reason: refused().to_string(),
+        };
+        assert_eq!(said, [incoming, timeout]);
+        assert!(log.changes(&links).is_empty());
+    }
+
+    #[test]
+    fn failures_in_other_words_are_not_said_as_one() {
+        // A dial that is refused and one that is reset are one kind,
+        // which keeps the log quiet while a node is away. When both are
+        // news, each is said with its own words.
+        let mut log = LinkLog::default();
+        let mut links = all_up(&[2]);
+        let reset = HandshakeError::Transport("connection reset".to_owned());
+        links.insert((NodeId(2), Control, true), LinkState::Failing(refused()));
+        links.insert((NodeId(2), Data, true), LinkState::Failing(reset.clone()));
+        let said = log.changes(&links);
+        let line = |class, error: &HandshakeError| Notice::LinkFailed {
+            node: NodeId(2),
+            classes: vec![class],
+            dialed: true,
+            reason: error.to_string(),
+        };
+        assert_eq!(said, [line(Control, &refused()), line(Data, &reset)]);
+    }
+
+    #[test]
+    fn a_node_is_linked_again_only_when_every_link_with_it_is_up() {
+        let mut log = LinkLog::default();
+        assert_eq!(log.changes(&third_gone()).len(), 1);
+        // A handshake succeeds for each dial, and the transport forgets
+        // what failed. The control link is gone again before this look,
+        // and nothing has come from the node yet: no link fails, and the
+        // node is not linked.
+        let mut links = all_up(&[2, 3]);
+        links.insert((NodeId(3), Control, true), LinkState::Between);
+        for class in [Control, Data, Bulk] {
+            links.insert((NodeId(3), class, false), LinkState::Between);
+        }
+        assert!(log.changes(&links).is_empty());
+        // The next dial is refused like the ones before it: that was
+        // said.
+        links.insert((NodeId(3), Control, true), LinkState::Failing(refused()));
+        assert!(log.changes(&links).is_empty());
+        // All but one are up.
+        let mut links = all_up(&[2, 3]);
+        links.insert((NodeId(3), Bulk, false), LinkState::Between);
+        assert!(log.changes(&links).is_empty());
+        // All are: said once.
+        let links = all_up(&[2, 3]);
+        assert_eq!(log.changes(&links), [Notice::LinkUp(NodeId(3))]);
+        assert!(log.changes(&links).is_empty());
         // What fails after that is said anew.
-        failing.insert((NodeId(3), Control), refused());
-        assert_eq!(log.changes(&failing).len(), 1);
+        assert_eq!(log.changes(&third_gone()).len(), 1);
+    }
+
+    #[test]
+    fn a_node_that_left_the_cluster_is_forgotten_without_a_word() {
+        let mut log = LinkLog::default();
+        assert_eq!(log.changes(&third_gone()).len(), 1);
+        // It is removed: nothing is linked again, and nothing fails.
+        assert!(log.changes(&all_up(&[2])).is_empty());
+        // A node of that number that is seen again starts anew.
+        assert!(log.changes(&all_up(&[2, 3])).is_empty());
+        assert_eq!(log.changes(&third_gone()).len(), 1);
     }
 
     #[test]
     fn what_was_missed_while_nobody_looked_is_said_at_the_next_look() {
         // The log is written from the state of the links, not from what
-        // happened to them: a failure that began and a recovery that
-        // followed between two looks leave nothing to say, and a failure
-        // that is still there is said however late the look comes.
+        // happened to them: a failure that is still there is said however
+        // late the look comes, and one that came and went between two
+        // looks leaves nothing to say.
         let mut log = LinkLog::default();
-        let mut failing = BTreeMap::new();
-        assert!(log.changes(&failing).is_empty());
-        failing.insert((NodeId(2), LinkClass::Control), refused());
-        assert_eq!(log.changes(&failing).len(), 1);
-        failing.clear();
-        failing.insert((NodeId(3), LinkClass::Data), HandshakeError::Timeout);
-        let said = log.changes(&failing);
+        assert!(log.changes(&all_up(&[2, 3])).is_empty());
+        assert_eq!(log.changes(&third_gone()).len(), 1);
+        let mut links = all_up(&[2, 3]);
+        links.insert(
+            (NodeId(2), Data, true),
+            LinkState::Failing(HandshakeError::Timeout),
+        );
+        let said = log.changes(&links);
         assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said.contains(&Notice::LinkUp(NodeId(2))), "{said:?}");
+        assert!(said.contains(&Notice::LinkUp(NodeId(3))), "{said:?}");
+    }
+
+    #[test]
+    fn the_links_that_are_up_are_kept_by_their_own_names() {
+        let announced = Announced::default();
+        let origin = |link, dialed| Origin {
+            peer: PeerId {
+                node: NodeId(2),
+                boot: None,
+            },
+            class: Control,
+            dialed,
+            link,
+        };
+        assert!(!announced.up(NodeId(2), Control, true));
+        announced.note(origin(7, true), true);
+        assert!(announced.up(NodeId(2), Control, true));
+        // Neither the other direction, nor another class or node.
+        assert!(!announced.up(NodeId(2), Control, false));
+        assert!(!announced.up(NodeId(2), Data, true));
+        assert!(!announced.up(NodeId(3), Control, true));
+        // A second link takes the place of the first. The end of the
+        // first does not take the second away.
+        announced.note(origin(9, true), true);
+        announced.note(origin(7, true), false);
+        assert!(announced.up(NodeId(2), Control, true));
+        announced.note(origin(9, true), false);
+        assert!(!announced.up(NodeId(2), Control, true));
     }
 }

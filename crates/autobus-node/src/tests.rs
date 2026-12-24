@@ -431,6 +431,14 @@ struct Machine {
 impl Machine {
     // A new cluster of one node, initialised and not started.
     fn created() -> Self {
+        Self::created_with(Settings {
+            replication: 1,
+            ..Settings::default()
+        })
+    }
+
+    // The same, with the settings the cluster is created with.
+    fn created_with(settings: Settings) -> Self {
         let durable = Rc::new(RefCell::new(Durable::default()));
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
@@ -439,10 +447,7 @@ impl Machine {
             shard_count: SHARDS,
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
-            settings: Settings {
-                replication: 1,
-                ..Settings::default()
-            },
+            settings,
             node_key: NodeKey([1; 32]),
             url: "https://node-1.test".to_owned(),
             zone: None,
@@ -707,6 +712,75 @@ fn a_registry_state_that_differs_from_another_nodes_is_an_alert_and_no_stop() {
     // The node goes on: too few voters are against it.
     assert_eq!(machine.core().status(), Status::Running);
     assert_eq!(machine.publish(2, "orders", None), Ok((1, 2, false)));
+}
+
+#[test]
+fn a_difference_the_registry_had_still_to_say_is_told_after_the_node_is_over() {
+    let mut machine = Machine::init();
+    let digest = |sha256| Digest {
+        generation: GENERATION,
+        through: Slot(7),
+        schema: SCHEMA_VERSION,
+        sha256,
+    };
+    let (own, theirs) = (digest([1; 32]), digest([2; 32]));
+    // The registry halts, and has right behind that a state that
+    // differs. The node is over with the first, and takes nothing
+    // further from the registry.
+    machine.durable.borrow_mut().halt = true;
+    machine.durable.borrow_mut().differs = Some((NodeId(2), own, theirs));
+    machine.poll();
+    assert!(matches!(machine.core().status(), Status::Halted(_)));
+    // The difference is said once and never again: it is told all the
+    // same.
+    let expected = Alert::DigestDiffers {
+        node: NodeId(2),
+        own,
+        theirs,
+    };
+    assert_eq!(machine.core().take_alerts(), [expected]);
+    assert!(machine.core().take_alerts().is_empty());
+}
+
+#[test]
+fn contact_is_proved_at_the_interval_the_cluster_sets() {
+    // A node timeout far below a second. Proofs asked for once a second
+    // would leave most of every second without one.
+    let mut machine = Machine::created_with(Settings {
+        replication: 1,
+        liveness_interval_ms: 100,
+        node_timeout_ms: 300,
+        store_timeout_ms: 200,
+        ..Settings::default()
+    });
+    machine.start();
+    assert!(machine.core().is_ready());
+    let asked = |machine: &Machine| machine.durable.borrow().barriers;
+    // From one proof to the next it is one interval, to the millisecond.
+    let before = asked(&machine);
+    while asked(&machine) == before {
+        machine.pass(1);
+    }
+    let first = asked(&machine);
+    machine.pass(99);
+    assert_eq!(asked(&machine), first);
+    machine.pass(1);
+    assert_eq!(asked(&machine), first + 1);
+    // Answered each time, the node stays ready.
+    for _ in 0..20 {
+        machine.pass(100);
+        assert!(machine.core().is_ready());
+    }
+    // The answers stop. The last proof holds for the node timeout from
+    // when it was asked for, and no longer.
+    machine.durable.borrow_mut().hold_barriers = true;
+    machine.pass(199);
+    assert!(machine.core().is_ready());
+    machine.pass(101);
+    assert!(!machine.core().is_ready());
+    machine.durable.borrow_mut().hold_barriers = false;
+    machine.pass(1);
+    assert!(machine.core().is_ready());
 }
 
 #[test]

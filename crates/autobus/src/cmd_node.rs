@@ -329,6 +329,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::LinkFailed {
             node,
             classes,
+            dialed,
             reason,
         } => {
             let classes: Vec<&str> = classes.into_iter().map(class_of).collect();
@@ -338,7 +339,8 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 }
                 rest => rest.join(""),
             };
-            eprintln!("autobus: no {classes} link to node {node}: {reason}");
+            let way = if dialed { "to" } else { "from" };
+            eprintln!("autobus: no {classes} link {way} node {node}: {reason}");
         }
         Notice::LinkUp(node) => eprintln!("autobus: linked with node {node} again"),
         Notice::Link {
