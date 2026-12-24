@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::task::Waker;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, ReplicaId, Slot};
@@ -52,10 +52,17 @@ pub struct ScriptedRegistry {
     /// What has not landed yet, in the order it was submitted.
     flying: BTreeMap<u64, ProposalId>,
     submitted: u64,
+    /// What the clients asked for, by process and in the order they did.
+    asked: (Sender<Name>, Receiver<Name>),
+    /// How many processes there were.
+    started: u64,
     /// Orders what the voters say about nodes.
     reports: u64,
     probed: Vec<(NodeId, u64, Option<PeerId>)>,
 }
+
+/// A process, counted over all nodes, and a request of its client.
+type Name = (u64, RequestId);
 
 /// The place of a node in the log. It outlives the processes of the node,
 /// because a registry shows after a restart what it showed before.
@@ -77,6 +84,7 @@ impl Default for Seat {
 }
 
 struct Process {
+    number: u64,
     shared: Arc<Shared>,
     inputs: Receiver<Input>,
     next_proposal: Arc<AtomicU64>,
@@ -113,9 +121,12 @@ pub struct Flight {
     pub awaited: bool,
 }
 
-/// A read barrier that has no answer yet.
+/// A read barrier that has no answer yet. An answer to it is one to the
+/// process that asked, and comes too late once that has ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpenBarrier {
+    /// The next process of the node uses the same names again.
+    process: u64,
     /// The node that asked.
     pub node: NodeId,
     /// Its name at that node.
@@ -183,6 +194,8 @@ impl ScriptedRegistry {
             proposals: BTreeMap::new(),
             flying: BTreeMap::new(),
             submitted: 0,
+            asked: channel(),
+            started: 0,
             reports: 0,
             probed: Vec::new(),
         })
@@ -191,6 +204,10 @@ impl ScriptedRegistry {
     /// Starts a process of `node`, which reads on from where the one before
     /// was. That one hears of nothing more. What it submitted stays in
     /// flight.
+    ///
+    /// If the node does not lead, that is the first thing it hears. A real
+    /// registry can take longer to say so, and to have that, let the node
+    /// lead here and take it back later.
     ///
     /// `waker` is woken whenever the client has something new to poll.
     ///
@@ -205,7 +222,10 @@ impl ScriptedRegistry {
         let next_proposal = Arc::new(AtomicU64::new(0));
         let (handle, inputs) =
             Handle::new(node, view, self.max_payload, next_proposal.clone(), waker);
+        let number = self.started;
+        self.started += 1;
         let process = Process {
+            number,
             shared: handle.shared(),
             inputs,
             next_proposal,
@@ -219,7 +239,11 @@ impl ScriptedRegistry {
             process.shared.publish(None, vec![follows]);
         }
         seat.process = Some(process);
-        ScriptedClient(handle)
+        ScriptedClient {
+            handle,
+            process: number,
+            asked: self.asked.0.clone(),
+        }
     }
 
     /// The state at the end of the log.
@@ -260,7 +284,8 @@ impl ScriptedRegistry {
         shown
     }
 
-    /// What was submitted and has not landed, oldest first.
+    /// What was submitted and has not landed, in the order it was submitted,
+    /// whichever node did.
     pub fn flights(&mut self) -> Vec<Flight> {
         self.take_in();
         let flying = self.flying.values();
@@ -345,9 +370,12 @@ impl ScriptedRegistry {
         self.take_in();
         let mut all = Vec::new();
         for (node, seat) in &self.seats {
-            let asked = seat.process.iter().flat_map(|process| &process.barriers);
-            let open = asked.filter(|(_, asked)| !asked.passed);
+            let Some(process) = &seat.process else {
+                continue;
+            };
+            let open = process.barriers.iter().filter(|(_, asked)| !asked.passed);
             all.extend(open.map(|(request, asked)| OpenBarrier {
+                process: process.number,
                 node: *node,
                 request: *request,
                 started: asked.started,
@@ -357,15 +385,16 @@ impl ScriptedRegistry {
         all
     }
 
-    /// Lets a barrier of `node` pass, and returns whether it was open. It
-    /// proves what was decided when it was asked for and nothing beyond, and
-    /// its client is told once it was shown all of that.
-    pub fn pass_barrier(&mut self, node: NodeId, request: RequestId) -> bool {
+    /// Lets `barrier` pass, and returns whether it was open. It proves what
+    /// was decided when it was asked for and nothing beyond, and its client
+    /// is told once it was shown all of that.
+    pub fn pass_barrier(&mut self, barrier: OpenBarrier) -> bool {
         self.take_in();
-        let Some((position, process)) = running(&mut self.seats, node) else {
+        let Some((position, process)) = self.asker(barrier) else {
             return false;
         };
-        let Some(asked) = process.barriers.get_mut(&request).filter(|b| !b.passed) else {
+        let asked = process.barriers.get_mut(&barrier.request);
+        let Some(asked) = asked.filter(|asked| !asked.passed) else {
             return false;
         };
         asked.passed = true;
@@ -375,13 +404,15 @@ impl ScriptedRegistry {
         true
     }
 
-    /// Ends a barrier of `node` without a proof, and returns whether its
-    /// client still waited for it.
-    pub fn fail_barrier(&mut self, node: NodeId, request: RequestId) -> bool {
+    /// Ends `barrier` without a proof, and returns whether its client still
+    /// waited for it. One that passed can still end like this until its
+    /// client was told.
+    pub fn fail_barrier(&mut self, barrier: OpenBarrier) -> bool {
         self.take_in();
-        let Some((_, process)) = running(&mut self.seats, node) else {
+        let Some((_, process)) = self.asker(barrier) else {
             return false;
         };
+        let request = barrier.request;
         let waited = process.barriers.remove(&request).is_some();
         if waited {
             let unknown = RegistryEvent::Unknown { request };
@@ -432,6 +463,11 @@ impl ScriptedRegistry {
     /// Puts `commands` in flight as the process that runs `node`, which does
     /// not know of it, as a registry does on its own account. Returns `None`
     /// if none runs, or if it was not shown its boot or has been replaced.
+    ///
+    /// Nothing asks whether the node can know what it says there. That is
+    /// for a test that wants something in the log which
+    /// [`tick`](Self::tick) or [`suspect`](Self::suspect) would not put
+    /// there.
     pub fn propose(&mut self, node: NodeId, commands: Vec<Command>) -> Option<ProposalId> {
         self.take_in();
         let from = self.speaker(node)?;
@@ -452,15 +488,19 @@ impl ScriptedRegistry {
     }
 
     /// Takes `node` down as voters do that no longer reach it, and returns
-    /// whether it counts as down. Every other voter that runs reports it, all
-    /// in one slot. If those are no majority, nothing lands.
-    pub fn suspect(&mut self, node: NodeId) -> bool {
+    /// whether it counts as down.
+    ///
+    /// `connected` are the nodes that reach each other. The voters among them
+    /// that run report `node`, all in one slot. A voter can only report the
+    /// boot it was shown, so one that has yet to be shown the current boot of
+    /// `node` says nothing. Unless more than half of all voters report it,
+    /// nothing lands.
+    pub fn suspect(&mut self, connected: &[NodeId], node: NodeId) -> bool {
         self.take_in();
-        let mut speakers = self.speakers();
-        speakers.retain(|voter| *voter != node);
+        let witnesses = self.witnesses(connected, node);
         let voters = self.view().cluster.voters.len();
-        if self.is_up(node) && 2 * speakers.len() > voters {
-            self.report(node, speakers, |target, seq| Command::Suspect {
+        if self.is_up(node) && 2 * witnesses.len() > voters {
+            self.report(node, witnesses, |target, seq| Command::Suspect {
                 target,
                 seq,
                 failed: Paths::HEARTBEAT.union(Paths::PROBE),
@@ -469,20 +509,26 @@ impl ScriptedRegistry {
         !self.is_up(node)
     }
 
-    /// Takes back what [`suspect`](Self::suspect) had the voters say about
-    /// `node`, as far as they run, and returns whether the node counts as
-    /// up. One that stopped on its own account stays down.
-    pub fn unsuspect(&mut self, node: NodeId) -> bool {
+    /// Takes back what [`suspect`](Self::suspect) had voters say about
+    /// `node`, and returns whether the node counts as up. One that stopped on
+    /// its own account stays down.
+    ///
+    /// Each voter among the `connected` nodes takes back its own report, once
+    /// it was shown that this stands. Unless more than half of all voters are
+    /// connected and run, nothing lands.
+    pub fn unsuspect(&mut self, connected: &[NodeId], node: NodeId) -> bool {
         self.take_in();
-        let mut speakers = self.speakers();
-        speakers.retain(|voter| {
-            let nodes = self.registry.state().map(|state| &state.nodes);
-            let reports = nodes.and_then(|nodes| Some(&nodes.get(&node)?.reports));
-            let report = reports.and_then(|reports| reports.get(voter));
-            report.is_some_and(|report| report.stands())
+        let now = self.view();
+        let mut witnesses = self.witnesses(connected, node);
+        witnesses.retain(|voter| {
+            let stands = |view: &RegistryView| {
+                let node = view.nodes.get(&node);
+                node.is_some_and(|node| node.suspected_by.contains_key(voter))
+            };
+            stands(self.shown(*voter)) && stands(&now)
         });
-        if !speakers.is_empty() {
-            self.report(node, speakers, |target, seq| Command::Unsuspect {
+        if !witnesses.is_empty() && self.can_decide(connected) {
+            self.report(node, witnesses, |target, seq| Command::Unsuspect {
                 target,
                 seq,
             });
@@ -492,20 +538,24 @@ impl ScriptedRegistry {
 
     /// Advances registry time by `delta_ms`, or by the most that one tick
     /// can carry, in a slot of its own and whoever leads. Returns whether it
-    /// did, which takes a voter that runs and was shown its boot. Ticks that
-    /// the nodes submit are in flight like everything else.
-    pub fn tick(&mut self, delta_ms: u64) -> bool {
+    /// did.
+    ///
+    /// `connected` are the nodes that reach each other. It takes more than
+    /// half of all voters among them, all running, and one that was shown its
+    /// boot and the tick before this one: time is measured from there. Ticks
+    /// that the nodes submit are in flight like everything else.
+    pub fn tick(&mut self, connected: &[NodeId], delta_ms: u64) -> bool {
         self.take_in();
-        let view = self.view();
-        let speaker = self.speakers().first().copied();
-        let tick = Command::Tick {
-            base_seq: view.tick_seq,
-            delta_ms,
+        let base_seq = self.view().tick_seq;
+        let mut speakers = self.speakers(connected).into_iter();
+        let speaker = speakers.find(|voter| self.shown(*voter).tick_seq == base_seq);
+        let Some(speaker) = speaker.filter(|_| self.can_decide(connected)) else {
+            return false;
         };
-        if let Some(id) = speaker.and_then(|node| self.propose(node, vec![tick])) {
-            self.land(&[id]);
-        }
-        self.view().tick_seq > view.tick_seq
+        let tick = Command::Tick { base_seq, delta_ms };
+        let id = self.propose(speaker, vec![tick]);
+        self.land(id.as_slice());
+        self.view().tick_seq > base_seq
     }
 
     /// Changes the settings in a slot of their own, which epochs follow that
@@ -562,10 +612,14 @@ impl ScriptedRegistry {
         std::mem::take(&mut self.probed)
     }
 
-    /// Does what consensus does at its best: everything in flight lands in
-    /// the order it was submitted, each in a slot of its own, every node is
-    /// shown all of it and every barrier passes. Returns whether there was
-    /// anything to do.
+    /// Does what consensus does at its best, with every node connected and
+    /// quick: everything in flight lands in the order it was submitted, each
+    /// in a slot of its own, every node is shown all of it and every barrier
+    /// passes. Returns whether there was anything to do.
+    ///
+    /// It does not ask who is cut off or whether a majority runs. So it
+    /// belongs at the end of a run, after everything has healed. Before that
+    /// it would decide what nobody could and prove what nobody was told.
     pub fn settle(&mut self) -> bool {
         self.take_in();
         let flying = self.flying.values().copied().collect::<Vec<_>>();
@@ -577,7 +631,7 @@ impl ScriptedRegistry {
             busy |= self.advance(node, u64::MAX) > 0;
         }
         for barrier in self.barriers() {
-            busy |= self.pass_barrier(barrier.node, barrier.request);
+            busy |= self.pass_barrier(barrier);
         }
         busy
     }
@@ -587,6 +641,8 @@ impl ScriptedRegistry {
     /// decided when it was asked for.
     fn take_in(&mut self) {
         let needs = self.steps[self.steps.len() - 1].slot;
+        let order = self.asked.1.try_iter().zip(0_u64..);
+        let order = order.collect::<BTreeMap<Name, u64>>();
         let mut submitted = Vec::new();
         for (node, seat) in &mut self.seats {
             let Some(process) = &mut seat.process else {
@@ -604,7 +660,8 @@ impl ScriptedRegistry {
                             process.nonce = Some(proposal.process);
                         }
                         process.open.insert(proposal, id);
-                        submitted.push((*node, payload));
+                        let place = order.get(&(process.number, id)).copied();
+                        submitted.push((place.unwrap_or(u64::MAX), *node, payload));
                     }
                     Ok(Input::Request(Request::Barrier { id, started })) => {
                         let asked = Asked {
@@ -625,7 +682,8 @@ impl ScriptedRegistry {
                 seat.process = None;
             }
         }
-        for (node, payload) in submitted {
+        submitted.sort_by_key(|(place, ..)| *place);
+        for (_, node, payload) in submitted {
             let proposal = decode_proposal(needs, &payload).expect("the handle has encoded it");
             self.submit(node, proposal);
         }
@@ -697,13 +755,57 @@ impl ScriptedRegistry {
         (boot.boot_slot <= seat.position).then_some(boot)
     }
 
-    /// The voters that run and were shown their boot.
-    fn speakers(&self) -> Vec<NodeId> {
-        let voters = self.seats.keys().copied().filter(|voter| {
-            let votes = self.registry.state().is_some_and(|s| s.is_voter(*voter));
-            votes && self.speaker(*voter).is_some()
+    /// The process that waits for `barrier` and the position of its node.
+    fn asker(&mut self, barrier: OpenBarrier) -> Option<(&mut Slot, &mut Process)> {
+        let running = running(&mut self.seats, barrier.node);
+        running.filter(|(_, process)| process.number == barrier.process)
+    }
+
+    /// The state that `node` was shown last.
+    fn shown(&self, node: NodeId) -> &RegistryView {
+        &self.steps[self.position(node).0 as usize].view
+    }
+
+    /// The voters among `connected` that run and were shown their boot. The
+    /// word of a banned one counts for nothing.
+    fn speakers(&self, connected: &[NodeId]) -> Vec<NodeId> {
+        let speaks = |voter: &NodeId| {
+            let state = self.registry.state();
+            let boot = self.speaker(*voter);
+            state.zip(boot).is_some_and(|(state, boot)| {
+                state.is_voter(*voter) && !state.is_banned(boot) && connected.contains(voter)
+            })
+        };
+        self.seats.keys().copied().filter(speaks).collect()
+    }
+
+    /// Those of them that watch the current boot of `node`: they were shown
+    /// it, and it is not banned.
+    fn witnesses(&self, connected: &[NodeId], node: NodeId) -> Vec<NodeId> {
+        let state = self.registry.state();
+        let current = state.and_then(|state| {
+            let boot = state.incarnation(node);
+            boot.filter(|boot| !state.is_banned(*boot))
         });
-        voters.collect()
+        let Some(current) = current.map(|boot| boot.boot_slot) else {
+            return Vec::new();
+        };
+        let watches = |voter: &NodeId| {
+            let known = self.shown(*voter).nodes.get(&node);
+            *voter != node && known.is_some_and(|node| node.boot == Some(current))
+        };
+        let mut speakers = self.speakers(connected);
+        speakers.retain(watches);
+        speakers
+    }
+
+    /// Whether more than half of all voters are among `connected` and run.
+    fn can_decide(&self, connected: &[NodeId]) -> bool {
+        let votes = |node: &NodeId| self.registry.state().is_some_and(|s| s.is_voter(*node));
+        let running = self.seats.iter().filter(|(node, seat)| {
+            seat.process.is_some() && connected.contains(node) && votes(node)
+        });
+        2 * running.count() > self.view().cluster.voters.len()
     }
 
     fn is_up(&self, node: NodeId) -> bool {
@@ -777,30 +879,37 @@ impl Process {
 /// The client of a node that reads a [`ScriptedRegistry`]. Dropping it ends
 /// the process.
 #[derive(Debug)]
-pub struct ScriptedClient(Handle);
+pub struct ScriptedClient {
+    handle: Handle,
+    process: u64,
+    asked: Sender<Name>,
+}
 
 impl RegistryClient for ScriptedClient {
     fn view(&self) -> Arc<RegistryView> {
-        self.0.view()
+        self.handle.view()
     }
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
-        self.0.submit(commands)
+        let request = self.handle.submit(commands);
+        // The registry can be gone before its clients.
+        let _ = self.asked.send((self.process, request));
+        request
     }
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
-        self.0.read_barrier(now)
+        self.handle.read_barrier(now)
     }
 
     fn poll(&mut self) -> Option<RegistryEvent> {
-        self.0.poll()
+        self.handle.poll()
     }
 
     fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
-        self.0.probed(probe, answer);
+        self.handle.probed(probe, answer);
     }
 
     fn close(&mut self) {
-        self.0.stop();
+        self.handle.stop();
     }
 }
