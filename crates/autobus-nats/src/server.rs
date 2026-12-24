@@ -1856,6 +1856,8 @@ fn handle_publish_op<B: Backend>(
                         retryable: false,
                         reason: "wrong_state".to_owned(),
                         required_bytes: None,
+                        end: None,
+                        losses: None,
                     },
                 }
                 .to_json_bytes(),
@@ -1952,6 +1954,8 @@ fn handle_publish_op<B: Backend>(
                                 retryable: false,
                                 reason: "node_is_up".to_owned(),
                                 required_bytes: None,
+                                end: None,
+                                losses: None,
                             },
                         }
                         .to_json_bytes(),
@@ -2039,6 +2043,8 @@ fn handle_publish_op<B: Backend>(
                                     retryable: false,
                                     reason: "incomplete_evidence".to_owned(),
                                     required_bytes: None,
+                                    end: None,
+                                    losses: None,
                                 },
                             }
                             .to_json_bytes()
@@ -2243,6 +2249,8 @@ fn handle_publish_op<B: Backend>(
                         retryable: false,
                         reason: "wrong_state".to_owned(),
                         required_bytes: None,
+                        end: None,
+                        losses: None,
                     },
                 }
                 .to_json_bytes(),
@@ -2259,6 +2267,8 @@ fn handle_publish_op<B: Backend>(
                         retryable: false,
                         reason: "wrong_state".to_owned(),
                         required_bytes: None,
+                        end: None,
+                        losses: None,
                     },
                 }
                 .to_json_bytes(),
@@ -2283,6 +2293,8 @@ fn handle_publish_op<B: Backend>(
                             retryable: false,
                             reason: "wrong_state".to_owned(),
                             required_bytes: None,
+                            end: None,
+                            losses: None,
                         },
                     }
                     .to_json_bytes()
@@ -2760,6 +2772,8 @@ fn force_end_rejected_envelope(rejected: Rejected) -> ErrorEnvelope {
                 retryable: false,
                 reason: "wrong_state".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         },
         other => ErrorEnvelope::from_rejected(other),

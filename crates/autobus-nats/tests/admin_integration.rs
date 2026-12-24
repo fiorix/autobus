@@ -171,7 +171,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                         node: NodeId(1),
                         range: OffsetRange::new(off(1), off(200)).expect("src"),
                     }],
-                    retained_bytes: 16_384,
+                    retained_bytes: Some(16_384),
                 }),
                 stopped: false,
                 recovered: None,
@@ -2227,7 +2227,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                     node: NodeId(1),
                     range: OffsetRange::new(off(1), off(60)).expect("r"),
                 }],
-                retained_bytes: 4_096,
+                retained_bytes: Some(4_096),
             }),
             stopped: false,
             recovered: Some(Slot(30)),
@@ -2527,7 +2527,14 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             if env.error.code == 409
                 && env.error.reason == "review_changed"
                 && !env.error.retryable
-                && env.error.description.contains("80")
+                && env.error.description.contains("end=80")
+                && env.error.description.contains("81:end")
+                && env.error.end == Some(80)
+                && env.error.losses
+                    == Some(vec![LossRangeInfo {
+                        first: 81,
+                        last: None,
+                    }])
     ));
 
     // 5. Fenced apply with exact review and empty reason succeeds, binds `by: caller`,
@@ -2780,6 +2787,150 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             if env.error.code == 504 && env.error.err_code == ERR_CODE_UNKNOWN_OUTCOME
     ));
 
+    // 8. Withdrawn source range (every node UP, may_hold == {}, unknown retained_bytes):
+    //    SHARD.INFO reports unheld_repair_ranges=[5:5] and retained_bytes=None;
+    //    SHARD.LIST marks retained_bytes_lower_bound=true; SHARD.FORCE_END reviews
+    //    and applies range 5:5 with empty gone ([]).
+    {
+        let mut cur = (*backend.registry_view_snapshot().expect("view")).clone();
+        let nm = Arc::make_mut(&mut cur.nodes);
+        for nv in nm.values_mut() {
+            nv.up = true;
+        }
+        let s1 = Arc::make_mut(&mut cur.shards[1]);
+        let s1_k2 = EpochKey {
+            generation: GEN2,
+            shard: ShardId(1),
+            epoch: Epoch::new(2).expect("epoch 2"),
+        };
+        s1.epochs = vec![Arc::new(EpochView {
+            key: s1_k2,
+            sequencer: inc(1, 11),
+            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+            dedup_window_ms: 120_000,
+            created: Slot(30),
+            superseded: Some(Slot(35)),
+            phase: Phase::Decided,
+            last_transition_ms: 15_000,
+            fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+            committed_prefix: Offset::ZERO,
+            durable: vec![off(4), off(4), off(4)],
+            decision: Some(Decision {
+                decided_at: Slot(36),
+                version: 0,
+                end: off(7),
+                losses: Vec::new(),
+                sources: vec![Location {
+                    node: NodeId(1),
+                    range: OffsetRange::new(off(1), off(7)).expect("1:7"),
+                }],
+                retained_bytes: None,
+            }),
+            stopped: true,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence {
+                members: vec![
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(4),
+                            beyond: vec![OffsetRange::new(off(6), off(7)).expect("6:7")],
+                            unavailable: vec![OffsetRange::new(off(5), off(5)).expect("5:5")],
+                            committed: off(4),
+                            retained_bytes: 400,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(4),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(4),
+                            retained_bytes: 400,
+                        }),
+                    },
+                    MemberEvidence {
+                        fence: None,
+                        tail: Some(TailReport {
+                            clean: false,
+                            floor: Offset::ZERO,
+                            tail: off(4),
+                            beyond: Vec::new(),
+                            unavailable: Vec::new(),
+                            committed: off(4),
+                            retained_bytes: 400,
+                        }),
+                    },
+                ],
+                ..EpochEvidence::default()
+            }),
+        })];
+        backend.set_registry_view(Some(Arc::new(cur)));
+    }
+    let s1_info = admin_client.shard_info(ShardId(1)).await.expect("s1 info");
+    assert_eq!(
+        s1_info.epochs[0]
+            .decision
+            .as_ref()
+            .expect("dec")
+            .retained_bytes,
+        None
+    );
+    assert_eq!(
+        s1_info.epochs[0].unheld_repair_ranges,
+        vec![OffsetRangeInfo { first: 5, last: 5 }]
+    );
+    let s_list = admin_client
+        .shard_list(&ShardListRequest::default())
+        .await
+        .expect("shard list");
+    assert!(s_list.shards[1].retained_bytes_lower_bound);
+
+    let unheld_review_req = ShardForceEndRequest {
+        request_id: None,
+        shard: 1,
+        generation: GEN2.to_string(),
+        epoch: 2,
+        expected_state: "decided".into(),
+        decision_version: Some(0),
+        loss_range: Some(OffsetRangeInfo { first: 5, last: 5 }),
+        reviewed: None,
+        gone: Vec::new(),
+        accept_loss: true,
+        reason: String::new(),
+        dry_run: true,
+    };
+    let unheld_review = admin_client
+        .force_end(&unheld_review_req)
+        .await
+        .expect("empty-gone review ok");
+    assert!(unheld_review.gone.is_empty());
+    assert_eq!(
+        unheld_review.losses,
+        vec![LossRangeInfo {
+            first: 5,
+            last: Some(5),
+        }]
+    );
+    let unheld_apply = admin_client
+        .force_end(&ShardForceEndRequest {
+            request_id: Some(encode_lower_hex(&[0x42; 16])),
+            dry_run: false,
+            ..unheld_review_req
+        })
+        .await
+        .expect("empty-gone apply ok");
+    assert_eq!(unheld_apply.decision_version, Some(1));
+    assert!(unheld_apply.gone.is_empty());
+    let s1_after = admin_client.shard_info(ShardId(1)).await.expect("s1 after");
+    assert!(s1_after.epochs[0].unheld_repair_ranges.is_empty());
+
     admin_client.close().await;
     read_client.close().await;
     handle.shutdown();
@@ -2948,7 +3099,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                         range: OffsetRange::new(off(1), off(60)).expect("r"),
                     },
                 ],
-                retained_bytes: 6_000,
+                retained_bytes: Some(6_000),
             }),
             stopped: true,
             recovered: None,
