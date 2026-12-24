@@ -710,6 +710,20 @@ pub enum Command {
         /// The operator's stated reason.
         reason: String,
     },
+    /// Copies of a decided epoch, put on record before it is recovered.
+    /// Until then nobody else would know of them: the node that holds one
+    /// can go down, and its records be declared lost although they are
+    /// there.
+    ///
+    /// They join the locations of the epoch and change nothing else. What
+    /// is on record already, or lies in a declared loss, is accepted and
+    /// adds nothing.
+    Repaired {
+        /// The decided epoch.
+        key: EpochKey,
+        /// What the stores that hold them say.
+        receipts: Vec<RepairReceipt>,
+    },
 }
 
 impl Command {
@@ -774,6 +788,7 @@ codec_enum!(Command {
         accept_loss,
         reason
     },
+    18 => Repaired { key, receipts },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -927,6 +942,8 @@ pub enum Applied {
         /// The incarnations that are banned for good.
         banned: Vec<Incarnation>,
     },
+    /// The copies are on record.
+    Repaired,
 }
 
 codec_enum!(Applied {
@@ -948,6 +965,7 @@ codec_enum!(Applied {
     15 => Unsuspect { up },
     16 => Promote { voters },
     17 => AbandonEpoch { banned },
+    18 => Repaired,
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1360,9 +1378,10 @@ pub struct EpochView {
     pub stopped: bool,
     /// The slot that recovered it.
     pub recovered: Option<Slot>,
-    /// Verified locations of its ranges, set when the epoch is recovered
-    /// and empty before. Until then readers ask `replicas`, and repairs
-    /// read from the sources of the decision.
+    /// Verified locations of its ranges, complete when the epoch is
+    /// recovered. Before that they are the copies made so far, if it takes
+    /// longer: readers ask `replicas`, and repairs read from the sources
+    /// of the decision.
     pub locations: Vec<Location>,
     /// What was recorded about its end. Whoever has to judge the epoch
     /// reads it. The machines do not: what they act on is in the fields
@@ -1901,6 +1920,15 @@ mod tests {
                 accept_loss: true,
                 reason: "the rack burned".to_owned(),
             },
+            Command::Repaired {
+                key: key(),
+                receipts: vec![RepairReceipt {
+                    key: key(),
+                    decided_at: Slot(44),
+                    holder: incarnation(4, 41),
+                    ranges: vec![range],
+                }],
+            },
         ]
     }
 
@@ -1910,7 +1938,7 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..18)
+        let expected: Vec<bool> = (0..19)
             .map(|tag| matches!(tag, 11 | 12 | 16 | 17))
             .collect();
         assert_eq!(authors, expected);
@@ -2007,10 +2035,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[18]),
+            Command::from_slice(&[19]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 18
+                tag: 19
             })
         );
     }
@@ -2125,6 +2153,7 @@ mod tests {
             Applied::AbandonEpoch {
                 banned: vec![incarnation(1, 5), incarnation(2, 6)],
             },
+            Applied::Repaired,
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
