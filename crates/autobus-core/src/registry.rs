@@ -684,6 +684,13 @@ impl Command {
             Self::ForceEnd { by, .. } | Self::TokenCreate { by, .. } | Self::Promote { by, .. } => {
                 Some(*by)
             }
+            // A stop that an operator confirms is the operator's command,
+            // and the key that confirmed it is its author. A stop that the
+            // sequencer or a later boot of its node proves is a node's own.
+            Self::StopSequencer {
+                evidence: StopEvidence::Operator { key, .. },
+                ..
+            } => Some(*key),
             _ => None,
         }
     }
@@ -1745,6 +1752,32 @@ mod tests {
             .collect();
         let expected: Vec<bool> = (0..17).map(|tag| matches!(tag, 11 | 12 | 16)).collect();
         assert_eq!(authors, expected);
+    }
+
+    #[test]
+    fn a_stop_that_an_operator_confirms_names_the_operator() {
+        let operator = ClientKey([0x55; 32]);
+        let stop = |evidence| Command::StopSequencer {
+            key: key(),
+            sequencer: incarnation(1, 5),
+            evidence,
+        };
+        let confirmed = stop(StopEvidence::Operator {
+            key: operator,
+            reason: "the machine was scrapped".to_owned(),
+        });
+        assert_eq!(confirmed.admin_key(), Some(operator));
+        // What a node proves by itself has no author among the clients.
+        let proved = stop(StopEvidence::Stopped {
+            key: key(),
+            sequencer: incarnation(1, 5),
+            committed: offset(40),
+        });
+        assert_eq!(proved.admin_key(), None);
+        let attested = stop(StopEvidence::ProcessExited {
+            attested_by: incarnation(1, 9),
+        });
+        assert_eq!(attested.admin_key(), None);
     }
 
     #[test]
