@@ -825,7 +825,18 @@ impl Coordinator {
     // in, also when the member is back: what it holds counts. Otherwise
     // those come first that hold the shard's current epoch, and then by
     // node, so that whoever coordinates next picks the same.
-    fn spares(&self, epoch: &EpochView, recovery: &Recovery) -> Vec<Incarnation> {
+    //
+    // Where a stretch is `lost` to every member, all of these nodes are
+    // asked. One can have made a copy for somebody who coordinated before
+    // and is gone, and nothing on record says so.
+    // The number says how many of those returned stand in for a member, or
+    // have made a copy: they come first.
+    fn spares(
+        &self,
+        epoch: &EpochView,
+        recovery: &Recovery,
+        lost: bool,
+    ) -> (Vec<Incarnation>, usize) {
         let here = |node: &NodeId| {
             let known = self.view.nodes.get(node)?;
             let boot = Incarnation {
@@ -867,8 +878,12 @@ impl Coordinator {
             .collect();
         others.sort_by_key(|(new, far, boot)| (*new, *far, boot.node));
         let made = others.iter().filter(|(new, ..)| !new).count();
+        let needed = away.max(made).min(others.len());
+        if !lost {
+            others.truncate(needed);
+        }
         let boots = others.into_iter().map(|(.., boot)| boot);
-        boots.take(away.max(made)).collect()
+        (boots.collect(), needed)
     }
 
     // The nodes that may step in for `epoch`, in the order of their turn:
@@ -1163,7 +1178,18 @@ impl Coordinator {
         // The registry wants as many copies as the epoch had members, on
         // as many stores, and does not mind whose they are. For a member
         // that is away another node makes one.
-        holders.extend(self.spares(epoch, recovery));
+        let lost = stretches.iter().any(|stretch| {
+            !holders.is_empty()
+                && holders
+                    .iter()
+                    .all(|holder| recovery.lacking.contains(&(*holder, *stretch)))
+        });
+        let (spares, needed) = self.spares(epoch, recovery, lost);
+        // The others are only looked through. They are given no copy to
+        // make: it would be given up when the search is over, and that
+        // casts doubt on where it was made from.
+        let searched: Vec<Incarnation> = spares[needed..].to_vec();
+        holders.extend(spares);
         recovery.room = holders.len() * stretches.len() * 4;
         // What the calls rely on. When it changes, the calls that are out
         // were made for something else and are given up.
@@ -1302,6 +1328,9 @@ impl Coordinator {
                 if recovery.verifying.contains_key(&held)
                     || recovery.verify_again_at.contains_key(&held)
                 {
+                    continue;
+                }
+                if searched.contains(holder) && recovery.lacking.contains(&held) {
                     continue;
                 }
                 // A holder that lacks the stretch copies it from one that
@@ -4775,6 +4804,42 @@ mod tests {
         out.clear();
         coordinator.on_view(at(3), with_others(24, true), &mut out);
         coordinator.on_reply(at(4), verified(calls[1], 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Recovered { .. }]),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_stretch_that_every_member_lost_is_looked_for_at_the_other_nodes() {
+        // All members are up, so nobody makes a copy in their place.
+        let view = || with_others(23, true);
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let calls = verifications(&out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3]);
+        // Two have lost the stretch. The third may still have it.
+        coordinator.on_reply(at(1), lacks(calls[0]), &mut out);
+        out.clear();
+        coordinator.on_reply(at(2), lacks(calls[1]), &mut out);
+        assert!(verifications(&out).is_empty(), "{out:?}");
+        // It has not. Before anybody gives the stretch up every other
+        // node is asked: one of them made a copy, for a coordinator that
+        // is gone.
+        coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
+        assert_eq!(asked_nodes(&out), [4, 5, 6]);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(4), lacks(calls[0]), &mut out);
+        out.clear();
+        coordinator.on_reply(at(5), verified(calls[1], 23), &mut out);
+        // The members copy it from there.
+        let copies = copies(&out);
+        assert_eq!(copies, [(1, 5), (2, 5), (3, 5)], "nobody else makes one");
+        for copy in repairs(&out).into_iter().take(2) {
+            coordinator.on_reply(at(6), verified(copy.call, 23), &mut out);
+        }
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(
             matches!(&commands[..], [Command::Recovered { .. }]),
