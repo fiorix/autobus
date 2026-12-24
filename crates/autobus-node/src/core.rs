@@ -483,7 +483,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn is_ready(&self) -> bool {
         // By the last reading of the clock, which every call of the host
         // refreshes: a look at readiness does not read it again.
-        self.status == Status::Running && !self.full && self.in_contact(self.now)
+        self.ready_until().is_some_and(|until| self.now < until)
+    }
+
+    /// Until when the node admits clients, as far as it knows now: the
+    /// end of its last proof of contact, or `None` when it admits none
+    /// whatever the time. Whoever admits on the node's behalf compares
+    /// this with the clock at each admission, so that a loop that stands
+    /// still does not keep the door open.
+    pub fn ready_until(&self) -> Option<MonoTime> {
+        (self.status == Status::Running && !self.full)
+            .then_some(self.fresh_until)
+            .flatten()
     }
 
     // Notes a proof of contact that was asked for at `started`.
@@ -579,10 +590,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.failing,
                 self.catch_up_at,
                 // The next proof of contact, and the end of the last: a
-                // host that reads readiness has to look again then.
+                // host that reads readiness has to look again then. Once
+                // the last has run out there is nothing left to look at,
+                // and a time that is past would have the host spin for
+                // as long as the node is cut off.
                 (self.status == Status::Running && self.freshness.is_none())
                     .then_some(self.freshness_at),
-                self.fresh_until.filter(|_| self.status == Status::Running),
+                self.fresh_until
+                    .filter(|until| self.status == Status::Running && self.now < *until),
             ])
             .flatten()
             .min()
@@ -2319,7 +2334,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // majority of the voters, one barrier at a time.
         if self.status == Status::Running && self.freshness.is_none() && now >= self.freshness_at {
             self.freshness = Some(self.registry.read_barrier(now));
-            self.freshness_at = now + FRESHNESS_EVERY;
+            // Several in every timeout, so that one proof that comes
+            // late does not leave a time without any.
+            let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
+            self.freshness_at = now + FRESHNESS_EVERY.min(timeout / 4);
         }
         // Registry time advances by what passed here since the last tick
         // applied. A tick that was lost is proposed again after a pause,

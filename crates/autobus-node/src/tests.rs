@@ -1105,8 +1105,11 @@ fn a_node_that_cannot_prove_contact_turns_clients_away() {
         matches!(refused[..], [(7, Err(ReadError::Unavailable))]),
         "{refused:?}"
     );
-    // Something is due, so a host comes back to look.
-    assert!(machine.core().next_deadline().is_some());
+    // Something is due, so a host comes back to look, and it is due
+    // later: a host does not spin while the node is cut off.
+    let now = machine.now();
+    let due = machine.core().next_deadline().expect("something is due");
+    assert!(due > now, "{due:?} is due at {now:?}");
     // The barrier that was asked for before the proof ran out is
     // answered at last, a whole timeout later. It proves contact as of
     // the moment it was asked for, which is too long ago by now: the

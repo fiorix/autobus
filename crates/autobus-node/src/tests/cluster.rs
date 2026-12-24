@@ -2587,6 +2587,32 @@ mod hosts {
     }
 
     #[tokio::test]
+    async fn a_loop_that_stands_still_does_not_keep_the_door_open() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            let running = tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            assert!(handle.ready_gains() >= 1);
+            // The loop stops where it stands: nothing writes the node's
+            // state for the edge any more.
+            running.abort();
+            let _ = running.await;
+            let left = handle.ready_for().expect("ready when the loop stopped");
+            assert!(left <= Duration::from_secs(5), "{left:?}");
+            // The last proof of contact runs out by the clock, and with
+            // it what the edge admits on: there is no flag that somebody
+            // would have to clear.
+            tokio::time::sleep(left + Duration::from_millis(20)).await;
+            assert!(!handle.is_ready());
+            assert_eq!(handle.ready_for(), None);
+        });
+        done.await;
+    }
+
+    #[tokio::test]
     async fn the_edge_reads_a_fresh_view_and_proposes_through_the_loop() {
         let local = tokio::task::LocalSet::new();
         let done = local.run_until(async {

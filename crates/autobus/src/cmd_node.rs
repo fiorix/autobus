@@ -328,14 +328,17 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         ),
         Notice::LinkFailed {
             node,
-            class,
-            dialed,
+            classes,
             reason,
         } => {
-            let class = class.map(class_of).map(|class| format!("{class} "));
-            let class = class.as_deref().unwrap_or("");
-            let way = if dialed { "to" } else { "from" };
-            eprintln!("autobus: no {class}link {way} node {node}: {reason}");
+            let classes: Vec<&str> = classes.into_iter().map(class_of).collect();
+            let classes = match &classes[..] {
+                [first @ .., last] if !first.is_empty() => {
+                    format!("{} and {last}", first.join(", "))
+                }
+                rest => rest.join(""),
+            };
+            eprintln!("autobus: no {classes} link to node {node}: {reason}");
         }
         Notice::LinkUp(node) => eprintln!("autobus: linked with node {node} again"),
         Notice::Link {
@@ -353,12 +356,14 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
                 bytes.iter().map(|byte| format!("{byte:02x}")).collect()
             };
             eprintln!(
-                "autobus: ALERT: the registry state of node {node} differs from this node's \
-                 at slot {}: {} here, {} there. One of the two is wrong and neither was \
-                 stopped: compare them before either is trusted",
+                "autobus: ALERT: registry states differ at slot {} of generation {}, schema {}: \
+                 this node has {}, node {node} reported {}. One of the two is wrong: \
+                 compare them before either is trusted",
                 own.through.0,
-                hex(&own.sha256[..8]),
-                hex(&theirs.sha256[..8])
+                own.generation,
+                own.schema,
+                hex(&own.sha256),
+                hex(&theirs.sha256)
             );
         }
         Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),

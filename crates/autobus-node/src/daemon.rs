@@ -27,7 +27,7 @@ use autobus_core::registry::{
 use autobus_core::store::LocalStore;
 use autobus_core::wire::{JoinRefusal, JoinRequest};
 use autobus_nats::peer::{
-    JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, dial_join,
+    JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
     peer_transport,
 };
 use autobus_nats::{NKeySeed, Server, ServerConfig};
@@ -39,7 +39,7 @@ use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Alert, Config, Core, Status};
-use crate::host::{Host, SystemClock, Wakeup};
+use crate::host::{Handle, Host, SystemClock, Wakeup};
 use crate::peers::{self, Wire};
 
 const NODE_FILE: &str = "node.json";
@@ -71,9 +71,14 @@ const FIRST_REPLICA: ReplicaId = ReplicaId(1);
 const CLIENT_CLOSE_JITTER: Duration = Duration::from_millis(250);
 /// How often the daemon looks whether the node still admits clients.
 const READY_LOOK: Duration = Duration::from_millis(50);
-/// How many notices about links wait to be said. They are few: one for a
-/// node that cannot be reached, one when it can again.
+/// How many lines about single links wait to be said, where every link
+/// is to be named. One that does not fit is dropped.
 const LINK_NOTICES: usize = 64;
+/// How often the daemon looks at what it has to tell whoever started it.
+const STATE_LOOK: Duration = Duration::from_millis(250);
+/// The shortest the daemon sleeps before it looks whether the node still
+/// admits clients.
+const READY_SOONEST: Duration = Duration::from_millis(1);
 /// How long the client edge is given to end after it is told to.
 const EDGE_STOP_WAIT: Duration = Duration::from_secs(5);
 /// How long a failed node waits for its store and registry to close.
@@ -842,7 +847,16 @@ pub async fn join(options: &JoinOptions) -> Result<(), Error> {
     let mut serving = Listening(tokio::spawn(server.run()));
     let admitted = admission(options, &signer, ca.as_deref()).await;
     ingress.shutdown();
-    let _ = tokio::time::timeout(EDGE_STOP_WAIT, &mut serving.0).await;
+    // The port has to be free when this returns: whoever runs the node
+    // next binds it at once. A listener that does not end by itself is
+    // cut off, and its end is waited for all the same.
+    if tokio::time::timeout(EDGE_STOP_WAIT, &mut serving.0)
+        .await
+        .is_err()
+    {
+        serving.0.abort();
+        let _ = (&mut serving.0).await;
+    }
     drop(serving);
     let admitted = admitted?;
 
@@ -1227,7 +1241,6 @@ pub async fn run(
     wire.bind(peer.clone());
     let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
     let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
-    let ready_notices = link_notices.clone();
     let said = peers::Said {
         notices: link_notices,
         every_link: options.verbose,
@@ -1251,26 +1264,30 @@ pub async fn run(
     let watching = tokio::spawn({
         let (handle, ingress) = (handle.clone(), ingress.clone());
         async move {
-            let mut was_ready = false;
+            // Which gain of readiness the clients that are connected
+            // were admitted under, if any.
+            let mut admitted: Option<u64> = None;
             loop {
-                tokio::time::sleep(READY_LOOK).await;
-                let ready = handle.is_ready();
-                if was_ready && !ready {
+                // No later than the moment the last proof runs out.
+                let left = handle.ready_for().unwrap_or(READY_LOOK);
+                tokio::time::sleep(left.clamp(READY_SOONEST, READY_LOOK)).await;
+                let now = handle.is_ready().then(|| handle.ready_gains());
+                // Lost, or lost and gained again since the last look.
+                if admitted.is_some() && admitted != now {
                     ingress.close_all_clients(CLIENT_CLOSE_JITTER);
                 }
-                if was_ready != ready {
-                    let _ = ready_notices.try_send(Notice::Ready(ready));
-                }
-                for alert in handle.take_alerts() {
-                    let _ = ready_notices.try_send(Notice::StateDiffers(alert));
-                }
-                was_ready = ready;
+                admitted = now;
             }
         }
     });
 
     // The node runs until it is asked to stop, stops by itself, or loses
     // its client edge. Whatever is still up is then brought down in order.
+    // Meanwhile whoever started it is told what changes: this task looks
+    // at the state and says it itself, so that nothing it has to say can
+    // be lost on the way.
+    let mut told = Told::default();
+    let mut look = tokio::time::interval(STATE_LOOK);
     tokio::pin!(shutdown);
     let ended = loop {
         tokio::select! {
@@ -1278,6 +1295,7 @@ pub async fn run(
             core = &mut running => break Ended::Core(core),
             edge = &mut serving => break Ended::Edge(edge),
             Some(notice) = link_noticed.recv() => notify(notice),
+            _ = look.tick() => told.look(&handle, &peer, node.node_id, &notify),
         }
     };
     let (core, edge) = match ended {
@@ -1306,6 +1324,8 @@ pub async fn run(
         }
     };
     watching.abort();
+    // What the node had to say when it ended is said before its end is.
+    told.alerts(&handle, &notify);
     // The links go once the node has stopped: a graceful stop hands its
     // epochs over through them.
     peer.shutdown();
@@ -1392,6 +1412,44 @@ async fn closed_within(wait: Duration, close: impl FnOnce() + Send + 'static) ->
     matches!(tokio::time::timeout(wait, finished).await, Ok(Ok(())))
 }
 
+// What whoever started the node was last told of its state.
+#[derive(Default)]
+struct Told {
+    // Whether the node admitted clients, and under which gain of
+    // readiness.
+    ready: Option<u64>,
+    links: peers::LinkLog,
+}
+
+impl Told {
+    fn look(&mut self, handle: &Handle, peer: &PeerHandle, me: u64, notify: &impl Fn(Notice)) {
+        self.alerts(handle, notify);
+        let ready = handle.is_ready().then(|| handle.ready_gains());
+        if ready != self.ready {
+            // Lost, also when it was gained again before this look.
+            if self.ready.is_some() {
+                notify(Notice::Ready(false));
+            }
+            if ready.is_some() {
+                notify(Notice::Ready(true));
+            }
+            self.ready = ready;
+        }
+        if let Some(view) = handle.view() {
+            let failing = peers::failing(peer, &view, NodeId(me));
+            for notice in self.links.changes(&failing) {
+                notify(notice);
+            }
+        }
+    }
+
+    fn alerts(&mut self, handle: &Handle, notify: &impl Fn(Notice)) {
+        for alert in handle.take_alerts() {
+            notify(Notice::StateDiffers(alert));
+        }
+    }
+}
+
 /// What a running node tells whoever started it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Notice {
@@ -1403,21 +1461,19 @@ pub enum Notice {
     /// A stop was asked for, and without this node the voters that are
     /// up are no majority.
     StoppingMajority,
-    /// A link could not be made with another node of the cluster. The
-    /// node keeps trying, on every class. It says so once for the other
-    /// node, and again when the reason changes.
+    /// Links with another node of the cluster cannot be made. The node
+    /// keeps trying. It says so once for each kind of failure, and again
+    /// when the kind changes.
     LinkFailed {
         /// The other node.
         node: NodeId,
-        /// The class of the link, where it is known.
-        class: Option<LinkClass>,
-        /// Whether this node dialed, or was dialed.
-        dialed: bool,
-        /// What went wrong.
+        /// The classes of link that fail in this way.
+        classes: Vec<LinkClass>,
+        /// What the last attempt ran into.
         reason: String,
     },
-    /// Every link that failed with a node of which `LinkFailed` was
-    /// said is up.
+    /// No link with a node of which `LinkFailed` was said is failing
+    /// any more.
     LinkUp(NodeId),
     /// A link came up or went down. Said only when asked for: a
     /// cluster that forms or a node that restarts makes many of them.

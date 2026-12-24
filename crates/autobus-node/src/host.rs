@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -79,7 +79,14 @@ enum Asker {
 
 // What the edge reads without asking the loop.
 struct Shared {
-    ready: AtomicBool,
+    // Until when clients are admitted, in nanoseconds of the node's
+    // clock, or zero for not at all. A time and not a flag: the loop that
+    // writes it may stand still while the edge goes on admitting.
+    ready_until: AtomicU64,
+    // How often readiness was gained. Clients that were admitted under
+    // one gain are let go when it is lost, also when the next gain came
+    // before anybody looked.
+    gains: AtomicU64,
     // A stop was asked for. It is not a call in the queue: a full queue
     // must not delay it, and readiness is withdrawn the moment it is set.
     stopping: AtomicBool,
@@ -131,6 +138,24 @@ impl Handle {
 }
 
 impl Handle {
+    /// How much longer the node admits clients if nothing changes, or
+    /// `None` when it admits none now.
+    pub fn ready_for(&self) -> Option<Duration> {
+        if self.shared.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        let until = self.shared.ready_until.load(Ordering::Acquire);
+        let left = until.checked_sub(self.clock.now().as_nanos())?;
+        (left > 0).then(|| Duration::from_nanos(left))
+    }
+
+    /// How often the node has begun to admit clients. Two looks that see
+    /// it ready with different counts had a time between them in which
+    /// it was not.
+    pub fn ready_gains(&self) -> u64 {
+        self.shared.gains.load(Ordering::Acquire)
+    }
+
     /// What whoever runs the node has to be told, since the last call.
     pub fn take_alerts(&self) -> Vec<Alert> {
         std::mem::take(
@@ -227,7 +252,7 @@ impl Backend for Handle {
     }
 
     fn is_ready(&self) -> bool {
-        self.shared.ready.load(Ordering::Acquire) && !self.shared.stopping.load(Ordering::Acquire)
+        self.ready_for().is_some()
     }
 
     fn authorize(
@@ -464,7 +489,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     ) -> (Self, Handle) {
         let (sender, calls) = mpsc::channel(1024);
         let shared = Arc::new(Shared {
-            ready: AtomicBool::new(false),
+            ready_until: AtomicU64::new(0),
+            gains: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             view: Mutex::new(None),
             info: Mutex::new(info.clone()),
@@ -756,9 +782,12 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .extend(alerts);
         }
         let view = Arc::clone(self.core.view());
-        self.shared
-            .ready
-            .store(self.core.is_ready(), Ordering::Release);
+        let now = self.clock.now().as_nanos();
+        let until = self.core.ready_until().map_or(0, |until| until.as_nanos());
+        let before = self.shared.ready_until.swap(until, Ordering::AcqRel);
+        if before <= now && until > now {
+            self.shared.gains.fetch_add(1, Ordering::AcqRel);
+        }
         let urls = (self.advertise)(&view);
         if urls != self.info.connect_urls || view.cluster.max_payload != self.info.max_payload {
             self.info.connect_urls = urls;
