@@ -521,6 +521,9 @@ pub(crate) enum Traced {
     /// right or wrong by what the sequencer's node had applied then,
     /// whenever the publisher hears of it.
     Duplicate {
+        /// The epoch of that sequencer. It answers for the publishes it
+        /// took before its epoch was closed, too.
+        by: EpochKey,
         /// The answer.
         ack: PublishAck,
         /// The state the node had applied.
@@ -663,7 +666,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // then every record sent to be stored. A node that fails later in the
     // same turn has said it by then.
     #[cfg(test)]
-    fn note(&mut self, out: &[sequencer::Output]) {
+    fn note(&mut self, by: EpochKey, out: &[sequencer::Output]) {
         let Some(trace) = &self.trace else {
             return;
         };
@@ -703,6 +706,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 sequencer::Output::Ack {
                     result: Ok(ack), ..
                 } if ack.duplicate => trace.push(Traced::Duplicate {
+                    by,
                     ack: *ack,
                     view: Arc::clone(&self.view),
                     now: self.now,
@@ -901,8 +905,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .and_then(|(process, epoch)| process.sequencers.get_mut(&epoch.key));
         if let Some(sequencer) = local {
             let mut out = Vec::new();
+            let key = sequencer.key();
             sequencer.publish(now, wall_ms, token, publish, &mut out);
-            self.route_sequencer(out);
+            self.route_sequencer(key, out);
             return;
         }
         // No sequencer for the current epoch runs here.
@@ -1038,7 +1043,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         });
                     }
                 }
-                self.route_sequencer(rest);
+                self.route_sequencer(stop.key, rest);
             }
             PeerMessage::Request(request) => {
                 if let Request::Fetch(fetch) = &request {
@@ -1215,13 +1220,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        let mut out = Vec::new();
-        if let Some(process) = &mut self.process {
-            for sequencer in process.sequencers.values_mut() {
-                sequencer.on_link_up(peer, &mut out);
-            }
-        }
-        self.route_sequencer(out);
+        self.each_sequencer(|sequencer, out| sequencer.on_link_up(peer, out));
         self.settle();
     }
 
@@ -2302,13 +2301,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                             through: *tail,
                         });
                 }
-                let mut out = Vec::new();
-                if let Some(process) = &mut self.process {
-                    for sequencer in process.sequencers.values_mut() {
-                        sequencer.on_reply(now, reply.clone(), &mut out);
-                    }
-                }
-                self.route_sequencer(out);
+                self.each_sequencer(|sequencer, out| sequencer.on_reply(now, reply.clone(), out));
                 self.wake_reads();
             }
             Work::ToCoordinator(reply) => {
@@ -2340,7 +2333,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     }
                 }
             }
-            self.route_sequencer(out);
+            self.route_sequencer(stop.key, out);
             return;
         }
         // The node asks itself, as a link to itself would carry it.
@@ -2395,9 +2388,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 Sequencer::new(current, process.boot, Arc::clone(&view), limits, ids, now);
             process.sequencers.insert(current.key, sequencer);
         }
-        let mut out = Vec::new();
-        for sequencer in process.sequencers.values_mut() {
+        let mut said = Vec::new();
+        for (key, sequencer) in &mut process.sequencers {
+            let mut out = Vec::new();
             sequencer.on_view(now, Arc::clone(&view), &mut out);
+            said.push((*key, out));
         }
         // Once its epoch is recovered, or gone from the view, a sequencer
         // has answered every publish it held and is asked nothing more.
@@ -2442,7 +2437,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 retry_at: None,
             });
         }
-        self.route_sequencer(out);
+        for (key, out) in said {
+            self.route_sequencer(key, out);
+        }
         self.route_coordinator(recovery);
         self.scan_ids();
         self.wake_reads();
@@ -2643,9 +2640,28 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    fn route_sequencer(&mut self, out: Vec<sequencer::Output>) {
+    // Has each sequencer of this node act, and sees to what it says before
+    // the next one does.
+    fn each_sequencer(&mut self, mut act: impl FnMut(&mut Sequencer, &mut Vec<sequencer::Output>)) {
+        let process = self.process.iter();
+        let keys: Vec<EpochKey> = process
+            .flat_map(|process| process.sequencers.keys().copied())
+            .collect();
+        for key in keys {
+            let mut out = Vec::new();
+            let process = self.process.as_mut();
+            if let Some(sequencer) = process.and_then(|p| p.sequencers.get_mut(&key)) {
+                act(sequencer, &mut out);
+            }
+            self.route_sequencer(key, out);
+        }
+    }
+
+    // Sees to what the sequencer of `by` has to say.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn route_sequencer(&mut self, by: EpochKey, out: Vec<sequencer::Output>) {
         #[cfg(test)]
-        self.note(&out);
+        self.note(by, &out);
         for output in out {
             match output {
                 sequencer::Output::Send { to, request } if to == self.config.node => {
@@ -2733,15 +2749,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let now = self.now;
         self.store.advance(now, self.view.time_ms);
         if let Some(process) = &mut self.process {
-            let mut out = Vec::new();
-            for sequencer in process.sequencers.values_mut() {
-                sequencer.on_timeout(now, &mut out);
-            }
             let mut recovery = Vec::new();
             process.coordinator.on_timeout(now, &mut recovery);
             let mut copies = Vec::new();
             process.replica.on_timeout(now, &mut copies);
-            self.route_sequencer(out);
+            self.each_sequencer(|sequencer, out| sequencer.on_timeout(now, out));
             self.route_coordinator(recovery);
             self.route_replica(copies);
         }

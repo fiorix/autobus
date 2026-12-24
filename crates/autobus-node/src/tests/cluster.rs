@@ -786,9 +786,9 @@ impl Cluster {
                     let held = held.or_insert(Offset::ZERO);
                     *held = through.max(*held);
                 }
-                Traced::Duplicate { ack, view, now } => {
+                Traced::Duplicate { by, ack, view, now } => {
                     self.duplicates.insert(ack.position.to_string());
-                    hold(log.oracle.duplicate(&ack, &view, ms(now)));
+                    hold(log.oracle.duplicate(by, &ack, &view, ms(now)));
                 }
                 Traced::Committed { key, through, now } => {
                     // A commit says that every member holds the record,
@@ -3354,6 +3354,7 @@ fn a_duplicate_is_judged_where_its_sequencer_calls_it_one() {
     says(
         &mut cluster,
         Traced::Duplicate {
+            by: key,
             ack,
             view,
             now: MonoTime::ZERO,
@@ -3542,9 +3543,14 @@ fn random_schedules(count: usize, runs: u64, strict: bool) {
         seed.parse::<u64>()
             .expect("AUTOBUS_RANDOM_SEED is the number of a seed")
     });
+    // The first seed of a run, so that several can share a long one.
+    let first = std::env::var("AUTOBUS_RANDOM_FROM")
+        .ok()
+        .and_then(|first| first.parse().ok())
+        .unwrap_or(1);
     let seeds: Vec<u64> = match only {
         Some(seed) => vec![seed],
-        None => (1..=runs).collect(),
+        None => (first..first + runs).collect(),
     };
     let runs = seeds.len() as u64;
     let mut total = Covered::default();
