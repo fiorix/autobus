@@ -232,11 +232,55 @@ impl Coordinator {
             return;
         }
         self.view = view;
+        self.forget_banned();
         self.drive(now, out);
+    }
+
+    // Drops what was gathered from a boot that is banned now. The
+    // registry refuses the word of such a boot whoever passes it on, so
+    // a proposal that carried it would be refused for as long as it was
+    // held, and the node's next boot, whose word counts, never asked.
+    fn forget_banned(&mut self) {
+        let view = &self.view;
+        for recovery in self.recoveries.values_mut() {
+            recovery
+                .answers
+                .retain(|_, answer| !view.is_banned(answer.fence.answered_by));
+            // With no answer left there is no first one either: the wait
+            // for the others starts with the next that comes, and nothing
+            // is proposed on the strength of answers that are gone.
+            if recovery.answers.is_empty() {
+                recovery.first_receipt_at = None;
+            }
+            recovery
+                .receipts
+                .retain(|receipt| !view.is_banned(receipt.holder));
+            let from_banned = match &recovery.stop {
+                Some(StopEvidence::Stopped { sequencer, .. }) => view.is_banned(*sequencer),
+                Some(StopEvidence::ProcessExited { attested_by }) => view.is_banned(*attested_by),
+                Some(StopEvidence::Operator { .. }) | None => false,
+            };
+            if from_banned {
+                recovery.stop = None;
+            }
+        }
     }
 
     /// Handles a reply from a member or from a superseded sequencer.
     pub fn on_reply(&mut self, now: MonoTime, reply: Reply, out: &mut Vec<Output>) {
+        // What a banned boot says is not kept, for the reason that what
+        // it said before is dropped.
+        let said_by = match &reply {
+            Reply::Fenced(fence) => Some(fence.answered_by),
+            Reply::Sealed(answer) => Some(answer.fence.answered_by),
+            Reply::Stopped { sequencer, .. } => Some(*sequencer),
+            Reply::Exited { attested_by, .. } => Some(*attested_by),
+            Reply::Range(reply) => Some(reply.call.to),
+            _ => None,
+        };
+        if said_by.is_some_and(|boot| self.view.is_banned(boot)) {
+            return;
+        }
         match reply {
             Reply::Fenced(fence) => {
                 if !self.is_member(&fence) {
@@ -898,8 +942,8 @@ impl Coordinator {
         let stretches = retained(epoch.repair_from(), decision.end, &decision.losses);
         // The boot that holds each member's store now. A receipt counts
         // only from that boot, so that is the one to ask. A node that has
-        // not booted, or is blocked or removed, can give no word that
-        // counts and is not asked.
+        // not booted, or is blocked or removed, or whose boot is banned,
+        // can give no word that counts and is not asked.
         let holders: Vec<Incarnation> = epoch
             .replicas
             .iter()
@@ -913,6 +957,7 @@ impl Coordinator {
                 // a partial one, and the member is asked as assigned.
                 None => Some(*member),
             })
+            .filter(|holder| !self.view.is_banned(*holder))
             .collect();
         recovery.room = holders.len() * stretches.len() * 4;
         // What the calls rely on. When it changes, the calls that are out
@@ -4150,6 +4195,127 @@ mod tests {
         assert_eq!(seals(&out), [(1, 9), (3, 9)]);
         // Nothing but the next round of asking is due.
         assert_eq!(coordinator.next_deadline(), Some(at(10_500)));
+    }
+
+    // Node 2 as the registry shows it once the boot it was assigned with
+    // is banned: at that boot still and counted down, or at `boot`.
+    fn second_banned(boot: Option<u64>) -> NodeView {
+        NodeView {
+            banned: vec![incarnation(2, 6)],
+            ..node_view(boot.is_some(), boot.unwrap_or(6))
+        }
+    }
+
+    #[test]
+    fn what_a_banned_boot_answered_is_dropped_and_its_node_is_asked_again() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
+        assert_eq!(proposals(&out).len(), 1);
+        // Before the registry has taken that fence, the boot that gave it
+        // is banned with another epoch it held. The registry takes its
+        // word from nobody now, so nothing is proposed on it any more,
+        // and its node is asked with the others: its next boot may answer.
+        let view = with_nodes(
+            handoff(3, Phase::Closing, 23, |_| {}),
+            &[(2, second_banned(None))],
+        );
+        out.clear();
+        coordinator.on_view(at(20), view, &mut out);
+        coordinator.on_timeout(at(10_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        assert_eq!(seals(&out), [(1, 9), (2, 9), (3, 9)]);
+        // What that boot still says is not taken either.
+        out.clear();
+        coordinator.on_reply(at(10_010), Reply::Sealed(answer(2, false, 50)), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The next boot of the node holds the same store, and its word
+        // counts.
+        let mut again = answer(2, false, 50);
+        again.fence.answered_by = incarnation(2, 30);
+        coordinator.on_reply(at(10_020), Reply::Sealed(again), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { answers, .. }] if answers.len() == 1),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_banned_boot_is_not_asked_to_verify_and_its_receipt_is_not_carried() {
+        // Three members hold a decided epoch. The second verifies its
+        // stretch, and then the boot that did is banned.
+        let view = handoff(3, Phase::Decided, 23, decided(40, Vec::new(), 38));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
+        let view = with_nodes(
+            handoff(3, Phase::Decided, 24, decided(40, Vec::new(), 38)),
+            &[(2, second_banned(None))],
+        );
+        out.clear();
+        coordinator.on_view(at(3), view, &mut out);
+        // The third member's word completes nothing: the second's is gone,
+        // and the boot that gave it is not asked for another.
+        coordinator.on_reply(at(4), verified(calls[2], 23), &mut out);
+        coordinator.on_timeout(at(10_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        let asked = verifications(&out);
+        assert!(
+            asked.iter().all(|call| call.to.node != NodeId(2)),
+            "{out:?}"
+        );
+        // The node's next boot is asked.
+        let view = with_nodes(
+            handoff(3, Phase::Decided, 31, decided(40, Vec::new(), 38)),
+            &[(2, second_banned(Some(30)))],
+        );
+        out.clear();
+        coordinator.on_view(at(10_100), view, &mut out);
+        let asked: Vec<Incarnation> = verifications(&out).iter().map(|call| call.to).collect();
+        assert_eq!(asked, [incarnation(2, 30)]);
+    }
+
+    #[test]
+    fn a_stop_receipt_of_a_banned_sequencer_is_dropped() {
+        // The end is fixed with a loss, so the old sequencer's stop has to
+        // be proven. It answers that it stopped.
+        let loss = LossRange::unknown_tail(offset(41)).expect("tail");
+        let view = booted(handoff(1, Phase::Decided, 23, decided(40, vec![loss], 38)));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let stopped = Reply::Stopped {
+            key: key(0, 1),
+            sequencer: old_sequencer(),
+            committed: offset(38),
+        };
+        coordinator.on_reply(at(1), stopped.clone(), &mut out);
+        assert!(matches!(
+            &proposals(&out)[..],
+            [commands] if matches!(&commands[..], [Command::StopSequencer { .. }])
+        ));
+        // Before the registry has taken the receipt, the boot that gave
+        // it is banned. Its word proves nothing any more, held or new.
+        let banned = NodeView {
+            banned: vec![old_sequencer()],
+            ..node_view(true, 20)
+        };
+        let view = with_nodes(
+            handoff(1, Phase::Decided, 24, decided(40, vec![loss], 38)),
+            &[(1, banned)],
+        );
+        out.clear();
+        coordinator.on_view(at(2), view, &mut out);
+        coordinator.on_timeout(at(10_000), &mut out);
+        coordinator.on_reply(at(10_001), stopped, &mut out);
+        coordinator.on_timeout(at(20_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
     }
 
     // After a timeout nothing may stay due: a deadline at or before `now`

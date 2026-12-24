@@ -2309,6 +2309,79 @@ fn with_four_nodes_any_takes_a_publish_and_every_member_serves_it() {
 }
 
 #[test]
+fn nothing_is_taken_from_a_boot_that_was_banned_with_its_epoch() {
+    let mut cluster = Cluster::of(4);
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let epoch = cluster
+        .view()
+        .shard(shard)
+        .and_then(|shard| shard.current())
+        .expect("an epoch")
+        .clone();
+    let owner = epoch.sequencer.node.0;
+    let outsider = cluster
+        .nodes()
+        .find(|node| epoch.replica(NodeId(*node)).is_none())
+        .expect("a node without a copy");
+    // The voters lose the sequencer and its epoch is closed. Before any
+    // member has fenced it, an operator gives it up, wrongly: its owners
+    // are all running. From then on their boots are banned.
+    let abandon = Command::AbandonEpoch {
+        request_id: [3; 16],
+        by: ADMIN,
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: "the rack burned".to_owned(),
+    };
+    {
+        let mut log = cluster.log.borrow_mut();
+        assert!(log.registry.suspect(NodeId(owner)));
+        log.registry
+            .propose(NodeId(outsider), vec![abandon])
+            .expect("a process that may propose");
+        log.serve(NodeId(outsider));
+    }
+    cluster.core(outsider).poll();
+    assert!(cluster.view().is_banned(epoch.sequencer), "{:?}", {
+        let log = cluster.log.borrow();
+        log.applied.last().cloned()
+    });
+    // A publish that the banned sequencer hands over arrives on a link
+    // that was up before the ban. It is not taken, and gets no answer:
+    // not even a refusal, which a boot that may take part would be owed.
+    let origin = Origin {
+        peer: cluster.peer_id(owner),
+        class: LinkClass::Data,
+        dialed: false,
+        link: 9_000,
+    };
+    let late = PeerMessage::Forward(Forward {
+        id: 77,
+        publish: Publish {
+            queue: queue("orders"),
+            msg_id: None,
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"late"),
+            expected_generation: None,
+            min_dedup_ms: None,
+        },
+        budget_ms: 100,
+    });
+    cluster.core(outsider).take_outbound();
+    cluster.core(outsider).peer(origin, late);
+    let answers: Vec<Outbound> = cluster
+        .core(outsider)
+        .take_outbound()
+        .into_iter()
+        .filter(|outbound| matches!(outbound, Outbound::Reply { .. }))
+        .collect();
+    assert_eq!(answers, []);
+}
+
+#[test]
 fn a_commit_is_seen_though_its_sequencer_dies_before_anybody_looks() {
     let mut cluster = Cluster::new();
     let (sequencer, _, _) = others(&cluster, "orders");
