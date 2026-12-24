@@ -117,6 +117,7 @@ impl Replica {
     pub fn on_view(&mut self, view: Arc<RegistryView>) {
         if view.applied >= self.view.applied {
             self.view = view;
+            self.recheck_pulls();
         }
     }
 

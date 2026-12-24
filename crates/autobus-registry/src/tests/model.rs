@@ -195,7 +195,7 @@ impl World {
         let n = self.pick(NODES);
         let key = self.epochs[e].key;
         let phase = self.rig.epoch(key).phase;
-        match self.random.below(25) {
+        match self.random.below(27) {
             0..=4 => self.store(e, n),
             5 => {
                 let epoch = &mut self.epochs[e];
@@ -219,7 +219,7 @@ impl World {
             15 | 16 if phase == Phase::Closing || phase == Phase::Fenced => {
                 let percent = if self.chance(50) { 100 } else { 60 };
                 let answers = self.collect(e, percent);
-                let commits = vec![self.rig.commit(key, self.epochs[e].committed)];
+                let commits = self.commits(e);
                 let command = if self.chance(50) {
                     Command::SealClean {
                         key,
@@ -241,7 +241,7 @@ impl World {
                 self.submit(name, command);
             }
             17 if phase != Phase::Open && phase != Phase::Recovered => {
-                let commits = vec![self.rig.commit(key, self.epochs[e].committed)];
+                let commits = self.commits(e);
                 let durable = self.history(e);
                 self.submit(
                     "advanced",
@@ -257,6 +257,7 @@ impl World {
             22 if phase != Phase::Open => self.stop(e),
             23 if phase >= Phase::Fenced => self.force(e, phase),
             24 if self.chance(20) => (0..NODES).for_each(|n| self.kill(n, false)),
+            25 if phase == Phase::Closing => self.abandon(e),
             _ => {}
         }
     }
@@ -436,7 +437,8 @@ impl World {
     fn history(&mut self, e: usize) -> Vec<DurableReport> {
         let mut reports = Vec::new();
         for n in 0..NODES {
-            if self.epochs[e].members[n].is_some() && self.chance(60) {
+            let member = self.epochs[e].members[n];
+            if member.is_some_and(|member| !self.is_banned(member)) && self.chance(60) {
                 let epoch = &self.epochs[e];
                 reports.push(self.rig.durable(epoch.key, n as u64 + 1, epoch.history[n]));
             }
@@ -566,6 +568,47 @@ impl World {
             command
         };
         self.submit("forced", command);
+    }
+
+    /// Gives the epoch up if none of its processes runs any more. Later
+    /// ones on the same nodes may, and even hold all of it.
+    fn abandon(&mut self, e: usize) {
+        let epoch = &self.epochs[e];
+        let members: Vec<Incarnation> = epoch.members.iter().copied().flatten().collect();
+        let (key, sequencer) = (epoch.key, epoch.sequencer);
+        let runs = |owner: &Incarnation| {
+            let n = owner.node.0 as usize - 1;
+            self.alive[n] && self.incarnation(n) == *owner
+        };
+        if members.iter().chain([&sequencer]).any(runs) {
+            return;
+        }
+        self.request = self.request.wrapping_add(1);
+        let command = Command::AbandonEpoch {
+            request_id: [self.request; 16],
+            by: ADMIN,
+            key,
+            sequencer,
+            members,
+            waive_order: true,
+            accept_loss: true,
+            reason: "destroyed".to_owned(),
+        };
+        self.submit("abandoned", command);
+    }
+
+    fn is_banned(&self, incarnation: Incarnation) -> bool {
+        let view = self.rig.view();
+        view.nodes[&incarnation.node].banned.contains(&incarnation)
+    }
+
+    /// What the sequencer says to have committed, unless nobody may pass it
+    /// on any more.
+    fn commits(&self, e: usize) -> Vec<CommitReport> {
+        let epoch = &self.epochs[e];
+        let report = self.rig.commit(epoch.key, epoch.committed);
+        let is_heard = !self.is_banned(epoch.sequencer);
+        is_heard.then_some(report).into_iter().collect()
     }
 
     /// Compares what the registry publishes with the truth.
@@ -709,6 +752,7 @@ fn random_schedules_keep_what_the_stores_hold() {
     // Without these the schedules would prove nothing.
     println!("{applied:?}, {lossy} lossy epochs released");
     let names = [
+        "abandoned",
         "advanced",
         "decided",
         "down",

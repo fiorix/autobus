@@ -154,6 +154,8 @@ pub(crate) struct Node {
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
+    /// The boots that were given up together with an epoch they held.
+    pub banned: BTreeSet<Incarnation>,
     /// Of the current boot.
     pub record: Record,
 }
@@ -171,6 +173,7 @@ codec_struct!(Node {
     stopped,
     reports,
     used_nonces,
+    banned,
     record
 });
 
@@ -197,12 +200,20 @@ impl Node {
             stopped: false,
             reports: BTreeMap::new(),
             used_nonces: BTreeSet::new(),
+            banned: BTreeSet::new(),
             record: Record::default(),
         }
     }
 
     pub fn boot_slot(&self) -> Option<Slot> {
         self.boot.as_ref().map(|boot| boot.slot)
+    }
+
+    /// Whether the current boot is banned. Only a later one brings the node
+    /// back.
+    pub fn is_banned(&self) -> bool {
+        let boot = self.boot_slot();
+        self.banned.iter().any(|b| Some(b.boot_slot) == boot)
     }
 
     /// Whether the node runs and is there to stay.
@@ -333,6 +344,8 @@ pub(crate) struct EpochState {
     pub locations: Vec<Copies>,
     /// What an operator declared lost, in the order it applied.
     pub forced: Vec<Forced>,
+    /// Set if an operator gave the whole epoch up.
+    pub abandoned: Option<Abandonment>,
 }
 
 codec_struct!(EpochState {
@@ -352,7 +365,8 @@ codec_struct!(EpochState {
     recovered,
     receipts,
     locations,
-    forced
+    forced,
+    abandoned
 });
 
 /// The ranges one holder verified for a decision.
@@ -385,6 +399,23 @@ codec_struct!(Forced {
     reason
 });
 
+/// The record of an epoch that was given up without a fence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Abandonment {
+    pub slot: Slot,
+    pub by: ClientKey,
+    /// The sequencer and every member, ascending.
+    pub banned: Vec<Incarnation>,
+    pub reason: String,
+}
+
+codec_struct!(Abandonment {
+    slot,
+    by,
+    banned,
+    reason
+});
+
 impl EpochState {
     pub fn member(&self, node: NodeId) -> Option<&MemberState> {
         self.members.iter().find(|m| m.replica.node == node)
@@ -393,6 +424,13 @@ impl EpochState {
     /// Whether the assignment gives `node` any role.
     pub fn names(&self, node: NodeId) -> bool {
         self.sequencer.node == node || self.member(node).is_some()
+    }
+
+    /// The sequencer and the members. A sequencer that is a member as well
+    /// comes twice.
+    pub fn incarnations(&self) -> impl Iterator<Item = Incarnation> {
+        let members = self.members.iter().map(|member| member.replica);
+        std::iter::once(self.sequencer).chain(members)
     }
 
     /// Superseded and not yet recovered.
@@ -449,6 +487,7 @@ impl EpochState {
             .chain(members)
             .chain(self.receipts.iter().map(|r| r.holder.boot_slot))
             .chain(self.forced.iter().map(|f| f.slot))
+            .chain(self.abandoned.iter().map(|a| a.slot))
     }
 
     pub fn version(&self) -> Option<u32> {
@@ -555,6 +594,11 @@ impl State {
         self.incarnation(incarnation.node) == Some(incarnation)
     }
 
+    pub fn is_banned(&self, incarnation: Incarnation) -> bool {
+        let node = self.nodes.get(&incarnation.node);
+        node.is_some_and(|node| node.banned.contains(&incarnation))
+    }
+
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
     }
@@ -602,6 +646,13 @@ impl State {
                 .values()
                 .all(|node| node.boot.is_some() || !node.stopped && node.reports.is_empty()),
             "a node that never ran and ended",
+        )?;
+        ensure(
+            self.nodes.iter().all(|(id, node)| {
+                let mut banned = node.banned.iter();
+                banned.all(|b| b.node == *id && Some(b.boot_slot) <= node.boot_slot())
+            }),
+            "a ban of a boot that never was",
         )?;
         ensure(
             self.nodes.iter().all(|(id, node)| {
@@ -682,6 +733,24 @@ impl State {
                 ensure(
                     epoch.slots().all(|slot| slot <= applied),
                     "epoch from a later slot",
+                )?;
+                ensure(
+                    epoch.phase > Phase::Closing
+                        || epoch.members.iter().all(|member| member.fence.is_none()),
+                    "a fence and no fenced epoch",
+                )?;
+                ensure(
+                    epoch.phase != Phase::Open
+                        || !epoch.incarnations().any(|named| self.is_banned(named)),
+                    "an open epoch of a banned boot",
+                )?;
+                ensure(
+                    epoch.abandoned.as_ref().is_none_or(|abandoned| {
+                        epoch.recovered == Some(abandoned.slot)
+                            && epoch.members.iter().all(|member| member.fence.is_none())
+                            && epoch.incarnations().all(|named| self.is_banned(named))
+                    }),
+                    "an abandoned epoch that is not given up",
                 )?;
                 ensure(
                     epoch.stop.is_some() || epoch.final_commit.is_none(),

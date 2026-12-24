@@ -203,6 +203,7 @@ fn apply(
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
+        Command::AbandonEpoch { .. } => state.abandon_epoch(slot, command, changes),
         Command::TokenCreate {
             by,
             token,
@@ -346,17 +347,28 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
 
 impl State {
     /// Requires `incarnation` to be the current boot of a node that takes
-    /// part in the cluster.
+    /// part in the cluster, and not banned.
     pub(crate) fn require_current(&self, incarnation: Incarnation) -> Result<(), Rejected> {
-        if self.require_last_boot(incarnation)?.is_member() {
+        let node = self.require_last_boot(incarnation)?;
+        if node.is_member() && !node.is_banned() {
             Ok(())
         } else {
             Err(Rejected::NotPermitted)
         }
     }
 
+    /// Requires that `speaker`, whose word somebody else passes on, is not
+    /// banned. What it said before that and is on record stays.
+    pub(crate) fn require_unbanned(&self, speaker: Incarnation) -> Result<(), Rejected> {
+        if self.is_banned(speaker) {
+            Err(Rejected::NotPermitted)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Requires `incarnation` to be the current boot of its node, which can
-    /// have been blocked or removed since.
+    /// have been banned, blocked or removed since.
     pub(crate) fn require_last_boot(&self, incarnation: Incarnation) -> Result<&Node, Rejected> {
         let node = self
             .nodes
@@ -447,7 +459,10 @@ impl State {
                 slot: current.slot,
                 ..boot
             };
-            return if *current == replay {
+            return if node.is_banned() {
+                // The process must not begin what it can never take part in.
+                Err(Rejected::NotPermitted)
+            } else if *current == replay {
                 accepted(current.slot)
             } else {
                 Err(Rejected::NonceConflict)
@@ -647,6 +662,7 @@ impl State {
             receipts: Vec::new(),
             locations: Vec::new(),
             forced: Vec::new(),
+            abandoned: None,
         };
         let shard = &mut self.shards[id.0 as usize];
         shard.high_water = Some(number);

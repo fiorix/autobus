@@ -222,6 +222,25 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         },
     )
     .expect("tick");
+
+    // An epoch of shard 1 is given up, and its nodes come back.
+    let lost = rig.view().shards[1].current.expect("assigned");
+    rig.reseat_shard(lost.shard, &[], 0).expect("reseat");
+    let epoch = rig.epoch(lost);
+    let command = Command::AbandonEpoch {
+        request_id: [6; 16],
+        by: ADMIN,
+        key: lost,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: "the rack burned".to_owned(),
+    };
+    run(&mut rig, 1, command).expect("abandoned");
+    for member in epoch.replicas {
+        rig.boot(member.node.0);
+    }
     (rig, outcomes)
 }
 
@@ -235,7 +254,8 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    assert_eq!(kinds, [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    let all: Vec<u8> = (1..=17).filter(|kind| *kind != 2).collect();
+    assert_eq!(kinds, all);
 }
 
 #[test]
@@ -283,6 +303,7 @@ fn the_order_of_evidence_lists_changes_nothing() {
                 random.shuffle(gone);
                 shuffle_answers(&mut random, answers);
             }
+            Command::AbandonEpoch { members, .. } => random.shuffle(members),
             _ => {}
         });
         assert_eq!(shuffled, outcomes, "seed {seed}");
@@ -375,22 +396,22 @@ fn a_fixed_snapshot_has_fixed_bytes() {
     assert_eq!(hex(&rig.registry.digest()), SNAPSHOT_DIGEST);
 }
 
-const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c10100000001000000111\
-    111111111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d40\
-    10000000000e803000000000000e8030000000000008813000000000000b80b000000000000307500000\
-    0000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea0\
-    000000000001027000000000000f40100000000000008000000080000000000000400000000c02709000\
-    000000001000000010000000000000000000000000000000000000000010000000100000000000000010\
-    000000101010101010101010101010101010101010101010101010101010101010101130000006874747\
-    0733a2f2f6e6f64652d312e7465737400030100000000010101000000000000000001000000000000000\
-    10000000000000005000000302e312e30010000000000000000000000000000000002000000000000000\
-    200000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07000\
-    000000000000000010000000101000000010000001111111111111111111111111111111100000000010\
-    000001111111111111111111111111111111101000000000000000100000000000000010000001111111\
-    11111111111111111111111110100000000000000010000000000000000000000000000000000c0d4010\
-    000000000010000000000000000000000000000000000000000000000000000000000000000000000000\
-    00000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "2428af7b64a47b587973b777a3db80f4403a4fff9e36a829f60d8cc896926ac8";
+const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c101000000010000001111111\
+    11111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d40100\
+    00000000e803000000000000e8030000000000008813000000000000b80b00000000000030750000000\
+    00000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
+    00000000001027000000000000f40100000000000008000000080000000000000400000000c02709000\
+    00000000100000001000000000000000000000000000000000000000001000000010000000000000001\
+    00000001010101010101010101010101010101010101010101010101010101010101011300000068747\
+    470733a2f2f6e6f64652d312e7465737400030100000000010101000000000000000001000000000000\
+    00010000000000000005000000302e312e3001000000000000000000000000000000000000000002000\
+    000000000000200000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadad\
+    adadadad070000000000000000000100000001010000000100000011111111111111111111111111111\
+    11100000000010000001111111111111111111111111111111101000000000000000100000000000000\
+    01000000111111111111111111111111111111110100000000000000010000000000000000000000000\
+    000000000c0d40100000000000100000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "4b6762cf547e1ed9a95f4ede06a878af855cccab691d2df318915e8173d91253";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -434,9 +455,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "304bedb78809916ed97f831f2ece670c71ea9d2901a558e8c2e45ab10f0568bd",
-    "7ca50cf2366ef4ac9e97b1614e2f0d096b4edd2af619775d500c3d043fbd46ad",
-    "b4cf102edae9a7aecf7cfead7c574ad7d1172503bf8f39435ade723043ba0e22",
+    "214c41b10aeab8464b7efd35beb6fff0ae177d6c4aabdfd33216e5280ac4cf8d",
+    "f6f609d63241509afc8a9255661c7f61b308bbff42820020110d44b4d6c7f838",
+    "0f5e595fe9ddeab78b55b07394e9db8b0c4166009377f19bede653755b9e18cd",
 ];
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -540,10 +561,16 @@ fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
     state.tokens.values_mut().next().expect("token")
 }
 
+fn abandonment_of(state: &mut crate::state::State) -> &mut crate::state::Abandonment {
+    let mut epochs = state.shards[1].epochs.iter_mut().map(Arc::make_mut);
+    let abandoned = epochs.find_map(|epoch| epoch.abandoned.as_mut());
+    abandoned.expect("an abandoned epoch")
+}
+
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 37] = [
+    let edits: [Edit; 43] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -586,6 +613,33 @@ fn impossible_states_are_refused() {
             node_of(s).boot = None;
             node_of(s).record = Record::default();
             (node_of(s).up, node_of(s).stopped) = (false, true);
+        },
+        |s| {
+            let mut never = s.incarnation(NodeId(1)).expect("booted");
+            never.boot_slot = Slot(1_000);
+            node_of(s).banned.insert(never);
+        },
+        |s| {
+            let other = s.incarnation(NodeId(2)).expect("booted");
+            node_of(s).banned.insert(other);
+        },
+        |s| {
+            let epoch = s.shards[0].open().expect("open");
+            let sequencer = epoch.sequencer;
+            let node = s.nodes.get_mut(&sequencer.node).expect("node");
+            node.banned.insert(sequencer);
+            node.up = false;
+        },
+        |s| s.nodes.values_mut().for_each(|node| node.banned.clear()),
+        |s| abandonment_of(s).slot = Slot(1),
+        |s| {
+            let epoch = s.shards[0].open().expect("open").clone();
+            let member = epoch.members[0].replica;
+            let last = Arc::make_mut(s.shards[0].epochs.last_mut().expect("open"));
+            last.members[0].fence = Some(crate::state::Fence {
+                answered_by: member,
+                applied: epoch.created,
+            });
         },
     ];
     let (rig, _) = trace(|_| {});

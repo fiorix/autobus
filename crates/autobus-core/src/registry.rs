@@ -672,6 +672,35 @@ pub enum Command {
         /// The nodes to add, in ascending order, at least one.
         nodes: Vec<NodeId>,
     },
+    /// An admin abandons an epoch whose members can never return a
+    /// fence. It is the last resort: every record of the epoch is
+    /// declared lost, the order of success against writers of the epoch
+    /// that may still run is given up, and the incarnations named are
+    /// banned for good. Apply refuses it once any member has a fence on
+    /// record: a forced end is the way then.
+    AbandonEpoch {
+        /// Identifies the request across relay retries.
+        request_id: [u8; 16],
+        /// The admin key that issued it.
+        by: ClientKey,
+        /// The epoch.
+        key: EpochKey,
+        /// Its sequencer, exactly as the registry has it. It is banned
+        /// like the members, also where it holds no copy.
+        sequencer: Incarnation,
+        /// Every member of the epoch, exactly as the registry has them.
+        /// The operator has confirmed by means outside the cluster that
+        /// each of them, and the sequencer, is destroyed or fenced.
+        members: Vec<Incarnation>,
+        /// Explicit waiver of the order of success across the epoch.
+        /// Apply rejects `false`.
+        waive_order: bool,
+        /// Explicit acceptance of the loss of the whole epoch. Apply
+        /// rejects `false`.
+        accept_loss: bool,
+        /// The operator's stated reason.
+        reason: String,
+    },
 }
 
 impl Command {
@@ -681,9 +710,10 @@ impl Command {
     /// again.
     pub fn admin_key(&self) -> Option<ClientKey> {
         match self {
-            Self::ForceEnd { by, .. } | Self::TokenCreate { by, .. } | Self::Promote { by, .. } => {
-                Some(*by)
-            }
+            Self::ForceEnd { by, .. }
+            | Self::TokenCreate { by, .. }
+            | Self::Promote { by, .. }
+            | Self::AbandonEpoch { by, .. } => Some(*by),
             // A stop that an operator confirms is the operator's command,
             // and the key that confirmed it is its author. A stop that the
             // sequencer or a later boot of its node proves is a node's own.
@@ -725,6 +755,16 @@ codec_enum!(Command {
     14 => Suspect { target, seq, failed },
     15 => Unsuspect { target, seq },
     16 => Promote { by, expect, nodes },
+    17 => AbandonEpoch {
+        request_id,
+        by,
+        key,
+        sequencer,
+        members,
+        waive_order,
+        accept_loss,
+        reason
+    },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -873,6 +913,11 @@ pub enum Applied {
         /// The voters once it is in effect.
         voters: Vec<ReplicaId>,
     },
+    /// The epoch is abandoned.
+    AbandonEpoch {
+        /// The incarnations that are banned for good.
+        banned: Vec<Incarnation>,
+    },
 }
 
 codec_enum!(Applied {
@@ -893,6 +938,7 @@ codec_enum!(Applied {
     14 => Suspect { up },
     15 => Unsuspect { up },
     16 => Promote { voters },
+    17 => AbandonEpoch { banned },
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1085,6 +1131,14 @@ impl RegistryView {
     pub fn active_generation(&self) -> Option<GenerationId> {
         self.cluster.generations.last().copied()
     }
+
+    /// Whether `boot` is banned for good, because an epoch it held was
+    /// abandoned. Nothing that boot says is taken, whoever passes it on.
+    pub fn is_banned(&self, boot: Incarnation) -> bool {
+        self.nodes
+            .get(&boot.node)
+            .is_some_and(|node| node.banned.contains(&boot))
+    }
 }
 
 /// Cluster-wide registry state.
@@ -1171,6 +1225,11 @@ pub struct NodeView {
     pub stopped: bool,
     /// The standing reports about its current boot, by reporting node.
     pub suspected_by: BTreeMap<NodeId, Suspicion>,
+    /// The boots of this node that are banned for good, because an epoch
+    /// they held was abandoned. Nothing is taken from one of them again:
+    /// no link, no proposal, no receipt. A later boot of the node is
+    /// another incarnation and is not among them.
+    pub banned: Vec<Incarnation>,
 }
 
 /// One shard as the registry sees it.
@@ -1295,9 +1354,88 @@ pub struct EpochView {
     /// and empty before. Until then readers ask `replicas`, and repairs
     /// read from the sources of the decision.
     pub locations: Vec<Location>,
+    /// What was recorded about its end. Whoever has to judge the epoch
+    /// reads it. The machines do not: what they act on is in the fields
+    /// above, which come from the same state.
+    pub evidence: Arc<EpochEvidence>,
+}
+
+/// Everything the registry recorded about how an epoch ended, for an
+/// operator who has to confirm a stop, force an end or abandon it.
+///
+/// The keys of operators and the reasons they gave are in it. They are
+/// for admins: whoever shows this to a client that may only read leaves
+/// them out.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EpochEvidence {
+    /// What each member answered, parallel to the epoch's `replicas`.
+    /// Read it with [`EpochView::evidence_of`]: a view that was built by
+    /// hand has none.
+    pub members: Vec<MemberEvidence>,
+    /// The bytes the sequencer reported as admitted when it asked for a
+    /// reseat.
+    pub reported_bytes: Option<u64>,
+    /// The first proof that the sequencer stopped.
+    pub stop: Option<StopEvidence>,
+    /// The final commit from the sequencer's own receipt, which can
+    /// arrive after another proof of the stop.
+    pub final_commit: Option<Offset>,
+    /// What the recovery was proven with, one receipt per holder.
+    pub receipts: Vec<RepairReceipt>,
+    /// What operators declared lost, in the order it applied.
+    pub forced: Vec<ForcedLoss>,
+    /// The abandonment, if the epoch ended by one.
+    pub abandoned: Option<Abandoned>,
+}
+
+/// What one member of an epoch answered when the epoch was closed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MemberEvidence {
+    /// Its fence.
+    pub fence: Option<FenceReceipt>,
+    /// Its report of the tail it holds.
+    pub tail: Option<TailReport>,
+}
+
+/// One loss that an operator declared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForcedLoss {
+    /// The slot that applied it.
+    pub slot: Slot,
+    /// The admin who declared it.
+    pub by: ClientKey,
+    /// The declared range, or `None` if the declaration fixed the end.
+    pub range: Option<OffsetRange>,
+    /// The holders the admin declared gone for good.
+    pub gone: Vec<Incarnation>,
+    /// The operator's stated reason.
+    pub reason: String,
+}
+
+/// The abandonment of an epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Abandoned {
+    /// The slot that applied it.
+    pub slot: Slot,
+    /// The admin who issued it.
+    pub by: ClientKey,
+    /// The incarnations it banned.
+    pub banned: Vec<Incarnation>,
+    /// The operator's stated reason.
+    pub reason: String,
 }
 
 impl EpochView {
+    /// What `node` answered as a member of this epoch, or `None` if it
+    /// is no member or nothing is recorded.
+    pub fn evidence_of(&self, node: NodeId) -> Option<&MemberEvidence> {
+        let index = self
+            .replicas
+            .iter()
+            .position(|member| member.node == node)?;
+        self.evidence.members.get(index)
+    }
+
     /// The incarnation of `node` that is a member of this epoch, if any.
     pub fn replica(&self, node: NodeId) -> Option<Incarnation> {
         self.replicas.iter().copied().find(|r| r.node == node)
@@ -1741,6 +1879,16 @@ mod tests {
                 expect: vec![ReplicaId(1)],
                 nodes: vec![NodeId(2), NodeId(3)],
             },
+            Command::AbandonEpoch {
+                request_id: [0x77; 16],
+                by: ClientKey([0x44; 32]),
+                key: key(),
+                sequencer: incarnation(1, 5),
+                members: vec![incarnation(1, 5), incarnation(2, 6), incarnation(3, 7)],
+                waive_order: true,
+                accept_loss: true,
+                reason: "the rack burned".to_owned(),
+            },
         ]
     }
 
@@ -1750,7 +1898,9 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..17).map(|tag| matches!(tag, 11 | 12 | 16)).collect();
+        let expected: Vec<bool> = (0..18)
+            .map(|tag| matches!(tag, 11 | 12 | 16 | 17))
+            .collect();
         assert_eq!(authors, expected);
     }
 
@@ -1845,10 +1995,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[17]),
+            Command::from_slice(&[18]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 17
+                tag: 18
             })
         );
     }
@@ -1960,6 +2110,9 @@ mod tests {
             Applied::Promote {
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
             },
+            Applied::AbandonEpoch {
+                banned: vec![incarnation(1, 5), incarnation(2, 6)],
+            },
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -2044,7 +2197,35 @@ mod tests {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         }
+    }
+
+    #[test]
+    fn a_members_evidence_is_found_by_its_node() {
+        let mut epoch = epoch_view(Phase::Fenced, 10, &[10, 10, 10]);
+        // A view that was built by hand has none, and says so.
+        assert_eq!(epoch.evidence_of(NodeId(2)), None);
+        let tail = MemberEvidence {
+            fence: None,
+            tail: None,
+        };
+        let fenced = MemberEvidence {
+            fence: Some(FenceReceipt {
+                key: key(),
+                member: incarnation(2, 6),
+                answered_by: incarnation(2, 6),
+                applied: Slot(9),
+            }),
+            tail: None,
+        };
+        epoch.evidence = Arc::new(EpochEvidence {
+            members: vec![tail.clone(), fenced.clone(), tail],
+            ..EpochEvidence::default()
+        });
+        // The lists are parallel: the second member is node 2.
+        assert_eq!(epoch.evidence_of(NodeId(2)), Some(&fenced));
+        assert_eq!(epoch.evidence_of(NodeId(9)), None);
     }
 
     #[test]

@@ -838,6 +838,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
+        // A boot that was banned with an epoch it held may still run.
+        // Nothing it says is evidence of anything and it is owed no
+        // answer. The transport closes its links when it learns of the
+        // ban, and what was on its way before that arrives here.
+        if self.view.is_banned(sender) {
+            return;
+        }
         match message {
             // A request arrives on a link its sender dialed, of the class
             // the seam gives it. The replica checks that for what it

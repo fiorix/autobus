@@ -600,6 +600,42 @@ fn only_a_voter_watches_and_only_others_that_run() {
 }
 
 #[test]
+fn a_banned_boot_is_not_watched_and_the_next_one_is() {
+    let mut post = Post::new(3, 5);
+    let view = post.rig.view();
+    let mut epochs = view.shards.iter().filter_map(|shard| shard.current());
+    let epoch = epochs.find(|epoch| epoch.sequencer.node != NodeId(ME));
+    let epoch = epoch.expect("one of four shards").clone();
+    let node = epoch.sequencer.node.0;
+    assert_eq!(epoch.replicas, [epoch.sequencer]);
+    post.rig
+        .reseat_shard(epoch.key.shard, &[], 0)
+        .expect("reseat");
+    let command = Command::AbandonEpoch {
+        request_id: [7; 16],
+        by: ADMIN,
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas,
+        waive_order: true,
+        accept_loss: true,
+        reason: "disk destroyed".to_owned(),
+    };
+    post.quiet_seconds(20);
+    post.rig.by(ME, command).expect("abandoned");
+    post.dead.insert(node, BOTH);
+    post.quiet_seconds(20);
+    let is_probed = |post: &Post| post.liveness.probed().any(|id| id == NodeId(node));
+    assert!(!is_probed(&post));
+
+    post.rig.boot(node);
+    post.quiet_seconds(4);
+    assert!(is_probed(&post));
+    let reported = (0..10).any(|_| !post.applied_second().is_empty());
+    assert!(reported, "the next boot is silent and nobody says so");
+}
+
+#[test]
 fn an_answer_counts_for_the_time_when_its_probe_left() {
     // Round n leaves after n seconds, and silence counts from the first.
     for (what, round, last_boot, silent_at) in [

@@ -16,8 +16,8 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::client::build_tls_config;
 use crate::peer::link::{
-    HandshakeError, LinkOutbound, ProbeError, ProbeResult, run_outbound_connection, run_probe,
-    validate_peer_in_view,
+    HandshakeError, LinkOutbound, ProbeError, ProbeResult, is_incarnation_banned,
+    run_outbound_connection, run_probe, validate_peer_in_view,
 };
 use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
 use crate::peer::signer::NodeSigner;
@@ -766,6 +766,10 @@ impl PeerState {
                     let _ = reg.close_tx.send(Some(DisconnectReason::LocalBootChanged));
                     continue;
                 }
+                if is_incarnation_banned(&new_view, new_local.node, new_local.boot) {
+                    let _ = reg.close_tx.send(Some(DisconnectReason::Banned));
+                    continue;
+                }
                 if reg.generation.is_some() && reg.generation != new_gen {
                     let _ = reg.close_tx.send(Some(DisconnectReason::GenerationChanged));
                     continue;
@@ -778,6 +782,10 @@ impl PeerState {
                     Some(node_view) => {
                         if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
                             let _ = reg.close_tx.send(Some(DisconnectReason::Blocked));
+                            continue;
+                        }
+                        if is_incarnation_banned(&new_view, peer_node, reg.origin.peer.boot) {
+                            let _ = reg.close_tx.send(Some(DisconnectReason::Banned));
                             continue;
                         }
                         if let Some(claimed_boot) = reg.origin.peer.boot
@@ -849,6 +857,9 @@ impl PeerState {
 
     fn desired_outbound_targets(&self) -> HashMap<(NodeId, LinkClass), DialerTarget> {
         let (view, local) = self.snapshot();
+        if is_incarnation_banned(&view, local.node, local.boot) {
+            return HashMap::new();
+        }
         let mut out = HashMap::new();
         for (&node_id, node_view) in view.nodes.iter() {
             if node_id == local.node {
@@ -1284,6 +1295,7 @@ mod tests {
                 boot: Some(Slot(5)),
                 stopped: false,
                 suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
             },
         );
         nodes.insert(
@@ -1300,6 +1312,7 @@ mod tests {
                 boot: Some(Slot(6)),
                 stopped: false,
                 suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
             },
         );
         Arc::new(RegistryView {

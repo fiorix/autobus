@@ -17,9 +17,10 @@ use autobus_core::ingress::{AdminError, Backend};
 use autobus_core::position::Position;
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
-    ClusterView, Command, Decision, EpochView, IdHold, Location, NodeState, NodeView, Phase,
-    RegistryView, Rejected, Settings, ShardView, StopEvidence, Suspicion, TokenView, VoterChange,
-    WriteCap,
+    Abandoned, ClusterView, Command, Decision, EpochEvidence, EpochView, FenceReceipt, ForcedLoss,
+    IdHold, Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Rejected,
+    RepairReceipt, Settings, ShardView, StopEvidence, Suspicion, TailReport, TokenView,
+    VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
     ERR_CODE_CONFLICT, ERR_CODE_INVALID_REQUEST, ERR_CODE_PERMISSION_DENIED,
@@ -31,9 +32,9 @@ use autobus_nats::proto::{
 };
 use autobus_nats::{
     Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, MAX_OPERATOR_REASON_BYTES,
-    NKeySeed, NodeListRequest, NodePromoteRequest, Server, ServerConfig, ShardConfirmStopRequest,
-    ShardInfoResponse, ShardListRequest, TokenListRequest, encode_lower_hex,
-    encode_user_public_key,
+    NKeySeed, NodeListRequest, NodePromoteRequest, Server, ServerConfig, ShardAbandonEpochRequest,
+    ShardConfirmStopRequest, ShardInfoResponse, ShardListRequest, TokenListRequest,
+    encode_lower_hex, encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -83,6 +84,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 boot: if id == 6 { None } else { Some(Slot(10 + id)) },
                 stopped: id == 6,
                 suspected_by,
+                banned: Vec::new(),
             },
         );
     }
@@ -121,6 +123,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         })],
         high_water: Some(Epoch::FIRST),
         trim: Position::new(GEN2, Epoch::FIRST, off(10)),
@@ -172,6 +175,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 stopped: false,
                 recovered: None,
                 locations: Vec::new(),
+                evidence: Arc::default(),
             }),
             Arc::new(EpochView {
                 key: k1_2,
@@ -189,6 +193,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 stopped: false,
                 recovered: None,
                 locations: Vec::new(),
+                evidence: Arc::default(),
             }),
         ],
         high_water: Epoch::new(2),
@@ -230,6 +235,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             stopped: false,
             recovered: None,
             locations: Vec::new(),
+            evidence: Arc::default(),
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -1269,6 +1275,750 @@ async fn shard_confirm_stop_api_enforces_permissions_validation_and_rejections()
     admin_client.close().await;
     read_client.close().await;
     pub_read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn shard_info_and_list_evidence_redacts_operator_details_for_read_and_shows_for_admin() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let mut view = (*build_rich_view()).clone();
+
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let op_key = admin_seed.client_key();
+    let op_nkey = encode_user_public_key(op_key);
+    backend.grant_key(op_key, Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    let stop_reason = "operator-stop-secret-reason";
+    let forced_reason = "operator-forced-secret-reason";
+    let abandon_reason = "operator-abandon-secret-reason";
+
+    let s1_k1 = view.shards[1].epochs[0].key;
+    let s1_mut = Arc::make_mut(&mut view.shards[1]);
+    let ep1_mut = Arc::make_mut(&mut s1_mut.epochs[0]);
+    ep1_mut.stopped = true;
+    ep1_mut.evidence = Arc::new(EpochEvidence {
+        members: vec![
+            MemberEvidence {
+                fence: Some(FenceReceipt {
+                    key: s1_k1,
+                    member: inc(1, 11),
+                    answered_by: inc(1, 11),
+                    applied: Slot(31),
+                }),
+                tail: Some(TailReport {
+                    clean: false,
+                    floor: Offset::ZERO,
+                    tail: off(139),
+                    beyond: vec![OffsetRange::new(off(150), off(200)).expect("beyond")],
+                    unavailable: vec![OffsetRange::new(off(140), off(149)).expect("unavail")],
+                    committed: off(200),
+                    retained_bytes: 16_384,
+                }),
+            },
+            MemberEvidence {
+                fence: Some(FenceReceipt {
+                    key: s1_k1,
+                    member: inc(2, 12),
+                    answered_by: inc(2, 12),
+                    applied: Slot(31),
+                }),
+                tail: None,
+            },
+            MemberEvidence::default(),
+        ],
+        reported_bytes: Some(24_576),
+        stop: Some(StopEvidence::Operator {
+            key: op_key,
+            reason: stop_reason.into(),
+        }),
+        final_commit: Some(off(200)),
+        receipts: vec![RepairReceipt {
+            key: s1_k1,
+            decided_at: Slot(32),
+            holder: inc(3, 13),
+            ranges: vec![
+                OffsetRange::new(off(121), off(139)).expect("r1"),
+                OffsetRange::new(off(150), off(200)).expect("r2"),
+            ],
+        }],
+        forced: vec![ForcedLoss {
+            slot: Slot(32),
+            by: op_key,
+            range: Some(OffsetRange::new(off(140), off(149)).expect("forced")),
+            gone: vec![inc(4, 14)],
+            reason: forced_reason.into(),
+        }],
+        abandoned: Some(Abandoned {
+            slot: Slot(35),
+            by: op_key,
+            banned: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
+            reason: abandon_reason.into(),
+        }),
+    });
+    backend.set_registry_view(Some(Arc::new(view)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| async move {
+        Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(3),
+            verbose: false,
+        })
+        .await
+        .expect("connect")
+    };
+
+    let read_client = connect(read_seed).await;
+    let admin_client = connect(admin_seed).await;
+
+    // 1. Read-only caller sees fences, tails, reported_bytes, stop kind,
+    //    final_commit, receipts, forced loss slot/range/gone, abandoned slot/banned,
+    //    and ZERO operator keys or reasons.
+    let read_info = read_client
+        .shard_info(ShardId(1))
+        .await
+        .expect("read shard info");
+    let read_wire = serde_json::to_string(&read_info).expect("serialize read");
+    assert!(!read_wire.contains(&op_nkey));
+    assert!(!read_wire.contains(stop_reason));
+    assert!(!read_wire.contains(forced_reason));
+    assert!(!read_wire.contains(abandon_reason));
+
+    let rep = &read_info.epochs[0];
+    assert_eq!(rep.reported_bytes, Some(24_576));
+    assert_eq!(rep.final_commit, Some(200));
+    assert_eq!(rep.member_evidence.len(), 2);
+    assert_eq!(
+        rep.member_evidence[0].tail.as_ref().expect("tail").tail,
+        139
+    );
+    assert_eq!(rep.stop_evidence.as_ref().expect("stop").kind, "operator");
+    assert_eq!(rep.stop_evidence.as_ref().expect("stop").operator_key, None);
+    assert_eq!(rep.stop_evidence.as_ref().expect("stop").reason, None);
+    assert_eq!(rep.receipts.len(), 1);
+    assert_eq!(rep.forced_losses.len(), 1);
+    assert_eq!(rep.forced_losses[0].operator_key, None);
+    assert_eq!(rep.forced_losses[0].reason, None);
+    assert_eq!(rep.abandoned.as_ref().expect("abandoned").banned.len(), 3);
+    assert_eq!(
+        rep.abandoned.as_ref().expect("abandoned").operator_key,
+        None
+    );
+    assert_eq!(rep.abandoned.as_ref().expect("abandoned").reason, None);
+
+    // 2. Admin caller sees the exact same evidence PLUS operator keys and reasons.
+    let admin_info = admin_client
+        .shard_info(ShardId(1))
+        .await
+        .expect("admin shard info");
+    let aep = &admin_info.epochs[0];
+    assert_eq!(
+        aep.stop_evidence
+            .as_ref()
+            .expect("stop")
+            .operator_key
+            .as_deref(),
+        Some(op_nkey.as_str())
+    );
+    assert_eq!(
+        aep.stop_evidence.as_ref().expect("stop").reason.as_deref(),
+        Some(stop_reason)
+    );
+    assert_eq!(
+        aep.forced_losses[0].operator_key.as_deref(),
+        Some(op_nkey.as_str())
+    );
+    assert_eq!(aep.forced_losses[0].reason.as_deref(), Some(forced_reason));
+    assert_eq!(
+        aep.abandoned
+            .as_ref()
+            .expect("abandoned")
+            .operator_key
+            .as_deref(),
+        Some(op_nkey.as_str())
+    );
+    assert_eq!(
+        aep.abandoned.as_ref().expect("abandoned").reason.as_deref(),
+        Some(abandon_reason)
+    );
+
+    // 3. SHARD.LIST exposes compact evidence summaries without leaking operator fields.
+    let list = read_client
+        .shard_list(&ShardListRequest::default())
+        .await
+        .expect("shard list");
+    let list_wire = serde_json::to_string(&list).expect("serialize list");
+    assert!(!list_wire.contains(&op_nkey));
+    assert!(!list_wire.contains(stop_reason));
+    assert!(!list_wire.contains(forced_reason));
+    assert!(!list_wire.contains(abandon_reason));
+    let s1 = &list.shards[1];
+    assert_eq!(s1.loss_ranges_count, 1);
+    assert_eq!(s1.forced_loss_count, 1);
+    assert_eq!(s1.abandoned_epochs, 1);
+    assert_eq!(s1.receipt_count, 1);
+    assert_eq!(s1.retained_bytes, 16_384);
+    assert_eq!(s1.reported_bytes, Some(24_576));
+    assert_eq!(s1.oldest_unresolved_stop_kind.as_deref(), Some("operator"));
+    assert_eq!(s1.oldest_unresolved_final_commit, Some(200));
+    assert_eq!(s1.oldest_unresolved_tails_reported, Some(1));
+
+    read_client.close().await;
+    admin_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and_rejections() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    let mut view = (*build_rich_view()).clone();
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+
+    // Shard 2 epoch 1: superseded unfenced Closing epoch with sequencer-only
+    // node 4 and replicas 1, 2, 3 plus open successor epoch 2.
+    let s2_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(2),
+        epoch: Epoch::FIRST,
+    };
+    let s2_k2 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(2),
+        epoch: Epoch::new(2).expect("epoch 2"),
+    };
+    {
+        let s2 = Arc::make_mut(&mut view.shards[2]);
+        s2.current = Some(s2_k2);
+        s2.high_water = Epoch::new(2);
+        s2.epochs = vec![
+            Arc::new(EpochView {
+                key: s2_k1,
+                sequencer: inc(4, 14),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(40)),
+                phase: Phase::Closing,
+                last_transition_ms: 20_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+            Arc::new(EpochView {
+                key: s2_k2,
+                sequencer: inc(2, 12),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(5, 15)],
+                dedup_window_ms: 120_000,
+                created: Slot(40),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 20_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+        ];
+    }
+
+    // Shard 0 epoch 1: Fenced epoch with ONE member fenced so we verify
+    // refusal once any member has a fence on record (ForceEnd is the way).
+    let s0_k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0_k2 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("epoch 2"),
+    };
+    {
+        let s0 = Arc::make_mut(&mut view.shards[0]);
+        s0.current = Some(s0_k2);
+        s0.high_water = Epoch::new(2);
+        s0.epochs = vec![
+            Arc::new(EpochView {
+                key: s0_k1,
+                sequencer: inc(1, 11),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(20),
+                superseded: Some(Slot(35)),
+                phase: Phase::Fenced,
+                last_transition_ms: 18_000,
+                fenced: vec![NodeId(1)],
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+            Arc::new(EpochView {
+                key: s0_k2,
+                sequencer: inc(2, 12),
+                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                dedup_window_ms: 120_000,
+                created: Slot(35),
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 18_000,
+                fenced: Vec::new(),
+                committed_prefix: Offset::ZERO,
+                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            }),
+        ];
+    }
+    backend.set_registry_view(Some(Arc::new(view)));
+
+    let admin_seed = NKeySeed::generate_user();
+    let other_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(other_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| async move {
+        Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(3),
+            verbose: false,
+        })
+        .await
+        .expect("connect")
+    };
+
+    let admin_client = connect(admin_seed.clone()).await;
+    let read_client = connect(read_seed).await;
+
+    let req_id = [0xAB; 16];
+    let valid_req = ShardAbandonEpochRequest {
+        request_id: Some(encode_lower_hex(&req_id)),
+        shard: 2,
+        generation: GEN2.to_string(),
+        epoch: 1,
+        sequencer: format!("{GEN2}:4:14"),
+        members: vec![
+            format!("{GEN2}:3:13"),
+            format!("{GEN2}:1:11"),
+            format!("{GEN2}:2:12"),
+        ],
+        waive_linearizability: true,
+        accept_loss: true,
+        reason: "nodes 1,2,3,4 lost in rack power event".into(),
+    };
+
+    // 1. Non-admin caller is refused with 403 and never reaches Backend::admin.
+    assert!(matches!(
+        read_client.abandon_epoch(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403
+                && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+                && !env.error.retryable
+    ));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 2. Missing either safety flag or bad inputs fail with 400 before Backend::admin.
+    let mut no_waive = valid_req.clone();
+    no_waive.waive_linearizability = false;
+    let mut no_loss = valid_req.clone();
+    no_loss.accept_loss = false;
+    let mut bad_req_id = valid_req.clone();
+    bad_req_id.request_id = Some("short".into());
+    let mut empty_members = valid_req.clone();
+    empty_members.members.clear();
+    let mut dup_member = valid_req.clone();
+    dup_member.members.push(format!("{GEN2}:1:11"));
+    let mut blank_reason = valid_req.clone();
+    blank_reason.reason = "   ".into();
+
+    for bad in [
+        no_waive,
+        no_loss,
+        bad_req_id,
+        empty_members,
+        dup_member,
+        blank_reason,
+    ] {
+        assert!(matches!(
+            admin_client.abandon_epoch(&bad).await,
+            Err(ClientError::Server(ref env))
+                if env.error.code == 400
+                    && env.error.err_code == ERR_CODE_INVALID_REQUEST
+                    && !env.error.retryable
+        ));
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 3. Raw wire JSON attempting to spoof `by` is rejected with 400.
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("ws");
+    let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+    let nonce = loop {
+        let Some(Ok(Message::Binary(data))) = ws.next().await else {
+            panic!("expected INFO");
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Info(info)) = parser.next_op().expect("info") {
+            break info.nonce.expect("nonce");
+        }
+    };
+    let conn = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(admin_seed.public_key()),
+        sig: Some(admin_seed.sign_nonce(&nonce).expect("sig")),
+        protocol: Some(1),
+        headers: true,
+        ..ConnectInfo::default()
+    };
+    let spoofed = format!(
+        r#"{{"shard":2,"generation":"{GEN2}","epoch":1,"sequencer":"{GEN2}:4:14","members":["{GEN2}:1:11","{GEN2}:2:12","{GEN2}:3:13"],"waive_linearizability":true,"accept_loss":true,"reason":"ok","by":"{}"}}"#,
+        other_seed.client_key()
+    );
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&encode_connect(&conn));
+    raw.extend_from_slice(&encode_sub("_INBOX.ab.*", "1"));
+    raw.extend_from_slice(&encode_pub(
+        "$AB.API.SHARD.ABANDON_EPOCH",
+        Some("_INBOX.ab.1"),
+        spoofed.as_bytes(),
+    ));
+    ws.send(Message::Binary(Bytes::from(raw)))
+        .await
+        .expect("send raw");
+    let spoof_err: ErrorEnvelope = loop {
+        let Some(Ok(Message::Binary(data))) = ws.next().await else {
+            panic!("expected reply");
+        };
+        parser.feed(&data);
+        if let Some(ServerOp::Msg { payload, .. }) = parser.next_op().expect("msg") {
+            break serde_json::from_slice(&payload).expect("err json");
+        }
+    };
+    assert_eq!(spoof_err.error.code, 400);
+    assert_eq!(spoof_err.error.err_code, ERR_CODE_INVALID_REQUEST);
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 4. Author mismatch at Backend::admin returns AdminError::NotAdmin.
+    let mismatch = backend
+        .admin(
+            other_seed.client_key(),
+            Command::AbandonEpoch {
+                request_id: [0x11; 16],
+                by: admin_seed.client_key(),
+                key: s2_k1,
+                sequencer: inc(4, 14),
+                members: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                waive_order: true,
+                accept_loss: true,
+                reason: "spoof".into(),
+            },
+        )
+        .await;
+    assert_eq!(mismatch, Err(AdminError::NotAdmin));
+
+    // 5. Refusal once ANY member has a fence on record (Closing with fence -> 409 wrong_state).
+    let fenced_closing_req = ShardAbandonEpochRequest {
+        request_id: None,
+        shard: 0,
+        generation: GEN2.to_string(),
+        epoch: 1,
+        sequencer: format!("{GEN2}:1:11"),
+        members: vec![
+            format!("{GEN2}:1:11"),
+            format!("{GEN2}:2:12"),
+            format!("{GEN2}:3:13"),
+        ],
+        waive_linearizability: true,
+        accept_loss: true,
+        reason: "already fenced".into(),
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&fenced_closing_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "wrong_state"
+                && !env.error.retryable
+                && env.error.description.contains("force-end")
+    ));
+
+    // 5b. Missing member -> 409 incomplete_evidence; wrong boot of a member -> 409 not_member.
+    let missing_member_req = ShardAbandonEpochRequest {
+        request_id: None,
+        members: vec![format!("{GEN2}:1:11"), format!("{GEN2}:2:12")],
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&missing_member_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "incomplete_evidence"
+                && !env.error.retryable
+                && env.error.description.contains('3')
+    ));
+
+    let wrong_boot_member_req = ShardAbandonEpochRequest {
+        request_id: None,
+        members: vec![
+            format!("{GEN2}:1:11"),
+            format!("{GEN2}:2:99"),
+            format!("{GEN2}:3:13"),
+        ],
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&wrong_boot_member_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "not_member"
+                && !env.error.retryable
+                && env.error.description.contains('2')
+    ));
+
+    // 6. Accepted abandon-epoch binds `by: caller`, canonicalizes `members`,
+    //    returns banned incarnations (including sequencer-only node 4), updates
+    //    SHARD.INFO (admin vs read redaction) and NODE.LIST banned list.
+    let before = backend.recorded_admin_commands().len();
+    let resp = admin_client
+        .abandon_epoch(&valid_req)
+        .await
+        .expect("abandon epoch ok");
+    assert_eq!(resp.shard, 2);
+    assert_eq!(resp.generation, GEN2.to_string());
+    assert_eq!(resp.epoch, 1);
+    assert_eq!(resp.sequencer, format!("{GEN2}:4:14"));
+    assert_eq!(
+        resp.banned,
+        vec![
+            format!("{GEN2}:1:11"),
+            format!("{GEN2}:2:12"),
+            format!("{GEN2}:3:13"),
+            format!("{GEN2}:4:14"),
+        ]
+    );
+
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(
+        cmds[before],
+        (
+            admin_seed.client_key(),
+            Command::AbandonEpoch {
+                request_id: req_id,
+                by: admin_seed.client_key(),
+                key: s2_k1,
+                sequencer: inc(4, 14),
+                members: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                waive_order: true,
+                accept_loss: true,
+                reason: "nodes 1,2,3,4 lost in rack power event".into(),
+            }
+        )
+    );
+
+    // Repeating with the same request_id + fields succeeds idempotently.
+    let repeat = admin_client
+        .abandon_epoch(&valid_req)
+        .await
+        .expect("idempotent repeat ok");
+    assert_eq!(repeat, resp);
+
+    // Reusing the same request_id with different fields -> 409 nonce_conflict.
+    let mut conflict = valid_req.clone();
+    conflict.reason = "different reason with same request_id".into();
+    assert!(matches!(
+        admin_client.abandon_epoch(&conflict).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_CONFLICT
+                && env.error.reason == "nonce_conflict"
+                && !env.error.retryable
+    ));
+
+    // Verify SHARD.INFO shows abandonment (redacted for read, full for admin)
+    // and NODE.LIST shows the banned incarnations.
+    let admin_s2 = admin_client.shard_info(ShardId(2)).await.expect("admin s2");
+    assert_eq!(admin_s2.epochs[0].phase, "recovered");
+    let ab_admin = admin_s2.epochs[0].abandoned.as_ref().expect("abandoned");
+    assert_eq!(ab_admin.banned, resp.banned);
+    assert_eq!(
+        ab_admin.operator_key.as_deref(),
+        Some(encode_user_public_key(admin_seed.client_key()).as_str())
+    );
+    assert_eq!(
+        ab_admin.reason.as_deref(),
+        Some("nodes 1,2,3,4 lost in rack power event")
+    );
+
+    let read_s2 = read_client.shard_info(ShardId(2)).await.expect("read s2");
+    let ab_read = read_s2.epochs[0].abandoned.as_ref().expect("abandoned");
+    assert_eq!(ab_read.banned, resp.banned);
+    assert_eq!(ab_read.operator_key, None);
+    assert_eq!(ab_read.reason, None);
+
+    let nodes = read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("node list");
+    assert_eq!(nodes.nodes[0].banned, vec![format!("{GEN2}:1:11")]);
+    assert_eq!(nodes.nodes[3].banned, vec![format!("{GEN2}:4:14")]);
+
+    // 7. Remaining rejection mappings.
+    // Open epoch -> 409 wrong_state.
+    let open_req = ShardAbandonEpochRequest {
+        request_id: None,
+        shard: 2,
+        generation: GEN2.to_string(),
+        epoch: 2,
+        sequencer: format!("{GEN2}:2:12"),
+        members: vec![
+            format!("{GEN2}:1:11"),
+            format!("{GEN2}:2:12"),
+            format!("{GEN2}:5:15"),
+        ],
+        waive_linearizability: true,
+        accept_loss: true,
+        reason: "open epoch".into(),
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&open_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "wrong_state"
+                && env.error.description.contains("open")
+    ));
+
+    // Already recovered epoch with fresh request_id -> 409 wrong_state.
+    let mut fresh_recovered = valid_req.clone();
+    fresh_recovered.request_id = None;
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "wrong_state"
+                && env.error.description.contains("recovered")
+    ));
+
+    // Unknown epoch -> 404 not_found.
+    let unknown_ep = ShardAbandonEpochRequest {
+        request_id: None,
+        epoch: 99,
+        ..valid_req.clone()
+    };
+    assert!(matches!(
+        admin_client.abandon_epoch(&unknown_ep).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 404 && env.error.reason == "not_found"
+    ));
+
+    // Scripted NotMember, Invalid, NotPermitted, Contradiction, NotReady, TooLarge, UnknownOutcome.
+    backend.script_admin(Ok(Err(Rejected::NotMember { node: NodeId(77) })));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409 && env.error.reason == "not_member"
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::Invalid)));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 400 && env.error.reason == "invalid_request"
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::NotPermitted)));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+    ));
+
+    backend.script_admin(Ok(Err(Rejected::Contradiction { node: NodeId(2) })));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409 && env.error.reason == "contradiction"
+    ));
+
+    backend.script_admin(Err(AdminError::NotReady));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 503
+                && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                && env.error.retryable
+    ));
+
+    backend.script_admin(Err(AdminError::TooLarge));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 413 && env.error.err_code == ERR_CODE_TOO_LARGE
+    ));
+
+    backend.script_admin(Err(AdminError::UnknownOutcome));
+    assert!(matches!(
+        admin_client.abandon_epoch(&fresh_recovered).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 504 && env.error.err_code == ERR_CODE_UNKNOWN_OUTCOME
+    ));
+
+    admin_client.close().await;
+    read_client.close().await;
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
