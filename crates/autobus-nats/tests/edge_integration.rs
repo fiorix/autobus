@@ -1710,3 +1710,89 @@ async fn client_fails_over_after_close_during_auth_when_info_advertised_peer() {
     handle2.shutdown();
     task2.await.expect("node 2 stopped");
 }
+
+#[tokio::test]
+async fn close_all_clients_spreads_disconnects_within_250ms_jitter_bound() {
+    const CLIENT_COUNT: usize = 24;
+    const JITTER: Duration = Duration::from_millis(250);
+    // `tokio/test-util` is not enabled in this workspace, so this test measures
+    // real loopback sockets on wall-clock time. A +150 ms margin above the 250 ms
+    // jitter ceiling absorbs Tokio worker scheduling and loopback TCP/WebSocket
+    // close delivery under parallel `cargo test` load while still failing cleanly
+    // if jitter is raised materially above 250 ms (e.g. 500 ms).
+    const MAX_ALLOWED: Duration = Duration::from_millis(400);
+
+    let backend = StubBackend::new(ClusterId([0x41; 16]), GenerationId([0x42; 16]));
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    let mut sockets = Vec::with_capacity(CLIENT_COUNT);
+    for _ in 0..CLIENT_COUNT {
+        sockets.push(raw_ws_connect_and_auth(&url, &seed).await);
+    }
+
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<Duration>();
+    let start = std::time::Instant::now();
+    let mut readers = Vec::with_capacity(CLIENT_COUNT);
+    for (mut ws, mut parser) in sockets {
+        let tx = closed_tx.clone();
+        readers.push(tokio::spawn(async move {
+            let op = next_server_op(&mut ws, &mut parser).await;
+            assert_eq!(op, None, "expected clean close, got {op:?}");
+            let _ = tx.send(start.elapsed());
+        }));
+    }
+    drop(closed_tx);
+
+    // Let reader tasks park on ws.next() before firing close_all_clients.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let close_started = std::time::Instant::now();
+    handle.close_all_clients(JITTER);
+
+    let mut close_offsets = Vec::with_capacity(CLIENT_COUNT);
+    let deadline = tokio::time::Instant::now() + MAX_ALLOWED;
+    while close_offsets.len() < CLIENT_COUNT {
+        match tokio::time::timeout_at(deadline, closed_rx.recv()).await {
+            Ok(Some(at)) => {
+                close_offsets.push(at.saturating_sub(close_started.duration_since(start)));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                panic!(
+                    "isolation close exceeded {MAX_ALLOWED:?} bound: {} of {CLIENT_COUNT} clients still open (closed so far: {close_offsets:?})",
+                    CLIENT_COUNT - close_offsets.len()
+                );
+            }
+        }
+    }
+
+    assert_eq!(close_offsets.len(), CLIENT_COUNT);
+    let min_t = *close_offsets.iter().min().expect("non-empty");
+    let max_t = *close_offsets.iter().max().expect("non-empty");
+    assert!(
+        max_t <= MAX_ALLOWED,
+        "latest close {max_t:?} exceeded {MAX_ALLOWED:?} bound (min={min_t:?})"
+    );
+    // Spread check: 24 uniform draws in [0, 250 ms] must not all close together
+    // at t=0 or all wait until the end of the window.
+    assert!(
+        min_t < Duration::from_millis(200),
+        "earliest close {min_t:?} was not spread into the jitter window (max={max_t:?})"
+    );
+    assert!(
+        max_t.saturating_sub(min_t) >= Duration::from_millis(50),
+        "clients closed too tightly together (min={min_t:?}, max={max_t:?}, offsets={close_offsets:?})"
+    );
+
+    for reader in readers {
+        reader.await.expect("reader joined");
+    }
+    handle.shutdown();
+    task.await.expect("server stopped");
+}

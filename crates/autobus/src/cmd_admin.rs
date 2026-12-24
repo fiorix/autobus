@@ -3206,24 +3206,36 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                 .iter()
                 .map(|r| format!("{}:{}", r.first, r.last))
                 .collect();
-            writeln!(
-                out,
-                "  no_holder_on_record: {} (no node is on record for this range; declare lost without giving up any node:)",
-                ranges.join(",")
-            )?;
-            if let Some(dec) = &ep.decision {
-                for (idx, r) in ep.unheld_repair_ranges.iter().enumerate() {
-                    writeln!(
-                        out,
-                        "    autobus shard force-end {} --generation {} --epoch {} --expected-state {} --decision-version {} --loss-range {}:{} --accept-loss",
-                        ep.shard,
-                        ep.generation,
-                        ep.epoch,
-                        ep.phase,
-                        dec.version.saturating_add(idx as u32),
-                        r.first,
-                        r.last
-                    )?;
+            if let Some(remaining_s) = ep.unheld_search_remaining_s {
+                writeln!(
+                    out,
+                    "  no_holder_on_record: {} (recovery is still looking for a copy, try again after {} s)",
+                    ranges.join(","),
+                    remaining_s
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  no_holder_on_record: {} (no node is on record for this range; declare lost without giving up any node:)",
+                    ranges.join(",")
+                )?;
+                if let Some(dec) = &ep.decision {
+                    for (idx, r) in ep.unheld_repair_ranges.iter().enumerate() {
+                        writeln!(
+                            out,
+                            "    autobus shard force-end {} --generation {} --epoch {} --expected-state {} --decision-version {} --loss-range {}:{} --accept-loss",
+                            ep.shard,
+                            ep.generation,
+                            ep.epoch,
+                            ep.phase,
+                            dec.version.saturating_add(idx as u32),
+                            r.first,
+                            r.last
+                        )?;
+                    }
+                }
+                for node_id in &ep.unheld_down_members {
+                    writeln!(out, "    node {node_id} is down and may still have it")?;
                 }
             }
         }
@@ -4164,6 +4176,8 @@ mod tests {
                 repair_from: 0,
                 repair_ranges: vec![OffsetRangeInfo { first: 1, last: 7 }],
                 unheld_repair_ranges: vec![OffsetRangeInfo { first: 5, last: 5 }],
+                unheld_search_remaining_s: Some(5),
+                unheld_down_members: vec![3],
                 stopped: true,
                 recovered_slot: None,
                 decision: Some(DecisionInfo {
@@ -4185,8 +4199,32 @@ mod tests {
                 abandoned: None,
             }],
         };
+        // While search is still under way, shard info reports remaining wait and
+        // does not print the force-end command yet.
+        let mut early_info_buf = Vec::new();
+        write_shard_info_text(&mut early_info_buf, &info).expect("early shard info text");
+        let early_info_text = String::from_utf8(early_info_buf).expect("utf8");
+        assert!(
+            early_info_text.contains("retained_bytes=unknown"),
+            "text={early_info_text}"
+        );
+        assert!(
+            early_info_text.contains(
+                "no_holder_on_record: 5:5 (recovery is still looking for a copy, try again after 5 s)"
+            ),
+            "text={early_info_text}"
+        );
+        assert!(
+            !early_info_text.contains("autobus shard force-end"),
+            "text={early_info_text}"
+        );
+
+        // Once the wait has elapsed, shard info prints the force-end command and
+        // names any down member that may still come back with the record.
+        let mut ready_info = info;
+        ready_info.epochs[0].unheld_search_remaining_s = None;
         let mut info_buf = Vec::new();
-        write_shard_info_text(&mut info_buf, &info).expect("shard info text");
+        write_shard_info_text(&mut info_buf, &ready_info).expect("shard info text");
         let info_text = String::from_utf8(info_buf).expect("utf8");
         assert!(
             info_text.contains("retained_bytes=unknown"),
@@ -4200,6 +4238,10 @@ mod tests {
             info_text.contains(&format!(
                 "autobus shard force-end 1 --generation {gen_id} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
             )),
+            "text={info_text}"
+        );
+        assert!(
+            info_text.contains("node 3 is down and may still have it"),
             "text={info_text}"
         );
 
