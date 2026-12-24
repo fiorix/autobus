@@ -37,6 +37,10 @@ use autobus_core::wire::{
 
 /// How long the coordinator waits for an answer before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
+
+/// How long a node that has yet to hear of a decision is left to catch up
+/// before it is asked again. It said so itself, and will be there soon.
+const BEHIND_AGAIN: Duration = Duration::from_millis(50);
 /// How long the coordinator waits for a proposal to show in the registry
 /// before it makes it again.
 const PROPOSE_AGAIN: Duration = Duration::from_secs(1);
@@ -132,6 +136,15 @@ struct Recovery {
     // stop. Each is repeated on its own schedule.
     seal_asked_at: Option<MonoTime>,
     stop_asked_at: Option<MonoTime>,
+    // The members, and the old sequencer, that were behind when they were
+    // asked, and when each is asked again.
+    behind: BTreeMap<NodeId, MonoTime>,
+    stop_behind: Option<MonoTime>,
+    // This node acts in the place of whoever should, and the last thing
+    // that happened to the epoch, at this registry time, was its own
+    // doing. It goes on, and leaves again when somebody else moves the
+    // epoch.
+    own_move: Option<u64>,
     stop: Option<StopEvidence>,
     receipts: Vec<RepairReceipt>,
     // The verification or copy asked of each holder for each stretch.
@@ -189,6 +202,18 @@ struct Recovery {
 }
 
 impl Recovery {
+    // Whether it was this node that brought `epoch` to where it stands:
+    // the phase is the one it had proposed, or nothing has happened since
+    // that was so.
+    fn moved(&self, epoch: &EpochView) -> bool {
+        let proposed = self.proposed.map(|(_, kind, _)| kind);
+        let own = matches!(
+            (proposed, epoch.phase),
+            (Some("fenced"), Phase::Fenced) | (Some("decided"), Phase::Decided)
+        );
+        (self.phase != Some(epoch.phase) && own) || self.own_move == Some(epoch.last_transition_ms)
+    }
+
     // Grows whenever new evidence arrives, so a proposal is repeated at
     // once when it can say more and otherwise only after a pause.
     fn evidence(&self) -> usize {
@@ -339,6 +364,25 @@ impl Coordinator {
                     if !refuted && !earlier {
                         recovery.answers.insert(node, answer);
                     }
+                }
+            }
+            Reply::SealBehind { member, .. } => {
+                let ours = self.view.epoch(member.key).is_some_and(|epoch| {
+                    epoch.replica(member.replica.node) == Some(member.replica)
+                });
+                if let Some(recovery) = self.recoveries.get_mut(&member.key).filter(|_| ours) {
+                    recovery
+                        .behind
+                        .insert(member.replica.node, now + BEHIND_AGAIN);
+                }
+            }
+            Reply::StopBehind { key, sequencer, .. } => {
+                let ours = self
+                    .view
+                    .epoch(key)
+                    .is_some_and(|epoch| epoch.sequencer == sequencer);
+                if let Some(recovery) = self.recoveries.get_mut(&key).filter(|_| ours) {
+                    recovery.stop_behind = Some(now + BEHIND_AGAIN);
                 }
             }
             Reply::Stopped {
@@ -707,6 +751,8 @@ impl Coordinator {
                     .min();
                 [
                     recovery.seal_asked_at.map(|at| at + ASK_AGAIN),
+                    recovery.behind.values().min().copied(),
+                    recovery.stop_behind,
                     recovery.stop_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.proposed.map(|(at, ..)| at + PROPOSE_AGAIN),
                     verifying,
@@ -877,11 +923,18 @@ impl Coordinator {
             // Every outstanding epoch is fenced without waiting for the
             // repair of an older one. Unresolved epochs come oldest first.
             for epoch in shard.unresolved() {
-                if !acts && !self.takes_over(shard, epoch) {
+                let steps_in = !acts && self.takes_over(shard, epoch);
+                let goes_on = !acts
+                    && self
+                        .recoveries
+                        .get(&epoch.key)
+                        .is_some_and(|recovery| recovery.moved(epoch));
+                if !acts && !steps_in && !goes_on {
                     continue;
                 }
                 live.insert(epoch.key);
                 let mut recovery = self.recoveries.remove(&epoch.key).unwrap_or_default();
+                recovery.own_move = goes_on.then_some(epoch.last_transition_ms);
                 if recovery.phase != Some(epoch.phase) {
                     // A proposal made in an earlier phase has had its
                     // answer: the phase moved.
@@ -921,32 +974,46 @@ impl Coordinator {
         let Some(superseded) = epoch.superseded else {
             return;
         };
+        // Everybody who owes an answer is asked at a pace. One that was
+        // behind is asked again as soon as it can have caught up: the
+        // wait for clean answers is as long as that pace, and a member
+        // that is well would miss it.
         let due = recovery
             .seal_asked_at
             .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN);
-        if due {
-            let mut asked = false;
-            for replica in &epoch.replicas {
-                let answered = recovery
-                    .answers
-                    .get(&replica.node)
-                    .is_some_and(|answer| answer.tail.is_some());
-                if !answered {
-                    asked = true;
-                    out.push(Output::Send {
-                        to: replica.node,
-                        request: Request::Seal(Seal {
-                            member: Member {
-                                key: epoch.key,
-                                sequencer: epoch.sequencer,
-                                replica: *replica,
-                            },
-                            required_slot: superseded,
-                        }),
-                    });
-                }
+        let mut owed = false;
+        for replica in &epoch.replicas {
+            let answered = recovery
+                .answers
+                .get(&replica.node)
+                .is_some_and(|answer| answer.tail.is_some());
+            if answered {
+                recovery.behind.remove(&replica.node);
+                continue;
             }
-            recovery.seal_asked_at = asked.then_some(now);
+            owed = true;
+            let caught_up = recovery
+                .behind
+                .get(&replica.node)
+                .is_some_and(|at| now >= *at);
+            if !due && !caught_up {
+                continue;
+            }
+            recovery.behind.remove(&replica.node);
+            out.push(Output::Send {
+                to: replica.node,
+                request: Request::Seal(Seal {
+                    member: Member {
+                        key: epoch.key,
+                        sequencer: epoch.sequencer,
+                        replica: *replica,
+                    },
+                    required_slot: superseded,
+                }),
+            });
+        }
+        if due {
+            recovery.seal_asked_at = owed.then_some(now);
         }
 
         let answers: Vec<SealAnswer> = recovery.answers.values().cloned().collect();
@@ -1067,10 +1134,12 @@ impl Coordinator {
         };
         // Nobody is asked to seal any more.
         recovery.seal_asked_at = None;
+        recovery.behind.clear();
         recovery.waited = true;
         let stop_due = recovery
             .stop_asked_at
-            .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN);
+            .is_none_or(|at| now.saturating_since(at) >= ASK_AGAIN)
+            || recovery.stop_behind.is_some_and(|at| now >= at);
         let stretches = retained(epoch.repair_from(), decision.end, &decision.losses);
         // The boot that holds each member's store now. A receipt counts
         // only from that boot, so that is the one to ask. A node that has
@@ -1348,6 +1417,7 @@ impl Coordinator {
         let needs_stop = !decision.losses.is_empty() && !epoch.stopped;
         if needs_stop && recovery.stop.is_none() && stop_due {
             recovery.stop_asked_at = Some(now);
+            recovery.stop_behind = None;
             out.push(Output::Send {
                 to: epoch.sequencer.node,
                 request: Request::Stop(Stop {
@@ -1359,6 +1429,7 @@ impl Coordinator {
         }
         if !needs_stop || recovery.stop.is_some() {
             recovery.stop_asked_at = None;
+            recovery.stop_behind = None;
         }
         if needs_stop && recovery.stop.is_none() {
             return;
@@ -4154,6 +4225,57 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_stepped_in_goes_on_after_its_own_steps() {
+        let step = Settings::default().recovery_takeover_timeout_ms;
+        let due = 1_000 + my_turn() * step;
+        let stands = |phase, moved: u64, edit: fn(&mut EpochView)| {
+            stuck(moved, |view| {
+                let mut shard = (*view.shards[0]).clone();
+                let mut old = (*shard.epochs[0]).clone();
+                old.phase = phase;
+                old.last_transition_ms = moved;
+                edit(&mut old);
+                shard.epochs[0] = Arc::new(old);
+                view.shards = vec![Arc::new(shard)];
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), stuck(due - 1, |_| {}));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), stuck(due, |_| {}), &mut out);
+        assert_eq!(seals(&out).len(), 3);
+        // A dirty answer: it has the fence put on record, and that is the
+        // epoch's last transition for now. It was this node's doing, and
+        // it does not wait for its turn to come round once more.
+        out.clear();
+        coordinator.on_reply(at(1), Reply::Sealed(answer(1, false, 50)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { .. }]),
+            "{commands:?}"
+        );
+        let fenced = |epoch: &mut EpochView| on_record(vec![answer(1, false, 50)])(epoch);
+        coordinator.on_view(at(2), stands(Phase::Fenced, due + 5, fenced), &mut out);
+        out.clear();
+        coordinator.on_reply(at(3), Reply::Sealed(answer(3, true, 50)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { .. }]),
+            "{commands:?}"
+        );
+        // The end is fixed, and it goes on to have it verified.
+        out.clear();
+        let ended = |epoch: &mut EpochView| decided(50, Vec::new(), 40)(epoch);
+        coordinator.on_view(at(4), stands(Phase::Decided, due + 9, ended), &mut out);
+        assert!(!verifications(&out).is_empty(), "{out:?}");
+        // Somebody else moves the epoch on: then it stands back.
+        out.clear();
+        coordinator.on_view(at(5), stands(Phase::Decided, due + 20, ended), &mut out);
+        coordinator.on_timeout(at(60_000), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(coordinator.next_deadline(), None);
+    }
+
+    #[test]
     fn a_node_that_is_known_to_be_away_has_no_turn() {
         let step = Settings::default().recovery_takeover_timeout_ms;
         // With node 2 down, everybody after it moves up by one.
@@ -4507,6 +4629,45 @@ mod tests {
             banned: vec![incarnation(2, 6)],
             ..node_view(boot.is_some(), boot.unwrap_or(6))
         }
+    }
+
+    #[test]
+    fn a_member_that_is_behind_is_asked_again_as_soon_as_it_can_have_caught_up() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(5), Reply::Sealed(answer(1, true, 100)), &mut out);
+        coordinator.on_reply(at(6), Reply::Sealed(answer(2, true, 100)), &mut out);
+        // The third has yet to hear that the epoch is over.
+        let behind = |node: u64| Reply::SealBehind {
+            member: Member {
+                key: key(0, 1),
+                sequencer: old_sequencer(),
+                replica: incarnation(node, 4 + node),
+            },
+            applied: Slot(8),
+        };
+        coordinator.on_reply(at(7), behind(3), &mut out);
+        assert_eq!(coordinator.next_deadline(), Some(at(57)));
+        out.clear();
+        coordinator.on_timeout(at(56), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        coordinator.on_timeout(at(57), &mut out);
+        assert_eq!(seals(&out), [(3, 9)], "it alone is asked");
+        // It answers in time, and the epoch ends in one step.
+        out.clear();
+        coordinator.on_reply(at(58), Reply::Sealed(answer(3, true, 100)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::SealClean { .. }]),
+            "{commands:?}"
+        );
+        // A node that is no member says nothing by it.
+        out.clear();
+        coordinator.on_reply(at(59), behind(7), &mut out);
+        coordinator.on_timeout(at(120), &mut out);
+        assert!(seals(&out).is_empty(), "{out:?}");
     }
 
     #[test]
