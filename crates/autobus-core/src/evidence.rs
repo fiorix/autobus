@@ -131,8 +131,10 @@ impl EpochView {
             }
         }
         // What a report verified is proven for good, also where it adds
-        // nothing to the tail on record.
+        // nothing to the tail on record. Past a fixed end it means nothing.
         let proven = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
+        let end = self.decision.as_ref().map(|decision| decision.end);
+        let proven = end.map_or(proven, |end| proven.min(end));
         Ok(merged != known || proven > durable)
     }
 
@@ -640,6 +642,33 @@ mod tests {
         assert_eq!(nodes(range(6, 7)), [1, 3, 4]);
         assert_eq!(nodes(range(8, 9)), [1]);
         assert_eq!(nodes(range(10, 12)), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn what_a_member_has_past_the_end_is_no_news() {
+        // The end is the lower of two clean tails, and nobody is recorded
+        // to have proved more than that.
+        let long = answer(1, Some(report(true, 7)));
+        let mut epoch = fenced(&[long.clone(), answer(2, Some(report(true, 5)))]);
+        epoch.phase = Phase::Decided;
+        epoch.decision = Some(Decision {
+            version: 0,
+            decided_at: Slot(30),
+            end: offset(5),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: Some(500),
+        });
+        epoch.durable = vec![offset(5), offset(5), Offset::ZERO];
+        assert_eq!(epoch.would_learn(&long), Ok(false));
+        // That it has less is.
+        let shorter = answer(1, Some(report(false, 4)));
+        assert_eq!(epoch.would_learn(&shorter), Ok(true));
+        // A commit past the end still contradicts the clean tail there.
+        let mut told = report(false, 7);
+        told.committed = offset(7);
+        let refused = Err(Rejected::Contradiction { node: NodeId(2) });
+        assert_eq!(epoch.would_learn(&answer(3, Some(told))), refused);
     }
 
     #[test]
