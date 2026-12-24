@@ -233,6 +233,7 @@ impl Coordinator {
         }
         self.view = view;
         self.forget_banned();
+        self.forget_refuted();
         self.drive(now, out);
     }
 
@@ -269,6 +270,36 @@ impl Coordinator {
         }
     }
 
+    // Whether the registry has `node`'s tail of `key` on record as dirty.
+    fn dirty_on_record(&self, key: EpochKey, node: NodeId) -> bool {
+        self.view
+            .epoch(key)
+            .and_then(|epoch| epoch.evidence_of(node))
+            .and_then(|known| known.tail.as_ref())
+            .is_some_and(|tail| !tail.clean)
+    }
+
+    // Drops a clean answer of a member whose tail the registry has on
+    // record as dirty. A member that reported dirty never becomes clean:
+    // the clean report was sent earlier, by a boot that has lost its tail
+    // since, and the registry refuses every end that is proposed on it.
+    fn forget_refuted(&mut self) {
+        let view = &self.view;
+        for (key, recovery) in &mut self.recoveries {
+            let Some(epoch) = view.epoch(*key) else {
+                continue;
+            };
+            recovery.answers.retain(|node, answer| {
+                let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
+                let dirty = epoch
+                    .evidence_of(*node)
+                    .and_then(|known| known.tail.as_ref())
+                    .is_some_and(|tail| !tail.clean);
+                !(clean && dirty)
+            });
+        }
+    }
+
     /// Handles a reply from a member or from a superseded sequencer.
     pub fn on_reply(&mut self, now: MonoTime, reply: Reply, out: &mut Vec<Output>) {
         // What a banned boot says is not kept, for the reason that what
@@ -301,16 +332,19 @@ impl Coordinator {
                 if !self.is_member(&answer.fence) {
                     return;
                 }
+                let node = answer.fence.member.node;
+                let recorded_dirty = self.dirty_on_record(answer.fence.key, node);
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     recovery.first_receipt_at.get_or_insert(now);
-                    let node = answer.fence.member.node;
-                    // A member that reported dirty never becomes clean. A
+                    // A member that reported dirty never becomes clean,
+                    // whether it told this node or the registry has it. A
                     // clean report that arrives later was sent earlier.
-                    let known_dirty = recovery
-                        .answers
-                        .get(&node)
-                        .and_then(|known| known.tail.as_ref())
-                        .is_some_and(|tail| !tail.clean);
+                    let known_dirty = recorded_dirty
+                        || recovery
+                            .answers
+                            .get(&node)
+                            .and_then(|known| known.tail.as_ref())
+                            .is_some_and(|tail| !tail.clean);
                     let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
                     if !(known_dirty && clean) {
                         recovery.answers.insert(node, answer);
@@ -875,11 +909,36 @@ impl Coordinator {
         }
 
         let answers: Vec<SealAnswer> = recovery.answers.values().cloned().collect();
-        let tails: Vec<_> = answers.iter().filter_map(|a| a.tail.as_ref()).collect();
-        let all_answered = tails.len() == epoch.replicas.len();
-        let any_clean = tails.iter().any(|tail| tail.clean);
-        let any_dirty = tails.iter().any(|tail| !tail.clean);
-        let command = if all_answered && !any_dirty {
+        // What each member is known to hold: its answer to this node, or
+        // else what the registry has on record of it. A member may have
+        // answered a coordinator that is gone and be gone itself, and
+        // its word still counts towards an end.
+        let (all_answered, any_clean, any_dirty) = {
+            let tails: Vec<_> = epoch
+                .replicas
+                .iter()
+                .filter_map(|member| {
+                    let here = recovery.answers.get(&member.node);
+                    here.and_then(|answer| answer.tail.as_ref()).or_else(|| {
+                        epoch
+                            .evidence_of(member.node)
+                            .and_then(|known| known.tail.as_ref())
+                    })
+                })
+                .collect();
+            (
+                tails.len() == epoch.replicas.len(),
+                tails.iter().any(|tail| tail.clean),
+                tails.iter().any(|tail| !tail.clean),
+            )
+        };
+        // The handoff in one step takes every member's own clean answer:
+        // the registry lets no earlier one stand in for it.
+        let clean_here = answers
+            .iter()
+            .filter(|answer| answer.tail.as_ref().is_some_and(|tail| tail.clean))
+            .count();
+        let command = if clean_here == epoch.replicas.len() {
             // Every member is clean: the handoff completes in one step, and
             // there is nobody left to wait for.
             recovery.waited = true;
@@ -889,16 +948,21 @@ impl Coordinator {
                 commits: Vec::new(),
             }
         } else {
-            let Some(first) = recovery.first_receipt_at else {
-                return;
-            };
             // Give the remaining members a moment to answer clean, unless
-            // one already answered dirty. A member the registry counts as
-            // down may be stopping gracefully and still answer, and the
-            // view does not say which, so the wait is kept: it is short.
-            let seal_wait = Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
-            if !any_dirty && now.saturating_since(first) < seal_wait {
-                return;
+            // one already answered dirty or none remains. A member the
+            // registry counts as down may be stopping gracefully and
+            // still answer, and the view does not say which, so the wait
+            // is kept: it is short. It runs from the first answer that
+            // came to this node.
+            if !any_dirty && !all_answered {
+                let Some(first) = recovery.first_receipt_at else {
+                    return;
+                };
+                let seal_wait =
+                    Duration::from_millis(self.view.cluster.settings.seal_clean_wait_ms);
+                if now.saturating_since(first) < seal_wait {
+                    return;
+                }
             }
             recovery.waited = true;
             if any_clean || all_answered {
@@ -911,6 +975,11 @@ impl Coordinator {
                     durable: Vec::new(),
                 }
             } else if epoch.phase == Phase::Closing {
+                // A fence is somebody's answer. Without one of its own
+                // this node has nothing to propose.
+                if answers.is_empty() {
+                    return;
+                }
                 Command::Fenced {
                     key: epoch.key,
                     answers,
@@ -4273,6 +4342,74 @@ mod tests {
         out.clear();
         coordinator.on_view(at(40), fenced, &mut out);
         coordinator.on_timeout(at(10_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_tail_on_record_counts_towards_an_end_whoever_put_it_there() {
+        // Two members answered a coordinator that is gone, dirty at 4 and
+        // at 3, and the registry has both. They say nothing more.
+        let recorded = vec![answer(1, false, 4), answer(2, false, 3)];
+        let view = handoff(3, Phase::Fenced, 23, on_record(recorded));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The third answers this node. Every member has answered
+        // somebody, so the end can be fixed, and is.
+        out.clear();
+        coordinator.on_reply(at(10), Reply::Sealed(answer(3, false, 2)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Decided { answers, .. }] = &commands[..] else {
+            panic!("expected Decided, got {commands:?}");
+        };
+        assert_eq!(answers.len(), 1);
+
+        // A node that takes over when all three are on record holds no
+        // answer at all, and proposes the end on the record alone.
+        let recorded = vec![
+            answer(1, false, 4),
+            answer(2, false, 3),
+            answer(3, false, 2),
+        ];
+        let view = handoff(3, Phase::Fenced, 24, on_record(recorded));
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Decided { answers, .. }] if answers.is_empty()),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_clean_answer_is_not_proposed_against_dirt_on_record() {
+        // A later boot of the first member reported its tail dirty at 4,
+        // and the registry has it. An answer of its earlier boot, clean
+        // at 8, arrives late and is not taken.
+        let dirty = || on_record(vec![answer(1, false, 4)]);
+        let view = handoff(3, Phase::Fenced, 23, dirty());
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        out.clear();
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 8)), &mut out);
+        coordinator.on_timeout(at(1_000), &mut out);
+        coordinator.on_timeout(at(2_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+
+        // The other way round: the clean answer is held when the dirt
+        // comes on record through somebody else. It is dropped then.
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(1, true, 8)), &mut out);
+        coordinator.on_view(at(20), handoff(3, Phase::Fenced, 23, dirty()), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(1_000), &mut out);
+        coordinator.on_timeout(at(2_000), &mut out);
         assert!(proposals(&out).is_empty(), "{out:?}");
     }
 
