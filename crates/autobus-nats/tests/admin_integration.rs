@@ -2793,10 +2793,12 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
     //    and applies range 5:5 with empty gone ([]).
     {
         let mut cur = (*backend.registry_view_snapshot().expect("view")).clone();
+        cur.time_ms = 25_000;
         let nm = Arc::make_mut(&mut cur.nodes);
         for nv in nm.values_mut() {
             nv.up = true;
         }
+        nm.get_mut(&NodeId(3)).expect("node 3").up = false;
         let s1 = Arc::make_mut(&mut cur.shards[1]);
         let s1_k2 = EpochKey {
             generation: GEN2,
@@ -2873,6 +2875,41 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         })];
         backend.set_registry_view(Some(Arc::new(cur)));
     }
+    // While recovery_takeover_timeout_ms has not elapsed (10 s < 15 s),
+    // SHARD.INFO reports unheld_search_remaining_s = Some(5).
+    let s1_early = admin_client
+        .shard_info(ShardId(1))
+        .await
+        .expect("s1 early info");
+    assert_eq!(
+        s1_early.epochs[0].unheld_repair_ranges,
+        vec![OffsetRangeInfo { first: 5, last: 5 }]
+    );
+    assert_eq!(s1_early.epochs[0].unheld_search_remaining_s, Some(5));
+    assert_eq!(s1_early.epochs[0].unheld_down_members, vec![3]);
+
+    // After the wait (15 s >= 15 s), search wait clears while down member 3 is still named.
+    {
+        let mut ready = (*backend.registry_view_snapshot().expect("view")).clone();
+        ready.time_ms = 30_000;
+        backend.set_registry_view(Some(Arc::new(ready)));
+    }
+    let s1_down3 = admin_client
+        .shard_info(ShardId(1))
+        .await
+        .expect("s1 down3 info");
+    assert_eq!(s1_down3.epochs[0].unheld_search_remaining_s, None);
+    assert_eq!(s1_down3.epochs[0].unheld_down_members, vec![3]);
+
+    // Bring node 3 back UP so every node is UP.
+    {
+        let mut all_up = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut all_up.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(all_up)));
+    }
     let s1_info = admin_client.shard_info(ShardId(1)).await.expect("s1 info");
     assert_eq!(
         s1_info.epochs[0]
@@ -2886,6 +2923,8 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         s1_info.epochs[0].unheld_repair_ranges,
         vec![OffsetRangeInfo { first: 5, last: 5 }]
     );
+    assert_eq!(s1_info.epochs[0].unheld_search_remaining_s, None);
+    assert!(s1_info.epochs[0].unheld_down_members.is_empty());
     let s_list = admin_client
         .shard_list(&ShardListRequest::default())
         .await

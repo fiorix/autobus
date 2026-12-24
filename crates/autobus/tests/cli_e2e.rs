@@ -4954,8 +4954,70 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
     let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
     let url = format!("ws://{addr}");
 
-    // 1. `shard info` shows retained_bytes=unknown, no_holder_on_record: 5:5,
-    //    and names the exact force-end command without --gone.
+    // 1a. Before recovery_takeover_timeout_ms elapses (time_ms = 20_000, elapsed 10 s < 15 s),
+    //     `shard info` shows retained_bytes=unknown and says recovery is still looking (5 s left),
+    //     without printing the force-end command yet.
+    let early_info_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(early_info_out.status.code(), Some(0));
+    let early_info_text = String::from_utf8_lossy(&early_info_out.stdout);
+    assert!(
+        early_info_text.contains("retained_bytes=unknown"),
+        "out={early_info_text}"
+    );
+    assert!(
+        early_info_text.contains(
+            "no_holder_on_record: 5:5 (recovery is still looking for a copy, try again after 5 s)"
+        ),
+        "out={early_info_text}"
+    );
+    assert!(
+        !early_info_text.contains("autobus shard force-end"),
+        "out={early_info_text}"
+    );
+
+    // 1b. After the wait (time_ms = 25_000) with node 3 temporarily down, `shard info`
+    //     shows the force-end command and warns that node 3 is down and may still have it.
+    {
+        let mut ready_down3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        ready_down3.time_ms = 25_000;
+        Arc::make_mut(&mut ready_down3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(ready_down3)));
+    }
+    let down3_info_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(down3_info_out.status.code(), Some(0));
+    let down3_info_text = String::from_utf8_lossy(&down3_info_out.stdout);
+    assert!(
+        down3_info_text.contains(&format!(
+            "autobus shard force-end 0 --generation {gen_str} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
+        )),
+        "out={down3_info_text}"
+    );
+    assert!(
+        down3_info_text.contains("node 3 is down and may still have it"),
+        "out={down3_info_text}"
+    );
+
+    // 1c. With node 3 back UP (all nodes UP) after the wait, `shard info` names the
+    //     force-end command without a down-member line.
+    {
+        let mut ready_up = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut ready_up.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(ready_up)));
+    }
     let info_out = run_cli(
         &["--server", &url, "--key", admin_key, "shard", "info", "0"],
         None,
@@ -4975,6 +5037,10 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         info_text.contains(&format!(
             "autobus shard force-end 0 --generation {gen_str} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
         )),
+        "out={info_text}"
+    );
+    assert!(
+        !info_text.contains("is down and may still have it"),
         "out={info_text}"
     );
 

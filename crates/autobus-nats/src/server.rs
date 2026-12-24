@@ -1849,16 +1849,13 @@ fn handle_publish_op<B: Backend>(
                 Ok(Err(Rejected::WrongState {
                     phase: Phase::Open, ..
                 })) => ErrorEnvelope {
-                    error: ErrorBody {
-                        code: 409,
-                        err_code: ERR_CODE_CONFLICT,
-                        description: "epoch is still open (not superseded); only a superseded epoch can have its sequencer stop confirmed".to_owned(),
-                        retryable: false,
-                        reason: "wrong_state".to_owned(),
-                        required_bytes: None,
-                        end: None,
-                        losses: None,
-                    },
+                    error: ErrorBody::new(
+                        409,
+                        ERR_CODE_CONFLICT,
+                        "epoch is still open (not superseded); only a superseded epoch can have its sequencer stop confirmed",
+                        false,
+                        "wrong_state",
+                    ),
                 }
                 .to_json_bytes(),
                 Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
@@ -1944,19 +1941,16 @@ fn handle_publish_op<B: Backend>(
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndPlanResponse serialization cannot fail"),
                         Err(ForceEndPlanError::NodeIsUp { node }) => ErrorEnvelope {
-                            error: ErrorBody {
-                                code: 409,
-                                err_code: ERR_CODE_CONFLICT,
-                                description: format!(
+                            error: ErrorBody::new(
+                                409,
+                                ERR_CODE_CONFLICT,
+                                format!(
                                     "node {} is currently up in the registry view and may still answer; cannot build a destroyed-node plan for a live node",
                                     node.0
                                 ),
-                                retryable: false,
-                                reason: "node_is_up".to_owned(),
-                                required_bytes: None,
-                                end: None,
-                                losses: None,
-                            },
+                                false,
+                                "node_is_up",
+                            ),
                         }
                         .to_json_bytes(),
                         Err(ForceEndPlanError::TooLarge { required_bytes }) => {
@@ -2036,16 +2030,13 @@ fn handle_publish_op<B: Backend>(
                         }) => {
                             let desc = format_missing_gone_description(range_form, &missing);
                             ErrorEnvelope {
-                                error: ErrorBody {
-                                    code: 409,
-                                    err_code: ERR_CODE_CONFLICT,
-                                    description: desc,
-                                    retryable: false,
-                                    reason: "incomplete_evidence".to_owned(),
-                                    required_bytes: None,
-                                    end: None,
-                                    losses: None,
-                                },
+                                error: ErrorBody::new(
+                                    409,
+                                    ERR_CODE_CONFLICT,
+                                    desc,
+                                    false,
+                                    "incomplete_evidence",
+                                ),
                             }
                             .to_json_bytes()
                         }
@@ -2240,36 +2231,26 @@ fn handle_publish_op<B: Backend>(
                 Ok(Err(Rejected::WrongState {
                     phase: Phase::Open, ..
                 })) => ErrorEnvelope {
-                    error: ErrorBody {
-                        code: 409,
-                        err_code: ERR_CODE_CONFLICT,
-                        description:
-                            "epoch is still open; only a superseded unfenced epoch can be abandoned"
-                                .to_owned(),
-                        retryable: false,
-                        reason: "wrong_state".to_owned(),
-                        required_bytes: None,
-                        end: None,
-                        losses: None,
-                    },
+                    error: ErrorBody::new(
+                        409,
+                        ERR_CODE_CONFLICT,
+                        "epoch is still open; only a superseded unfenced epoch can be abandoned",
+                        false,
+                        "wrong_state",
+                    ),
                 }
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
                     phase: Phase::Fenced,
                     ..
                 })) => ErrorEnvelope {
-                    error: ErrorBody {
-                        code: 409,
-                        err_code: ERR_CODE_CONFLICT,
-                        description:
-                            "epoch already has a member fence on record; use force-end instead of abandon-epoch"
-                                .to_owned(),
-                        retryable: false,
-                        reason: "wrong_state".to_owned(),
-                        required_bytes: None,
-                        end: None,
-                        losses: None,
-                    },
+                    error: ErrorBody::new(
+                        409,
+                        ERR_CODE_CONFLICT,
+                        "epoch already has a member fence on record; use force-end instead of abandon-epoch",
+                        false,
+                        "wrong_state",
+                    ),
                 }
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
@@ -2286,16 +2267,13 @@ fn handle_publish_op<B: Backend>(
                         }
                     };
                     ErrorEnvelope {
-                        error: ErrorBody {
-                            code: 409,
-                            err_code: ERR_CODE_CONFLICT,
+                        error: ErrorBody::new(
+                            409,
+                            ERR_CODE_CONFLICT,
                             description,
-                            retryable: false,
-                            reason: "wrong_state".to_owned(),
-                            required_bytes: None,
-                            end: None,
-                            losses: None,
-                        },
+                            false,
+                            "wrong_state",
+                        ),
                     }
                     .to_json_bytes()
                 }
@@ -2763,18 +2741,13 @@ fn force_end_rejected_envelope(rejected: Rejected) -> ErrorEnvelope {
             phase: Phase::Open | Phase::Closing,
             ..
         } => ErrorEnvelope {
-            error: ErrorBody {
-                code: 409,
-                err_code: ERR_CODE_CONFLICT,
-                description:
-                    "epoch has no applied fence; force-end requires a fenced, decided, or recovered epoch (use abandon-epoch only if no member can ever fence)"
-                        .to_owned(),
-                retryable: false,
-                reason: "wrong_state".to_owned(),
-                required_bytes: None,
-                end: None,
-                losses: None,
-            },
+            error: ErrorBody::new(
+                409,
+                ERR_CODE_CONFLICT,
+                "epoch has no applied fence; force-end requires a fenced, decided, or recovered epoch (use abandon-epoch only if no member can ever fence)",
+                false,
+                "wrong_state",
+            ),
         },
         other => ErrorEnvelope::from_rejected(other),
     }
