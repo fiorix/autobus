@@ -567,10 +567,108 @@ fn abandonment_of(state: &mut crate::state::State) -> &mut crate::state::Abandon
     abandoned.expect("an abandoned epoch")
 }
 
+/// The epoch that was given up.
+fn abandoned_in(state: &mut crate::state::State) -> &mut crate::state::EpochState {
+    let mut epochs = state.shards[1].epochs.iter_mut().map(Arc::make_mut);
+    let abandoned = epochs.find(|epoch| epoch.abandoned.is_some());
+    abandoned.expect("an abandoned epoch")
+}
+
+fn end_of(state: &mut crate::state::State) -> &mut crate::state::DecisionState {
+    abandoned_in(state).decision.as_mut().expect("decided")
+}
+
+fn copies() -> crate::state::Copies {
+    crate::state::Copies {
+        node: NodeId(1),
+        range: range(1, 1),
+    }
+}
+
+#[test]
+fn an_abandonment_is_restored_only_as_it_was_written() {
+    type Edit = fn(&mut crate::state::State);
+    let edits: [(&str, Edit); 19] = [
+        ("nothing is lost", |s| end_of(s).losses.clear()),
+        ("the first record is kept", |s| {
+            end_of(s).losses = LossRange::unknown_tail(offset(2)).into_iter().collect();
+        }),
+        ("a bounded loss", |s| {
+            end_of(s).losses = vec![LossRange::bounded(range(1, 5))];
+        }),
+        ("an end", |s| end_of(s).end = offset(1)),
+        ("a later version", |s| end_of(s).version = 1),
+        ("decided before", |s| {
+            let at = end_of(s).decided_at;
+            end_of(s).decided_at = Slot(at.0 - 1);
+        }),
+        ("recovered before", |s| {
+            let at = end_of(s).decided_at;
+            abandoned_in(s).recovered = Some(Slot(at.0 - 1));
+        }),
+        ("a fence", |s| {
+            let (answered_by, applied) = (abandoned_in(s).sequencer, end_of(s).decided_at);
+            abandoned_in(s).members[0].fence = Some(crate::state::Fence {
+                answered_by,
+                applied,
+            });
+        }),
+        ("a source", |s| end_of(s).sources.push(copies())),
+        ("retained bytes", |s| end_of(s).retained_bytes = 1),
+        ("a location", |s| abandoned_in(s).locations.push(copies())),
+        ("a receipt", |s| {
+            let holder = abandoned_in(s).sequencer;
+            let ranges = Vec::new();
+            abandoned_in(s)
+                .receipts
+                .push(crate::state::Receipt { holder, ranges });
+        }),
+        ("a forced end", |s| {
+            let forced = s.shards[0].epochs[0].forced[0].clone();
+            abandoned_in(s).forced.push(forced);
+        }),
+        ("no stop", |s| abandoned_in(s).stop = None),
+        ("nobody is banned", |s| abandonment_of(s).banned.clear()),
+        ("one is not banned", |s| {
+            abandonment_of(s).banned.pop();
+        }),
+        ("one is banned twice", |s| {
+            let first = abandonment_of(s).banned[0];
+            abandonment_of(s).banned.insert(0, first);
+        }),
+        ("in another order", |s| abandonment_of(s).banned.reverse()),
+        ("too long a reason", |s| {
+            abandonment_of(s).reason = "x".repeat(1_025);
+        }),
+    ];
+    let (rig, _) = trace(|_| {});
+    let state = rig.registry.state().expect("state");
+    for (what, edit) in edits {
+        let mut state = state.clone();
+        edit(&mut state);
+        let refused = restore(rig.applied(), state);
+        assert!(
+            matches!(refused, Err(SnapshotError::Inconsistent(_))),
+            "{what}"
+        );
+    }
+    restore(rig.applied(), state.clone()).expect("as it was written");
+    let mut state = state.clone();
+    abandonment_of(&mut state).reason.clear();
+    restore(rig.applied(), state).expect("nobody has to give a reason");
+}
+
+fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, SnapshotError> {
+    let mut snapshot = 1_u32.to_bytes();
+    Some(applied).encode(&mut snapshot);
+    Some(state).encode(&mut snapshot);
+    Registry::from_snapshot(&snapshot)
+}
+
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 43] = [
+    let edits: [Edit; 44] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -623,6 +721,13 @@ fn impossible_states_are_refused() {
             let other = s.incarnation(NodeId(2)).expect("booted");
             node_of(s).banned.insert(other);
         },
+        // The next generation can use the slot of a banned boot again.
+        |s| {
+            let mut earlier = s.incarnation(NodeId(1)).expect("booted");
+            earlier.generation = GenerationId([9; 16]);
+            node_of(s).banned.insert(earlier);
+            node_of(s).up = false;
+        },
         |s| {
             let epoch = s.shards[0].open().expect("open");
             let sequencer = epoch.sequencer;
@@ -646,14 +751,9 @@ fn impossible_states_are_refused() {
     for (index, edit) in edits.into_iter().enumerate() {
         let mut state = rig.registry.state().expect("state").clone();
         edit(&mut state);
-        let mut snapshot = 1_u32.to_bytes();
-        Some(rig.applied()).encode(&mut snapshot);
-        Some(state).encode(&mut snapshot);
+        let refused = restore(rig.applied(), state);
         assert!(
-            matches!(
-                Registry::from_snapshot(&snapshot),
-                Err(SnapshotError::Inconsistent(_))
-            ),
+            matches!(refused, Err(SnapshotError::Inconsistent(_))),
             "edit {index}"
         );
     }

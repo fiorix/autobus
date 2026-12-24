@@ -62,6 +62,7 @@ use autobus_core::registry::{Command, NodeState, NodeView, RegistryView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
+use crate::view::is_banned;
 use crate::voters::LEAD_TIME;
 
 /// The paths that have to work before a report is taken back.
@@ -494,7 +495,6 @@ fn votes(view: &RegistryView, node: NodeId) -> bool {
 /// The boot of `node`, if that has reason to answer.
 fn running(node: &NodeView) -> Option<Slot> {
     let takes_part = matches!(node.state, NodeState::Active | NodeState::Draining);
-    let is_banned = |boot| node.banned.iter().any(|banned| banned.boot_slot == boot);
     node.boot
-        .filter(|boot| takes_part && !node.stopped && !is_banned(*boot))
+        .filter(|boot| takes_part && !node.stopped && !is_banned(node, *boot))
 }

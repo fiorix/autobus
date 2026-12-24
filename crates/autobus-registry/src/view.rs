@@ -132,6 +132,11 @@ fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {
         .collect()
 }
 
+/// Whether the boot of `node` at `slot` is banned.
+pub(crate) fn is_banned(node: &NodeView, slot: Slot) -> bool {
+    node.banned.iter().any(|banned| banned.boot_slot == slot)
+}
+
 fn node_view(generation: GenerationId, node: &Node) -> NodeView {
     let standing = node.reports.iter().filter(|(_, report)| report.stands());
     let suspicion = |(reporter, report): (&NodeId, &Report)| {

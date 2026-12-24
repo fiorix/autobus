@@ -103,6 +103,66 @@ fn a_minority_cannot_decide_and_is_told_nothing_false() {
 }
 
 #[test]
+fn a_banned_boot_has_no_say_in_what_is_decided() {
+    let mut network = cluster_of(bootstrap(1, 8), 3, 0, 2);
+    network.boot_all();
+    let [first, ..] = NODES;
+    let view = network.view(first);
+    let mut current = view.shards.iter().filter_map(|shard| shard.current());
+    let epoch = current.find(|epoch| epoch.sequencer.node != first);
+    let epoch = epoch.expect("eight shards on three nodes").clone();
+    let banned = epoch.sequencer.node;
+    let third = NODES.into_iter().find(|n| ![first, banned].contains(n));
+    let third = third.expect("a third node");
+    let reseat = Command::Reseat {
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        timed_out: Vec::new(),
+        committed: offset(0),
+        durable: Vec::new(),
+        unreleased_bytes: 0,
+    };
+    network.submit(banned, reseat).expect("superseded");
+    let abandon = Command::AbandonEpoch {
+        request_id: [7; 16],
+        by: ADMIN,
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: "the rack burned".to_owned(),
+    };
+    network.submit(first, abandon).expect("abandoned");
+    network.catch_up(third);
+
+    // Two of three voters go on without it, and one does not with it.
+    let command = network.tick(first);
+    network.submit(first, command).expect("a majority");
+    network.crash(third);
+    let time_ms = network.view(first).time_ms;
+    let command = network.tick(first);
+    let request = network.send(first, command);
+    let answer = network.answer(first, request);
+    assert!(
+        matches!(answer, Some(RegistryEvent::Unknown { .. })),
+        "{answer:?}"
+    );
+    network.pass(LONG);
+    assert_eq!(network.view(first).time_ms, time_ms);
+
+    // The next process of the node has a say before it has a boot.
+    network.crash(banned);
+    network.restart(banned).expect("opens");
+    let decides = |network: &mut Cluster| network.view(first).time_ms > time_ms;
+    assert!(network.wait(LONG, decides));
+    let next = network.boot(banned, 77);
+    assert!(next.boot_slot > epoch.sequencer.boot_slot);
+    let command = network.tick(first);
+    network.submit(first, command).expect("a majority");
+}
+
+#[test]
 fn a_node_that_starts_again_applies_all_it_applied_before() {
     let mut network = three(3);
     for (node, nonce) in NODES.into_iter().zip(1..) {

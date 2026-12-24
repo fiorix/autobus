@@ -154,7 +154,11 @@ pub(crate) struct Node {
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
-    /// The boots that were given up together with an epoch they held.
+    /// The boots that were given up together with an epoch they held, all of
+    /// the active generation. The next one can use the slot of a boot again,
+    /// so before a ban may outlive its generation, whatever compares the
+    /// slot alone has to compare both: `Node::is_banned` here and
+    /// `view::is_banned`.
     pub banned: BTreeSet<Incarnation>,
     /// Of the current boot.
     pub record: Record,
@@ -654,6 +658,11 @@ impl State {
             }),
             "a ban of a boot that never was",
         )?;
+        let mut banned = self.nodes.values().flat_map(|node| &node.banned);
+        ensure(
+            banned.all(|b| b.generation == self.generation()),
+            "a ban from another generation",
+        )?;
         ensure(
             self.nodes.iter().all(|(id, node)| {
                 node.reports.iter().all(|(reporter, report)| {
@@ -746,8 +755,7 @@ impl State {
                 )?;
                 ensure(
                     epoch.abandoned.as_ref().is_none_or(|abandoned| {
-                        epoch.recovered == Some(abandoned.slot)
-                            && epoch.members.iter().all(|member| member.fence.is_none())
+                        epoch.is_abandoned_as(abandoned)
                             && epoch.incarnations().all(|named| self.is_banned(named))
                     }),
                     "an abandoned epoch that is not given up",

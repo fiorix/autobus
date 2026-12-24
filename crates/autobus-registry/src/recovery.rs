@@ -263,11 +263,19 @@ impl State {
         evidence: &StopEvidence,
         changes: &mut Changes,
     ) -> Outcome {
-        // Before anything else, so that nobody without the permission is
+        // Before anything else, so that nobody whose word does not count is
         // told that a stop is on record already.
-        if let StopEvidence::Operator { key, reason } = evidence {
-            self.require_admin(key)?;
-            require_reason(reason)?;
+        match evidence {
+            StopEvidence::Operator { key, reason } => {
+                self.require_admin(key)?;
+                check_reason(reason)?;
+                // It is all the proof there is that the sequencer stopped.
+                if reason.is_empty() {
+                    return Err(Rejected::Invalid);
+                }
+            }
+            StopEvidence::ProcessExited { attested_by } => self.require_unbanned(*attested_by)?,
+            StopEvidence::Stopped { .. } => {}
         }
         let phases = [
             Phase::Closing,
@@ -438,7 +446,7 @@ impl State {
         if !accept_loss {
             return Err(Rejected::Invalid);
         }
-        require_reason(reason)?;
+        check_reason(reason)?;
         // Without a fence a member could still complete a store above any
         // end chosen here.
         let phases = [Phase::Fenced, Phase::Decided, Phase::Recovered];
@@ -534,7 +542,7 @@ impl State {
         if !waive_order || !accept_loss {
             return Err(Rejected::Invalid);
         }
-        require_reason(reason)?;
+        check_reason(reason)?;
         // With the fence of a single member no write of the epoch can
         // succeed any more, and an end can be found or forced.
         let (at, mut epoch) = self.draft(*key, &[Phase::Closing])?;
@@ -639,6 +647,31 @@ impl Request {
 }
 
 impl EpochState {
+    /// Whether an abandonment is the way this epoch ended, and everything is
+    /// as that left it. Nothing changes it afterwards, so all of it has to
+    /// be there: a loss that is missing would never be told to a reader. It
+    /// needs a stop like any loss.
+    pub(crate) fn is_abandoned_as(&self, abandonment: &Abandonment) -> bool {
+        let owners: BTreeSet<Incarnation> = self.incarnations().collect();
+        let end = End::unknown_after(Offset::ZERO);
+        let decision = DecisionState {
+            decided_at: abandonment.slot,
+            version: 0,
+            end: end.offset,
+            losses: end.losses,
+            sources: Vec::new(),
+            retained_bytes: 0,
+        };
+        self.recovered == Some(abandonment.slot)
+            && self.decision == Some(decision)
+            && self.members.iter().all(|member| member.fence.is_none())
+            && self.locations.is_empty()
+            && self.receipts.is_empty()
+            && self.forced.is_empty()
+            && abandonment.banned.iter().eq(&owners)
+            && check_reason(&abandonment.reason).is_ok()
+    }
+
     pub(crate) fn wrong_state(&self) -> Rejected {
         Rejected::WrongState {
             phase: self.phase,
@@ -1036,8 +1069,9 @@ fn has_duplicates(items: impl Iterator<Item = NodeId>) -> bool {
     false
 }
 
-fn require_reason(reason: &str) -> Result<(), Rejected> {
-    if (1..=MAX_REASON).contains(&reason.len()) {
+/// Requires what an operator stated to fit the record. It may be nothing.
+fn check_reason(reason: &str) -> Result<(), Rejected> {
+    if reason.len() <= MAX_REASON {
         Ok(())
     } else {
         Err(Rejected::Invalid)
