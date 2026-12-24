@@ -37,12 +37,14 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
-    AdminBuildError, KeyListRequest, NodeListRequest, NodePromoteRequest, NodePromoteResponse,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, build_cluster_info, build_key_list, build_node_list,
-    build_shard_info, build_shard_list, build_token_list, parse_canonical_u32,
-    parse_empty_json_request, parse_optional_json_request, roles_to_strings,
+    AdminBuildError, ForceEndReviewError, KeyListRequest, LossRangeInfo, NodeListRequest,
+    NodePromoteRequest, NodePromoteResponse, OffsetRangeInfo, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardListRequest,
+    TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info,
+    build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
+    build_token_list, parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
+    phase_str, roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -72,6 +74,7 @@ const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
 const API_SHARD_CONFIRM_STOP: &str = "$AB.API.SHARD.CONFIRM_STOP";
+const API_SHARD_FORCE_END: &str = "$AB.API.SHARD.FORCE_END";
 const API_SHARD_ABANDON_EPOCH: &str = "$AB.API.SHARD.ABANDON_EPOCH";
 const API_TOKEN_CREATE: &str = "$AB.API.TOKEN.CREATE";
 const API_TOKEN_LIST: &str = "$AB.API.TOKEN.LIST";
@@ -1871,6 +1874,187 @@ fn handle_publish_op<B: Backend>(
         return DispatchResult::Continue;
     }
 
+    // $AB.API.SHARD.FORCE_END
+    if subject == API_SHARD_FORCE_END {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: ShardForceEndRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(format!(
+                    "invalid shard force-end payload: {err}"
+                ));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        let parsed = match req.parse_and_validate() {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let backend = Arc::clone(&rt.shared.backend);
+        if parsed.dry_run {
+            rt.inflight.spawn(async move {
+                let body = match backend.registry().await {
+                    Ok(view) => match build_force_end_review(&view, &parsed) {
+                        Ok(resp) => serde_json::to_vec(&resp)
+                            .expect("ShardForceEndResponse serialization cannot fail"),
+                        Err(ForceEndReviewError::MissingGone {
+                            missing,
+                            last_boots,
+                        }) => {
+                            let ids: Vec<String> =
+                                missing.iter().map(|n| n.0.to_string()).collect();
+                            let desc = if last_boots.is_empty() {
+                                format!(
+                                    "missing required --gone incarnations for nodes [{}]",
+                                    ids.join(",")
+                                )
+                            } else {
+                                format!(
+                                    "missing required --gone incarnations for nodes [{}] (last boots: [{}])",
+                                    ids.join(","),
+                                    last_boots.join(",")
+                                )
+                            };
+                            ErrorEnvelope {
+                                error: ErrorBody {
+                                    code: 409,
+                                    err_code: ERR_CODE_CONFLICT,
+                                    description: desc,
+                                    retryable: false,
+                                    reason: "incomplete_evidence".to_owned(),
+                                    required_bytes: None,
+                                },
+                            }
+                            .to_json_bytes()
+                        }
+                        Err(ForceEndReviewError::InvalidRange(msg)) => {
+                            ErrorEnvelope::invalid_request(msg).to_json_bytes()
+                        }
+                        Err(ForceEndReviewError::Rejected(rejected)) => {
+                            force_end_rejected_envelope(rejected).to_json_bytes()
+                        }
+                    },
+                    Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                };
+                CompletedOp {
+                    reply: reply_subj,
+                    inflight_bytes: op_bytes,
+                    messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                }
+            });
+            return DispatchResult::Continue;
+        }
+
+        let request_id = match parsed.request_id {
+            Some(id) => id,
+            None => {
+                let mut id = [0u8; 16];
+                if let Err(err) = getrandom::fill(&mut id) {
+                    let env =
+                        ErrorEnvelope::internal(format!("failed to generate request_id: {err}"));
+                    rt.inflight.spawn(async move {
+                        CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(env.to_json_bytes()))],
+                        }
+                    });
+                    return DispatchResult::Continue;
+                }
+                id
+            }
+        };
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let gone_strings: Vec<String> = parsed.gone.iter().map(ToString::to_string).collect();
+        let resulting_phase = if parsed.expect.phase == Phase::Fenced {
+            Phase::Decided
+        } else {
+            parsed.expect.phase
+        };
+        let reviewed_end = parsed.reviewed.as_ref().map(|r| r.end.get());
+        let cmd = Command::ForceEnd {
+            request_id,
+            by: caller,
+            key: parsed.key,
+            expect: parsed.expect,
+            range: parsed.range,
+            reviewed: parsed.reviewed,
+            gone: parsed.gone,
+            answers: Vec::new(),
+            accept_loss: true,
+            reason: parsed.reason,
+        };
+        rt.inflight.spawn(async move {
+            let body = match backend.admin(caller, cmd).await {
+                Ok(Ok(Applied::ForceEnd { version, losses })) => {
+                    serde_json::to_vec(&ShardForceEndResponse {
+                        dry_run: false,
+                        shard: parsed.key.shard.0,
+                        generation: parsed.key.generation.to_string(),
+                        epoch: parsed.key.epoch.get(),
+                        phase: phase_str(resulting_phase).to_owned(),
+                        decision_version: Some(version),
+                        end: reviewed_end,
+                        loss_range: parsed.range.map(OffsetRangeInfo::from),
+                        losses: losses.into_iter().map(LossRangeInfo::from).collect(),
+                        gone: gone_strings,
+                    })
+                    .expect("ShardForceEndResponse serialization cannot fail")
+                }
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for ForceEnd: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => force_end_rejected_envelope(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
     // $AB.API.SHARD.ABANDON_EPOCH
     if subject == API_SHARD_ABANDON_EPOCH {
         if !perms.contains(Permissions::ADMIN) {
@@ -2480,6 +2664,27 @@ fn admin_build_error_envelope(err: AdminBuildError) -> ErrorEnvelope {
         AdminBuildError::TooLarge { required_bytes } => {
             ErrorEnvelope::too_large(err.to_string(), required_bytes)
         }
+    }
+}
+
+fn force_end_rejected_envelope(rejected: Rejected) -> ErrorEnvelope {
+    match rejected {
+        Rejected::WrongState {
+            phase: Phase::Open | Phase::Closing,
+            ..
+        } => ErrorEnvelope {
+            error: ErrorBody {
+                code: 409,
+                err_code: ERR_CODE_CONFLICT,
+                description:
+                    "epoch has no applied fence; force-end requires a fenced, decided, or recovered epoch (use abandon-epoch only if no member can ever fence)"
+                        .to_owned(),
+                retryable: false,
+                reason: "wrong_state".to_owned(),
+                required_bytes: None,
+            },
+        },
+        other => ErrorEnvelope::from_rejected(other),
     }
 }
 

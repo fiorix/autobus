@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,11 +19,11 @@ use autobus_core::ingress::{
 };
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
-use autobus_core::range::LossRange;
+use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Decision, Outcome, Phase, RegistryView, Rejected, StopEvidence,
-    TokenView,
+    Abandoned, Applied, Command, Decision, ForcedLoss, Location, Outcome, Phase, RegistryView,
+    Rejected, StopEvidence, TokenView,
 };
 use autobus_nats::MAX_OPERATOR_REASON_BYTES;
 use autobus_nats::batch::compare_within_generation;
@@ -66,7 +66,7 @@ struct StubState {
     registry_view: Option<Arc<RegistryView>>,
     admin_scripts: VecDeque<Result<Outcome, AdminError>>,
     admin_log: Vec<(ClientKey, Command)>,
-    abandon_results: HashMap<(ClientKey, [u8; 16]), (Command, Applied)>,
+    admin_results: HashMap<(ClientKey, [u8; 16]), (Command, Applied)>,
     read_log: Vec<ReadRequest>,
     release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
@@ -127,7 +127,7 @@ impl StubBackend {
                 registry_view: None,
                 admin_scripts: VecDeque::new(),
                 admin_log: Vec::new(),
-                abandon_results: HashMap::new(),
+                admin_results: HashMap::new(),
                 read_log: Vec::new(),
                 release_cap: None,
                 next_timestamp_ms: now_ms,
@@ -919,6 +919,241 @@ impl Backend for StubBackend {
                 }
                 Ok(Ok(Applied::StopSequencer))
             }
+            Command::ForceEnd {
+                request_id,
+                by,
+                key,
+                expect,
+                range,
+                reviewed,
+                gone,
+                answers,
+                accept_loss,
+                reason,
+            } => {
+                let is_admin = s
+                    .keys
+                    .get(&by)
+                    .copied()
+                    .unwrap_or(Permissions::NONE)
+                    .contains(Permissions::ADMIN);
+                if !is_admin {
+                    return Ok(Err(Rejected::NotPermitted));
+                }
+                let mut canonical_gone = gone.clone();
+                canonical_gone.sort_unstable();
+                let recorded_cmd = Command::ForceEnd {
+                    request_id,
+                    by,
+                    key,
+                    expect,
+                    range,
+                    reviewed: reviewed.clone(),
+                    gone: canonical_gone.clone(),
+                    answers: answers.clone(),
+                    accept_loss,
+                    reason: reason.clone(),
+                };
+                if let Some((prev_cmd, prev_applied)) = s.admin_results.get(&(by, request_id)) {
+                    if prev_cmd == &recorded_cmd {
+                        return Ok(Ok(prev_applied.clone()));
+                    }
+                    return Ok(Err(Rejected::NonceConflict));
+                }
+                if !accept_loss || reason.len() > MAX_OPERATOR_REASON_BYTES {
+                    return Ok(Err(Rejected::Invalid));
+                }
+                let mut sorted_by_node = canonical_gone.clone();
+                sorted_by_node.sort_by_key(|inc| (inc.node, inc.boot_slot));
+                if sorted_by_node.windows(2).any(|w| w[0].node == w[1].node) {
+                    return Ok(Err(Rejected::Invalid));
+                }
+                let gone_nodes: BTreeSet<NodeId> = canonical_gone.iter().map(|h| h.node).collect();
+                if answers
+                    .iter()
+                    .any(|a| gone_nodes.contains(&a.fence.member.node))
+                {
+                    return Ok(Err(Rejected::Invalid));
+                }
+                let mut applied_version = 0u32;
+                let mut applied_losses = Vec::new();
+                if let Some(ref mut view_arc) = s.registry_view {
+                    let Some(shard_idx) =
+                        view_arc.shards.iter().position(|sh| sh.shard == key.shard)
+                    else {
+                        return Ok(Err(Rejected::UnknownEpoch));
+                    };
+                    let Some(epoch_idx) = view_arc.shards[shard_idx]
+                        .epochs
+                        .iter()
+                        .position(|ep| ep.key == key)
+                    else {
+                        return Ok(Err(Rejected::UnknownEpoch));
+                    };
+                    let active_gen = view_arc.active_generation();
+                    let epoch = &view_arc.shards[shard_idx].epochs[epoch_idx];
+                    let cur_version = epoch.decision.as_ref().map(|d| d.version);
+                    if !matches!(
+                        epoch.phase,
+                        Phase::Fenced | Phase::Decided | Phase::Recovered
+                    ) || (epoch.phase, cur_version) != (expect.phase, expect.version)
+                    {
+                        return Ok(Err(Rejected::WrongState {
+                            phase: epoch.phase,
+                            version: cur_version,
+                        }));
+                    }
+                    for holder in &canonical_gone {
+                        let Some(node) = view_arc.nodes.get(&holder.node) else {
+                            return Ok(Err(Rejected::UnknownNode));
+                        };
+                        if active_gen != Some(holder.generation)
+                            || node.boot != Some(holder.boot_slot)
+                        {
+                            return Ok(Err(Rejected::StaleIncarnation { current: node.boot }));
+                        }
+                    }
+
+                    match (epoch.phase, range, reviewed) {
+                        (Phase::Fenced, None, Some(reviewed_end)) => {
+                            let derived = match epoch.review(&gone_nodes) {
+                                Ok(r) => r,
+                                Err(err) => return Ok(Err(err)),
+                            };
+                            if (derived.end, &derived.losses)
+                                != (reviewed_end.end, &reviewed_end.losses)
+                            {
+                                return Ok(Err(Rejected::ReviewChanged { end: derived.end }));
+                            }
+                            let view = Arc::make_mut(view_arc);
+                            view.applied = Slot(view.applied.0 + 1);
+                            let slot = view.applied;
+                            let shard = Arc::make_mut(&mut view.shards[shard_idx]);
+                            let epoch_mut = Arc::make_mut(&mut shard.epochs[epoch_idx]);
+                            let sources: Vec<Location> = epoch_mut
+                                .replicas
+                                .iter()
+                                .filter(|m| !gone_nodes.contains(&m.node))
+                                .filter_map(|m| {
+                                    let tail = epoch_mut.evidence_of(m.node)?.tail.as_ref()?;
+                                    let end = tail.tail.min(derived.end);
+                                    let range = OffsetRange::after(Offset::ZERO, end)?;
+                                    Some(Location {
+                                        node: m.node,
+                                        range,
+                                    })
+                                })
+                                .collect();
+                            let retained_bytes = epoch_mut
+                                .replicas
+                                .iter()
+                                .filter(|m| !gone_nodes.contains(&m.node))
+                                .filter_map(|m| epoch_mut.evidence_of(m.node)?.tail.as_ref())
+                                .map(|t| t.retained_bytes)
+                                .max()
+                                .unwrap_or(0);
+                            epoch_mut.phase = Phase::Decided;
+                            epoch_mut.decision = Some(Decision {
+                                decided_at: slot,
+                                version: 0,
+                                end: derived.end,
+                                losses: derived.losses.clone(),
+                                sources,
+                                retained_bytes,
+                            });
+                            let ev = Arc::make_mut(&mut epoch_mut.evidence);
+                            ev.forced.push(ForcedLoss {
+                                slot,
+                                by,
+                                range: None,
+                                gone: canonical_gone,
+                                reason,
+                            });
+                            applied_version = 0;
+                            applied_losses = derived.losses;
+                        }
+                        (Phase::Decided | Phase::Recovered, Some(loss_range), None)
+                            if answers.is_empty() =>
+                        {
+                            if epoch.phase == Phase::Recovered && !epoch.stopped {
+                                return Ok(Err(Rejected::StopRequired));
+                            }
+                            let Some(decision) = epoch.decision.as_ref() else {
+                                return Ok(Err(Rejected::WrongState {
+                                    phase: epoch.phase,
+                                    version: None,
+                                }));
+                            };
+                            let overlaps = |loss: &LossRange| {
+                                loss.first() <= loss_range.last()
+                                    && loss.last().is_none_or(|last| loss_range.first() <= last)
+                            };
+                            if loss_range.last() > decision.end
+                                || decision.losses.iter().any(overlaps)
+                            {
+                                return Ok(Err(Rejected::Invalid));
+                            }
+                            let missing: Vec<NodeId> = epoch
+                                .may_hold(loss_range)
+                                .into_iter()
+                                .filter(|n| !gone_nodes.contains(n))
+                                .collect();
+                            if !missing.is_empty() {
+                                return Ok(Err(Rejected::IncompleteEvidence { missing }));
+                            }
+                            let Some(next_version) = decision.version.checked_add(1) else {
+                                return Ok(Err(Rejected::Exhausted));
+                            };
+                            let view = Arc::make_mut(view_arc);
+                            view.applied = Slot(view.applied.0 + 1);
+                            let slot = view.applied;
+                            let shard = Arc::make_mut(&mut view.shards[shard_idx]);
+                            let epoch_mut = Arc::make_mut(&mut shard.epochs[epoch_idx]);
+                            let dec_mut = epoch_mut.decision.as_mut().expect("decision");
+                            dec_mut.version = next_version;
+                            dec_mut.losses.push(LossRange::bounded(loss_range));
+                            dec_mut.losses.sort_unstable();
+                            let stretches = retained(Offset::ZERO, dec_mut.end, &dec_mut.losses);
+                            let clip_locs = |locs: &[Location]| -> Vec<Location> {
+                                let mut out = Vec::new();
+                                for loc in locs {
+                                    for s in &stretches {
+                                        let first = loc.range.first().max(s.first());
+                                        let last = loc.range.last().min(s.last());
+                                        if let Some(r) = OffsetRange::new(first, last) {
+                                            out.push(Location {
+                                                node: loc.node,
+                                                range: r,
+                                            });
+                                        }
+                                    }
+                                }
+                                out
+                            };
+                            dec_mut.sources = clip_locs(&dec_mut.sources);
+                            applied_losses = dec_mut.losses.clone();
+                            applied_version = next_version;
+                            epoch_mut.locations = clip_locs(&epoch_mut.locations);
+                            let ev = Arc::make_mut(&mut epoch_mut.evidence);
+                            ev.forced.push(ForcedLoss {
+                                slot,
+                                by,
+                                range: Some(loss_range),
+                                gone: canonical_gone,
+                                reason,
+                            });
+                        }
+                        _ => return Ok(Err(Rejected::Invalid)),
+                    }
+                }
+                let applied = Applied::ForceEnd {
+                    version: applied_version,
+                    losses: applied_losses,
+                };
+                s.admin_results
+                    .insert((by, request_id), (recorded_cmd, applied.clone()));
+                Ok(Ok(applied))
+            }
             Command::AbandonEpoch {
                 request_id,
                 by,
@@ -950,7 +1185,7 @@ impl Backend for StubBackend {
                     accept_loss,
                     reason: reason.clone(),
                 };
-                if let Some((prev_cmd, prev_applied)) = s.abandon_results.get(&(by, request_id)) {
+                if let Some((prev_cmd, prev_applied)) = s.admin_results.get(&(by, request_id)) {
                     if prev_cmd == &recorded_cmd {
                         return Ok(Ok(prev_applied.clone()));
                     }
@@ -1071,7 +1306,7 @@ impl Backend for StubBackend {
                     });
                 }
                 let applied = Applied::AbandonEpoch { banned };
-                s.abandon_results
+                s.admin_results
                     .insert((by, request_id), (recorded_cmd, applied.clone()));
                 Ok(Ok(applied))
             }

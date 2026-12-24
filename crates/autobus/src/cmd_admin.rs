@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use autobus_core::id::{ClusterId, Incarnation, JoinToken, ShardId, TokenId};
 use autobus_nats::{
-    Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse, NodeInfo,
-    NodeListRequest, NodeListResponse, NodePromoteRequest, ShardAbandonEpochRequest,
-    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    Client, ClientError, ClusterInfoResponse, KeyInfo, KeyListRequest, KeyListResponse,
+    LossRangeInfo, NodeInfo, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndRequest, ShardForceEndResponse,
     ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary, TokenCreateRequest,
     TokenInfo, TokenListRequest, TokenListResponse, decode_user_public_key, encode_lower_hex,
     parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
@@ -75,6 +76,8 @@ enum ShardCommand {
     Info(ShardInfoArgs),
     /// Record operator confirmation that a superseded sequencer has been fenced externally.
     ConfirmStop(ShardConfirmStopArgs),
+    /// Force-end a fenced epoch or declare an explicit loss range on a decided/recovered epoch.
+    ForceEnd(ShardForceEndArgs),
     /// Break-glass abandonment of an unfenced superseded epoch whose incarnations are destroyed.
     AbandonEpoch(ShardAbandonEpochArgs),
 }
@@ -129,6 +132,50 @@ pub struct ShardConfirmStopArgs {
     /// Audit reason explaining how the sequencer was fenced or destroyed (1..=1024 bytes).
     #[arg(long, value_name = "TEXT")]
     pub reason: String,
+}
+
+/// Arguments for `autobus shard force-end`.
+#[derive(Args, Debug)]
+pub struct ShardForceEndArgs {
+    /// Numeric shard identifier.
+    #[arg(value_name = "SHARD")]
+    pub shard: u32,
+
+    /// Recovery generation owning the epoch (32 lowercase hex digits).
+    #[arg(long, value_name = "G")]
+    pub generation: String,
+
+    /// Epoch number (`1..=Epoch::MAX`).
+    #[arg(long, value_name = "E")]
+    pub epoch: u32,
+
+    /// Expected lifecycle phase (`fenced`, `decided`, or `recovered`).
+    #[arg(long, value_name = "STATE")]
+    pub expected_state: String,
+
+    /// Required explicit acceptance of loss.
+    #[arg(long)]
+    pub accept_loss: bool,
+
+    /// Optional audit reason (0..=1024 bytes; empty when omitted).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+
+    /// Expected decision version (required for `decided` and `recovered`).
+    #[arg(long, value_name = "V")]
+    pub decision_version: Option<u32>,
+
+    /// Inclusive offset range `FIRST:LAST` to declare lost (required for `decided` and `recovered`).
+    #[arg(long, value_name = "FIRST:LAST")]
+    pub loss_range: Option<String>,
+
+    /// Comma-separated last-boot incarnations declared permanently gone (`GEN:NODE:SLOT,...`).
+    #[arg(long, value_delimiter = ',', value_name = "GEN:NODE:SLOT,...")]
+    pub gone: Vec<String>,
+
+    /// Confirmation token printed by the preflight review step.
+    #[arg(long, value_name = "TOKEN")]
+    pub confirm_force_end: Option<String>,
 }
 
 /// Arguments for `autobus shard abandon-epoch`.
@@ -449,6 +496,7 @@ pub async fn run_shard(global: &GlobalOpts, args: ShardArgs) -> u8 {
         ShardCommand::List(list) => run_shard_list(global, list).await,
         ShardCommand::Info(info) => run_shard_info(global, info).await,
         ShardCommand::ConfirmStop(confirm) => run_shard_confirm_stop(global, confirm).await,
+        ShardCommand::ForceEnd(force_end) => run_shard_force_end(global, force_end).await,
         ShardCommand::AbandonEpoch(abandon) => run_shard_abandon_epoch(global, abandon).await,
     }
 }
@@ -652,6 +700,375 @@ fn write_shard_confirm_stop_text(
         "sequencer stop recorded: shard {} epoch {}/{} sequencer {}",
         resp.shard, resp.generation, resp.epoch, resp.sequencer
     )
+}
+
+async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8 {
+    if !args.accept_loss {
+        eprintln!("autobus shard force-end: --accept-loss is required to force-end an epoch");
+        return EXIT_INVALID_ARG;
+    }
+    let loss_range = match args.loss_range.as_deref() {
+        Some(raw) => match parse_loss_range_arg(raw) {
+            Ok(r) => Some(r),
+            Err(msg) => {
+                eprintln!("autobus shard force-end: {msg}");
+                return EXIT_INVALID_ARG;
+            }
+        },
+        None => None,
+    };
+    let reason = args.reason.unwrap_or_default();
+
+    // Always validate the base parameters against the dry-run contract first so
+    // malformed arguments fail locally with exit 2 before connecting.
+    let preview_req = ShardForceEndRequest {
+        request_id: None,
+        shard: args.shard,
+        generation: args.generation.clone(),
+        epoch: args.epoch,
+        expected_state: args.expected_state.clone(),
+        decision_version: args.decision_version,
+        loss_range,
+        reviewed: None,
+        gone: args.gone.clone(),
+        accept_loss: true,
+        reason: reason.clone(),
+        dry_run: true,
+    };
+    let parsed_preview = match preview_req.parse_and_validate() {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("autobus shard force-end: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let Some(confirm_token) = args.confirm_force_end.as_deref() else {
+        // Review step: ask the edge to evaluate EpochView::review / EpochView::may_hold
+        // without proposing anything, display the exact review, and exit 2.
+        let (mut client, op_timeout) = match connect_admin_client(global, "shard force-end").await {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        let start = Instant::now();
+        let mut attempt: u32 = 0;
+        let review = loop {
+            match client.force_end(&preview_req).await {
+                Ok(resp) => break resp,
+                Err(ClientError::Server(env)) if env.error.reason == "incomplete_evidence" => {
+                    eprintln!("autobus shard force-end: {}", env.error.description);
+                    client.close().await;
+                    return EXIT_INVALID_ARG;
+                }
+                Err(err) => {
+                    if let Err(code) = maybe_retry_admin(
+                        global,
+                        "shard force-end",
+                        start,
+                        op_timeout,
+                        &mut attempt,
+                        &mut client,
+                        err,
+                    )
+                    .await
+                    {
+                        client.close().await;
+                        return code;
+                    }
+                }
+            }
+        };
+        client.close().await;
+
+        let token = format_force_end_confirm_token(&review);
+        eprintln!(
+            "autobus shard force-end: review required before applying (nothing was proposed):"
+        );
+        eprintln!("  shard: {}", review.shard);
+        eprintln!("  generation: {}", review.generation);
+        eprintln!("  epoch: {}", review.epoch);
+        match review.decision_version {
+            Some(v) => eprintln!("  expected_state: {} (decision version {v})", review.phase),
+            None => eprintln!("  expected_state: {}", review.phase),
+        }
+        if let Some(end) = review.end {
+            eprintln!("  end: {end}");
+        }
+        if let Some(r) = review.loss_range {
+            eprintln!("  loss_range: {}:{}", r.first, r.last);
+        }
+        if review.losses.is_empty() {
+            eprintln!("  losses: nothing would be lost");
+        } else {
+            let formatted = format_loss_ranges(&review.losses);
+            if review.loss_range.is_some() {
+                eprintln!("  losses_after: {formatted}");
+            } else {
+                eprintln!("  losses: {formatted}");
+            }
+        }
+        if review.gone.is_empty() {
+            eprintln!("  gone: []");
+        } else {
+            eprintln!("  gone: [{}]", review.gone.join(","));
+        }
+        eprintln!("To apply this exact force-end, re-run with:\n  --confirm-force-end {token}");
+        return EXIT_INVALID_ARG;
+    };
+
+    // Apply step: parse and verify the operator's confirmation token against
+    // the exact CLI flags, extracting the reviewed end/losses for fenced epochs
+    // without re-deriving fresh values.
+    let reviewed = match parse_force_end_confirm_token(
+        confirm_token,
+        args.shard,
+        args.epoch,
+        &args.expected_state,
+        args.decision_version,
+        loss_range,
+        &parsed_preview.gone,
+    ) {
+        Ok(reviewed) => reviewed,
+        Err(msg) => {
+            eprintln!("autobus shard force-end: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let mut req_id = [0u8; 16];
+    if let Err(err) = getrandom::fill(&mut req_id) {
+        eprintln!("autobus shard force-end: failed to generate request_id: {err}");
+        return EXIT_ERR;
+    }
+    let apply_req = ShardForceEndRequest {
+        request_id: Some(encode_lower_hex(&req_id)),
+        shard: args.shard,
+        generation: args.generation,
+        epoch: args.epoch,
+        expected_state: args.expected_state,
+        decision_version: args.decision_version,
+        loss_range,
+        reviewed,
+        gone: args.gone,
+        accept_loss: true,
+        reason,
+        dry_run: false,
+    };
+    if let Err(msg) = apply_req.parse_and_validate() {
+        eprintln!("autobus shard force-end: {msg}");
+        return EXIT_INVALID_ARG;
+    }
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "shard force-end").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Only the exact same request (same request_id, same reviewed/expect/range)
+    // is ever retried on transient transport/503 errors. ReviewChanged and
+    // WrongState are non-retryable and return straight to the operator.
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.force_end(&apply_req).await {
+            Ok(resp) => break resp,
+            Err(ClientError::Server(env)) if env.error.reason == "review_changed" => {
+                eprintln!(
+                    "autobus shard force-end: {} (re-run without --confirm-force-end to review again)",
+                    env.error.description
+                );
+                client.close().await;
+                return EXIT_ERR;
+            }
+            Err(err) => {
+                if let Err(code) = maybe_retry_admin(
+                    global,
+                    "shard force-end",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("shard force-end", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_shard_force_end_text(out, &resp)
+        }
+    })
+}
+
+fn write_shard_force_end_text(
+    out: &mut impl Write,
+    resp: &ShardForceEndResponse,
+) -> io::Result<()> {
+    let losses_str = if resp.losses.is_empty() {
+        "none".to_owned()
+    } else {
+        format_loss_ranges(&resp.losses)
+    };
+    write!(
+        out,
+        "force-end applied: shard {} epoch {}/{} phase={}",
+        resp.shard, resp.generation, resp.epoch, resp.phase
+    )?;
+    if let Some(v) = resp.decision_version {
+        write!(out, " decision_version={v}")?;
+    }
+    if let Some(end) = resp.end {
+        write!(out, " end={end}")?;
+    }
+    if let Some(r) = resp.loss_range {
+        write!(out, " loss_range={}:{}", r.first, r.last)?;
+    }
+    writeln!(out, " losses=[{losses_str}] gone=[{}]", resp.gone.join(","))
+}
+
+fn parse_loss_range_arg(raw: &str) -> Result<OffsetRangeInfo, String> {
+    let mut parts = raw.split(':');
+    let (Some(first_s), Some(last_s), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!("invalid --loss-range {raw:?}: expected FIRST:LAST"));
+    };
+    let first = parse_canonical_u64(first_s)
+        .filter(|v| *v >= 1)
+        .ok_or_else(|| format!("invalid --loss-range start offset {first_s:?}"))?;
+    let last = parse_canonical_u64(last_s)
+        .ok_or_else(|| format!("invalid --loss-range end offset {last_s:?}"))?;
+    if first > last {
+        return Err(format!(
+            "invalid --loss-range {raw:?}: first offset {first} exceeds last offset {last}"
+        ));
+    }
+    Ok(OffsetRangeInfo { first, last })
+}
+
+fn format_loss_ranges(losses: &[LossRangeInfo]) -> String {
+    losses
+        .iter()
+        .map(|l| match l.last {
+            Some(last) => format!("{}:{last}", l.first),
+            None => format!("{}:end", l.first),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_gone_pairs_from_strings(gone: &[String]) -> String {
+    if gone.is_empty() {
+        return "none".to_owned();
+    }
+    let mut parsed: Vec<Incarnation> = gone
+        .iter()
+        .filter_map(|s| s.parse::<Incarnation>().ok())
+        .collect();
+    parsed.sort_by_key(|inc| (inc.node, inc.boot_slot));
+    format_gone_pairs(&parsed)
+}
+
+fn format_gone_pairs(gone: &[Incarnation]) -> String {
+    if gone.is_empty() {
+        return "none".to_owned();
+    }
+    gone.iter()
+        .map(|inc| format!("{}:{}", inc.node.0, inc.boot_slot.0))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_force_end_confirm_token(resp: &ShardForceEndResponse) -> String {
+    let gone_part = format_gone_pairs_from_strings(&resp.gone);
+    if resp.phase == "fenced" {
+        let end = resp.end.unwrap_or(0);
+        let losses_part = if resp.losses.is_empty() {
+            "none".to_owned()
+        } else {
+            format_loss_ranges(&resp.losses)
+        };
+        format!(
+            "shard-{}/e{}:fenced:end={}:losses={}:gone={}",
+            resp.shard, resp.epoch, end, losses_part, gone_part
+        )
+    } else {
+        let version = resp.decision_version.unwrap_or(0);
+        let range = resp
+            .loss_range
+            .expect("decided/recovered review includes loss_range");
+        format!(
+            "shard-{}/e{}:{}:v{}:range={}:{}:gone={}",
+            resp.shard, resp.epoch, resp.phase, version, range.first, range.last, gone_part
+        )
+    }
+}
+
+fn parse_force_end_confirm_token(
+    raw: &str,
+    shard: u32,
+    epoch: u32,
+    expected_state: &str,
+    decision_version: Option<u32>,
+    loss_range: Option<OffsetRangeInfo>,
+    gone: &[Incarnation],
+) -> Result<Option<ReviewedEndInfo>, String> {
+    let mismatch = || {
+        "invalid or mismatched --confirm-force-end token; re-run without --confirm-force-end to review again"
+            .to_owned()
+    };
+    let expected_gone = format_gone_pairs(gone);
+    let prefix = format!("shard-{shard}/e{epoch}:{expected_state}:");
+    let rest = raw.strip_prefix(&prefix).ok_or_else(mismatch)?;
+    let (body, gone_part) = rest.rsplit_once(":gone=").ok_or_else(mismatch)?;
+    if gone_part != expected_gone {
+        return Err(mismatch());
+    }
+
+    if expected_state == "fenced" {
+        let (end_part, losses_part) = body.split_once(":losses=").ok_or_else(mismatch)?;
+        let end_str = end_part.strip_prefix("end=").ok_or_else(mismatch)?;
+        let end = parse_canonical_u64(end_str).ok_or_else(mismatch)?;
+        let losses = if losses_part == "none" {
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            for item in losses_part.split(',') {
+                let (first_s, last_s) = item.split_once(':').ok_or_else(mismatch)?;
+                let first = parse_canonical_u64(first_s)
+                    .filter(|v| *v >= 1)
+                    .ok_or_else(mismatch)?;
+                let last = if last_s == "end" {
+                    None
+                } else {
+                    Some(parse_canonical_u64(last_s).ok_or_else(mismatch)?)
+                };
+                out.push(LossRangeInfo { first, last });
+            }
+            out
+        };
+        let reviewed = ReviewedEndInfo { end, losses };
+        reviewed.to_core().map_err(|_| mismatch())?;
+        Ok(Some(reviewed))
+    } else {
+        let expected_v = decision_version.ok_or_else(mismatch)?;
+        let expected_range = loss_range.ok_or_else(mismatch)?;
+        let expected_body = format!(
+            "v{}:range={}:{}",
+            expected_v, expected_range.first, expected_range.last
+        );
+        if body != expected_body {
+            return Err(mismatch());
+        }
+        Ok(None)
+    }
 }
 
 async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArgs) -> u8 {
@@ -1819,5 +2236,150 @@ mod tests {
         assert!(w2.lines.iter().any(|l| l.contains("CRITICAL")));
         assert!(w2.lines.iter().any(|l| l.contains("1 of 3 voters")));
         assert!(w2.lines.iter().any(|l| l.contains("NO MAJORITY")));
+    }
+
+    #[test]
+    fn force_end_confirm_token_round_trips_and_rejects_mismatches() {
+        let gen_id = GenerationId([0xaa; 16]);
+        let g3 = Incarnation {
+            generation: gen_id,
+            node: NodeId(3),
+            boot_slot: Slot(20),
+        };
+        let g1 = Incarnation {
+            generation: gen_id,
+            node: NodeId(1),
+            boot_slot: Slot(11),
+        };
+
+        // Fenced clean ("nothing would be lost").
+        let clean_resp = ShardForceEndResponse {
+            dry_run: true,
+            shard: 2,
+            generation: gen_id.to_string(),
+            epoch: 4,
+            phase: "fenced".into(),
+            decision_version: None,
+            end: Some(100),
+            loss_range: None,
+            losses: Vec::new(),
+            gone: vec![g3.to_string()],
+        };
+        let tok_clean = format_force_end_confirm_token(&clean_resp);
+        assert_eq!(tok_clean, "shard-2/e4:fenced:end=100:losses=none:gone=3:20");
+        let parsed = parse_force_end_confirm_token(&tok_clean, 2, 4, "fenced", None, None, &[g3])
+            .expect("clean token parses")
+            .expect("reviewed");
+        assert_eq!(parsed.end, 100);
+        assert!(parsed.losses.is_empty());
+
+        // Fenced dirty with unknown tail.
+        let dirty_resp = ShardForceEndResponse {
+            losses: vec![LossRangeInfo {
+                first: 81,
+                last: None,
+            }],
+            end: Some(80),
+            gone: vec![g1.to_string(), g3.to_string()],
+            ..clean_resp.clone()
+        };
+        let tok_dirty = format_force_end_confirm_token(&dirty_resp);
+        assert_eq!(
+            tok_dirty,
+            "shard-2/e4:fenced:end=80:losses=81:end:gone=1:11,3:20"
+        );
+        let parsed_dirty =
+            parse_force_end_confirm_token(&tok_dirty, 2, 4, "fenced", None, None, &[g1, g3])
+                .expect("dirty token parses")
+                .expect("reviewed");
+        assert_eq!(parsed_dirty.end, 80);
+        assert_eq!(
+            parsed_dirty.losses,
+            vec![LossRangeInfo {
+                first: 81,
+                last: None
+            }]
+        );
+
+        // Decided/recovered form.
+        let rec_resp = ShardForceEndResponse {
+            dry_run: true,
+            shard: 0,
+            generation: gen_id.to_string(),
+            epoch: 1,
+            phase: "recovered".into(),
+            decision_version: Some(2),
+            end: Some(50),
+            loss_range: Some(OffsetRangeInfo { first: 5, last: 9 }),
+            losses: vec![LossRangeInfo {
+                first: 5,
+                last: Some(9),
+            }],
+            gone: vec![g1.to_string()],
+        };
+        let tok_rec = format_force_end_confirm_token(&rec_resp);
+        assert_eq!(tok_rec, "shard-0/e1:recovered:v2:range=5:9:gone=1:11");
+        assert_eq!(
+            parse_force_end_confirm_token(
+                &tok_rec,
+                0,
+                1,
+                "recovered",
+                Some(2),
+                Some(OffsetRangeInfo { first: 5, last: 9 }),
+                &[g1],
+            ),
+            Ok(None)
+        );
+
+        // Any mismatch on shard, epoch, state, version, range, or gone fails.
+        assert!(
+            parse_force_end_confirm_token(&tok_clean, 9, 4, "fenced", None, None, &[g3]).is_err()
+        );
+        assert!(
+            parse_force_end_confirm_token(&tok_clean, 2, 5, "fenced", None, None, &[g3]).is_err()
+        );
+        assert!(
+            parse_force_end_confirm_token(&tok_clean, 2, 4, "fenced", None, None, &[g1]).is_err()
+        );
+        assert!(
+            parse_force_end_confirm_token(
+                &tok_rec,
+                0,
+                1,
+                "recovered",
+                Some(3),
+                Some(OffsetRangeInfo { first: 5, last: 9 }),
+                &[g1],
+            )
+            .is_err()
+        );
+        assert!(
+            parse_force_end_confirm_token(
+                &tok_rec,
+                0,
+                1,
+                "recovered",
+                Some(2),
+                Some(OffsetRangeInfo { first: 5, last: 10 }),
+                &[g1],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_loss_range_arg_validates_canonical_inclusive_bounds() {
+        assert_eq!(
+            parse_loss_range_arg("1:5"),
+            Ok(OffsetRangeInfo { first: 1, last: 5 })
+        );
+        assert_eq!(
+            parse_loss_range_arg("7:7"),
+            Ok(OffsetRangeInfo { first: 7, last: 7 })
+        );
+        for bad in ["0:5", "5:4", "01:5", "1:05", "1:2:3", "abc", "1:"] {
+            assert!(parse_loss_range_arg(bad).is_err(), "{bad}");
+        }
     }
 }
