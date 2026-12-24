@@ -2787,10 +2787,12 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             if env.error.code == 504 && env.error.err_code == ERR_CODE_UNKNOWN_OUTCOME
     ));
 
-    // 8. Withdrawn source range (every node UP, may_hold == {}, unknown retained_bytes):
-    //    SHARD.INFO reports unheld_repair_ranges=[5:5] and retained_bytes=None;
-    //    SHARD.LIST marks retained_bytes_lower_bound=true; SHARD.FORCE_END reviews
-    //    and applies range 5:5 with empty gone ([]).
+    // 8. Withdrawn source range (may_hold == {}, unknown retained_bytes):
+    //    SHARD.INFO reports unheld_repair_ranges=[5:5], retained_bytes=None, and
+    //    unheld_down_nodes naming both down members and down active/draining
+    //    non-member storage nodes (omitting non-storage nodes); SHARD.LIST marks
+    //    retained_bytes_lower_bound=true; SHARD.FORCE_END reviews (carrying
+    //    unheld_down_nodes while down, empty once up) and applies 5:5 with gone=[].
     {
         let mut cur = (*backend.registry_view_snapshot().expect("view")).clone();
         cur.time_ms = 25_000;
@@ -2799,6 +2801,40 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             nv.up = true;
         }
         nm.get_mut(&NodeId(3)).expect("node 3").up = false;
+        nm.insert(
+            NodeId(4),
+            autobus_core::registry::NodeView {
+                replica: autobus_core::id::ReplicaId(4),
+                key: autobus_core::id::NodeKey([4; 32]),
+                url: "ws://127.0.0.1:18004".into(),
+                zone: None,
+                roles: autobus_core::id::Roles::STORAGE,
+                weight: 10,
+                state: autobus_core::registry::NodeState::Active,
+                up: false,
+                boot: Some(Slot(14)),
+                stopped: false,
+                suspected_by: std::collections::BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+        nm.insert(
+            NodeId(5),
+            autobus_core::registry::NodeView {
+                replica: autobus_core::id::ReplicaId(5),
+                key: autobus_core::id::NodeKey([5; 32]),
+                url: "ws://127.0.0.1:18005".into(),
+                zone: None,
+                roles: autobus_core::id::Roles::SEQUENCER,
+                weight: 0,
+                state: autobus_core::registry::NodeState::Active,
+                up: false,
+                boot: Some(Slot(15)),
+                stopped: false,
+                suspected_by: std::collections::BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
         let s1 = Arc::make_mut(&mut cur.shards[1]);
         let s1_k2 = EpochKey {
             generation: GEN2,
@@ -2886,28 +2922,49 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         vec![OffsetRangeInfo { first: 5, last: 5 }]
     );
     assert_eq!(s1_early.epochs[0].unheld_search_remaining_s, Some(5));
-    assert_eq!(s1_early.epochs[0].unheld_down_members, vec![3]);
+    assert_eq!(s1_early.epochs[0].unheld_down_nodes, vec![3, 4]);
 
-    // After the wait (15 s >= 15 s), search wait clears while down member 3 is still named.
+    // After the wait (15 s >= 15 s), search wait clears while down member 3 and
+    // non-member storage node 4 are still named (and sequencer-only node 5 is not).
     {
         let mut ready = (*backend.registry_view_snapshot().expect("view")).clone();
         ready.time_ms = 30_000;
         backend.set_registry_view(Some(Arc::new(ready)));
     }
-    let s1_down3 = admin_client
+    let s1_down = admin_client
         .shard_info(ShardId(1))
         .await
-        .expect("s1 down3 info");
-    assert_eq!(s1_down3.epochs[0].unheld_search_remaining_s, None);
-    assert_eq!(s1_down3.epochs[0].unheld_down_members, vec![3]);
+        .expect("s1 down info");
+    assert_eq!(s1_down.epochs[0].unheld_search_remaining_s, None);
+    assert_eq!(s1_down.epochs[0].unheld_down_nodes, vec![3, 4]);
 
-    // Bring node 3 back UP so every node is UP.
+    let unheld_review_req = ShardForceEndRequest {
+        request_id: None,
+        shard: 1,
+        generation: GEN2.to_string(),
+        epoch: 2,
+        expected_state: "decided".into(),
+        decision_version: Some(0),
+        loss_range: Some(OffsetRangeInfo { first: 5, last: 5 }),
+        reviewed: None,
+        gone: Vec::new(),
+        accept_loss: true,
+        reason: String::new(),
+        dry_run: true,
+    };
+    let unheld_review_down = admin_client
+        .force_end(&unheld_review_req)
+        .await
+        .expect("empty-gone review with down nodes ok");
+    assert!(unheld_review_down.gone.is_empty());
+    assert_eq!(unheld_review_down.unheld_down_nodes, vec![3, 4]);
+
+    // Bring nodes 3 and 4 back UP (leaving sequencer-only node 5 down).
     {
         let mut all_up = (*backend.registry_view_snapshot().expect("view")).clone();
-        Arc::make_mut(&mut all_up.nodes)
-            .get_mut(&NodeId(3))
-            .expect("node 3")
-            .up = true;
+        let nm = Arc::make_mut(&mut all_up.nodes);
+        nm.get_mut(&NodeId(3)).expect("node 3").up = true;
+        nm.get_mut(&NodeId(4)).expect("node 4").up = true;
         backend.set_registry_view(Some(Arc::new(all_up)));
     }
     let s1_info = admin_client.shard_info(ShardId(1)).await.expect("s1 info");
@@ -2924,32 +2981,19 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         vec![OffsetRangeInfo { first: 5, last: 5 }]
     );
     assert_eq!(s1_info.epochs[0].unheld_search_remaining_s, None);
-    assert!(s1_info.epochs[0].unheld_down_members.is_empty());
+    assert!(s1_info.epochs[0].unheld_down_nodes.is_empty());
     let s_list = admin_client
         .shard_list(&ShardListRequest::default())
         .await
         .expect("shard list");
     assert!(s_list.shards[1].retained_bytes_lower_bound);
 
-    let unheld_review_req = ShardForceEndRequest {
-        request_id: None,
-        shard: 1,
-        generation: GEN2.to_string(),
-        epoch: 2,
-        expected_state: "decided".into(),
-        decision_version: Some(0),
-        loss_range: Some(OffsetRangeInfo { first: 5, last: 5 }),
-        reviewed: None,
-        gone: Vec::new(),
-        accept_loss: true,
-        reason: String::new(),
-        dry_run: true,
-    };
     let unheld_review = admin_client
         .force_end(&unheld_review_req)
         .await
         .expect("empty-gone review ok");
     assert!(unheld_review.gone.is_empty());
+    assert!(unheld_review.unheld_down_nodes.is_empty());
     assert_eq!(
         unheld_review.losses,
         vec![LossRangeInfo {
@@ -2967,6 +3011,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
         .expect("empty-gone apply ok");
     assert_eq!(unheld_apply.decision_version, Some(1));
     assert!(unheld_apply.gone.is_empty());
+    assert!(unheld_apply.unheld_down_nodes.is_empty());
     let s1_after = admin_client.shard_info(ShardId(1)).await.expect("s1 after");
     assert!(s1_after.epochs[0].unheld_repair_ranges.is_empty());
 

@@ -2111,6 +2111,7 @@ fn handle_publish_op<B: Backend>(
                         loss_range: parsed.range.map(OffsetRangeInfo::from),
                         losses: losses.into_iter().map(LossRangeInfo::from).collect(),
                         gone: gone_strings,
+                        unheld_down_nodes: Vec::new(),
                     })
                     .expect("ShardForceEndResponse serialization cannot fail")
                 }

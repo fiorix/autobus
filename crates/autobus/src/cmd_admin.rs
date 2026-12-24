@@ -19,8 +19,8 @@ use autobus_nats::{
     ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
     ShardForceEndResponse, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
     TokenCreateRequest, TokenInfo, TokenListRequest, TokenListResponse, decode_user_public_key,
-    encode_lower_hex, parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles,
-    roles_to_strings,
+    encode_lower_hex, format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64,
+    parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -1508,6 +1508,11 @@ fn write_shard_force_end_review_text(
                 inc.node.0
             )?;
         }
+    }
+    if review.gone.is_empty()
+        && let Some(warning) = format_unheld_down_nodes_warning(&review.unheld_down_nodes)
+    {
+        writeln!(out, "  WARNING: {warning}")?;
     }
     writeln!(
         out,
@@ -3234,8 +3239,8 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                         )?;
                     }
                 }
-                for node_id in &ep.unheld_down_members {
-                    writeln!(out, "    node {node_id} is down and may still have it")?;
+                if let Some(warning) = format_unheld_down_nodes_warning(&ep.unheld_down_nodes) {
+                    writeln!(out, "    {warning}")?;
                 }
             }
         }
@@ -3542,6 +3547,7 @@ mod tests {
             loss_range: None,
             losses: Vec::new(),
             gone: vec![g3.to_string()],
+            unheld_down_nodes: Vec::new(),
         };
         let tok_clean = format_force_end_confirm_token(&clean_resp, &nodes_1_up_3_down);
         assert_eq!(
@@ -3680,6 +3686,7 @@ mod tests {
                 last: Some(9),
             }],
             gone: vec![g1.to_string()],
+            unheld_down_nodes: Vec::new(),
         };
         let tok_rec = format_force_end_confirm_token(&rec_resp, &nodes_1_up_3_down);
         assert_eq!(
@@ -4022,6 +4029,7 @@ mod tests {
             loss_range: None,
             losses: losses.clone(),
             gone: vec![g3.clone()],
+            unheld_down_nodes: Vec::new(),
         };
         let nodes = vec![mk_node(3, false, Some(20), true)];
         let token = format_force_end_confirm_token(&review_resp, &nodes);
@@ -4114,6 +4122,7 @@ mod tests {
                 last: Some(5),
             }],
             gone: Vec::new(),
+            unheld_down_nodes: Vec::new(),
         };
         let token = format_force_end_confirm_token(&resp, &[]);
         assert_eq!(
@@ -4143,6 +4152,45 @@ mod tests {
         assert!(
             review_text.contains("no node is on record for range 5:5; no node is given up"),
             "text={review_text}"
+        );
+        assert!(!review_text.contains("WARNING:"), "text={review_text}");
+
+        // With 1 down candidate node, empty-gone review warns right before the token.
+        let mut resp_down1 = resp.clone();
+        resp_down1.unheld_down_nodes = vec![4];
+        let mut review_down1_buf = Vec::new();
+        write_shard_force_end_review_text(&mut review_down1_buf, &resp_down1, &[], &token)
+            .expect("review down1 text");
+        let review_down1_text = String::from_utf8(review_down1_buf).expect("utf8");
+        let warn1_pos = review_down1_text
+            .find("  WARNING: node 4 is down and may still have it\n")
+            .expect("singular down-node warning");
+        let tok1_pos = review_down1_text
+            .find("--confirm-force-end")
+            .expect("confirm token");
+        assert!(warn1_pos < tok1_pos, "text={review_down1_text}");
+
+        // With many down candidate nodes, empty-gone review prints ONE line before the token.
+        let mut resp_many = resp;
+        resp_many.unheld_down_nodes = vec![3, 4, 7, 11];
+        let mut review_many_buf = Vec::new();
+        write_shard_force_end_review_text(&mut review_many_buf, &resp_many, &[], &token)
+            .expect("review many text");
+        let review_many_text = String::from_utf8(review_many_buf).expect("utf8");
+        let warn_many_pos = review_many_text
+            .find("  WARNING: nodes 3, 4, 7, 11 are down and may still have it\n")
+            .expect("plural down-nodes warning");
+        let tok_many_pos = review_many_text
+            .find("--confirm-force-end")
+            .expect("confirm token");
+        assert!(warn_many_pos < tok_many_pos, "text={review_many_text}");
+        assert_eq!(
+            review_many_text
+                .lines()
+                .filter(|l| l.contains("down and may still have it"))
+                .count(),
+            1,
+            "text={review_many_text}"
         );
 
         let info = ShardInfoResponse {
@@ -4177,7 +4225,7 @@ mod tests {
                 repair_ranges: vec![OffsetRangeInfo { first: 1, last: 7 }],
                 unheld_repair_ranges: vec![OffsetRangeInfo { first: 5, last: 5 }],
                 unheld_search_remaining_s: Some(5),
-                unheld_down_members: vec![3],
+                unheld_down_nodes: vec![3],
                 stopped: true,
                 recovered_slot: None,
                 decision: Some(DecisionInfo {
@@ -4243,6 +4291,24 @@ mod tests {
         assert!(
             info_text.contains("node 3 is down and may still have it"),
             "text={info_text}"
+        );
+
+        // With many down candidate nodes, shard info prints ONE line naming all of them.
+        ready_info.epochs[0].unheld_down_nodes = vec![3, 4, 7, 11];
+        let mut many_info_buf = Vec::new();
+        write_shard_info_text(&mut many_info_buf, &ready_info).expect("many shard info text");
+        let many_info_text = String::from_utf8(many_info_buf).expect("utf8");
+        assert!(
+            many_info_text.contains("    nodes 3, 4, 7, 11 are down and may still have it\n"),
+            "text={many_info_text}"
+        );
+        assert_eq!(
+            many_info_text
+                .lines()
+                .filter(|l| l.contains("down and may still have it"))
+                .count(),
+            1,
+            "text={many_info_text}"
         );
 
         let list = ShardListResponse {

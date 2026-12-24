@@ -4786,7 +4786,8 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
     let off = |v: u64| Offset::new(v).expect("offset");
     let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
 
-    // Every node is UP.
+    // Original members 1..=3 plus non-member storage nodes 4 (Active) and 5 (Draining),
+    // and non-storage sequencer-only node 6 (Active). Initially every node is UP.
     let mut nodes = BTreeMap::new();
     for id in 1u64..=3 {
         nodes.insert(
@@ -4807,6 +4808,57 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             },
         );
     }
+    nodes.insert(
+        NodeId(4),
+        NodeView {
+            replica: ReplicaId(4),
+            key: NodeKey([4; 32]),
+            url: "ws://127.0.0.1:19604".into(),
+            zone: None,
+            roles: Roles::STORAGE,
+            weight: 10,
+            state: NodeState::Active,
+            up: true,
+            boot: Some(Slot(14)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        },
+    );
+    nodes.insert(
+        NodeId(5),
+        NodeView {
+            replica: ReplicaId(5),
+            key: NodeKey([5; 32]),
+            url: "ws://127.0.0.1:19605".into(),
+            zone: None,
+            roles: Roles::STORAGE,
+            weight: 0,
+            state: NodeState::Draining,
+            up: true,
+            boot: Some(Slot(15)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        },
+    );
+    nodes.insert(
+        NodeId(6),
+        NodeView {
+            replica: ReplicaId(6),
+            key: NodeKey([6; 32]),
+            url: "ws://127.0.0.1:19606".into(),
+            zone: None,
+            roles: Roles::SEQUENCER,
+            weight: 0,
+            state: NodeState::Active,
+            up: true,
+            boot: Some(Slot(16)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        },
+    );
 
     let k1 = EpochKey {
         generation: gen_id,
@@ -4979,42 +5031,145 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         "out={early_info_text}"
     );
 
-    // 1b. After the wait (time_ms = 25_000) with node 3 temporarily down, `shard info`
-    //     shows the force-end command and warns that node 3 is down and may still have it.
+    // 1b. After the wait (time_ms = 25_000) with member 3, non-member active storage 4,
+    //     non-member draining storage 5, and sequencer-only node 6 down:
+    //     - `shard info` shows the force-end command and ONE line naming nodes 3, 4, 5 (not 6).
+    //     - single-form `shard force-end` review with empty --gone warns with the same ONE line
+    //       right before the `--confirm-force-end` token.
     {
-        let mut ready_down3 = (*backend.registry_view_snapshot().expect("view")).clone();
-        ready_down3.time_ms = 25_000;
-        Arc::make_mut(&mut ready_down3.nodes)
-            .get_mut(&NodeId(3))
-            .expect("node 3")
-            .up = false;
-        backend.set_registry_view(Some(Arc::new(ready_down3)));
+        let mut ready_down = (*backend.registry_view_snapshot().expect("view")).clone();
+        ready_down.time_ms = 25_000;
+        let nm = Arc::make_mut(&mut ready_down.nodes);
+        for id in [3u64, 4, 5, 6] {
+            nm.get_mut(&NodeId(id)).expect("node").up = false;
+        }
+        backend.set_registry_view(Some(Arc::new(ready_down)));
     }
-    let down3_info_out = run_cli(
+    let down_info_out = run_cli(
         &["--server", &url, "--key", admin_key, "shard", "info", "0"],
         None,
     )
     .await;
-    assert_eq!(down3_info_out.status.code(), Some(0));
-    let down3_info_text = String::from_utf8_lossy(&down3_info_out.stdout);
+    assert_eq!(down_info_out.status.code(), Some(0));
+    let down_info_text = String::from_utf8_lossy(&down_info_out.stdout);
     assert!(
-        down3_info_text.contains(&format!(
+        down_info_text.contains(&format!(
             "autobus shard force-end 0 --generation {gen_str} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
         )),
-        "out={down3_info_text}"
+        "out={down_info_text}"
     );
     assert!(
-        down3_info_text.contains("node 3 is down and may still have it"),
-        "out={down3_info_text}"
+        down_info_text.contains("    nodes 3, 4, 5 are down and may still have it\n"),
+        "out={down_info_text}"
     );
+    assert_eq!(
+        down_info_text
+            .lines()
+            .filter(|l| l.contains("down and may still have it"))
+            .count(),
+        1,
+        "out={down_info_text}"
+    );
+    assert!(!down_info_text.contains("node 6"), "out={down_info_text}");
 
-    // 1c. With node 3 back UP (all nodes UP) after the wait, `shard info` names the
-    //     force-end command without a down-member line.
+    let token = format!("shard-0/{gen_str}/e2:decided:v0:range=5:5:gone=none");
+    let review_many_down = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "2",
+            "--expected-state",
+            "decided",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "5:5",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(review_many_down.status.code(), Some(2));
+    let rev_many_err = String::from_utf8_lossy(&review_many_down.stderr);
+    let warn_pos = rev_many_err
+        .find("  WARNING: nodes 3, 4, 5 are down and may still have it\n")
+        .expect("plural warning in empty-gone review");
+    let tok_pos = rev_many_err
+        .find(&format!("--confirm-force-end {token}"))
+        .expect("confirm token in review");
+    assert!(warn_pos < tok_pos, "stderr={rev_many_err}");
+    assert!(!rev_many_err.contains("node 6"), "stderr={rev_many_err}");
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 1c. Bring nodes 3 and 5 back UP so only non-member storage node 4 (+ sequencer-only node 6) is down:
+    //     both `shard info` and single-form review print singular `node 4 is down and may still have it`.
+    {
+        let mut ready_down4 = (*backend.registry_view_snapshot().expect("view")).clone();
+        let nm = Arc::make_mut(&mut ready_down4.nodes);
+        nm.get_mut(&NodeId(3)).expect("node 3").up = true;
+        nm.get_mut(&NodeId(5)).expect("node 5").up = true;
+        backend.set_registry_view(Some(Arc::new(ready_down4)));
+    }
+    let down4_info_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(down4_info_out.status.code(), Some(0));
+    let down4_info_text = String::from_utf8_lossy(&down4_info_out.stdout);
+    assert!(
+        down4_info_text.contains("    node 4 is down and may still have it\n"),
+        "out={down4_info_text}"
+    );
+    let review_down4 = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "2",
+            "--expected-state",
+            "decided",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "5:5",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(review_down4.status.code(), Some(2));
+    let rev_down4_err = String::from_utf8_lossy(&review_down4.stderr);
+    let warn4_pos = rev_down4_err
+        .find("  WARNING: node 4 is down and may still have it\n")
+        .expect("singular warning in empty-gone review");
+    let tok4_pos = rev_down4_err
+        .find(&format!("--confirm-force-end {token}"))
+        .expect("confirm token in review");
+    assert!(warn4_pos < tok4_pos, "stderr={rev_down4_err}");
+
+    // 1d. Bring node 4 back UP (all members & storage nodes UP; sequencer-only node 6 still down):
+    //     `shard info` names the force-end command without any down-node line.
     {
         let mut ready_up = (*backend.registry_view_snapshot().expect("view")).clone();
         Arc::make_mut(&mut ready_up.nodes)
-            .get_mut(&NodeId(3))
-            .expect("node 3")
+            .get_mut(&NodeId(4))
+            .expect("node 4")
             .up = true;
         backend.set_registry_view(Some(Arc::new(ready_up)));
     }
@@ -5040,7 +5195,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         "out={info_text}"
     );
     assert!(
-        !info_text.contains("is down and may still have it"),
+        !info_text.contains("down and may still have it"),
         "out={info_text}"
     );
 
@@ -5057,10 +5212,9 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         "out={list_text}"
     );
 
-    // 3. Review `shard force-end` for 5:5 WITHOUT --gone while all nodes are UP:
-    //    exits 2, says no node is on record for 5:5, prints no live-node warning,
-    //    and offers a `:gone=none` token while proposing nothing.
-    let token = format!("shard-0/{gen_str}/e2:decided:v0:range=5:5:gone=none");
+    // 3. Review `shard force-end` for 5:5 WITHOUT --gone while all storage/member nodes are UP
+    //    (sequencer-only node 6 still down): exits 2, says no node is on record for 5:5,
+    //    prints no warning, and offers a `:gone=none` token while proposing nothing.
     let review = run_cli(
         &[
             "--server",
