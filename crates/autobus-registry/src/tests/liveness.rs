@@ -479,6 +479,11 @@ fn answers_that_take_long_hide_no_silence() {
             let expected = timeout + late..=timeout + late + interval;
             assert!(expected.contains(&found), "{timeout}, {late}: {found}");
         }
+        // Whoever hears of them only after the timeout is as good as cut off.
+        for late in (timeout..timeout + interval).step_by(100) {
+            let found = found_after(interval, timeout, |ms| Some(ms + late));
+            assert_eq!(found, None, "{timeout}, {late}");
+        }
     }
 }
 
