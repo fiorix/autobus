@@ -1985,7 +1985,7 @@ fn handle_publish_op<B: Backend>(
                 }
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
-                    phase: Phase::Closing,
+                    phase: Phase::Fenced | Phase::Closing,
                     ..
                 })) => ErrorEnvelope {
                     error: ErrorBody {

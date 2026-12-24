@@ -2935,7 +2935,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     let cluster = ClusterId([0x4c; 16]);
     let gen_id = GenerationId([0x5d; 16]);
     let gen_str = gen_id.to_string();
-    let dir = TempDir::new().expect("tempdir");
+    let dir = tempdir().expect("tempdir");
     let admin_seed = NKeySeed::generate_user();
     let read_seed = NKeySeed::generate_user();
     let admin_key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
