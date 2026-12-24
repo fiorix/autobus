@@ -326,12 +326,28 @@ enum Fetching {
     },
 }
 
+// What waits for a state with everything in it that was decided before.
+#[derive(Clone, Copy, Debug)]
+enum Question {
+    // Somebody who asked for that state.
+    View(AskId),
+    // A read from a cursor that this node knows nothing of.
+    Cursor(ReadId),
+}
+
+// A read on its way to its start.
+struct Opening {
+    request: ReadRequest,
+    deadline: MonoTime,
+    // Whether the state is known to be new enough to turn a cursor away.
+    fresh: bool,
+}
+
 // A read that has yet to learn what is committed. Where it starts can
 // depend on it.
 struct Asking {
-    request: ReadRequest,
+    opening: Opening,
     shard: ShardId,
-    deadline: MonoTime,
     // The question that is out, and when it is asked again.
     id: u64,
     again: MonoTime,
@@ -410,8 +426,8 @@ pub struct Core<S, R, C> {
     // barrier in flight covers, and those put after it was asked for. A
     // barrier proves nothing about what was decided after it began, so
     // the later ones wait for the next.
-    fresh: Option<(RequestId, Vec<AskId>)>,
-    fresh_next: Vec<AskId>,
+    fresh: Option<(RequestId, Vec<Question>)>,
+    fresh_next: Vec<Question>,
     // Commands proposed for a caller, by their submission.
     proposed: BTreeMap<RequestId, AskId>,
     answers: Vec<(AskId, Answer)>,
@@ -421,6 +437,8 @@ pub struct Core<S, R, C> {
     reads: BTreeMap<ReadId, Read>,
     // Reads that wait to hear what is committed.
     asking: BTreeMap<ReadId, Asking>,
+    // Reads whose cursor may only be too new for this node.
+    doubted: BTreeMap<ReadId, Opening>,
     // Numbers this process's questions and page requests for its reads.
     read_seq: u64,
     acks: Vec<(Token, Result<PublishAck, PublishError>)>,
@@ -591,6 +609,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             alerts: Vec::new(),
             reads: BTreeMap::new(),
             asking: BTreeMap::new(),
+            doubted: BTreeMap::new(),
             read_seq: 0,
             acks: Vec::new(),
             finished: Vec::new(),
@@ -1358,7 +1377,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.answers.push((ask, Answer::View(Err(NotReady))));
             return;
         }
-        self.fresh_next.push(ask);
+        self.fresh_next.push(Question::View(ask));
         self.prove_fresh();
     }
 
@@ -1399,7 +1418,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .flat_map(|(_, asks)| asks)
                 .chain(std::mem::take(&mut self.fresh_next));
             for ask in waiting {
-                self.answers.push((ask, Answer::View(Err(NotReady))));
+                // A read that waited here has ended with the others.
+                if let Question::View(ask) = ask {
+                    self.answers.push((ask, Answer::View(Err(NotReady))));
+                }
             }
             for (_, ask) in std::mem::take(&mut self.proposed) {
                 let unknown = Answer::Outcome(Err(AdminError::UnknownOutcome));
@@ -1476,8 +1498,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             return;
         };
         for ask in asks {
-            let view = proved.then(|| Arc::clone(&self.view)).ok_or(NotReady);
-            self.answers.push((ask, Answer::View(view)));
+            match ask {
+                Question::View(ask) => {
+                    let view = proved.then(|| Arc::clone(&self.view)).ok_or(NotReady);
+                    self.answers.push((ask, Answer::View(view)));
+                }
+                Question::Cursor(id) => {
+                    if let Some(opening) = self.doubted.remove(&id) {
+                        match proved {
+                            true => self.open_read(id, opening),
+                            // Nobody can say that the cursor is wrong.
+                            false => self.end_read(id, Err(ReadError::Unavailable)),
+                        }
+                    }
+                }
+            }
         }
         self.prove_fresh();
     }
@@ -1548,47 +1583,53 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.finished.push((id, Err(ReadError::Unavailable)));
             return;
         }
-        let shard_id = shard_of(&request.queue, self.view.cluster.shard_count);
         let deadline = self.now + Duration::from_millis(request.wait_ms);
         #[cfg(test)]
         self.asked.insert(id, request.clone());
-        // What is committed in an epoch this node has no part in, its
-        // sequencer says. Without that nothing of the epoch is released
-        // here, and a read from its end would start too early.
-        if self.outside(shard_id).is_some() {
-            let asked = self.ask_commit(shard_id);
-            self.asking.insert(
-                id,
-                Asking {
-                    request,
-                    shard: shard_id,
-                    deadline,
-                    id: asked,
-                    again: self.now + ASK_COMMIT_AGAIN,
-                    until: deadline.max(self.now + STORE_READ_BUDGET),
-                },
-            );
+        let opening = Opening {
+            request,
+            deadline,
+            fresh: false,
+        };
+        self.open_read(id, opening);
+    }
+
+    // What is committed in an epoch this node has no part in, its
+    // sequencer says. Without that nothing of the epoch is released here,
+    // and a read from its end would start too early.
+    fn open_read(&mut self, id: ReadId, opening: Opening) {
+        let queue = &opening.request.queue;
+        let shard = shard_of(queue, self.view.cluster.shard_count);
+        if self.outside(shard).is_some() {
+            let asked = self.ask_commit(shard);
+            let asking = Asking {
+                shard,
+                id: asked,
+                again: self.now + ASK_COMMIT_AGAIN,
+                until: opening.deadline.max(self.now + STORE_READ_BUDGET),
+                opening,
+            };
+            self.asking.insert(id, asking);
             return;
         }
-        self.start_read(id, request, deadline, None);
+        self.start_read(id, opening, None);
     }
 
     // Starts a read for which it is known what is committed: by this node
     // itself, or as `reported`.
-    fn start_read(
-        &mut self,
-        id: ReadId,
-        request: ReadRequest,
-        deadline: MonoTime,
-        reported: Option<(EpochKey, Offset)>,
-    ) {
+    fn start_read(&mut self, id: ReadId, opening: Opening, reported: Option<(EpochKey, Offset)>) {
+        let Opening {
+            request,
+            deadline,
+            fresh,
+        } = opening;
         let shard_id = shard_of(&request.queue, self.view.cluster.shard_count);
         let Some(shard) = self.view.shard(shard_id) else {
             self.finished.push((id, Err(ReadError::Unavailable)));
             return;
         };
         let committed = self.committed_for(shard_id, reported);
-        match Reader::new(request, &self.view, shard, committed) {
+        match Reader::new(request.clone(), &self.view, shard, committed) {
             Ok(reader) => {
                 // An epoch that has its only copy here ends for a reader
                 // where this node can vouch for it. Of any other epoch
@@ -1615,7 +1656,25 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 );
                 self.step_read(id);
             }
-            Err(error) => self.finished.push((id, Err(error))),
+            // A node that is up to date may have given the cursor out, and
+            // this one can be behind it. Before it turns the cursor away
+            // it makes sure that it is not.
+            Err(ReadError::InvalidCursor | ReadError::HistoryUnavailable)
+                if !fresh && self.asks() < MAX_ASKS =>
+            {
+                let opening = Opening {
+                    request,
+                    deadline,
+                    fresh: true,
+                };
+                self.doubted.insert(id, opening);
+                self.fresh_next.push(Question::Cursor(id));
+                self.prove_fresh();
+            }
+            Err(ReadError::InvalidCursor | ReadError::HistoryUnavailable) if !fresh => {
+                self.end_read(id, Err(ReadError::Unavailable));
+            }
+            Err(error) => self.end_read(id, Err(error)),
         }
     }
 
@@ -1658,8 +1717,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // A batch in the making was not checked against the latest state,
         // and a page of it may still be out. Its reader asks again.
         let asking = std::mem::take(&mut self.asking).into_keys();
+        let doubted = std::mem::take(&mut self.doubted).into_keys();
         let reads = std::mem::take(&mut self.reads).into_keys();
-        for id in reads.chain(asking) {
+        for id in reads.chain(asking).chain(doubted) {
             self.finished.push((id, Err(ReadError::Unavailable)));
         }
         // No new stores from here on. Fences and seals still run, which is
@@ -1744,8 +1804,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
         }
         let asking = std::mem::take(&mut self.asking).into_keys();
+        let doubted = std::mem::take(&mut self.doubted).into_keys();
         let reads = std::mem::take(&mut self.reads).into_keys();
-        for id in reads.chain(asking) {
+        for id in reads.chain(asking).chain(doubted) {
             self.finished.push((id, Err(ReadError::Unavailable)));
         }
     }
@@ -2784,7 +2845,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             };
             if self.outside(asking.shard).is_none() {
                 // The epoch is over, or this node has a part in the next.
-                self.start_read(id, asking.request, asking.deadline, None);
+                self.open_read(id, asking.opening);
             } else if now >= asking.until {
                 self.end_read(id, Err(ReadError::Unavailable));
             } else {
@@ -3101,7 +3162,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             if current == Some(report.key)
                 && let Some(asking) = self.asking.remove(&id)
             {
-                self.start_read(id, asking.request, asking.deadline, reported);
+                self.start_read(id, asking.opening, reported);
             }
             return;
         }
