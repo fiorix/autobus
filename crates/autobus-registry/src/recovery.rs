@@ -24,6 +24,7 @@ use crate::state::{
     Abandonment, AdminResult, Copies, DecisionState, EpochState, Fence, Forced, MAX_ADMIN_RESULTS,
     MemberState, Receipt, State,
 };
+use crate::view::epoch_view;
 
 /// Where an epoch sits in the state.
 #[derive(Clone, Copy)]
@@ -143,6 +144,9 @@ impl State {
         }
     }
 
+    /// Puts on record what members answer. An end that is fixed stays,
+    /// whatever they say. But a member takes back what it has lost since,
+    /// and one that was not heard before is known to hold what it says.
     pub(crate) fn fenced(
         &mut self,
         slot: Slot,
@@ -150,19 +154,20 @@ impl State {
         answers: &[SealAnswer],
         changes: &mut Changes,
     ) -> Outcome {
-        let (at, mut epoch) = self.draft(key, &[Phase::Closing, Phase::Fenced])?;
+        let phases = [Phase::Closing, Phase::Fenced, Phase::Decided];
+        let (at, mut epoch) = self.draft(key, &phases)?;
         if answers.is_empty() {
             return Err(Rejected::Invalid);
         }
         self.merge_answers(&mut epoch, slot, answers)?;
-        if epoch.phase == Phase::Closing {
-            self.transition(at, epoch, Phase::Fenced, slot, changes);
-        } else {
+        epoch.cap_progress();
+        let phase = epoch.phase.max(Phase::Fenced);
+        if epoch.phase == phase {
             self.commit(at, epoch, changes);
+        } else {
+            self.transition(at, epoch, phase, slot, changes);
         }
-        Ok(Applied::Fenced {
-            phase: Phase::Fenced,
-        })
+        Ok(Applied::Fenced { phase })
     }
 
     pub(crate) fn seal_clean(
@@ -470,7 +475,7 @@ impl State {
                 epoch.require_tails(&gone)?;
                 let found = epoch.end_without(&gone)?;
                 if found != *reviewed {
-                    return Err(Rejected::ReviewChanged { end: found.end });
+                    return Err(Rejected::ReviewChanged { now: found });
                 }
                 epoch.decide(slot, found, &gone);
                 Phase::Decided
@@ -851,29 +856,29 @@ impl EpochState {
     }
 
     /// The copies of the retained records through `through` that members
-    /// are on record with: what each verified when it answered the seal, or
-    /// what it had proved durable before if it never answered. A copy can
-    /// be gone by now. Whoever wants it finds out and asks the next one.
-    /// Whom an operator gave up to fix the end is left out, like its
-    /// report.
+    /// are on record with: what each holds by its latest report, or what it
+    /// had proved durable if it never gave one. A copy can be gone by now.
+    /// Whoever wants it finds out and asks the next one. Whom an operator
+    /// gave up to fix the end is left out, like its report.
     fn history_copies(&self, through: Offset) -> Vec<Copies> {
-        let Some(decision) = &self.decision else {
-            return Vec::new();
-        };
         let ended = self.forced.iter().filter(|f| f.range.is_none());
         let gone: BTreeSet<NodeId> = ended.flat_map(|f| &f.gone).map(|g| g.node).collect();
-        let silent = self
-            .members
-            .iter()
-            .filter(|m| m.tail.is_none() && !gone.contains(&m.replica.node));
-        let proven = silent.filter_map(|member| {
+        let mut copies = Vec::new();
+        for member in &self.members {
             let node = member.replica.node;
-            let range = OffsetRange::after(Offset::ZERO, member.durable)?;
-            Some(Copies { node, range })
-        });
-        let known = decision.sources.iter().cloned().chain(proven).collect();
-        let stretches = retained(Offset::ZERO, through, &decision.losses);
-        clip(&normalize(known), &stretches)
+            if gone.contains(&node) {
+                continue;
+            }
+            let held = match &member.tail {
+                Some(tail) => tail.held(),
+                None => OffsetRange::after(Offset::ZERO, member.durable)
+                    .into_iter()
+                    .collect(),
+            };
+            copies.extend(held.into_iter().map(|range| Copies { node, range }));
+        }
+        let stretches = retained(Offset::ZERO, through, self.losses());
+        clip(&normalize(copies), &stretches)
     }
 
     /// Adds `range` to the losses of a decided epoch.
@@ -886,7 +891,7 @@ impl EpochState {
         gone: &BTreeSet<NodeId>,
     ) -> Result<(), Rejected> {
         let wrong_state = self.wrong_state();
-        let Some(decision) = &mut self.decision else {
+        let Some(decision) = &self.decision else {
             return Err(wrong_state);
         };
         let overlaps = |loss: &LossRange| {
@@ -895,28 +900,12 @@ impl EpochState {
         if range.last() > decision.end || decision.losses.iter().any(overlaps) {
             return Err(Rejected::Invalid);
         }
-        let listed = decision
-            .sources
-            .iter()
-            .chain(&self.locations)
-            .filter(|copies| intersect(copies.range, range).is_some())
-            .map(|copies| copies.node);
-        // A member that never reported its tail may still hold what it once
-        // proved durable.
-        let silent = self
-            .members
-            .iter()
-            .filter(|m| m.tail.is_none() && m.durable >= range.first())
-            .map(|m| m.replica.node);
-        let missing: BTreeSet<NodeId> = listed
-            .chain(silent)
-            .filter(|node| !gone.contains(node))
-            .collect();
+        let holders = epoch_view(self).may_hold(range);
+        let missing: Vec<NodeId> = holders.difference(gone).copied().collect();
         if !missing.is_empty() {
-            return Err(Rejected::IncompleteEvidence {
-                missing: missing.into_iter().collect(),
-            });
+            return Err(Rejected::IncompleteEvidence { missing });
         }
+        let decision = self.decision.as_mut().ok_or(wrong_state)?;
         decision.version = decision.version.checked_add(1).ok_or(Rejected::Exhausted)?;
         decision.losses.push(LossRange::bounded(range));
         decision.losses.sort_unstable();

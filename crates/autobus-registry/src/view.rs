@@ -203,7 +203,7 @@ fn shard_view(
     }
 }
 
-fn epoch_view(epoch: &EpochState) -> EpochView {
+pub(crate) fn epoch_view(epoch: &EpochState) -> EpochView {
     let locations = |copies: &[Copies]| {
         copies
             .iter()
@@ -236,7 +236,7 @@ fn epoch_view(epoch: &EpochState) -> EpochView {
             end: d.end,
             losses: d.losses.clone(),
             sources: locations(&d.sources),
-            retained_bytes: epoch.used_bytes().unwrap_or(0),
+            retained_bytes: epoch.used_bytes(),
         }),
         stopped: epoch.stop.is_some(),
         recovered: epoch.recovered,

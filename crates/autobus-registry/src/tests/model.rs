@@ -61,6 +61,9 @@ struct Truth {
     durable: [u64; NODES],
     /// What was durable once and no longer verifies. A store knows that.
     damaged: [u64; NODES],
+    /// What was copied from others once the end was fixed. A store keeps it
+    /// aside, and its report does not tell of it.
+    copied: [u64; NODES],
     /// Highest contiguous offset ever synced.
     history: [u64; NODES],
     learned: [u64; NODES],
@@ -73,6 +76,13 @@ struct Truth {
     end: Option<u64>,
     losses: Vec<LossRange>,
     released: bool,
+}
+
+impl Truth {
+    /// Everything node `n` can give a copy of.
+    fn held(&self, n: usize) -> u64 {
+        self.durable[n] | self.copied[n]
+    }
 }
 
 struct World {
@@ -218,10 +228,14 @@ impl World {
             10 => self.damage(e, n),
             11 => self.reseat(),
             12 => self.tick(),
-            13 | 14 if phase == Phase::Closing || phase == Phase::Fenced => {
+            13 | 14 if phase != Phase::Open && phase != Phase::Recovered => {
                 let answers = self.collect(e, 50);
                 if !answers.is_empty() {
-                    self.submit("fenced", Command::Fenced { key, answers });
+                    let name = match phase {
+                        Phase::Decided => "told late",
+                        _ => "fenced",
+                    };
+                    self.submit(name, Command::Fenced { key, answers });
                 }
             }
             15 | 16 if phase == Phase::Closing || phase == Phase::Fenced => {
@@ -316,6 +330,7 @@ impl World {
             self.destroyed[n] = true;
             for epoch in &mut self.epochs {
                 epoch.durable[n] = 0;
+                epoch.copied[n] = 0;
             }
         }
     }
@@ -407,7 +422,7 @@ impl World {
             let epoch = &mut self.epochs[e];
             // Only a store that no longer accepts anything, so that the
             // model does not have to repair its own journal.
-            if epoch.fenced[n] && epoch.durable[n] & bit != 0 && epoch.end.is_none() {
+            if epoch.fenced[n] && epoch.durable[n] & bit != 0 {
                 epoch.durable[n] &= !bit;
                 epoch.damaged[n] |= bit;
                 epoch.clean[n] = false;
@@ -507,8 +522,8 @@ impl World {
         let alive = self.alive;
         let epoch = &mut self.epochs[e];
         for at in stretches {
-            if (0..NODES).any(|m| alive[m] && holds(epoch.durable[m], at)) {
-                epoch.durable[n] |= 1 << (at - 1);
+            if (0..NODES).any(|m| alive[m] && holds(epoch.held(m), at)) {
+                epoch.copied[n] |= 1 << (at - 1);
             }
         }
     }
@@ -532,7 +547,7 @@ impl World {
         let mut receipts = Vec::new();
         for n in 0..NODES {
             if self.alive[n] && self.chance(percent) {
-                receipts.push((n as u64 + 1, runs(self.epochs[e].durable[n] & through(end))));
+                receipts.push((n as u64 + 1, runs(self.epochs[e].held(n) & through(end))));
             }
         }
         let receipts: Vec<(u64, &[OffsetRange])> = receipts
@@ -589,7 +604,7 @@ impl World {
         } else {
             // Something the epoch should hold and no store has any more.
             let end = self.epochs[e].end.expect("decided");
-            let held = (0..NODES).fold(0, |held, n| held | self.epochs[e].durable[n]);
+            let held = (0..NODES).fold(0, |held, n| held | self.epochs[e].held(n));
             let decision = view.decision.as_ref().expect("decided");
             let missing = (1..=end)
                 .filter(|at| !holds(held, *at))
@@ -684,6 +699,7 @@ impl World {
                 stored: [0; NODES],
                 durable: [0; NODES],
                 damaged: [0; NODES],
+                copied: [0; NODES],
                 history: [0; NODES],
                 learned: [0; NODES],
                 fenced: [false; NODES],
@@ -763,7 +779,7 @@ impl World {
                         && (0..NODES)
                             .filter(|n| truth.members[*n].is_some())
                             .all(|n| truth.history[n] >= at);
-                    let copies = (0..NODES).filter(|n| holds(truth.durable[*n], at)).count();
+                    let copies = (0..NODES).filter(|n| holds(truth.held(*n), at)).count();
                     assert!(proven || copies >= 3, "offset {at} has {copies} copies");
                 }
             }
@@ -795,9 +811,12 @@ impl World {
             }
             if matches!(epoch.phase, Phase::Closing | Phase::Fenced) {
                 self.compare_review(epoch);
+            }
+            if !matches!(epoch.phase, Phase::Open | Phase::Recovered) {
                 self.compare_answers(e, epoch);
             }
             self.compare_holders(epoch);
+            self.compare_disks(e, epoch);
         }
         self.compared.clone_from(&shard.epochs);
     }
@@ -845,6 +864,35 @@ impl World {
             answers: Vec::new(),
             accept_loss: true,
             reason: String::new(),
+        }
+    }
+
+    /// Whoever has told of a record that is still on its disk may hold it,
+    /// and has to be given up before the record can be declared lost.
+    fn compare_disks(&mut self, e: usize, epoch: &EpochView) {
+        let Some(decision) = &epoch.decision else {
+            return;
+        };
+        for at in 1..=decision.end.get() {
+            let range = range(at, at);
+            let lost = |loss: &LossRange| loss.contains(range.first());
+            if decision.losses.iter().any(lost) {
+                continue;
+            }
+            let may_hold = epoch.may_hold(range);
+            for member in &epoch.replicas {
+                let told = epoch.evidence_of(member.node);
+                let n = usize::try_from(member.node.0 - 1).expect("a small number");
+                if told.is_some_and(|told| told.tail.is_some())
+                    && holds(self.epochs[e].durable[n], at)
+                {
+                    assert!(
+                        may_hold.contains(&member.node),
+                        "{member:?} has {at}: {epoch:?}"
+                    );
+                    *self.applied.entry("on a disk").or_default() += 1;
+                }
+            }
         }
     }
 
@@ -1064,6 +1112,7 @@ fn random_schedules_keep_what_the_stores_hold() {
         "seal clean",
         "stopped",
         "tick",
+        "told late",
     ];
     for name in names {
         let count = applied.get(name).copied().unwrap_or(0);
