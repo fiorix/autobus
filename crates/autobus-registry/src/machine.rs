@@ -358,7 +358,7 @@ impl Registry {
         state.incarnation(node).filter(|_| boot.nonce == process)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn state(&self) -> Option<&State> {
         self.state.as_ref()
     }

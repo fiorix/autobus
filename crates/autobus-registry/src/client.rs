@@ -262,43 +262,21 @@ pub(crate) fn connect<F: Files>(
     let node = engine
         .node()
         .ok_or(OpenError::Corrupt("the registry does not know its node"))?;
-    let shared = Arc::new(Shared {
-        published: Mutex::new(Published {
-            view,
-            events: VecDeque::new(),
-            pending: BTreeSet::new(),
-            unread: 0,
-            halted: false,
-        }),
-        waker,
-    });
-    let (sender, inputs) = mpsc::channel();
-    let waiting = Waiting::default();
-    let handle = Handle {
-        shared: shared.clone(),
-        inputs: sender,
-        waiting: waiting.clone(),
-        node,
-        max_payload: engine.max_payload(),
-        next_request: 0,
-        #[cfg(any(test, feature = "testing"))]
-        probed: 0,
-        process: [0; 16],
-        next_proposal: engine.next_proposal(),
-        incarnation: None,
-    };
+    let limit = engine.max_payload();
+    let (handle, inputs) = Handle::new(node, view, limit, engine.next_proposal(), waker);
     let worker = Worker {
         deadline: engine.deadline(),
         engine,
         inputs,
-        waiting,
-        shared,
+        waiting: handle.waiting.clone(),
+        shared: handle.shared.clone(),
     };
     Ok((handle, worker))
 }
 
+/// What a [`Handle`] reads and whoever works for it writes.
 #[derive(Debug)]
-struct Shared {
+pub(crate) struct Shared {
     published: Mutex<Published>,
     waker: Waker,
 }
@@ -315,6 +293,48 @@ struct Published {
 }
 
 impl Handle {
+    /// The handle of a process of `node` that starts from `view`, and what
+    /// it asks for from then on.
+    pub fn new(
+        node: NodeId,
+        view: Arc<RegistryView>,
+        max_payload: u32,
+        next_proposal: Arc<AtomicU64>,
+        waker: Waker,
+    ) -> (Self, Receiver<Input>) {
+        let shared = Arc::new(Shared {
+            published: Mutex::new(Published {
+                view,
+                events: VecDeque::new(),
+                pending: BTreeSet::new(),
+                unread: 0,
+                halted: false,
+            }),
+            waker,
+        });
+        let (sender, inputs) = mpsc::channel();
+        let handle = Self {
+            shared,
+            inputs: sender,
+            waiting: Waiting::default(),
+            node,
+            max_payload,
+            next_request: 0,
+            #[cfg(any(test, feature = "testing"))]
+            probed: 0,
+            process: [0; 16],
+            next_proposal,
+            incarnation: None,
+        };
+        (handle, inputs)
+    }
+
+    /// Where the answers go.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     pub fn inbox(&self) -> Inbox {
         Inbox::new(self.inputs.clone(), self.waiting.clone())
     }
@@ -480,7 +500,7 @@ impl Shared {
         Ok(())
     }
 
-    fn publish(&self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
+    pub fn publish(&self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
         if events.is_empty() {
             return;
         }

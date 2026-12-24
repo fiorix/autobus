@@ -49,6 +49,8 @@ pub use peer::{Inbox, Outbox};
 pub use record::Settled;
 pub use state::SCHEMA_VERSION;
 #[cfg(any(test, feature = "testing"))]
-pub use testing::{Network, TestNode, Weather};
+pub use testing::{
+    Flight, Landed, Network, OpenBarrier, ScriptedClient, ScriptedRegistry, Step, TestNode, Weather,
+};
 pub use tick::TickTimer;
 pub use transfer::{PullError, Snapshot, SnapshotPull};

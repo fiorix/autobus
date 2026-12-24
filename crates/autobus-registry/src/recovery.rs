@@ -445,8 +445,10 @@ impl State {
         if has_duplicates(holders.iter().map(|h| h.node)) {
             return Err(Rejected::Invalid);
         }
+        // A destroyed node may well have been blocked first. Nothing else
+        // ends an epoch that waits for it.
         for holder in &holders {
-            self.require_current(*holder)?;
+            self.require_last_boot(*holder)?;
         }
         let gone: BTreeSet<NodeId> = holders.iter().map(|h| h.node).collect();
         if answers.iter().any(|a| gone.contains(&a.fence.member.node)) {
