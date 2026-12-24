@@ -338,6 +338,11 @@ impl ScriptedRegistry {
     /// Tells who submitted `id` that its fate is unknown, and returns whether
     /// anybody still waited for it. It can land all the same, now or later,
     /// and nobody is told.
+    ///
+    /// Nothing expires by itself here, where a real registry gives up after a
+    /// while. It does so even for what has landed, as long as the node was
+    /// not shown that, though [`flights`](Self::flights) leaves it out by
+    /// then.
     pub fn expire(&mut self, id: ProposalId) -> bool {
         self.take_in();
         self.answer(id, |request| RegistryEvent::Unknown { request })

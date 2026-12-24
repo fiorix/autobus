@@ -361,6 +361,41 @@ fn a_proposal_lands_when_the_test_says_so() {
 }
 
 #[test]
+fn what_took_too_long_is_unknown_even_if_it_was_decided() {
+    let (mut registry, [mut one, ..]) = running(1);
+    let first = one.submit(vec![tick(&one.view())]);
+    let id = registry.flights()[0].id;
+    registry.land(&[id]);
+    let barrier = one.read_barrier(MonoTime::ZERO);
+    let open = registry.barriers()[0];
+    assert!(registry.pass_barrier(open));
+    assert!(one.poll().is_none(), "it was shown neither");
+
+    assert!(registry.expire(id));
+    assert!(registry.fail_barrier(open));
+    let again = one.submit(vec![tick(&one.view())]);
+    let id = registry.flights()[0].id;
+    registry.land(&[id]);
+    registry.advance(N1, u64::MAX);
+    let events = drain(&mut one);
+    let last = Some(registry.view().applied);
+    assert_eq!(
+        events.iter().map(brief).collect::<Vec<_>>(),
+        [
+            ("unknown", Some(first), None),
+            ("unknown", Some(barrier), None),
+            ("applied", None, last),
+            ("completed", Some(again), last),
+        ]
+    );
+    assert_eq!(
+        outcomes(&events, again),
+        [Err(Rejected::StaleTick { seq: 1 })]
+    );
+    assert!(!registry.expire(id) && !registry.fail_barrier(open));
+}
+
+#[test]
 #[should_panic = "cannot land"]
 fn what_was_refused_never_lands() {
     let (mut registry, [mut one, ..]) = running(1);
