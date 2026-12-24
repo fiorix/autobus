@@ -89,7 +89,8 @@ impl<F: Files> Engine<F> {
             RegistryMessage::ProbeSeen(_) => liveness.answered(self.now, health),
             _ => {}
         }
-        self.contact.digests.report(health.from, &health.digests);
+        let digests = &mut self.contact.digests;
+        digests.report(health.from, health.applied, &health.digests);
     }
 
     /// Tells of every node that got to another state, and stops if it has to

@@ -27,13 +27,15 @@ pub(crate) type Difference = (Digest, Digest);
 #[derive(Debug)]
 struct Report {
     boot: Slot,
+    /// The latest slot that it had applied when it spoke.
+    applied: Slot,
     digests: Vec<Reported>,
 }
 
 #[derive(Debug)]
 struct Reported {
     digest: Digest,
-    /// Whether the node still had it when it last spoke. What it no longer
+    /// Whether the node still had it at the latest slot. What it no longer
     /// has says nothing about its state, but this node may get to that slot
     /// only later, and then the difference has to be told.
     held: bool,
@@ -50,32 +52,44 @@ pub(crate) struct Comparison {
 }
 
 impl Digests {
-    /// Takes the digests that `from` has now, the oldest first.
-    pub fn report(&mut self, from: Incarnation, digests: &[Digest]) {
-        let report = self.reports.entry(from.node).or_insert(Report {
+    /// Takes the digests that `from` had when it had applied `applied`, the
+    /// oldest first.
+    ///
+    /// Its messages come over two links, so an earlier one can arrive last.
+    /// It may still tell of a difference, but not of what the node holds.
+    pub fn report(&mut self, from: Incarnation, applied: Slot, digests: &[Digest]) {
+        let new = || Report {
             boot: from.boot_slot,
+            applied,
             digests: Vec::new(),
-        });
-        // A message of an earlier process can still arrive.
+        };
+        let report = self.reports.entry(from.node).or_insert_with(new);
+        // Nor does an earlier process say anything about this one.
         if from.boot_slot < report.boot {
             return;
         }
         if from.boot_slot > report.boot {
-            report.boot = from.boot_slot;
-            report.digests.clear();
+            *report = new();
         }
-        let latest = &digests[digests.len().saturating_sub(MAX_REPORTED)..];
-        for old in &mut report.digests {
-            old.held = false;
+        let is_latest = applied >= report.applied;
+        if is_latest {
+            report.applied = applied;
+            for old in &mut report.digests {
+                old.held = false;
+            }
         }
-        report
-            .digests
-            .retain(|old| latest.iter().all(|new| key(new) != key(&old.digest)));
-        report.digests.extend(latest.iter().map(|digest| Reported {
-            digest: *digest,
-            held: true,
-        }));
-        report.digests.sort_by_key(|reported| key(&reported.digest));
+        for digest in &digests[digests.len().saturating_sub(MAX_REPORTED)..] {
+            let mut known = report.digests.iter_mut();
+            match known.find(|known| known.digest == *digest) {
+                Some(known) => known.held |= is_latest,
+                None => report.digests.push(Reported {
+                    digest: *digest,
+                    held: is_latest,
+                }),
+            }
+        }
+        let rank = |reported: &Reported| (reported.held, key(&reported.digest));
+        report.digests.sort_by_key(rank);
         let excess = report.digests.len().saturating_sub(MAX_REPORTED);
         report.digests.drain(..excess);
         self.compared = None;
