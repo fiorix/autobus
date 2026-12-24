@@ -1899,6 +1899,55 @@ fn a_verification_lost_with_its_link_is_asked_again_on_the_next() {
 }
 
 #[test]
+fn a_copy_whose_page_was_lost_with_its_link_is_soon_made_from_elsewhere() {
+    // A member comes back without its tail, and is told to copy it. Its
+    // request for the page leaves and is lost, and then the connection it
+    // left on goes away: or it never gets to leave at all.
+    for leaves in [true, false] {
+        let mut cluster = Cluster::new();
+        let (sequencer, member, third) = others(&cluster, "orders");
+        for _ in 0..3 {
+            cluster
+                .publish(sequencer, "orders", None)
+                .expect("acknowledged");
+        }
+        cluster.crash(member);
+        let token = cluster.submit(sequencer, "orders", None);
+        cluster.pass(3_001);
+        let _ = cluster.acked(sequencer, token);
+        cluster.pass(1_000);
+        if leaves {
+            cluster.lost.insert("Fetch");
+        } else {
+            for source in [sequencer, third] {
+                cluster.full.insert((member, source, LinkClass::Bulk));
+            }
+        }
+        cluster.start(member);
+        cluster.pass(600);
+        assert!(cluster.carried.contains(&"Repair"), "it was told to copy");
+        if leaves {
+            assert!(cluster.carried.contains(&"Fetch"), "it asked for the page");
+            for source in [sequencer, third] {
+                cluster.cut(member, source);
+            }
+        }
+        cluster.lost.clear();
+        cluster.full.clear();
+        for source in [sequencer, third] {
+            cluster.heal(member, source);
+        }
+        // A copy may take a minute, and the replica makes one at a time.
+        // It does not wait that long for a page that cannot come.
+        for _ in 0..8 {
+            cluster.pass(500);
+        }
+        let proposed = cluster.proposed();
+        assert!(proposed.contains(&"Recovered"), "{leaves}: {proposed:?}");
+    }
+}
+
+#[test]
 fn a_member_copies_from_its_second_source_when_the_first_never_answers() {
     let mut cluster = Cluster::new();
     let (sequencer, member, third) = others(&cluster, "orders");
