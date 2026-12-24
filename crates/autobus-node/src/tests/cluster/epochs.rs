@@ -1,6 +1,7 @@
 //! Epochs that end in every way one can: what is kept, what is given up,
 //! and who is told.
 
+use autobus_core::range::LossRange;
 use autobus_core::registry::{EpochView, ExpectedState, Rejected, StopEvidence};
 
 use crate::Answer;
@@ -142,23 +143,38 @@ impl Cluster {
         }
     }
 
+    // The file and the place of the record of publish `token` on the disk
+    // of a node.
+    fn on_disk(&self, node: u64, token: u64) -> Option<(String, usize)> {
+        let disk = &self.members[node as usize - 1].disk;
+        let body = format!("payload-{token}");
+        (0..64).find_map(|id| {
+            let file = format!("log/p-{id:08}.data");
+            let bytes = disk.bytes(&file)?;
+            let mut parts = bytes.windows(body.len());
+            let at = parts.position(|part| part == body.as_bytes())?;
+            Some((file, at))
+        })
+    }
+
     // Flips a bit of the record of publish `token` on the disk of a node
     // that is down.
     fn damage(&mut self, node: u64, token: u64) {
         assert!(!self.running(node));
+        let (file, at) = self.on_disk(node, token).expect("a record on that disk");
         let disk = &self.members[node as usize - 1].disk;
-        let body = format!("payload-{token}");
-        for file in (0..64).map(|id| format!("log/p-{id:08}.data")) {
-            let bytes = disk.bytes(&file).unwrap_or_default();
-            let found = bytes
-                .windows(body.len())
-                .position(|part| part == body.as_bytes());
-            if let Some(at) = found {
-                disk.corrupt(&file, at, 1).expect("a byte that is there");
-                return;
-            }
-        }
-        panic!("publish {token} is not on the disk of node {node}");
+        disk.corrupt(&file, at, 1).expect("a byte that is there");
+    }
+
+    // The boots that the registry knows of these nodes.
+    fn boots(&self, nodes: &[u64]) -> Vec<Incarnation> {
+        let view = self.view();
+        let boot = |node: &u64| Incarnation {
+            generation: GENERATION,
+            node: NodeId(*node),
+            boot_slot: view.nodes[&NodeId(*node)].boot.expect("booted"),
+        };
+        nodes.iter().map(boot).collect()
     }
 
     // Who proposed the commands that `of` picks, and what each came to.
@@ -582,6 +598,26 @@ fn force(epoch: &EpochView, gone: &[u64]) -> Command {
         answers: Vec::new(),
         accept_loss: true,
         reason: "both disks are gone".to_owned(),
+    }
+}
+
+// An admin declares `range` lost in an epoch whose end is fixed, with the
+// boots in `gone` given up.
+fn declare_lost(epoch: &EpochView, range: OffsetRange, gone: Vec<Incarnation>) -> Command {
+    Command::ForceEnd {
+        request_id: [6; 16],
+        by: ADMIN,
+        key: epoch.key,
+        expect: ExpectedState {
+            phase: epoch.phase,
+            version: epoch.decision.as_ref().map(|decision| decision.version),
+        },
+        range: Some(range),
+        reviewed: None,
+        gone,
+        answers: Vec::new(),
+        accept_loss: true,
+        reason: "no disk has it any more".to_owned(),
     }
 }
 
@@ -1223,4 +1259,124 @@ fn a_forced_end_does_not_give_up_a_member_that_came_back() {
         let read = cluster.read(node, "orders");
         assert_eq!(read, ["1:1", "1:2", "1:3", "gap>1:end"], "at {node}");
     }
+}
+
+#[test]
+fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
+    let mut cluster = Cluster::strict(6);
+    let members = cluster.copies("orders");
+    let [old, away, slow] = members;
+    for id in ["one", "two"] {
+        let acked = cluster.publish(old, "orders", Some(id));
+        acked.expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    // All members lose their power. Each has both records on its disk,
+    // and the commit of the first, so only the second has to be repaired.
+    cluster.lost.extend(["Verify", "Repair"]);
+    for node in members {
+        cluster.crash(node);
+    }
+    for node in members {
+        cluster.start(node);
+    }
+    cluster.seconds(5);
+    // One is gone again, and another node makes the copy in its place.
+    // The disk of the third is stuck, so the epoch stays open to repair,
+    // and nothing on record tells of the copy that was made.
+    cluster.crash(away);
+    cluster.core(slow).store_mut().hold = true;
+    cluster.lost.clear();
+    cluster.seconds(5);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(epoch.phase, Phase::Decided);
+    assert_eq!(epoch.decision.as_ref().map(|d| d.end.get()), Some(2));
+    assert!(epoch.locations.is_empty());
+    let on_disk = |cluster: &Cluster, token| -> Vec<u64> {
+        let nodes = cluster.nodes();
+        nodes
+            .filter(|node| cluster.on_disk(*node, token).is_some())
+            .collect()
+    };
+    let mut everywhere = members.to_vec();
+    everywhere.sort_unstable();
+    assert_eq!(on_disk(&cluster, 1), everywhere);
+    let spare: Vec<u64> = on_disk(&cluster, 2)
+        .into_iter()
+        .filter(|node| !members.contains(node))
+        .collect();
+    assert_eq!(spare.len(), 1);
+    // Everybody who could know of it goes down, and what the members had
+    // is damaged on every one of their disks.
+    for node in cluster.nodes() {
+        if cluster.running(node) {
+            cluster.crash(node);
+        }
+    }
+    for node in members {
+        cluster.damage(node, 1);
+        cluster.damage(node, 2);
+    }
+    assert_eq!(
+        (on_disk(&cluster, 1), on_disk(&cluster, 2)),
+        (vec![], spare)
+    );
+    for node in cluster.nodes() {
+        cluster.start(node);
+    }
+    cluster.seconds(5);
+    // The second record is found there and copied back. Nobody has the
+    // first, and nobody but an operator may say that it is lost.
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.phase, Phase::Recovered);
+    assert_eq!(on_disk(&cluster, 2).len(), 4);
+    cluster.core(2).read(1, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    let reads = cluster.core(2).take_reads();
+    assert_eq!(reads, [(1, Err(ReadError::Unavailable))]);
+    cluster.observe();
+    let first = Offset::new(1).expect("an offset");
+    let range = OffsetRange::new(first, first).expect("a range");
+    // Each of them once had it on its disk, and has to be given up.
+    let epoch = cluster.shown(2);
+    let two = declare_lost(&epoch, range, cluster.boots(&[old, slow]));
+    let missing = vec![NodeId(away)];
+    let refused = Err(Rejected::IncompleteEvidence { missing });
+    assert_eq!(cluster.admin(2, two), refused);
+    let all = declare_lost(&epoch, range, cluster.boots(&members));
+    let lost = cluster.admin(2, all);
+    let Ok(Applied::ForceEnd { version: 1, losses }) = &lost else {
+        panic!("{lost:?}");
+    };
+    assert_eq!(losses.first(), Some(&LossRange::bounded(range)));
+    // The loss of the first is told everywhere, and the second is served
+    // with the ID it was sent with.
+    cluster.seconds(1);
+    for node in cluster.nodes() {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["gap>1:1", "1:2", "gap>1:end"], "at {node}");
+    }
+    cluster.core(3).read(1, orders_from(ReadStart::Oldest, 0));
+    cluster.settle();
+    let batch = cluster.read_of(3, 1);
+    let ids: Vec<Option<&[u8]>> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ReadItem::Record(record) => Some(record.msg_id().map(|id| &id[..])),
+            ReadItem::Gap(_) => None,
+        })
+        .collect();
+    assert_eq!(ids, [Some(&b"two"[..])]);
+    // Neither ID is taken again before a window has passed since the
+    // operator said so. One second of it has.
+    let next = cluster.sequencer("orders").expect("an epoch");
+    cluster.pass(118_999);
+    for id in ["one", "two"] {
+        let refused = Err(PublishError::IdNotReady);
+        assert_eq!(cluster.publish(next, "orders", Some(id)), refused);
+    }
+    cluster.pass(1);
+    let acked = cluster.publish(next, "orders", Some("one"));
+    assert!(matches!(acked, Ok((_, 1, false))), "{acked:?}");
 }
