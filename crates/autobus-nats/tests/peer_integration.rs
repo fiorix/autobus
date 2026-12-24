@@ -2096,8 +2096,8 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
 }
 
 #[tokio::test]
-async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
-    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (4, 4));
+async fn version_4_peer_is_refused_by_version_5_node_for_links_and_joins() {
+    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (5, 5));
 
     let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
     let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
@@ -2129,7 +2129,7 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
     );
     let view = build_view(CLUSTER, GEN, Slot(10), nodes);
 
-    // Node 1 uses the default wire version range (4..=4); Node 2 offers only 3..=3.
+    // Node 1 uses the default wire version range (5..=5); Node 2 offers only 4..=4.
     let cfg1 = PeerConfig::new(
         s1,
         Arc::clone(&view),
@@ -2138,7 +2138,7 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
             boot: Some(Slot(5)),
         },
     );
-    assert_eq!((cfg1.min_version, cfg1.max_version), (4, 4));
+    assert_eq!((cfg1.min_version, cfg1.max_version), (5, 5));
 
     let mut cfg2 = PeerConfig::new(
         s2,
@@ -2148,17 +2148,17 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
             boot: Some(Slot(6)),
         },
     );
-    cfg2.min_version = 3;
-    cfg2.max_version = 3;
+    cfg2.min_version = 4;
+    cfg2.max_version = 4;
 
-    let mut node_v4 = spawn_peer_node(
+    let mut node_v5 = spawn_peer_node(
         l1,
         StubBackend::new(CLUSTER, GEN),
         EdgeLimits::default(),
         cfg1,
     )
     .await;
-    let mut node_v3 = spawn_peer_node(
+    let mut node_v4 = spawn_peer_node(
         l2,
         StubBackend::new(CLUSTER, GEN),
         EdgeLimits::default(),
@@ -2166,12 +2166,12 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
     )
     .await;
 
-    // 1. Node offering only version 3 dialing version-4 node is refused with
-    //    IncompatibleVersion { 4..=4 } and emits the operator-facing error.
-    let v3_err = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = node_v3.rx.control.recv().await {
+    // 1. Node offering only version 4 dialing version-5 node is refused with
+    //    IncompatibleVersion { 5..=5 } and emits the operator-facing error.
+    let v4_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v4.rx.control.recv().await {
             match ev {
-                PeerEvent::Up { .. } => panic!("incompatible version-3 peer must never reach Up"),
+                PeerEvent::Up { .. } => panic!("incompatible version-4 peer must never reach Up"),
                 PeerEvent::HandshakeFailed {
                     node: Some(n),
                     class: Some(LinkClass::Control),
@@ -2187,30 +2187,30 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
         panic!("control receiver closed before HandshakeFailed");
     })
     .await
-    .expect("timed out waiting for version-3 HandshakeFailed");
+    .expect("timed out waiting for version-4 HandshakeFailed");
     assert_eq!(
-        v3_err,
+        v4_err,
         HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
-            local_min: 4,
-            local_max: 4,
+            local_min: 5,
+            local_max: 5,
         })
     );
     assert_eq!(
-        v3_err.to_string(),
-        "peer rejected handshake: incompatible wire protocol version (supported 4..=4)"
+        v4_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 5..=5)"
     );
     assert_eq!(
-        node_v3
+        node_v4
             .peers
             .last_handshake_error(NodeId(1), LinkClass::Control),
-        Some(v3_err)
+        Some(v4_err)
     );
 
-    // 2. Version-4 node dialing version-3 node is likewise refused with 3..=3.
-    let v4_err = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = node_v4.rx.control.recv().await {
+    // 2. Version-5 node dialing version-4 node is likewise refused with 4..=4.
+    let v5_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v5.rx.control.recv().await {
             match ev {
-                PeerEvent::Up { .. } => panic!("incompatible version-4 peer must never reach Up"),
+                PeerEvent::Up { .. } => panic!("incompatible version-5 peer must never reach Up"),
                 PeerEvent::HandshakeFailed {
                     node: Some(n),
                     class: Some(LinkClass::Control),
@@ -2226,27 +2226,27 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
         panic!("control receiver closed before HandshakeFailed");
     })
     .await
-    .expect("timed out waiting for version-4 HandshakeFailed");
+    .expect("timed out waiting for version-5 HandshakeFailed");
     assert_eq!(
-        v4_err,
+        v5_err,
         HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
-            local_min: 3,
-            local_max: 3,
+            local_min: 4,
+            local_max: 4,
         })
     );
     assert_eq!(
-        v4_err.to_string(),
-        "peer rejected handshake: incompatible wire protocol version (supported 3..=3)"
+        v5_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 4..=4)"
     );
 
-    // 3. A join offering only version 3 is refused by the version-4 seed with
-    //    IncompatibleVersion { 4..=4 }.
+    // 3. A join offering only version 4 is refused by the version-5 seed with
+    //    IncompatibleVersion { 5..=5 }.
     let peer_url1 = peer_endpoint_url(&url1).expect("peer url");
     let joiner = NodeSigner::generate();
     let (mut ws, _) = connect_async(&peer_url1).await.expect("connect join");
     let join_hello = JoinHello {
-        min_version: 3,
-        max_version: 3,
+        min_version: 4,
+        max_version: 4,
         key: joiner.node_key(),
         nonce: [0x55; 32],
         dialed_url: peer_url1,
@@ -2268,19 +2268,19 @@ async fn version_3_peer_is_refused_by_version_4_node_for_links_and_joins() {
     assert_eq!(
         join_reply,
         JoinServerHello::Reject(HandshakeReject::IncompatibleVersion {
-            local_min: 4,
-            local_max: 4,
+            local_min: 5,
+            local_max: 5,
         })
     );
     if let JoinServerHello::Reject(reject) = join_reply {
         assert_eq!(
             reject.to_string(),
-            "incompatible wire protocol version (supported 4..=4)"
+            "incompatible wire protocol version (supported 5..=5)"
         );
     }
 
-    node_v3.stop().await;
     node_v4.stop().await;
+    node_v5.stop().await;
 }
 
 #[tokio::test]
@@ -2595,6 +2595,320 @@ async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows
         ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
     );
     let _ = ws2.close(None).await;
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+#[tokio::test]
+async fn ask_commit_and_commits_travel_on_data_link_and_are_refused_before_boot() {
+    use autobus_core::peer::{AskCommit, Commits};
+    use autobus_core::registry::CommitReport;
+    use autobus_nats::peer::proto::LOCAL_CAPABILITIES;
+
+    let key = EpochKey {
+        generation: GEN,
+        shard: ShardId(3),
+        epoch: Epoch::FIRST,
+    };
+    let seq_inc = Incarnation {
+        generation: GEN,
+        node: NodeId(2),
+        boot_slot: Slot(6),
+    };
+    let ask_1 = PeerMessage::AskCommit(AskCommit { id: 11, key });
+    let ask_2 = PeerMessage::AskCommit(AskCommit { id: 22, key });
+    let commits_some = PeerMessage::Commits(Commits {
+        id: 11,
+        report: Some(CommitReport {
+            key,
+            sequencer: seq_inc,
+            committed: Offset::new(42).expect("offset"),
+        }),
+    });
+    let commits_none = PeerMessage::Commits(Commits {
+        id: 22,
+        report: None,
+    });
+
+    assert!(!ask_1.allowed_before_boot());
+    assert!(!commits_some.allowed_before_boot());
+    assert!(!commits_none.allowed_before_boot());
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    // Node 1 is booted (Slot(5)); Node 2 starts pre-boot (boot: None).
+    let mut nodes_pre = BTreeMap::new();
+    nodes_pre.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(5)),
+        ),
+    );
+    nodes_pre.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2.clone(), NodeState::Active, None),
+    );
+    let view_pre = build_view(CLUSTER, GEN, Slot(5), nodes_pre.clone());
+
+    let limits = PeerLimits {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(50),
+        ..Default::default()
+    };
+
+    let mut cfg1 = PeerConfig::new(
+        s1,
+        Arc::clone(&view_pre),
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+    cfg1.limits = limits.clone();
+    let mut cfg2 = PeerConfig::new(
+        s2,
+        Arc::clone(&view_pre),
+        PeerId {
+            node: NodeId(2),
+            boot: None,
+        },
+    );
+    cfg2.limits = limits;
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    async fn wait_for_both_up(
+        rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+        peer_node: NodeId,
+        expected_boot: Option<Slot>,
+    ) -> (Origin, Origin) {
+        let mut out_origin = None;
+        let mut in_origin = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while out_origin.is_none() || in_origin.is_none() {
+                let ev = rx.recv().await.expect("event channel open");
+                if let PeerEvent::Up { origin } = ev
+                    && origin.peer.node == peer_node
+                    && origin.peer.boot == expected_boot
+                {
+                    if origin.dialed {
+                        out_origin = Some(origin);
+                    } else {
+                        in_origin = Some(origin);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for outbound and inbound Up");
+        (out_origin.expect("out"), in_origin.expect("in"))
+    }
+
+    // 1. Before node 2 has a boot applied, a Data handshake is refused outright
+    //    with ClassNotAllowedBeforeBoot, and neither node opens a Data link.
+    let peer_url1 = peer_endpoint_url(&url1).expect("peer url1");
+    let (mut ws_data, _) = connect_async(&peer_url1).await.expect("connect data");
+    let pre_data_hello = ClientHello {
+        min_version: WIRE_VERSION_MIN,
+        max_version: WIRE_VERSION_MAX,
+        capabilities: LOCAL_CAPABILITIES,
+        cluster_id: CLUSTER,
+        recovery_generation: GEN,
+        node: NodeId(2),
+        boot_slot: None,
+        nonce: [0x66; 32],
+        dialed_url: peer_url1,
+        class: LinkClass::Data,
+        registry_slot: Slot(5),
+    };
+    ws_data
+        .send(Message::Binary(Bytes::from(
+            ConnectHello::Link(pre_data_hello).to_bytes(),
+        )))
+        .await
+        .expect("send pre-boot data hello");
+    let Message::Binary(data_reply) = tokio::time::timeout(Duration::from_secs(5), ws_data.next())
+        .await
+        .expect("data reject timeout")
+        .expect("ws stream")
+        .expect("ws frame")
+    else {
+        panic!("expected binary ServerHandshakeMsg");
+    };
+    assert_eq!(
+        ServerHandshakeMsg::from_slice(&data_reply).expect("decode ServerHandshakeMsg"),
+        ServerHandshakeMsg::Reject(HandshakeReject::ClassNotAllowedBeforeBoot)
+    );
+    let _ = ws_data.close(None).await;
+
+    // 2. Over admitted pre-boot links (Control and Bulk), sending either
+    //    AskCommit or Commits from pre-boot node 2 closes the link with
+    //    ProtocolError and never delivers the message.
+    let (n1_ctrl_out, n1_ctrl_in) = wait_for_both_up(&mut n1.rx.control, NodeId(2), None).await;
+    let (_n2_ctrl_out, n2_ctrl_in) =
+        wait_for_both_up(&mut n2.rx.control, NodeId(1), Some(Slot(5))).await;
+    let (_n1_bulk_out, n1_bulk_in) = wait_for_both_up(&mut n1.rx.bulk, NodeId(2), None).await;
+    let (_n2_bulk_out, _n2_bulk_in) =
+        wait_for_both_up(&mut n2.rx.bulk, NodeId(1), Some(Slot(5))).await;
+    assert!(
+        n1.rx.data.try_recv().is_err() && n2.rx.data.try_recv().is_err(),
+        "no Data link may open before both nodes are booted"
+    );
+
+    n2.peers
+        .try_send(NodeId(1), LinkClass::Control, ask_1.clone())
+        .expect("send AskCommit on pre-boot control");
+    n2.peers
+        .reply(n2_ctrl_in, commits_none.clone())
+        .expect("reply Commits(None) on pre-boot control");
+    n2.peers
+        .try_send(NodeId(1), LinkClass::Bulk, commits_some.clone())
+        .expect("send Commits(Some) on pre-boot bulk");
+
+    let mut ctrl_in_down = None;
+    let mut ctrl_out_down = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ctrl_in_down.is_none() || ctrl_out_down.is_none() {
+            let ev = n1.rx.control.recv().await.expect("n1 control open");
+            match ev {
+                PeerEvent::Message {
+                    origin, message, ..
+                } if origin.link == n1_ctrl_in.link || origin.link == n1_ctrl_out.link => {
+                    panic!(
+                        "disallowed pre-boot message {message:?} delivered on control {origin:?}"
+                    );
+                }
+                PeerEvent::Down { origin, reason } if origin.link == n1_ctrl_in.link => {
+                    ctrl_in_down = Some(reason);
+                }
+                PeerEvent::Down { origin, reason } if origin.link == n1_ctrl_out.link => {
+                    ctrl_out_down = Some(reason);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for pre-boot control disconnects");
+    assert!(matches!(
+        ctrl_in_down,
+        Some(DisconnectReason::ProtocolError(_))
+    ));
+    assert!(matches!(
+        ctrl_out_down,
+        Some(DisconnectReason::ProtocolError(_))
+    ));
+
+    let bulk_in_down = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n1.rx.bulk.recv().await {
+            match ev {
+                PeerEvent::Message {
+                    origin, message, ..
+                } if origin.link == n1_bulk_in.link => {
+                    panic!("disallowed pre-boot message {message:?} delivered on bulk {origin:?}");
+                }
+                PeerEvent::Down { origin, reason } if origin.link == n1_bulk_in.link => {
+                    return reason;
+                }
+                _ => {}
+            }
+        }
+        panic!("n1 bulk channel closed before pre-boot disconnect");
+    })
+    .await
+    .expect("timed out waiting for pre-boot bulk disconnect");
+    assert!(matches!(bulk_in_down, DisconnectReason::ProtocolError(_)));
+
+    // 3. Apply node 2's boot (Slot(6)) and verify AskCommit and Commits cross
+    //    the real Data link in both directions, carrying both Some and None.
+    let mut nodes_booted = nodes_pre;
+    nodes_booted.get_mut(&NodeId(2)).expect("n2").boot = Some(Slot(6));
+    let view_booted = build_view(CLUSTER, GEN, Slot(6), nodes_booted);
+    n2.peers.update(
+        Arc::clone(&view_booted),
+        PeerId {
+            node: NodeId(2),
+            boot: Some(Slot(6)),
+        },
+    );
+    n1.peers.update(
+        view_booted,
+        PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        },
+    );
+
+    let (n1_data_out, n1_data_in) =
+        wait_for_both_up(&mut n1.rx.data, NodeId(2), Some(Slot(6))).await;
+    let (n2_data_out, n2_data_in) =
+        wait_for_both_up(&mut n2.rx.data, NodeId(1), Some(Slot(5))).await;
+
+    // Direction 1: node 1 -> node 2 AskCommit, node 2 -> node 1 Commits(Some).
+    let sent_12 = n1
+        .peers
+        .try_send(NodeId(2), LinkClass::Data, ask_1.clone())
+        .expect("send AskCommit 1->2");
+    assert_eq!(sent_12, n1_data_out);
+    let (got_in_12, got_ask_1) = wait_for_message(&mut n2.rx.data).await;
+    assert_eq!(got_in_12, n2_data_in);
+    assert!(!got_in_12.dialed);
+    assert_eq!(got_in_12.class, LinkClass::Data);
+    assert_eq!(got_ask_1, ask_1);
+
+    n2.peers
+        .reply(got_in_12, commits_some.clone())
+        .expect("reply Commits(Some) 2->1");
+    let (got_reply_12, got_commits_1) = wait_for_message(&mut n1.rx.data).await;
+    assert_eq!(got_reply_12, n1_data_out);
+    assert!(got_reply_12.dialed);
+    assert_eq!(got_reply_12.class, LinkClass::Data);
+    assert_eq!(got_commits_1, commits_some);
+
+    // Direction 2: node 2 -> node 1 AskCommit, node 1 -> node 2 Commits(None).
+    let sent_21 = n2
+        .peers
+        .try_send(NodeId(1), LinkClass::Data, ask_2.clone())
+        .expect("send AskCommit 2->1");
+    assert_eq!(sent_21, n2_data_out);
+    let (got_in_21, got_ask_2) = wait_for_message(&mut n1.rx.data).await;
+    assert_eq!(got_in_21, n1_data_in);
+    assert!(!got_in_21.dialed);
+    assert_eq!(got_in_21.class, LinkClass::Data);
+    assert_eq!(got_ask_2, ask_2);
+
+    n1.peers
+        .reply(got_in_21, commits_none.clone())
+        .expect("reply Commits(None) 1->2");
+    let (got_reply_21, got_commits_2) = wait_for_message(&mut n2.rx.data).await;
+    assert_eq!(got_reply_21, n2_data_out);
+    assert!(got_reply_21.dialed);
+    assert_eq!(got_reply_21.class, LinkClass::Data);
+    assert_eq!(got_commits_2, commits_none);
 
     n1.stop().await;
     n2.stop().await;
