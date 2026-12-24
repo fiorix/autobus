@@ -181,27 +181,24 @@ impl EpochView {
     /// of them can be gone by now, and there can be others that nobody
     /// told of.
     ///
-    /// The end was fixed from what its sources held then. What one has
-    /// said since that it lacks is left out. A member that never reported
-    /// its tail may still hold what it once proved durable.
+    /// A member counts with what it holds by its latest report, whatever
+    /// the end was fixed from: it can have lost a record since, or have
+    /// been heard only afterwards. One that never reported its tail may
+    /// still hold what it once proved durable. What was copied since is in
+    /// no report. A copy can reach past the end.
     pub fn copies(&self) -> Vec<Location> {
-        let report = |node| self.evidence_of(node).and_then(|known| known.tail.as_ref());
         let mut copies = self.locations.clone();
-        for source in self.decision.iter().flat_map(|decision| &decision.sources) {
-            let Some(tail) = report(source.node) else {
-                copies.push(*source);
-                continue;
+        for (at, member) in self.replicas.iter().enumerate() {
+            let node = member.node;
+            let known = self.evidence_of(node).and_then(|known| known.tail.as_ref());
+            let held = match (known, self.durable.get(at)) {
+                (Some(tail), _) => tail.held(),
+                (None, Some(durable)) => OffsetRange::after(Offset::ZERO, *durable)
+                    .into_iter()
+                    .collect(),
+                (None, None) => Vec::new(),
             };
-            let held = tail.held().into_iter();
-            let left = held.filter_map(|held| intersect(held, source.range));
-            copies.extend(left.map(|range| Location { range, ..*source }));
-        }
-        for (member, durable) in self.replicas.iter().zip(&self.durable) {
-            let proven = OffsetRange::after(Offset::ZERO, *durable);
-            if let (None, Some(range)) = (report(member.node), proven) {
-                let node = member.node;
-                copies.push(Location { node, range });
-            }
+            copies.extend(held.into_iter().map(|range| Location { node, range }));
         }
         copies
     }
@@ -705,22 +702,25 @@ mod tests {
         for held in [range(1, 4), range(4, 5), range(6, 6)] {
             assert_eq!(epoch.may_hold(held), only, "{held}");
         }
-        // It counts for what it is listed with and still has. A copy that
-        // was made since is no part of its report, and a member that never
-        // reported has what it proved.
+        // A copy that was made since is no part of its report, and a member
+        // that never reported has what it proved.
         let copy = |node, first, last| Location {
             node: NodeId(node),
             range: range(first, last),
         };
-        let decision = epoch.decision.as_mut().expect("decided");
-        decision.sources = vec![copy(1, 2, 6)];
         epoch.locations = vec![copy(1, 5, 5)];
         epoch.durable[2] = offset(3);
-        let known = [copy(1, 5, 5), copy(1, 2, 4), copy(1, 6, 6), copy(3, 1, 3)];
+        let known = [copy(1, 5, 5), copy(1, 1, 4), copy(1, 6, 7), copy(3, 1, 3)];
         assert_eq!(epoch.copies(), known);
         assert_eq!(epoch.may_hold(range(5, 5)), only);
-        assert_eq!(epoch.may_hold(range(7, 7)), BTreeSet::new());
         let both = BTreeSet::from([NodeId(1), NodeId(3)]);
         assert_eq!(epoch.may_hold(range(3, 4)), both);
+        // When it does report, it has more than it proved, and it holds the
+        // record although the end was fixed without it.
+        epoch.locations.clear();
+        let late = answer(3, Some(report(false, 5)));
+        let record = &mut Arc::make_mut(&mut epoch.evidence).members[2];
+        *record = record.merged(offset(3), &late).expect("it can be");
+        assert_eq!(epoch.may_hold(range(5, 5)), BTreeSet::from([NodeId(3)]));
     }
 }
