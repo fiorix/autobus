@@ -374,6 +374,18 @@ impl PeerHandle {
         self.state.last_handshake_error(node, class)
     }
 
+    /// The most recent handshake failure recorded for `(node, class)` in one
+    /// direction: `dialed` is true for the link this node dials. Cleared as
+    /// `last_handshake_error` says.
+    pub fn last_handshake_error_in(
+        &self,
+        node: NodeId,
+        class: LinkClass,
+        dialed: bool,
+    ) -> Option<HandshakeError> {
+        self.state.last_handshake_error_in(node, class, dialed)
+    }
+
     /// Total count of unauthenticated/anonymous inbound `/_autobus/peer`
     /// handshake failures observed since startup.
     pub fn anonymous_handshake_failures(&self) -> u64 {
@@ -549,4 +561,112 @@ pub fn peer_transport(
         bulk: bulk_rx,
     };
     (runner, handle, receivers, acceptor)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{ClusterId, GenerationId, ReplicaId, Roles, Slot};
+    use autobus_core::registry::{ClusterView, NodeState, NodeView, Settings};
+
+    use super::*;
+
+    fn test_handle() -> PeerHandle {
+        let s1 = NodeSigner::generate();
+        let s2 = NodeSigner::generate();
+        let mut nodes = BTreeMap::new();
+        for (id, signer, port) in [(1u64, &s1, 1u16), (2u64, &s2, 2u16)] {
+            nodes.insert(
+                NodeId(id),
+                NodeView {
+                    replica: ReplicaId(id as u32),
+                    key: signer.node_key(),
+                    url: format!("ws://127.0.0.1:{port}"),
+                    zone: None,
+                    roles: Roles::ALL,
+                    weight: 1,
+                    state: NodeState::Active,
+                    up: true,
+                    boot: Some(Slot(5)),
+                    stopped: false,
+                    suspected_by: BTreeMap::new(),
+                },
+            );
+        }
+        let view = Arc::new(RegistryView {
+            applied: Slot(10),
+            time_ms: 1_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x11; 16]),
+                cluster_version: 1,
+                generations: vec![GenerationId([0x22; 16])],
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                voters: vec![ReplicaId(1)],
+                change: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::new(BTreeMap::new()),
+            tokens: Arc::new(BTreeMap::new()),
+            shards: Vec::new(),
+        });
+        let local = PeerId {
+            node: NodeId(1),
+            boot: Some(Slot(5)),
+        };
+        let (_runner, handle, _rx, _acceptor) = peer_transport(PeerConfig::new(s1, view, local));
+        handle
+    }
+
+    #[test]
+    fn last_handshake_error_in_returns_each_direction_independently() {
+        let handle = test_handle();
+        let node = NodeId(2);
+        let class = LinkClass::Control;
+        let out_err = HandshakeError::Transport("Connection refused".into());
+        let in_err = HandshakeError::LocalReject(HandshakeReject::NodeNotAllowed);
+
+        assert_eq!(handle.last_handshake_error_in(node, class, true), None);
+        assert_eq!(handle.last_handshake_error_in(node, class, false), None);
+
+        // Dialed only.
+        handle
+            .state
+            .record_handshake_failure(node, class, true, out_err.clone());
+        assert_eq!(
+            handle.last_handshake_error_in(node, class, true),
+            Some(out_err.clone())
+        );
+        assert_eq!(handle.last_handshake_error_in(node, class, false), None);
+
+        // Incoming only.
+        handle.state.clear_handshake_failure(node, class, true);
+        handle
+            .state
+            .record_handshake_failure(node, class, false, in_err.clone());
+        assert_eq!(handle.last_handshake_error_in(node, class, true), None);
+        assert_eq!(
+            handle.last_handshake_error_in(node, class, false),
+            Some(in_err.clone())
+        );
+
+        // Both at once: each direction returns its own error; existing helper
+        // keeps preferring the dialed direction.
+        handle
+            .state
+            .record_handshake_failure(node, class, true, out_err.clone());
+        assert_eq!(
+            handle.last_handshake_error_in(node, class, true),
+            Some(out_err.clone())
+        );
+        assert_eq!(
+            handle.last_handshake_error_in(node, class, false),
+            Some(in_err)
+        );
+        assert_eq!(handle.last_handshake_error(node, class), Some(out_err));
+    }
 }

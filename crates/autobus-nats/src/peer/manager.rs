@@ -453,6 +453,19 @@ impl PeerState {
             .cloned()
     }
 
+    pub(crate) fn last_handshake_error_in(
+        &self,
+        node: NodeId,
+        class: LinkClass,
+        dialed: bool,
+    ) -> Option<HandshakeError> {
+        self.last_handshake_failures
+            .lock()
+            .expect("last_handshake_failures lock poisoned")
+            .get(&(node, class, dialed))
+            .cloned()
+    }
+
     /// Runs at most one catch-up hook invocation in flight across all
     /// concurrent handshakes without mutating `self.view` (which stays driven
     /// strictly by host `update()` calls so URL/state transitions are never
