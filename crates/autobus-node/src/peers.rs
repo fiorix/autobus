@@ -414,19 +414,39 @@ pub(crate) fn links(
     view: &RegistryView,
     me: NodeId,
 ) -> BTreeMap<Link, LinkState> {
-    let up: BTreeSet<Link> = peer.links_up().into_iter().collect();
+    let up: BTreeSet<(PeerId, LinkClass, bool)> = peer.links_up().into_iter().collect();
+    let nodes = view
+        .nodes
+        .iter()
+        .filter(|(node, known)| **node != me && !matches!(known.state, NodeState::Removed))
+        .map(|(node, known)| PeerId {
+            node: *node,
+            boot: known.boot,
+        });
+    states(&up, nodes, |(node, class, dialed)| {
+        peer.last_handshake_error_in(node, class, dialed)
+    })
+}
+
+// How the links with `nodes` stand, given the links that are up and what
+// last failed on each. Each node comes with the boot the view has for it,
+// and only a link with that boot counts as up. While a node comes back,
+// links with its old boot and links with its new one stand side by side
+// for a while, and together they are not what either boot has.
+fn states(
+    up: &BTreeSet<(PeerId, LinkClass, bool)>,
+    nodes: impl Iterator<Item = PeerId>,
+    failed: impl Fn(Link) -> Option<HandshakeError>,
+) -> BTreeMap<Link, LinkState> {
     let mut links = BTreeMap::new();
-    for (node, known) in view.nodes.iter() {
-        if *node == me || matches!(known.state, NodeState::Removed) {
-            continue;
-        }
+    for current in nodes {
         for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
             for dialed in [true, false] {
-                let link = (*node, class, dialed);
-                let state = if up.contains(&link) {
+                let link = (current.node, class, dialed);
+                let state = if up.contains(&(current, class, dialed)) {
                     LinkState::Up
                 } else {
-                    match peer.last_handshake_error_in(*node, class, dialed) {
+                    match failed(link) {
                         Some(error) => LinkState::Failing(error),
                         None => LinkState::Between,
                     }
@@ -688,5 +708,53 @@ mod tests {
         let said = log.changes(&links);
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said.contains(&Notice::LinkUp(NodeId(3))), "{said:?}");
+    }
+
+    #[test]
+    fn links_with_two_boots_of_a_node_do_not_make_it_linked() {
+        use autobus_core::id::Slot;
+        let boot = |boot| PeerId {
+            node: NodeId(2),
+            boot,
+        };
+        let (old, new) = (boot(Some(Slot(5))), boot(Some(Slot(11))));
+        let all = |peer| -> BTreeSet<(PeerId, LinkClass, bool)> {
+            [Control, Data, Bulk]
+                .into_iter()
+                .flat_map(|class| [true, false].map(|dialed| (peer, class, dialed)))
+                .collect()
+        };
+        // Five links with the boot the view has. Nothing comes in on
+        // bulk, and the last handshake there failed.
+        let mut five = all(old);
+        five.remove(&(old, Bulk, false));
+        let failed = |link: Link| (link == (NodeId(2), Bulk, false)).then(refused);
+        let mut log = LinkLog::default();
+        assert_eq!(
+            log.changes(&states(&five, [old].into_iter(), failed)).len(),
+            1
+        );
+        // The node starts again. The end of its old links is not noticed
+        // yet, and the new process dials in on bulk, first without a
+        // boot and then with its new one. Six directions are up, and
+        // neither boot has six.
+        for late in [boot(None), new] {
+            let mut six = five.clone();
+            six.insert((late, Bulk, false));
+            assert_eq!(six.len(), 6);
+            let links = states(&six, [old].into_iter(), |_| None);
+            assert_eq!(links[&(NodeId(2), Bulk, false)], LinkState::Between);
+            assert!(log.changes(&links).is_empty());
+        }
+        // The view has the new boot. One link is with it.
+        let mut six = five.clone();
+        six.insert((new, Bulk, false));
+        let links = states(&six, [new].into_iter(), |_| None);
+        let up = links.values().filter(|state| **state == LinkState::Up);
+        assert_eq!(up.count(), 1);
+        assert!(log.changes(&links).is_empty());
+        // All six are.
+        let links = states(&all(new), [new].into_iter(), |_| None);
+        assert_eq!(log.changes(&links), [Notice::LinkUp(NodeId(2))]);
     }
 }
