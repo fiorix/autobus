@@ -851,7 +851,8 @@ fn nor_while_nodes_get_a_vote() {
     let damage = storms(200..240, kind);
     assert_rough(&damage, 40, 40);
     let grown = damage.grown.load(Ordering::Relaxed);
-    assert!(grown > 80, "{grown} nodes got a vote");
+    // Two in each storm on average, and it varies.
+    assert!(grown > 60, "{grown} nodes got a vote");
 }
 
 #[test]

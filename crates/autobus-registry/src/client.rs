@@ -63,7 +63,9 @@ const MAX_TURN: usize = 1_024;
 ///
 /// Dropping the handle finishes what can be finished without another node,
 /// then waits for the thread, so that the directory is no longer in use
-/// afterwards.
+/// afterwards. Whatever the thread found on the way is lost with the handle,
+/// unless [`close`](RegistryClient::close) comes first and the rest is
+/// polled.
 #[derive(Debug)]
 pub struct LocalRegistry {
     handle: Handle,
@@ -189,15 +191,19 @@ impl RegistryClient for LocalRegistry {
     fn probed(&mut self, probe: u64, answer: Option<PeerId>) {
         self.handle.probed(probe, answer);
     }
+
+    fn close(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.handle.stop();
+            // A panic there has been reported as a halt already.
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Drop for LocalRegistry {
     fn drop(&mut self) {
-        self.handle.stop();
-        if let Some(worker) = self.worker.take() {
-            // A panic there has been reported as a halt already.
-            let _ = worker.join();
-        }
+        self.close();
     }
 }
 

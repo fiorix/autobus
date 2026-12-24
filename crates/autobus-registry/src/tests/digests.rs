@@ -18,6 +18,8 @@ fn digest(slot: u64, state: u8) -> Digest {
 struct Seen {
     rig: Rig,
     digests: Digests,
+    /// The slot that whoever speaks next has applied.
+    applied: Slot,
 }
 
 impl Seen {
@@ -25,6 +27,7 @@ impl Seen {
         let mut seen = Self {
             rig: Rig::new(1, 1, 5),
             digests: Digests::default(),
+            applied: Slot(6_000),
         };
         seen.vote(voters);
         seen
@@ -39,7 +42,18 @@ impl Seen {
     }
 
     fn report(&mut self, node: u64, digests: &[Digest]) {
-        self.digests.report(self.rig.incarnation(node), digests);
+        self.report_as(self.rig.incarnation(node), digests);
+    }
+
+    fn report_as(&mut self, from: Incarnation, digests: &[Digest]) {
+        self.applied = Slot(self.applied.0 + 1);
+        self.digests.report(from, self.applied, digests);
+    }
+
+    /// What `node` said before all that was heard of it.
+    fn report_late(&mut self, node: u64, digests: &[Digest]) {
+        let from = self.rig.incarnation(node);
+        self.digests.report(from, Slot(5_500), digests);
     }
 
     /// Who is found to differ at which slot, and whether this node stops.
@@ -200,10 +214,10 @@ fn what_an_earlier_boot_said_stops_nobody() {
     let next = seen.rig.boot(2);
     seen.report(3, &[digest(1_023, 1)]);
     assert_eq!(seen.compare(&own), (vec![(3, 1_023)], false));
-    seen.digests.report(last, &[digest(1_023, 2)]);
+    seen.report_as(last, &[digest(1_023, 2)]);
     assert_eq!(seen.compare(&own), (vec![], false));
-    seen.digests.report(next, &own);
-    seen.digests.report(last, &[digest(1_023, 2)]);
+    seen.report_as(next, &own);
+    seen.report_as(last, &[digest(1_023, 2)]);
     assert_eq!(seen.compare(&own), (vec![], false));
 }
 
@@ -217,7 +231,7 @@ fn a_boot_that_this_node_has_yet_to_apply_counts_from_then_on() {
     };
     // It takes the place of the one before it at once.
     seen.report(2, &[digest(2_047, 1)]);
-    seen.digests.report(early, &[digest(1_023, 1)]);
+    seen.report_as(early, &[digest(1_023, 1)]);
     assert_eq!(seen.compare(&own), (vec![], false));
     assert_eq!(seen.rig.boot(2), early);
     assert_eq!(seen.compare(&own), (vec![(2, 1_023)], true));
@@ -246,4 +260,50 @@ fn no_more_digests_are_looked_at_than_a_node_keeps() {
     seen.report(3, &theirs[..1]);
     seen.report(3, &theirs[1..]);
     assert_eq!(seen.compare(&own), (vec![(3, 5_119)], true));
+}
+
+#[test]
+fn only_the_latest_message_says_what_a_node_holds() {
+    let own = [digest(1_023, 0), digest(2_047, 0)];
+    let differs = [digest(1_023, 1)];
+    // One that says less does not take back what the node holds.
+    let mut seen = Seen::new(&[1, 2, 3]);
+    seen.report(2, &differs);
+    seen.report_late(2, &[]);
+    seen.report(3, &differs);
+    let both = vec![(2, 1_023), (3, 1_023)];
+    assert_eq!(seen.compare(&own), (both, true));
+
+    // Nor does one that says more bring back what it gave up.
+    let mut seen = Seen::new(&[1, 2, 3]);
+    seen.report(2, &differs);
+    assert_eq!(seen.compare(&own), (vec![(2, 1_023)], false));
+    seen.report(2, &[]);
+    seen.report_late(2, &differs);
+    seen.report(3, &differs);
+    assert_eq!(seen.compare(&own), (vec![(3, 1_023)], false));
+    // What it says is news all the same.
+    seen.report_late(2, &[digest(1_023, 2), digest(2_047, 1)]);
+    let news = vec![(2, 1_023), (2, 2_047)];
+    assert_eq!(seen.compare(&own), (news, false));
+
+    // Two at once are two states, and both are told.
+    let mut seen = Seen::new(&[1, 2, 3]);
+    seen.report(2, &differs);
+    seen.report(2, &[digest(1_023, 2)]);
+    let twice = vec![(2, 1_023), (2, 1_023)];
+    assert_eq!(seen.compare(&own), (twice, false));
+}
+
+#[test]
+fn differences_at_different_slots_make_no_majority() {
+    let own = [digest(1_023, 0), digest(2_047, 0)];
+    let mut seen = Seen::new(&[1, 2, 3]);
+    seen.report(2, &[digest(1_023, 1), own[1]]);
+    seen.report(3, &[own[0], digest(2_047, 1)]);
+    let both = vec![(2, 1_023), (3, 2_047)];
+    assert_eq!(seen.compare(&own), (both, false));
+    // Two at the same one do.
+    seen.report(3, &[digest(1_023, 2), digest(2_047, 1)]);
+    assert_eq!(seen.compare(&own), (vec![(3, 1_023)], true));
 }
