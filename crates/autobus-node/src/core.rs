@@ -387,7 +387,53 @@ pub struct Core<S, R, C> {
     saved_commits: BTreeMap<EpochKey, Offset>,
     now: MonoTime,
     wall_ms: u64,
+    // Where a harness is shown what this node's sequencers do, and the
+    // commit of each that it was last shown.
+    #[cfg(test)]
+    trace: Option<Trace>,
+    #[cfg(test)]
+    noted: BTreeMap<EpochKey, Offset>,
 }
+
+/// One thing a harness is shown of a run. Nodes and the harness write
+/// them into one log as they happen, so that whoever judges the run reads
+/// them in the order they happened in, whichever node they happened on.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) enum Traced {
+    /// The registry applied a state. The harness writes these.
+    Applied {
+        /// The state.
+        view: Arc<RegistryView>,
+        /// The harness's time.
+        now: MonoTime,
+    },
+    /// A sequencer sent a record to be stored, to its own store or to
+    /// another member's, under the state its node had applied.
+    Assigned {
+        /// The epoch.
+        key: EpochKey,
+        /// The record.
+        record: autobus_core::record::Record,
+        /// The state the node had applied.
+        view: Arc<RegistryView>,
+        /// The node's time.
+        now: MonoTime,
+    },
+    /// A sequencer's commit advanced.
+    Committed {
+        /// The epoch.
+        key: EpochKey,
+        /// The commit.
+        through: Offset,
+        /// The node's time.
+        now: MonoTime,
+    },
+}
+
+/// The log of a run that nodes and their harness share.
+#[cfg(test)]
+pub(crate) type Trace = Arc<std::sync::Mutex<Vec<Traced>>>;
 
 impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// Makes a node on an opened store and registry handle. Nothing is
@@ -460,6 +506,62 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             saved_commits,
             now,
             wall_ms: 0,
+            #[cfg(test)]
+            trace: None,
+            #[cfg(test)]
+            noted: BTreeMap::new(),
+        }
+    }
+
+    // Has this node write what its sequencers do into `trace`.
+    #[cfg(test)]
+    pub(crate) fn trace_into(&mut self, trace: Trace) {
+        self.trace = Some(trace);
+    }
+
+    // Writes what a sequencer just did into the trace, at the one place
+    // all of it passes and before any of it is acted on: an advance of a
+    // commit first, since an answer among the outputs may rest on it,
+    // then every record sent to be stored. A node that fails later in the
+    // same turn has said it by then.
+    #[cfg(test)]
+    fn note(&mut self, out: &[sequencer::Output]) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let mut trace = trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(process) = &self.process {
+            for (key, sequencer) in &process.sequencers {
+                let through = sequencer.committed();
+                let noted = self.noted.entry(*key).or_insert(Offset::ZERO);
+                assert!(through >= *noted, "the commit of {key:?} went back");
+                if through > *noted {
+                    *noted = through;
+                    trace.push(Traced::Committed {
+                        key: *key,
+                        through,
+                        now: self.now,
+                    });
+                }
+            }
+        }
+        for output in out {
+            if let sequencer::Output::Send {
+                request: Request::Store(store),
+                ..
+            } = output
+            {
+                for record in &store.records {
+                    trace.push(Traced::Assigned {
+                        key: store.member.key,
+                        record: record.clone(),
+                        view: Arc::clone(&self.view),
+                        now: self.now,
+                    });
+                }
+            }
         }
     }
 
@@ -1437,20 +1539,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // The commit of the shard's current epoch as this node knows it: from
     // the sequencer when it runs here, and otherwise from what the
     // sequencer told this node's replica.
-    // Every epoch this node runs a sequencer for, with its commit, for a
-    // harness that judges a run by what was committed. A sequencer that
-    // was superseded is among them for as long as it finishes what it
-    // sent.
-    #[cfg(test)]
-    pub(crate) fn sequenced(&self) -> Vec<(EpochKey, Offset)> {
-        self.process.as_ref().map_or_else(Vec::new, |process| {
-            process
-                .sequencers
-                .iter()
-                .map(|(key, sequencer)| (*key, sequencer.committed()))
-                .collect()
-        })
-    }
 
     fn committed(&self, shard: ShardId) -> Offset {
         let current = self.view.shard(shard).and_then(|s| s.current);
@@ -2199,6 +2287,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     fn route_sequencer(&mut self, out: Vec<sequencer::Output>) {
+        #[cfg(test)]
+        self.note(&out);
         for output in out {
             match output {
                 sequencer::Output::Send { to, request } if to == self.config.node => {

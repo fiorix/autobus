@@ -9,8 +9,8 @@ use std::task::Waker;
 use autobus_core::id::{Incarnation, NodeId, Paths, ReplicaId, Slot};
 use autobus_core::peer::PeerId;
 use autobus_core::registry::{
-    Bootstrap, Changed, Command, Proposal, ProposalId, RegistryClient, RegistryEvent, RegistryView,
-    Rejected, RequestId, Settings, SubmitError,
+    Bootstrap, Changed, Command, HaltReason, Proposal, ProposalId, RegistryClient, RegistryEvent,
+    RegistryView, Rejected, RequestId, Settings, SubmitError,
 };
 use autobus_core::time::MonoTime;
 
@@ -409,6 +409,24 @@ impl ScriptedRegistry {
                 process.shared.publish(None, vec![leads]);
             }
         }
+    }
+
+    /// Halts the registry of `node`, as a failed disk or a majority of voters
+    /// with another state does, and returns whether one ran. Its client is
+    /// told that the fate of everything it waits for is unknown, then the
+    /// `reason`. From then on it is refused whatever it asks for, and it
+    /// keeps the last state it was shown. What it submitted stays in flight.
+    pub fn halt(&mut self, node: NodeId, reason: HaltReason) -> bool {
+        self.take_in();
+        let seat = self.seats.get_mut(&node);
+        let Some(process) = seat.and_then(|seat| seat.process.take()) else {
+            return false;
+        };
+        let unknown = |request| RegistryEvent::Unknown { request };
+        let barriers = process.barriers.into_keys();
+        let open = process.open.into_values().chain(barriers).map(unknown);
+        process.shared.halt(reason, open.collect(), unknown);
+        true
     }
 
     /// Puts `commands` in flight as the process that runs `node`, which does

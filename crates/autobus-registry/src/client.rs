@@ -513,7 +513,7 @@ impl Shared {
     /// Publishes `events`, answers every other admitted request with `rest`
     /// and announces the halt after them. Nothing is admitted from then on,
     /// and the view stays as it is.
-    fn halt(
+    pub fn halt(
         &self,
         reason: HaltReason,
         events: Vec<RegistryEvent>,
