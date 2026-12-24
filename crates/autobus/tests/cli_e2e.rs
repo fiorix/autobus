@@ -3263,3 +3263,1142 @@ async fn cli_shard_confirm_stop_against_real_node() {
 
     node2.stop_gracefully();
 }
+
+#[tokio::test]
+async fn read_discards_failed_batches_keeps_cursor_file_untouched_and_replays_from_saved_input() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use autobus_core::ingress::ReadStart;
+    use autobus_nats::headers::{encode_eob_headers, parse_wire_headers};
+    use autobus_nats::proto::{ServerOp, ServerParser, encode_hmsg};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Clone, Copy, Debug)]
+    enum BatchFault {
+        DropRecordOffset(u64),
+        DropGap,
+        DropEobAndClose,
+        BadEobCount(usize),
+    }
+
+    async fn read_ws_frame(
+        stream: &mut tokio::net::tcp::OwnedReadHalf,
+        buf: &mut Vec<u8>,
+    ) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if buf.len() >= 2 {
+                let b0 = buf[0];
+                let b1 = buf[1];
+                let masked = (b1 & 0x80) != 0;
+                let len7 = (b1 & 0x7f) as usize;
+                let (header_len, payload_len) = if len7 < 126 {
+                    (2, len7)
+                } else if len7 == 126 {
+                    if buf.len() < 4 {
+                        let mut tmp = [0u8; 4096];
+                        let n = stream.read(&mut tmp).await.ok()?;
+                        if n == 0 {
+                            return None;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        continue;
+                    }
+                    (4, u16::from_be_bytes([buf[2], buf[3]]) as usize)
+                } else {
+                    if buf.len() < 10 {
+                        let mut tmp = [0u8; 4096];
+                        let n = stream.read(&mut tmp).await.ok()?;
+                        if n == 0 {
+                            return None;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        continue;
+                    }
+                    let raw = u64::from_be_bytes(buf[2..10].try_into().expect("8 bytes"));
+                    (10, usize::try_from(raw).ok()?)
+                };
+                let mask_len = if masked { 4 } else { 0 };
+                let total = header_len + mask_len + payload_len;
+                if buf.len() >= total {
+                    let mut payload = buf[header_len + mask_len..total].to_vec();
+                    if masked {
+                        let mask = &buf[header_len..header_len + 4];
+                        for (i, byte) in payload.iter_mut().enumerate() {
+                            *byte ^= mask[i % 4];
+                        }
+                    }
+                    buf.drain(..total);
+                    return Some((b0, payload));
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn write_unmasked_ws_frame(
+        stream: &mut tokio::net::tcp::OwnedWriteHalf,
+        b0: u8,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let mut header = Vec::with_capacity(10);
+        header.push(b0);
+        if payload.len() < 126 {
+            header.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            header.push(126);
+            header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            header.push(127);
+            header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        stream.write_all(&header).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x50; 16]);
+    let gen_id: GenerationId = "50505050505050505050505050505050".parse().expect("g");
+    let backend = StubBackend::new(cluster, gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "k.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let q_records = QueueName::new("orders").expect("q");
+    let q_with_gap = QueueName::new("gappy").expect("q");
+    for off in [10u64, 11, 25, 49] {
+        backend.push_record_explicit(
+            q_records.clone(),
+            Position::new(gen_id, Epoch::FIRST, Offset::new(off).expect("o")).expect("p"),
+            1_700_000_000_000 + off,
+            None,
+            Bytes::new(),
+            Bytes::from(format!("rec-{off}")),
+        );
+    }
+    backend.push_record_explicit(
+        q_with_gap.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(10).expect("o")).expect("p"),
+        1_700_000_001_010,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"gap-seed"),
+    );
+    backend.push_record_explicit(
+        q_with_gap.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(11).expect("o")).expect("p"),
+        1_700_000_001_011,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"before-gap"),
+    );
+    backend.push_gap(
+        Some(q_with_gap.clone()),
+        Gap {
+            kind: GapKind::Loss,
+            next_after: Cursor::At {
+                generation: gen_id,
+                epoch: Epoch::FIRST,
+                offset: Offset::new(30).expect("o"),
+            },
+            reason: None,
+        },
+    );
+    backend.push_record_explicit(
+        q_with_gap,
+        Position::new(gen_id, Epoch::FIRST, Offset::new(49).expect("o")).expect("p"),
+        1_700_000_001_049,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"after-gap"),
+    );
+
+    let (backend_addr, handle, server_task) = spawn_server(Arc::clone(&backend)).await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let faults: Arc<Mutex<VecDeque<BatchFault>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let gen_str = gen_id.to_string();
+
+    let proxy_faults = Arc::clone(&faults);
+    let proxy_gen = gen_str.clone();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut stop_rx => break,
+                res = proxy_listener.accept() => match res {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                },
+            };
+            let (client_sock, _) = accepted;
+            let faults_conn = Arc::clone(&proxy_faults);
+            let gen_conn = proxy_gen.clone();
+            tokio::spawn(async move {
+                let Ok(server_sock) = TcpStream::connect(backend_addr).await else {
+                    return;
+                };
+                let (mut client_rx, mut client_tx) = client_sock.into_split();
+                let (mut server_rx, mut server_tx) = server_sock.into_split();
+
+                let c2s = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut client_rx, &mut server_tx).await;
+                });
+
+                // Forward HTTP 101 response header untouched.
+                let mut buf = Vec::new();
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let mut tmp = [0u8; 1024];
+                    let Ok(n) = server_rx.read(&mut tmp).await else {
+                        c2s.abort();
+                        return;
+                    };
+                    if n == 0 {
+                        c2s.abort();
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                if client_tx.write_all(&buf[..header_end]).await.is_err() {
+                    c2s.abort();
+                    return;
+                }
+                let is_101 = buf[..header_end].starts_with(b"HTTP/1.1 101");
+                buf.drain(..header_end);
+                if !is_101 {
+                    let _ = client_tx.write_all(&buf).await;
+                    let _ = tokio::io::copy(&mut server_rx, &mut client_tx).await;
+                    c2s.abort();
+                    return;
+                }
+
+                let mut active_fault: Option<BatchFault> = None;
+                while let Some((b0, payload)) = read_ws_frame(&mut server_rx, &mut buf).await {
+                    let opcode = b0 & 0x0f;
+                    if opcode == 0x2 && payload.starts_with(b"HMSG ") {
+                        if active_fault.is_none() {
+                            active_fault = faults_conn.lock().expect("faults lock").pop_front();
+                        }
+                        let is_eob = payload
+                            .windows(b"NATS/1.0 204 EOB".len())
+                            .any(|w| w == b"NATS/1.0 204 EOB");
+                        match active_fault {
+                            Some(BatchFault::DropRecordOffset(off)) => {
+                                let needle = format!("Autobus-Cursor: {gen_conn}:1:{off}\r\n");
+                                if payload
+                                    .windows(needle.len())
+                                    .any(|w| w == needle.as_bytes())
+                                {
+                                    continue;
+                                }
+                            }
+                            Some(BatchFault::DropGap)
+                                if payload
+                                    .windows(b"Autobus-Gap:".len())
+                                    .any(|w| w == b"Autobus-Gap:") =>
+                            {
+                                continue;
+                            }
+                            Some(BatchFault::DropEobAndClose) if is_eob => {
+                                let _ = client_tx.shutdown().await;
+                                break;
+                            }
+                            Some(BatchFault::BadEobCount(wrong_count)) if is_eob => {
+                                let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+                                parser.feed(&payload);
+                                if let Ok(Some(ServerOp::Hmsg {
+                                    subject,
+                                    sid,
+                                    headers,
+                                    ..
+                                })) = parser.next_op()
+                                {
+                                    let parsed = parse_wire_headers(&headers).expect("eob hdrs");
+                                    let next_after: Cursor = parsed
+                                        .get("Autobus-Next-After")
+                                        .expect("next_after")
+                                        .parse()
+                                        .expect("cursor");
+                                    let bad_hdrs = encode_eob_headers(next_after, wrong_count);
+                                    let rewritten =
+                                        encode_hmsg(&subject, &sid, None, &bad_hdrs, b"");
+                                    let _ = write_unmasked_ws_frame(&mut client_tx, b0, &rewritten)
+                                        .await;
+                                    active_fault = None;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if is_eob {
+                            active_fault = None;
+                        }
+                    }
+                    if write_unmasked_ws_frame(&mut client_tx, b0, &payload)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                c2s.abort();
+            });
+        }
+    });
+
+    let proxy_url = format!("ws://{proxy_addr}");
+    let seed_cursor = Cursor::At {
+        generation: gen_id,
+        epoch: Epoch::FIRST,
+        offset: Offset::new(10).expect("10"),
+    };
+    let write_seed_cursor = |path: &Path, queue: &str| {
+        let json = format!(
+            "{{\"version\":1,\"cluster_id\":\"{cluster}\",\"queue\":\"{queue}\",\"cursor\":\"{seed_cursor}\"}}\n"
+        );
+        fs::write(path, json.as_bytes()).expect("write seed cursor");
+        json
+    };
+
+    let cases: [(&str, BatchFault, &[&str], &str); 4] = [
+        (
+            "orders",
+            BatchFault::DropRecordOffset(25),
+            &["rec-11", "rec-25", "rec-49"],
+            "49",
+        ),
+        (
+            "gappy",
+            BatchFault::DropGap,
+            &["before-gap", "gap:loss", "after-gap"],
+            "49",
+        ),
+        (
+            "orders",
+            BatchFault::DropEobAndClose,
+            &["rec-11", "rec-25", "rec-49"],
+            "49",
+        ),
+        (
+            "orders",
+            BatchFault::BadEobCount(9),
+            &["rec-11", "rec-25", "rec-49"],
+            "49",
+        ),
+    ];
+
+    for (idx, (queue_name, fault, expected_items, final_off)) in cases.iter().enumerate() {
+        let cursor_path = dir.path().join(format!("failed-batch-{idx}.cursor"));
+        let cursor_str = cursor_path.to_str().expect("utf8");
+
+        // Part A: persistent failure produces zero stdout, leaves cursor file
+        // byte-for-byte untouched, exits 3, and never advances the read input.
+        let initial_file = write_seed_cursor(&cursor_path, queue_name);
+        backend.clear_read_log();
+        {
+            let mut q = faults.lock().expect("faults lock");
+            q.clear();
+            for _ in 0..16 {
+                q.push_back(*fault);
+            }
+        }
+        let failed = run_cli(
+            &[
+                "--server",
+                &proxy_url,
+                "--key",
+                key,
+                "--timeout",
+                "200ms",
+                "read",
+                queue_name,
+                "--cursor-file",
+                cursor_str,
+                "--format",
+                "jsonl",
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            failed.status.code(),
+            Some(3),
+            "case {fault:?} persistent failure must exit 3; stderr={}",
+            String::from_utf8_lossy(&failed.stderr)
+        );
+        assert!(
+            failed.stdout.is_empty(),
+            "case {fault:?} must emit nothing on stdout, got {:?}",
+            String::from_utf8_lossy(&failed.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(&cursor_path).expect("read cursor"),
+            initial_file,
+            "case {fault:?} must leave cursor file untouched"
+        );
+        let failed_reads = backend.recorded_reads();
+        assert!(
+            !failed_reads.is_empty(),
+            "case {fault:?} expected at least one read attempt"
+        );
+        for r in &failed_reads {
+            assert_eq!(
+                r.start,
+                ReadStart::After(seed_cursor),
+                "case {fault:?} must never advance input cursor on failed batch"
+            );
+        }
+
+        // Part B: single failure on attempt 1 retries cleanly from the saved
+        // input cursor and delivers every item once.
+        backend.clear_read_log();
+        {
+            let mut q = faults.lock().expect("faults lock");
+            q.clear();
+            q.push_back(*fault);
+        }
+        let recovered = run_cli(
+            &[
+                "--server",
+                &proxy_url,
+                "--key",
+                key,
+                "--timeout",
+                "5s",
+                "read",
+                queue_name,
+                "--cursor-file",
+                cursor_str,
+                "--format",
+                "jsonl",
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            recovered.status.code(),
+            Some(0),
+            "case {fault:?} retry must succeed; stderr={}",
+            String::from_utf8_lossy(&recovered.stderr)
+        );
+        let reads = backend.recorded_reads();
+        assert!(
+            reads.len() >= 2,
+            "case {fault:?} expected failed attempt + replay, got {} reads",
+            reads.len()
+        );
+        assert_eq!(reads[0].start, ReadStart::After(seed_cursor));
+        assert_eq!(
+            reads[1].start,
+            ReadStart::After(seed_cursor),
+            "case {fault:?} replay must start from saved input cursor"
+        );
+
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&recovered.stdout)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("jsonl"))
+            .collect();
+        let actual: Vec<String> = lines
+            .iter()
+            .map(|v| match v["type"].as_str() {
+                Some("record") => v["data"].as_str().expect("data").to_owned(),
+                Some("gap") => format!("gap:{}", v["gap"].as_str().expect("gap")),
+                other => panic!("unexpected jsonl item {other:?}"),
+            })
+            .collect();
+        let expected: Vec<String> = expected_items.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            actual, expected,
+            "case {fault:?} must deliver full batch in order"
+        );
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cursor_path).expect("saved cursor"))
+                .expect("json");
+        assert_eq!(saved["cursor"], format!("{gen_str}:1:{final_off}"));
+    }
+
+    let _ = stop_tx.send(());
+    proxy_task.await.expect("proxy stopped");
+    handle.shutdown();
+    server_task.await.expect("server stopped");
+}
+
+#[tokio::test]
+async fn read_lossy_last_epoch_without_successor_replays_gap_cursor_then_delivers_successor() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x48; 16]);
+    let gen_id: GenerationId = "48484848484848484848484848484848".parse().expect("g");
+    let backend = StubBackend::new(cluster, gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "k.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+    let cursor_path = dir.path().join("lossy.cursor");
+    let cursor_str = cursor_path.to_str().expect("utf8");
+
+    let q = QueueName::new("orders").expect("q");
+    // Epoch 1 has one surviving record followed by a lost tail, and NO epoch 2 yet.
+    backend.push_record_explicit(
+        q.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(1).expect("1")).expect("p"),
+        1_700_000_000_001,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"ep1-rec1"),
+    );
+    let epoch_end = Cursor::EpochEnd {
+        generation: gen_id,
+        epoch: Epoch::FIRST,
+    };
+    backend.push_gap(
+        None,
+        Gap {
+            kind: GapKind::Loss,
+            next_after: epoch_end,
+            reason: None,
+        },
+    );
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let after_rec1 = format!("{gen_id}:1:1");
+    let epoch_end_str = epoch_end.to_string();
+
+    // 1. Reading after the last surviving record yields a gap at the end of an
+    //    otherwise empty batch, advancing the cursor file to <gen>:1:end.
+    let gap_only = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "orders",
+            "--after",
+            &after_rec1,
+            "--cursor-file",
+            cursor_str,
+            "--format",
+            "jsonl",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        gap_only.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&gap_only.stderr)
+    );
+    let gap_lines: Vec<serde_json::Value> = std::str::from_utf8(&gap_only.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("jsonl"))
+        .collect();
+    assert_eq!(gap_lines.len(), 1);
+    assert_eq!(gap_lines[0]["type"], "gap");
+    assert_eq!(gap_lines[0]["gap"], "loss");
+    assert_eq!(gap_lines[0]["next_after"], epoch_end_str);
+    let saved1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cursor_path).expect("cursor")).expect("json");
+    assert_eq!(saved1["cursor"], epoch_end_str);
+
+    // 2. Reusing that gap cursor while still no successor exists remains valid,
+    //    emits nothing (no duplicate gap), and keeps the cursor at <gen>:1:end.
+    let replay_explicit = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "orders",
+            "--after",
+            &epoch_end_str,
+            "--fail-on-gap",
+            "--format",
+            "jsonl",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        replay_explicit.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&replay_explicit.stderr)
+    );
+    assert!(replay_explicit.stdout.is_empty());
+
+    let replay_file = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "orders",
+            "--cursor-file",
+            cursor_str,
+            "--fail-on-gap",
+            "--format",
+            "jsonl",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(replay_file.status.code(), Some(0));
+    assert!(replay_file.stdout.is_empty());
+    let saved2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cursor_path).expect("cursor")).expect("json");
+    assert_eq!(saved2["cursor"], epoch_end_str);
+
+    // 3. A successor epoch appears and appends its first record; resuming from
+    //    the saved <gen>:1:end cursor delivers that first following record.
+    backend.push_record_explicit(
+        q,
+        Position::new(
+            gen_id,
+            Epoch::new(2).expect("e2"),
+            Offset::new(1).expect("1"),
+        )
+        .expect("p"),
+        1_700_000_000_100,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"ep2-first"),
+    );
+
+    let after_successor = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "orders",
+            "--cursor-file",
+            cursor_str,
+            "--fail-on-gap",
+            "--format",
+            "jsonl",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_successor.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&after_successor.stderr)
+    );
+    let rec_lines: Vec<serde_json::Value> = std::str::from_utf8(&after_successor.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("jsonl"))
+        .collect();
+    assert_eq!(rec_lines.len(), 1);
+    assert_eq!(rec_lines[0]["type"], "record");
+    assert_eq!(rec_lines[0]["cursor"], format!("{gen_id}:2:1"));
+    assert_eq!(rec_lines[0]["data"], "ep2-first");
+
+    let saved3: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cursor_path).expect("cursor")).expect("json");
+    assert_eq!(saved3["cursor"], format!("{gen_id}:2:1"));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn read_time_seek_past_tip_quiet_follow_no_spin_and_unresolved_boundary_cap() {
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x49; 16]);
+    let gen_id: GenerationId = "49494949494949494949494949494949".parse().expect("g");
+    let backend = StubBackend::new(cluster, gen_id);
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "k.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let q_target = QueueName::new("quiet").expect("q");
+    let q_other = QueueName::new("noisy").expect("q");
+    let boundary = Cursor::At {
+        generation: gen_id,
+        epoch: Epoch::FIRST,
+        offset: Offset::new(2).expect("2"),
+    };
+    backend.push_record_explicit(
+        q_target.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(1).expect("1")).expect("p"),
+        1_700_000_000_000,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"r1"),
+    );
+    backend.push_record_explicit(
+        q_target.clone(),
+        Position::new(gen_id, Epoch::FIRST, Offset::new(2).expect("2")).expect("p"),
+        1_700_000_010_000,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"r2"),
+    );
+    // Record in epoch 2 sits past the unresolved boundary of epoch 1.
+    backend.push_record_explicit(
+        q_target.clone(),
+        Position::new(
+            gen_id,
+            Epoch::new(2).expect("e2"),
+            Offset::new(1).expect("1"),
+        )
+        .expect("p"),
+        1_700_000_020_000,
+        None,
+        Bytes::new(),
+        Bytes::from_static(b"unreleased-ep2"),
+    );
+    backend.set_release_cap(Some(boundary));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. --since past the released tip returns zero records and saves the
+    //    resolved tip watermark (never crossing the unresolved boundary).
+    let past_tip_cursor = dir.path().join("past-tip.cursor");
+    let past_tip_str = past_tip_cursor.to_str().expect("utf8");
+    backend.clear_read_log();
+    let past_tip = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "quiet",
+            "--since",
+            "2099-01-01T00:00:00Z",
+            "--cursor-file",
+            past_tip_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        past_tip.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&past_tip.stderr)
+    );
+    assert!(past_tip.stdout.is_empty());
+    let saved_tip: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&past_tip_cursor).expect("cursor")).expect("json");
+    assert_eq!(saved_tip["cursor"], boundary.to_string());
+    assert!(
+        backend.recorded_reads().len() <= 2,
+        "past-tip non-follow read must not spin (made {} reads)",
+        backend.recorded_reads().len()
+    );
+
+    // 2. --since targeting the timestamp of the unreleased epoch-2 record still
+    //    releases nothing beyond the unresolved boundary.
+    let blocked_cursor = dir.path().join("blocked.cursor");
+    let blocked_str = blocked_cursor.to_str().expect("utf8");
+    let blocked_since = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "quiet",
+            "--since",
+            "2023-11-14T22:13:35Z",
+            "--cursor-file",
+            blocked_str,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(blocked_since.status.code(), Some(0));
+    assert!(blocked_since.stdout.is_empty());
+    let saved_blocked: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&blocked_cursor).expect("cursor")).expect("json");
+    assert_eq!(saved_blocked["cursor"], boundary.to_string());
+
+    // 3. Reading from oldest stops at the unresolved boundary, never releasing
+    //    unreleased-ep2 until the boundary clears.
+    let bounded_out = run_cli(&["--server", &url, "--key", key, "read", "quiet"], None).await;
+    assert_eq!(bounded_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bounded_out.stdout), "r1\nr2\n");
+
+    // 4. --follow on a quiet queue over a fixed 700ms window with --wait 200ms
+    //    does not spin even while another queue gets traffic; once the
+    //    unresolved boundary clears, the follow delivers the newly released
+    //    record and stops cleanly at --limit 1.
+    backend.clear_read_log();
+    let backend_bg = Arc::clone(&backend);
+    let quiet_window_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let quiet_window_reads_bg = Arc::clone(&quiet_window_reads);
+    let releaser = tokio::spawn(async move {
+        // Wait for the first follow poll to park, then keep the queue quiet for
+        // 700ms (with unrelated traffic on another queue) before lifting the
+        // unresolved boundary.
+        backend_bg.wait_for_read_waiting().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        backend_bg.push_record_explicit(
+            q_other,
+            Position::new(gen_id, Epoch::FIRST, Offset::new(3).expect("3")).expect("p"),
+            1_700_000_015_000,
+            None,
+            Bytes::new(),
+            Bytes::from_static(b"other-queue-noise"),
+        );
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        quiet_window_reads_bg.store(
+            backend_bg.recorded_reads().len(),
+            std::sync::atomic::Ordering::Release,
+        );
+        backend_bg.set_release_cap(None);
+    });
+
+    let follow_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            "quiet",
+            "--after",
+            &boundary.to_string(),
+            "--follow",
+            "--wait",
+            "200ms",
+            "--limit",
+            "1",
+        ],
+        None,
+    )
+    .await;
+    releaser.await.expect("releaser");
+    assert_eq!(
+        follow_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&follow_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&follow_out.stdout),
+        "unreleased-ep2"
+    );
+    let quiet_count = quiet_window_reads.load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        (1..=6).contains(&quiet_count),
+        "quiet --follow with --wait 200ms over 700ms must not spin (made {quiet_count} reads)"
+    );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn publish_only_key_uses_scoped_pub_info_rejects_stale_conditions_and_exits_5_on_uncertain_retry()
+ {
+    use autobus_nats::envelope::{ERR_CODE_DEDUP_WINDOW_TOO_SHORT, ERR_CODE_GENERATION_CHANGED};
+    use autobus_nats::{Client, ClientConfig, ClientError, ClientPublish};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x43; 16]);
+    let gen1: GenerationId = "43434343434343434343434343434343".parse().expect("g1");
+    let gen2: GenerationId = "94949494949494949494949494949494".parse().expect("g2");
+    let backend = StubBackend::new(cluster, gen1);
+    backend.set_dedup_window_ms(60_000);
+
+    // Grant ONLY Permissions::PUBLISH (no READ, no ADMIN).
+    let pub_only_seed = NKeySeed::generate_user();
+    backend.grant_key(pub_only_seed.client_key(), Permissions::PUBLISH);
+    let pub_key_path = write_seed_file(dir.path(), "pub-only.nk", &pub_only_seed);
+    let pub_key = pub_key_path.to_str().expect("utf8");
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let q = QueueName::new("orders").expect("q");
+
+    // 1. Scoped $AB.API.PUB.INFO.<queue> succeeds with PUBLISH-only key and
+    //    exposes only the 8 queue-scoped metadata fields; read/admin commands
+    //    are refused with exit 4.
+    let client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: pub_only_seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("pub-only connect");
+    let pub_info = client.publish_info(&q).await.expect("scoped pub info");
+    assert_eq!(pub_info.generation, gen1.to_string());
+    assert_eq!(pub_info.dedup_window_ms, 60_000);
+    assert!(pub_info.ready && pub_info.id_ready);
+    let info_json = serde_json::to_value(&pub_info).expect("json");
+    let obj = info_json.as_object().expect("object");
+    assert_eq!(obj.len(), 8, "PUB.INFO must expose only scoped fields");
+    for forbidden in ["nodes", "voters", "keys", "tokens", "settings", "shards"] {
+        assert!(!obj.contains_key(forbidden), "leaked {forbidden}");
+    }
+
+    for denied_args in [
+        vec!["info"],
+        vec!["read", "orders"],
+        vec!["node", "list"],
+        vec!["shard", "list"],
+        vec!["shard", "info", "0"],
+    ] {
+        let mut argv = vec!["--server", &url, "--key", pub_key];
+        argv.extend(denied_args);
+        let out = run_cli(&argv, None).await;
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "PUBLISH-only key must be denied for {argv:?}"
+        );
+    }
+
+    // 2. Wire condition checks with PUBLISH-only key: stale generation -> 409
+    //    (40001, generation_changed, non-retryable); dedup window too short ->
+    //    409 (40002, dedup_window_too_short, non-retryable).
+    let stale_gen_err = client
+        .publish(&ClientPublish {
+            queue: q.clone(),
+            msg_id: Some("stale-gen".into()),
+            expected_generation: Some(gen2),
+            min_dedup_ms: Some(60_000),
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"nope"),
+        })
+        .await
+        .expect_err("stale generation must fail");
+    assert!(matches!(
+        stale_gen_err,
+        ClientError::Server(ref env)
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_GENERATION_CHANGED
+                && env.error.reason == "generation_changed"
+                && !env.error.retryable
+    ));
+
+    let short_dedup_err = client
+        .publish(&ClientPublish {
+            queue: q.clone(),
+            msg_id: Some("short-dedup".into()),
+            expected_generation: Some(gen1),
+            min_dedup_ms: Some(120_000),
+            headers: Vec::new(),
+            payload: Bytes::from_static(b"nope"),
+        })
+        .await
+        .expect_err("short dedup window must fail");
+    assert!(matches!(
+        short_dedup_err,
+        ClientError::Server(ref env)
+            if env.error.code == 409
+                && env.error.err_code == ERR_CODE_DEDUP_WINDOW_TOO_SHORT
+                && env.error.reason == "dedup_window_too_short"
+                && !env.error.retryable
+    ));
+    client.close().await;
+    assert_eq!(backend.record_count("orders"), 0);
+
+    // 3. CLI with PUBLISH-only key: normal publish succeeds using PUB.INFO.
+    let pub_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            pub_key,
+            "pub",
+            "orders",
+            "allowed-1",
+            "--id",
+            "po-1",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pub_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pub_ok.stderr)
+    );
+    assert_eq!(backend.record_count("orders"), 1);
+
+    // 4. Fresh single-record publish whose generation changed between PUB.INFO
+    //    and HPUB fails terminally with exit 1 (not ambiguous exit 5).
+    backend.script_publish_info(Ok(autobus_core::ingress::PublishInfo {
+        generation: gen1,
+        shard: autobus_core::hash::shard_of(&q, 256),
+        epoch: Some(Epoch::FIRST),
+        dedup_window_ms: 60_000,
+        ready: true,
+        id_ready: true,
+        max_payload: 1024 * 1024,
+        admission_budget_ms: 100,
+    }));
+    backend.set_generation(gen2, false);
+    let fresh_gen_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            pub_key,
+            "pub",
+            "orders",
+            "stale-gen-cli",
+            "--id",
+            "po-gen-fresh",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        fresh_gen_fail.status.code(),
+        Some(1),
+        "fresh stale generation must exit 1; stderr={}",
+        String::from_utf8_lossy(&fresh_gen_fail.stderr)
+    );
+    assert_eq!(backend.record_count("orders"), 1);
+
+    // 5. Fresh single-record publish whose dedup window shrank between PUB.INFO
+    //    and HPUB fails terminally with exit 1; streaming --lines refreshes
+    //    PUB.INFO and succeeds with exit 0.
+    backend.set_dedup_window_ms(30_000);
+    backend.script_publish_info(Ok(autobus_core::ingress::PublishInfo {
+        generation: gen2,
+        shard: autobus_core::hash::shard_of(&q, 256),
+        epoch: Some(Epoch::FIRST),
+        dedup_window_ms: 60_000,
+        ready: true,
+        id_ready: true,
+        max_payload: 1024 * 1024,
+        admission_budget_ms: 100,
+    }));
+    let fresh_dedup_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            pub_key,
+            "pub",
+            "orders",
+            "short-dedup-cli",
+            "--id",
+            "po-dedup-fresh",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        fresh_dedup_fail.status.code(),
+        Some(1),
+        "fresh short dedup window must exit 1; stderr={}",
+        String::from_utf8_lossy(&fresh_dedup_fail.stderr)
+    );
+    assert_eq!(backend.record_count("orders"), 1);
+
+    backend.script_publish_info(Ok(autobus_core::ingress::PublishInfo {
+        generation: gen2,
+        shard: autobus_core::hash::shard_of(&q, 256),
+        epoch: Some(Epoch::FIRST),
+        dedup_window_ms: 60_000,
+        ready: true,
+        id_ready: true,
+        max_payload: 1024 * 1024,
+        admission_budget_ms: 100,
+    }));
+    let stream_refresh = run_cli(
+        &[
+            "--server", &url, "--key", pub_key, "pub", "orders", "--lines",
+        ],
+        Some(b"refreshed-line\n"),
+    )
+    .await;
+    assert_eq!(
+        stream_refresh.status.code(),
+        Some(0),
+        "streaming --lines with PUBLISH-only key must refresh PUB.INFO; stderr={}",
+        String::from_utf8_lossy(&stream_refresh.stderr)
+    );
+    assert_eq!(backend.record_count("orders"), 2);
+
+    // 6. Uncertain retries with PUBLISH-only key: generation change or dedup
+    //    window shrink after an uncertain send MUST exit 5 and report the ID.
+    backend.script_publish(Err(PublishError::UnknownOutcome));
+    backend.script_publish(Err(PublishError::GenerationChanged { active: gen1 }));
+    let unc_gen = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            pub_key,
+            "pub",
+            "orders",
+            "uncertain-gen",
+            "--id",
+            "po-unc-gen",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        unc_gen.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&unc_gen.stderr)
+    );
+    assert!(String::from_utf8_lossy(&unc_gen.stderr).contains("po-unc-gen"));
+
+    backend.script_publish(Err(PublishError::UnknownOutcome));
+    backend.script_publish(Err(PublishError::DedupWindowTooShort {
+        effective_ms: 10_000,
+    }));
+    let unc_dedup = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            pub_key,
+            "pub",
+            "orders",
+            "uncertain-dedup",
+            "--id",
+            "po-unc-dedup",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        unc_dedup.status.code(),
+        Some(5),
+        "stderr={}",
+        String::from_utf8_lossy(&unc_dedup.stderr)
+    );
+    assert!(String::from_utf8_lossy(&unc_dedup.stderr).contains("po-unc-dedup"));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}

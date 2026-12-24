@@ -62,6 +62,8 @@ struct StubState {
     registry_view: Option<Arc<RegistryView>>,
     admin_scripts: VecDeque<Result<Outcome, AdminError>>,
     admin_log: Vec<(ClientKey, Command)>,
+    read_log: Vec<ReadRequest>,
+    release_cap: Option<Cursor>,
     next_timestamp_ms: u64,
 }
 
@@ -120,6 +122,8 @@ impl StubBackend {
                 registry_view: None,
                 admin_scripts: VecDeque::new(),
                 admin_log: Vec::new(),
+                read_log: Vec::new(),
+                release_cap: None,
                 next_timestamp_ms: now_ms,
             }),
             notify: Notify::new(),
@@ -417,6 +421,21 @@ impl StubBackend {
             .clear();
     }
 
+    pub fn recorded_reads(&self) -> Vec<ReadRequest> {
+        self.state.lock().expect("stub lock").read_log.clone()
+    }
+
+    pub fn clear_read_log(&self) {
+        self.state.lock().expect("stub lock").read_log.clear();
+    }
+
+    /// Bounds the highest cursor this stub will release (simulating an
+    /// unresolved epoch boundary ahead of newer entries).
+    pub fn set_release_cap(&self, cap: Option<Cursor>) {
+        self.state.lock().expect("stub lock").release_cap = cap;
+        self.notify.notify_waiters();
+    }
+
     pub fn record_count(&self, queue: &str) -> usize {
         self.state
             .lock()
@@ -468,11 +487,24 @@ impl StubBackend {
             compare_within_generation(a, b)
         };
 
-        // Determine tip watermark across the shard.
+        // Determine tip watermark across the shard, respecting any unresolved
+        // release cap.
+        let release_cap = s.release_cap;
+        let is_released = |c: Cursor| -> bool {
+            match release_cap {
+                None => true,
+                Some(cap) => matches!(
+                    compare_cursors(c, cap),
+                    Some(Ordering::Less | Ordering::Equal)
+                ),
+            }
+        };
         let tip_cursor = s
             .entries
-            .last()
+            .iter()
+            .rev()
             .map(|e| item_cursor(&e.item))
+            .find(|c| is_released(*c))
             .unwrap_or(Cursor::GenerationStart(active_gen));
 
         match request.start {
@@ -501,6 +533,9 @@ impl StubBackend {
 
         for entry in &s.entries {
             let c = item_cursor(&entry.item);
+            if !is_released(c) {
+                break;
+            }
 
             let after_start = match request.start {
                 ReadStart::Oldest => true,
@@ -763,6 +798,11 @@ impl Backend for StubBackend {
     }
 
     async fn read(&self, request: ReadRequest) -> Result<ReadBatch, ReadError> {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .read_log
+            .push(request.clone());
         let deadline = tokio::time::Instant::now() + Duration::from_millis(request.wait_ms);
         loop {
             let notified = self.notify.notified();
