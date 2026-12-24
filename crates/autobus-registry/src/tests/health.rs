@@ -19,6 +19,7 @@ use crate::testing::Weather;
 const SECOND: Duration = Duration::from_secs(1);
 const FIRST: NodeId = NodeId(1);
 const OTHER: NodeId = NodeId(4);
+const BOTH: Paths = Paths::HEARTBEAT.union(Paths::PROBE);
 
 /// Three voters and as many `others` as asked for, all of them well.
 fn healthy(others: usize, seed: u64) -> Cluster {
@@ -759,6 +760,43 @@ fn voters_that_stood_still_take_nobody_down() {
                     assert!(is_well, "{voters} voters, {timeout}, {late:?}, {start}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_cut_between_the_voters_brings_nobody_back() {
+    for crashes in [true, false] {
+        let mut network = healthy(2, 2);
+        let voters = [1, 2, 3].map(NodeId);
+        if crashes {
+            network.crash(OTHER);
+        } else {
+            for voter in voters {
+                network.cut(voter, OTHER);
+                network.cut(OTHER, voter);
+            }
+        }
+        network.pass(10 * SECOND);
+        let reported = [1, 2, 3].map(|voter| (voter, BOTH));
+        assert_eq!(reports(&mut network, OTHER), reported);
+        for (from, to) in voters.iter().flat_map(|a| voters.map(|b| (*a, b))) {
+            network.cut(from, to);
+        }
+        network.pass(60 * SECOND);
+        network.heal();
+        if crashes {
+            for _ in 0..200 {
+                network.pass(SECOND / 10);
+                assert!(!network.view(FIRST).nodes[&OTHER].up);
+                assert_eq!(reports(&mut network, OTHER), reported);
+            }
+        } else {
+            // This one never stopped.
+            let took = until(&mut network, OTHER, true);
+            assert!(took < 4 * SECOND, "{took:?}");
+            network.pass(10 * SECOND);
+            assert_well(&mut network);
         }
     }
 }
