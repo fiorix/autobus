@@ -320,7 +320,7 @@ fn decide(epoch: &mut EpochView, end: u64, losses: Vec<LossRange>, committed: u6
         end: offset(end),
         losses,
         sources: Vec::new(),
-        retained_bytes: 0,
+        retained_bytes: Some(0),
     });
 }
 

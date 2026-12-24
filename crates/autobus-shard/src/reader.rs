@@ -882,7 +882,7 @@ mod tests {
             end: offset(end),
             losses,
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         view(13, vec![old, epoch_view(2, seq, &[seq], 9, Phase::Open)])
     }
@@ -1000,7 +1000,7 @@ mod tests {
             end: offset(2),
             losses: vec![LossRange::unknown_tail(offset(3)).expect("tail")],
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         let view = view(13, vec![only]);
         let batch = run(&mut store, &view, 0, request(ReadStart::Oldest, 100)).expect("batch");
@@ -1276,7 +1276,7 @@ mod tests {
             end: offset(2),
             losses: vec![LossRange::unknown_tail(offset(3)).expect("tail")],
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         let third = epoch_view(3, seq, &[seq], 10, Phase::Open);
         let view = view(13, vec![first, second, third]);
@@ -1406,7 +1406,7 @@ mod tests {
                 end: offset(end),
                 losses: Vec::new(),
                 sources: Vec::new(),
-                retained_bytes: 0,
+                retained_bytes: Some(0),
             });
             view
         };
@@ -1637,7 +1637,7 @@ mod tests {
                 end: offset(1),
                 losses: Vec::new(),
                 sources: Vec::new(),
-                retained_bytes: 0,
+                retained_bytes: Some(0),
             });
             epochs.push(ended);
         }

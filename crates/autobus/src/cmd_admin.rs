@@ -1482,7 +1482,15 @@ fn write_shard_force_end_review_text(
         }
     }
     if review.gone.is_empty() {
-        writeln!(out, "  gone: []")?;
+        if let Some(r) = review.loss_range {
+            writeln!(
+                out,
+                "  gone: [] (no node is on record for range {}:{}; no node is given up)",
+                r.first, r.last
+            )?;
+        } else {
+            writeln!(out, "  gone: []")?;
+        }
     } else {
         writeln!(out, "  gone: [{}]", review.gone.join(","))?;
     }
@@ -3058,6 +3066,9 @@ fn write_shard_list_text(out: &mut impl Write, resp: &ShardListResponse) -> io::
         if s.receipt_count > 0 {
             ev_parts.push(format!("receipts={}", s.receipt_count));
         }
+        if s.retained_bytes_lower_bound {
+            ev_parts.push(format!("retained_bytes>={}(lower_bound)", s.retained_bytes));
+        }
         if let Some(kind) = &s.oldest_unresolved_stop_kind {
             ev_parts.push(format!("stop={kind}"));
         }
@@ -3176,7 +3187,8 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                 dec.decided_at_slot,
                 dec.version,
                 dec.end,
-                dec.retained_bytes,
+                dec.retained_bytes
+                    .map_or_else(|| "unknown".to_owned(), |b| b.to_string()),
                 losses.join(",")
             )?;
         }
@@ -3187,6 +3199,45 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                 .map(|r| format!("{}:{}", r.first, r.last))
                 .collect();
             writeln!(out, "  repair_ranges: {}", ranges.join(","))?;
+        }
+        if !ep.unheld_repair_ranges.is_empty() {
+            let ranges: Vec<String> = ep
+                .unheld_repair_ranges
+                .iter()
+                .map(|r| format!("{}:{}", r.first, r.last))
+                .collect();
+            if let Some(remaining_s) = ep.unheld_search_remaining_s {
+                writeln!(
+                    out,
+                    "  no_holder_on_record: {} (recovery is still looking for a copy, try again after {} s)",
+                    ranges.join(","),
+                    remaining_s
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  no_holder_on_record: {} (no node is on record for this range; declare lost without giving up any node:)",
+                    ranges.join(",")
+                )?;
+                if let Some(dec) = &ep.decision {
+                    for (idx, r) in ep.unheld_repair_ranges.iter().enumerate() {
+                        writeln!(
+                            out,
+                            "    autobus shard force-end {} --generation {} --epoch {} --expected-state {} --decision-version {} --loss-range {}:{} --accept-loss",
+                            ep.shard,
+                            ep.generation,
+                            ep.epoch,
+                            ep.phase,
+                            dec.version.saturating_add(idx as u32),
+                            r.first,
+                            r.last
+                        )?;
+                    }
+                }
+                for node_id in &ep.unheld_down_members {
+                    writeln!(out, "    node {node_id} is down and may still have it")?;
+                }
+            }
         }
         if !ep.blocked_on.is_empty() {
             writeln!(out, "  blocked_on: {}", ep.blocked_on.join(","))?;
@@ -4041,6 +4092,199 @@ mod tests {
         assert!(
             plan_text.contains("surviving=[2:4] proposed_loss=[1:1,5:end]"),
             "text={plan_text}"
+        );
+    }
+
+    #[test]
+    fn empty_gone_range_review_unknown_retained_bytes_and_unheld_shard_info_format_text() {
+        use autobus_nats::{DecisionInfo, EpochInfo};
+
+        let gen_id = GenerationId([0xdd; 16]);
+        let resp = ShardForceEndResponse {
+            dry_run: true,
+            shard: 1,
+            generation: gen_id.to_string(),
+            epoch: 2,
+            phase: "decided".into(),
+            decision_version: Some(0),
+            end: Some(7),
+            loss_range: Some(OffsetRangeInfo { first: 5, last: 5 }),
+            losses: vec![LossRangeInfo {
+                first: 5,
+                last: Some(5),
+            }],
+            gone: Vec::new(),
+        };
+        let token = format_force_end_confirm_token(&resp, &[]);
+        assert_eq!(
+            token,
+            format!("shard-1/{gen_id}/e2:decided:v0:range=5:5:gone=none")
+        );
+        assert_eq!(
+            parse_force_end_confirm_token(
+                &token,
+                gen_id,
+                1,
+                2,
+                "decided",
+                Some(0),
+                Some(OffsetRangeInfo { first: 5, last: 5 }),
+                &[],
+            ),
+            Ok(ParsedForceEndToken {
+                reviewed: None,
+                confirmed_up: Vec::new(),
+            })
+        );
+        let mut review_buf = Vec::new();
+        write_shard_force_end_review_text(&mut review_buf, &resp, &[], &token)
+            .expect("review text");
+        let review_text = String::from_utf8(review_buf).expect("utf8");
+        assert!(
+            review_text.contains("no node is on record for range 5:5; no node is given up"),
+            "text={review_text}"
+        );
+
+        let info = ShardInfoResponse {
+            applied_slot: 30,
+            registry_time_ms: 20_000,
+            shard: 1,
+            current_generation: None,
+            current_epoch: None,
+            high_water: Some(2),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+            id_ready: false,
+            stalled: true,
+            epochs: vec![EpochInfo {
+                generation: gen_id.to_string(),
+                shard: 1,
+                epoch: 2,
+                phase: "decided".into(),
+                sequencer: format!("{gen_id}:1:11"),
+                replicas: vec![format!("{gen_id}:1:11")],
+                dedup_window_ms: 120_000,
+                created_slot: 20,
+                superseded_slot: Some(25),
+                last_transition_ms: 10_000,
+                fenced: vec![1],
+                committed_prefix: 0,
+                durable: Vec::new(),
+                durable_prefix: 0,
+                repair_from: 0,
+                repair_ranges: vec![OffsetRangeInfo { first: 1, last: 7 }],
+                unheld_repair_ranges: vec![OffsetRangeInfo { first: 5, last: 5 }],
+                unheld_search_remaining_s: Some(5),
+                unheld_down_members: vec![3],
+                stopped: true,
+                recovered_slot: None,
+                decision: Some(DecisionInfo {
+                    decided_at_slot: 26,
+                    version: 0,
+                    end: 7,
+                    losses: Vec::new(),
+                    sources: Vec::new(),
+                    retained_bytes: None,
+                }),
+                locations: Vec::new(),
+                blocked_on: vec!["repair:1:7".into()],
+                member_evidence: Vec::new(),
+                reported_bytes: None,
+                stop_evidence: None,
+                final_commit: None,
+                receipts: Vec::new(),
+                forced_losses: Vec::new(),
+                abandoned: None,
+            }],
+        };
+        // While search is still under way, shard info reports remaining wait and
+        // does not print the force-end command yet.
+        let mut early_info_buf = Vec::new();
+        write_shard_info_text(&mut early_info_buf, &info).expect("early shard info text");
+        let early_info_text = String::from_utf8(early_info_buf).expect("utf8");
+        assert!(
+            early_info_text.contains("retained_bytes=unknown"),
+            "text={early_info_text}"
+        );
+        assert!(
+            early_info_text.contains(
+                "no_holder_on_record: 5:5 (recovery is still looking for a copy, try again after 5 s)"
+            ),
+            "text={early_info_text}"
+        );
+        assert!(
+            !early_info_text.contains("autobus shard force-end"),
+            "text={early_info_text}"
+        );
+
+        // Once the wait has elapsed, shard info prints the force-end command and
+        // names any down member that may still come back with the record.
+        let mut ready_info = info;
+        ready_info.epochs[0].unheld_search_remaining_s = None;
+        let mut info_buf = Vec::new();
+        write_shard_info_text(&mut info_buf, &ready_info).expect("shard info text");
+        let info_text = String::from_utf8(info_buf).expect("utf8");
+        assert!(
+            info_text.contains("retained_bytes=unknown"),
+            "text={info_text}"
+        );
+        assert!(
+            info_text.contains("no_holder_on_record: 5:5"),
+            "text={info_text}"
+        );
+        assert!(
+            info_text.contains(&format!(
+                "autobus shard force-end 1 --generation {gen_id} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
+            )),
+            "text={info_text}"
+        );
+        assert!(
+            info_text.contains("node 3 is down and may still have it"),
+            "text={info_text}"
+        );
+
+        let list = ShardListResponse {
+            applied_slot: 30,
+            registry_time_ms: 20_000,
+            shards: vec![ShardSummary {
+                shard: 1,
+                current_generation: None,
+                current_epoch: None,
+                phase: None,
+                sequencer: None,
+                replicas: Vec::new(),
+                retained_epochs: 2,
+                unresolved_count: 1,
+                high_water: Some(2),
+                trim: None,
+                store_gate: None,
+                write_cap: None,
+                id_hold: None,
+                id_ready: false,
+                stalled: true,
+                oldest_unresolved_age_ms: Some(10_000),
+                blocked_on: vec!["epoch-2:repair:1:7".into()],
+                loss_ranges_count: 0,
+                forced_loss_count: 0,
+                abandoned_epochs: 0,
+                receipt_count: 0,
+                retained_bytes: 4_000,
+                retained_bytes_lower_bound: true,
+                reported_bytes: None,
+                oldest_unresolved_stop_kind: None,
+                oldest_unresolved_final_commit: None,
+                oldest_unresolved_tails_reported: None,
+            }],
+            next_cursor: None,
+        };
+        let mut list_buf = Vec::new();
+        write_shard_list_text(&mut list_buf, &list).expect("shard list text");
+        let list_text = String::from_utf8(list_buf).expect("utf8");
+        assert!(
+            list_text.contains("retained_bytes>=4000(lower_bound)"),
+            "text={list_text}"
         );
     }
 }

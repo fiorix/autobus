@@ -924,7 +924,7 @@ mod tests {
             end: offset(end),
             losses,
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         });
         view(13, vec![old, epoch_view(2, seq, &[seq], 9, Phase::Open)])
     }

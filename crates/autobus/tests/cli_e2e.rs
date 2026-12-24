@@ -4154,8 +4154,8 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             phase: Phase::Decided,
             last_transition_ms: 10_000,
             fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
-            committed_prefix: off(60),
-            durable: vec![off(60), off(60), off(60)],
+            committed_prefix: off(5),
+            durable: vec![off(5), off(60), off(5)],
             decision: Some(Decision {
                 decided_at: Slot(31),
                 version: 1,
@@ -4165,7 +4165,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                     node: NodeId(2),
                     range: OffsetRange::new(off(1), off(60)).expect("r"),
                 }],
-                retained_bytes: 2_048,
+                retained_bytes: Some(2_048),
             }),
             stopped: true,
             recovered: None,
@@ -4175,13 +4175,13 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                     MemberEvidence {
                         fence: None,
                         tail: Some(TailReport {
-                            clean: true,
+                            clean: false,
                             floor: Offset::ZERO,
-                            tail: off(60),
+                            tail: off(5),
                             beyond: Vec::new(),
                             unavailable: Vec::new(),
-                            committed: off(60),
-                            retained_bytes: 2_048,
+                            committed: off(5),
+                            retained_bytes: 256,
                         }),
                     },
                     MemberEvidence {
@@ -4199,13 +4199,13 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                     MemberEvidence {
                         fence: None,
                         tail: Some(TailReport {
-                            clean: true,
+                            clean: false,
                             floor: Offset::ZERO,
-                            tail: off(60),
+                            tail: off(5),
                             beyond: Vec::new(),
                             unavailable: Vec::new(),
-                            committed: off(60),
-                            retained_bytes: 2_048,
+                            committed: off(5),
+                            retained_bytes: 256,
                         }),
                     },
                 ],
@@ -4559,7 +4559,8 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
     .await;
     assert_eq!(stale_apply.status.code(), Some(1));
     let sa_err = String::from_utf8_lossy(&stale_apply.stderr);
-    assert!(sa_err.contains("50"), "stderr={sa_err}");
+    assert!(sa_err.contains("end=50"), "stderr={sa_err}");
+    assert!(sa_err.contains("51:end"), "stderr={sa_err}");
     assert!(sa_err.contains("review"), "stderr={sa_err}");
     assert_eq!(
         backend.recorded_admin_commands().len(),
@@ -4754,6 +4755,423 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
 }
 
 #[tokio::test]
+async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_against_stub() {
+    use autobus_core::id::{
+        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::range::OffsetRange;
+    use autobus_core::registry::{
+        ClusterView, Command as RegistryCommand, Decision, EpochEvidence, EpochView, Location,
+        MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView, TailReport,
+    };
+    use autobus_nats::ShardForceEndResponse;
+    use std::collections::BTreeMap;
+
+    let cluster = ClusterId([0x6d; 16]);
+    let gen_id = GenerationId([0x7e; 16]);
+    let gen_str = gen_id.to_string();
+    let dir = tempdir().expect("tempdir");
+    let admin_seed = NKeySeed::generate_user();
+    let admin_key_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin_key = admin_key_path.to_str().expect("utf8");
+
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+
+    let inc = |n: u64, s: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(n),
+        boot_slot: Slot(s),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+
+    // Every node is UP.
+    let mut nodes = BTreeMap::new();
+    for id in 1u64..=3 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("ws://127.0.0.1:{}", 19_600 + id),
+                zone: None,
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                up: true,
+                boot: Some(Slot(10 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    let k1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let k2 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::new(2).expect("epoch 2"),
+    };
+    let ep1 = Arc::new(EpochView {
+        key: k1,
+        sequencer: inc(1, 11),
+        replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+        dedup_window_ms: 120_000,
+        created: Slot(10),
+        superseded: Some(Slot(15)),
+        phase: Phase::Recovered,
+        last_transition_ms: 5_000,
+        fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+        committed_prefix: off(10),
+        durable: vec![off(10), off(10), off(10)],
+        decision: Some(Decision {
+            decided_at: Slot(16),
+            version: 0,
+            end: off(10),
+            losses: Vec::new(),
+            sources: vec![Location {
+                node: NodeId(1),
+                range: range(1, 10),
+            }],
+            retained_bytes: Some(4_000),
+        }),
+        stopped: true,
+        recovered: Some(Slot(17)),
+        locations: vec![Location {
+            node: NodeId(1),
+            range: range(1, 10),
+        }],
+        evidence: Arc::default(),
+    });
+    // Epoch 2 is Decided (end=7, retained_bytes=None) with source node 1 (1..=7),
+    // but node 1 withdrew 5:5 in its latest tail report (tail=4, beyond=[6:7],
+    // unavailable=[5:5]), leaving nobody on record for 5:5 while every node is UP.
+    let ep2 = Arc::new(EpochView {
+        key: k2,
+        sequencer: inc(1, 11),
+        replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+        dedup_window_ms: 120_000,
+        created: Slot(20),
+        superseded: Some(Slot(25)),
+        phase: Phase::Decided,
+        last_transition_ms: 10_000,
+        fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+        committed_prefix: Offset::ZERO,
+        durable: vec![off(4), off(4), off(4)],
+        decision: Some(Decision {
+            decided_at: Slot(26),
+            version: 0,
+            end: off(7),
+            losses: Vec::new(),
+            sources: vec![Location {
+                node: NodeId(1),
+                range: range(1, 7),
+            }],
+            retained_bytes: None,
+        }),
+        stopped: true,
+        recovered: None,
+        locations: Vec::new(),
+        evidence: Arc::new(EpochEvidence {
+            members: vec![
+                MemberEvidence {
+                    fence: None,
+                    tail: Some(TailReport {
+                        clean: false,
+                        floor: Offset::ZERO,
+                        tail: off(4),
+                        beyond: vec![range(6, 7)],
+                        unavailable: vec![range(5, 5)],
+                        committed: off(4),
+                        retained_bytes: 400,
+                    }),
+                },
+                MemberEvidence {
+                    fence: None,
+                    tail: Some(TailReport {
+                        clean: false,
+                        floor: Offset::ZERO,
+                        tail: off(4),
+                        beyond: Vec::new(),
+                        unavailable: Vec::new(),
+                        committed: off(4),
+                        retained_bytes: 400,
+                    }),
+                },
+                MemberEvidence {
+                    fence: None,
+                    tail: Some(TailReport {
+                        clean: false,
+                        floor: Offset::ZERO,
+                        tail: off(4),
+                        beyond: Vec::new(),
+                        unavailable: Vec::new(),
+                        committed: off(4),
+                        retained_bytes: 400,
+                    }),
+                },
+            ],
+            ..EpochEvidence::default()
+        }),
+    });
+
+    backend.set_registry_view(Some(Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 20_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            change: None,
+            settings: Settings::default(),
+        }),
+        nodes: Arc::new(nodes),
+        shards: vec![Arc::new(ShardView {
+            shard: ShardId(0),
+            current: None,
+            epochs: vec![ep1, ep2],
+            high_water: Epoch::new(2),
+            trim: None,
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        })],
+        tokens: Arc::default(),
+        keys: Arc::default(),
+    })));
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1a. Before recovery_takeover_timeout_ms elapses (time_ms = 20_000, elapsed 10 s < 15 s),
+    //     `shard info` shows retained_bytes=unknown and says recovery is still looking (5 s left),
+    //     without printing the force-end command yet.
+    let early_info_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(early_info_out.status.code(), Some(0));
+    let early_info_text = String::from_utf8_lossy(&early_info_out.stdout);
+    assert!(
+        early_info_text.contains("retained_bytes=unknown"),
+        "out={early_info_text}"
+    );
+    assert!(
+        early_info_text.contains(
+            "no_holder_on_record: 5:5 (recovery is still looking for a copy, try again after 5 s)"
+        ),
+        "out={early_info_text}"
+    );
+    assert!(
+        !early_info_text.contains("autobus shard force-end"),
+        "out={early_info_text}"
+    );
+
+    // 1b. After the wait (time_ms = 25_000) with node 3 temporarily down, `shard info`
+    //     shows the force-end command and warns that node 3 is down and may still have it.
+    {
+        let mut ready_down3 = (*backend.registry_view_snapshot().expect("view")).clone();
+        ready_down3.time_ms = 25_000;
+        Arc::make_mut(&mut ready_down3.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(ready_down3)));
+    }
+    let down3_info_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(down3_info_out.status.code(), Some(0));
+    let down3_info_text = String::from_utf8_lossy(&down3_info_out.stdout);
+    assert!(
+        down3_info_text.contains(&format!(
+            "autobus shard force-end 0 --generation {gen_str} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
+        )),
+        "out={down3_info_text}"
+    );
+    assert!(
+        down3_info_text.contains("node 3 is down and may still have it"),
+        "out={down3_info_text}"
+    );
+
+    // 1c. With node 3 back UP (all nodes UP) after the wait, `shard info` names the
+    //     force-end command without a down-member line.
+    {
+        let mut ready_up = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut ready_up.nodes)
+            .get_mut(&NodeId(3))
+            .expect("node 3")
+            .up = true;
+        backend.set_registry_view(Some(Arc::new(ready_up)));
+    }
+    let info_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(info_out.status.code(), Some(0));
+    let info_text = String::from_utf8_lossy(&info_out.stdout);
+    assert!(
+        info_text.contains("retained_bytes=unknown"),
+        "out={info_text}"
+    );
+    assert!(
+        info_text.contains("no_holder_on_record: 5:5"),
+        "out={info_text}"
+    );
+    assert!(
+        info_text.contains(&format!(
+            "autobus shard force-end 0 --generation {gen_str} --epoch 2 --expected-state decided --decision-version 0 --loss-range 5:5 --accept-loss"
+        )),
+        "out={info_text}"
+    );
+    assert!(
+        !info_text.contains("is down and may still have it"),
+        "out={info_text}"
+    );
+
+    // 2. `shard list` reports lower bound for retained_bytes (4000 known + 1 unknown).
+    let list_out = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "list"],
+        None,
+    )
+    .await;
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_text = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_text.contains("retained_bytes>=4000(lower_bound)"),
+        "out={list_text}"
+    );
+
+    // 3. Review `shard force-end` for 5:5 WITHOUT --gone while all nodes are UP:
+    //    exits 2, says no node is on record for 5:5, prints no live-node warning,
+    //    and offers a `:gone=none` token while proposing nothing.
+    let token = format!("shard-0/{gen_str}/e2:decided:v0:range=5:5:gone=none");
+    let review = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "2",
+            "--expected-state",
+            "decided",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "5:5",
+            "--accept-loss",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(review.status.code(), Some(2));
+    let rev_err = String::from_utf8_lossy(&review.stderr);
+    assert!(
+        rev_err.contains("no node is on record for range 5:5"),
+        "stderr={rev_err}"
+    );
+    assert!(!rev_err.contains("WARNING:"), "stderr={rev_err}");
+    assert!(
+        rev_err.contains(&format!("--confirm-force-end {token}")),
+        "stderr={rev_err}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 4. Confirm and apply without --gone while every node is UP: succeeds and
+    //    records Command::ForceEnd with gone == [] and range == 5:5.
+    let apply = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin_key,
+            "--json",
+            "shard",
+            "force-end",
+            "0",
+            "--generation",
+            &gen_str,
+            "--epoch",
+            "2",
+            "--expected-state",
+            "decided",
+            "--decision-version",
+            "0",
+            "--loss-range",
+            "5:5",
+            "--accept-loss",
+            "--confirm-force-end",
+            &token,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let resp: ShardForceEndResponse =
+        serde_json::from_slice(&apply.stdout).expect("apply response json");
+    assert_eq!(resp.phase, "decided");
+    assert_eq!(resp.decision_version, Some(1));
+    assert!(resp.gone.is_empty());
+
+    let recorded = backend.recorded_admin_commands();
+    assert_eq!(recorded.len(), 1);
+    assert!(matches!(
+        &recorded[0].1,
+        RegistryCommand::ForceEnd {
+            range: Some(r),
+            gone,
+            ..
+        } if *r == range(5, 5) && gone.is_empty()
+    ));
+
+    // 5. After declaring 5:5 lost, `shard info` no longer reports no_holder_on_record.
+    let info_after = run_cli(
+        &["--server", &url, "--key", admin_key, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(info_after.status.code(), Some(0));
+    let info_after_text = String::from_utf8_lossy(&info_after.stdout);
+    assert!(
+        info_after_text.contains("losses=[5:5]"),
+        "out={info_after_text}"
+    );
+    assert!(
+        !info_after_text.contains("no_holder_on_record"),
+        "out={info_after_text}"
+    );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
 async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_replays_idempotently()
  {
     use autobus_core::id::{
@@ -4941,7 +5359,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                         range: range(1, 100),
                     },
                 ],
-                retained_bytes: 10_000,
+                retained_bytes: Some(10_000),
             }),
             stopped: true,
             recovered: None,
@@ -5007,7 +5425,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                         range: range(1, 100),
                     },
                 ],
-                retained_bytes: 10_000,
+                retained_bytes: Some(10_000),
             }),
             stopped: true,
             recovered: None,
@@ -5073,7 +5491,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                         range: range(1, 60),
                     },
                 ],
-                retained_bytes: 6_000,
+                retained_bytes: Some(6_000),
             }),
             stopped: true,
             recovered: None,

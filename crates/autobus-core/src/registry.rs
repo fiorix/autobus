@@ -501,7 +501,13 @@ pub enum Command {
         /// Encoded bytes admitted but not released, reservations included.
         unreleased_bytes: u64,
     },
-    /// Records that original members durably refuse further stores.
+    /// Records that original members durably refuse further stores, and
+    /// what they hold.
+    ///
+    /// An answer counts after the end is fixed as well. The end stays, and
+    /// so do the sources it was fixed from. But a member that has lost
+    /// records since is no longer taken for a holder of them, and whoever
+    /// has to declare them lost sees that nobody has them.
     Fenced {
         /// The superseded epoch.
         key: EpochKey,
@@ -1027,8 +1033,9 @@ pub enum Rejected {
     /// The epoch no longer yields the end and the losses the admin
     /// reviewed. Nothing was declared lost.
     ReviewChanged {
-        /// The end the registry derives now.
-        end: Offset,
+        /// What the registry derives now. Two reviews can have the same
+        /// end and differ in what is missing before it.
+        now: ReviewedEnd,
     },
     /// The token is unknown, expired or used up, it holds another secret
     /// or another expiry than the one the seed checked, or it does not
@@ -1077,7 +1084,7 @@ codec_enum!(Rejected {
     16 => NotPermitted,
     17 => Invalid,
     18 => Exhausted,
-    19 => ReviewChanged { end },
+    19 => ReviewChanged { now },
     20 => TokenRefused,
     21 => ChangePending,
     22 => VotersChanged { voters },
@@ -1473,8 +1480,10 @@ pub struct Decision {
     pub losses: Vec<LossRange>,
     /// The verified sources of the retained range.
     pub sources: Vec<Location>,
-    /// Encoded size of the retained records through the end.
-    pub retained_bytes: u64,
+    /// Encoded size of the retained records through the end, or `None`
+    /// where nobody knows it. A member's report gives the size up to its
+    /// first hole, and there may be no member that has none.
+    pub retained_bytes: Option<u64>,
 }
 
 /// A verified copy of a range of an epoch on one node.
@@ -2156,7 +2165,14 @@ mod tests {
             Rejected::NotPermitted,
             Rejected::Invalid,
             Rejected::Exhausted,
-            Rejected::ReviewChanged { end: offset(30) },
+            Rejected::ReviewChanged {
+                now: ReviewedEnd {
+                    end: offset(30),
+                    losses: vec![LossRange::bounded(
+                        OffsetRange::new(offset(4), offset(5)).expect("a range"),
+                    )],
+                },
+            },
             Rejected::TokenRefused,
             Rejected::ChangePending,
             Rejected::VotersChanged {

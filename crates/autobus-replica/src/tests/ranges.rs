@@ -53,7 +53,7 @@ fn decided() -> EpochView {
             end: offset(3),
             losses: Vec::new(),
             sources: Vec::new(),
-            retained_bytes: 0,
+            retained_bytes: Some(0),
         }),
         ..epoch()
     }

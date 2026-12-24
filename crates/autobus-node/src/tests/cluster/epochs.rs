@@ -3,7 +3,7 @@
 
 use autobus_core::range::LossRange;
 use autobus_core::registry::{
-    CommitReport, DurableReport, EpochView, ExpectedState, Rejected, StopEvidence,
+    CommitReport, DurableReport, EpochView, ExpectedState, Rejected, ReviewedEnd, StopEvidence,
 };
 
 use crate::Answer;
@@ -1220,9 +1220,14 @@ fn a_forced_end_that_was_reviewed_on_other_evidence_changes_nothing() {
     }
     // What was accepted is not what would be lost now.
     let end = Offset::new(1).expect("an offset");
+    let rest = end.next().and_then(LossRange::unknown_tail);
+    let now = ReviewedEnd {
+        end,
+        losses: rest.into_iter().collect(),
+    };
     assert_eq!(
         cluster.admin(2, reviewed),
-        Err(Rejected::ReviewChanged { end })
+        Err(Rejected::ReviewChanged { now })
     );
     let epoch = cluster.shown(2);
     assert_eq!((epoch.phase, &epoch.decision), (Phase::Fenced, &None));
@@ -1334,7 +1339,7 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     // first, and nobody but an operator may say that it is lost.
     let epoch = cluster.shown(2);
     assert_eq!(epoch.phase, Phase::Recovered);
-    assert_eq!(on_disk(&cluster, 2).len(), 4);
+    assert_eq!(on_disk(&cluster, 2).len(), 3);
     cluster.core(2).read(1, orders_from(ReadStart::Oldest, 0));
     cluster.settle();
     let reads = cluster.core(2).take_reads();
@@ -1342,14 +1347,15 @@ fn a_repaired_copy_outside_the_members_outlives_the_loss_of_all_of_theirs() {
     cluster.observe();
     let first = Offset::new(1).expect("an offset");
     let range = OffsetRange::new(first, first).expect("a range");
-    // Each of them once had it on its disk, and has to be given up.
+    // Two of them have said that they lost it. The third was not heard any
+    // more once the second record was found, and has to be given up.
     let epoch = cluster.shown(2);
-    let two = declare_lost(&epoch, range, cluster.boots(&[old, slow]));
-    let missing = vec![NodeId(away)];
+    let two = declare_lost(&epoch, range, cluster.boots(&[old, away]));
+    let missing = vec![NodeId(slow)];
     let refused = Err(Rejected::IncompleteEvidence { missing });
     assert_eq!(cluster.admin(2, two), refused);
-    let all = declare_lost(&epoch, range, cluster.boots(&members));
-    let lost = cluster.admin(2, all);
+    let last = declare_lost(&epoch, range, cluster.boots(&[slow]));
+    let lost = cluster.admin(2, last);
     let Ok(Applied::ForceEnd { version: 1, losses }) = &lost else {
         panic!("{lost:?}");
     };
@@ -1949,6 +1955,45 @@ fn what_one_disk_alone_held_is_lost_only_on_the_word_of_an_operator() {
     let end = epoch.decision.as_ref().map(|d| d.end.get());
     assert_eq!((epoch.phase, end), (Phase::Recovered, Some(2)));
     for node in cluster.nodes().filter(|node| *node != old) {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "gap>1:2"], "at {node}");
+    }
+}
+
+#[test]
+fn a_disk_that_lost_a_record_after_the_end_was_fixed_does_not_have_to_be_given_up() {
+    let (mut cluster, [old, ..]) = ended_on_the_word_of_one();
+    let second = Offset::new(2).expect("an offset");
+    let range = OffsetRange::new(second, second).expect("a range");
+    let ended = cluster.shown(2);
+    assert_eq!(ended.may_hold(range), BTreeSet::from([NodeId(old)]));
+    // The only copy is damaged, and its node comes back without it.
+    cluster.crash(old);
+    cluster.damage(old, 2);
+    cluster.start(old);
+    cluster.full.clear();
+    cluster.seconds(20);
+    // The end stays, and the record says that nobody has it any more.
+    let epoch = cluster.shown(2);
+    assert_eq!(epoch.phase, Phase::Decided);
+    assert_eq!(epoch.decision, ended.decision);
+    assert_eq!(epoch.may_hold(range), BTreeSet::new());
+    // That is said once, however long nobody decides.
+    let answers = |cluster: &Cluster| {
+        let of = |command: &Command| matches!(command, Command::Fenced { .. });
+        cluster.outcomes(of).len()
+    };
+    let said = answers(&cluster);
+    cluster.seconds(600);
+    assert_eq!(answers(&cluster), said);
+    let lost = cluster.admin(2, declare_lost(&epoch, range, Vec::new()));
+    assert!(
+        matches!(lost, Ok(Applied::ForceEnd { version: 1, .. })),
+        "{lost:?}"
+    );
+    cluster.seconds(10);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Recovered);
+    for node in cluster.nodes() {
         let read = cluster.read(node, "orders");
         assert_eq!(read, ["1:1", "gap>1:2"], "at {node}");
     }

@@ -14,6 +14,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::registry::Rejected;
 use serde::{Deserialize, Serialize};
 
+use crate::admin::LossRangeInfo;
 use crate::headers::parse_rfc3339_ceil_ms;
 use crate::proto::EdgeLimits;
 
@@ -89,6 +90,34 @@ pub struct ErrorBody {
     /// Present on read size errors to report the required `max_bytes` limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_bytes: Option<u64>,
+    /// Present on `review_changed` errors to report the current derived end offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    /// Present on `review_changed` errors to report the current derived loss ranges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub losses: Option<Vec<LossRangeInfo>>,
+}
+
+impl ErrorBody {
+    /// Builds a standard error body with optional detail fields unset.
+    pub fn new(
+        code: u16,
+        err_code: u32,
+        description: impl Into<String>,
+        retryable: bool,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            err_code,
+            description: description.into(),
+            retryable,
+            reason: reason.into(),
+            required_bytes: None,
+            end: None,
+            losses: None,
+        }
+    }
 }
 
 /// Nested JetStream error envelope (`{"error": {...}}`).
@@ -113,14 +142,13 @@ impl ErrorEnvelope {
             PublishError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME),
         };
         Self {
-            error: ErrorBody {
+            error: ErrorBody::new(
                 code,
                 err_code,
-                description: err.to_string(),
-                retryable: err.is_retryable(),
-                reason: err.reason().to_owned(),
-                required_bytes: None,
-            },
+                err.to_string(),
+                err.is_retryable(),
+                err.reason(),
+            ),
         }
     }
 
@@ -133,16 +161,15 @@ impl ErrorEnvelope {
             ReadError::Unavailable => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, None),
             ReadError::TooLarge { required } => (413, ERR_CODE_TOO_LARGE, Some(required)),
         };
-        Self {
-            error: ErrorBody {
-                code,
-                err_code,
-                description: err.to_string(),
-                retryable: err.is_retryable(),
-                reason: err.reason().to_owned(),
-                required_bytes,
-            },
-        }
+        let mut error = ErrorBody::new(
+            code,
+            err_code,
+            err.to_string(),
+            err.is_retryable(),
+            err.reason(),
+        );
+        error.required_bytes = required_bytes;
+        Self { error }
     }
 
     /// Builds an envelope from a backend [`AdminError`].
@@ -154,14 +181,7 @@ impl ErrorEnvelope {
             AdminError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME, false, "unknown_outcome"),
         };
         Self {
-            error: ErrorBody {
-                code,
-                err_code,
-                description: err.to_string(),
-                retryable,
-                reason: reason.to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(code, err_code, err.to_string(), retryable, reason),
         }
     }
 
@@ -334,16 +354,35 @@ impl ErrorEnvelope {
                 "exhausted",
                 "identifier or version space exhausted".to_owned(),
             ),
-            Rejected::ReviewChanged { end } => (
-                409,
-                ERR_CODE_CONFLICT,
-                false,
-                "review_changed",
-                format!(
-                    "epoch review changed (current derived end offset {})",
-                    end.get()
-                ),
-            ),
+            Rejected::ReviewChanged { now } => {
+                let loss_infos: Vec<LossRangeInfo> = now
+                    .losses
+                    .iter()
+                    .copied()
+                    .map(LossRangeInfo::from)
+                    .collect();
+                let losses_str = loss_infos
+                    .iter()
+                    .map(|l| match l.last {
+                        Some(last) => format!("{}:{last}", l.first),
+                        None => format!("{}:end", l.first),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut error = ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    format!(
+                        "epoch review changed (current derived end={}, losses=[{losses_str}])",
+                        now.end.get()
+                    ),
+                    false,
+                    "review_changed",
+                );
+                error.end = Some(now.end.get());
+                error.losses = Some(loss_infos);
+                return Self { error };
+            }
             Rejected::ChangePending => (
                 409,
                 ERR_CODE_CONFLICT,
@@ -370,14 +409,7 @@ impl ErrorEnvelope {
             ),
         };
         Self {
-            error: ErrorBody {
-                code,
-                err_code,
-                description,
-                retryable,
-                reason: reason.to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(code, err_code, description, retryable, reason),
         }
     }
 
@@ -385,14 +417,13 @@ impl ErrorEnvelope {
     /// applied at or after its own `expires_ms`.
     pub fn token_expired() -> Self {
         Self {
-            error: ErrorBody {
-                code: 409,
-                err_code: ERR_CODE_CONFLICT,
-                description: "token expiry had already passed when the command applied".to_owned(),
-                retryable: false,
-                reason: "token_expired".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(
+                409,
+                ERR_CODE_CONFLICT,
+                "token expiry had already passed when the command applied",
+                false,
+                "token_expired",
+            ),
         }
     }
 
@@ -400,98 +431,73 @@ impl ErrorEnvelope {
     /// reply subject.
     pub fn permission_denied(description: impl Into<String>) -> Self {
         Self {
-            error: ErrorBody {
-                code: 403,
-                err_code: ERR_CODE_PERMISSION_DENIED,
-                description: description.into(),
-                retryable: false,
-                reason: "permission_denied".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                description,
+                false,
+                "permission_denied",
+            ),
         }
     }
 
     /// Builds a 503 temporary unavailability envelope when ingress is not ready.
     pub fn ingress_not_ready() -> Self {
         Self {
-            error: ErrorBody {
-                code: 503,
-                err_code: ERR_CODE_TEMPORARY_UNAVAILABLE,
-                description: "ingress is not ready".to_owned(),
-                retryable: true,
-                reason: "ingress_not_ready".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                "ingress is not ready",
+                true,
+                "ingress_not_ready",
+            ),
         }
     }
 
     /// Builds a 501 envelope for unimplemented `$AB.API.*` subjects.
     pub fn unsupported(description: impl Into<String>) -> Self {
         Self {
-            error: ErrorBody {
-                code: 501,
-                err_code: ERR_CODE_UNSUPPORTED,
-                description: description.into(),
-                retryable: false,
-                reason: "unsupported".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(501, ERR_CODE_UNSUPPORTED, description, false, "unsupported"),
         }
     }
 
     /// Builds a 400 invalid-request envelope.
     pub fn invalid_request(description: impl Into<String>) -> Self {
         Self {
-            error: ErrorBody {
-                code: 400,
-                err_code: ERR_CODE_INVALID_REQUEST,
-                description: description.into(),
-                retryable: false,
-                reason: "invalid_request".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(
+                400,
+                ERR_CODE_INVALID_REQUEST,
+                description,
+                false,
+                "invalid_request",
+            ),
         }
     }
 
     /// Builds a 404 not-found envelope.
     pub fn not_found(description: impl Into<String>) -> Self {
         Self {
-            error: ErrorBody {
-                code: 404,
-                err_code: ERR_CODE_INVALID_REQUEST,
-                description: description.into(),
-                retryable: false,
-                reason: "not_found".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(
+                404,
+                ERR_CODE_INVALID_REQUEST,
+                description,
+                false,
+                "not_found",
+            ),
         }
     }
 
     /// Builds a 413 payload-too-large envelope reporting the required limit.
     pub fn too_large(description: impl Into<String>, required_bytes: u64) -> Self {
-        Self {
-            error: ErrorBody {
-                code: 413,
-                err_code: ERR_CODE_TOO_LARGE,
-                description: description.into(),
-                retryable: false,
-                reason: "too_large".to_owned(),
-                required_bytes: Some(required_bytes),
-            },
-        }
+        let mut error = ErrorBody::new(413, ERR_CODE_TOO_LARGE, description, false, "too_large");
+        error.required_bytes = Some(required_bytes);
+        Self { error }
     }
 
     /// Builds a 500 internal-error envelope.
     pub fn internal(description: impl Into<String>) -> Self {
         Self {
-            error: ErrorBody {
-                code: 500,
-                err_code: ERR_CODE_INTERNAL,
-                description: description.into(),
-                retryable: false,
-                reason: "internal_error".to_owned(),
-                required_bytes: None,
-            },
+            error: ErrorBody::new(500, ERR_CODE_INTERNAL, description, false, "internal_error"),
         }
     }
 
@@ -779,5 +785,60 @@ mod tests {
         assert_eq!(stop_req.error.code, 409);
         assert!(!stop_req.error.retryable);
         assert_eq!(stop_req.error.reason, "stop_required");
+        assert!(stop_req.error.end.is_none());
+        assert!(stop_req.error.losses.is_none());
+
+        use autobus_core::range::{LossRange, OffsetRange};
+        use autobus_core::registry::ReviewedEnd;
+        let rc_clean = ErrorEnvelope::from_rejected(Rejected::ReviewChanged {
+            now: ReviewedEnd {
+                end: Offset::new(4).expect("4"),
+                losses: Vec::new(),
+            },
+        });
+        assert_eq!(rc_clean.error.code, 409);
+        assert_eq!(rc_clean.error.reason, "review_changed");
+        assert!(!rc_clean.error.retryable);
+        assert_eq!(
+            rc_clean.error.description,
+            "epoch review changed (current derived end=4, losses=[])"
+        );
+        assert_eq!(rc_clean.error.end, Some(4));
+        assert_eq!(rc_clean.error.losses, Some(Vec::new()));
+        let rc_clean_json = serde_json::to_string(&rc_clean).expect("json");
+        assert!(rc_clean_json.contains(r#""end":4,"losses":[]"#));
+
+        let rc_holed = ErrorEnvelope::from_rejected(Rejected::ReviewChanged {
+            now: ReviewedEnd {
+                end: Offset::new(4).expect("4"),
+                losses: vec![
+                    LossRange::bounded(
+                        OffsetRange::new(Offset::new(1).expect("1"), Offset::new(1).expect("1"))
+                            .expect("1:1"),
+                    ),
+                    LossRange::unknown_tail(Offset::new(5).expect("5")).expect("5:end"),
+                ],
+            },
+        });
+        assert_eq!(
+            rc_holed.error.description,
+            "epoch review changed (current derived end=4, losses=[1:1,5:end])"
+        );
+        assert_eq!(rc_holed.error.end, Some(4));
+        assert_eq!(
+            rc_holed.error.losses,
+            Some(vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ])
+        );
+        let rc_holed_json = serde_json::to_string(&rc_holed).expect("json");
+        assert!(rc_holed_json.contains(r#""end":4,"losses":[{"first":1,"last":1},{"first":5}]"#));
     }
 }
