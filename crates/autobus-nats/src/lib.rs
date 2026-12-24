@@ -31,9 +31,10 @@ pub use admin::{
     TokenListRequest, TokenListResponse, VoterChangeInfo, WriteCapInfo, build_cluster_info,
     build_force_end_plan, build_force_end_review, build_key_list, build_node_list,
     build_shard_info, build_shard_list, build_token_list, encode_lower_hex,
-    format_missing_gone_description, node_state_str, parse_canonical_u32, parse_canonical_u64,
-    parse_empty_json_request, parse_lower_hex, parse_optional_json_request, parse_roles,
-    paths_to_strings, permissions_to_strings, phase_str, roles_to_strings, token_hash,
+    format_missing_gone_description, format_unheld_down_nodes_warning, node_state_str,
+    parse_canonical_u32, parse_canonical_u64, parse_empty_json_request, parse_lower_hex,
+    parse_optional_json_request, parse_roles, paths_to_strings, permissions_to_strings, phase_str,
+    roles_to_strings, token_hash,
 };
 pub use batch::{BatchVerifier, BatchVerifyError, VerifiedBatch, VerifiedItem, VerifiedRecord};
 pub use client::{Client, ClientConfig, ClientError, ClientPublish};
