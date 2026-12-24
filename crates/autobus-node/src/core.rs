@@ -24,7 +24,7 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, Command, CommitReport, HaltReason, Outcome, RegistryClient, RegistryEvent,
+    Applied, Command, CommitReport, HaltReason, Outcome, Phase, RegistryClient, RegistryEvent,
     RegistryView, RequestId, ShardView, SubmitError,
 };
 use autobus_core::store::{
@@ -437,6 +437,8 @@ pub struct Core<S, R, C> {
     reads: BTreeMap<ReadId, Read>,
     // Reads that wait to hear what is committed.
     asking: BTreeMap<ReadId, Asking>,
+    // What the store of this process was last told to keep.
+    pinned: Option<(Vec<EpochKey>, Vec<EpochKey>)>,
     // Reads whose cursor may only be too new for this node.
     doubted: BTreeMap<ReadId, Opening>,
     // Numbers this process's questions and page requests for its reads.
@@ -610,6 +612,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             reads: BTreeMap::new(),
             asking: BTreeMap::new(),
             doubted: BTreeMap::new(),
+            pinned: None,
             read_seq: 0,
             acks: Vec::new(),
             finished: Vec::new(),
@@ -2363,12 +2366,38 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // Shows the latest view to every machine, starts a sequencer for each
     // current epoch this boot sequences, and lets go of those that have
     // nothing left to do.
+    // Tells the store which epochs have to be kept until they are
+    // recovered, and which can only grow within the room set aside for
+    // that. It comes before anything acts on the state that says so: the
+    // first record of a new epoch behind an unrecovered one is already
+    // charged.
+    fn tell_pins(&mut self, view: &RegistryView) {
+        let sets = pin_sets(view);
+        if self.pinned.as_ref() == Some(&sets) {
+            return;
+        }
+        let (unresolved, capped) = sets.clone();
+        let told = self.store.submit(
+            StoreOp::SetPins {
+                applied: view.applied,
+                unresolved,
+                capped,
+            },
+            self.now,
+        );
+        // A store that refused is told again with the next state.
+        self.pinned = told.is_ok().then_some(sets);
+    }
+
     fn show_view(&mut self) {
         let now = self.now;
         let view = Arc::clone(&self.view);
         let first_boot = self.first_boot;
         let limits = self.config.limits;
         let stopping = self.status != Status::Running;
+        if self.process.is_some() {
+            self.tell_pins(&view);
+        }
         let Some(process) = &mut self.process else {
             return;
         };
@@ -3292,6 +3321,26 @@ pub(crate) fn speaks_for(sender: Incarnation, reply: &Reply) -> bool {
             Err(_) => same_node(reply.call.to),
         },
     }
+}
+
+// The epochs that are closed and not recovered, and those that come after
+// one of them in their shard and can still be sent a record.
+fn pin_sets(view: &RegistryView) -> (Vec<EpochKey>, Vec<EpochKey>) {
+    let mut unresolved = Vec::new();
+    let mut capped = Vec::new();
+    for shard in &view.shards {
+        let mut behind = false;
+        for epoch in &shard.epochs {
+            if behind && epoch.phase != Phase::Recovered {
+                capped.push(epoch.key);
+            }
+            if !matches!(epoch.phase, Phase::Open | Phase::Recovered) {
+                unresolved.push(epoch.key);
+                behind = true;
+            }
+        }
+    }
+    (unresolved, capped)
 }
 
 // The request for the page of `op` from `holder`, bound to all that the

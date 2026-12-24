@@ -2960,6 +2960,42 @@ fn another_node_makes_the_copies_of_one_that_never_returns() {
 }
 
 #[test]
+fn every_store_knows_what_to_keep_while_an_epoch_is_not_recovered() {
+    let mut cluster = Cluster::strict(4);
+    let old = cluster.sequencer("orders").expect("an epoch");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let current = |cluster: &Cluster| cluster.view().shard(shard).and_then(|shard| shard.current);
+    let first = current(&cluster).expect("an epoch");
+    // The sequencer dies, and nobody gets to check a copy: the epoch has
+    // an end and stays unrecovered.
+    cluster.lost.insert("Verify");
+    cluster.crash(old);
+    for _ in 0..8 {
+        cluster.pass(1_000);
+    }
+    let second = current(&cluster).expect("the next epoch");
+    assert_ne!(first, second);
+    let left: Vec<u64> = (1..=4).filter(|node| *node != old).collect();
+    for node in &left {
+        let told = cluster.core(*node).store_mut().pins.last().cloned();
+        let (unresolved, capped) = told.expect("it was told");
+        assert!(unresolved.contains(&first), "node {node}: {unresolved:?}");
+        assert!(capped.contains(&second), "node {node}: {capped:?}");
+        assert!(!capped.contains(&first), "node {node}: {capped:?}");
+    }
+    // Once it is recovered nothing of it is kept for its sake.
+    cluster.lost.clear();
+    for _ in 0..40 {
+        cluster.pass(1_000);
+    }
+    for node in &left {
+        let told = cluster.core(*node).store_mut().pins.last().cloned();
+        assert_eq!(told, Some((Vec::new(), Vec::new())), "node {node}");
+    }
+}
+
+#[test]
 fn a_node_that_is_behind_catches_up_before_it_turns_a_cursor_away() {
     let mut cluster = Cluster::of(4);
     let old = cluster.sequencer("orders").expect("an epoch");
