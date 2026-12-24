@@ -26,10 +26,10 @@ use std::time::Duration;
 use autobus_core::hash::takeover_rank;
 
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Roles, Slot};
-use autobus_core::range::{OffsetRange, retained};
+use autobus_core::range::{OffsetRange, retained, union, without};
 use autobus_core::registry::{
-    Command, EpochView, FenceReceipt, NodeState, Phase, RegistryView, RepairReceipt, SealAnswer,
-    ShardView, StopEvidence,
+    Command, Decision, EpochView, FenceReceipt, NodeState, Phase, RegistryView, RepairReceipt,
+    SealAnswer, ShardView, StopEvidence,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
@@ -49,6 +49,10 @@ const BEHIND_AGAIN: Duration = Duration::from_millis(50);
 /// How long the coordinator waits for a proposal to show in the registry
 /// before it makes it again.
 const PROPOSE_AGAIN: Duration = Duration::from_secs(1);
+/// How long an epoch is left to be recovered before the copies made for it
+/// go on record by themselves. The end of an ordinary recovery comes
+/// sooner, and carries them.
+const TELL_AFTER: Duration = Duration::from_secs(1);
 /// How long a holder may take to read a stretch back and check it, the
 /// first time it is asked.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,6 +164,13 @@ struct Recovery {
     own_move: Option<u64>,
     stop: Option<StopEvidence>,
     receipts: Vec<RepairReceipt>,
+    // Every receipt for something that is not on record, with the time it
+    // came. `receipts` says who can be counted on now, and forgets a node
+    // that is down. Its copy is there all the same, and somebody has to
+    // know of it before its records are declared lost.
+    untold: Vec<(MonoTime, RepairReceipt)>,
+    // When the oldest of them is told, if it is not yet time.
+    tell_at: Option<MonoTime>,
     // The verification or copy asked of each holder for each stretch.
     verifying: BTreeMap<Held, Asked>,
     // Holders that said they lack a stretch, or hold it damaged. They are
@@ -297,6 +308,9 @@ impl Coordinator {
             recovery
                 .receipts
                 .retain(|receipt| !view.is_banned(receipt.holder));
+            recovery
+                .untold
+                .retain(|(_, receipt)| !view.is_banned(receipt.holder));
             let from_banned = match &recovery.stop {
                 Some(StopEvidence::Stopped { sequencer, .. }) => view.is_banned(*sequencer),
                 Some(StopEvidence::ProcessExited { attested_by }) => view.is_banned(*attested_by),
@@ -553,6 +567,9 @@ impl Coordinator {
                             }
                             return;
                         }
+                        if recovery.untold.iter().all(|(_, known)| *known != receipt) {
+                            recovery.untold.push((now, receipt.clone()));
+                        }
                         recovery.receipts.retain(|known| *known != receipt);
                         recovery.receipts.push(receipt);
                         recovery.lacking.remove(&held);
@@ -771,6 +788,7 @@ impl Coordinator {
                     recovery.stop_behind,
                     recovery.stop_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.proposed.map(|(at, ..)| at + PROPOSE_AGAIN),
+                    recovery.tell_at,
                     verifying,
                     recovery
                         .first_receipt_at
@@ -1544,31 +1562,28 @@ impl Coordinator {
             recovery.stop_asked_at = None;
             recovery.stop_behind = None;
         }
+        let mut commands = Vec::new();
+        let told = |receipts| Command::Repaired {
+            key: epoch.key,
+            receipts,
+        };
+        let mut untold = self.untold(epoch, decision, recovery);
+        let first = recovery.untold.iter().map(|(at, _)| *at + TELL_AFTER).min();
+        recovery.tell_at = first.filter(|at| now < *at);
+        if first.is_some_and(|at| at <= now) {
+            commands.push(told(std::mem::take(&mut untold)));
+        }
         if !news.is_empty() {
-            let command = Command::Fenced {
+            commands.push(Command::Fenced {
                 key: epoch.key,
                 answers: news,
-            };
-            self.propose(now, recovery, vec![command], out);
+            });
+            self.propose(now, recovery, commands, out);
             return;
         }
-        if needs_stop && recovery.stop.is_none() {
-            return;
-        }
-        if !covered {
-            // The stop does not wait for the copies: recording it can
-            // itself shrink what needs copying.
-            if needs_stop && let Some(evidence) = recovery.stop.clone() {
-                let stop = Command::StopSequencer {
-                    key: epoch.key,
-                    sequencer: epoch.sequencer,
-                    evidence,
-                };
-                self.propose(now, recovery, vec![stop], out);
-            }
-            return;
-        }
-        let mut commands = Vec::new();
+        // The stop does not wait for the copies: recording it can itself
+        // shrink what needs copying.
+        let stopped = !needs_stop || recovery.stop.is_some();
         if needs_stop && let Some(evidence) = recovery.stop.clone() {
             commands.push(Command::StopSequencer {
                 key: epoch.key,
@@ -1576,13 +1591,52 @@ impl Coordinator {
                 evidence,
             });
         }
-        commands.push(Command::Recovered {
-            key: epoch.key,
-            decided_at: decision.decided_at,
-            version: decision.version,
-            receipts: recovery.receipts.clone(),
+        if covered && stopped {
+            // Nothing can be told once the epoch is recovered. A copy that
+            // does not count for that goes on record before.
+            untold.retain(|receipt| !recovery.receipts.contains(receipt));
+            if !untold.is_empty() {
+                commands.push(told(untold));
+            }
+            commands.push(Command::Recovered {
+                key: epoch.key,
+                decided_at: decision.decided_at,
+                version: decision.version,
+                receipts: recovery.receipts.clone(),
+            });
+        }
+        if !commands.is_empty() {
+            self.propose(now, recovery, commands, out);
+        }
+    }
+
+    // The receipts for copies that are not on record. Those that are, or
+    // that the registry would not take, are forgotten: a boot that is over
+    // may have left its copy behind, but only the next one can say so.
+    fn untold(
+        &self,
+        epoch: &EpochView,
+        decision: &Decision,
+        recovery: &mut Recovery,
+    ) -> Vec<RepairReceipt> {
+        if recovery.untold.is_empty() {
+            return Vec::new();
+        }
+        let copies = epoch.copies();
+        let kept = retained(Offset::ZERO, decision.end, &decision.losses);
+        recovery.untold.retain(|(_, receipt)| {
+            let holder = receipt.holder;
+            let speaks = self.view.nodes.get(&holder.node).is_some_and(|node| {
+                node.boot == Some(holder.boot_slot)
+                    && !matches!(node.state, NodeState::Blocked | NodeState::Removed)
+            });
+            let known = copies.iter().filter(|copy| copy.node == holder.node);
+            let missing = without(&kept, &union(known.map(|copy| copy.range).collect()));
+            let news = |range: &OffsetRange| missing.iter().any(|part| overlaps(part, range));
+            speaks && receipt.decided_at == decision.decided_at && receipt.ranges.iter().any(news)
         });
-        self.propose(now, recovery, commands, out);
+        let untold = recovery.untold.iter();
+        untold.map(|(_, receipt)| receipt.clone()).collect()
     }
 
     // Proposes unless the same command was proposed on the same evidence a
@@ -1595,11 +1649,12 @@ impl Coordinator {
         commands: Vec<Command>,
         out: &mut Vec<Output>,
     ) {
-        let kind = match &commands[..] {
-            [Command::SealClean { .. }] => "seal-clean",
-            [Command::Decided { .. }] => "decided",
-            [Command::Fenced { .. }] => "fenced",
-            [Command::StopSequencer { .. }] => "stop",
+        let kind = match commands.last() {
+            Some(Command::SealClean { .. }) => "seal-clean",
+            Some(Command::Decided { .. }) => "decided",
+            Some(Command::Fenced { .. }) => "fenced",
+            Some(Command::StopSequencer { .. }) => "stop",
+            Some(Command::Repaired { .. }) => "repaired",
             _ => "recovered",
         };
         let evidence = recovery.evidence();
@@ -1618,9 +1673,11 @@ impl Coordinator {
 // changed since the call that found the damage. No call to the holder
 // counts for those until it is asked anew.
 fn distrust(recovery: &mut Recovery, held: Held) {
-    recovery.receipts.retain(|known| {
+    let stands = |known: &RepairReceipt| {
         known.holder != held.0 || !known.ranges.iter().any(|range| overlaps(range, &held.1))
-    });
+    };
+    recovery.receipts.retain(stands);
+    recovery.untold.retain(|(_, known)| stands(known));
     recovery
         .latest
         .retain(|(holder, stretch), _| *holder != held.0 || !overlaps(stretch, &held.1));
@@ -4951,6 +5008,130 @@ mod tests {
         );
     }
 
+    // `with_others`, with node 3 away and what `edit` makes of the nodes.
+    fn others_with(
+        applied: u64,
+        edit: impl FnOnce(&mut BTreeMap<NodeId, NodeView>),
+    ) -> Arc<RegistryView> {
+        let mut view = (*with_others(applied, false)).clone();
+        edit(Arc::make_mut(&mut view.nodes));
+        Arc::new(view)
+    }
+
+    // Whose copies the last proposal puts on record, and what follows in it.
+    fn told(out: &[Output]) -> Option<(Vec<u64>, Vec<Command>)> {
+        let mut commands = proposals(out).pop()?.into_iter();
+        let Some(Command::Repaired { key: of, receipts }) = commands.next() else {
+            return None;
+        };
+        assert_eq!(of, key(0, 1));
+        let holders = receipts.iter().map(|receipt| receipt.holder.node.0);
+        Some((holders.collect(), commands.collect()))
+    }
+
+    // Node 4 has a copy at 1, made for node 3. Of the members one is
+    // verified, and the other says nothing.
+    fn copied() -> (Coordinator, Vec<RangeCall>) {
+        let mut coordinator = Coordinator::new(me(), with_others(23, false));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), with_others(23, false), &mut out);
+        let calls = verifications(&out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3, 4]);
+        out.clear();
+        coordinator.on_reply(at(1), verified(calls[3], 23), &mut out);
+        coordinator.on_reply(at(2), verified(calls[0], 23), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        (coordinator, calls)
+    }
+
+    #[test]
+    fn a_copy_goes_on_record_when_the_epoch_is_not_recovered_soon() {
+        let (mut coordinator, _) = copied();
+        let mut out = Vec::new();
+        coordinator.on_timeout(at(1_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        assert_eq!(coordinator.next_deadline(), Some(at(1_001)));
+        coordinator.on_timeout(at(1_001), &mut out);
+        // That the member has it is on record already.
+        assert_eq!(told(&out), Some((vec![4], Vec::new())));
+        // It is said again for as long as it does not show, at a pace.
+        out.clear();
+        coordinator.on_timeout(at(1_500), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        assert_eq!(coordinator.next_deadline(), Some(at(2_001)));
+        coordinator.on_timeout(at(2_001), &mut out);
+        assert_eq!(told(&out), Some((vec![4], Vec::new())));
+        out.clear();
+        let mut shown = (*with_others(24, false)).clone();
+        let mut shard = (*shown.shards[0]).clone();
+        let mut old = (*shard.epochs[0]).clone();
+        old.locations = vec![autobus_core::registry::Location {
+            node: NodeId(4),
+            range: OffsetRange::new(offset(1), offset(40)).expect("a range"),
+        }];
+        shard.epochs[0] = Arc::new(old);
+        shown.shards = vec![Arc::new(shard)];
+        coordinator.on_view(at(2_100), Arc::new(shown), &mut out);
+        coordinator.on_timeout(at(9_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_copy_on_a_node_that_went_down_since_goes_on_record_too() {
+        let down = |applied| {
+            others_with(applied, |nodes| {
+                nodes.get_mut(&NodeId(4)).expect("it is there").up = false;
+            })
+        };
+        let (mut coordinator, calls) = copied();
+        let mut out = Vec::new();
+        coordinator.on_view(at(100), down(24), &mut out);
+        assert_eq!(asked_nodes(&out), [5], "another one makes it now");
+        let fifth = verifications(&out)[0];
+        out.clear();
+        coordinator.on_timeout(at(1_001), &mut out);
+        assert_eq!(told(&out), Some((vec![4], Vec::new())));
+
+        // The others can be done before that. The copy counts for nothing
+        // then, and goes on record while it still can.
+        let (mut coordinator, _) = copied();
+        coordinator.on_view(at(100), down(24), &mut Vec::new());
+        coordinator.on_reply(at(101), verified(calls[1], 23), &mut Vec::new());
+        out.clear();
+        coordinator.on_reply(at(102), verified(fifth, 23), &mut out);
+        let (holders, rest) = told(&out).expect("it is told");
+        assert_eq!(holders, [4]);
+        let [Command::Recovered { receipts, .. }] = &rest[..] else {
+            panic!("expected Recovered, got {rest:?}");
+        };
+        let mut holders: Vec<u64> = receipts.iter().map(|r| r.holder.node.0).collect();
+        holders.sort_unstable();
+        assert_eq!(holders, [1, 2, 5]);
+    }
+
+    #[test]
+    fn a_copy_that_the_registry_would_not_take_is_not_told() {
+        // Its node has booted again, or is blocked.
+        let again: fn(&mut NodeView) = |node| node.boot = Some(Slot(30));
+        let blocked: fn(&mut NodeView) = |node| node.state = NodeState::Blocked;
+        for change in [again, blocked] {
+            let (mut coordinator, _) = copied();
+            let view = others_with(24, |nodes| {
+                change(nodes.get_mut(&NodeId(4)).expect("it is there"));
+            });
+            let mut out = Vec::new();
+            coordinator.on_view(at(100), view, &mut out);
+            coordinator.on_timeout(at(1_001), &mut out);
+            assert!(proposals(&out).is_empty(), "{out:?}");
+        }
+        // The node says that the copy is gone.
+        let (mut coordinator, calls) = copied();
+        let mut out = Vec::new();
+        coordinator.on_reply(at(100), lacks(calls[3]), &mut out);
+        coordinator.on_timeout(at(1_001), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+    }
+
     #[test]
     fn a_stretch_that_every_member_lost_is_looked_for_at_the_other_nodes() {
         // All members are up, so nobody makes a copy in their place.
@@ -5081,8 +5262,24 @@ mod tests {
             for output in said {
                 let (call, source) = match output {
                     Output::Propose(commands) => {
-                        // It may not say so before three stores hold it all.
-                        assert!(matches!(&commands[..], [Command::Recovered { .. }]));
+                        // What it tells of copies on the way is true, and it
+                        // may not end before three stores hold it all.
+                        for command in &commands {
+                            let receipts = match command {
+                                Command::Repaired { receipts, .. }
+                                | Command::Recovered { receipts, .. } => receipts,
+                                other => panic!("unexpected {other:?}"),
+                            };
+                            for receipt in receipts {
+                                let on_disk = held[receipt.holder.node.0 as usize - 1];
+                                let said = receipt.ranges.iter().map(bits);
+                                let said = said.fold(0, |all, bits| all | bits);
+                                assert_eq!(on_disk & said, said, "it has less");
+                            }
+                        }
+                        if !matches!(commands.last(), Some(Command::Recovered { .. })) {
+                            continue;
+                        }
                         assert_eq!(held, [0b1111; 3], "recovered too early");
                         return Some(turn / 2);
                     }
