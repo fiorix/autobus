@@ -562,6 +562,59 @@ fn what_a_banned_incarnation_said_before_stays_on_record() {
 }
 
 #[test]
+fn a_banned_incarnation_attests_no_exit_even_if_the_stop_is_on_record() {
+    let Aftermath {
+        mut rig,
+        y,
+        speaker,
+        sequencer,
+        old,
+        ..
+    } = aftermath(|rig, y, _| {
+        let stop = Command::StopSequencer {
+            key: y,
+            sequencer: rig.epoch(y).sequencer,
+            evidence: StopEvidence::Operator {
+                key: ADMIN,
+                reason: REASON.to_owned(),
+            },
+        };
+        rig.run(stop).expect("stopped");
+    });
+    let stopped = rig.epoch(y).evidence.stop.clone();
+    let assigned = rig.epoch(y).sequencer;
+    let exited = |attested_by| Command::StopSequencer {
+        key: y,
+        sequencer: assigned,
+        evidence: StopEvidence::ProcessExited { attested_by },
+    };
+    let banned = old[sequencer as usize - 1];
+    assert_eq!(rig.by(speaker, exited(banned)), Err(Rejected::NotPermitted));
+    // A later boot is heard, and its word stays good when the next one has
+    // taken its place.
+    let later = rig.boot(sequencer);
+    let recorded = Ok(Applied::StopSequencer);
+    assert_eq!(rig.by(speaker, exited(later)), recorded);
+    rig.boot(sequencer);
+    assert_eq!(rig.by(speaker, exited(later)), recorded);
+    assert_eq!(rig.epoch(y).evidence.stop, stopped);
+}
+
+#[test]
+fn a_stop_from_before_an_abandonment_stays_on_record() {
+    let (mut rig, x, _) = twins();
+    let stop = rig.stop(x, 5);
+    rig.run(stop).expect("stopped");
+    let before = rig.epoch(x).evidence.stop.clone();
+    assert!(matches!(before, Some(StopEvidence::Stopped { .. })));
+    let command = abandon(&rig, x);
+    rig.run(command).expect("abandoned");
+    let epoch = rig.epoch(x);
+    assert_eq!(epoch.evidence.stop, before);
+    assert_eq!(epoch.decision.expect("decided").end, Offset::ZERO);
+}
+
+#[test]
 fn an_abandonment_and_a_forced_end_share_their_request_ids() {
     let (mut rig, x, y) = twins();
     let first = abandon(&rig, x);
