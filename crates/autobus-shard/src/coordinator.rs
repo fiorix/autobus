@@ -19,6 +19,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1661,7 +1662,8 @@ fn pieces(whole: &[OffsetRange], cuts: &BTreeSet<u64>) -> Vec<OffsetRange> {
     let mut pieces = Vec::with_capacity(whole.len() + cuts.len());
     for stretch in whole {
         let mut first = stretch.first();
-        for at in cuts.range(first.get() + 1..=stretch.last().get()) {
+        let inside = (Excluded(first.get()), Included(stretch.last().get()));
+        for at in cuts.range(inside) {
             let before = Offset::new(at - 1).and_then(|last| OffsetRange::new(first, last));
             pieces.extend(before);
             first = Offset::new(*at).unwrap_or(first);
@@ -4208,6 +4210,26 @@ mod tests {
             (again.call.range, again.source),
             (first.call.range, first.source)
         );
+    }
+
+    #[test]
+    fn a_stretch_is_cut_only_inside_of_it() {
+        let range = |a, b| OffsetRange::new(offset(a), offset(b)).expect("a range");
+        let cuts = BTreeSet::from([1, 3, 6, 9]);
+        // A loss can leave a record between two others alone.
+        assert_eq!(pieces(&[range(3, 3)], &cuts), [range(3, 3)]);
+        assert_eq!(pieces(&[range(4, 4)], &cuts), [range(4, 4)]);
+        assert_eq!(
+            pieces(&[range(1, 4), range(6, 6), range(8, 9)], &cuts),
+            [
+                range(1, 2),
+                range(3, 4),
+                range(6, 6),
+                range(8, 8),
+                range(9, 9)
+            ]
+        );
+        assert_eq!(pieces(&[range(1, 9)], &BTreeSet::new()), [range(1, 9)]);
     }
 
     #[test]

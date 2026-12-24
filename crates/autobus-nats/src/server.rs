@@ -37,11 +37,12 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
-    AdminBuildError, ForceEndReviewError, KeyListRequest, LossRangeInfo, NodeListRequest,
-    NodePromoteRequest, NodePromoteResponse, OffsetRangeInfo, ShardAbandonEpochRequest,
-    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardListRequest,
-    TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info,
+    AdminBuildError, ForceEndPlanError, ForceEndReviewError, KeyListRequest, LossRangeInfo,
+    NodeListRequest, NodePromoteRequest, NodePromoteResponse, OffsetRangeInfo,
+    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
+    ShardForceEndResponse, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
+    TokenCreateResponse, TokenListRequest, build_cluster_info, build_force_end_plan,
     build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
     build_token_list, format_missing_gone_description, parse_canonical_u32,
     parse_empty_json_request, parse_optional_json_request, phase_str, roles_to_strings,
@@ -1886,6 +1887,96 @@ fn handle_publish_op<B: Backend>(
             }
             return DispatchResult::Continue;
         };
+        let is_plan = serde_json::from_slice::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|v| v.as_object().map(|m| m.contains_key("destroyed_node")))
+            .unwrap_or(false);
+        if is_plan {
+            let plan_req: ShardForceEndPlanRequest = match serde_json::from_slice(&payload) {
+                Ok(req) => req,
+                Err(err) => {
+                    if verbose && !rt.out.send_wire(encode_ok()) {
+                        rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                        return DispatchResult::Fatal;
+                    }
+                    let env = ErrorEnvelope::invalid_request(format!(
+                        "invalid shard force-end plan payload: {err}"
+                    ));
+                    return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+                }
+            };
+            let parsed_plan = match plan_req.parse_and_validate() {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    if verbose && !rt.out.send_wire(encode_ok()) {
+                        rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                        return DispatchResult::Fatal;
+                    }
+                    let env = ErrorEnvelope::invalid_request(msg);
+                    return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+                }
+            };
+            if !try_reserve_inflight(
+                &rt.shared.limits,
+                rt.inflight_msgs,
+                rt.inflight_bytes,
+                op_bytes,
+            ) {
+                return DispatchResult::Backpressured(reconstruct_pub_op(
+                    subject,
+                    Some(reply_subj),
+                    raw_headers,
+                    payload,
+                    is_hpub,
+                ));
+            }
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            let backend = Arc::clone(&rt.shared.backend);
+            let max_payload = rt.shared.backend.server_info().max_payload as usize;
+            rt.inflight.spawn(async move {
+                let body = match backend.registry().await {
+                    Ok(view) => match build_force_end_plan(&view, &parsed_plan, max_payload) {
+                        Ok(resp) => serde_json::to_vec(&resp)
+                            .expect("ShardForceEndPlanResponse serialization cannot fail"),
+                        Err(ForceEndPlanError::NodeIsUp { node }) => ErrorEnvelope {
+                            error: ErrorBody {
+                                code: 409,
+                                err_code: ERR_CODE_CONFLICT,
+                                description: format!(
+                                    "node {} is currently up in the registry view and may still answer; cannot build a destroyed-node plan for a live node",
+                                    node.0
+                                ),
+                                retryable: false,
+                                reason: "node_is_up".to_owned(),
+                                required_bytes: None,
+                            },
+                        }
+                        .to_json_bytes(),
+                        Err(ForceEndPlanError::TooLarge { required_bytes }) => {
+                            ErrorEnvelope::too_large(
+                                "force-end plan entry exceeds max_payload",
+                                required_bytes,
+                            )
+                            .to_json_bytes()
+                        }
+                        Err(ForceEndPlanError::Rejected(rejected)) => {
+                            force_end_rejected_envelope(rejected).to_json_bytes()
+                        }
+                    },
+                    Err(_) => ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                };
+                CompletedOp {
+                    reply: reply_subj,
+                    inflight_bytes: op_bytes,
+                    messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                }
+            });
+            return DispatchResult::Continue;
+        }
+
         let req: ShardForceEndRequest = match serde_json::from_slice(&payload) {
             Ok(req) => req,
             Err(err) => {
