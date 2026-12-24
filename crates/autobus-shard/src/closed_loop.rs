@@ -798,6 +798,7 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
             Command::Suspect { .. } => "Suspect",
             Command::Unsuspect { .. } => "Unsuspect",
             Command::Promote { .. } => "Promote",
+            Command::AbandonEpoch { .. } => "AbandonEpoch",
         })
         .collect()
 }

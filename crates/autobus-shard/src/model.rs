@@ -662,6 +662,7 @@ pub(crate) fn epoch_view(
         stopped: false,
         recovered: None,
         locations: Vec::new(),
+        evidence: Arc::default(),
     }
 }
 
@@ -683,6 +684,7 @@ pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<Regist
             boot: Some(Slot(boot)),
             stopped: false,
             suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
         },
     );
     edited.nodes = Arc::new(nodes);
