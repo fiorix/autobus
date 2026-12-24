@@ -5257,6 +5257,12 @@ mod tests {
                 node: NodeId(1),
                 range: OffsetRange::new(off(1), off(100)).expect("r"),
             }];
+            ep1.durable[1] = off(20);
+            let ev = Arc::make_mut(&mut ep1.evidence);
+            if let Some(tail2) = ev.members[1].tail.as_mut() {
+                tail2.tail = off(20);
+                tail2.committed = off(20);
+            }
         }
         let rec_req = ShardForceEndRequest {
             request_id: None,

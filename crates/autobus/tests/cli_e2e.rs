@@ -4154,8 +4154,8 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             phase: Phase::Decided,
             last_transition_ms: 10_000,
             fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
-            committed_prefix: off(60),
-            durable: vec![off(60), off(60), off(60)],
+            committed_prefix: off(5),
+            durable: vec![off(5), off(60), off(5)],
             decision: Some(Decision {
                 decided_at: Slot(31),
                 version: 1,
@@ -4175,13 +4175,13 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                     MemberEvidence {
                         fence: None,
                         tail: Some(TailReport {
-                            clean: true,
+                            clean: false,
                             floor: Offset::ZERO,
-                            tail: off(60),
+                            tail: off(5),
                             beyond: Vec::new(),
                             unavailable: Vec::new(),
-                            committed: off(60),
-                            retained_bytes: 2_048,
+                            committed: off(5),
+                            retained_bytes: 256,
                         }),
                     },
                     MemberEvidence {
@@ -4199,13 +4199,13 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                     MemberEvidence {
                         fence: None,
                         tail: Some(TailReport {
-                            clean: true,
+                            clean: false,
                             floor: Offset::ZERO,
-                            tail: off(60),
+                            tail: off(5),
                             beyond: Vec::new(),
                             unavailable: Vec::new(),
-                            committed: off(60),
-                            retained_bytes: 2_048,
+                            committed: off(5),
+                            retained_bytes: 256,
                         }),
                     },
                 ],
