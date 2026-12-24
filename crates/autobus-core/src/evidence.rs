@@ -182,23 +182,25 @@ impl EpochView {
     /// told of.
     ///
     /// A member counts with what it holds by its latest report, whatever
-    /// the end was fixed from: it can have lost a record since, or have
-    /// been heard only afterwards. One that never reported its tail may
-    /// still hold what it once proved durable. What was copied since is in
-    /// no report. A copy can reach past the end.
+    /// the end was fixed from: it can have lost a record since, or be heard
+    /// only now. One that never reported may still hold what it once proved
+    /// durable. What was copied since is in no report.
     pub fn copies(&self) -> Vec<Location> {
+        let end = self.decision.as_ref().map(|decision| decision.end);
+        let kept = end.map(|end| OffsetRange::after(Offset::ZERO, end));
         let mut copies = self.locations.clone();
-        for (at, member) in self.replicas.iter().enumerate() {
+        for (member, durable) in self.replicas.iter().zip(&self.durable) {
             let node = member.node;
-            let known = self.evidence_of(node).and_then(|known| known.tail.as_ref());
-            let held = match (known, self.durable.get(at)) {
-                (Some(tail), _) => tail.held(),
-                (None, Some(durable)) => OffsetRange::after(Offset::ZERO, *durable)
-                    .into_iter()
-                    .collect(),
-                (None, None) => Vec::new(),
+            let known = self.evidence_of(node);
+            let held = match known.and_then(|known| known.tail.as_ref()) {
+                Some(tail) => tail.held(),
+                None => Vec::from_iter(OffsetRange::after(Offset::ZERO, *durable)),
             };
-            copies.extend(held.into_iter().map(|range| Location { node, range }));
+            let held = held.into_iter().filter_map(|held| match kept {
+                Some(kept) => intersect(held, kept?),
+                None => Some(held),
+            });
+            copies.extend(held.map(|range| Location { node, range }));
         }
         copies
     }
@@ -715,12 +717,12 @@ mod tests {
         assert_eq!(epoch.may_hold(range(5, 5)), only);
         let both = BTreeSet::from([NodeId(1), NodeId(3)]);
         assert_eq!(epoch.may_hold(range(3, 4)), both);
-        // When it does report, it has more than it proved, and it holds the
-        // record although the end was fixed without it.
-        epoch.locations.clear();
-        let late = answer(3, Some(report(false, 5)));
+        // Heard only now, it is no source. It holds what it says, as far as
+        // the epoch goes.
+        let late = answer(3, Some(report(true, 9)));
         let record = &mut Arc::make_mut(&mut epoch.evidence).members[2];
         *record = record.merged(offset(3), &late).expect("it can be");
-        assert_eq!(epoch.may_hold(range(5, 5)), BTreeSet::from([NodeId(3)]));
+        assert_eq!(epoch.may_hold(range(5, 5)), both);
+        assert_eq!(epoch.copies().last(), Some(&copy(3, 1, 7)));
     }
 }
