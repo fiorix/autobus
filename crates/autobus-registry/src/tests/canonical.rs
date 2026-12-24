@@ -543,8 +543,9 @@ fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 36] = [
+    let edits: [Edit; 37] = [
         |s| s.cluster.shard_count += 1,
+        |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
         |s| s.shards.swap(0, 1),
         |s| s.shards[0].epochs.reverse(),

@@ -279,7 +279,8 @@ pub(crate) fn describes_node(url: &str, zone: Option<&String>, weight: u32) -> b
         && (1..=MAX_WEIGHT).contains(&weight)
 }
 
-fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
+/// Whether a cluster can run with these.
+pub(crate) fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
     let intervals = [
         settings.liveness_interval_ms,
         settings.tick_interval_ms,
@@ -292,8 +293,9 @@ fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) -> bool {
     matches!(settings.replication, 1 | 3)
         && intervals.iter().all(|interval| *interval > 0)
         && settings.store_timeout_ms < settings.node_timeout_ms
-        // One heartbeat that is lost is no silence.
-        && settings.liveness_interval_ms <= settings.node_timeout_ms / 2
+        // After one that is lost the next one still comes in time, with a
+        // whole interval to spare.
+        && settings.liveness_interval_ms <= settings.node_timeout_ms / 3
         && (MIN_DEDUP_WINDOW_MS..=max_dedup_window_ms).contains(&settings.dedup_window_ms)
         && settings.retention_ms > max_dedup_window_ms
 }

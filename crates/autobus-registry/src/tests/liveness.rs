@@ -1,6 +1,6 @@
 //! What a voter reports of the nodes around it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use autobus_core::id::Paths;
@@ -22,7 +22,7 @@ struct Post {
     round: u64,
     /// Which paths of which nodes let nothing through.
     dead: BTreeMap<u64, Paths>,
-    /// Whether a majority answers node 1.
+    /// Whether anybody at all reaches node 1.
     connected: bool,
 }
 
@@ -68,10 +68,6 @@ impl Post {
         self.observe();
         if let Some(round) = self.liveness.next_round(self.now) {
             self.round = round;
-            if self.connected {
-                self.liveness.proved(self.now, self.now);
-            }
-            let next = self.rig.registry.next_slot();
             for node in self
                 .liveness
                 .probed()
@@ -79,12 +75,13 @@ impl Post {
                 .collect::<Vec<_>>()
             {
                 let dead = self.dead.get(&node).copied().unwrap_or(Paths::NONE);
+                let dead = if self.connected { dead } else { BOTH };
                 let health = self.health(node, round);
                 if !dead.contains(Paths::HEARTBEAT) {
-                    self.liveness.heartbeat(self.now, &health, next);
+                    self.liveness.heartbeat(self.now, &health);
                 }
                 if !dead.contains(Paths::PROBE) {
-                    self.liveness.answered(&health, next);
+                    self.liveness.answered(self.now, &health);
                 }
             }
         }
@@ -172,24 +169,43 @@ fn nobody_is_silent_while_this_voter_is_cut_off() {
     let mut post = Post::new(3, 4);
     post.quiet_seconds(10);
     post.connected = false;
-    post.dead = (2..=4).map(|node| (node, BOTH)).collect();
     post.quiet_seconds(60);
-    // It is not their silence that ends, so it starts over.
+    // It is not their silence that ends, so it starts over. One other voter
+    // is enough for that.
     post.connected = true;
+    post.dead = [(3, BOTH), (4, BOTH)].into();
     post.quiet_seconds(5);
-    let all: Vec<_> = (2..=4).zip(1..).collect();
-    let expected = all
-        .iter()
-        .map(|(node, seq)| post.suspect(*node, *seq, BOTH));
-    let expected: Vec<_> = expected.collect();
+    let expected = [post.suspect(3, 1, BOTH), post.suspect(4, 2, BOTH)];
     assert_eq!(post.applied_second(), expected);
+}
+
+#[test]
+fn only_answers_of_a_majority_of_the_voters_show_a_connection() {
+    for (voters, answers, is_enough) in [
+        (3, &[][..], false),
+        (3, &[2], true),
+        (3, &[4, 5, 6], false),
+        (4, &[2], false),
+        (4, &[2, 3], true),
+        (5, &[2], false),
+        (5, &[2, 3], true),
+        (5, &[2, 6], false),
+        (1, &[], true),
+    ] {
+        let mut post = Post::new(voters, 7);
+        post.dead = (2..=7).map(|node| (node, Paths::PROBE)).collect();
+        for node in answers {
+            post.dead.remove(node);
+        }
+        let found = (0..20).any(|_| !post.second().is_empty());
+        assert_eq!(found, is_enough, "{answers:?} of {voters}");
+    }
 }
 
 #[test]
 fn nothing_is_reported_before_a_majority_ever_answered() {
     let mut post = Post::new(3, 4);
     post.connected = false;
-    post.dead.insert(4, BOTH);
     post.quiet_seconds(60);
 }
 
@@ -294,17 +310,16 @@ fn an_answer_counts_for_the_time_when_its_probe_left() {
         if last_boot {
             health.from = last;
         }
-        let next = post.rig.registry.next_slot();
-        post.liveness.answered(&health, next);
+        post.liveness.answered(post.now, &health);
         post.quiet_seconds(silent_at - 5);
         let command = post.suspect(4, 1, Paths::PROBE);
         assert_eq!(post.applied_second(), [command], "{what}");
 
         // By now an answer to an early round comes too late.
-        post.liveness.answered(&post.health(4, 1), next);
+        post.liveness.answered(post.now, &post.health(4, 1));
         post.quiet_seconds(1);
         let round = post.round;
-        post.liveness.answered(&post.health(4, round), next);
+        post.liveness.answered(post.now, &post.health(4, round));
         assert_eq!(post.applied_second(), [post.unsuspect(4, 2)], "{what}");
     }
 }
@@ -315,12 +330,11 @@ fn a_heartbeat_counts_once_and_none_before_it() {
         let mut post = Post::new(3, 4);
         post.dead.insert(4, Paths::HEARTBEAT);
         post.quiet_seconds(3);
-        let next = post.rig.registry.next_slot();
-        post.liveness.heartbeat(post.now, &post.health(4, 7), next);
+        post.liveness.heartbeat(post.now, &post.health(4, 7));
         for _ in 0..4 {
             post.quiet_seconds(1);
             let health = post.health(4, repeated);
-            post.liveness.heartbeat(post.now, &health, next);
+            post.liveness.heartbeat(post.now, &health);
         }
         let command = post.suspect(4, 1, Paths::HEARTBEAT);
         assert_eq!(post.applied_second(), [command]);
@@ -332,37 +346,113 @@ fn a_node_has_caught_up_when_it_says_so_itself() {
     let mut post = Post::new(3, 4);
     post.quiet_seconds(1);
     let applied = post.rig.applied();
-    let caught_up = |post: &Post, through| {
+    let after = |behind| Slot(applied.0 + 1 + behind);
+    let caught_up = |post: &Post, through, next| {
         let node = NodeId(4);
-        post.liveness.has_caught_up(post.now, node, through)
+        post.liveness.has_caught_up(post.now, node, through, next)
     };
-    assert!(caught_up(&post, applied));
-    assert!(!caught_up(&post, Slot(applied.0 + 1)), "it knows less");
-    assert!(!post.liveness.has_caught_up(post.now, NodeId(9), applied));
+    assert!(caught_up(&post, applied, after(0)));
+    assert!(!caught_up(&post, after(0), after(0)), "it knows less");
+    let nobody = NodeId(9);
+    let liveness = &post.liveness;
+    assert!(!liveness.has_caught_up(post.now, nobody, applied, after(0)));
 
-    // Voters of a change begin 64 slots after it.
-    for (behind, near) in [(0, true), (63, true), (64, false), (1_000, false)] {
-        let mut post = Post::new(3, 4);
-        post.observe();
-        post.liveness.proved(post.now, post.now);
-        let next = Slot(applied.0 + 1 + behind);
-        let health = post.health(4, 1);
-        post.liveness.heartbeat(post.now, &health, next);
-        assert_eq!(caught_up(&post, applied), near, "{behind} slots behind");
+    // Voters of a change begin 64 slots after it. What counts is where this
+    // node is now, and not where it was when the other one spoke.
+    for (behind, near) in [(63, true), (64, false), (1_000, false)] {
+        assert_eq!(caught_up(&post, applied, after(behind)), near, "{behind}");
     }
+    // What it said before can arrive later.
+    let mut health = post.health(4, post.round + 1);
+    health.applied = after(9);
+    post.liveness.heartbeat(post.now, &health);
+    health.round += 1;
+    health.applied = applied;
+    post.liveness.heartbeat(post.now, &health);
+    assert!(caught_up(&post, after(9), after(10)));
 
     // One that is silent may be gone.
     post.dead.insert(4, BOTH);
     for _ in 0..4 {
         post.second();
-        assert!(caught_up(&post, applied));
+        assert!(caught_up(&post, applied, after(0)));
     }
     post.second();
-    assert!(!caught_up(&post, applied));
+    assert!(!caught_up(&post, applied, after(0)));
     // One that starts again has to say so again.
     post.dead.clear();
     post.second();
     post.rig.boot(4);
     post.observe();
-    assert!(!caught_up(&post, applied));
+    assert!(!caught_up(&post, applied, after(0)));
+}
+
+/// How long it takes to report node 4 once it is silent, if every round takes
+/// `interval`, silence counts after `timeout`, and every answer is `late`. In
+/// milliseconds.
+fn found_after(interval: u64, timeout: u64, late: u64) -> Option<u64> {
+    const LAST: u64 = 30_000;
+    let mut post = Post::new(3, 4);
+    for registry in [&mut post.rig.registry, &mut post.rig.restored] {
+        registry.edit(|state| {
+            state.cluster.settings.liveness_interval_ms = interval;
+            state.cluster.settings.node_timeout_ms = timeout;
+        });
+    }
+    let start = post.now;
+    let mut asked = VecDeque::new();
+    post.observe();
+    let (me, view) = (post.me(), post.rig.view());
+    for ms in (0..LAST + 4 * timeout).step_by(10) {
+        let now = start + Duration::from_millis(ms);
+        let others = |then| (2..=4).filter(move |node| *node != 4 || then <= LAST);
+        if let Some(round) = post.liveness.next_round(now) {
+            asked.push_back((ms, round));
+            for node in others(ms) {
+                let health = post.health(node, round);
+                post.liveness.heartbeat(now, &health);
+            }
+        }
+        if let Some((then, round)) = asked.pop_front_if(|(then, _)| *then + late <= ms) {
+            for node in others(then) {
+                let health = post.health(node, round);
+                post.liveness.answered(now, &health);
+            }
+        }
+        if let Some(command) = post.liveness.poll(now, me, &view).first() {
+            assert_eq!(*command, post.suspect(4, 1, BOTH));
+            return ms.checked_sub(LAST);
+        }
+    }
+    None
+}
+
+#[test]
+fn answers_that_take_long_hide_no_silence() {
+    for (interval, timeout) in [(1_000, 3_000), (1_000, 5_000), (500, 5_000)] {
+        for late in (0..timeout).step_by(100) {
+            // It is found with the first round that leaves after the whole
+            // silence.
+            let found = found_after(interval, timeout, late).expect("found");
+            let expected = timeout + late..=timeout + late + interval;
+            assert!(expected.contains(&found), "{timeout}, {late}: {found}");
+        }
+    }
+}
+
+#[test]
+fn answers_to_rounds_from_while_it_was_cut_off_blame_nobody() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(10);
+    post.connected = false;
+    post.quiet_seconds(30);
+    // The latest ones are answered in the end, before anything else is heard.
+    for round in post.round - 4..=post.round {
+        let health = post.health(2, round);
+        post.liveness.answered(post.now, &health);
+        let (me, view) = (post.me(), post.rig.view());
+        assert_eq!(post.liveness.poll(post.now, me, &view), []);
+    }
+    post.connected = true;
+    post.quiet_seconds(20);
 }

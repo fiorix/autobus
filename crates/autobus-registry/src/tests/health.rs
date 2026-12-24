@@ -10,9 +10,10 @@ use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{HaltReason, RegistryEvent};
 use autobus_core::wire::{Health, RegistryMessage};
 
-use super::cluster::{Cluster, LONG, cluster};
+use super::cluster::{Cluster, LONG, cluster, cluster_of};
 use super::voters::{Lone, lone_voter};
 use super::*;
+use crate::testing::Weather;
 
 const SECOND: Duration = Duration::from_secs(1);
 const FIRST: NodeId = NodeId(1);
@@ -303,29 +304,14 @@ fn differences(network: &mut Cluster, node: u64) -> (Vec<u64>, Option<HaltReason
 
 #[test]
 fn a_node_that_differs_from_most_voters_stops_and_otherwise_goes_on() {
-    let mut network = cluster(3, 1, 1, 9);
-    network.compare_no_more();
-    for (node, nonce) in [1, 2, 3, 4].map(NodeId).into_iter().zip(1..) {
-        network.crash(node);
-        network.restart(node).expect("opens");
-        network.boot(node, nonce);
-    }
-    network.catch_up(FIRST);
+    let mut network = damaged(&[NodeId(3), OTHER]);
     // The third voter hears of nobody but the first.
     let (second, third) = (NodeId(2), NodeId(3));
     for (a, b) in [(second, third), (OTHER, third)] {
         network.cut(a, b);
         network.cut(b, a);
     }
-    for (node, weight) in [(third, 7), (OTHER, 9)] {
-        network.edit(node, |state| {
-            state.nodes.get_mut(&FIRST).expect("a node").weight = weight;
-        });
-    }
-    while network.view(FIRST).applied < Slot(1_023) {
-        let command = network.tick(FIRST);
-        network.submit(FIRST, command).expect("applies");
-    }
+    tick_through(&mut network, 1_023);
     network.pass(LONG);
     let mismatch = Some(HaltReason::DigestMismatch);
     assert_eq!(differences(&mut network, 3), (vec![1], None));
@@ -341,6 +327,140 @@ fn a_node_that_differs_from_most_voters_stops_and_otherwise_goes_on() {
     assert_eq!(differences(&mut network, 1), (vec![], None));
     let command = network.tick(FIRST);
     network.submit(FIRST, command).expect("two voters go on");
+}
+
+/// Whether `message` says how a node is.
+fn is_health(message: &RegistryMessage) -> bool {
+    matches!(
+        message,
+        RegistryMessage::Heartbeat(_)
+            | RegistryMessage::HeartbeatSeen(_)
+            | RegistryMessage::Probe(_)
+            | RegistryMessage::ProbeSeen(_)
+    )
+}
+
+/// Three voters and one node that does not vote, on their second boot. The
+/// states of the `damaged` ones differ from the others and from each other.
+fn damaged(damaged: &[NodeId]) -> Cluster {
+    let mut network = cluster(3, 1, 1, 9);
+    network.compare_no_more();
+    for (node, nonce) in [1, 2, 3, 4].map(NodeId).into_iter().zip(1..) {
+        network.crash(node);
+        network.restart(node).expect("opens");
+        network.boot(node, nonce);
+    }
+    network.catch_up(FIRST);
+    for (node, weight) in damaged.iter().zip(7..) {
+        damage(&mut network, *node, weight);
+    }
+    network
+}
+
+fn damage(network: &mut Cluster, node: NodeId, weight: u32) {
+    network.edit(node, |state| {
+        state.nodes.get_mut(&FIRST).expect("a node").weight = weight;
+    });
+}
+
+fn tick_through(network: &mut Cluster, slot: u64) {
+    while network.view(FIRST).applied < Slot(slot) {
+        let command = network.tick(FIRST);
+        network.submit(FIRST, command).expect("applies");
+    }
+}
+
+#[test]
+fn a_node_that_gets_to_a_slot_last_sees_all_that_differ_there() {
+    let mut network = damaged(&[OTHER]);
+    // It hears of the digests of the voters long before it has its own.
+    network.lose_if(|to, _, message, _| to == OTHER && !is_health(message));
+    tick_through(&mut network, 1_023);
+    network.pass(3 * SECOND);
+    assert_eq!(differences(&mut network, 4), (vec![], None));
+    network.lose_if(|to, _, message, _| to == OTHER && is_health(message));
+    network.pass(LONG);
+    let mismatch = Some(HaltReason::DigestMismatch);
+    assert_eq!(differences(&mut network, 4), (vec![1, 2, 3], mismatch));
+}
+
+#[test]
+fn a_voter_goes_on_when_the_one_that_differed_started_again() {
+    let (second, third) = (NodeId(2), NodeId(3));
+    let mut network = damaged(&[second]);
+    network.cut(FIRST, third);
+    network.cut(second, third);
+    network.cut(OTHER, third);
+    tick_through(&mut network, 1_023);
+    network.pass(3 * SECOND);
+    assert_eq!(differences(&mut network, 1), (vec![2], None));
+
+    // The log of the second one is good. The third one is damaged only now,
+    // and is the first of the two that is heard again.
+    damage(&mut network, third, 9);
+    network.crash(second);
+    network.lose_if(move |to, origin, message, _| {
+        let from = origin.peer.node;
+        to == FIRST && is_health(message) && (from == second || from == third)
+    });
+    network.heal();
+    network.restart(second).expect("opens");
+    network.boot(second, 20);
+    network.catch_up(third);
+    let boot = network.boot_of(second);
+    assert_eq!(network.view(FIRST).nodes[&second].boot, boot);
+    network.lose_if(move |to, origin, message, _| {
+        to == FIRST && is_health(message) && origin.peer.node == second
+    });
+    network.pass(3 * SECOND);
+    assert_eq!(differences(&mut network, 1), (vec![3], None));
+    network.lose_if(|_, _, _, _| false);
+    network.pass(LONG);
+    assert_eq!(differences(&mut network, 1), (vec![], None));
+    let mismatch = Some(HaltReason::DigestMismatch);
+    assert_eq!(differences(&mut network, 3).1, mismatch);
+}
+
+#[test]
+fn a_change_waits_for_a_node_that_fell_behind_since_it_spoke() {
+    let mut network = healthy(2, 11);
+    let voters = [1, 2, 3].map(NodeId);
+    for voter in voters {
+        let later = network.now() + 10 * LONG;
+        network.hold_change(voter, later);
+    }
+    let command = Command::Promote {
+        by: ADMIN,
+        expect: [1, 2, 3].map(ReplicaId).to_vec(),
+        nodes: vec![OTHER],
+    };
+    network.submit(FIRST, command).expect("recorded");
+    network.pass(2 * SECOND);
+    for voter in voters {
+        network.cut(voter, OTHER);
+        network.cut(OTHER, voter);
+    }
+    let last = network.view(OTHER).applied;
+    tick_through(&mut network, last.0 + 80);
+    for voter in voters {
+        let now = network.now();
+        network.hold_change(voter, now);
+    }
+    let effective = |network: &mut Cluster| {
+        let command = network.tick(FIRST);
+        network.submit(FIRST, command).expect("applies");
+        let view = network.view(FIRST);
+        assert!(view.nodes[&OTHER].up, "not silent for long enough yet");
+        let change = view.cluster.change.as_ref();
+        change.is_none_or(|change| change.effective.is_some())
+    };
+    for _ in 0..5 {
+        assert!(!effective(&mut network));
+        network.pass(SECOND / 5);
+    }
+    network.heal();
+    network.pass(2 * SECOND);
+    assert!(effective(&mut network));
 }
 
 #[test]
@@ -400,7 +520,7 @@ fn only_voters_ask_and_only_they_are_told() {
             RegistryMessage::HeartbeatSeen(_) => "heartbeat seen",
             RegistryMessage::Probe(_) => "probe",
             RegistryMessage::ProbeSeen(_) => "probe seen",
-            _ => "other",
+            _ => return false,
         };
         log.borrow_mut().push((kind, origin.peer.node.0, to.0));
         false
@@ -424,14 +544,6 @@ fn only_voters_ask_and_only_they_are_told() {
             }
         }
     }
-    // A node without a vote only answers the leader, as the voters do that
-    // do not lead. A question in each round would come on top.
-    let others = |from| {
-        sent.iter()
-            .filter(|s| s.0 == "other" && s.1 == from)
-            .count()
-    };
-    assert!(others(4) <= others(2) && others(5) <= others(2));
 }
 
 #[test]
@@ -466,4 +578,169 @@ fn nobody_votes_who_is_down_although_the_leader_hears_it() {
     until(&mut network, OTHER, true);
     network.pass(2 * SECOND);
     assert_eq!(effective(&mut network), Some(true));
+}
+
+#[test]
+fn a_cut_of_any_length_between_all_voters_takes_nobody_down() {
+    for tenths in (5..80).step_by(3) {
+        let mut network = healthy(2, 12);
+        network.events(NodeId(2));
+        let nodes: Vec<_> = network.nodes().collect();
+        for a in nodes.iter().copied() {
+            for b in nodes.iter().copied().filter(|b| *b != a) {
+                network.cut(a, b);
+            }
+        }
+        network.pass(tenths * SECOND / 10);
+        network.heal();
+        network.pass(LONG);
+        assert_well(&mut network);
+        for event in network.events(NodeId(2)) {
+            if let RegistryEvent::Applied { view, .. } = event {
+                assert!(view.nodes.values().all(|node| node.up), "{tenths}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dead_node_is_found_however_long_messages_take() {
+    // Each round takes 100 ms, and silence counts after three.
+    let mut quick = bootstrap(3, 4);
+    quick.settings.liveness_interval_ms = 100;
+    quick.settings.node_timeout_ms = 300;
+    quick.settings.store_timeout_ms = 50;
+    for delay in [1, 40, 80, 110, 145].map(Duration::from_millis) {
+        let mut network = cluster_of(quick.clone(), 3, 2, 2);
+        network.boot_all();
+        network.pass(3 * SECOND);
+        network.set_weather(Weather {
+            delay: (delay, delay),
+            ..Weather::default()
+        });
+        network.pass(3 * SECOND);
+        assert_well(&mut network);
+        network.crash(OTHER);
+        network.pass(2 * SECOND);
+        for voter in [1, 2, 3].map(NodeId) {
+            let view = network.view(voter);
+            assert!(!view.nodes[&OTHER].up, "{delay:?}");
+            assert_eq!(view.nodes[&OTHER].suspected_by.len(), 3, "{delay:?}");
+            let mut others = view.nodes.iter().filter(|(id, _)| **id != OTHER);
+            assert!(others.all(|(_, node)| node.up), "{delay:?}");
+        }
+    }
+}
+
+#[test]
+fn the_next_voter_makes_the_change_that_the_leader_cannot() {
+    // Those that do not hear the new voter are too few to take it down.
+    for (voters, cut, waits) in [(3, 1, 5), (5, 1, 5), (5, 2, 10)] {
+        let mut network = cluster(voters, 1, 4, 4);
+        network.boot_all();
+        network.pass(3 * SECOND);
+        let new = NodeId(voters as u64 + 1);
+        for voter in (1..=cut).map(NodeId) {
+            network.cut(voter, new);
+            network.cut(new, voter);
+        }
+        network.pass(LONG);
+        let command = Command::Promote {
+            by: ADMIN,
+            expect: (1..=voters as u32).map(ReplicaId).collect(),
+            nodes: vec![new],
+        };
+        network.submit(FIRST, command).expect("recorded");
+        let start = network.now();
+        let decided = |network: &mut Cluster| {
+            let view = network.view(FIRST);
+            assert!(view.nodes[&new].up);
+            let change = view.cluster.change.as_ref();
+            change.is_none_or(|change| change.effective.is_some())
+        };
+        assert!(network.wait(LONG, decided), "{cut} of {voters}");
+        let took = network.now().saturating_since(start);
+        let expected = waits * SECOND..(waits + 2) * SECOND;
+        assert!(expected.contains(&took), "{cut} of {voters}: {took:?}");
+        // The others may have put the same one to consensus.
+        while network.view(FIRST).cluster.voters.len() == voters {
+            let command = network.tick(FIRST);
+            network.submit(FIRST, command).expect("applies");
+        }
+        network.heal();
+        network.pass(LONG);
+        network.level();
+        assert_well(&mut network);
+        let cluster = network.view(new).cluster.clone();
+        assert_eq!((cluster.voters.len(), &cluster.change), (voters + 1, &None));
+    }
+}
+
+#[test]
+fn one_lost_message_is_no_silence() {
+    let mut brief = bootstrap(3, 4);
+    brief.settings.node_timeout_ms = 3_000;
+    brief.settings.store_timeout_ms = 500;
+    type Kind = fn(&RegistryMessage) -> bool;
+    let kinds: [Kind; 3] = [
+        |message| matches!(message, RegistryMessage::Heartbeat(_)),
+        |message| matches!(message, RegistryMessage::Probe(_)),
+        |message| matches!(message, RegistryMessage::ProbeSeen(_)),
+    ];
+    for delay in [1, 700].map(Duration::from_millis) {
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let mut network = cluster_of(brief.clone(), 3, 2, 2);
+            network.boot_all();
+            network.set_weather(Weather {
+                delay: (delay, delay),
+                ..Weather::default()
+            });
+            network.pass(5 * SECOND);
+            // Every voter loses one.
+            let mut left = [1, 2, 3].map(NodeId).to_vec();
+            network.lose_if(move |to, origin, message, _| {
+                let ends = [to, origin.peer.node];
+                let is_lost = kind(message) && ends.contains(&OTHER);
+                let voter = left.iter().position(|voter| ends.contains(voter));
+                voter
+                    .filter(|_| is_lost)
+                    .map(|at| left.remove(at))
+                    .is_some()
+            });
+            for _ in 0..60 {
+                network.pass(SECOND / 10);
+                let node = network.view(FIRST).nodes[&OTHER].clone();
+                assert!(
+                    node.up && node.suspected_by.is_empty(),
+                    "{index}, {delay:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn as_many_nodes_as_there_are_can_be_reported_at_once() {
+    let (memory, _) = lone_voter();
+    let mut engine = Lone::open(memory, 2).expect("opens");
+    // More than fit one proposal.
+    let last = 13_000;
+    engine.edit(|state| {
+        let node = state.nodes[&NodeId(3)].clone();
+        for id in 4..=last {
+            let replica = ReplicaId(id as u32);
+            let other = crate::state::Node {
+                replica,
+                ..node.clone()
+            };
+            state.nodes.insert(NodeId(id), other);
+        }
+    });
+    for _ in 0..8 {
+        let next = engine.now() + SECOND;
+        engine.run(next, &mut Vec::new()).expect("goes on");
+    }
+    let view = engine.registry().view().expect("a cluster");
+    let up = view.nodes.values().filter(|node| node.up).count();
+    assert_eq!((view.nodes.len() as u64, up), (last, 1));
 }

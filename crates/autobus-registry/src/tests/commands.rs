@@ -82,7 +82,7 @@ fn bootstrap_refuses_values_outside_their_bounds() {
         |b| b.settings.tick_interval_ms = 0,
         |b| b.settings.max_tick_delta_ms = 0,
         |b| b.settings.store_timeout_ms = b.settings.node_timeout_ms,
-        |b| b.settings.liveness_interval_ms = b.settings.node_timeout_ms / 2 + 1,
+        |b| b.settings.liveness_interval_ms = b.settings.node_timeout_ms / 3 + 1,
         |b| b.settings.dedup_window_ms = 3,
         |b| b.settings.dedup_window_ms = b.max_dedup_window_ms + 1,
         |b| b.settings.retention_ms = b.max_dedup_window_ms,

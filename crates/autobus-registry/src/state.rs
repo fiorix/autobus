@@ -14,6 +14,7 @@ use autobus_core::id::{
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
 
+use crate::apply::settings_are_valid;
 use crate::record::Record;
 use crate::reports::Report;
 use crate::voters::Change;
@@ -569,6 +570,11 @@ impl State {
             "shard count",
         )?;
         ensure(self.cluster.version > 0, "cluster version")?;
+        let cluster = &self.cluster;
+        ensure(
+            settings_are_valid(&cluster.settings, cluster.max_dedup_window_ms),
+            "settings",
+        )?;
         let known: BTreeSet<_> = self.nodes.values().map(|node| node.replica).collect();
         let are_nodes = |voters: &[ReplicaId]| {
             let distinct: BTreeSet<_> = voters.iter().copied().collect();
