@@ -1960,6 +1960,113 @@ fn what_one_disk_alone_held_is_lost_only_on_the_word_of_an_operator() {
     }
 }
 
+// A cluster in which another node has just made a copy of the second
+// record for a member that is away. A second member does not verify, so
+// the epoch stays open. Returns the members and the node with the copy.
+fn copied_for_one_that_is_away() -> (Cluster, [u64; 3], u64) {
+    let mut cluster = Cluster::strict(6);
+    let members = cluster.copies("orders");
+    // The one that is away has no vote, so that the registry goes on when
+    // the node with the copy goes down as well.
+    let [old, slow, away] = members;
+    for id in ["one", "two"] {
+        cluster
+            .publish(old, "orders", Some(id))
+            .expect("acknowledged");
+        cluster.pass(1_000);
+    }
+    cluster.lost.extend(["Verify", "Repair"]);
+    for node in members {
+        cluster.crash(node);
+    }
+    for node in members {
+        cluster.start(node);
+    }
+    cluster.seconds(5);
+    cluster.crash(away);
+    cluster.core(slow).store_mut().hold = true;
+    cluster.lost.clear();
+    for _ in 0..100 {
+        cluster.pass(100);
+        let copied = |node: &u64| !members.contains(node) && cluster.on_disk(*node, 2).is_some();
+        if let Some(spare) = cluster.nodes().find(copied) {
+            return (cluster, members, spare);
+        }
+    }
+    panic!("nobody made a copy");
+}
+
+#[test]
+fn a_repaired_copy_on_a_node_that_is_down_is_not_declared_lost_unnamed() {
+    // The node goes down once the copy is on record, or before that.
+    for goes_first in [false, true] {
+        let (mut cluster, members, spare) = copied_for_one_that_is_away();
+        assert!(cluster.epochs("orders")[0].locations.is_empty());
+        if goes_first {
+            cluster.crash(spare);
+        }
+        cluster.seconds(2);
+        let epoch = &cluster.epochs("orders")[0];
+        assert_eq!(epoch.phase, Phase::Decided);
+        let listed: Vec<u64> = epoch.locations.iter().map(|copy| copy.node.0).collect();
+        assert_eq!(listed, [spare], "{goes_first}");
+
+        // The members lose the record, and all but the node with the copy
+        // come back.
+        for node in cluster.nodes() {
+            if cluster.running(node) {
+                cluster.crash(node);
+            }
+        }
+        for node in members {
+            cluster.damage(node, 2);
+        }
+        for node in cluster.nodes().filter(|node| *node != spare) {
+            cluster.start(node);
+        }
+        cluster.seconds(30);
+        let asked = cluster
+            .nodes()
+            .find(|node| *node != spare)
+            .expect("a node that is up");
+        let epoch = cluster.shown(asked);
+        assert_eq!(epoch.phase, Phase::Decided);
+        let second = Offset::new(2).expect("an offset");
+        let range = OffsetRange::new(second, second).expect("a range");
+        let lost = cluster.admin(asked, declare_lost(&epoch, range, Vec::new()));
+        let missing = vec![NodeId(spare)];
+        assert_eq!(lost, Err(Rejected::IncompleteEvidence { missing }));
+
+        // It comes back with the only copy, and nothing is lost.
+        cluster.start(spare);
+        cluster.seconds(20);
+        let epoch = &cluster.epochs("orders")[0];
+        assert_eq!(epoch.phase, Phase::Recovered);
+        for node in cluster.nodes() {
+            let read = cluster.read(node, "orders");
+            assert!(read.starts_with(&["1:1".into(), "1:2".into()]), "{read:?}");
+        }
+    }
+}
+
+#[test]
+fn a_repaired_copy_goes_on_record_after_its_node_has_left() {
+    let (mut cluster, _, spare) = copied_for_one_that_is_away();
+    // It leaves in good order, so everybody knows at once that it is down.
+    cluster.core(spare).stop();
+    cluster.pass(100);
+    assert!(!cluster.view().nodes[&NodeId(spare)].up);
+    assert!(cluster.epochs("orders")[0].locations.is_empty());
+    cluster.crash(spare);
+    cluster.seconds(2);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(epoch.phase, Phase::Decided);
+    // Another node makes a copy in its place, and both are listed.
+    let listed: Vec<u64> = epoch.locations.iter().map(|copy| copy.node.0).collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.contains(&spare), "{listed:?}");
+}
+
 #[test]
 fn a_disk_that_lost_a_record_after_the_end_was_fixed_does_not_have_to_be_given_up() {
     let (mut cluster, [old, ..]) = ended_on_the_word_of_one();
