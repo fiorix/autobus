@@ -8,8 +8,22 @@
 //! A voter that is cut off hears nobody either, so its clock says nothing
 //! about the others. What does are the rounds that a majority of the voters
 //! answered: a path is silent if nothing came over it for so many of those
-//! that they span the timeout. Rounds that nobody answered, or that never
-//! left because the process stood still, count for nothing.
+//! that they span the timeout. Rounds that nobody answered count for
+//! nothing. If so many in a row went unanswered that they span the timeout
+//! themselves, this voter was cut off, and what the others missed before
+//! that counts no more either.
+//!
+//! All times in here are of a clock that stops when a round is due and goes
+//! on once it leaves. A process that stands still hears nobody and lets no
+//! answer come too late.
+//!
+//! # What a node that runs can do without being reported
+//!
+//! Say that the timeout spans `n` intervals, rounded up. Then an answer may
+//! come later than the node's answers usually do by `n - 1` intervals, and
+//! by one less for each answer that was lost right before it. Beyond that
+//! the node is reported although it runs, until it is heard again. The same
+//! holds for its heartbeats.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -41,6 +55,8 @@ pub(crate) struct Liveness {
     /// Numbers what this process sent. A round goes to all nodes at once.
     round: u64,
     round_from: MonoTime,
+    /// For how long the clock of this has stopped so far.
+    stopped: Duration,
     /// The rounds that can still be answered.
     sent: VecDeque<Round>,
     /// The effective voters.
@@ -148,10 +164,16 @@ impl Liveness {
             return;
         }
         self.observed = Some((me, view.applied));
+        let had_company = self.has_company;
         let settings = &view.cluster.settings;
         self.interval = Duration::from_millis(settings.liveness_interval_ms);
         self.timeout = Duration::from_millis(settings.node_timeout_ms);
         self.has_company = me.is_some() && view.nodes.len() > 1;
+        if !had_company {
+            // Nothing was due until now.
+            self.round_from = self.round_from.max(self.unbound_clock(now));
+        }
+        let now = self.clock(now);
         let mut known = std::mem::take(&mut self.watched);
         let all = view.nodes.keys().copied();
         self.voters = all.filter(|id| votes(view, *id)).collect();
@@ -171,14 +193,29 @@ impl Liveness {
     /// When it has something to do although nothing arrives. Silence is
     /// found with the next round.
     pub fn deadline(&self) -> Option<MonoTime> {
-        self.has_company.then_some(self.round_from)
+        let due = self.round_from + self.stopped;
+        self.has_company.then_some(due)
+    }
+
+    /// What the clock of this shows at `now`.
+    fn clock(&self, now: MonoTime) -> MonoTime {
+        let at = self.unbound_clock(now);
+        if self.has_company {
+            at.min(self.round_from)
+        } else {
+            at
+        }
+    }
+
+    fn unbound_clock(&self, now: MonoTime) -> MonoTime {
+        MonoTime::ZERO + now.saturating_since(MonoTime::ZERO + self.stopped)
     }
 
     /// Begins the next round of heartbeats and probes, if one is due.
     pub fn next_round(&mut self, now: MonoTime) -> Option<u64> {
-        if self.deadline().is_none_or(|at| at > now) {
-            return None;
-        }
+        let late = now.saturating_since(self.deadline().filter(|at| *at <= now)?);
+        let now = self.round_from;
+        self.stopped += late;
         self.round += 1;
         self.round_from = now + self.interval;
         self.sent.retain(|round| round.left + self.timeout > now);
@@ -202,6 +239,7 @@ impl Liveness {
 
     /// Takes the heartbeat of another node.
     pub fn heartbeat(&mut self, now: MonoTime, health: &Health) {
+        let now = self.clock(now);
         if let Some(watched) = self.speaker(health.from)
             && watched
                 .heartbeat
@@ -215,6 +253,7 @@ impl Liveness {
     /// Takes the answer to a probe. It counts for the time when the probe
     /// left, so one that took too long shows nothing.
     pub fn answered(&mut self, now: MonoTime, health: &Health) {
+        let now = self.clock(now);
         let (timeout, voters) = (self.timeout, self.voters.len());
         let mut sent = self.sent.iter();
         let is_open = |round: &Round| round.number == health.round && round.left + timeout > now;
@@ -246,13 +285,33 @@ impl Liveness {
 
     /// When `node` was last known to run, if it was heard at all.
     pub fn last_heard(&self, node: NodeId) -> Option<MonoTime> {
-        self.watched.get(&node)?.last_heard()
+        Some(self.watched.get(&node)?.last_heard()? + self.stopped)
     }
 
     /// How many rounds in a row span the timeout.
     fn enough(&self) -> usize {
         let interval = self.interval.as_nanos().max(1);
         usize::try_from(self.timeout.as_nanos().div_ceil(interval)).unwrap_or(usize::MAX)
+    }
+
+    /// Since when a path has to have been silent to count as failed, if all
+    /// but the first `due` proofs are left out. `None` while there are too
+    /// few of them since this voter was last cut off.
+    fn horizon(&self, due: usize) -> Option<MonoTime> {
+        let enough = self.enough();
+        let first = due.checked_sub(enough.saturating_add(1))?;
+        let most = u32::try_from(enough).unwrap_or(u32::MAX);
+        // An answer in time comes before that many later rounds have left,
+        // so quick answers that overtake slow ones make no such gap.
+        let most = self.interval.saturating_mul(most);
+        let mut last = self.proofs[first].left;
+        for proof in self.proofs.range(first..due) {
+            if last + most < proof.left {
+                return None;
+            }
+            last = proof.left;
+        }
+        Some(self.proofs[first].left)
     }
 
     /// Notes that a majority answered the round that `left` at a time.
@@ -278,21 +337,22 @@ impl Liveness {
     /// answers everything at once. Each node is judged once for each round,
     /// so a voter that is cut off reports nobody.
     pub fn poll(&mut self, now: MonoTime, me: Incarnation, view: &RegistryView) -> Vec<Command> {
-        let enough = self.enough();
+        let now = self.clock(now);
         let all = self.proofs.iter().map(|proof| proof.took);
         let patience = all.max().unwrap_or_default();
         let mut commands = Vec::new();
-        for (id, watched) in &mut self.watched {
+        let mut others = std::mem::take(&mut self.watched);
+        for (id, watched) in &mut others {
             let own = watched.took.front().map(|(_, took)| *took);
             let patience = patience.max(own.unwrap_or_default());
             let is_due = |proof: &Proof| proof.left + patience <= now;
             let due = self.proofs.partition_point(is_due);
-            let left = |before: usize| Some(self.proofs[due.checked_sub(before)?].left);
-            if left(1) <= watched.judged {
+            let latest = due.checked_sub(1).map(|at| self.proofs[at].left);
+            if latest <= watched.judged {
                 continue;
             }
-            watched.judged = left(1);
-            let failed = match watched.judge(left(enough.saturating_add(1))) {
+            watched.judged = latest;
+            let failed = match watched.judge(self.horizon(due)) {
                 (Paths::NONE, TESTED) => Paths::NONE,
                 (Paths::NONE, _) => continue,
                 (failed, _) => failed,
@@ -325,6 +385,7 @@ impl Liveness {
                 }
             });
         }
+        self.watched = others;
         commands
     }
 
@@ -332,6 +393,7 @@ impl Liveness {
     /// and to be no further behind `next`, the slot that this node applies
     /// next, than new voters may be when they are decided.
     pub fn has_caught_up(&self, now: MonoTime, node: NodeId, through: Slot, next: Slot) -> bool {
+        let now = self.clock(now);
         self.watched.get(&node).is_some_and(|watched| {
             let last = watched.last_heard();
             let is_near = next.0 <= watched.applied.0.saturating_add(LEAD_TIME);

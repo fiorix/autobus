@@ -730,6 +730,40 @@ fn one_lost_answer_on_a_slow_path_takes_nobody_down() {
 }
 
 #[test]
+fn voters_that_stood_still_take_nobody_down() {
+    for voters in [1, 3] {
+        for (timeout, late) in [(3_000, 2_500), (3_500, 3_250), (5_000, 4_500)] {
+            for start in [100, 600] {
+                let mut brief = bootstrap(3, 4);
+                brief.settings.node_timeout_ms = timeout;
+                brief.settings.store_timeout_ms = 500;
+                let mut network = cluster_of(brief, voters, 5 - voters, 2);
+                let late = Duration::from_millis(late);
+                network.delay_by(move |_, origin, message, _| {
+                    let is_answer = matches!(message, RegistryMessage::ProbeSeen(_));
+                    (is_answer && origin.peer.node == OTHER).then_some(late)
+                });
+                network.boot_all();
+                network.pass(15 * SECOND + Duration::from_millis(start));
+                assert_well(&mut network);
+                // Everything still arrives, and waits.
+                let until = network.now() + 60 * SECOND;
+                for voter in (1..=voters as u64).map(NodeId) {
+                    network.stand_still(voter, until);
+                }
+                network.pass(60 * SECOND);
+                for _ in 0..100 {
+                    network.pass(SECOND / 10);
+                    let node = network.view(FIRST).nodes[&OTHER].clone();
+                    let is_well = node.up && node.suspected_by.is_empty();
+                    assert!(is_well, "{voters} voters, {timeout}, {late:?}, {start}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_next_voter_makes_the_change_that_the_leader_cannot() {
     // Those that do not hear the new voters are too few to take them down.
     for (voters, cut, waits) in [(3, 1, 5), (5, 1, 5), (5, 2, 10)] {

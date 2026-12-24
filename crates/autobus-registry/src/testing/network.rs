@@ -102,6 +102,9 @@ struct Host {
     process: Option<Process>,
     /// The last slot that its host has seen.
     shown: Option<Slot>,
+    /// Until when it stands still.
+    #[cfg(test)]
+    still: MonoTime,
 }
 
 impl Host {
@@ -205,6 +208,8 @@ impl Network {
                 disk,
                 process: None,
                 shown: None,
+                #[cfg(test)]
+                still: MonoTime::ZERO,
             };
             network.nodes.insert(*id, host);
             network
@@ -361,6 +366,8 @@ impl Network {
             disk,
             process: None,
             shown: None,
+            #[cfg(test)]
+            still: MonoTime::ZERO,
         };
         self.nodes.insert(node, host);
         self.restart(node)
@@ -565,6 +572,14 @@ impl Network {
 
 impl Host {
     fn deadline(&self) -> Option<MonoTime> {
+        let due = self.due();
+        #[cfg(test)]
+        let due = due.map(|at| at.max(self.still));
+        due
+    }
+
+    /// When it takes a turn, if it runs.
+    fn due(&self) -> Option<MonoTime> {
         let process = self.process.as_ref().filter(|process| !process.halted)?;
         if process.waiting || process.asked != process.handle.asked() {
             return Some(MonoTime::ZERO);
@@ -616,6 +631,12 @@ impl Network {
     pub(crate) fn drives(&self, node: NodeId) -> bool {
         let process = self.nodes[&node].process.as_ref().expect("running");
         process.worker.drives()
+    }
+
+    /// Has the process of `node` stand still until `until`. What is sent to
+    /// it arrives and waits.
+    pub(crate) fn stand_still(&mut self, node: NodeId, until: MonoTime) {
+        self.nodes.get_mut(&node).expect("a node").still = until;
     }
 
     /// Has `node` put no change of the voters to consensus before `until`.
