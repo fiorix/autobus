@@ -14,6 +14,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::registry::Rejected;
 use serde::{Deserialize, Serialize};
 
+use crate::admin::LossRangeInfo;
 use crate::headers::parse_rfc3339_ceil_ms;
 use crate::proto::EdgeLimits;
 
@@ -89,6 +90,12 @@ pub struct ErrorBody {
     /// Present on read size errors to report the required `max_bytes` limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_bytes: Option<u64>,
+    /// Present on `review_changed` errors to report the current derived end offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    /// Present on `review_changed` errors to report the current derived loss ranges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub losses: Option<Vec<LossRangeInfo>>,
 }
 
 /// Nested JetStream error envelope (`{"error": {...}}`).
@@ -120,6 +127,8 @@ impl ErrorEnvelope {
                 retryable: err.is_retryable(),
                 reason: err.reason().to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -141,6 +150,8 @@ impl ErrorEnvelope {
                 retryable: err.is_retryable(),
                 reason: err.reason().to_owned(),
                 required_bytes,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -161,6 +172,8 @@ impl ErrorEnvelope {
                 retryable,
                 reason: reason.to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -334,16 +347,41 @@ impl ErrorEnvelope {
                 "exhausted",
                 "identifier or version space exhausted".to_owned(),
             ),
-            Rejected::ReviewChanged { end } => (
-                409,
-                ERR_CODE_CONFLICT,
-                false,
-                "review_changed",
-                format!(
-                    "epoch review changed (current derived end offset {})",
-                    end.get()
-                ),
-            ),
+            Rejected::ReviewChanged { now } => {
+                let loss_infos: Vec<LossRangeInfo> = now
+                    .losses
+                    .iter()
+                    .copied()
+                    .map(LossRangeInfo::from)
+                    .collect();
+                let losses_str = if loss_infos.is_empty() {
+                    "none".to_owned()
+                } else {
+                    loss_infos
+                        .iter()
+                        .map(|l| match l.last {
+                            Some(last) => format!("{}:{last}", l.first),
+                            None => format!("{}:end", l.first),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                return Self {
+                    error: ErrorBody {
+                        code: 409,
+                        err_code: ERR_CODE_CONFLICT,
+                        description: format!(
+                            "epoch review changed (current derived end={}, losses=[{losses_str}])",
+                            now.end.get()
+                        ),
+                        retryable: false,
+                        reason: "review_changed".to_owned(),
+                        required_bytes: None,
+                        end: Some(now.end.get()),
+                        losses: Some(loss_infos),
+                    },
+                };
+            }
             Rejected::ChangePending => (
                 409,
                 ERR_CODE_CONFLICT,
@@ -377,6 +415,8 @@ impl ErrorEnvelope {
                 retryable,
                 reason: reason.to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -392,6 +432,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "token_expired".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -407,6 +449,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "permission_denied".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -421,6 +465,8 @@ impl ErrorEnvelope {
                 retryable: true,
                 reason: "ingress_not_ready".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -435,6 +481,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "unsupported".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -449,6 +497,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "invalid_request".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -463,6 +513,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "not_found".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -477,6 +529,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "too_large".to_owned(),
                 required_bytes: Some(required_bytes),
+                end: None,
+                losses: None,
             },
         }
     }
@@ -491,6 +545,8 @@ impl ErrorEnvelope {
                 retryable: false,
                 reason: "internal_error".to_owned(),
                 required_bytes: None,
+                end: None,
+                losses: None,
             },
         }
     }
@@ -779,5 +835,60 @@ mod tests {
         assert_eq!(stop_req.error.code, 409);
         assert!(!stop_req.error.retryable);
         assert_eq!(stop_req.error.reason, "stop_required");
+        assert!(stop_req.error.end.is_none());
+        assert!(stop_req.error.losses.is_none());
+
+        use autobus_core::range::{LossRange, OffsetRange};
+        use autobus_core::registry::ReviewedEnd;
+        let rc_clean = ErrorEnvelope::from_rejected(Rejected::ReviewChanged {
+            now: ReviewedEnd {
+                end: Offset::new(4).expect("4"),
+                losses: Vec::new(),
+            },
+        });
+        assert_eq!(rc_clean.error.code, 409);
+        assert_eq!(rc_clean.error.reason, "review_changed");
+        assert!(!rc_clean.error.retryable);
+        assert_eq!(
+            rc_clean.error.description,
+            "epoch review changed (current derived end=4, losses=[none])"
+        );
+        assert_eq!(rc_clean.error.end, Some(4));
+        assert_eq!(rc_clean.error.losses, Some(Vec::new()));
+        let rc_clean_json = serde_json::to_string(&rc_clean).expect("json");
+        assert!(rc_clean_json.contains(r#""end":4,"losses":[]"#));
+
+        let rc_holed = ErrorEnvelope::from_rejected(Rejected::ReviewChanged {
+            now: ReviewedEnd {
+                end: Offset::new(4).expect("4"),
+                losses: vec![
+                    LossRange::bounded(
+                        OffsetRange::new(Offset::new(1).expect("1"), Offset::new(1).expect("1"))
+                            .expect("1:1"),
+                    ),
+                    LossRange::unknown_tail(Offset::new(5).expect("5")).expect("5:end"),
+                ],
+            },
+        });
+        assert_eq!(
+            rc_holed.error.description,
+            "epoch review changed (current derived end=4, losses=[1:1,5:end])"
+        );
+        assert_eq!(rc_holed.error.end, Some(4));
+        assert_eq!(
+            rc_holed.error.losses,
+            Some(vec![
+                LossRangeInfo {
+                    first: 1,
+                    last: Some(1),
+                },
+                LossRangeInfo {
+                    first: 5,
+                    last: None,
+                },
+            ])
+        );
+        let rc_holed_json = serde_json::to_string(&rc_holed).expect("json");
+        assert!(rc_holed_json.contains(r#""end":4,"losses":[{"first":1,"last":1},{"first":5}]"#));
     }
 }

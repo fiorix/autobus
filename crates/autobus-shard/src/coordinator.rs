@@ -5033,6 +5033,28 @@ mod tests {
         assert_eq!(asked, BTreeSet::from([2, 3]));
     }
 
+    #[test]
+    fn a_clean_member_that_reaches_past_the_end_is_told_of_only_once() {
+        // The second has more than the end, which is the first one's. What
+        // it has past there was never committed.
+        let mut long = answer(2, true, 44);
+        long.tail.as_mut().expect("a tail").committed = offset(38);
+        let view = handoff(3, Phase::Decided, 23, |epoch| {
+            on_record(vec![answer(1, true, 40), long.clone()])(epoch);
+            decided(40, Vec::new(), 38)(epoch);
+            epoch.durable = vec![offset(40), offset(40), offset(23)];
+        });
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        for call in verifications(&out) {
+            coordinator.on_reply(at(1), lacks(call), &mut out);
+        }
+        out.clear();
+        coordinator.on_reply(at(2), Reply::Sealed(long), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+    }
+
     // Runs a coordinator for an epoch that ends at 40 with 37 to 40 in
     // doubt, against three stores that each hold what `held` says of those
     // four, by bit. Returns after how many seconds the epoch was

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use crate::id::{NodeId, Offset};
 use crate::range::{LossRange, OffsetRange, intersect, union, without};
 use crate::registry::{
-    EpochView, MemberEvidence, Phase, Rejected, ReviewedEnd, SealAnswer, TailReport,
+    EpochView, Location, MemberEvidence, Phase, Rejected, ReviewedEnd, SealAnswer, TailReport,
 };
 
 /// The end that the tails of the members that count give an epoch.
@@ -131,8 +131,10 @@ impl EpochView {
             }
         }
         // What a report verified is proven for good, also where it adds
-        // nothing to the tail on record.
+        // nothing to the tail on record. Past a fixed end it means nothing.
         let proven = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
+        let end = self.decision.as_ref().map(|decision| decision.end);
+        let proven = end.map_or(proven, |end| proven.min(end));
         Ok(merged != known || proven > durable)
     }
 
@@ -175,41 +177,44 @@ impl EpochView {
         end_of(&tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
-    /// The nodes that may still hold a record of `range`, for an epoch
-    /// whose end is fixed. All of them have to be named as gone before the
-    /// range can be declared lost.
+    /// The copies that are on record of an epoch whose end is fixed. Any
+    /// of them can be gone by now, and there can be others that nobody
+    /// told of.
     ///
-    /// The end was fixed from what its sources held then. One that has
-    /// said since that it lacks the range is none any more.
+    /// The end was fixed from what its sources held then. What one has
+    /// said since that it lacks is left out. A member that never reported
+    /// its tail may still hold what it once proved durable.
+    pub fn copies(&self) -> Vec<Location> {
+        let report = |node| self.evidence_of(node).and_then(|known| known.tail.as_ref());
+        let mut copies = self.locations.clone();
+        for source in self.decision.iter().flat_map(|decision| &decision.sources) {
+            let Some(tail) = report(source.node) else {
+                copies.push(*source);
+                continue;
+            };
+            let held = tail.held().into_iter();
+            let left = held.filter_map(|held| intersect(held, source.range));
+            copies.extend(left.map(|range| Location { range, ..*source }));
+        }
+        for (member, durable) in self.replicas.iter().zip(&self.durable) {
+            let proven = OffsetRange::after(Offset::ZERO, *durable);
+            if let (None, Some(range)) = (report(member.node), proven) {
+                let node = member.node;
+                copies.push(Location { node, range });
+            }
+        }
+        copies
+    }
+
+    /// The nodes that may still hold a record of `range`, by the
+    /// [`copies`](Self::copies) on record. All of them have to be named as
+    /// gone before the range can be declared lost.
     pub fn may_hold(&self, range: OffsetRange) -> BTreeSet<NodeId> {
-        let sources = self.decision.iter().flat_map(|decision| &decision.sources);
-        let still = sources.filter(|copy| {
-            let known = self.evidence_of(copy.node);
-            let tail = known.and_then(|known| known.tail.as_ref());
-            tail.is_none_or(|tail| {
-                let mut held = tail.held().into_iter();
-                held.any(|held| intersect(held, range).is_some())
-            })
-        });
-        let listed = still
-            .chain(&self.locations)
+        let copies = self.copies().into_iter();
+        copies
             .filter(|copy| intersect(copy.range, range).is_some())
-            .map(|copy| copy.node);
-        // A member that never reported its tail may still hold what it
-        // once proved durable.
-        let silent = self
-            .replicas
-            .iter()
-            .enumerate()
-            .filter(|(at, member)| {
-                let reported = self
-                    .evidence_of(member.node)
-                    .is_some_and(|known| known.tail.is_some());
-                let durable = self.durable.get(*at).copied().unwrap_or(Offset::ZERO);
-                !reported && durable >= range.first()
-            })
-            .map(|(_, member)| member.node);
-        listed.chain(silent).collect()
+            .map(|copy| copy.node)
+            .collect()
     }
 }
 
@@ -308,7 +313,7 @@ mod tests {
 
     use super::*;
     use crate::id::{Epoch, EpochKey, GenerationId, Incarnation, ShardId, Slot};
-    use crate::registry::{Decision, EpochEvidence, FenceReceipt, Location};
+    use crate::registry::{Decision, EpochEvidence, FenceReceipt};
 
     fn offset(value: u64) -> Offset {
         Offset::new(value).expect("offset")
@@ -643,6 +648,33 @@ mod tests {
     }
 
     #[test]
+    fn what_a_member_has_past_the_end_is_no_news() {
+        // The end is the lower of two clean tails, and nobody is recorded
+        // to have proved more than that.
+        let long = answer(1, Some(report(true, 7)));
+        let mut epoch = fenced(&[long.clone(), answer(2, Some(report(true, 5)))]);
+        epoch.phase = Phase::Decided;
+        epoch.decision = Some(Decision {
+            version: 0,
+            decided_at: Slot(30),
+            end: offset(5),
+            losses: Vec::new(),
+            sources: Vec::new(),
+            retained_bytes: Some(500),
+        });
+        epoch.durable = vec![offset(5), offset(5), Offset::ZERO];
+        assert_eq!(epoch.would_learn(&long), Ok(false));
+        // That it has less is.
+        let shorter = answer(1, Some(report(false, 4)));
+        assert_eq!(epoch.would_learn(&shorter), Ok(true));
+        // A commit past the end still contradicts the clean tail there.
+        let mut told = report(false, 7);
+        told.committed = offset(7);
+        let refused = Err(Rejected::Contradiction { node: NodeId(2) });
+        assert_eq!(epoch.would_learn(&answer(3, Some(told))), refused);
+    }
+
+    #[test]
     fn a_source_that_has_lost_a_record_since_does_not_hold_it() {
         // The end was fixed from the clean tail of node 1. Then it lost the
         // fifth record, and said so when it was asked again.
@@ -673,5 +705,22 @@ mod tests {
         for held in [range(1, 4), range(4, 5), range(6, 6)] {
             assert_eq!(epoch.may_hold(held), only, "{held}");
         }
+        // It counts for what it is listed with and still has. A copy that
+        // was made since is no part of its report, and a member that never
+        // reported has what it proved.
+        let copy = |node, first, last| Location {
+            node: NodeId(node),
+            range: range(first, last),
+        };
+        let decision = epoch.decision.as_mut().expect("decided");
+        decision.sources = vec![copy(1, 2, 6)];
+        epoch.locations = vec![copy(1, 5, 5)];
+        epoch.durable[2] = offset(3);
+        let known = [copy(1, 5, 5), copy(1, 2, 4), copy(1, 6, 6), copy(3, 1, 3)];
+        assert_eq!(epoch.copies(), known);
+        assert_eq!(epoch.may_hold(range(5, 5)), only);
+        assert_eq!(epoch.may_hold(range(7, 7)), BTreeSet::new());
+        let both = BTreeSet::from([NodeId(1), NodeId(3)]);
+        assert_eq!(epoch.may_hold(range(3, 4)), both);
     }
 }
