@@ -1375,32 +1375,27 @@ pub async fn run(
     };
     let status = core.status();
     // The store and the registry close before the locks are released.
-    // The registry is ended first, and what it found while the node was
-    // stopping is the last thing the node tells.
-    let close = move || {
+    // What the node still has to tell is handed over on the way, each
+    // time before something is waited for: what it holds already, then
+    // what the registry found while the node was stopping, once the
+    // registry has ended. Neither waits for the store.
+    let close = move |say: &dyn Fn(Vec<Alert>)| {
         let mut core = core;
-        let alerts = core.last_alerts();
+        say(core.take_alerts());
+        say(core.last_alerts());
         drop(core);
         drop(lock);
-        alerts
     };
-    let alerts = if status == Status::Stopped {
-        close()
-    } else {
-        match closed_within(TEARDOWN_WAIT, close).await {
-            Some(alerts) => alerts,
-            // The locks stay with the teardown that is still running.
-            // They go when it ends or when the process does, never
-            // before the store is through.
-            None => {
-                return Err(Error::new(format!(
-                    "the node ended as {status:?} and its store did not close"
-                )));
-            }
-        }
-    };
-    for alert in alerts {
-        notify(Notice::StateDiffers(alert));
+    // A node that stopped has closed its store, and is waited for. One
+    // that failed is given so long, and no longer.
+    let wait = (status != Status::Stopped).then_some(TEARDOWN_WAIT);
+    if !torn_down(wait, close, &notify).await {
+        // The locks stay with the teardown that is still running. They
+        // go when it ends or when the process does, never before the
+        // store is through.
+        return Err(Error::new(format!(
+            "the node ended as {status:?} and its store did not close"
+        )));
     }
     match (status, edge_failure) {
         (Status::Stopped, None) => Ok(()),
@@ -1414,21 +1409,43 @@ pub async fn run(
     }
 }
 
-// Runs `close` on a thread of its own and waits for it at most `wait`.
-// Closing a store joins its workers, and a device that stopped answering
-// can keep one for ever. A node that already failed does not hang on
-// that as well. A close that is still running keeps whatever it owns.
-// What the close returns is given back, or `None` when it did not end in
-// time.
-async fn closed_within<T: Send + 'static>(
-    wait: Duration,
-    close: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
+// Runs `close` on a thread of its own and waits for it at most `wait`, or
+// for as long as it takes when no wait is given. Returns whether it
+// ended. Closing a store joins its workers, and a device that stopped
+// answering can keep one for ever. A node that already failed does not
+// hang on that as well. A close that is still running keeps whatever it
+// owns.
+//
+// What the close has to tell on the way it hands to the function it is
+// given, and that is told at once: a close that never ends keeps none of
+// it back.
+async fn torn_down(
+    wait: Option<Duration>,
+    close: impl FnOnce(&dyn Fn(Vec<Alert>)) + Send + 'static,
+    notify: &impl Fn(Notice),
+) -> bool {
+    let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<Vec<Alert>>();
     let (done, finished) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = done.send(close());
+        close(&|alerts| {
+            let _ = say.send(alerts);
+        });
+        let _ = done.send(());
     });
-    tokio::time::timeout(wait, finished).await.ok()?.ok()
+    let ending = async {
+        // The channel ends when the close has returned, or when its
+        // thread died.
+        while let Some(alerts) = said.recv().await {
+            for alert in alerts {
+                notify(Notice::StateDiffers(alert));
+            }
+        }
+        finished.await.is_ok()
+    };
+    match wait {
+        Some(wait) => tokio::time::timeout(wait, ending).await.unwrap_or(false),
+        None => ending.await,
+    }
 }
 
 // Which clients were let go. Clients are admitted under a gain of
@@ -1749,7 +1766,37 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_that_ends_is_waited_for() {
-        assert_eq!(closed_within(TEARDOWN_WAIT, || 7).await, Some(7));
+        assert!(torn_down(Some(TEARDOWN_WAIT), |_| {}, &|_| {}).await);
+        assert!(torn_down(None, |_| {}, &|_| {}).await);
+    }
+
+    #[tokio::test]
+    async fn what_a_close_has_to_tell_is_told_though_it_never_ends() {
+        let digest = |sha256| autobus_core::wire::Digest {
+            generation: autobus_core::id::GenerationId([1; 16]),
+            through: autobus_core::id::Slot(7),
+            schema: 1,
+            sha256,
+        };
+        let alert = Alert::DigestDiffers {
+            node: NodeId(2),
+            own: digest([1; 32]),
+            theirs: digest([2; 32]),
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let batch = vec![alert];
+        // The registry has ended and handed over what it found. The
+        // store does not close.
+        let stuck = move |say: &dyn Fn(Vec<Alert>)| {
+            say(batch);
+            let _ = held.recv();
+        };
+        let told = std::cell::RefCell::new(Vec::new());
+        let wait = Some(Duration::from_millis(200));
+        let ended = torn_down(wait, stuck, &|notice| told.borrow_mut().push(notice)).await;
+        assert!(!ended);
+        assert_eq!(told.into_inner(), [Notice::StateDiffers(alert)]);
+        drop(release);
     }
 
     // Time is virtual here, so the wait runs out without a real second
@@ -1758,10 +1805,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_close_that_never_ends_is_waited_for_only_so_long() {
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let stuck = move || {
+        let stuck = move |_: &dyn Fn(Vec<Alert>)| {
             let _ = held.recv();
         };
-        assert_eq!(closed_within(TEARDOWN_WAIT, stuck).await, None);
+        assert!(!torn_down(Some(TEARDOWN_WAIT), stuck, &|_| {}).await);
         drop(release);
     }
 
