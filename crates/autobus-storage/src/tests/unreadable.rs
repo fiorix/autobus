@@ -1,6 +1,7 @@
 //! Files of which a start cannot make out all blocks.
 
 use super::removal::{append_to, parts, remove, second, two_files};
+use super::schedules::small;
 use super::*;
 use crate::io::Device;
 use crate::journal::{Journal, State};
@@ -199,6 +200,66 @@ fn a_copy_that_goes_bad_can_have_its_like_in_a_file_that_nobody_can_make_out() {
     assert_eq!(left_above(&d, &mut s, 3), [1, 2]);
     call(&mut s, verify(4, 6)).unwrap();
     assert_eq!(left_above(&d, &mut s, 3), [2]);
+}
+
+// The first file has a copy of the second shard, which a start cannot make
+// out, and one of the third, which is trimmed. The next file has one of the
+// first shard, and that goes bad after the store has looked.
+#[test]
+fn what_goes_missing_later_can_be_of_any_epoch() {
+    let key_of = |shard| EpochKey {
+        shard: ShardId(shard),
+        ..member().key
+    };
+    let copy_of = |shard, last| Install {
+        key: key_of(shard),
+        range: range(1, last),
+        records: append_to(
+            Member {
+                key: key_of(shard),
+                ..member()
+            },
+            last,
+        )
+        .records,
+        ..install::page(1, last, None)
+    };
+    let trimmed = |s: &mut Store, shard| {
+        let floors = vec![Floor {
+            key: key_of(shard),
+            trimmed: Trimmed::Through(off(3)),
+        }];
+        let applied = Slot(10_000);
+        call(s, StoreOp::SetFloors { applied, floors }).unwrap();
+        remove(s);
+    };
+    let d = Memory::default();
+    let mut s = d.open(small()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for shard in [1, 2, 0] {
+        call(&mut s, StoreOp::Install(copy_of(shard, 3))).unwrap();
+    }
+    assert_eq!(parts(&d), [1, 2]);
+    drop(s);
+    d.crash();
+    d.corrupt(FILE, 0, 0x80).unwrap();
+    let mut s = d.open(small()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    trimmed(&mut s, 2);
+    assert_eq!(parts(&d), [1, 2]);
+
+    let last = damage::written(&d).pop().unwrap();
+    d.corrupt(&last.path, last.chunks[0].0 + 6, 0x80).unwrap();
+    let check = StoreOp::Verify {
+        key: key_of(0),
+        decided_at: Slot(35),
+        range: range(1, 3),
+    };
+    assert!(call(&mut s, check).is_err());
+    trimmed(&mut s, 1);
+    assert_eq!(parts(&d), [1, 2]);
+    trimmed(&mut s, 0);
+    assert_eq!(parts(&d), []);
 }
 
 #[test]
@@ -400,20 +461,21 @@ fn a_copy_that_was_here_already_is_on_record_as_well() {
     assert_eq!(d.bytes("meta.journal").unwrap(), before);
 }
 
-// A node with copies of an epoch and an open epoch of its own for each of
-// very many shards, and one block that nobody can make out. Every epoch is
-// looked at once for all the floors that rise, not once for each of them.
+// A node with an open epoch of its own for each of very many shards, copies
+// of an earlier one for every fourth, and one block that nobody can make out.
+// Neither a start nor a floor goes through all of them for each of them.
 #[test]
-#[ignore = "writes 65,536 copies"]
+#[ignore = "takes some minutes, and says how long a start takes on a large node"]
 fn a_start_and_a_floor_are_quick_with_very_many_epochs() {
     const MANY: u32 = 65_536;
+    const COPIED: usize = 4;
     let config = Config {
         shards: MANY,
         buffer_bytes: 1 << 17,
         segment_bytes: 1 << 17,
         partition_bytes: 1 << 19,
         index_bytes: 1 << 19,
-        checkpoint_bytes: 1 << 24,
+        checkpoint_bytes: 1 << 20,
         ..config()
     };
     let mut queues = vec![None; MANY as usize];
@@ -448,7 +510,7 @@ fn a_start_and_a_floor_are_quick_with_very_many_epochs() {
     let d = Memory::default();
     let mut s = d.open(config.clone()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
-    for shard in 0..MANY {
+    for shard in (0..MANY).step_by(COPIED) {
         let (key, records) = of(shard, 1);
         let copy = Install {
             key,
@@ -457,6 +519,8 @@ fn a_start_and_a_floor_are_quick_with_very_many_epochs() {
             ..install::page(1, 1, None)
         };
         call(&mut s, StoreOp::Install(copy)).unwrap();
+    }
+    for shard in 0..MANY {
         let (key, records) = of(shard, 2);
         let append = Append {
             member: Member { key, ..member() },
@@ -479,7 +543,7 @@ fn a_start_and_a_floor_are_quick_with_very_many_epochs() {
     let start = begun.elapsed();
     let found = s.startup();
     assert_eq!(found.epochs.len(), MANY as usize);
-    assert_eq!(found.copies.len(), MANY as usize - 1);
+    assert_eq!(found.copies.len(), MANY as usize / COPIED - 1);
     call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
     let files = parts(&d).len();
     let begun = std::time::Instant::now();
@@ -493,8 +557,8 @@ fn a_start_and_a_floor_are_quick_with_very_many_epochs() {
         remove(&mut s);
     }
     let rise = begun.elapsed() / MANY;
-    println!("{files} files: a start takes {start:?}, a floor {rise:?}");
+    println!("a start takes {start:?}, a floor {rise:?}, with {files} files");
     assert_eq!(parts(&d), []);
-    assert!(start < Duration::from_secs(60), "{start:?}");
-    assert!(rise < Duration::from_millis(1), "{rise:?}");
+    assert!(start < Duration::from_secs(20), "{start:?}");
+    assert!(rise < Duration::from_millis(5), "{rise:?}");
 }

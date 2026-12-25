@@ -276,8 +276,8 @@ impl Rig {
         let gone = |of: &Kept| of.lost.range(of.floor.saturating_add(1)..).next().copied();
         let again = self.pick(|of| of.member.is_none() && gone(of).is_some());
         let new = self.current();
-        let known = self.kept.iter().filter(|(_, of)| of.member.is_none());
-        let known = known.last().filter(|(_, of)| of.floor != WHOLE);
+        let mut known = self.kept.iter().filter(|(_, of)| of.member.is_none());
+        let known = known.next_back().filter(|(_, of)| of.floor != WHOLE);
         let (key, first, last) = match (again, known) {
             (Some(key), _) => {
                 let first = gone(&self.kept[&key]).unwrap();
@@ -321,7 +321,8 @@ impl Rig {
             let newest = *self.kept.keys().rfind(|key| shard(key)).unwrap() == key;
             let held = of.held.last().copied().unwrap_or(0);
             let given = of.given.max(held);
-            let done = !newest || key.generation != self.boot.generation;
+            // The shard can have gone on without this node.
+            let done = !newest || key.generation != self.boot.generation || self.dice.roll(4) == 0;
             let (through, trimmed) = if done && self.dice.roll(3) != 0 {
                 (WHOLE, Trimmed::Whole)
             } else {

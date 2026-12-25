@@ -103,6 +103,70 @@ fn a_file_that_cannot_be_removed_is_tried_again() {
     }
 }
 
+// The store looks whether anything in the open file is needed, and goes on
+// writing to it after that.
+#[test]
+fn a_full_store_looks_again_at_what_came_into_a_file_since() {
+    let d = Memory::default();
+    let mut s = d.open(small()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let of = |shard| Member {
+        key: EpochKey {
+            shard: ShardId(shard),
+            ..member().key
+        },
+        ..member()
+    };
+    let mut seconds = 0;
+    let mut wait = |s: &mut Store, full| {
+        d.set_full(full);
+        for _ in 0..3 {
+            seconds += 1;
+            s.advance(MonoTime::from_millis(seconds * 1_000), 0);
+            remove(s);
+        }
+    };
+    for shard in [1, 0] {
+        wait(&mut s, false);
+        let append = StoreOp::Append(append_to(of(shard), 1));
+        call(&mut s, append).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        // It looks after the first one. The file closes with the second.
+        wait(&mut s, shard == 1);
+    }
+    s.advance(MonoTime::from_millis(3_700_000), 0);
+    remove(&mut s);
+    for (shard, left) in [(1, vec![1]), (0, vec![])] {
+        let floors = vec![Floor {
+            key: of(shard).key,
+            trimmed: Trimmed::Through(off(1)),
+        }];
+        let applied = Slot(10_000);
+        call(&mut s, StoreOp::SetFloors { applied, floors }).unwrap();
+        remove(&mut s);
+        assert_eq!(parts(&d), left);
+    }
+}
+
+// Nothing else is trimmed that could take it along.
+#[test]
+fn a_full_store_tries_again_what_would_not_go() {
+    for full in [true, false] {
+        let (d, mut s) = two_files();
+        d.inject(Fault::Remove(0));
+        raise(&mut s, 6);
+        remove(&mut s);
+        assert_eq!(parts(&d), [1, 2]);
+        d.set_full(full);
+        for seconds in 1..4 {
+            s.advance(MonoTime::from_millis(seconds * 1_000), 0);
+            remove(&mut s);
+        }
+        let left: &[u64] = if full { &[2] } else { &[1, 2] };
+        assert_eq!(parts(&d), left);
+    }
+}
+
 #[test]
 fn a_start_reads_nothing_of_a_file_that_it_cannot_remove() {
     let steps = |removes| {
@@ -231,14 +295,20 @@ fn the_file_that_is_written_to_goes_when_the_store_is_full() {
     };
     wait(&mut s);
     assert_eq!(call(&mut s, append(10, 10)), Err(StoreError::Full));
-    // A record in it is still needed.
+    // A record in it is still needed, so more can come into it.
+    d.set_full(false);
+    wait(&mut s);
+    call(&mut s, append(10, 10)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
     assert_eq!(parts(&d), [2]);
-    raise(&mut s, 9);
+    d.set_full(true);
+    wait(&mut s);
+    raise(&mut s, 10);
     wait(&mut s);
     assert_eq!(parts(&d), []);
     d.set_full(false);
     wait(&mut s);
-    call(&mut s, append(10, 12)).unwrap();
+    call(&mut s, append(11, 12)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     assert_eq!(parts(&d), [3]);
     // With room left there is no hurry.
@@ -728,6 +798,19 @@ fn an_epoch_does_not_rest_while_records_are_on_their_way() {
     let found = &s.startup().epochs[0];
     assert_eq!((found.floor, found.durable), (off(0), off(9)));
     assert!(!found.clean, "{found:?}");
+}
+
+#[test]
+fn an_epoch_does_not_come_back_by_going_to_rest() {
+    let (d, mut s) = two_files();
+    // The journal is told that it goes, while it has been idle for long.
+    s.submit(floor(Trimmed::Whole), NOW).unwrap();
+    s.advance(MonoTime::from_millis(60_000), 0);
+    remove(&mut s);
+    assert_eq!(parts(&d), [2]);
+    drop(s);
+    let journal = Journal::recover(&Device(Arc::new(d)), 1 << 20).unwrap();
+    assert!(journal.state.epochs.is_empty());
 }
 
 // Two files have something of it, and only the first of them goes.
