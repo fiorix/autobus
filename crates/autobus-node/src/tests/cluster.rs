@@ -280,6 +280,8 @@ struct Cluster {
     // of them went since the start.
     files: Vec<BTreeMap<u64, Vec<u8>>>,
     files_gone: u64,
+    // The highest number that a file of each node ever had.
+    newest_file: Vec<u64>,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -403,6 +405,7 @@ impl Cluster {
             behind: 0,
             handed: Vec::new(),
             files: vec![BTreeMap::new(); count],
+            newest_file: vec![0; count],
             files_gone: 0,
             commits: BTreeMap::new(),
             members: (0..count)
@@ -716,15 +719,18 @@ impl Cluster {
         };
         for node in self.nodes() {
             // Looking for every number there can be takes too long to do it
-            // each time. The next ones are close to those that were there.
+            // each time. The next ones are close to the last one that was
+            // there, also if none is left.
             let known = std::mem::take(&mut self.files[node as usize - 1]);
-            let newest = known.keys().last().copied().unwrap_or(0);
+            let newest = self.newest_file[node as usize - 1];
             let ids = known.keys().copied().chain(newest + 1..newest + 8);
             let there: BTreeMap<_, _> = ids
                 .filter_map(|id| Some((id, self.file(node, id)?)))
                 .collect();
             let gone = known.into_iter().filter(|(id, _)| !there.contains_key(id));
             let gone: Vec<_> = gone.collect();
+            let last = there.keys().last().copied().unwrap_or(0);
+            self.newest_file[node as usize - 1] = newest.max(last);
             self.files[node as usize - 1] = there;
             for (id, bytes) in gone {
                 self.files_gone += 1;
@@ -2787,7 +2793,9 @@ fn check_files(seed: u64, cluster: &Cluster, last: u64) {
     for node in cluster.nodes() {
         let files = cluster.files_of(node);
         // None escaped the look that is taken each time that time passes.
-        assert!(files.iter().eq(cluster.files[node as usize - 1].keys()));
+        let seen = cluster.files[node as usize - 1].keys().copied();
+        let seen: Vec<_> = seen.collect();
+        assert_eq!(files, seen, "seed {seed}: the files of node {node}");
         let Some((_, closed)) = files.split_last() else {
             continue;
         };
