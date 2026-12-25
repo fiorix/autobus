@@ -123,6 +123,7 @@ pub(crate) enum Entry {
     Clean(Incarnation, Vec<(Member, Offset)>),
     Rescanned {
         tails: Vec<(Member, Offset, Offset)>,
+        copies: Vec<(EpochKey, Vec<OffsetRange>)>,
         ends: Vec<(u64, u64)>,
     },
     // Synced before any of the files goes, with all that a start would miss
@@ -141,7 +142,7 @@ codec_enum!(Entry {
     0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
     3=>Quiesced(member,commit),4=>Fence(member,receipt),5=>Sealed(member,report),
     6=>Verified(receipt),7=>Clean(boot,commits),
-    8=>Rescanned {tails,ends},
+    8=>Rescanned {tails,copies,ends},
     9=>Installed {receipt,required_slot,ends},10=>CopyScan(slot),
     11=>Dropped {applied,floors,parts,retired},12=>Removed(parts),
 });
@@ -161,6 +162,12 @@ impl State {
             return Err(invalid("meta.journal: conflicting member"));
         }
         Ok(e)
+    }
+
+    fn copied(&mut self, key: EpochKey, ranges: Vec<OffsetRange>) {
+        let known = self.copies.entry(key).or_default();
+        known.extend(ranges);
+        *known = union(std::mem::take(known));
     }
 
     fn mark_interrupted(&mut self) {
@@ -201,7 +208,11 @@ impl State {
                 self.estimate = self.estimate.max(estimate);
                 self.confirmed.extend(ends);
             }
-            Entry::Rescanned { tails, ends } => {
+            Entry::Rescanned {
+                tails,
+                copies,
+                ends,
+            } => {
                 for (member, through, committed) in tails {
                     let e = self.epoch(member)?;
                     // Recovered bytes prove a historical sync, never that
@@ -209,6 +220,9 @@ impl State {
                     e.dirty = true;
                     e.tail = e.tail.max(through);
                     e.committed = e.committed.max(committed);
+                }
+                for (key, ranges) in copies {
+                    self.copied(key, ranges);
                 }
                 self.confirmed.extend(ends);
             }
@@ -239,9 +253,7 @@ impl State {
                 }
                 self.high = self.high.max(required_slot);
                 self.confirmed.extend(ends);
-                let known = self.copies.entry(receipt.key).or_default();
-                known.extend(receipt.ranges);
-                *known = union(std::mem::take(known));
+                self.copied(receipt.key, receipt.ranges);
             }
             Entry::Verified(receipt) => {
                 self.high = self.high.max(receipt.decided_at);

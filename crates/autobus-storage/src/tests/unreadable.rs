@@ -461,6 +461,41 @@ fn a_copy_that_was_here_already_is_on_record_as_well() {
     assert_eq!(d.bytes("meta.journal").unwrap(), before);
 }
 
+// The next start finds the copy and names it, and the one after that cannot
+// read the file.
+#[test]
+fn a_copy_that_a_start_names_is_on_record() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    s.submit(StoreOp::Install(install::page(1, 3, None)), NOW)
+        .unwrap();
+    while damage::written(&d).is_empty() {
+        assert!(s.step(Worker::Flusher));
+    }
+    drop(s);
+    let d = d.after_process_loss();
+    assert!(on_record(&d).copies.is_empty());
+    let s = d.open(config()).unwrap();
+    assert_eq!(s.startup().copies.len(), 1);
+    drop(s);
+    d.crash();
+    assert_eq!(on_record(&d).copies[&member().key], [range(1, 3)]);
+
+    // Once is enough.
+    let before = d.bytes("meta.journal").unwrap();
+    drop(d.open(config()).unwrap());
+    assert_eq!(d.bytes("meta.journal").unwrap(), before);
+
+    d.corrupt(FILE, 0, 0x80).unwrap();
+    let mut s = d.open(config()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    remove(&mut s);
+    assert_eq!(parts(&d), [1]);
+    call(&mut s, floor(Trimmed::Whole)).unwrap();
+    remove(&mut s);
+    assert_eq!(parts(&d), []);
+}
+
 // A node with an open epoch of its own for each of very many shards, copies
 // of an earlier one for every fourth, and one block that nobody can make out.
 // Neither a start nor a floor goes through all of them for each of them.
