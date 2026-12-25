@@ -2096,8 +2096,8 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
 }
 
 #[tokio::test]
-async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
-    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (8, 8));
+async fn version_8_peer_is_refused_by_version_9_node_for_links_and_joins() {
+    assert_eq!((WIRE_VERSION_MIN, WIRE_VERSION_MAX), (9, 9));
 
     let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
     let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
@@ -2129,7 +2129,7 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
     );
     let view = build_view(CLUSTER, GEN, Slot(10), nodes);
 
-    // Node 1 uses the default wire version range (8..=8); Node 2 offers only 7..=7.
+    // Node 1 uses the default wire version range (9..=9); Node 2 offers only 8..=8.
     let cfg1 = PeerConfig::new(
         s1,
         Arc::clone(&view),
@@ -2138,7 +2138,7 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
             boot: Some(Slot(5)),
         },
     );
-    assert_eq!((cfg1.min_version, cfg1.max_version), (8, 8));
+    assert_eq!((cfg1.min_version, cfg1.max_version), (9, 9));
 
     let mut cfg2 = PeerConfig::new(
         s2,
@@ -2148,17 +2148,17 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
             boot: Some(Slot(6)),
         },
     );
-    cfg2.min_version = 7;
-    cfg2.max_version = 7;
+    cfg2.min_version = 8;
+    cfg2.max_version = 8;
 
-    let mut node_v8 = spawn_peer_node(
+    let mut node_v9 = spawn_peer_node(
         l1,
         StubBackend::new(CLUSTER, GEN),
         EdgeLimits::default(),
         cfg1,
     )
     .await;
-    let mut node_v7 = spawn_peer_node(
+    let mut node_v8 = spawn_peer_node(
         l2,
         StubBackend::new(CLUSTER, GEN),
         EdgeLimits::default(),
@@ -2166,12 +2166,12 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
     )
     .await;
 
-    // 1. Node offering only version 7 dialing version-8 node is refused with
-    //    IncompatibleVersion { 8..=8 } and emits the operator-facing error.
-    let v7_err = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = node_v7.rx.control.recv().await {
+    // 1. Node offering only version 8 dialing version-9 node is refused with
+    //    IncompatibleVersion { 9..=9 } and emits the operator-facing error.
+    let v8_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v8.rx.control.recv().await {
             match ev {
-                PeerEvent::Up { .. } => panic!("incompatible version-7 peer must never reach Up"),
+                PeerEvent::Up { .. } => panic!("incompatible version-8 peer must never reach Up"),
                 PeerEvent::HandshakeFailed {
                     node: Some(n),
                     class: Some(LinkClass::Control),
@@ -2187,30 +2187,30 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
         panic!("control receiver closed before HandshakeFailed");
     })
     .await
-    .expect("timed out waiting for version-7 HandshakeFailed");
+    .expect("timed out waiting for version-8 HandshakeFailed");
     assert_eq!(
-        v7_err,
+        v8_err,
         HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
-            local_min: 8,
-            local_max: 8,
+            local_min: 9,
+            local_max: 9,
         })
     );
     assert_eq!(
-        v7_err.to_string(),
-        "peer rejected handshake: incompatible wire protocol version (supported 8..=8)"
+        v8_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 9..=9)"
     );
     assert_eq!(
-        node_v7
+        node_v8
             .peers
             .last_handshake_error(NodeId(1), LinkClass::Control),
-        Some(v7_err)
+        Some(v8_err)
     );
 
-    // 2. Version-8 node dialing version-7 node is likewise refused with 7..=7.
-    let v8_err = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = node_v8.rx.control.recv().await {
+    // 2. Version-9 node dialing version-8 node is likewise refused with 8..=8.
+    let v9_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = node_v9.rx.control.recv().await {
             match ev {
-                PeerEvent::Up { .. } => panic!("incompatible version-8 peer must never reach Up"),
+                PeerEvent::Up { .. } => panic!("incompatible version-9 peer must never reach Up"),
                 PeerEvent::HandshakeFailed {
                     node: Some(n),
                     class: Some(LinkClass::Control),
@@ -2226,27 +2226,27 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
         panic!("control receiver closed before HandshakeFailed");
     })
     .await
-    .expect("timed out waiting for version-8 HandshakeFailed");
+    .expect("timed out waiting for version-9 HandshakeFailed");
     assert_eq!(
-        v8_err,
+        v9_err,
         HandshakeError::Rejected(HandshakeReject::IncompatibleVersion {
-            local_min: 7,
-            local_max: 7,
+            local_min: 8,
+            local_max: 8,
         })
     );
     assert_eq!(
-        v8_err.to_string(),
-        "peer rejected handshake: incompatible wire protocol version (supported 7..=7)"
+        v9_err.to_string(),
+        "peer rejected handshake: incompatible wire protocol version (supported 8..=8)"
     );
 
-    // 3. A join offering only version 7 is refused by the version-8 seed with
-    //    IncompatibleVersion { 8..=8 }.
+    // 3. A join offering only version 8 is refused by the version-9 seed with
+    //    IncompatibleVersion { 9..=9 }.
     let peer_url1 = peer_endpoint_url(&url1).expect("peer url");
     let joiner = NodeSigner::generate();
     let (mut ws, _) = connect_async(&peer_url1).await.expect("connect join");
     let join_hello = JoinHello {
-        min_version: 7,
-        max_version: 7,
+        min_version: 8,
+        max_version: 8,
         key: joiner.node_key(),
         nonce: [0x55; 32],
         dialed_url: peer_url1,
@@ -2268,19 +2268,19 @@ async fn version_7_peer_is_refused_by_version_8_node_for_links_and_joins() {
     assert_eq!(
         join_reply,
         JoinServerHello::Reject(HandshakeReject::IncompatibleVersion {
-            local_min: 8,
-            local_max: 8,
+            local_min: 9,
+            local_max: 9,
         })
     );
     if let JoinServerHello::Reject(reject) = join_reply {
         assert_eq!(
             reject.to_string(),
-            "incompatible wire protocol version (supported 8..=8)"
+            "incompatible wire protocol version (supported 9..=9)"
         );
     }
 
-    node_v7.stop().await;
     node_v8.stop().await;
+    node_v9.stop().await;
 }
 
 #[tokio::test]

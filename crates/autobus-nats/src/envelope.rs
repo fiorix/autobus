@@ -407,6 +407,13 @@ impl ErrorEnvelope {
                 "stale_report",
                 format!("stale liveness report (current seq {seq})"),
             ),
+            Rejected::Trimmed { floor } => (
+                410,
+                ERR_CODE_HISTORY_UNAVAILABLE,
+                false,
+                "trimmed",
+                format!("epoch is trimmed (shard floor {floor})"),
+            ),
         };
         Self {
             error: ErrorBody::new(code, err_code, description, retryable, reason),
@@ -840,5 +847,21 @@ mod tests {
         );
         let rc_holed_json = serde_json::to_string(&rc_holed).expect("json");
         assert!(rc_holed_json.contains(r#""end":4,"losses":[{"first":1,"last":1},{"first":5}]"#));
+
+        use autobus_core::id::GenerationId;
+        use autobus_core::position::LogPoint;
+        let floor = LogPoint {
+            generation: GenerationId([0xaa; 16]),
+            epoch: Epoch::new(3).expect("epoch 3"),
+            offset: Offset::new(12).expect("offset 12"),
+        };
+        let trimmed = ErrorEnvelope::from_rejected(Rejected::Trimmed { floor });
+        assert_eq!(trimmed.error.code, 410);
+        assert_eq!(trimmed.error.err_code, ERR_CODE_HISTORY_UNAVAILABLE);
+        assert!(!trimmed.error.retryable);
+        assert_eq!(trimmed.error.reason, "trimmed");
+        assert!(trimmed.error.description.contains("trimmed"));
+        assert!(trimmed.error.description.contains(&floor.to_string()));
+        assert!(!trimmed.error.description.contains("unknown"));
     }
 }

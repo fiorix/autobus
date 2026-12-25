@@ -14,7 +14,7 @@ use autobus_core::id::{
     Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
 use autobus_core::ingress::{AdminError, Backend};
-use autobus_core::position::Position;
+use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Abandoned, ClusterView, Command, Decision, EpochEvidence, EpochView, FenceReceipt, ForcedLoss,
@@ -23,9 +23,9 @@ use autobus_core::registry::{
     VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
-    ERR_CODE_CONFLICT, ERR_CODE_INVALID_REQUEST, ERR_CODE_PERMISSION_DENIED,
-    ERR_CODE_TEMPORARY_UNAVAILABLE, ERR_CODE_TOO_LARGE, ERR_CODE_UNKNOWN_OUTCOME,
-    ERR_CODE_UNSUPPORTED,
+    ERR_CODE_CONFLICT, ERR_CODE_HISTORY_UNAVAILABLE, ERR_CODE_INVALID_REQUEST,
+    ERR_CODE_PERMISSION_DENIED, ERR_CODE_TEMPORARY_UNAVAILABLE, ERR_CODE_TOO_LARGE,
+    ERR_CODE_UNKNOWN_OUTCOME, ERR_CODE_UNSUPPORTED,
 };
 use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
@@ -114,6 +114,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: off(10),
             superseded: None,
             phase: Phase::Open,
             last_transition_ms: 10_000,
@@ -127,7 +128,12 @@ fn build_rich_view() -> Arc<RegistryView> {
             evidence: Arc::default(),
         })],
         high_water: Some(Epoch::FIRST),
-        trim: Position::new(GEN2, Epoch::FIRST, off(10)),
+        trim: Some(Cursor::At {
+            generation: GEN2,
+            epoch: Epoch::FIRST,
+            offset: off(10),
+        }),
+        marks: Vec::new(),
         store_gate: Some(Slot(20)),
         write_cap: None,
         id_hold: None,
@@ -154,6 +160,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(30)),
                 phase: Phase::Decided,
                 last_transition_ms: 15_000,
@@ -184,6 +191,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(30),
+                floor: Offset::ZERO,
                 superseded: None,
                 phase: Phase::Open,
                 last_transition_ms: 15_000,
@@ -199,6 +207,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         ],
         high_water: Epoch::new(2),
         trim: None,
+        marks: Vec::new(),
         store_gate: Some(Slot(32)),
         write_cap: Some(WriteCap {
             since_ms: 15_000,
@@ -226,6 +235,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: None,
             phase: Phase::Open,
             last_transition_ms: 10_000,
@@ -240,6 +250,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
+        marks: Vec::new(),
         store_gate: Some(Slot(20)),
         write_cap: None,
         id_hold: None,
@@ -252,6 +263,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         epochs: Vec::new(),
         high_water: None,
         trim: None,
+        marks: Vec::new(),
         store_gate: None,
         write_cap: None,
         id_hold: None,
@@ -1207,6 +1219,25 @@ async fn shard_confirm_stop_api_enforces_permissions_validation_and_rejections()
                 && env.error.description.contains("sequencer")
     ));
 
+    // Trimmed -> final 410 trimmed refusal, distinct from 404 not_found.
+    let floor = LogPoint {
+        generation: GEN2,
+        epoch: Epoch::new(2).expect("epoch 2"),
+        offset: Offset::ZERO,
+    };
+    backend.script_admin(Ok(Err(Rejected::Trimmed { floor })));
+    assert!(matches!(
+        admin_client.confirm_stop(&valid_req).await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 410
+                && env.error.err_code == ERR_CODE_HISTORY_UNAVAILABLE
+                && env.error.reason == "trimmed"
+                && !env.error.retryable
+                && env.error.description.contains("trimmed")
+                && env.error.description.contains(&floor.to_string())
+                && !env.error.description.contains("unknown")
+    ));
+
     // Contradiction -> 409 contradiction.
     backend.script_admin(Ok(Err(Rejected::Contradiction { node: NodeId(1) })));
     assert!(matches!(
@@ -1525,6 +1556,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(40)),
                 phase: Phase::Closing,
                 last_transition_ms: 20_000,
@@ -1543,6 +1575,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 replicas: vec![inc(1, 11), inc(2, 12), inc(5, 15)],
                 dedup_window_ms: 120_000,
                 created: Slot(40),
+                floor: Offset::ZERO,
                 superseded: None,
                 phase: Phase::Open,
                 last_transition_ms: 20_000,
@@ -1581,6 +1614,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(35)),
                 phase: Phase::Fenced,
                 last_transition_ms: 18_000,
@@ -1599,6 +1633,7 @@ async fn shard_abandon_epoch_enforces_admin_flags_author_binding_idempotency_and
                 replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(35),
+                floor: Offset::ZERO,
                 superseded: None,
                 phase: Phase::Open,
                 last_transition_ms: 18_000,
@@ -2127,6 +2162,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                 replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(30)),
                 phase: Phase::Fenced,
                 last_transition_ms: 15_000,
@@ -2186,6 +2222,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                 replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(30),
+                floor: Offset::ZERO,
                 superseded: None,
                 phase: Phase::Open,
                 last_transition_ms: 15_000,
@@ -2216,6 +2253,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: Some(Slot(28)),
             phase: Phase::Recovered,
             last_transition_ms: 12_000,
@@ -2853,6 +2891,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
             replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
             dedup_window_ms: 120_000,
             created: Slot(30),
+            floor: Offset::ZERO,
             superseded: Some(Slot(35)),
             phase: Phase::Decided,
             last_transition_ms: 15_000,
@@ -3072,6 +3111,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: Some(Slot(25)),
             phase: Phase::Closing,
             last_transition_ms: 10_000,
@@ -3100,6 +3140,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: Some(Slot(25)),
             phase: Phase::Fenced,
             last_transition_ms: 10_000,
@@ -3169,6 +3210,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
             replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: Some(Slot(25)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
