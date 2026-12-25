@@ -133,6 +133,68 @@ fn a_seal_recorded_earlier_does_not_stand_in_for_a_clean_answer() {
     );
 }
 
+/// Every member has answered clean, and then `spoil` happens to one of
+/// them and says why its word no longer counts for a clean handoff.
+fn no_clean_handoff_after(spoil: impl Fn(&mut Shard, u64) -> Rejected) {
+    for at in 0..3 {
+        let mut s = closing(5);
+        let (key, by) = (s.key, s.spare);
+        let tails = s.members.map(|node| (node, tail(true, 5, 0)));
+        let seal = s.seal_clean(key, &tails);
+        let answers = s.answers(key, &tails);
+        let decide = s.decided(key, &tails);
+        let node = s.members[at];
+        let refused = spoil(&mut s, node);
+        assert_eq!(s.by(by, seal), Err(refused), "member {at}");
+        // What it said is evidence all the same where the copies are
+        // verified before the epoch is recovered.
+        let phase = Phase::Fenced;
+        let fenced = s.by(by, Command::Fenced { key, answers });
+        assert_eq!(fenced, Ok(Applied::Fenced { phase }));
+        s.by(by, decide).expect("an end");
+        let epoch = s.epoch(key);
+        assert_eq!(epoch.decision.expect("decided").end, offset(5));
+        assert_eq!(epoch.phase, Phase::Decided);
+    }
+}
+
+#[test]
+fn a_clean_handoff_does_not_take_the_word_of_a_boot_that_is_over() {
+    no_clean_handoff_after(|s, node| {
+        let current = Some(s.boot(node).boot_slot);
+        Rejected::StaleIncarnation { current }
+    });
+}
+
+#[test]
+fn a_clean_handoff_does_not_take_the_word_of_a_blocked_node() {
+    no_clean_handoff_after(|s, node| {
+        s.set_state(node, NodeState::Blocked);
+        Rejected::NotPermitted
+    });
+}
+
+#[test]
+fn a_clean_handoff_does_not_take_the_word_of_a_removed_node() {
+    no_clean_handoff_after(|s, node| {
+        s.set_state(node, NodeState::Removed);
+        Rejected::NotPermitted
+    });
+}
+
+#[test]
+fn members_that_boot_again_or_drain_can_still_hand_over_clean() {
+    let mut s = closing(5);
+    let (key, by) = (s.key, s.spare);
+    let [again, drained, _] = s.members;
+    s.boot(again);
+    s.set_state(drained, NodeState::Draining);
+    let tails = s.members.map(|node| (node, tail(true, 5, 0)));
+    let seal = s.seal_clean(key, &tails);
+    s.by(by, seal).expect("all of them run");
+    assert_eq!(s.epoch(key).phase, Phase::Recovered);
+}
+
 #[test]
 fn an_empty_epoch_recovers_with_no_locations() {
     let mut s = closing(0);
