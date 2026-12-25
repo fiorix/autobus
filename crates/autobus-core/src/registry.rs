@@ -739,9 +739,9 @@ pub enum Command {
     Promote {
         /// The admin who asks.
         by: ClientKey,
-        /// The voters the admin saw. Apply rejects the command when they
-        /// have changed.
-        expect: Vec<ReplicaId>,
+        /// Since when the voters that the admin saw decide
+        /// ([`ClusterView::elected`]).
+        expect: Slot,
         /// The nodes to add, in ascending order, at least one.
         nodes: Vec<NodeId>,
     },
@@ -854,9 +854,9 @@ pub enum Command {
     Demote {
         /// The admin who asks.
         by: ClientKey,
-        /// The voters the admin saw. Apply rejects the command when they
-        /// have changed.
-        expect: Vec<ReplicaId>,
+        /// Since when the voters that the admin saw decide
+        /// ([`ClusterView::elected`]).
+        expect: Slot,
         /// The voter to take away, which need not be up. The last one stays.
         node: NodeId,
     },
@@ -1255,11 +1255,6 @@ pub enum Rejected {
     /// A change of the voters is recorded and not yet in effect. Changes
     /// never overlap.
     ChangePending,
-    /// The voters are not the ones the command expected.
-    VotersChanged {
-        /// The voters now.
-        voters: Vec<ReplicaId>,
-    },
     /// A node the command depends on is not up: one to promote, or the
     /// node that proposes an admission, which has to be active and up
     /// itself.
@@ -1280,7 +1275,7 @@ pub enum Rejected {
     /// What the command would change was changed since the admin looked, and
     /// is not as the command asks.
     Changed {
-        /// The slot of the last change.
+        /// The slot to expect now.
         current: Slot,
     },
     /// The command would do harm. Repeated with `force` it is accepted if
@@ -1297,7 +1292,7 @@ pub enum Concern {
     /// Fewer nodes could hold new records than an epoch has members, so a
     /// shard whose epoch ends would take no more.
     TooFewStores {
-        /// The nodes left that are active, up and have the role.
+        /// The nodes left that [take seats](NodeView::takes_seat).
         left: u32,
         /// The members of an epoch.
         need: u32,
@@ -1363,12 +1358,11 @@ codec_enum!(Rejected {
     19 => ReviewChanged { now },
     20 => TokenRefused,
     21 => ChangePending,
-    22 => VotersChanged { voters },
-    23 => NotReady { node },
-    24 => StaleReport { seq },
-    25 => Trimmed { floor },
-    26 => Changed { current },
-    27 => Unsafe { concerns },
+    22 => NotReady { node },
+    23 => StaleReport { seq },
+    24 => Trimmed { floor },
+    25 => Changed { current },
+    26 => Unsafe { concerns },
 });
 
 /// The result of applying one command.
@@ -1443,6 +1437,15 @@ impl RegistryView {
         })
     }
 
+    /// Whether new epochs can be placed. If not, a shard that has to move
+    /// waits for a node, and otherwise for a free slot. It is the same for
+    /// every shard.
+    pub fn has_place(&self) -> bool {
+        let taking = |role| self.nodes.values().filter(move |n| n.takes_seat(role));
+        let need = usize::from(self.cluster.settings.replication);
+        taking(Roles::STORAGE).count() >= need && taking(Roles::SEQUENCER).next().is_some()
+    }
+
     /// The planned moves at this state.
     pub fn moves(&self) -> Moves {
         let mut moves = Moves::default();
@@ -1499,6 +1502,10 @@ pub struct ClusterView {
     pub configured: Slot,
     /// The consensus members that currently vote.
     pub voters: Vec<ReplicaId>,
+    /// The first slot that they decide. Where a change of the voters was
+    /// called off, the same ones begin again. So no two sets of voters share
+    /// one, also when a set comes back.
+    pub elected: Slot,
     /// A change of the voters that is recorded and not yet in effect.
     pub change: Option<VoterChange>,
 }
@@ -1578,6 +1585,16 @@ pub struct NodeView {
     /// no link, no proposal, no receipt. A later boot of the node is
     /// another incarnation and is not among them.
     pub banned: Vec<Incarnation>,
+}
+
+impl NodeView {
+    /// Whether the node can be given a seat for `role` in a new epoch.
+    pub fn takes_seat(&self, role: Roles) -> bool {
+        keeps_seat(self.state, self.roles, self.weight, role)
+            && self.up
+            && self.boot.is_some()
+            && !self.full
+    }
 }
 
 /// One shard as the registry sees it.
@@ -2352,7 +2369,7 @@ mod tests {
             },
             Command::Promote {
                 by: ClientKey([0x44; 32]),
-                expect: vec![ReplicaId(1)],
+                expect: Slot(1),
                 nodes: vec![NodeId(2), NodeId(3)],
             },
             Command::AbandonEpoch {
@@ -2410,7 +2427,7 @@ mod tests {
             },
             Command::Demote {
                 by: ClientKey([0x44; 32]),
-                expect: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                expect: Slot(90),
                 node: NodeId(2),
             },
             Command::CancelVoters {
@@ -2701,9 +2718,6 @@ mod tests {
             },
             Rejected::TokenRefused,
             Rejected::ChangePending,
-            Rejected::VotersChanged {
-                voters: vec![ReplicaId(1)],
-            },
             Rejected::NotReady { node: NodeId(3) },
             Rejected::StaleReport { seq: 9 },
             Rejected::Trimmed {
@@ -2869,6 +2883,7 @@ mod tests {
                 },
                 configured: Slot(1),
                 voters: vec![ReplicaId(1)],
+                elected: Slot(1),
                 change: None,
             }),
             nodes: Arc::new((1..).map(NodeId).zip(nodes.iter().cloned()).collect()),
@@ -2894,6 +2909,32 @@ mod tests {
         assert_eq!(changed(2, |node| node.roles = Roles::SEQUENCER), 1);
         assert_eq!(changed(1, |node| node.roles = Roles::STORAGE), 1);
         assert_eq!(changed(2, |node| node.roles = Roles::STORAGE), 0);
+
+        // Where it could go is another question.
+        let has_place = |change: fn(&mut NodeView)| {
+            let mut nodes = active.clone();
+            nodes
+                .iter_mut()
+                .for_each(|node| node.roles = Roles::STORAGE);
+            nodes[0].roles = Roles::ALL;
+            change(&mut nodes[0]);
+            (
+                view(3, &nodes, Vec::new()).has_place(),
+                view(1, &nodes, Vec::new()).has_place(),
+            )
+        };
+        assert_eq!(has_place(|_| {}), (true, true));
+        assert_eq!(has_place(|node| node.up = false), (false, false));
+        assert_eq!(has_place(|node| node.full = true), (false, false));
+        assert_eq!(has_place(|node| node.boot = None), (false, false));
+        assert_eq!(
+            has_place(|node| node.roles = Roles::SEQUENCER),
+            (false, true)
+        );
+        assert_eq!(
+            has_place(|node| node.roles = Roles::STORAGE),
+            (false, false)
+        );
 
         // A shard that is handed off already does not wait for a move, and
         // it is stalled once nothing of it went on for a minute.
@@ -3050,6 +3091,7 @@ mod tests {
                 settings: Settings::default(),
                 configured: Slot(1),
                 voters: vec![ReplicaId(1)],
+                elected: Slot(1),
                 change: None,
             }),
             nodes: Arc::new(BTreeMap::new()),
