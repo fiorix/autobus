@@ -24,7 +24,8 @@ pub(crate) struct Threaded {
 impl Threaded {
     pub fn new(mut writer: Writer, waker: Waker) -> io::Result<Self> {
         let slots = writer.files.config.cold_slots;
-        let device = writer.device.clone();
+        let device = &writer.device;
+        let device = device.for_readers().unwrap_or_else(|| device.clone());
         let (tx, rx) = mpsc::channel();
         let (done, results) = mpsc::channel();
         let wake = waker.clone();

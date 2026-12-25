@@ -7,6 +7,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use autobus_core::disk::StoreWork;
+
 pub(crate) const PAGE: usize = 4096;
 
 pub(crate) fn invalid(reason: impl Into<String>) -> Error {
@@ -82,6 +84,15 @@ pub(crate) trait Backend: Send + Sync {
     /// Bytes that can still be allocated before the disk counts as full,
     /// with all accepted writes on it.
     fn headroom(&self) -> io::Result<u64>;
+    /// What was asked of the disks. A device that cannot hang owes nothing.
+    fn disks(&self) -> StoreWork {
+        StoreWork::default()
+    }
+    /// The same files for the threads that only read, if their calls are
+    /// counted apart from those of the thread that writes.
+    fn for_readers(&self) -> Option<Device> {
+        None
+    }
 }
 
 #[derive(Clone)]
