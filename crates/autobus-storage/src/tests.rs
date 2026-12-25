@@ -745,6 +745,58 @@ mod ext4 {
         }));
     }
 
+    #[test]
+    fn ext4_gets_the_space_of_what_is_trimmed_back() {
+        let dir = Scratch::new();
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let start = || {
+            lock.start(NodeId(1), lock.store_id(), config(), waker())
+                .unwrap()
+        };
+        let mut s = start();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        for first in [1, 4, 7] {
+            wait(&mut s, append(first, first + 2));
+            wait(&mut s, StoreOp::Flush);
+        }
+        let names = || {
+            let files = fs::read_dir(dir.0.join("log")).unwrap();
+            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            names.collect::<std::collections::BTreeSet<_>>()
+        };
+        assert!(names().contains("p-00000001.data"), "{:?}", names());
+        // Whoever has a file open keeps its space.
+        let open = || {
+            let files = fs::read_dir("/proc/self/fd").unwrap();
+            let files = files.filter_map(|file| fs::read_link(file.ok()?.path()).ok());
+            let ours = files.filter(|path| path.starts_with(&dir.0));
+            let gone = ours.filter(|path| path.to_string_lossy().ends_with("(deleted)"));
+            gone.count()
+        };
+        wait(&mut s, floor(Trimmed::Through(off(9))));
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut now = 0;
+        while names().iter().any(|name| name.starts_with("p-")) || open() > 0 {
+            assert!(Instant::now() < until, "{:?}", names());
+            // The last one is closed for its age.
+            now += 3_600_000;
+            s.advance(MonoTime::from_millis(now), 0);
+            while s.poll().is_some() {}
+            thread::sleep(Duration::from_millis(5));
+        }
+        while s.pin_usage() != PinUsage::default() {
+            assert!(Instant::now() < until, "{:?}", s.pin_usage());
+            while s.poll().is_some() {}
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(s);
+        let mut s = start();
+        let found = &s.startup().epochs[0];
+        assert_eq!((found.floor, found.durable), (off(9), off(9)));
+        wait(&mut s, StoreOp::BeginBoot(boot(2)));
+        assert_eq!(s.startup().highest_slot, Slot(10_000));
+    }
+
     // A pipe nobody has open at the other end keeps the call that opens it
     // in the kernel, as a disk does that has stopped answering.
     fn hang(path: &std::path::Path) {
@@ -2556,7 +2608,10 @@ mod damage;
 mod floors;
 mod install;
 mod pins;
+mod removal;
+mod schedules;
 mod sizes;
+mod unreadable;
 
 // Five boots of one store under random operations, faults, damage and
 // floors. Returns how many reports they gave, how many boots reported other

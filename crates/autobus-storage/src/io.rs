@@ -74,6 +74,8 @@ pub(crate) trait Backend: Send + Sync {
     fn write_meta(&self, path: &str, bytes: &[u8], append: bool) -> io::Result<()>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     fn sync_data(&self, path: &str) -> io::Result<()>;
+    /// Removes a file, or does nothing where there is none.
+    fn remove(&self, path: &str) -> io::Result<()>;
     // Only file-backed devices retain writer handles for deferred errors.
     fn discard_handles(&self) {}
     fn discard_index(&self, _path: &str) {}
@@ -88,11 +90,18 @@ pub(crate) trait Backend: Send + Sync {
     fn disks(&self) -> StoreWork {
         StoreWork::default()
     }
-    /// The same files for the threads that only read, if their calls are
+    /// The same files for threads that do only this, if their calls are
     /// counted apart from those of the thread that writes.
-    fn for_readers(&self) -> Option<Device> {
+    fn only(&self, _role: Role) -> Option<Device> {
         None
     }
+}
+
+/// What a thread beside the one that writes does with the files.
+#[derive(Clone, Copy)]
+pub(crate) enum Role {
+    Read,
+    Remove,
 }
 
 #[derive(Clone)]
@@ -140,6 +149,10 @@ impl ReadSlot {
 }
 
 impl Device {
+    pub fn only(&self, role: Role) -> Device {
+        self.0.only(role).unwrap_or_else(|| self.clone())
+    }
+
     pub fn read(&self, path: &str, offset: u64, len: usize) -> io::Result<AlignedBuf> {
         self.read_into(path, offset, AlignedBuf::new(len, self.alignment())?)
     }
