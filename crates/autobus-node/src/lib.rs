@@ -11,6 +11,7 @@ mod disk;
 mod grants;
 mod holdings;
 pub mod host;
+mod identity;
 pub mod local;
 mod peers;
 mod remote;

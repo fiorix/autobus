@@ -16,11 +16,9 @@ use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 
 use self::inspect::{Look, Report};
-use crate::daemon::{
-    Error, NodeFile, REGISTRY_DIR, failed, hex, is_initialised, read_node_file, read_signer,
-    write_private,
-};
+use crate::daemon::{Error, failed, hex, is_initialised, write_private};
 use crate::grants::Voucher;
+use crate::identity::{NodeFile, read_node_file, read_signer};
 
 /// Who a node is by its own record. For all else the registry counts.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,7 +106,7 @@ impl Stopped {
 
     // What the registry of the node holds, and whether it is that of another.
     fn registry(&self, file: &NodeFile, genesis: &Genesis) -> (Registry, bool) {
-        let dir = self.lock.meta_dir().join(REGISTRY_DIR);
+        let dir = file.registry_dir(self.lock.meta_dir());
         let found = autobus_registry::inspect(&dir, genesis, ReplicaId(file.replica));
         let strange = found.view.as_deref().is_some_and(|view| {
             // Without a refusal the registry is open to exactly this member.
@@ -209,8 +207,7 @@ impl Export {
 /// of it can be the best there is, but more can have been decided.
 pub fn export(data: &Path, out: &Path, force: bool) -> Result<Export, Error> {
     let stopped = Stopped::open(data)?;
-    let dir = stopped.lock.meta_dir().join(REGISTRY_DIR);
-    let refused = |why: String| failed("export the registry in", &dir, why);
+    let refused = |why: String| failed("export the registry in", data, why);
     let file = stopped.file.as_ref();
     let file = file.map_err(|error| refused(error.to_string()))?;
     let genesis = file.genesis();

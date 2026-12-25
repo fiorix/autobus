@@ -479,6 +479,40 @@ fn a_registry_is_exported_whole_or_by_force() {
 }
 
 #[test]
+fn the_node_names_the_directory_of_its_registry() {
+    let dir = scratch("named");
+    let data = dir.join("data");
+    let made = init(&data, &dir.join("admin"), &[]);
+    assert!(made.status.success(), "{made:?}");
+    let node_file = data.join("node.json");
+    let whole = fs::read_to_string(&node_file).expect("readable");
+    let named = |name: &str| {
+        let changed = whole.replace(
+            "\"registry\": \"registry\"",
+            &format!("\"registry\": {name:?}"),
+        );
+        assert_ne!(changed, whole);
+        fs::write(&node_file, changed).expect("written");
+    };
+    fs::rename(data.join("registry"), data.join("registry-7")).expect("renamed");
+    named("registry-7");
+    let output = inspect(&data, &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one object");
+    assert_eq!(json["registry"]["voters"], serde_json::json!(["1"]));
+
+    // A path could name what is not the node's.
+    for name in ["../data/registry-7", ""] {
+        named(name);
+        for output in [run(&data), inspect(&data, &[])] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+        }
+        assert!(stderr(&run(&data)).contains("no name of a registry directory"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_registry_of_another_cluster_is_not_exported() {
     let dir = scratch("export-other");
     let (data, other) = (dir.join("data"), dir.join("other"));
