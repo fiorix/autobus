@@ -12,6 +12,7 @@ use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
     Decision, EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
+    Trimmed,
 };
 use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -289,7 +290,7 @@ impl Replica {
             });
         }
         let shard = self.view.shard(call.key.shard).ok_or(RangeError::Stale)?;
-        self.check_trim(shard, &call)?;
+        self.check_trim(&call)?;
         let epoch = shard.epoch(call.key).ok_or(RangeError::Stale)?;
         if call.required_slot < epoch.created {
             return Err(RangeError::Invalid);
@@ -351,31 +352,14 @@ impl Replica {
         Ok((shard, epoch))
     }
 
-    fn check_trim(&self, shard: &ShardView, call: &RangeCall) -> Result<(), RangeError> {
-        let Some(trim) = shard.trim else {
-            return Ok(());
-        };
-        // Generation IDs have no chronological ordering. Only the
-        // registry knows where each one belongs in the history.
-        let index = |generation| {
-            self.view
-                .cluster
-                .generations
-                .iter()
-                .position(|g| *g == generation)
-                .ok_or(RangeError::Stale)
-        };
-        let requested = (index(call.key.generation)?, call.key.epoch);
-        let through = (index(trim.generation())?, trim.epoch());
-        if requested < through {
-            return Err(RangeError::Trimmed { floor: Offset::MAX });
+    fn check_trim(&self, call: &RangeCall) -> Result<(), RangeError> {
+        match self.view.trimmed(call.key) {
+            Some(Trimmed::Whole) => Err(RangeError::Trimmed { floor: Offset::MAX }),
+            Some(Trimmed::Through(floor)) if call.range.first() <= floor => {
+                Err(RangeError::Trimmed { floor })
+            }
+            _ => Ok(()),
         }
-        if requested == through && call.range.first() <= trim.offset() {
-            return Err(RangeError::Trimmed {
-                floor: trim.offset(),
-            });
-        }
-        Ok(())
     }
 
     fn check_page(

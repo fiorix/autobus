@@ -237,9 +237,10 @@ fn trim_order_uses_generation_history_and_is_rechecked_after_a_sync() {
         assert!(host.query(Request::Verify(call)).is_ok());
         host.out.clear();
         host.send(link, Request::Verify(call));
-        let mut trimmed = view(decided(), 12);
-        let shard = Arc::make_mut(&mut Arc::make_mut(&mut trimmed).shards[0]);
-        shard.trim = Position::new(GENERATION, Epoch::new(2).unwrap(), offset(1));
+        // The epoch that was asked for is gone, and the next is the oldest.
+        let mut next = epoch();
+        next.key.epoch = Epoch::new(2).unwrap();
+        let mut trimmed = view(next, 12);
         Arc::make_mut(&mut Arc::make_mut(&mut trimmed).cluster)
             .generations
             .insert(0, GenerationId([9; 16]));

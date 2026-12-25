@@ -460,6 +460,7 @@ impl Verified {
             marker: saved.marker(),
             clean,
             fenced: saved.fence.is_some(),
+            floor: Offset::ZERO,
             durable,
             beyond,
             unavailable,

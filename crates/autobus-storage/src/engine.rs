@@ -1180,6 +1180,7 @@ impl Store {
                 self.set_pins(applied, unresolved, capped)?;
                 return Ok(Started::Ready(StoreReply::Done));
             }
+            StoreOp::SetFloors { .. } => return Ok(Started::Ready(StoreReply::Done)),
             StoreOp::Drain => {
                 self.draining = true;
                 return Ok(Started::Ready(StoreReply::Done));
