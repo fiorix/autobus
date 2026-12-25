@@ -19,7 +19,7 @@ use autobus_core::wire::{Digest, Health, RegistryMessage};
 use super::durable::{create, seat};
 use super::voters::lone_voter;
 use super::*;
-use crate::client::MAX_OPEN;
+use crate::client::{Handle, MAX_OPEN, MAX_REHEARSALS, connect};
 use crate::engine::{Engine, Seat};
 use crate::testing::disk::Memory;
 use crate::testing::network::Group;
@@ -395,6 +395,89 @@ fn a_rehearsal_tells_what_a_command_would_do_and_does_nothing() {
 }
 
 #[test]
+fn commands_are_tried_out_one_by_one_beside_everything_else() {
+    let memory = Memory::default();
+    let engine = create(&memory, bootstrap(1, 1)).expect("created");
+    let wakes = Arc::new(Count(AtomicUsize::new(0)));
+    let (mut handle, mut worker) = connect(engine, wakes.clone().into()).expect("connected");
+    let now = worker.deadline().unwrap_or(MonoTime::ZERO);
+    let told = |handle: &mut Handle| {
+        let events = std::iter::from_fn(|| handle.poll());
+        let answers = events.filter_map(|event| match event {
+            RegistryEvent::Completed { request, slot, .. } => Some(("completed", request, slot)),
+            RegistryEvent::Rehearsed { request, slot, .. } => Some(("rehearsed", request, slot)),
+            RegistryEvent::Refused { request, reason } => {
+                assert_eq!(reason, SubmitError::Busy);
+                Some(("busy", request, Slot(0)))
+            }
+            _ => None,
+        });
+        answers.collect::<Vec<_>>()
+    };
+    handle.submit(vec![boot(None, 1)]);
+    assert!(worker.turn(None, now));
+    assert_eq!(told(&mut handle).len(), 1);
+
+    let command = Command::Tick {
+        base_seq: handle.view().tick_seq,
+        delta_ms: 10,
+    };
+    let tried: Vec<_> = (0..MAX_REHEARSALS)
+        .map(|_| handle.rehearse(command.clone()))
+        .collect();
+    let refused = handle.rehearse(command.clone());
+    assert_eq!(told(&mut handle), [("busy", refused, Slot(0))]);
+    // Neither those nor the refused one take the place of anything else.
+    let all: Vec<_> = (0..MAX_OPEN)
+        .map(|_| handle.submit(vec![command.clone()]))
+        .collect();
+    assert_eq!(told(&mut handle), []);
+    let refused = handle.submit(vec![command.clone()]);
+    assert_eq!(told(&mut handle), [("busy", refused, Slot(0))]);
+
+    // What is decided in a turn comes first, also in the state on which a
+    // command is tried.
+    let mut submitted = all;
+    for (index, rehearsal) in tried.iter().enumerate() {
+        let before = wakes.0.load(Ordering::SeqCst);
+        assert!(worker.turn(None, now));
+        // Nobody waits for the one that is tried to hear of the others.
+        assert_eq!(wakes.0.load(Ordering::SeqCst), before + 2);
+        let is_last = index + 1 == MAX_REHEARSALS;
+        assert_eq!(worker.deadline() == Some(now), !is_last, "{index}");
+        let slot = Slot(2 + index as u64);
+        let completed = submitted.iter().map(|id| ("completed", *id, slot));
+        let expected = completed.chain([("rehearsed", *rehearsal, slot)]);
+        assert_eq!(told(&mut handle), expected.collect::<Vec<_>>());
+        submitted = vec![handle.submit(vec![command.clone()])];
+    }
+
+    // An answer that nobody has read takes up room, among its own kind.
+    let more: Vec<_> = (0..MAX_REHEARSALS)
+        .map(|_| handle.rehearse(command.clone()))
+        .collect();
+    for _ in &more {
+        assert!(worker.turn(None, now));
+    }
+    handle.rehearse(command.clone());
+    let own = handle.submit(vec![command.clone()]);
+    assert_eq!(
+        told(&mut handle).last().map(|answer| answer.0),
+        Some("busy")
+    );
+
+    // Nothing comes after the last turn, so all that wait are tried there.
+    let last: Vec<_> = (0..MAX_REHEARSALS)
+        .map(|_| handle.rehearse(command.clone()))
+        .collect();
+    handle.stop();
+    assert!(!worker.turn(None, now));
+    let answered: Vec<_> = told(&mut handle).iter().map(|answer| answer.1).collect();
+    let expected: Vec<_> = std::iter::once(own).chain(last).collect();
+    assert_eq!(answered, expected);
+}
+
+#[test]
 fn no_slot_exceeds_the_payload_limit() {
     let memory = Memory::default();
     let engine = create(&memory, bootstrap(1, 1)).expect("created");
@@ -682,14 +765,16 @@ impl Wake for Count {
 fn a_refusal_wakes_the_host_like_any_other_event() {
     let engine = create(&Memory::default(), bootstrap(1, 1)).expect("created");
     let wakes = Arc::new(Count(AtomicUsize::new(0)));
-    let mut registry = LocalRegistry::start(engine, wakes.clone().into()).expect("started");
-    assert!(poll(&mut registry).is_none());
-    registry.submit(vec![tick(&registry)]);
+    // The worker never runs, so nothing else can wake the host.
+    let (mut handle, _worker) = connect(engine, wakes.clone().into()).expect("connected");
+    assert!(handle.poll().is_none());
+    let base_seq = handle.view().tick_seq;
+    handle.submit(vec![Command::Tick {
+        base_seq,
+        delta_ms: 10,
+    }]);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        poll(&mut registry),
-        Some(RegistryEvent::Refused { .. })
-    ));
+    assert!(matches!(handle.poll(), Some(RegistryEvent::Refused { .. })));
 }
 
 /// Leads to the inboxes of the other nodes, once they are there.

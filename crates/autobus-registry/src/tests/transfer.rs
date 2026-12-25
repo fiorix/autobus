@@ -380,7 +380,7 @@ fn a_voter_carries_only_so_many_and_each_for_its_sender() {
     for seq in 0..256 {
         let known = carried.look_up(origin(1), &name(seq), &payload);
         assert_eq!(known, Known::No);
-        carried.propose(origin(1), name(seq), &payload, at(5));
+        carried.propose(at(0), origin(1), name(seq), &payload);
     }
     let look_up = |carried: &mut Carried, seq| carried.look_up(origin(2), &name(seq), &payload);
     assert_eq!(look_up(&mut carried, 256), Known::Full);
@@ -402,11 +402,46 @@ fn a_voter_carries_only_so_many_and_each_for_its_sender() {
     assert_eq!(known, Known::No);
     assert_eq!(look_up(&mut carried, 0), Known::No);
 
-    carried.expire(at(4));
+    // How long is long enough can change on the way.
+    let patience = Duration::from_secs(5);
+    assert_eq!(carried.deadline(patience), Some(at(5)));
+    carried.expire(at(4), patience);
     assert_eq!(look_up(&mut carried, 1), Known::Pending);
-    carried.expire(at(5));
+    carried.expire(at(4), Duration::from_secs(4));
     assert_eq!(look_up(&mut carried, 1), Known::No);
-    assert_eq!(carried.deadline(), None);
+    assert_eq!(carried.deadline(patience), None);
+}
+
+#[test]
+fn a_boot_that_was_held_gets_as_long_again() {
+    let origin = Origin {
+        peer: PeerId {
+            node: NodeId(2),
+            boot: None,
+        },
+        class: LinkClass::Control,
+        dialed: false,
+        link: 1,
+    };
+    let (id, payload) = (name(1), Bytes::from_static(b"p"));
+    let own = (NodeId(2), id);
+    let patience = Duration::from_secs(5);
+    let mut carried = Carried::default();
+    carried.hold(at(0), origin, id, payload.clone(), (7, Slot(3)));
+    assert_eq!(carried.deadline(patience), Some(at(5)));
+    assert_eq!(carried.overdue(at(4), patience), []);
+    assert_eq!(carried.overdue(at(4), Duration::from_secs(4)), [own]);
+    // Whoever holds it has to let it go on before it can be forgotten.
+    carried.expire(at(6), patience);
+    assert_eq!(carried.release(at(6), &own), Some(payload.clone()));
+    assert_eq!(carried.release(at(6), &own), None);
+    assert_eq!(carried.overdue(at(20), patience), []);
+    assert_eq!(carried.deadline(patience), Some(at(11)));
+    carried.expire(at(10), patience);
+    let known = carried.look_up(origin, &id, &payload);
+    assert_eq!(known, Known::Pending);
+    carried.expire(at(11), patience);
+    assert_eq!(carried.look_up(origin, &id, &payload), Known::No);
 }
 
 #[test]

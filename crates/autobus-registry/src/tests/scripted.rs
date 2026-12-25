@@ -11,7 +11,7 @@ use autobus_core::time::MonoTime;
 
 use super::durable::create;
 use super::*;
-use crate::client::{Handle, MAX_OPEN, connect};
+use crate::client::{Handle, MAX_OPEN, MAX_REHEARSALS, connect};
 use crate::testing::Random;
 use crate::testing::disk::Memory;
 use crate::{ScriptedClient, ScriptedRegistry};
@@ -156,11 +156,36 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
         let mut scripted = registry.start(N1, noop());
         let mut now = MonoTime::ZERO;
         for step in 0..150 {
+            let mut turn = |registry: &mut ScriptedRegistry| {
+                now = now + Duration::from_millis(1);
+                assert!(worker.turn(None, now), "it goes on");
+                let barriers = registry.barriers();
+                let flying = registry.flights();
+                if !flying.is_empty() {
+                    registry.land(&flying.iter().map(|flight| flight.id).collect::<Vec<_>>());
+                }
+                // Nobody votes but the node itself, and it says so when it
+                // first runs, before any barrier.
+                if !barriers.is_empty() {
+                    registry.set_voters_hold_all(N1, true);
+                }
+                // What was asked for before the slot was decided needs no
+                // more than what was there.
+                for barrier in barriers {
+                    assert!(registry.pass_barrier(barrier));
+                }
+                registry.advance(N1, u64::MAX);
+                registry.set_voters_hold_all(N1, true);
+            };
             match random.below(13) {
                 12 => {
+                    // The real one answers this at the end of its turn, so
+                    // that must be the only thing to do.
+                    turn(&mut registry);
                     let command = tick(&real.view());
                     let request = real.rehearse(command.clone());
                     assert_eq!(scripted.rehearse(command), request);
+                    turn(&mut registry);
                 }
                 0..=4 => {
                     let mut commands = vec![tick(&real.view()); 1 + random.below(2) as usize];
@@ -182,24 +207,7 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                         assert_eq!(scripted.submit(commands), request);
                     }
                 }
-                6..=8 => {
-                    now = now + Duration::from_millis(1);
-                    assert!(worker.turn(None, now), "it goes on");
-                    let barriers = registry.barriers();
-                    let flying = registry.flights();
-                    if !flying.is_empty() {
-                        registry.land(&flying.iter().map(|flight| flight.id).collect::<Vec<_>>());
-                    }
-                    // What was asked for before the slot was decided needs
-                    // no more than what was there.
-                    for barrier in barriers {
-                        assert!(registry.pass_barrier(barrier));
-                    }
-                    registry.advance(N1, u64::MAX);
-                    // Nobody votes but the node itself, and it says so when
-                    // it first runs.
-                    registry.set_voters_hold_all(N1, true);
-                }
+                6..=8 => turn(&mut registry),
                 _ => {
                     for _ in 0..random.below(4) {
                         let (told, tells) = (real.poll(), scripted.poll());
@@ -841,7 +849,7 @@ fn rehearsals_that_nobody_reads_take_up_room() {
     let (mut registry, [mut one, ..]) = running(1);
     drain(&mut one);
     let command = tick(&one.view());
-    for _ in 0..MAX_OPEN {
+    for _ in 0..MAX_REHEARSALS {
         one.rehearse(command.clone());
     }
     // All of them are answered by now.
@@ -851,7 +859,7 @@ fn rehearsals_that_nobody_reads_take_up_room() {
     let kinds: Vec<_> = told.iter().map(|event| brief(event).0).collect();
     assert_eq!(
         kinds.iter().filter(|kind| **kind == "rehearsed").count(),
-        MAX_OPEN
+        MAX_REHEARSALS
     );
     let last = told.last().map(|event| (brief(event).0, brief(event).1));
     assert_eq!(last, Some(("refused", Some(refused))));

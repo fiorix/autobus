@@ -13,8 +13,11 @@ use autobus_core::wire::{Health, RegistryMessage};
 use super::admission::{admit, admit_until, decide, second, token};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
+use super::leaving::{cancel, demote};
+use super::moves::{drain, limits, set_config};
 use super::network::Sent;
 use super::*;
+use crate::apply::{Changes, apply};
 use crate::engine::{Engine, Seat};
 use crate::machine::ApplyError;
 use crate::testing::disk::{Memory, aftermaths};
@@ -265,6 +268,114 @@ fn no_more_voters_are_asked_for_than_consensus_can_count() {
         let change = &registry.view().expect("a cluster").cluster.change;
         assert_eq!(change.is_some(), outcome.is_ok());
     }
+}
+
+/// Everything that depends on who votes, in every slot from the decision to
+/// the second one of the new voters.
+#[test]
+fn a_rehearsal_is_about_the_voters_of_the_slot_that_it_tries() {
+    let mut rig = rig(3, 5);
+    let requested = rig.registry.next_slot();
+    rig.run(promote(0, &[4])).expect("recorded");
+    let slot = rig.registry.next_slot();
+    let from = Slot(slot.0 + LEAD_TIME);
+    let decided = Decided {
+        voters: ids(&[1, 2, 3, 4]),
+        from,
+    };
+    let entry = rig.registry.apply_decided(slot, Some(&decided), &[]);
+    entry.expect("somebody asked for it");
+    let mut accepted = Vec::new();
+    while rig.registry.next_slot().0 <= from.0 + 1 {
+        let slot = rig.registry.next_slot();
+        for command in [
+            promote(0, &[5]),
+            promote(from.0, &[5]),
+            demote(0, 4),
+            demote(from.0, 4),
+            cancel(requested),
+        ] {
+            let proposal = Proposal {
+                version: 1,
+                id: ID,
+                from: Some(rig.incarnation(1)),
+                commands: vec![command.clone()],
+            };
+            let (_, outcome) = rig.registry.rehearse(&proposal).expect("a cluster");
+            let entry = rig.registry.clone().apply(slot, &proposal).expect("next");
+            assert_eq!(
+                std::slice::from_ref(&outcome),
+                &*entry.outcomes,
+                "{slot}: {command:?}"
+            );
+            if outcome.is_ok() {
+                accepted.push(slot);
+            }
+        }
+        rig.registry.apply_slot(slot, &[]).expect("next");
+    }
+    let next = Slot(from.0 + 1);
+    assert_eq!(accepted, [from, from, next, next]);
+}
+
+/// A copy of the state costs little as long as nothing in it touches a shard,
+/// so the commands of an operator can be tried out at any time.
+#[test]
+fn a_command_that_changes_no_shard_copies_none() {
+    let rig = rig(3, 5);
+    let nodes = &rig.view().nodes;
+    let changed = nodes[&NodeId(5)].changed;
+    let configured = rig.view().cluster.configured;
+    let base_seq = rig.view().tick_seq;
+    let state = rig.registry.state().expect("a cluster");
+    let commands = [
+        (drain(5, changed, true), false),
+        (set_config(configured, limits(1, 1), false), false),
+        (promote(0, &[4]), false),
+        (demote(0, 3), false),
+        (token(60_000, 1, Roles::ALL), false),
+        (admit(9, Roles::ALL), false),
+        (
+            Command::Tick {
+                base_seq,
+                delta_ms: 10,
+            },
+            true,
+        ),
+    ];
+    for (command, copies) in commands {
+        let proposal = Proposal {
+            version: 1,
+            id: ID,
+            from: Some(rig.incarnation(1)),
+            commands: vec![command],
+        };
+        let mut other = Some(state.clone());
+        let slot = rig.registry.next_slot();
+        let command = &proposal.commands[0];
+        let outcome = apply(
+            &mut other,
+            slot,
+            &proposal,
+            command,
+            &mut Changes::default(),
+        );
+        assert!(
+            matches!(outcome, Ok(_) | Err(Rejected::TokenRefused)),
+            "{outcome:?}"
+        );
+        let other = other.expect("a cluster");
+        let is_copy = other.shards.as_ptr() != state.shards.as_ptr();
+        assert_eq!(is_copy, copies, "{command:?}");
+    }
+
+    let mut other = state.clone();
+    other.shards[0].trim_ms = 7;
+    assert_eq!(state.shards[0].trim_ms, 0);
+    assert_ne!(other.shards, state.shards);
+    let place = other.shards.as_ptr();
+    other.shards[0].trim_ms = 8;
+    assert_eq!(other.shards.as_ptr(), place, "nobody else has these");
 }
 
 /// Lets the voters advance the time as they do anyway, until the change is

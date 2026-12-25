@@ -2228,7 +2228,10 @@ pub enum RegistryEvent {
     /// before they began to vote. Until then a voter from before them can
     /// still be needed, and must not be taken away. False when other voters
     /// begin, and after a start until enough voters have been heard. It is
-    /// what this node knows, so no command is accepted or refused by it.
+    /// what this node knows, so no command is accepted or refused by it. A
+    /// node that is behind goes by voters that others may have replaced, but
+    /// when a [`Barrier`](Self::Barrier) is handed out, what this said last
+    /// is about the state that the barrier proves, or a later one.
     VotersHoldAll(bool),
     /// The handle needs to know who answers at `url`. It asks before it
     /// lets a boot of `node` through, which a live original refuses, and
