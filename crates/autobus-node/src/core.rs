@@ -90,9 +90,12 @@ const BOOT_RETRY: Duration = Duration::from_secs(1);
 const ID_PAGE_ITEMS: u32 = 4_096;
 const ID_PAGE_BYTES: u64 = 1 << 20;
 
-/// How long a scan waits before it asks a busy store again, or holders that
-/// did not answer.
+/// How long a scan waits before it asks a busy store again.
 const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
+
+/// How long it waits once no holder could answer. After a failure that is
+/// so for many shards at once, and each asks all of its holders again.
+const ID_HOLDERS_RETRY: Duration = Duration::from_millis(250);
 
 /// The most offsets one read of a scan covers, so that a stretch without
 /// a single message ID still comes back in bounded pieces.
@@ -2838,7 +2841,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.give_up_scan(key);
                 } else {
                     scan.silent.clear();
-                    scan.retry_at = Some(now + ID_SCAN_RETRY);
+                    scan.retry_at = Some(now + ID_HOLDERS_RETRY);
                 }
                 return;
             };
