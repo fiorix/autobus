@@ -2,6 +2,7 @@
 //! (`pub`, `read`).
 
 mod cmd_admin;
+mod cmd_local;
 mod cmd_node;
 mod cmd_pub;
 mod cmd_read;
@@ -112,6 +113,8 @@ enum Commands {
     Token(cmd_admin::TokenArgs),
     /// Manage client NKeys.
     Key(cmd_admin::KeyArgs),
+    /// Look into the directories of a node that does not run.
+    Local(cmd_local::LocalArgs),
 }
 
 /// Builds a [`ClientConfig`] from global CLI flags and environment variables.
@@ -206,6 +209,7 @@ fn main() -> ExitCode {
             Commands::Shard(args) => cmd_admin::run_shard(&cli.global, args).await,
             Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,
             Commands::Key(args) => cmd_admin::run_key(&cli.global, args).await,
+            Commands::Local(args) => cmd_local::run(&cli.global, args),
         }
     });
     ExitCode::from(code)

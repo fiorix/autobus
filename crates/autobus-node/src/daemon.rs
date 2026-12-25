@@ -133,7 +133,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error {
+pub(crate) fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error {
     Error::new(format!("{what} {}: {error}", path.display()))
 }
 
@@ -220,20 +220,20 @@ pub struct RunOptions {
 // The node's local record of who it is. The registry is the authority for
 // everything else.
 #[derive(Debug, Serialize, Deserialize)]
-struct NodeFile {
+pub(crate) struct NodeFile {
     format: u32,
     node_id: u64,
-    cluster_id: String,
-    generation: String,
+    pub(crate) cluster_id: String,
+    pub(crate) generation: String,
     store_id: String,
     listen: String,
-    advertise: String,
+    pub(crate) advertise: String,
     // The node's member id in consensus, and the configuration every
     // member of the generation started from. A node that joined received
     // both from its seed; neither can be derived later. They are absent
     // from a file of an earlier format, which is refused by its format.
     #[serde(default)]
-    replica: u32,
+    pub(crate) replica: u32,
     #[serde(default)]
     consensus: ConsensusFile,
 }
@@ -271,8 +271,32 @@ impl ConsensusFile {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether somebody set a node up in this directory.
+pub(crate) fn is_initialised(data: &Path) -> bool {
+    data.join(STORE_ID_FILE).is_file()
+}
+
+/// Reads what a node has on record of itself. It must describe the same node
+/// as the store: one that was moved under another identity is refused before
+/// anything goes by it.
+pub(crate) fn read_node_file(meta: &Path, node: NodeId, store_id: &str) -> Result<NodeFile, Error> {
+    let path = meta.join(NODE_FILE);
+    let bytes = fs::read(&path).map_err(|error| failed("read", &path, error))?;
+    let file: NodeFile =
+        serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
+    if file.format != NODE_FILE_FORMAT {
+        let why = format!("unsupported format {}", file.format);
+        return Err(failed("read", &path, why));
+    }
+    if NodeId(file.node_id) != node || file.store_id != store_id {
+        let why = "the store does not belong to this node";
+        return Err(failed("open", &path, why));
+    }
+    Ok(file)
 }
 
 fn random<const N: usize>() -> Result<[u8; N], Error> {
@@ -1082,7 +1106,7 @@ pub async fn run(
     let ca = ca_bundle(options.ca.as_deref())?;
     // Opening the store creates its lock file. A directory that was never
     // initialised is left as it is, so that init can still take it.
-    if !data.join(STORE_ID_FILE).is_file() {
+    if !is_initialised(data) {
         return Err(failed(
             "run",
             data,
@@ -1093,28 +1117,8 @@ pub async fn run(
         .map_err(|error| failed("open the store in", data, error))?;
     let meta = lock.meta_dir().to_path_buf();
     let node_path = meta.join(NODE_FILE);
-    let node: NodeFile = fs::read(&node_path)
-        .map_err(|error| failed("read", &node_path, error))
-        .and_then(|bytes| {
-            serde_json::from_slice(&bytes).map_err(|error| failed("parse", &node_path, error))
-        })?;
-    if node.format != NODE_FILE_FORMAT {
-        return Err(failed(
-            "read",
-            &node_path,
-            format!("unsupported format {}", node.format),
-        ));
-    }
-    // The store and the node file must describe the same node: a store
-    // moved under another identity is refused before the registry opens.
-    let node_id = NodeId(node.node_id);
-    if lock.node_id() != node_id || hex(&lock.store_id()) != node.store_id {
-        return Err(failed(
-            "open",
-            data,
-            "the store does not belong to this node",
-        ));
-    }
+    let node_id = lock.node_id();
+    let node = read_node_file(&meta, node_id, &hex(&lock.store_id()))?;
     let listen = match options.listen {
         Some(listen) => listen,
         None => node
