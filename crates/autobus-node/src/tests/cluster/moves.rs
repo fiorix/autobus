@@ -481,6 +481,42 @@ fn a_node_is_removed_only_once_the_voters_hold_everything_and_then_stops() {
 }
 
 #[test]
+fn the_removal_of_a_voter_is_not_even_proposed() {
+    let mut cluster = Cluster::strict(5);
+    let voter = cluster.view().cluster.voters[0];
+    let nodes = cluster.view().nodes.clone();
+    let (node, _) = nodes
+        .iter()
+        .find(|(_, known)| known.replica == voter)
+        .expect("one");
+    let drain = cluster.drain_of(node.0, false);
+    assert!(matches!(cluster.ask(2, drain, false), Ok(Ok(_))));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    let log = Rc::clone(&cluster.log);
+    let all = |hold_all| {
+        let registry = &mut log.borrow_mut().registry;
+        registry.set_voters_hold_all(NodeId(2), hold_all);
+    };
+    let remove = Command::Remove {
+        by: ADMIN,
+        node: *node,
+        expect: cluster.view().nodes[node].changed,
+        force: true,
+    };
+    // It is told the same whether the others hold all or not.
+    for hold_all in [false, true] {
+        all(hold_all);
+        cluster.settle();
+        let before = cluster.view().applied;
+        let refused = cluster.ask(2, remove.clone(), false);
+        assert_eq!(refused, Ok(Err(Rejected::StillVotes)));
+        assert_eq!(cluster.view().applied, before);
+    }
+}
+
+#[test]
 fn a_node_that_nobody_talks_to_any_more_stops_when_it_is_told_that_it_was_removed() {
     for starts_again in [false, true] {
         let mut cluster = Cluster::strict(5);
