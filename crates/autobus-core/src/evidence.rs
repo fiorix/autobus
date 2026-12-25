@@ -285,8 +285,9 @@ fn sound(floor: Offset, durable: Offset, said: &TailReport) -> Option<TailReport
     let from_floor = said.floor <= floor.min(said.tail);
     let sized = (said.tail == said.floor) == (said.retained_bytes == 0);
     // Stores accept no hole, so a clean tail has nothing above it, and it
-    // cannot end below what the member proved durable.
-    let whole = !said.clean || (above.is_empty() && durable <= said.tail);
+    // cannot end below what the member proved durable, nor below what is
+    // trimmed, which every member held first.
+    let whole = !said.clean || (above.is_empty() && durable.max(floor) <= said.tail);
     (disjoint && above_tail && after_hole && from_floor && sized && whole).then(|| TailReport {
         beyond: union(said.beyond.clone()),
         unavailable: union(said.unavailable.clone()),
@@ -682,6 +683,13 @@ mod tests {
             let refused = Err(Rejected::Contradiction { node: NodeId(1) });
             assert_eq!(merged(floor, told(from, tail, bytes)), refused);
         }
+        // Every member held what is trimmed. One whose records are damaged
+        // there may end before it, but none that is clean does.
+        let mut short = told(0, 5, 500);
+        let refused = Err(Rejected::Contradiction { node: NodeId(1) });
+        assert_eq!(merged(10, short.clone()), refused);
+        short.clean = false;
+        assert!(merged(10, short).is_ok());
         // A later boot tells of less, as the floor has risen since.
         let known = merged(10, told(0, 12, 900)).expect("the first");
         let mut later = told(10, 12, 200);

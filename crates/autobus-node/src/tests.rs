@@ -688,6 +688,9 @@ impl Machine {
             .borrow()
             .log
             .iter()
+            // How far a sequencer is committed is told by the clock, whatever
+            // else goes on.
+            .filter(|(command, _)| !matches!(command, Command::Released { .. }))
             .map(|(command, outcome)| {
                 assert!(outcome.is_ok(), "{outcome:?} for {command:?}");
                 match command {

@@ -3135,6 +3135,70 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
             .map_or_else(|| "-".to_owned(), |e| e.to_string())
     )?;
     writeln!(out, "trim: {}", info.trim.as_deref().unwrap_or("-"))?;
+    if let Some(hold) = &info.trim_hold {
+        if let Some(mark) = &hold.oldest_mark {
+            writeln!(
+                out,
+                "oldest_mark: {} since_ms={} age_ms={} eligible_at_ms={}",
+                mark.through,
+                mark.since_ms
+                    .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                mark.age_ms
+                    .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                mark.eligible_at_ms
+                    .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            )?;
+        } else {
+            writeln!(out, "oldest_mark: -")?;
+        }
+        match hold.reason.as_str() {
+            "unrecovered_epoch" => {
+                if let Some(ep) = &hold.blocking_epoch {
+                    writeln!(
+                        out,
+                        "trim_hold: epoch {}/{} is not recovered (phase={})",
+                        ep.generation, ep.epoch, ep.phase
+                    )?;
+                } else {
+                    writeln!(out, "trim_hold: earlier epoch is not recovered")?;
+                }
+            }
+            "no_mark" => {
+                writeln!(out, "trim_hold: no mark yet")?;
+            }
+            "not_old_enough" => {
+                if let Some(eligible_at) = hold.oldest_mark.as_ref().and_then(|m| m.eligible_at_ms)
+                {
+                    let remaining_ms = eligible_at.saturating_sub(info.registry_time_ms);
+                    writeln!(
+                        out,
+                        "trim_hold: not old enough (remaining_ms={remaining_ms}, retention_ms={})",
+                        hold.retention_ms
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "trim_hold: not old enough (awaiting first tick after mark, retention_ms={})",
+                        hold.retention_ms
+                    )?;
+                }
+            }
+            "ready" => {
+                if let Some(eligible_at) = hold.oldest_mark.as_ref().and_then(|m| m.eligible_at_ms)
+                {
+                    writeln!(
+                        out,
+                        "trim_hold: ready (eligible at registry time {eligible_at} ms)"
+                    )?;
+                } else {
+                    writeln!(out, "trim_hold: ready")?;
+                }
+            }
+            other => {
+                writeln!(out, "trim_hold: {other}")?;
+            }
+        }
+    }
     writeln!(
         out,
         "store_gate: {}",
@@ -3163,7 +3227,7 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
         )?;
     }
     for ep in &info.epochs {
-        writeln!(
+        write!(
             out,
             "epoch {}/{}: phase={} seq={} replicas=[{}] committed={} durable={} repair_from={} stopped={} fenced=[{}]",
             ep.generation,
@@ -3177,6 +3241,10 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
             ep.stopped,
             join_u64(&ep.fenced),
         )?;
+        if ep.floor > 0 {
+            write!(out, " floor={}", ep.floor)?;
+        }
+        writeln!(out)?;
         if let Some(dec) = &ep.decision {
             let losses: Vec<String> = dec
                 .losses
@@ -4204,6 +4272,7 @@ mod tests {
             current_epoch: None,
             high_water: Some(2),
             trim: None,
+            trim_hold: None,
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -4218,6 +4287,7 @@ mod tests {
                 replicas: vec![format!("{gen_id}:1:11")],
                 dedup_window_ms: 120_000,
                 created_slot: 20,
+                floor: 0,
                 superseded_slot: Some(25),
                 last_transition_ms: 10_000,
                 fenced: vec![1],
@@ -4354,6 +4424,173 @@ mod tests {
         assert!(
             list_text.contains("retained_bytes>=4000(lower_bound)"),
             "text={list_text}"
+        );
+    }
+
+    #[test]
+    fn shard_info_text_renders_trim_hold_reasons_and_epoch_floor() {
+        use autobus_nats::{
+            EpochInfo, OldestMarkInfo, ShardInfoResponse, TrimBlockingEpochInfo, TrimHoldInfo,
+        };
+
+        let gen_id = GenerationId([0x44; 16]).to_string();
+        let mut info = ShardInfoResponse {
+            applied_slot: 40,
+            registry_time_ms: 50_000,
+            shard: 0,
+            current_generation: Some(gen_id.clone()),
+            current_epoch: Some(1),
+            high_water: Some(1),
+            trim: Some(format!("{gen_id}:1:5")),
+            trim_hold: Some(TrimHoldInfo {
+                reason: "no_mark".to_owned(),
+                retention_ms: 259_200_000,
+                oldest_mark: None,
+                blocking_epoch: None,
+            }),
+            store_gate: Some(40),
+            write_cap: None,
+            id_hold: None,
+            id_ready: true,
+            stalled: false,
+            epochs: vec![EpochInfo {
+                generation: gen_id.clone(),
+                shard: 0,
+                epoch: 1,
+                phase: "open".into(),
+                sequencer: format!("{gen_id}:1:11"),
+                replicas: vec![format!("{gen_id}:1:11")],
+                dedup_window_ms: 120_000,
+                created_slot: 10,
+                floor: 5,
+                superseded_slot: None,
+                last_transition_ms: 10_000,
+                fenced: Vec::new(),
+                committed_prefix: 40,
+                durable: Vec::new(),
+                durable_prefix: 40,
+                repair_from: 40,
+                repair_ranges: Vec::new(),
+                unheld_repair_ranges: Vec::new(),
+                unheld_search_remaining_s: None,
+                unheld_down_nodes: Vec::new(),
+                stopped: false,
+                recovered_slot: None,
+                decision: None,
+                locations: Vec::new(),
+                blocked_on: Vec::new(),
+                member_evidence: Vec::new(),
+                reported_bytes: None,
+                stop_evidence: None,
+                final_commit: None,
+                receipts: Vec::new(),
+                forced_losses: Vec::new(),
+                abandoned: None,
+            }],
+        };
+
+        let render = |resp: &ShardInfoResponse| {
+            let mut buf = Vec::new();
+            write_shard_info_text(&mut buf, resp).expect("render");
+            String::from_utf8(buf).expect("utf8")
+        };
+
+        let no_mark = render(&info);
+        assert!(no_mark.contains("oldest_mark: -\n"), "text={no_mark}");
+        assert!(
+            no_mark.contains("trim_hold: no mark yet\n"),
+            "text={no_mark}"
+        );
+        assert!(no_mark.contains(" floor=5\n"), "text={no_mark}");
+
+        info.trim_hold = Some(TrimHoldInfo {
+            reason: "not_old_enough".to_owned(),
+            retention_ms: 259_200_000,
+            oldest_mark: Some(OldestMarkInfo {
+                through: format!("{gen_id}:1:40"),
+                since_ms: None,
+                age_ms: None,
+                eligible_at_ms: None,
+            }),
+            blocking_epoch: None,
+        });
+        let unticked = render(&info);
+        assert!(
+            unticked.contains(&format!(
+                "oldest_mark: {gen_id}:1:40 since_ms=- age_ms=- eligible_at_ms=-\n"
+            )),
+            "text={unticked}"
+        );
+        assert!(
+            unticked.contains(
+                "trim_hold: not old enough (awaiting first tick after mark, retention_ms=259200000)\n"
+            ),
+            "text={unticked}"
+        );
+
+        info.trim_hold = Some(TrimHoldInfo {
+            reason: "not_old_enough".to_owned(),
+            retention_ms: 259_200_000,
+            oldest_mark: Some(OldestMarkInfo {
+                through: format!("{gen_id}:1:40"),
+                since_ms: Some(12_000),
+                age_ms: Some(38_000),
+                eligible_at_ms: Some(259_212_000),
+            }),
+            blocking_epoch: None,
+        });
+        let young = render(&info);
+        assert!(
+            young.contains(&format!(
+                "oldest_mark: {gen_id}:1:40 since_ms=12000 age_ms=38000 eligible_at_ms=259212000\n"
+            )),
+            "text={young}"
+        );
+        assert!(
+            young.contains(
+                "trim_hold: not old enough (remaining_ms=259162000, retention_ms=259200000)\n"
+            ),
+            "text={young}"
+        );
+
+        info.trim_hold = Some(TrimHoldInfo {
+            reason: "unrecovered_epoch".to_owned(),
+            retention_ms: 259_200_000,
+            oldest_mark: Some(OldestMarkInfo {
+                through: format!("{gen_id}:2:10"),
+                since_ms: Some(12_000),
+                age_ms: Some(38_000),
+                eligible_at_ms: Some(259_212_000),
+            }),
+            blocking_epoch: Some(TrimBlockingEpochInfo {
+                generation: gen_id.clone(),
+                epoch: 1,
+                phase: "decided".to_owned(),
+            }),
+        });
+        let blocked = render(&info);
+        assert!(
+            blocked.contains(&format!(
+                "trim_hold: epoch {gen_id}/1 is not recovered (phase=decided)\n"
+            )),
+            "text={blocked}"
+        );
+
+        info.trim_hold = Some(TrimHoldInfo {
+            reason: "ready".to_owned(),
+            retention_ms: 259_200_000,
+            oldest_mark: Some(OldestMarkInfo {
+                through: format!("{gen_id}:1:40"),
+                since_ms: Some(12_000),
+                age_ms: Some(259_200_000),
+                eligible_at_ms: Some(259_212_000),
+            }),
+            blocking_epoch: None,
+        });
+        let ready = render(&info);
+        assert!(
+            ready.contains("trim_hold: ready (eligible at registry time 259212000 ms)\n"),
+            "text={ready}"
         );
     }
 }

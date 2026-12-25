@@ -12,6 +12,7 @@ mod holdings;
 pub mod host;
 mod peers;
 mod remote;
+mod trim;
 
 pub use crate::core::{Alert, Answer, AskId, Clock, Config, Core, Outbound, Probe, ReadId, Status};
 

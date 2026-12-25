@@ -753,6 +753,10 @@ impl Sequencer {
                 progress.clear_failure_timers();
                 self.close();
             }
+            // A store that was sent more than once, and all of it is trimmed by
+            // now. Only what every member holds is ever trimmed, so the
+            // member has long said so.
+            StoreAnswer::Refused(Refusal::Trimmed { .. }) => {}
             StoreAnswer::Refused(_) => {
                 self.progress[index].refused = true;
                 let node = self.members[index].replica.node;

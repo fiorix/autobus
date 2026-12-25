@@ -210,6 +210,7 @@ mod tests {
             replicas: vec![boot(1), boot(2), boot(3)],
             dedup_window_ms: 0,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: None,
             phase,
             last_transition_ms: 0,

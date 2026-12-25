@@ -712,7 +712,9 @@ impl Rig {
         // released, so a read that went idle must have delivered it all.
         // Short of that, the only copy of a proven record may be gone.
         let complete = idle && shard.unresolved().next().is_none();
-        let verdict = self.oracle.read(shard, &name, committed, &batch, complete);
+        let verdict = self
+            .oracle
+            .read(shard, &name, None, committed, &batch, complete);
         hold(verdict);
         batch
             .items
@@ -791,6 +793,7 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
             Command::AdvanceProven { .. } => "AdvanceProven",
             Command::StopSequencer { .. } => "StopSequencer",
             Command::Recovered { .. } => "Recovered",
+            Command::Released { .. } => "Released",
             Command::ForceEnd { .. } => "ForceEnd",
             Command::TokenCreate { .. } => "TokenCreate",
             Command::Admit { .. } => "Admit",
