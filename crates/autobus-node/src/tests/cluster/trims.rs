@@ -36,7 +36,7 @@ impl Cluster {
     }
 
     // The epoch that takes what is published to `name`.
-    fn current(&self, name: &str) -> Option<u32> {
+    pub(super) fn current(&self, name: &str) -> Option<u32> {
         let view = self.view();
         let shard = view.shard(shard_of(&queue(name), SHARDS))?;
         shard.current().map(|epoch| epoch.key.epoch.get())

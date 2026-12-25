@@ -245,6 +245,43 @@ fn a_node_with_a_full_disk_gets_no_seats_until_it_has_room() {
 }
 
 #[test]
+fn a_shard_leaves_a_full_disk_only_for_one_with_room() {
+    let mut cluster = Cluster::strict(4);
+    let told = |cluster: &Cluster, full| {
+        let view = cluster.view();
+        view.nodes.values().filter(|node| node.full == full).count()
+    };
+    assert_eq!(cluster.publish(1, "orders", None), Ok((1, 1, false)));
+    let node = cluster.sequencer("orders").expect("an epoch");
+    let through = 1 + node % 4;
+    for member in &cluster.members {
+        member.disk.set_full(true);
+    }
+    cluster.pass(1_000);
+    assert_eq!(told(&cluster, true), 4);
+    // There is nowhere to go. The publisher is told why, and the epoch stays.
+    let taken = cluster.publish(through, "orders", None);
+    assert_eq!(taken, Err(PublishError::CapacityExhausted));
+    cluster.pass(1_000);
+    assert_eq!(cluster.current("orders"), Some(1));
+    for member in &cluster.members {
+        member.disk.set_full(false);
+    }
+    cluster.pass(1_000);
+    assert_eq!(told(&cluster, false), 4);
+    assert_eq!(cluster.publish(through, "orders", None), Ok((1, 2, false)));
+    // Now it alone is full. Nothing of the publish is stored anywhere, so
+    // the publisher may send it again without a doubt.
+    cluster.members[node as usize - 1].disk.set_full(true);
+    cluster.pass(1_000);
+    let taken = cluster.publish(through, "orders", None);
+    assert_eq!(taken, Err(PublishError::ShardUnavailable));
+    cluster.pass(1_000);
+    assert_ne!(cluster.sequencer("orders"), Some(node));
+    assert_eq!(cluster.publish(node, "orders", None), Ok((2, 1, false)));
+}
+
+#[test]
 fn a_dry_run_says_what_would_be_and_changes_nothing() {
     let mut cluster = Cluster::strict(3);
     let steps = |cluster: &Cluster| cluster.log.borrow().applied.len();

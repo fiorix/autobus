@@ -3091,7 +3091,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // The view shows whether the last report arrived.
                 let node = self.view.nodes.get(&self.config.node);
                 let is_news = node.is_some_and(|node| node.full != self.full);
-                if is_news && process.full_told.is_none_or(|again| again <= now) {
+                if !is_news {
+                    process.full_told = None;
+                } else if process.full_told.is_none_or(|again| again <= now) {
                     process.full_told = Some(now + TELL_AGAIN);
                     self.work.push_back(Work::Propose(vec![Command::Capacity {
                         incarnation: boot,
