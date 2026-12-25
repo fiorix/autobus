@@ -7,6 +7,7 @@
 
 mod core;
 pub mod daemon;
+mod holdings;
 pub mod host;
 mod peers;
 mod remote;
