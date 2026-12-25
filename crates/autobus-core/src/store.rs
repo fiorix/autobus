@@ -383,8 +383,9 @@ pub struct ReadPage {
     /// The items found.
     pub items: ReadItems,
     /// Every offset through this one was either returned or proven not to
-    /// match. The scan stopped here because it reached `through` or a
-    /// limit. A match that was withheld lies after it.
+    /// match. The scan stopped here because it reached `through`, a limit,
+    /// or an offset that the store cannot give. A match that was withheld
+    /// lies after it.
     pub scanned_through: Offset,
 }
 

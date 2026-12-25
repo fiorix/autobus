@@ -80,15 +80,6 @@ pub(crate) fn holders(
     found.into_iter().map(|(_, holder)| holder).collect()
 }
 
-/// How far a holder can serve the stretch of `op` that has `hole` in it, or
-/// `None` where the hole is all there is before anything else. One damaged
-/// record takes no other along: each holder gives what it has, and the next
-/// one goes on from there.
-pub(crate) fn before_hole(op: &ReadOp, hole: OffsetRange) -> Option<Offset> {
-    let last = Offset::new(hole.first().get().checked_sub(1)?)?;
-    (op.after < last && last < op.through).then_some(last)
-}
-
 /// Whether `page` can be an answer to `op`. A page of the own store is
 /// taken as it is. One of another node is taken only if it is what was
 /// asked for: records of the queue and the epoch, in order, inside the
@@ -250,19 +241,6 @@ mod tests {
             .iter()
             .map(|holder| (holder.boot.node.0, holder.through.get()))
             .collect()
-    }
-
-    #[test]
-    fn a_holder_serves_what_it_has_before_its_hole() {
-        let range = |a, b| OffsetRange::new(offset(a), offset(b)).expect("a range");
-        let op = stretch(2, 8);
-        assert_eq!(before_hole(&op, range(6, 6)), Some(offset(5)));
-        assert_eq!(before_hole(&op, range(4, 9)), Some(offset(3)));
-        // Nothing before it, or no hole of this stretch: then the same
-        // would only be asked again.
-        for hole in [range(3, 3), range(1, 8), range(9, 9), range(20, 30)] {
-            assert_eq!(before_hole(&op, hole), None, "{hole:?}");
-        }
     }
 
     #[test]
