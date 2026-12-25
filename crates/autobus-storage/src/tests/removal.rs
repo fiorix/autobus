@@ -403,6 +403,16 @@ fn a_file_stays_if_there_is_no_room_to_give_it_up() {
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     assert_eq!(d.bytes(begun), None);
     assert_eq!(parts(&d), [1, 2]);
+    // Somebody makes room, and then that file is begun anew.
+    d.make_room();
+    let cfg = Config {
+        checkpoint_bytes: 1,
+        ..config()
+    };
+    let mut s = d.open(cfg).unwrap();
+    assert_eq!(s.startup().epochs[0].durable, off(9));
+    call(&mut s, StoreOp::BeginBoot(boot(20))).unwrap();
+    assert!(d.bytes("meta.checkpoint").is_some());
 }
 
 #[test]

@@ -60,7 +60,8 @@ struct Image {
     allocated: BTreeMap<String, u64>,
     stable: BTreeMap<String, Vec<u8>>,
     log_names: BTreeSet<String>,
-    // Files that were removed since the last crash. Nobody may ask for one.
+    // Data files and indexes that were removed since the last crash. Nobody may
+    // ask for one: their names do not come back.
     removed: BTreeSet<String>,
     rename: Option<(String, String)>,
     fault: Option<Fault>,
@@ -447,7 +448,9 @@ impl Backend for Memory {
         }
         if i.current.remove(path).is_some() {
             i.allocated.remove(path);
-            i.removed.insert(path.into());
+            if path.starts_with("log/") {
+                i.removed.insert(path.into());
+            }
             i.filled &= !path.ends_with(".data");
         }
         Ok(())
