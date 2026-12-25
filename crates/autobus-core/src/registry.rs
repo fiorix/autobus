@@ -710,16 +710,16 @@ pub enum Command {
         /// The operator's stated reason.
         reason: String,
     },
-    /// Copies of a decided epoch, put on record before it is recovered.
-    /// Until then nobody else would know of them: the node that holds one
-    /// can go down, and its records be declared lost although they are
-    /// there.
+    /// Copies of an epoch whose end is fixed, put on record beside those
+    /// that count for its recovery. Nobody else would know of them: the
+    /// node that holds one can go down, or be back only after the recovery,
+    /// and its records be declared lost although they are there.
     ///
-    /// They join the locations of the epoch and change nothing else. What
-    /// is on record already, or lies in a declared loss, is accepted and
-    /// adds nothing.
+    /// They join the locations of the epoch and change nothing else, before
+    /// the recovery and after it. What is on record already, or lies in a
+    /// declared loss, is accepted and adds nothing.
     Repaired {
-        /// The decided epoch.
+        /// The epoch, decided or recovered.
         key: EpochKey,
         /// What the stores that hold them say.
         receipts: Vec<RepairReceipt>,
@@ -1378,10 +1378,11 @@ pub struct EpochView {
     pub stopped: bool,
     /// The slot that recovered it.
     pub recovered: Option<Slot>,
-    /// Verified locations of its ranges, complete when the epoch is
-    /// recovered. Before that they are the copies made so far, if it takes
-    /// longer: readers ask `replicas`, and repairs read from the sources
-    /// of the decision.
+    /// Verified locations of its ranges. Once the epoch is recovered they
+    /// cover all that is retained, and more can join them: a member that
+    /// was away tells of what it has when it is back. Before that they are
+    /// the copies made so far, if it takes longer: readers ask `replicas`,
+    /// and repairs read from the sources of the decision.
     pub locations: Vec<Location>,
     /// What was recorded about its end. Whoever has to judge the epoch
     /// reads it. The machines do not: what they act on is in the fields

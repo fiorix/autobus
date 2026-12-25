@@ -44,6 +44,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::holdings::{self, Holdings};
 use crate::remote::{Holder, answers, before_hole, holders};
 
 /// The clocks of the machine a node runs on.
@@ -287,6 +288,7 @@ struct Process {
     // evidence and the outcomes of its pending publishes.
     sequencers: BTreeMap<EpochKey, Sequencer>,
     coordinator: Coordinator,
+    holdings: Holdings,
 }
 
 // Messages and proposals waiting to be carried out.
@@ -833,6 +835,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .chain([
                     process.coordinator.next_deadline(),
                     process.replica.next_deadline(),
+                    process
+                        .holdings
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
                 ])
         });
         // A read whose store page is out ends when the page arrives. Its
@@ -2249,8 +2255,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         // Every voter may act for a shard with no current epoch. With one
         // voter that is this node.
         coordinator.set_leads(self.leads);
+        let copied = self.store.startup().copies.iter().map(|copy| copy.key);
         self.process = Some(Process {
             boot,
+            holdings: Holdings::new(boot, copied),
             replica: Replica::new(boot, Arc::clone(&self.view)),
             sequencers: BTreeMap::new(),
             coordinator,
@@ -2370,6 +2378,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.each_sequencer(|sequencer, out| sequencer.on_reply(now, reply.clone(), out));
                 self.wake_reads();
             }
+            Work::ToCoordinator(Reply::Range(reply)) if Holdings::asked(&reply) => {
+                let mut out = Vec::new();
+                if let Some(process) = &mut self.process {
+                    let holdings = &mut process.holdings;
+                    holdings.on_reply(now, &self.view, *reply, &mut out);
+                }
+                self.route_holdings(out);
+            }
             Work::ToCoordinator(reply) => {
                 let mut out = Vec::new();
                 if let Some(process) = &mut self.process {
@@ -2470,6 +2486,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         process
             .coordinator
             .on_view(now, Arc::clone(&view), &mut recovery);
+        let mut held = Vec::new();
+        if !stopping {
+            process.holdings.on_view(now, &view, &mut held);
+        }
         // A sequencer that lacks the message IDs of earlier epochs gets
         // them from this node's store, once every one of those epochs is
         // recovered. A history that changed under a scan starts it anew.
@@ -2507,6 +2527,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.route_sequencer(key, out);
         }
         self.route_coordinator(recovery);
+        self.route_holdings(held);
         self.scan_ids();
         self.wake_reads();
     }
@@ -2771,8 +2792,30 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    fn route_holdings(&mut self, out: Vec<holdings::Output>) {
+        for output in out {
+            self.work.push_back(match output {
+                holdings::Output::Verify(call) => Work::Request(Request::Verify(call)),
+                holdings::Output::Tell(commands) => Work::Propose(commands),
+            });
+        }
+    }
+
     fn route_replica(&mut self, out: Vec<replica::Output>) {
         for output in out {
+            // Whoever asked for a copy can be gone by the time it is made.
+            if let replica::Output::Reply { reply, .. } = &output
+                && let Reply::Range(reply) = reply
+                && let Ok(RangeDone::Verified(receipt)) = &reply.result
+                && !Holdings::asked(reply)
+                && self.status == Status::Running
+                && let Some(process) = &mut self.process
+            {
+                let mut held = Vec::new();
+                let holdings = &mut process.holdings;
+                holdings.copied(self.now, &self.view, receipt.key, &mut held);
+                self.route_holdings(held);
+            }
             match output {
                 replica::Output::Reply { origin, reply } if origin.link == LOCAL_LINK => {
                     self.work.push_back(match reply {
@@ -2830,9 +2873,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.coordinator.on_timeout(now, &mut recovery);
             let mut copies = Vec::new();
             process.replica.on_timeout(now, &mut copies);
+            let mut held = Vec::new();
+            if self.status == Status::Running {
+                process.holdings.on_timeout(now, &self.view, &mut held);
+            }
             self.each_sequencer(|sequencer, out| sequencer.on_timeout(now, out));
             self.route_coordinator(recovery);
             self.route_replica(copies);
+            self.route_holdings(held);
         }
         // A publish that went to another node and was never answered.
         let overdue: Vec<u64> = self

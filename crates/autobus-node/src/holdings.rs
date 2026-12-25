@@ -1,0 +1,845 @@
+//! What this node holds of recovered epochs without being on record for it.
+//!
+//! An epoch can be recovered while one of its members is away. The member
+//! comes back with everything it had, and nobody knows: no reader asks it,
+//! and once the others have lost a record, it would be given up although it
+//! is here. So a node that runs goes through the recovered epochs of which
+//! its store may have something, has the store read back and check what the
+//! registry does not list, and tells the registry.
+//!
+//! What is listed stays listed across restarts, so a stretch is told once,
+//! and a long history costs a node that starts nothing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use autobus_core::id::{EpochKey, Incarnation, Offset, Roles};
+use autobus_core::range::{OffsetRange, intersect, retained, union, without};
+use autobus_core::registry::{
+    Command, EpochView, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
+};
+use autobus_core::time::MonoTime;
+use autobus_core::wire::{DecisionRef, RangeCall, RangeDone, RangeError, RangeReply};
+
+/// How long the store may work on one stretch. Each time that runs out the
+/// next may take twice as long, up to the longest.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const VERIFY_TIMEOUT_MAX: Duration = Duration::from_secs(640);
+
+/// How much longer an answer is waited for.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// When to ask again after there was no answer that settles anything.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long what was told may take to come on record before it is told
+/// again.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
+
+/// The most epochs that wait to be told of. They go out in one proposal.
+const MAX_FOUND: usize = 256;
+
+/// The calls made here are numbered from this one, so that their answers
+/// are not taken for answers to the coordinator, which counts from one.
+const FIRST_CALL: u64 = 1 << 63;
+
+/// What is to be done.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Output {
+    /// The node's own replica verifies a stretch.
+    Verify(RangeCall),
+    /// The registry is told of copies.
+    Tell(Vec<Command>),
+}
+
+/// The epochs this node has yet to look into, and what came of the others.
+pub(crate) struct Holdings {
+    boot: Incarnation,
+    // Epochs of which the store has copies, whether or not this node was a
+    // member.
+    copied: BTreeSet<EpochKey>,
+    // Each shard as it was last gone through. As long as it is the same
+    // there is nothing new in it.
+    seen: Vec<Arc<ShardView>>,
+    // Epochs that may have something to tell.
+    todo: BTreeSet<EpochKey>,
+    // What the store said it does not have. It is not asked for that again
+    // in this process, unless a copy was made since.
+    absent: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    // What the store has and the registry does not list yet, and which of
+    // it was told.
+    found: BTreeMap<EpochKey, RepairReceipt>,
+    told: BTreeSet<EpochKey>,
+    tell_at: Option<MonoTime>,
+    // The stretch the store is at, and until when it is waited for.
+    asked: Option<(RangeCall, MonoTime)>,
+    ask_at: Option<MonoTime>,
+    calls: u64,
+    timeout: Duration,
+    // Whether the registry takes this node's word now, and whether this
+    // node may hold copies of epochs it was no member of.
+    heard: bool,
+    stores: bool,
+}
+
+impl Holdings {
+    /// For the process `boot`, whose store had copies of `copied` when it
+    /// was opened.
+    pub(crate) fn new(boot: Incarnation, copied: impl IntoIterator<Item = EpochKey>) -> Self {
+        Self {
+            boot,
+            copied: copied.into_iter().collect(),
+            seen: Vec::new(),
+            todo: BTreeSet::new(),
+            absent: BTreeMap::new(),
+            found: BTreeMap::new(),
+            told: BTreeSet::new(),
+            tell_at: None,
+            asked: None,
+            ask_at: None,
+            calls: 0,
+            timeout: VERIFY_TIMEOUT,
+            heard: false,
+            stores: false,
+        }
+    }
+
+    /// Whether `reply` answers a call that was made here.
+    pub(crate) fn asked(reply: &RangeReply) -> bool {
+        reply.call.id >= FIRST_CALL
+    }
+
+    /// When to call [`on_timeout`](Self::on_timeout) at the latest.
+    pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
+        let answer = self.asked.as_ref().map(|(_, until)| *until);
+        let ask = self
+            .ask_at
+            .filter(|_| self.heard && self.asked.is_none() && !self.todo.is_empty());
+        let tell = self
+            .tell_at
+            .filter(|_| self.heard && !self.found.is_empty());
+        [answer, ask, tell].into_iter().flatten().min()
+    }
+
+    /// Takes in a new state of the registry.
+    pub(crate) fn on_view(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
+        let node = view.nodes.get(&self.boot.node);
+        let stores = node.is_some_and(|node| node.roles.contains(Roles::STORAGE));
+        if self.stores != stores {
+            self.stores = stores;
+            self.seen.clear();
+        }
+        let mut changed = self.seen.len() != view.shards.len();
+        for (at, shard) in view.shards.iter().enumerate() {
+            if self
+                .seen
+                .get(at)
+                .is_some_and(|seen| Arc::ptr_eq(seen, shard))
+            {
+                continue;
+            }
+            changed = true;
+            for epoch in &shard.epochs {
+                self.look(epoch);
+            }
+        }
+        if changed {
+            self.seen.clone_from(&view.shards);
+            let known = |key: &EpochKey| view.epoch(*key).is_some();
+            self.copied.retain(known);
+            self.todo.retain(known);
+            self.absent.retain(|key, _| known(key));
+            self.found.retain(|key, _| known(key));
+        }
+        self.step(now, view, out);
+    }
+
+    /// Takes the answer to a call that was made here.
+    pub(crate) fn on_reply(
+        &mut self,
+        now: MonoTime,
+        view: &RegistryView,
+        reply: RangeReply,
+        out: &mut Vec<Output>,
+    ) {
+        let RangeReply { call, result } = reply;
+        if self.asked.is_none_or(|(asked, _)| asked != call) {
+            return;
+        }
+        self.asked = None;
+        match result {
+            Ok(RangeDone::Verified(receipt)) if self.proves(&call, &receipt) => {
+                self.timeout = VERIFY_TIMEOUT;
+                let found = self.found.entry(call.key).or_insert(RepairReceipt {
+                    ranges: Vec::new(),
+                    ..receipt
+                });
+                found.ranges.push(call.range);
+                found.ranges = union(std::mem::take(&mut found.ranges));
+                // It may be on record by now, or in a declared loss.
+                if let Some(epoch) = view.epoch(call.key) {
+                    self.look(epoch);
+                }
+            }
+            Err(RangeError::Unavailable(gap) | RangeError::Corrupt(gap)) => {
+                self.timeout = VERIFY_TIMEOUT;
+                let absent = self.absent.entry(call.key).or_default();
+                // A gap elsewhere says nothing of the stretch, and asking
+                // the same again would bring the same.
+                absent.push(intersect(gap, call.range).unwrap_or(call.range));
+                *absent = union(std::mem::take(absent));
+            }
+            Err(RangeError::OutOfTime) => self.out_of_time(now),
+            _ => self.ask_at = Some(now + ASK_AGAIN),
+        }
+        self.step(now, view, out);
+    }
+
+    /// Does what is due.
+    pub(crate) fn on_timeout(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
+        if self.asked.is_some_and(|(_, until)| now >= until) {
+            self.asked = None;
+            self.out_of_time(now);
+        }
+        self.step(now, view, out);
+    }
+
+    /// The store made a copy of a stretch of `key` for somebody.
+    pub(crate) fn copied(
+        &mut self,
+        now: MonoTime,
+        view: &RegistryView,
+        key: EpochKey,
+        out: &mut Vec<Output>,
+    ) {
+        self.copied.insert(key);
+        self.absent.remove(&key);
+        if let Some(epoch) = view.epoch(key) {
+            self.look(epoch);
+        }
+        self.step(now, view, out);
+    }
+
+    fn out_of_time(&mut self, now: MonoTime) {
+        self.timeout = (self.timeout * 2).min(VERIFY_TIMEOUT_MAX);
+        self.ask_at = Some(now + ASK_AGAIN);
+    }
+
+    fn proves(&self, call: &RangeCall, receipt: &RepairReceipt) -> bool {
+        receipt.key == call.key
+            && receipt.holder == self.boot
+            && call
+                .decision
+                .is_some_and(|decision| decision.decided_at == receipt.decided_at)
+            && receipt.ranges.iter().any(|range| range.covers(&call.range))
+    }
+
+    // Sees whether there is something to ask or to tell about `epoch`.
+    fn look(&mut self, epoch: &EpochView) {
+        let missing = self.missing(epoch);
+        if let Some(found) = self.found.get_mut(&epoch.key) {
+            let still = found.ranges.iter().flat_map(|range| {
+                let parts = missing.iter().filter_map(|part| intersect(*range, *part));
+                parts.collect::<Vec<_>>()
+            });
+            found.ranges = union(still.collect());
+            if found.ranges.is_empty() {
+                self.found.remove(&epoch.key);
+            }
+        }
+        if self.unasked(epoch, &missing).is_empty() {
+            self.todo.remove(&epoch.key);
+        } else {
+            self.todo.insert(epoch.key);
+        }
+    }
+
+    // What is retained of `epoch` and not on record as held by this node,
+    // if the epoch is recovered and this node may hold anything of it.
+    fn missing(&self, epoch: &EpochView) -> Vec<OffsetRange> {
+        let node = self.boot.node;
+        let member = epoch
+            .replica(node)
+            .is_some_and(|member| member.generation == self.boot.generation);
+        let Some(decision) = &epoch.decision else {
+            return Vec::new();
+        };
+        let copied = self.stores && self.copied.contains(&epoch.key);
+        if epoch.phase != Phase::Recovered || !(member || copied) {
+            return Vec::new();
+        }
+        let listed = epoch.locations.iter().filter(|copy| copy.node == node);
+        without(
+            &retained(Offset::ZERO, decision.end, &decision.losses),
+            &union(listed.map(|copy| copy.range).collect()),
+        )
+    }
+
+    // The part of `missing` that the store was not asked about yet.
+    fn unasked(&self, epoch: &EpochView, missing: &[OffsetRange]) -> Vec<OffsetRange> {
+        let absent = self.absent.get(&epoch.key).into_iter().flatten();
+        let found = self.found.get(&epoch.key);
+        let found = found.into_iter().flat_map(|receipt| &receipt.ranges);
+        without(missing, &union(absent.chain(found).copied().collect()))
+    }
+
+    fn step(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
+        self.heard = view.active_generation() == Some(self.boot.generation)
+            && !view.is_banned(self.boot)
+            && view.nodes.get(&self.boot.node).is_some_and(|node| {
+                node.boot == Some(self.boot.boot_slot)
+                    && !matches!(node.state, NodeState::Blocked | NodeState::Removed)
+            });
+        if !self.heard {
+            return;
+        }
+        self.ask(now, view, out);
+        self.tell(now, out);
+    }
+
+    // One stretch at a time, so that a node that comes back to a long
+    // history leaves its store to its clients.
+    fn ask(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
+        if self.ask_at.is_some_and(|at| now >= at) {
+            self.ask_at = None;
+        }
+        if self.asked.is_some() || self.ask_at.is_some() || self.found.len() >= MAX_FOUND {
+            return;
+        }
+        while let Some(key) = self.todo.first().copied() {
+            let next = view.epoch(key).and_then(|epoch| {
+                let range = *self.unasked(epoch, &self.missing(epoch)).first()?;
+                Some((epoch.decision.as_ref()?, range))
+            });
+            let Some((decision, range)) = next else {
+                self.todo.remove(&key);
+                continue;
+            };
+            let call = RangeCall {
+                id: FIRST_CALL + self.calls,
+                to: self.boot,
+                key,
+                required_slot: decision.decided_at,
+                decision: Some(DecisionRef {
+                    decided_at: decision.decided_at,
+                    version: decision.version,
+                }),
+                range,
+                timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            };
+            self.calls += 1;
+            self.asked = Some((call, now + self.timeout + GRACE));
+            out.push(Output::Verify(call));
+            return;
+        }
+    }
+
+    // One proposal at a time. What is found while one is out goes with the
+    // next.
+    fn tell(&mut self, now: MonoTime, out: &mut Vec<Output>) {
+        let found = &self.found;
+        self.told.retain(|key| found.contains_key(key));
+        if self.told.is_empty() {
+            self.tell_at = None;
+        }
+        if self.found.is_empty() || self.tell_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.tell_at = Some(now + TELL_AGAIN);
+        self.told = self.found.keys().copied().collect();
+        let commands = self.found.iter().map(|(key, receipt)| Command::Repaired {
+            key: *key,
+            receipts: vec![receipt.clone()],
+        });
+        out.push(Output::Tell(commands.collect()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use autobus_core::id::{
+        ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, ShardId, Slot,
+    };
+    use autobus_core::range::LossRange;
+    use autobus_core::registry::{ClusterView, Decision, Location, NodeView, Settings};
+
+    use super::*;
+
+    const GENERATION: GenerationId = GenerationId([1; 16]);
+
+    fn offset(value: u64) -> Offset {
+        Offset::new(value).expect("offset")
+    }
+
+    fn range(first: u64, last: u64) -> OffsetRange {
+        OffsetRange::new(offset(first), offset(last)).expect("range")
+    }
+
+    fn at(ms: u64) -> MonoTime {
+        MonoTime::ZERO + Duration::from_millis(ms)
+    }
+
+    fn boot(node: u64, slot: u64) -> Incarnation {
+        Incarnation {
+            generation: GENERATION,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        }
+    }
+
+    // This process: the third node, which was assigned at boot 3 and has
+    // started again since.
+    fn me() -> Incarnation {
+        boot(3, 30)
+    }
+
+    fn key(epoch: u32) -> EpochKey {
+        EpochKey {
+            generation: GENERATION,
+            shard: ShardId(0),
+            epoch: Epoch::new(epoch).expect("epoch"),
+        }
+    }
+
+    // Epoch `number` of nodes 1 to 3, recovered with the end at 10 and on
+    // record at the first two.
+    fn recovered(number: u32) -> EpochView {
+        let copy = |node| Location {
+            node: NodeId(node),
+            range: range(1, 10),
+        };
+        EpochView {
+            key: key(number),
+            sequencer: boot(1, 1),
+            replicas: (1..=3).map(|node| boot(node, node)).collect(),
+            dedup_window_ms: 0,
+            created: Slot(8),
+            superseded: Some(Slot(9)),
+            phase: Phase::Recovered,
+            last_transition_ms: 0,
+            fenced: Vec::new(),
+            committed_prefix: offset(10),
+            durable: vec![offset(10); 3],
+            decision: Some(Decision {
+                decided_at: Slot(20),
+                version: 0,
+                end: offset(10),
+                losses: Vec::new(),
+                sources: Vec::new(),
+                retained_bytes: None,
+            }),
+            stopped: true,
+            recovered: Some(Slot(21)),
+            locations: vec![copy(1), copy(2)],
+            evidence: Arc::default(),
+        }
+    }
+
+    fn view(epochs: Vec<EpochView>) -> RegistryView {
+        let node = NodeView {
+            replica: ReplicaId(3),
+            key: NodeKey([3; 32]),
+            url: String::new(),
+            zone: None,
+            roles: Roles::STORAGE,
+            weight: 1,
+            state: NodeState::Active,
+            up: true,
+            boot: Some(me().boot_slot),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        };
+        RegistryView {
+            applied: Slot(40),
+            time_ms: 0,
+            tick_seq: 0,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([1; 16]),
+                cluster_version: 1,
+                generations: vec![GENERATION],
+                shard_count: 1,
+                max_payload: 1,
+                max_dedup_window_ms: 0,
+                settings: Settings::default(),
+                voters: Vec::new(),
+                change: None,
+            }),
+            nodes: Arc::new(BTreeMap::from([(NodeId(3), node)])),
+            keys: Arc::default(),
+            tokens: Arc::default(),
+            shards: vec![Arc::new(ShardView {
+                shard: ShardId(0),
+                current: None,
+                epochs: epochs.into_iter().map(Arc::new).collect(),
+                high_water: None,
+                trim: None,
+                store_gate: None,
+                write_cap: None,
+                id_hold: None,
+            })],
+        }
+    }
+
+    fn with_node(epochs: Vec<EpochView>, edit: impl FnOnce(&mut NodeView)) -> RegistryView {
+        let mut view = view(epochs);
+        let nodes = Arc::make_mut(&mut view.nodes);
+        edit(nodes.get_mut(&NodeId(3)).expect("this node"));
+        view
+    }
+
+    // `epoch` with `ranges` on record as held by this node too.
+    fn listed(mut epoch: EpochView, ranges: &[OffsetRange]) -> EpochView {
+        epoch.locations.extend(ranges.iter().map(|range| Location {
+            node: NodeId(3),
+            range: *range,
+        }));
+        epoch
+    }
+
+    // The module with the time and the view it has last seen.
+    struct Rig {
+        holdings: Holdings,
+        view: RegistryView,
+        now: u64,
+        out: Vec<Output>,
+    }
+
+    impl Rig {
+        fn new(copied: &[EpochKey], view: RegistryView) -> Self {
+            let mut rig = Self {
+                holdings: Holdings::new(me(), copied.iter().copied()),
+                view: view.clone(),
+                now: 0,
+                out: Vec::new(),
+            };
+            rig.show(view);
+            rig
+        }
+
+        fn show(&mut self, view: RegistryView) {
+            self.view = view;
+            self.holdings
+                .on_view(at(self.now), &self.view, &mut self.out);
+            self.is_not_due();
+        }
+
+        fn wait(&mut self, ms: u64) {
+            self.now += ms;
+            self.holdings
+                .on_timeout(at(self.now), &self.view, &mut self.out);
+            self.is_not_due();
+        }
+
+        fn reply(&mut self, call: RangeCall, result: Result<RangeDone, RangeError>) {
+            let reply = RangeReply { call, result };
+            assert!(Holdings::asked(&reply));
+            self.holdings
+                .on_reply(at(self.now), &self.view, reply, &mut self.out);
+            self.is_not_due();
+        }
+
+        fn verified(&mut self, call: RangeCall) {
+            let receipt = RepairReceipt {
+                key: call.key,
+                decided_at: call.decision.expect("a decision").decided_at,
+                holder: call.to,
+                ranges: vec![call.range],
+            };
+            self.reply(call, Ok(RangeDone::Verified(receipt)));
+        }
+
+        // Nothing stays due after it was done, or the host would never rest.
+        fn is_not_due(&self) {
+            let due = self.holdings.next_deadline();
+            assert!(due.is_none_or(|due| due > at(self.now)), "{due:?}");
+        }
+
+        // The one call that was made since the last look, if any.
+        fn call(&mut self) -> Option<RangeCall> {
+            match std::mem::take(&mut self.out)[..] {
+                [] => None,
+                [Output::Verify(call)] => Some(call),
+                ref other => panic!("expected one call, got {other:?}"),
+            }
+        }
+
+        // What was told since the last look, by epoch, in one proposal.
+        fn told(&mut self) -> Vec<(u32, Vec<OffsetRange>)> {
+            let told = std::mem::take(&mut self.out).into_iter();
+            let mut told = told.filter_map(|output| match output {
+                Output::Tell(commands) => Some(commands),
+                Output::Verify(_) => None,
+            });
+            let commands = told.next().unwrap_or_default();
+            assert_eq!(told.next(), None, "one proposal at a time");
+            let receipts = commands.into_iter().map(|command| match command {
+                Command::Repaired { key, receipts } => {
+                    let [receipt] = &receipts[..] else {
+                        panic!("one receipt for each epoch, got {receipts:?}");
+                    };
+                    assert_eq!((receipt.key, receipt.holder), (key, me()));
+                    (key.epoch.get(), receipt.ranges.clone())
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+            receipts.collect()
+        }
+    }
+
+    #[test]
+    fn a_member_that_is_not_listed_has_its_store_checked_and_tells_once() {
+        let mut rig = Rig::new(&[], view(vec![recovered(1)]));
+        let call = rig.call().expect("a call");
+        assert_eq!((call.to, call.key), (me(), key(1)));
+        assert_eq!((call.range, call.required_slot), (range(1, 10), Slot(20)));
+        rig.verified(call);
+        assert_eq!(rig.told(), [(1, vec![range(1, 10)])]);
+        // It is told again for as long as it does not show, at a pace.
+        rig.wait(4_999);
+        assert_eq!(rig.told(), []);
+        rig.wait(1);
+        assert_eq!(rig.told(), [(1, vec![range(1, 10)])]);
+        rig.show(view(vec![listed(recovered(1), &[range(1, 10)])]));
+        rig.wait(60_000);
+        assert_eq!(rig.out, []);
+        assert_eq!(rig.holdings.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_start_with_everything_on_record_asks_the_store_nothing() {
+        let epochs = (1..=100).map(|n| listed(recovered(n), &[range(1, 10)]));
+        let mut rig = Rig::new(&[key(5)], view(epochs.collect()));
+        rig.wait(60_000);
+        assert_eq!(rig.out, []);
+        assert_eq!(rig.holdings.next_deadline(), None);
+    }
+
+    #[test]
+    fn only_what_is_retained_and_not_listed_is_asked_for() {
+        // Offsets 4 and 5 are declared lost, and 8 to 10 are on record.
+        let mut epoch = listed(recovered(1), &[range(8, 10)]);
+        epoch.decision.as_mut().expect("a decision").losses = vec![LossRange::bounded(range(4, 5))];
+        let mut rig = Rig::new(&[], view(vec![epoch]));
+        let lower = rig.call().expect("a call");
+        assert_eq!(lower.range, range(1, 3));
+        rig.verified(lower);
+        let [Output::Verify(upper), Output::Tell(_)] = rig.out[..] else {
+            panic!("expected a call and a proposal, got {:?}", rig.out);
+        };
+        assert_eq!(upper.range, range(6, 7));
+        assert_eq!(rig.told(), [(1, vec![range(1, 3)])]);
+        // What comes while a proposal is out goes with the next.
+        rig.verified(upper);
+        assert_eq!(rig.told(), []);
+        rig.wait(5_000);
+        assert_eq!(rig.told(), [(1, vec![range(1, 3), range(6, 7)])]);
+    }
+
+    #[test]
+    fn an_epoch_that_is_not_recovered_is_left_to_its_coordinator() {
+        let mut epoch = recovered(1);
+        epoch.phase = Phase::Decided;
+        let mut rig = Rig::new(&[key(1)], view(vec![epoch]));
+        assert_eq!(rig.call(), None);
+        rig.show(view(vec![recovered(1)]));
+        assert!(rig.call().is_some());
+    }
+
+    #[test]
+    fn a_copy_for_somebody_else_is_told_of_by_a_node_that_stores() {
+        let mut epoch = recovered(1);
+        epoch.replicas = vec![boot(1, 1), boot(2, 2), boot(4, 4)];
+        // Nothing says that the store has any of it.
+        let mut rig = Rig::new(&[], view(vec![epoch.clone()]));
+        assert_eq!(rig.call(), None);
+        // It is made while this process runs.
+        rig.holdings.copied(at(0), &rig.view, key(1), &mut rig.out);
+        assert!(rig.call().is_some());
+        // It was there when the process started. The registry lists no
+        // copy of a node that is not to store any, until it is again.
+        let bare = with_node(vec![epoch.clone()], |node| node.roles = Roles::SEQUENCER);
+        let mut rig = Rig::new(&[key(1)], bare);
+        assert_eq!(rig.call(), None);
+        rig.show(view(vec![epoch]));
+        assert!(rig.call().is_some());
+    }
+
+    #[test]
+    fn what_the_store_does_not_have_is_not_asked_for_again() {
+        let mut rig = Rig::new(&[], view(vec![recovered(1)]));
+        let whole = rig.call().expect("a call");
+        rig.reply(whole, Err(RangeError::Unavailable(range(4, 6))));
+        let lower = rig.call().expect("a call");
+        assert_eq!(lower.range, range(1, 3));
+        rig.verified(lower);
+        let [Output::Verify(upper), Output::Tell(_)] = rig.out[..] else {
+            panic!("expected a call and a proposal, got {:?}", rig.out);
+        };
+        assert_eq!(upper.range, range(7, 10));
+        rig.out.clear();
+        // The damage can reach out of what was asked for, or lie elsewhere.
+        rig.reply(upper, Err(RangeError::Corrupt(range(1, 2))));
+        rig.show(view(vec![listed(recovered(1), &[range(1, 3)])]));
+        rig.wait(60_000);
+        assert_eq!(rig.out, []);
+        // Unless somebody has it make a copy.
+        rig.holdings
+            .copied(at(rig.now), &rig.view, key(1), &mut rig.out);
+        assert_eq!(rig.call().map(|call| call.range), Some(range(4, 10)));
+    }
+
+    #[test]
+    fn nothing_is_done_while_the_registry_takes_no_word_from_this_boot() {
+        let blocked: fn(&mut NodeView) = |node| node.state = NodeState::Blocked;
+        let removed: fn(&mut NodeView) = |node| node.state = NodeState::Removed;
+        let banned: fn(&mut NodeView) = |node| node.banned = vec![me()];
+        let older: fn(&mut NodeView) = |node| node.boot = Some(Slot(3));
+        for edit in [blocked, removed, banned, older] {
+            let mut rig = Rig::new(&[], with_node(vec![recovered(1)], edit));
+            rig.wait(60_000);
+            assert_eq!(rig.out, []);
+            assert_eq!(rig.holdings.next_deadline(), None);
+            // It begins once its boot is on record.
+            rig.show(view(vec![recovered(1)]));
+            let call = rig.call().expect("a call");
+            // And stops where it is when that changes.
+            rig.show(with_node(vec![recovered(1)], edit));
+            rig.verified(call);
+            rig.wait(60_000);
+            assert_eq!(rig.out, []);
+            assert_eq!(rig.holdings.next_deadline(), None);
+        }
+        let mut other = view(vec![recovered(1)]);
+        Arc::make_mut(&mut other.cluster).generations = vec![GENERATION, GenerationId([2; 16])];
+        assert_eq!(Rig::new(&[], other).out, []);
+    }
+
+    #[test]
+    fn a_store_that_does_not_answer_is_asked_again_and_given_longer() {
+        let mut rig = Rig::new(&[], view(vec![recovered(1)]));
+        let first = rig.call().expect("a call");
+        assert_eq!(first.timeout_ms, 10_000);
+        // It had no room: nothing was looked at yet.
+        rig.reply(first, Err(RangeError::Busy));
+        rig.wait(4_999);
+        assert_eq!(rig.call(), None);
+        rig.wait(1);
+        let second = rig.call().expect("a call");
+        assert_eq!(second.timeout_ms, 10_000);
+        // It says nothing at all.
+        rig.wait(11_000);
+        rig.wait(5_000);
+        let third = rig.call().expect("a call");
+        assert_eq!(third.timeout_ms, 20_000);
+        // An answer to a call that was given up on is dropped.
+        rig.verified(second);
+        assert_eq!(rig.out, []);
+        rig.reply(third, Err(RangeError::OutOfTime));
+        rig.wait(5_000);
+        let mut call = rig.call().expect("a call");
+        assert_eq!(call.timeout_ms, 40_000);
+        for _ in 0..10 {
+            rig.reply(call, Err(RangeError::OutOfTime));
+            rig.wait(5_000);
+            call = rig.call().expect("a call");
+        }
+        assert_eq!(call.timeout_ms, 640_000);
+        // One that is done is no measure for the next.
+        rig.verified(call);
+        assert_eq!(rig.told().len(), 1);
+        rig.show(view(vec![
+            listed(recovered(1), &[range(1, 10)]),
+            recovered(2),
+        ]));
+        assert_eq!(rig.call().map(|call| call.timeout_ms), Some(10_000));
+    }
+
+    #[test]
+    fn a_receipt_that_is_not_about_the_call_proves_nothing() {
+        let mut rig = Rig::new(&[], view(vec![recovered(1)]));
+        let call = rig.call().expect("a call");
+        let receipt = RepairReceipt {
+            key: call.key,
+            decided_at: Slot(20),
+            holder: me(),
+            ranges: vec![call.range],
+        };
+        let others = [
+            RepairReceipt {
+                key: key(2),
+                ..receipt.clone()
+            },
+            RepairReceipt {
+                decided_at: Slot(19),
+                ..receipt.clone()
+            },
+            RepairReceipt {
+                holder: boot(3, 3),
+                ..receipt.clone()
+            },
+            RepairReceipt {
+                ranges: vec![range(1, 9)],
+                ..receipt
+            },
+        ];
+        let mut call = Some(call);
+        for other in others {
+            rig.reply(call.expect("a call"), Ok(RangeDone::Verified(other)));
+            assert_eq!(rig.out, []);
+            rig.wait(5_000);
+            call = rig.call();
+        }
+    }
+
+    #[test]
+    fn a_long_history_goes_out_a_payload_at_a_time() {
+        let epochs = MAX_FOUND as u32 + 40;
+        let mut on_record = BTreeSet::new();
+        let shown = |on_record: &BTreeSet<u32>| {
+            let all = (1..=epochs).map(|n| match on_record.contains(&n) {
+                true => listed(recovered(n), &[range(1, 10)]),
+                false => recovered(n),
+            });
+            view(all.collect())
+        };
+        let mut rig = Rig::new(&[], shown(&on_record));
+        let mut proposals = Vec::new();
+        let mut calls = 0;
+        while on_record.len() < epochs as usize {
+            // The registry takes its time: the store is through long before.
+            let mut waiting = Vec::new();
+            loop {
+                let out = std::mem::take(&mut rig.out);
+                if out.is_empty() {
+                    break;
+                }
+                for output in out {
+                    match output {
+                        Output::Verify(call) => {
+                            calls += 1;
+                            rig.verified(call);
+                        }
+                        Output::Tell(commands) => waiting.push(commands),
+                    }
+                }
+            }
+            if waiting.is_empty() {
+                rig.wait(5_000);
+                continue;
+            }
+            for commands in waiting {
+                proposals.push(commands.len());
+                on_record.extend(commands.iter().map(|command| match command {
+                    Command::Repaired { key, .. } => key.epoch.get(),
+                    other => panic!("unexpected {other:?}"),
+                }));
+            }
+            rig.show(shown(&on_record));
+        }
+        assert_eq!(calls, epochs, "each is asked for once");
+        assert!(proposals.iter().all(|count| *count <= MAX_FOUND));
+        assert!(proposals.len() <= 4, "{proposals:?}");
+    }
+}

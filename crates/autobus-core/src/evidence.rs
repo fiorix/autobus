@@ -274,8 +274,13 @@ fn merge_tail(
 // `later` without anything that `earlier` or it says is damaged or gone.
 //
 // Reports carry no order, so the later one can be a delayed copy from
-// before the damage. A fenced member gains no records, and what it verifies
-// again it can prove with a repair receipt.
+// before the damage. That is why a member names what it lost: it stays
+// gone, whichever report comes first. What it verifies again it can prove
+// with a repair receipt.
+//
+// A later one that has more, where nothing was named as gone, is taken at
+// its word. If that is wrong, a record is looked for in vain. The other
+// way round one would be given up that is there.
 fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
     let mut withdrawn = without(&earlier.held(), &later.held());
     withdrawn.extend(&earlier.unavailable);
