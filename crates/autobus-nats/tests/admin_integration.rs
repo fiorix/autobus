@@ -1,5 +1,6 @@
-//! Integration tests for `$AB.API.INFO`, `$AB.API.NODE.LIST`,
-//! `$AB.API.NODE.PROMOTE`, `$AB.API.SHARD.LIST`, `$AB.API.SHARD.INFO`,
+//! Integration tests for `$AB.API.INFO`, `$AB.API.CONFIG.SET`,
+//! `$AB.API.NODE.{LIST,DRAIN,UNDRAIN,PROMOTE,DEMOTE}`,
+//! `$AB.API.CLUSTER.CANCEL_VOTERS`, `$AB.API.SHARD.{LIST,INFO,CONFIRM_STOP,FORCE_END,ABANDON_EPOCH}`,
 //! `$AB.API.TOKEN.LIST`, and `$AB.API.KEY.LIST` over the NATS WebSocket edge.
 
 #[path = "common/stub.rs"]
@@ -17,9 +18,9 @@ use autobus_core::ingress::{AdminError, Backend};
 use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
-    Abandoned, ClusterView, Command, Decision, EpochEvidence, EpochView, FenceReceipt, ForcedLoss,
-    IdHold, Location, Mark, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Rejected,
-    RepairReceipt, Settings, ShardView, StopEvidence, Suspicion, TailReport, TokenView,
+    Abandoned, Applied, ClusterView, Command, Decision, EpochEvidence, EpochView, FenceReceipt,
+    ForcedLoss, IdHold, Location, Mark, MemberEvidence, NodeState, NodeView, Phase, RegistryView,
+    Rejected, RepairReceipt, Settings, ShardView, StopEvidence, Suspicion, TailReport, TokenView,
     VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
@@ -31,8 +32,9 @@ use autobus_nats::proto::{
     ConnectInfo, ServerOp, ServerParser, encode_connect, encode_pub, encode_sub,
 };
 use autobus_nats::{
-    Client, ClientConfig, ClientError, ErrorEnvelope, KeyListRequest, LossRangeInfo,
-    MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeListRequest, NodePromoteRequest, OffsetRangeInfo,
+    Client, ClientConfig, ClientError, ClusterCancelVotersRequest, ConfigSetRequest, ErrorEnvelope,
+    KeyListRequest, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeDemoteRequest,
+    NodeDrainRequest, NodeListRequest, NodePromoteRequest, NodeUndrainRequest, OffsetRangeInfo,
     ReviewedEndInfo, Server, ServerConfig, ShardAbandonEpochRequest, ShardConfirmStopRequest,
     ShardForceEndRequest, ShardInfoResponse, ShardListRequest, TokenListRequest, encode_lower_hex,
     encode_user_public_key,
@@ -81,6 +83,8 @@ fn build_rich_view() -> Arc<RegistryView> {
                     6 => NodeState::Blocked,
                     _ => NodeState::Active,
                 },
+                changed: Slot(5 + id),
+                full: id == 3,
                 up: id != 4 && id != 6,
                 boot: if id == 6 { None } else { Some(Slot(10 + id)) },
                 stopped: id == 6,
@@ -323,11 +327,14 @@ fn build_rich_view() -> Arc<RegistryView> {
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
+            configured: Slot(40),
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(35),
             change: Some(VoterChange {
                 requested: Slot(45),
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(5)],
                 effective: None,
+                cancelled: false,
             }),
         }),
         nodes: Arc::new(nodes),
@@ -627,7 +634,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         br#"{"unexpected":true}"#,
     ));
     batch.extend_from_slice(&encode_pub(
-        "$AB.API.CONFIG.SET",
+        "$AB.API.CLUSTER.UPGRADE_FINALIZE",
         Some("_INBOX.adm.4"),
         b"{}",
     ));
@@ -664,13 +671,14 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert_eq!(unsupported_cfg.error.code, 501);
     assert_eq!(unsupported_cfg.error.err_code, ERR_CODE_UNSUPPORTED);
 
-    // 8. $AB.API.NODE.PROMOTE: requires ADMIN permission, reads expect from
-    //    Backend::registry(), sorts node IDs ascending, and returns registry
-    //    refusals verbatim.
+    // 8. $AB.API.NODE.PROMOTE: requires ADMIN permission, reads expect
+    //    (elected slot) from Backend::registry(), sorts node IDs ascending,
+    //    and returns registry refusals verbatim.
     let non_admin_promote = read_client
         .promote_nodes(&NodePromoteRequest {
             nodes: vec![4],
             expect: None,
+            dry_run: false,
         })
         .await
         .expect_err("read-only cannot promote");
@@ -693,6 +701,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             .promote_nodes(&NodePromoteRequest {
                 nodes: Vec::new(),
                 expect: None,
+                dry_run: false,
             })
             .await,
         Err(ClientError::Server(ref env)) if env.error.code == 400
@@ -702,19 +711,34 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             .promote_nodes(&NodePromoteRequest {
                 nodes: vec![4, 4],
                 expect: None,
+                dry_run: false,
             })
             .await,
         Err(ClientError::Server(ref env)) if env.error.code == 400
     ));
     assert!(backend.recorded_admin_commands().is_empty());
 
+    // Script the Promote reply because the fixture view already has a pending
+    // voter change at slot 45 and node 4 is down.
+    backend.script_admin(Ok(Ok(autobus_core::registry::Applied::Promote {
+        voters: vec![
+            ReplicaId(1),
+            ReplicaId(2),
+            ReplicaId(3),
+            ReplicaId(4),
+            ReplicaId(5),
+        ],
+    })));
     let promoted = admin_client
         .promote_nodes(&NodePromoteRequest {
             nodes: vec![5, 4],
             expect: None,
+            dry_run: false,
         })
         .await
         .expect("promote ok");
+    assert!(!promoted.dry_run);
+    assert_eq!(promoted.expect, 35);
     assert_eq!(promoted.voters, vec![1, 2, 3, 4, 5]);
     let cmds = backend.recorded_admin_commands();
     assert_eq!(cmds.len(), 1);
@@ -724,7 +748,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
             admin_seed.client_key(),
             Command::Promote {
                 by: admin_seed.client_key(),
-                expect: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                expect: Slot(35),
                 nodes: vec![NodeId(4), NodeId(5)],
             }
         )
@@ -735,6 +759,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         .promote_nodes(&NodePromoteRequest {
             nodes: vec![4],
             expect: None,
+            dry_run: false,
         })
         .await
         .expect_err("change pending");
@@ -749,6 +774,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
         .promote_nodes(&NodePromoteRequest {
             nodes: vec![4],
             expect: None,
+            dry_run: false,
         })
         .await
         .expect_err("not ready");
@@ -2897,6 +2923,8 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                 roles: autobus_core::id::Roles::STORAGE,
                 weight: 10,
                 state: autobus_core::registry::NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: false,
                 boot: Some(Slot(14)),
                 stopped: false,
@@ -2914,6 +2942,8 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                 roles: autobus_core::id::Roles::SEQUENCER,
                 weight: 0,
                 state: autobus_core::registry::NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: false,
                 boot: Some(Slot(15)),
                 stopped: false,
@@ -3474,6 +3504,944 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
 
     admin_client.close().await;
     read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+fn build_ops_view() -> RegistryView {
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: GEN2,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    let mut nodes = BTreeMap::new();
+    // Nodes 1, 2, 3 are active voters (ALL roles); node 4 is an active non-voter (ALL roles).
+    for id in 1u64..=4 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("wss://node-{id}.example:4222"),
+                zone: Some(format!("az-{id}")),
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                changed: Slot(10 + id),
+                full: id == 4,
+                up: true,
+                boot: Some(Slot(5 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    let k0 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(k0),
+        epochs: vec![Arc::new(EpochView {
+            key: k0,
+            sequencer: inc(1, 6),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            floor: Offset::ZERO,
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(10),
+            durable: vec![off(10); 3],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::default(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(20)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    let k1 = EpochKey {
+        generation: GEN2,
+        shard: ShardId(1),
+        epoch: Epoch::FIRST,
+    };
+    let s1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: Some(k1),
+        epochs: vec![Arc::new(EpochView {
+            key: k1,
+            sequencer: inc(3, 8),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+            dedup_window_ms: 120_000,
+            created: Slot(21),
+            floor: Offset::ZERO,
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(5),
+            durable: vec![off(5); 3],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::default(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(21)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    RegistryView {
+        applied: Slot(50),
+        time_ms: 100_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: CLUSTER,
+            cluster_version: 1,
+            generations: vec![GEN2],
+            shard_count: 2,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(40),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(30),
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0, s1],
+    }
+}
+
+#[tokio::test]
+async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_settings() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    backend.set_registry_view(Some(Arc::new(build_ops_view())));
+
+    let admin_seed = NKeySeed::generate_user();
+    let other_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let pub_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(other_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let connect = |seed: NKeySeed| async move {
+        Client::connect(ClientConfig {
+            servers: vec![format!("ws://{addr}")],
+            seed,
+            ca_pem: None,
+            request_timeout: Duration::from_secs(3),
+            verbose: false,
+        })
+        .await
+        .expect("connect")
+    };
+    let admin_client = connect(admin_seed.clone()).await;
+    let read_client = connect(read_seed).await;
+    let pub_client = connect(pub_seed).await;
+
+    // 1. Who may ask: READ and PUBLISH are refused (403) on all 6 admin subjects
+    //    for both real and dry_run calls, proposing and rehearsing nothing.
+    for client in [&read_client, &pub_client] {
+        for dry_run in [false, true] {
+            assert!(matches!(
+                client
+                    .config_set(&ConfigSetRequest {
+                        dry_run,
+                        trickle_rebalance_rate: Some(2),
+                        ..ConfigSetRequest::default()
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .drain_node(&NodeDrainRequest {
+                        node: 3,
+                        expect: None,
+                        force: false,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .undrain_node(&NodeUndrainRequest {
+                        node: 3,
+                        expect: None,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .promote_nodes(&NodePromoteRequest {
+                        nodes: vec![4],
+                        expect: None,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .demote_node(&NodeDemoteRequest {
+                        node: 3,
+                        expect: None,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .cancel_voters(&ClusterCancelVotersRequest {
+                        requested: None,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+        }
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert!(backend.recorded_rehearse_commands().is_empty());
+
+    // Author mismatch on Backend::rehearse returns AdminError::NotAdmin.
+    assert_eq!(
+        backend
+            .rehearse(
+                other_seed.client_key(),
+                Command::Drain {
+                    by: admin_seed.client_key(),
+                    node: NodeId(3),
+                    expect: Slot(13),
+                    force: false,
+                },
+            )
+            .await,
+        Err(AdminError::NotAdmin)
+    );
+    backend.clear_rehearse_commands();
+
+    // READ client sees the new view fields on INFO, NODE.LIST, SHARD.INFO, SHARD.LIST.
+    let initial_info = read_client.cluster_info().await.expect("read info");
+    assert_eq!(initial_info.configured_slot, 40);
+    assert_eq!(initial_info.elected_slot, 30);
+    assert_eq!(initial_info.moves.waiting, 0);
+    assert_eq!(initial_info.moves.running, 0);
+    assert_eq!(initial_info.moves.stalled, 0);
+    assert!(initial_info.moves.has_place);
+    let initial_nodes = read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("read nodes");
+    let n4_init = initial_nodes
+        .nodes
+        .iter()
+        .find(|n| n.node_id == 4)
+        .expect("n4");
+    assert_eq!(n4_init.changed_slot, 14);
+    assert!(n4_init.full);
+    assert!(!n4_init.draining);
+    assert_eq!(n4_init.shards_to_give_up, 0);
+
+    // 2. Edge refuses only what it cannot read (unknown/malformed JSON -> 400 without
+    //    calling Backend), while forwarding invalid semantic values to the registry.
+    let (mut ws, _) = connect_async(format!("ws://{addr}")).await.expect("raw ws");
+    let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+    let ServerOp::Info(wire_info) = next_op(&mut ws, &mut parser).await else {
+        panic!("expected INFO");
+    };
+    let nonce = wire_info.nonce.expect("nonce");
+    let conn = ConnectInfo {
+        verbose: false,
+        pedantic: false,
+        nkey: Some(admin_seed.public_key()),
+        sig: Some(admin_seed.sign_nonce(&nonce).expect("sig")),
+        protocol: Some(1),
+        headers: true,
+        ..ConnectInfo::default()
+    };
+    let bad_subjects = [
+        "$AB.API.CONFIG.SET",
+        "$AB.API.NODE.DRAIN",
+        "$AB.API.NODE.UNDRAIN",
+        "$AB.API.NODE.PROMOTE",
+        "$AB.API.NODE.DEMOTE",
+        "$AB.API.CLUSTER.CANCEL_VOTERS",
+    ];
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&encode_connect(&conn));
+    batch.extend_from_slice(&encode_sub("_INBOX.bad.*", "1"));
+    for (idx, subj) in bad_subjects.iter().enumerate() {
+        batch.extend_from_slice(&encode_pub(
+            subj,
+            Some(&format!("_INBOX.bad.{idx}")),
+            br#"{"unknown_field":true}"#,
+        ));
+    }
+    ws.send(Message::Binary(Bytes::from(batch)))
+        .await
+        .expect("send bad batch");
+    for _ in 0..bad_subjects.len() {
+        let ServerOp::Msg { payload, .. } = next_op(&mut ws, &mut parser).await else {
+            panic!("expected MSG");
+        };
+        let err: ErrorEnvelope = serde_json::from_slice(&payload).expect("err json");
+        assert_eq!(err.error.code, 400);
+        assert_eq!(err.error.err_code, ERR_CODE_INVALID_REQUEST);
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert!(backend.recorded_rehearse_commands().is_empty());
+
+    // Invalid value (replication = 2) passes through edge to registry, not checked twice.
+    assert!(matches!(
+        admin_client
+            .config_set(&ConfigSetRequest {
+                replication: Some(2),
+                ..ConfigSetRequest::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 400 && env.error.reason == "invalid_request"
+    ));
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+    assert!(matches!(
+        &backend.recorded_admin_commands()[0].1,
+        Command::SetConfig { expect, change, .. }
+            if *expect == Slot(40) && change.replication == Some(2)
+    ));
+    backend.clear_admin_commands();
+
+    // 3. Concerns on NODE.DRAIN:
+    //    Node 4 is full, so only nodes 1, 2, 3 take storage seats (3 == R=3).
+    //    Draining node 3 leaves 2 < 3 -> Concern::TooFewStores { left: 2, need: 3 }.
+    //    Verify both dry_run and real call return the exact same concern, and dry_run
+    //    calls rehearse (not admin).
+    for dry_run in [true, false] {
+        let err = admin_client
+            .drain_node(&NodeDrainRequest {
+                node: 3,
+                expect: None,
+                force: false,
+                dry_run,
+            })
+            .await
+            .expect_err("drain without force must be refused");
+        let ClientError::Server(env) = err else {
+            panic!("expected server error, got {err:?}");
+        };
+        assert_eq!(env.error.code, 409);
+        assert_eq!(env.error.err_code, ERR_CODE_CONFLICT);
+        assert_eq!(env.error.reason, "unsafe");
+        assert!(env.error.description.contains('2'));
+        assert!(env.error.description.contains('3'));
+        assert!(env.error.description.contains("force"));
+        let concerns = env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns.len(), 1);
+        assert_eq!(concerns[0].kind, "too_few_stores");
+        assert!(concerns[0].forceable);
+        assert_eq!(concerns[0].left, Some(2));
+        assert_eq!(concerns[0].need, Some(3));
+    }
+    assert_eq!(backend.recorded_rehearse_commands().len(), 1);
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+    backend.clear_rehearse_commands();
+    backend.clear_admin_commands();
+
+    // Multi-concern check: when node 3 is the ONLY sequencer-taking node too,
+    // draining it produces BOTH TooFewStores and NoSequencer.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        let nm = Arc::make_mut(&mut v.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").roles = Roles::STORAGE;
+        nm.get_mut(&NodeId(2)).expect("n2").roles = Roles::STORAGE;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let multi_err = admin_client
+        .drain_node(&NodeDrainRequest {
+            node: 3,
+            expect: Some(13),
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect_err("multi-concern drain");
+    let ClientError::Server(multi_env) = multi_err else {
+        panic!("expected server error");
+    };
+    let multi_concerns = multi_env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(multi_concerns.len(), 2);
+    assert_eq!(multi_concerns[0].kind, "too_few_stores");
+    assert!(multi_concerns[0].forceable);
+    assert_eq!(multi_concerns[1].kind, "no_sequencer");
+    assert!(multi_concerns[1].forceable);
+    assert!(multi_env.error.description.contains("sequencer"));
+    assert!(backend.recorded_admin_commands().is_empty());
+    backend.clear_rehearse_commands();
+
+    // Restore roles on nodes 1 & 2, and make node 4 not full so we can observe
+    // has_place flip between "slot" and "node" cleanly.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        let nm = Arc::make_mut(&mut v.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").roles = Roles::ALL;
+        nm.get_mut(&NodeId(2)).expect("n2").roles = Roles::ALL;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+
+    // Stale expect slot on NODE.DRAIN -> 409 changed with current_slot = Some(13).
+    let stale_drain = admin_client
+        .drain_node(&NodeDrainRequest {
+            node: 3,
+            expect: Some(9),
+            force: true,
+            dry_run: true,
+        })
+        .await
+        .expect_err("stale expect");
+    assert!(matches!(
+        stale_drain,
+        ClientError::Server(ref env)
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(13)
+                && env.error.description.contains("13")
+    ));
+    assert!(backend.recorded_admin_commands().is_empty());
+    backend.clear_rehearse_commands();
+
+    // dry_run with force: true succeeds via rehearse, proposes nothing, omits changed_slot.
+    let dry_drain = admin_client
+        .drain_node(&NodeDrainRequest {
+            node: 3,
+            expect: None,
+            force: true,
+            dry_run: true,
+        })
+        .await
+        .expect("dry drain ok");
+    assert!(dry_drain.dry_run);
+    assert_eq!(dry_drain.node, 3);
+    assert_eq!(dry_drain.expect, 13);
+    assert_eq!(dry_drain.changed_slot, None);
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert_eq!(backend.recorded_rehearse_commands().len(), 1);
+    backend.clear_rehearse_commands();
+
+    // Real drain with named expect = 13 and force = true mutates view and returns changed_slot.
+    let drained = admin_client
+        .drain_node(&NodeDrainRequest {
+            node: 3,
+            expect: Some(13),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect("real drain ok");
+    assert!(!drained.dry_run);
+    assert_eq!(drained.node, 3);
+    assert_eq!(drained.expect, 13);
+    let drain_slot = drained.changed_slot.expect("changed_slot");
+    assert_eq!(drain_slot, 51);
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+    backend.clear_admin_commands();
+
+    // View now shows node 3 draining with 2 shards to give up, and shards 0 & 1 waiting for "node"
+    // (because node 4 is full, leaving only 2 eligible storage nodes < R=3).
+    let nodes_after_drain = read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("nodes after drain");
+    let n3_drained = nodes_after_drain
+        .nodes
+        .iter()
+        .find(|n| n.node_id == 3)
+        .expect("n3");
+    assert_eq!(n3_drained.changed_slot, drain_slot);
+    assert!(n3_drained.draining);
+    assert_eq!(n3_drained.shards_to_give_up, 2);
+
+    let info_no_place = read_client.cluster_info().await.expect("info no place");
+    assert_eq!(info_no_place.moves.waiting, 2);
+    assert!(!info_no_place.moves.has_place);
+    let s0_no_place = read_client.shard_info(ShardId(0)).await.expect("s0");
+    assert!(s0_no_place.has_to_move);
+    assert_eq!(s0_no_place.move_waiting_for.as_deref(), Some("node"));
+
+    // Clearing node 4's full flag gives 3 eligible storage nodes (1, 2, 4) -> waits for "slot".
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.nodes)
+            .get_mut(&NodeId(4))
+            .expect("n4")
+            .full = false;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let s0_has_place = read_client.shard_info(ShardId(0)).await.expect("s0 slot");
+    assert!(s0_has_place.has_to_move);
+    assert_eq!(s0_has_place.move_waiting_for.as_deref(), Some("slot"));
+    let slist = read_client
+        .shard_list(&ShardListRequest::default())
+        .await
+        .expect("slist");
+    assert!(slist.shards[1].has_to_move);
+    assert_eq!(slist.shards[1].move_waiting_for.as_deref(), Some("slot"));
+
+    // 4. NODE.UNDRAIN: dry_run (omitted expect -> reads slot 51), stale expect -> changed,
+    //    then real undrain returns new changed_slot and clears draining.
+    let dry_undrain = admin_client
+        .undrain_node(&NodeUndrainRequest {
+            node: 3,
+            expect: None,
+            dry_run: true,
+        })
+        .await
+        .expect("dry undrain");
+    assert!(dry_undrain.dry_run);
+    assert_eq!(dry_undrain.expect, drain_slot);
+    assert_eq!(dry_undrain.changed_slot, None);
+    assert!(backend.recorded_admin_commands().is_empty());
+    backend.clear_rehearse_commands();
+
+    assert!(matches!(
+        admin_client
+            .undrain_node(&NodeUndrainRequest {
+                node: 3,
+                expect: Some(13),
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(drain_slot)
+    ));
+    backend.clear_admin_commands();
+
+    let undrained = admin_client
+        .undrain_node(&NodeUndrainRequest {
+            node: 3,
+            expect: Some(drain_slot),
+            dry_run: false,
+        })
+        .await
+        .expect("real undrain");
+    assert!(!undrained.dry_run);
+    assert_eq!(undrained.expect, drain_slot);
+    assert_eq!(undrained.changed_slot, Some(52));
+    let n3_active = read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("nodes")
+        .nodes
+        .into_iter()
+        .find(|n| n.node_id == 3)
+        .expect("n3");
+    assert!(!n3_active.draining);
+    assert_eq!(n3_active.shards_to_give_up, 0);
+    backend.clear_admin_commands();
+
+    // 5. Voter commands: PROMOTE (dry_run + real), CANCEL_VOTERS (dry_run + real),
+    //    and DEMOTE including Concern::NoMajority (forceable == false).
+    let dry_promote = admin_client
+        .promote_nodes(&NodePromoteRequest {
+            nodes: vec![4],
+            expect: None,
+            dry_run: true,
+        })
+        .await
+        .expect("dry promote");
+    assert!(dry_promote.dry_run);
+    assert_eq!(dry_promote.expect, 30);
+    assert_eq!(dry_promote.voters, vec![1, 2, 3, 4]);
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert!(
+        read_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .voter_change
+            .is_none()
+    );
+    backend.clear_rehearse_commands();
+
+    let real_promote = admin_client
+        .promote_nodes(&NodePromoteRequest {
+            nodes: vec![4],
+            expect: Some(30),
+            dry_run: false,
+        })
+        .await
+        .expect("real promote");
+    assert!(!real_promote.dry_run);
+    assert_eq!(real_promote.expect, 30);
+    assert_eq!(real_promote.voters, vec![1, 2, 3, 4]);
+    let change_info = read_client
+        .cluster_info()
+        .await
+        .expect("info")
+        .voter_change
+        .expect("pending change");
+    let change_slot = change_info.requested_slot;
+    assert_eq!(change_slot, 53);
+    assert!(!change_info.cancelled);
+    backend.clear_admin_commands();
+
+    // Stale requested slot on CANCEL_VOTERS -> 409 changed with current_slot = 53.
+    assert!(matches!(
+        admin_client
+            .cancel_voters(&ClusterCancelVotersRequest {
+                requested: Some(1),
+                dry_run: true,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(change_slot)
+    ));
+    backend.clear_rehearse_commands();
+
+    // dry_run CANCEL_VOTERS with omitted requested reads change_slot and does not mutate view.
+    let dry_cancel = admin_client
+        .cancel_voters(&ClusterCancelVotersRequest {
+            requested: None,
+            dry_run: true,
+        })
+        .await
+        .expect("dry cancel");
+    assert!(dry_cancel.dry_run);
+    assert_eq!(dry_cancel.requested, change_slot);
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert!(
+        !read_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .voter_change
+            .expect("change")
+            .cancelled
+    );
+    backend.clear_rehearse_commands();
+
+    // Real CANCEL_VOTERS sets cancelled = true in INFO.
+    let real_cancel = admin_client
+        .cancel_voters(&ClusterCancelVotersRequest {
+            requested: None,
+            dry_run: false,
+        })
+        .await
+        .expect("real cancel");
+    assert!(!real_cancel.dry_run);
+    assert_eq!(real_cancel.requested, change_slot);
+    assert!(
+        read_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .voter_change
+            .expect("change")
+            .cancelled
+    );
+    backend.clear_admin_commands();
+
+    // Clear pending voter change and mark voter 3 down so demoting voter 2 triggers
+    // Concern::NoMajority { left: 1, need: 2 } with forceable == false.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.cluster).change = None;
+        Arc::make_mut(&mut v.nodes)
+            .get_mut(&NodeId(3))
+            .expect("n3")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    for dry_run in [true, false] {
+        let err = admin_client
+            .demote_node(&NodeDemoteRequest {
+                node: 2,
+                expect: None,
+                dry_run,
+            })
+            .await
+            .expect_err("no majority demote must fail");
+        let ClientError::Server(env) = err else {
+            panic!("expected server error");
+        };
+        assert_eq!(env.error.code, 409);
+        assert_eq!(env.error.reason, "unsafe");
+        assert!(env.error.description.contains('1'));
+        assert!(env.error.description.contains('2'));
+        assert!(env.error.description.contains("cannot be overridden"));
+        let concerns = env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns.len(), 1);
+        assert_eq!(concerns[0].kind, "no_majority");
+        assert!(!concerns[0].forceable);
+        assert_eq!(concerns[0].left, Some(1));
+        assert_eq!(concerns[0].need, Some(2));
+    }
+    assert_eq!(backend.recorded_rehearse_commands().len(), 1);
+    assert_eq!(backend.recorded_admin_commands().len(), 1);
+    backend.clear_rehearse_commands();
+    backend.clear_admin_commands();
+
+    // Demoting down voter 3 (leaving voters 1 & 2, both up -> 2 >= 2) succeeds in dry_run and real.
+    let dry_demote = admin_client
+        .demote_node(&NodeDemoteRequest {
+            node: 3,
+            expect: None,
+            dry_run: true,
+        })
+        .await
+        .expect("dry demote");
+    assert!(dry_demote.dry_run);
+    assert_eq!(dry_demote.node, 3);
+    assert_eq!(dry_demote.expect, 30);
+    assert_eq!(dry_demote.voters, vec![1, 2]);
+    assert!(backend.recorded_admin_commands().is_empty());
+    backend.clear_rehearse_commands();
+
+    let real_demote = admin_client
+        .demote_node(&NodeDemoteRequest {
+            node: 3,
+            expect: Some(30),
+            dry_run: false,
+        })
+        .await
+        .expect("real demote");
+    assert!(!real_demote.dry_run);
+    assert_eq!(real_demote.node, 3);
+    assert_eq!(real_demote.expect, 30);
+    assert_eq!(real_demote.voters, vec![1, 2]);
+    backend.clear_admin_commands();
+
+    // 6. CONFIG.SET: Concern::Replication + Concern::ShorterRetention, every one of
+    //    the 20 settings, follow_interval_ms restart notice, and partial update.
+    let default_retention = Settings::default().retention_ms;
+    let all_20 = ConfigSetRequest {
+        expect: None,
+        force: false,
+        dry_run: false,
+        replication: Some(1),
+        retention_ms: Some(3_600_000),
+        dedup_window_ms: Some(60_000),
+        liveness_interval_ms: Some(1_500),
+        tick_interval_ms: Some(1_200),
+        node_timeout_ms: Some(8_000),
+        store_timeout_ms: Some(4_000),
+        reseat_cooldown_ms: Some(45_000),
+        follow_interval_ms: Some(250),
+        max_tick_delta_ms: Some(30_000),
+        placement_holddown_ms: Some(20_000),
+        trickle_rebalance_rate: Some(4),
+        recovery_takeover_timeout_ms: Some(25_000),
+        fresh_dial_interval_ms: Some(90_000),
+        lag_reply_budget_ms: Some(12_000),
+        seal_clean_wait_ms: Some(750),
+        max_planned_moves: Some(12),
+        max_stalled_moves: Some(6),
+        unrecovered_write_cap_bytes: Some(32 << 20),
+        unrecovered_write_cap_age_ms: Some(300_000),
+    };
+
+    // Without force: both dry_run and real report Replication + ShorterRetention concerns.
+    for dry_run in [true, false] {
+        let mut req = all_20.clone();
+        req.dry_run = dry_run;
+        let err = admin_client
+            .config_set(&req)
+            .await
+            .expect_err("config set without force must report concerns");
+        let ClientError::Server(env) = err else {
+            panic!("expected server error");
+        };
+        assert_eq!(env.error.code, 409);
+        assert_eq!(env.error.reason, "unsafe");
+        let concerns = env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns.len(), 2);
+        assert_eq!(concerns[0].kind, "replication");
+        assert!(concerns[0].forceable);
+        assert_eq!(concerns[0].now, Some(3));
+        assert_eq!(concerns[1].kind, "shorter_retention");
+        assert!(concerns[1].forceable);
+        assert_eq!(concerns[1].now_ms, Some(default_retention));
+        assert!(env.error.description.contains('3'));
+        assert!(
+            env.error
+                .description
+                .contains(&default_retention.to_string())
+        );
+    }
+    backend.clear_rehearse_commands();
+    backend.clear_admin_commands();
+
+    // dry_run with force: true succeeds, reports follow_interval_ms restart notice,
+    // omits changed_slot, and leaves INFO settings unchanged.
+    let mut all_20_dry = all_20.clone();
+    all_20_dry.force = true;
+    all_20_dry.dry_run = true;
+    let dry_cfg = admin_client
+        .config_set(&all_20_dry)
+        .await
+        .expect("dry config set");
+    assert!(dry_cfg.dry_run);
+    assert_eq!(dry_cfg.expect, 40);
+    assert_eq!(dry_cfg.changed_slot, None);
+    assert!(dry_cfg.restart_required);
+    assert!(
+        dry_cfg
+            .note
+            .as_deref()
+            .expect("note")
+            .contains("next start")
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert_eq!(
+        read_client
+            .cluster_info()
+            .await
+            .expect("info")
+            .settings
+            .replication,
+        3
+    );
+    backend.clear_rehearse_commands();
+
+    // Real CONFIG.SET with force: true applies all 20 settings and updates INFO.
+    let mut all_20_apply = all_20.clone();
+    all_20_apply.force = true;
+    all_20_apply.expect = Some(40);
+    let applied_cfg = admin_client
+        .config_set(&all_20_apply)
+        .await
+        .expect("real config set");
+    assert!(!applied_cfg.dry_run);
+    assert_eq!(applied_cfg.expect, 40);
+    let cfg_slot = applied_cfg.changed_slot.expect("changed_slot");
+    assert!(applied_cfg.restart_required);
+    assert!(
+        applied_cfg
+            .note
+            .as_deref()
+            .expect("note")
+            .contains("next start")
+    );
+
+    let after_all = read_client.cluster_info().await.expect("info after all 20");
+    assert_eq!(after_all.configured_slot, cfg_slot);
+    assert_eq!(after_all.settings.replication, 1);
+    assert_eq!(after_all.settings.retention_ms, 3_600_000);
+    assert_eq!(after_all.settings.dedup_window_ms, 60_000);
+    assert_eq!(after_all.settings.liveness_interval_ms, 1_500);
+    assert_eq!(after_all.settings.tick_interval_ms, 1_200);
+    assert_eq!(after_all.settings.node_timeout_ms, 8_000);
+    assert_eq!(after_all.settings.store_timeout_ms, 4_000);
+    assert_eq!(after_all.settings.reseat_cooldown_ms, 45_000);
+    assert_eq!(after_all.settings.follow_interval_ms, 250);
+    assert_eq!(after_all.settings.max_tick_delta_ms, 30_000);
+    assert_eq!(after_all.settings.placement_holddown_ms, 20_000);
+    assert_eq!(after_all.settings.trickle_rebalance_rate, 4);
+    assert_eq!(after_all.settings.recovery_takeover_timeout_ms, 25_000);
+    assert_eq!(after_all.settings.fresh_dial_interval_ms, 90_000);
+    assert_eq!(after_all.settings.lag_reply_budget_ms, 12_000);
+    assert_eq!(after_all.settings.seal_clean_wait_ms, 750);
+    assert_eq!(after_all.settings.max_planned_moves, 12);
+    assert_eq!(after_all.settings.max_stalled_moves, 6);
+    assert_eq!(after_all.settings.unrecovered_write_cap_bytes, 32 << 20);
+    assert_eq!(after_all.settings.unrecovered_write_cap_age_ms, 300_000);
+
+    // Partial update without follow_interval_ms changes only the named field and
+    // omits restart_required / note.
+    let partial_cfg = admin_client
+        .config_set(&ConfigSetRequest {
+            trickle_rebalance_rate: Some(9),
+            ..ConfigSetRequest::default()
+        })
+        .await
+        .expect("partial config set");
+    assert!(!partial_cfg.dry_run);
+    assert_eq!(partial_cfg.expect, cfg_slot);
+    assert!(!partial_cfg.restart_required);
+    assert_eq!(partial_cfg.note, None);
+    let after_partial = read_client.cluster_info().await.expect("info partial");
+    assert_eq!(after_partial.settings.trickle_rebalance_rate, 9);
+    assert_eq!(after_partial.settings.follow_interval_ms, 250);
+    assert_eq!(after_partial.settings.max_planned_moves, 12);
+
+    // 7. When registry view is unavailable (None), omitted expect fails with 503
+    //    ingress_not_ready, whereas a named expect still reaches Backend::admin.
+    backend.set_registry_view(None);
+    assert!(matches!(
+        admin_client
+            .config_set(&ConfigSetRequest {
+                trickle_rebalance_rate: Some(1),
+                ..ConfigSetRequest::default()
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 503
+                && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                && env.error.reason == "ingress_not_ready"
+    ));
+    backend.script_admin(Ok(Ok(Applied::SetConfig { changed: Slot(99) })));
+    let named_no_view = admin_client
+        .config_set(&ConfigSetRequest {
+            expect: Some(88),
+            trickle_rebalance_rate: Some(1),
+            ..ConfigSetRequest::default()
+        })
+        .await
+        .expect("named expect bypasses view read");
+    assert_eq!(named_no_view.expect, 88);
+    assert_eq!(named_no_view.changed_slot, Some(99));
+
+    admin_client.close().await;
+    read_client.close().await;
+    pub_client.close().await;
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }

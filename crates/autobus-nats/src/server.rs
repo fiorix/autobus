@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use autobus_core::id::{ClientKey, Permissions, ShardId};
-use autobus_core::ingress::{Backend, InvalidPublish, Publish, ReadError};
+use autobus_core::id::{ClientKey, NodeId, Permissions, ShardId, Slot};
+use autobus_core::ingress::{AdminError, Backend, InvalidPublish, Publish, ReadError};
 use autobus_core::queue::{QueueName, QueueNameError};
-use autobus_core::registry::{Applied, Command, Phase, Rejected, StopEvidence};
+use autobus_core::registry::{Applied, Command, Outcome, Phase, Rejected, StopEvidence};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::{Body, Frame, Incoming};
@@ -37,9 +37,11 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
-    AdminBuildError, ForceEndPlanError, ForceEndReviewError, KeyListRequest, LossRangeInfo,
-    NodeListRequest, NodePromoteRequest, NodePromoteResponse, OffsetRangeInfo,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
+    AdminBuildError, ClusterCancelVotersRequest, ClusterCancelVotersResponse, ConfigSetRequest,
+    ConfigSetResponse, ForceEndPlanError, ForceEndReviewError, KeyListRequest, LossRangeInfo,
+    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest,
+    NodePromoteRequest, NodePromoteResponse, NodeUndrainRequest, NodeUndrainResponse,
+    OffsetRangeInfo, ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
     ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
     ShardForceEndResponse, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
     TokenCreateResponse, TokenListRequest, build_cluster_info, build_force_end_plan,
@@ -69,8 +71,13 @@ use crate::proto::{
 const API_PUB_INFO_PREFIX: &str = "$AB.API.PUB.INFO.";
 const API_READ_PREFIX: &str = "$AB.API.READ.";
 const API_INFO: &str = "$AB.API.INFO";
+const API_CONFIG_SET: &str = "$AB.API.CONFIG.SET";
 const API_NODE_LIST: &str = "$AB.API.NODE.LIST";
+const API_NODE_DRAIN: &str = "$AB.API.NODE.DRAIN";
+const API_NODE_UNDRAIN: &str = "$AB.API.NODE.UNDRAIN";
 const API_NODE_PROMOTE: &str = "$AB.API.NODE.PROMOTE";
+const API_NODE_DEMOTE: &str = "$AB.API.NODE.DEMOTE";
+const API_CLUSTER_CANCEL_VOTERS: &str = "$AB.API.CLUSTER.CANCEL_VOTERS";
 const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
@@ -1848,15 +1855,13 @@ fn handle_publish_op<B: Backend>(
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
                     phase: Phase::Open, ..
-                })) => ErrorEnvelope {
-                    error: ErrorBody::new(
-                        409,
-                        ERR_CODE_CONFLICT,
-                        "epoch is still open (not superseded); only a superseded epoch can have its sequencer stop confirmed",
-                        false,
-                        "wrong_state",
-                    ),
-                }
+                })) => ErrorEnvelope::from_body(ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    "epoch is still open (not superseded); only a superseded epoch can have its sequencer stop confirmed",
+                    false,
+                    "wrong_state",
+                ))
                 .to_json_bytes(),
                 Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
                     "sequencer incarnation does not match this epoch's sequencer (or request is invalid)",
@@ -1940,8 +1945,8 @@ fn handle_publish_op<B: Backend>(
                     Ok(view) => match build_force_end_plan(&view, &parsed_plan, max_payload) {
                         Ok(resp) => serde_json::to_vec(&resp)
                             .expect("ShardForceEndPlanResponse serialization cannot fail"),
-                        Err(ForceEndPlanError::NodeIsUp { node }) => ErrorEnvelope {
-                            error: ErrorBody::new(
+                        Err(ForceEndPlanError::NodeIsUp { node }) => {
+                            ErrorEnvelope::from_body(ErrorBody::new(
                                 409,
                                 ERR_CODE_CONFLICT,
                                 format!(
@@ -1950,9 +1955,9 @@ fn handle_publish_op<B: Backend>(
                                 ),
                                 false,
                                 "node_is_up",
-                            ),
+                            ))
+                            .to_json_bytes()
                         }
-                        .to_json_bytes(),
                         Err(ForceEndPlanError::TooLarge { required_bytes }) => {
                             ErrorEnvelope::too_large(
                                 "force-end plan entry exceeds max_payload",
@@ -2029,15 +2034,13 @@ fn handle_publish_op<B: Backend>(
                             missing,
                         }) => {
                             let desc = format_missing_gone_description(range_form, &missing);
-                            ErrorEnvelope {
-                                error: ErrorBody::new(
-                                    409,
-                                    ERR_CODE_CONFLICT,
-                                    desc,
-                                    false,
-                                    "incomplete_evidence",
-                                ),
-                            }
+                            ErrorEnvelope::from_body(ErrorBody::new(
+                                409,
+                                ERR_CODE_CONFLICT,
+                                desc,
+                                false,
+                                "incomplete_evidence",
+                            ))
                             .to_json_bytes()
                         }
                         Err(ForceEndReviewError::InvalidRange(msg)) => {
@@ -2231,28 +2234,24 @@ fn handle_publish_op<B: Backend>(
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
                     phase: Phase::Open, ..
-                })) => ErrorEnvelope {
-                    error: ErrorBody::new(
-                        409,
-                        ERR_CODE_CONFLICT,
-                        "epoch is still open; only a superseded unfenced epoch can be abandoned",
-                        false,
-                        "wrong_state",
-                    ),
-                }
+                })) => ErrorEnvelope::from_body(ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    "epoch is still open; only a superseded unfenced epoch can be abandoned",
+                    false,
+                    "wrong_state",
+                ))
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
                     phase: Phase::Fenced,
                     ..
-                })) => ErrorEnvelope {
-                    error: ErrorBody::new(
-                        409,
-                        ERR_CODE_CONFLICT,
-                        "epoch already has a member fence on record; use force-end instead of abandon-epoch",
-                        false,
-                        "wrong_state",
-                    ),
-                }
+                })) => ErrorEnvelope::from_body(ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    "epoch already has a member fence on record; use force-end instead of abandon-epoch",
+                    false,
+                    "wrong_state",
+                ))
                 .to_json_bytes(),
                 Ok(Err(Rejected::WrongState {
                     phase: phase @ (Phase::Decided | Phase::Recovered),
@@ -2267,20 +2266,298 @@ fn handle_publish_op<B: Backend>(
                             format!("epoch already has an end (phase {phase_name}); cannot abandon")
                         }
                     };
-                    ErrorEnvelope {
-                        error: ErrorBody::new(
-                            409,
-                            ERR_CODE_CONFLICT,
-                            description,
-                            false,
-                            "wrong_state",
-                        ),
-                    }
+                    ErrorEnvelope::from_body(ErrorBody::new(
+                        409,
+                        ERR_CODE_CONFLICT,
+                        description,
+                        false,
+                        "wrong_state",
+                    ))
                     .to_json_bytes()
                 }
                 Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(
                     "sequencer or member incarnations do not match this epoch (or request is invalid)",
                 )
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.CONFIG.SET
+    if subject == API_CONFIG_SET {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: ConfigSetRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env =
+                    ErrorEnvelope::invalid_request(format!("invalid config set payload: {err}"));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let expect = match req.expect {
+                Some(slot) => Slot(slot),
+                None => match backend.registry().await {
+                    Ok(view) => view.cluster.configured,
+                    Err(_) => {
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(
+                                ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                            ))],
+                        };
+                    }
+                },
+            };
+            let change = req.to_settings_change();
+            let follow_changed = change.follow_interval_ms.is_some();
+            let dry_run = req.dry_run;
+            let cmd = Command::SetConfig {
+                by: caller,
+                expect,
+                change: Box::new(change),
+                force: req.force,
+            };
+            let body = match run_admin_command(&*backend, caller, cmd, dry_run).await {
+                Ok(Ok(Applied::SetConfig { changed })) => serde_json::to_vec(&ConfigSetResponse {
+                    dry_run,
+                    expect: expect.0,
+                    changed_slot: (!dry_run).then_some(changed.0),
+                    restart_required: follow_changed,
+                    note: follow_changed.then(|| {
+                        "follow_interval_ms takes effect with the next start of each node"
+                            .to_owned()
+                    }),
+                })
+                .expect("ConfigSetResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for SetConfig: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.NODE.DRAIN
+    if subject == API_NODE_DRAIN {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: NodeDrainRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env =
+                    ErrorEnvelope::invalid_request(format!("invalid node drain payload: {err}"));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let node = NodeId(req.node);
+            let expect = match req.expect {
+                Some(slot) => Slot(slot),
+                None => match backend.registry().await {
+                    Ok(view) => view.nodes.get(&node).map_or(Slot(0), |n| n.changed),
+                    Err(_) => {
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(
+                                ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                            ))],
+                        };
+                    }
+                },
+            };
+            let dry_run = req.dry_run;
+            let cmd = Command::Drain {
+                by: caller,
+                node,
+                expect,
+                force: req.force,
+            };
+            let body = match run_admin_command(&*backend, caller, cmd, dry_run).await {
+                Ok(Ok(Applied::Drain { changed })) => serde_json::to_vec(&NodeDrainResponse {
+                    dry_run,
+                    node: node.0,
+                    expect: expect.0,
+                    changed_slot: (!dry_run).then_some(changed.0),
+                })
+                .expect("NodeDrainResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for Drain: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.NODE.UNDRAIN
+    if subject == API_NODE_UNDRAIN {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: NodeUndrainRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env =
+                    ErrorEnvelope::invalid_request(format!("invalid node undrain payload: {err}"));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let node = NodeId(req.node);
+            let expect = match req.expect {
+                Some(slot) => Slot(slot),
+                None => match backend.registry().await {
+                    Ok(view) => view.nodes.get(&node).map_or(Slot(0), |n| n.changed),
+                    Err(_) => {
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(
+                                ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                            ))],
+                        };
+                    }
+                },
+            };
+            let dry_run = req.dry_run;
+            let cmd = Command::Undrain {
+                by: caller,
+                node,
+                expect,
+            };
+            let body = match run_admin_command(&*backend, caller, cmd, dry_run).await {
+                Ok(Ok(Applied::Undrain { changed })) => serde_json::to_vec(&NodeUndrainResponse {
+                    dry_run,
+                    node: node.0,
+                    expect: expect.0,
+                    changed_slot: (!dry_run).then_some(changed.0),
+                })
+                .expect("NodeUndrainResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for Undrain: {other:?}"
+                ))
                 .to_json_bytes(),
                 Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
                 Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
@@ -2351,9 +2628,9 @@ fn handle_publish_op<B: Backend>(
         let backend = Arc::clone(&rt.shared.backend);
         rt.inflight.spawn(async move {
             let expect = match parsed.expect {
-                Some(voters) => voters,
+                Some(slot) => slot,
                 None => match backend.registry().await {
-                    Ok(view) => view.cluster.voters.clone(),
+                    Ok(view) => view.cluster.elected,
                     Err(_) => {
                         return CompletedOp {
                             reply: reply_subj,
@@ -2365,18 +2642,202 @@ fn handle_publish_op<B: Backend>(
                     }
                 },
             };
+            let dry_run = parsed.dry_run;
             let cmd = Command::Promote {
                 by: caller,
                 expect,
                 nodes: parsed.nodes,
             };
-            let body = match backend.admin(caller, cmd).await {
+            let body = match run_admin_command(&*backend, caller, cmd, dry_run).await {
                 Ok(Ok(Applied::Promote { voters })) => serde_json::to_vec(&NodePromoteResponse {
+                    dry_run,
+                    expect: expect.0,
                     voters: voters.into_iter().map(|r| r.0).collect(),
                 })
                 .expect("NodePromoteResponse serialization cannot fail"),
                 Ok(Ok(other)) => ErrorEnvelope::internal(format!(
                     "unexpected registry outcome for Promote: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.NODE.DEMOTE
+    if subject == API_NODE_DEMOTE {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: NodeDemoteRequest = match serde_json::from_slice(&payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env =
+                    ErrorEnvelope::invalid_request(format!("invalid node demote payload: {err}"));
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let expect = match req.expect {
+                Some(slot) => Slot(slot),
+                None => match backend.registry().await {
+                    Ok(view) => view.cluster.elected,
+                    Err(_) => {
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(
+                                ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                            ))],
+                        };
+                    }
+                },
+            };
+            let dry_run = req.dry_run;
+            let node = NodeId(req.node);
+            let cmd = Command::Demote {
+                by: caller,
+                expect,
+                node,
+            };
+            let body = match run_admin_command(&*backend, caller, cmd, dry_run).await {
+                Ok(Ok(Applied::Demote { voters })) => serde_json::to_vec(&NodeDemoteResponse {
+                    dry_run,
+                    node: node.0,
+                    expect: expect.0,
+                    voters: voters.into_iter().map(|r| r.0).collect(),
+                })
+                .expect("NodeDemoteResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for Demote: {other:?}"
+                ))
+                .to_json_bytes(),
+                Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+                Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+            };
+            CompletedOp {
+                reply: reply_subj,
+                inflight_bytes: op_bytes,
+                messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            }
+        });
+        return DispatchResult::Continue;
+    }
+
+    // $AB.API.CLUSTER.CANCEL_VOTERS
+    if subject == API_CLUSTER_CANCEL_VOTERS {
+        if !perms.contains(Permissions::ADMIN) {
+            return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
+        }
+        let Some(reply_subj) = reply else {
+            if verbose && !rt.out.send_wire(encode_ok()) {
+                rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                return DispatchResult::Fatal;
+            }
+            return DispatchResult::Continue;
+        };
+        let req: ClusterCancelVotersRequest = match parse_optional_json_request(&payload) {
+            Ok(req) => req,
+            Err(msg) => {
+                if verbose && !rt.out.send_wire(encode_ok()) {
+                    rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+                    return DispatchResult::Fatal;
+                }
+                let env = ErrorEnvelope::invalid_request(msg);
+                return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
+            }
+        };
+        if !try_reserve_inflight(
+            &rt.shared.limits,
+            rt.inflight_msgs,
+            rt.inflight_bytes,
+            op_bytes,
+        ) {
+            return DispatchResult::Backpressured(reconstruct_pub_op(
+                subject,
+                Some(reply_subj),
+                raw_headers,
+                payload,
+                is_hpub,
+            ));
+        }
+        if verbose && !rt.out.send_wire(encode_ok()) {
+            rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
+            return DispatchResult::Fatal;
+        }
+        let caller = rt.auth.as_ref().expect("authenticated").key;
+        let backend = Arc::clone(&rt.shared.backend);
+        rt.inflight.spawn(async move {
+            let requested = match req.requested {
+                Some(slot) => Slot(slot),
+                None => match backend.registry().await {
+                    Ok(view) => view
+                        .cluster
+                        .change
+                        .as_ref()
+                        .map_or(Slot(0), |c| c.requested),
+                    Err(_) => {
+                        return CompletedOp {
+                            reply: reply_subj,
+                            inflight_bytes: op_bytes,
+                            messages: vec![ReplyPayload::Msg(Bytes::from(
+                                ErrorEnvelope::ingress_not_ready().to_json_bytes(),
+                            ))],
+                        };
+                    }
+                },
+            };
+            let dry_run = req.dry_run;
+            let cmd = Command::CancelVoters {
+                by: caller,
+                requested,
+            };
+            let body = match run_admin_command(&*backend, caller, cmd, dry_run).await {
+                Ok(Ok(Applied::CancelVoters)) => serde_json::to_vec(&ClusterCancelVotersResponse {
+                    dry_run,
+                    requested: requested.0,
+                })
+                .expect("ClusterCancelVotersResponse serialization cannot fail"),
+                Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+                    "unexpected registry outcome for CancelVoters: {other:?}"
                 ))
                 .to_json_bytes(),
                 Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
@@ -2741,15 +3202,13 @@ fn force_end_rejected_envelope(rejected: Rejected) -> ErrorEnvelope {
         Rejected::WrongState {
             phase: Phase::Open | Phase::Closing,
             ..
-        } => ErrorEnvelope {
-            error: ErrorBody::new(
-                409,
-                ERR_CODE_CONFLICT,
-                "epoch has no applied fence; force-end requires a fenced, decided, or recovered epoch (use abandon-epoch only if no member can ever fence)",
-                false,
-                "wrong_state",
-            ),
-        },
+        } => ErrorEnvelope::from_body(ErrorBody::new(
+            409,
+            ERR_CODE_CONFLICT,
+            "epoch has no applied fence; force-end requires a fenced, decided, or recovered epoch (use abandon-epoch only if no member can ever fence)",
+            false,
+            "wrong_state",
+        )),
         other => ErrorEnvelope::from_rejected(other),
     }
 }
@@ -2868,6 +3327,19 @@ fn deliver_replies(
         }
     }
     true
+}
+
+async fn run_admin_command<B: Backend>(
+    backend: &B,
+    caller: ClientKey,
+    cmd: Command,
+    dry_run: bool,
+) -> Result<Outcome, AdminError> {
+    if dry_run {
+        backend.rehearse(caller, cmd).await
+    } else {
+        backend.admin(caller, cmd).await
+    }
 }
 
 fn random_jitter(max_jitter: Duration) -> Duration {
