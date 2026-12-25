@@ -14,7 +14,8 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, Location, Phase, Proposal, ProposalId, RegistryView, Settings,
+    Applied, Bootstrap, Command, Location, Outcome, Phase, Proposal, ProposalId, RegistryView,
+    Rejected, Settings,
 };
 use autobus_core::store::{LocalStore, StoreOp};
 use autobus_core::time::MonoTime;
@@ -99,6 +100,10 @@ impl Host {
 }
 
 fn apply(registry: &mut Registry, from: Option<Incarnation>, command: Command) -> Applied {
+    decide(registry, from, command).unwrap()
+}
+
+fn decide(registry: &mut Registry, from: Option<Incarnation>, command: Command) -> Outcome {
     let slot = registry.next_slot();
     let proposal = Proposal {
         version: 1,
@@ -115,7 +120,30 @@ fn apply(registry: &mut Registry, from: Option<Incarnation>, command: Command) -
         .outcomes
         .pop()
         .unwrap()
-        .unwrap()
+}
+
+// Applies what `who` tells of copies while it waits, and leaves the rest of
+// what it wants done.
+fn record(registry: &mut Registry, who: Incarnation, actions: &mut Vec<Action>) {
+    actions.retain_mut(|action| {
+        let Action::Propose(commands) = action else {
+            return true;
+        };
+        commands.retain(|command| {
+            let told = matches!(command, Command::Repaired { .. });
+            if told {
+                // Another one can have recovered the epoch by now.
+                let outcome = decide(registry, Some(who), command.clone());
+                let late = Err(Rejected::WrongState {
+                    phase: Phase::Recovered,
+                    version: Some(0),
+                });
+                assert!(outcome == Ok(Applied::Repaired) || outcome == late);
+            }
+            !told
+        });
+        !commands.is_empty()
+    });
 }
 
 fn incoming(boot: Incarnation, class: LinkClass) -> Origin {
@@ -368,6 +396,7 @@ fn recover(contended: bool) {
                     .get_mut(&who.node)
                     .unwrap()
                     .on_timeout(target.now, &mut out);
+                record(&mut registry, who, &mut out);
                 copy(&out)
             });
             target.send(incoming(who, LinkClass::Control), Request::Repair(repair));
@@ -407,6 +436,7 @@ fn recover(contended: bool) {
                     let coordinator = coordinators.get_mut(&who.node).unwrap();
                     let now = MonoTime::from_millis(at + 4);
                     coordinator.on_reply(now, reply, &mut out);
+                    record(&mut registry, who, &mut out);
                     if let [
                         Action::Send {
                             to,
@@ -420,6 +450,7 @@ fn recover(contended: bool) {
                         out.clear();
                         if contended {
                             coordinator.on_reply(now, reply, &mut out);
+                            record(&mut registry, who, &mut out);
                         } else {
                             assert!(delayed.replace(reply).is_none());
                         }
@@ -428,6 +459,7 @@ fn recover(contended: bool) {
                         // receipt cannot supply the third copy.
                         assert!(out.is_empty(), "recovered without A: {out:?}");
                         coordinator.on_reply(now, reply, &mut out);
+                        record(&mut registry, who, &mut out);
                         assert!(matches!(out.as_slice(), [Action::Propose(_)]));
                     }
                     if out.is_empty() {
