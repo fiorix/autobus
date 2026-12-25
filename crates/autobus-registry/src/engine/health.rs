@@ -17,7 +17,6 @@ use super::{Engine, Submission};
 use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
-use crate::state::SCHEMA_VERSION;
 use crate::voters::most_hold_all;
 
 /// How many nodes are reported in one proposal. That is far below what a slot
@@ -125,17 +124,9 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
-        let generation = self.registry.view().and_then(|v| v.active_generation());
+    pub(super) fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
         let digests = self.registry.digests();
-        digests.filter_map(move |digest| {
-            Some(Digest {
-                generation: generation?,
-                through: digest.slot,
-                schema: SCHEMA_VERSION,
-                sha256: digest.sha256,
-            })
-        })
+        digests.filter_map(|digest| self.registry.to_tell(digest))
     }
 
     /// Whether more than half of the voters hold every slot before the one

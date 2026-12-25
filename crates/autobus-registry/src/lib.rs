@@ -8,6 +8,8 @@
 //! on what it applies, and implements the client side of the registry. It
 //! reaches the others through an [`Outbox`] and is reached through its
 //! [`Inbox`]. [`TickTimer`] tells its host when to advance registry time.
+//!
+//! [`inspect`] looks into the directory of a registry that does not run.
 
 #![warn(missing_docs)]
 
@@ -21,6 +23,7 @@ mod engine;
 mod events;
 mod files;
 mod holders;
+mod inspect;
 mod keys;
 mod liveness;
 mod log;
@@ -47,7 +50,8 @@ mod voters;
 pub use admission::{Admitted, token_hash};
 pub use client::LocalRegistry;
 pub use consensus::genesis;
-pub use log::OpenError;
+pub use inspect::{Export, Inspection, inspect};
+pub use log::{OpenError, Place, Refusal, Torn};
 pub use machine::{
     ApplyError, Entry, Registry, SlotEntries, SnapshotError, StateDigest, decode_proposal,
 };

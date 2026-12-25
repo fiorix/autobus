@@ -44,6 +44,28 @@ impl Snapshot {
     pub fn through(&self) -> Slot {
         self.through
     }
+
+    /// What goes to another node, and what is hashed.
+    pub(crate) fn to_bytes(&self) -> Bytes {
+        let whole = Checkpoint {
+            state: self.state.clone(),
+            core: self.core.clone(),
+            records: Vec::new(),
+        };
+        whole.to_bytes().into()
+    }
+
+    /// Reads what [`to_bytes`](Self::to_bytes) made of the snapshot at
+    /// `through`. Whether the two parts fit that slot is not checked here.
+    pub(crate) fn from_bytes(through: Slot, bytes: &Bytes) -> Option<Self> {
+        let checkpoint = Checkpoint::from_bytes(bytes).ok()?;
+        // Nobody writes any, and what they say would be lost here.
+        checkpoint.records.is_empty().then_some(Self {
+            through,
+            state: checkpoint.state,
+            core: checkpoint.core,
+        })
+    }
 }
 
 /// Why a transfer ended without a snapshot. Another node may have one.
@@ -175,16 +197,8 @@ impl SnapshotPull {
         if <[u8; 32]>::from(Sha256::digest(&whole)) != part.sha256 {
             return Err(PullError::Damaged);
         }
-        let checkpoint = Checkpoint::from_bytes(&whole).map_err(|_| PullError::Damaged)?;
-        // Nobody sends any, and what they say would be lost here.
-        if !checkpoint.records.is_empty() {
-            return Err(PullError::Damaged);
-        }
-        Ok(Some(Snapshot {
-            through: part.through,
-            state: checkpoint.state,
-            core: checkpoint.core,
-        }))
+        let snapshot = Snapshot::from_bytes(part.through, &whole);
+        snapshot.map(Some).ok_or(PullError::Damaged)
     }
 }
 
@@ -234,7 +248,7 @@ impl Offer {
                         self.0.sort_by_key(|offered| offered.until);
                         self.0.remove(0);
                     }
-                    self.0.push(Offered::new(latest, now));
+                    self.0.push(Offered::new(&latest, now));
                 }
                 _ => return gone,
             }
@@ -274,17 +288,11 @@ impl Offer {
 }
 
 impl Offered {
-    fn new(snapshot: Snapshot, now: MonoTime) -> Self {
-        let through = snapshot.through;
-        let whole = Checkpoint {
-            state: snapshot.state,
-            core: snapshot.core,
-            records: Vec::new(),
-        };
-        let bytes = Bytes::from(whole.to_bytes());
+    fn new(snapshot: &Snapshot, now: MonoTime) -> Self {
+        let bytes = snapshot.to_bytes();
         Self {
             of: Announced {
-                through,
+                through: snapshot.through,
                 total: bytes.len() as u64,
                 sha256: Sha256::digest(&bytes).into(),
             },
