@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use autobus_core::disk::Disk;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, JoinToken, NodeId, Permissions, ReplicaId, Roles, Slot,
+    ClientKey, ClusterId, GenerationId, Incarnation, JoinToken, NodeId, Permissions, ReplicaId,
+    Roles, Slot,
 };
 use autobus_core::ingress::{
     Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
@@ -1182,8 +1183,7 @@ pub async fn run(
     // if no marker of the store names a later slot.
     let registered = view.nodes.get(&node_id).and_then(|known| known.boot);
     if let Some(last) = store.startup().last_boot
-        && view.cluster.generations.last() == Some(&last.generation)
-        && registered.is_none_or(|slot| slot < last.boot_slot)
+        && !holds_boot(&view.cluster.generations, view.applied, registered, last)
     {
         return Err(failed(
             "open the registry in",
@@ -1452,6 +1452,21 @@ fn teardown(status: Status) -> (Duration, Status) {
     }
 }
 
+// Whether a registry that has applied the slots through `applied`, and shows
+// `registered` as the boot of this node, can have the boot `last` in its
+// history. Slots go on from one generation to the next. Only the boot of the
+// newest generation is still shown.
+fn holds_boot(
+    generations: &[GenerationId],
+    applied: Slot,
+    registered: Option<Slot>,
+    last: Incarnation,
+) -> bool {
+    let is_shown = generations.last() != Some(&last.generation)
+        || registered.is_some_and(|slot| slot >= last.boot_slot);
+    generations.contains(&last.generation) && last.boot_slot <= applied && is_shown
+}
+
 // What an operator is told of a node that ended because a disk hangs.
 fn hung(status: Status, data: &Path, meta: &Path) -> Option<String> {
     let Status::Halted(HaltReason::DiskStuck { disk }) = status else {
@@ -1710,6 +1725,32 @@ mod tests {
     use autobus_core::registry::{ClusterView, VoterChange};
 
     use super::*;
+
+    #[test]
+    fn a_registry_has_to_have_the_last_boot_of_the_store_in_its_history() {
+        let [old, new, other] = [1, 2, 3].map(|id| GenerationId([id; 16]));
+        let boot = |generation, slot| Incarnation {
+            generation,
+            node: NodeId(1),
+            boot_slot: Slot(slot),
+        };
+        let holds = |registered: Option<u64>, last| {
+            holds_boot(&[old, new], Slot(40), registered.map(Slot), last)
+        };
+        // Of the newest generation the last boot of the node is shown. A
+        // later one can have been proposed by a start that did not get on.
+        assert!(holds(Some(30), boot(new, 30)));
+        assert!(holds(Some(35), boot(new, 30)));
+        assert!(!holds(Some(29), boot(new, 30)));
+        assert!(!holds(None, boot(new, 30)));
+        // Of the one before it nothing is shown any more, and the slot tells
+        // whether the registry can know of it.
+        assert!(holds(None, boot(old, 30)));
+        assert!(holds(Some(35), boot(old, 40)));
+        assert!(!holds(Some(35), boot(old, 41)));
+        // Nothing leads from a generation that the registry never had.
+        assert!(!holds(Some(35), boot(other, 30)));
+    }
 
     fn ready(gains: u64) -> Readiness {
         Readiness {
