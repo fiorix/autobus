@@ -1330,6 +1330,7 @@ pub async fn run(
         // Without its listener the node serves nobody. It stops cleanly
         // and the failure is reported.
         Ended::Edge(edge) => {
+            warn();
             handle.stop();
             (running.await, Some(edge))
         }
