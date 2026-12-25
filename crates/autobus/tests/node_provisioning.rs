@@ -336,6 +336,67 @@ fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     found
 }
 
+fn inspect(data: &Path, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["local", "inspect", "--data"])
+        .arg(data)
+        .args(extra)
+        .output()
+        .expect("inspect runs")
+}
+
+#[test]
+fn a_look_into_a_node_changes_nothing_and_tells_what_it_cannot_read() {
+    let dir = scratch("inspect");
+    let (data, meta) = (dir.join("data"), dir.join("meta"));
+    // Whatever is not a node stays as it is.
+    fs::create_dir_all(&data).expect("a directory");
+    for place in [&data, &dir.join("absent")] {
+        let output = inspect(place, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(stderr(&output).contains("not an initialised data directory"));
+        assert!(is_empty_or_absent(place));
+    }
+
+    let meta_dir = meta.to_str().expect("a path");
+    let made = init(&data, &dir.join("admin"), &["--meta-dir", meta_dir]);
+    assert!(made.status.success(), "{made:?}");
+    let before = [listing(&data), listing(&meta)];
+    let look = |extra: &[&str]| {
+        let output = inspect(&data, extra);
+        let text = String::from_utf8(output.stdout).expect("text");
+        assert_eq!([listing(&data), listing(&meta)], before);
+        (output.status.code(), text)
+    };
+    let (code, text) = look(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    for line in ["node: 1", "last_run: -", "missing_files: -"] {
+        assert!(text.lines().any(|found| found == line), "{line}: {text}");
+    }
+    assert!(text.contains("records: not read"), "{text}");
+    let (code, text) = look(&["--verify-crc"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("records: read and checked"), "{text}");
+    let (code, text) = look(&["--verify-crc", "--json"]);
+    assert_eq!(code, Some(0), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("one object");
+    assert_eq!(json["node"], 1);
+    assert_eq!(json["store"]["checked"]["disk_full"], false);
+
+    // The rest can be seen if one of the two cannot be read.
+    let node_file = meta.join("node.json");
+    let whole = fs::read(&node_file).expect("readable");
+    fs::write(&node_file, "{").expect("written");
+    let output = inspect(&data, &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one object");
+    assert!(json["identity"]["error"].is_string(), "{json}");
+    assert_eq!(json["store"]["missing_files"], serde_json::json!([]));
+    fs::write(&node_file, whole).expect("written");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_ca_file_that_holds_no_certificate_is_refused_before_anything_opens() {
     let dir = scratch("ca");

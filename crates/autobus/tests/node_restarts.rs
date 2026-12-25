@@ -548,3 +548,65 @@ fn a_start_that_waits_for_its_disk_says_so_and_can_be_stopped() {
     assert_eq!(exit.and_then(|status| status.code()), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "needs a filesystem the store accepts and a free port"]
+fn a_stopped_node_can_be_looked_at_and_a_running_one_cannot() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-inspect-{}", std::process::id()));
+    let (data, client) = cluster(&dir);
+    let inspect = || {
+        Command::new(BIN)
+            .args(["local", "inspect", "--verify-crc", "--json", "--data"])
+            .arg(&data)
+            .output()
+            .expect("inspect runs")
+    };
+    let node = Node::start(&data);
+    for n in 0..20 {
+        client.publish(&format!("a record to look at {n}"));
+    }
+    let refused = inspect();
+    assert_eq!(refused.status.code(), Some(1));
+    let why = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(why.contains("a node is running on"), "{why}");
+    node.stop_gracefully();
+
+    let look = || -> serde_json::Value {
+        let output = inspect();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("one object")
+    };
+    let whole = look();
+    assert_eq!(whole["store"]["stopped_cleanly"], true);
+    // The store has one epoch for each shard, and one of them the records.
+    let found = |json: &serde_json::Value| {
+        let on_record = json["store"]["epochs"].as_array().cloned();
+        let mut on_record = on_record.expect("epochs").into_iter();
+        let at = on_record.position(|epoch| epoch["committed"] == 20);
+        json["store"]["checked"]["epochs"][at.expect("the epoch with the records")].clone()
+    };
+    assert_eq!(found(&whole)["whole_through"], 20);
+    assert_eq!(found(&whole)["damaged"], serde_json::json!([]));
+
+    // One byte in the middle of a record.
+    let file = data.join("log/p-00000001.data");
+    let mut bytes = std::fs::read(&file).expect("readable");
+    let at = bytes
+        .windows(19)
+        .position(|part| part == b"a record to look at");
+    bytes[at.expect("the first record")] ^= 1;
+    std::fs::write(&file, bytes).expect("written");
+    let damaged = look();
+    assert!(found(&damaged)["whole_through"].as_u64() < Some(20));
+    assert_ne!(found(&damaged)["damaged"], serde_json::json!([]));
+    // The quick look goes by the headers, and says so.
+    let quick = Command::new(BIN)
+        .args(["local", "inspect", "--data"])
+        .arg(&data)
+        .output()
+        .expect("inspect runs");
+    let text = String::from_utf8_lossy(&quick.stdout).into_owned();
+    assert!(text.contains("records: not read"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
