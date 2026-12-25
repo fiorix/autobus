@@ -927,6 +927,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         .reports
                         .next_deadline()
                         .filter(|_| self.status == Status::Running),
+                    process.full_told.filter(|_| self.status == Status::Running),
                 ])
         });
         // A read whose store page is out ends when the page arrives. Its
@@ -1021,11 +1022,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some(sequencer) = local {
             let mut out = Vec::new();
             let key = sequencer.key();
-            if self.full && sequencer.stores_here() && sequencer.is_active() {
+            let is_full = self.full && sequencer.stores_here();
+            if (is_full || sequencer.has_full_member()) && sequencer.is_active() {
                 // Others may have room. The registry has to know first that
                 // this node has none, or it could put the shard here again.
-                let known = self.view.nodes.get(&me).is_some_and(|node| node.full);
-                let why = if known && self.view.has_place() {
+                let node = self.view.nodes.get(&me);
+                let is_known = !is_full || node.is_some_and(|node| node.full);
+                let why = if is_known && self.view.has_place() {
                     sequencer.out_of_room(now, &mut out);
                     PublishError::ShardUnavailable
                 } else {
@@ -2148,6 +2151,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.halt(HaltReason::Removed);
                     return;
                 }
+                // A shorter interval can come with a shorter node timeout.
+                // The proof that the last one allows for then comes too late.
+                let every = self.view.cluster.settings.liveness_interval_ms;
+                let latest = self.now + Duration::from_millis(every);
+                self.freshness_at = self.freshness_at.min(latest);
                 // A boot of this node that this process did not make has
                 // taken its place: another process owns the identity now.
                 let mine = self
