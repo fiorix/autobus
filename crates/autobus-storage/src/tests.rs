@@ -1354,6 +1354,34 @@ fn a_tick_that_comes_late_moves_no_stamp_back() {
     );
 }
 
+// Whoever asks goes up to the first record that is missing here, and to
+// another store for the rest.
+#[test]
+fn a_hole_is_named_before_the_damage_behind_it() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for n in 0..3 {
+        call(&mut s, append(4 * n + 1, 4 * n + 4)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    // The second block is gone when the store starts, and the third one
+    // is damaged while it runs.
+    d.corrupt(FILE, 4096, 0xff).unwrap();
+    let mut s = restart(s, &d);
+    let beyond = &s.startup().epochs[0].beyond;
+    assert_eq!(beyond, &[range(9, 12)]);
+    d.corrupt(&partition::data_path(2), 300, 0xff).unwrap();
+    call(&mut s, fence()).unwrap();
+    let verify = StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(1, 12),
+    };
+    let gap = Err(StoreError::Unavailable(range(5, 8)));
+    assert_eq!(call(&mut s, StoreOp::Read(read(12))), gap);
+    assert_eq!(call(&mut s, verify), gap);
+}
+
 #[test]
 fn a_start_takes_the_time_from_a_block_whose_journal_record_is_lost() {
     let image = Memory::default();
