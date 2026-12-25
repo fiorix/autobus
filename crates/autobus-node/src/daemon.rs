@@ -40,6 +40,7 @@ use autobus_storage::{ProvisionLock, StoreLock};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Alert, Config, Core, Status};
+use crate::disk::SILENT;
 use crate::host::{Handle, Host, Readiness, SystemClock, Wakeup};
 use crate::peers::{self, Wire};
 
@@ -1396,14 +1397,12 @@ pub async fn run(
         drop(core);
         drop(lock);
     };
-    // A node that stopped has closed its store, and is waited for. One
-    // that failed is given so long, and no longer.
-    let wait = (status != Status::Stopped).then_some(TEARDOWN_WAIT);
+    let (wait, cause) = teardown(status);
     if !torn_down(wait, close, &notify).await {
         // The locks stay with the teardown that is still running. They
         // go when it ends or when the process does, never before the
         // store is through.
-        return Err(Error::new(match hung(status, data, &meta) {
+        return Err(Error::new(match hung(cause, data, &meta) {
             Some(hung) => {
                 let held = if meta == *data {
                     data.display().to_string()
@@ -1412,7 +1411,7 @@ pub async fn run(
                 };
                 format!("{hung}. Until it answers, a new start can find {held} in use")
             }
-            None => format!("the node ended as {status:?} and its store did not close"),
+            None => format!("the node ended as {cause:?} and its store did not close"),
         }));
     }
     match (status, edge_failure) {
@@ -1426,6 +1425,23 @@ pub async fn run(
         (other, _) => Err(Error::new(
             hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
         )),
+    }
+}
+
+// How long a node that ended as `status` waits for its store and registry
+// to close, and what it ended as if they do not.
+//
+// A node that failed may have done so because of the disk, and is given a
+// few seconds. One that stopped has closed its store. What can still take
+// time is the registry's log: it is given as long as any disk is that has
+// stopped answering.
+fn teardown(status: Status) -> (Duration, Status) {
+    match status {
+        Status::Stopped => {
+            let disk = Disk::Registry;
+            (SILENT, Status::Halted(HaltReason::DiskStuck { disk }))
+        }
+        failed => (TEARDOWN_WAIT, failed),
     }
 }
 
@@ -1446,18 +1462,17 @@ fn hung(status: Status, data: &Path, meta: &Path) -> Option<String> {
     ))
 }
 
-// Runs `close` on a thread of its own and waits for it at most `wait`, or
-// for as long as it takes when no wait is given. Returns whether it
-// ended. Closing a store joins its workers, and a device that stopped
-// answering can keep one for ever. A node that already failed does not
-// hang on that as well. A close that is still running keeps whatever it
-// owns.
+// Runs `close` on a thread of its own and waits for it at most `wait`.
+// Returns whether it ended. Closing joins the workers of the store and of
+// the registry, and a device that stopped answering can keep one for
+// ever. A node that is through does not hang on that as well. A close
+// that is still running keeps whatever it owns.
 //
 // What the close has to tell on the way it hands to the function it is
 // given, and that is told at once: a close that never ends keeps none of
 // it back.
 async fn torn_down(
-    wait: Option<Duration>,
+    wait: Duration,
     close: impl FnOnce(&dyn Fn(Vec<Alert>)) + Send + 'static,
     notify: &impl Fn(Notice),
 ) -> bool {
@@ -1481,9 +1496,6 @@ async fn torn_down(
             tell(alerts);
         }
         finished.await.is_ok()
-    };
-    let Some(wait) = wait else {
-        return ending.await;
     };
     match tokio::time::timeout(wait, ending).await {
         Ok(ended) => ended,
@@ -1836,8 +1848,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_that_ends_is_waited_for() {
-        assert!(torn_down(Some(TEARDOWN_WAIT), |_| {}, &|_| {}).await);
-        assert!(torn_down(None, |_| {}, &|_| {}).await);
+        assert!(torn_down(TEARDOWN_WAIT, |_| {}, &|_| {}).await);
+    }
+
+    #[test]
+    fn a_node_that_stopped_waits_for_its_registry_like_for_any_disk() {
+        let disk = Disk::Registry;
+        let stuck = Status::Halted(HaltReason::DiskStuck { disk });
+        assert_eq!(teardown(Status::Stopped), (Duration::from_secs(60), stuck));
+        let failed = Status::Halted(HaltReason::Storage);
+        assert_eq!(teardown(failed), (Duration::from_secs(5), failed));
     }
 
     // A state that differs from that of node `other`.
@@ -1879,7 +1899,7 @@ mod tests {
             let _ = held.recv();
         };
         let told = std::cell::RefCell::new(Vec::new());
-        let wait = Some(Duration::from_millis(200));
+        let wait = Duration::from_millis(200);
         let ended = torn_down(wait, stuck, &|notice| told.borrow_mut().push(notice)).await;
         assert!(!ended);
         assert_eq!(told.into_inner(), [Notice::StateDiffers(alert)]);
@@ -1895,7 +1915,7 @@ mod tests {
         let stuck = move |_: &dyn Fn(Vec<Alert>)| {
             let _ = held.recv();
         };
-        assert!(!torn_down(Some(TEARDOWN_WAIT), stuck, &|_| {}).await);
+        assert!(!torn_down(TEARDOWN_WAIT, stuck, &|_| {}).await);
         drop(release);
     }
 
