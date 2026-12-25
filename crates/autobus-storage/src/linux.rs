@@ -695,6 +695,7 @@ impl Backend for Linux {
         StoreWork {
             writes: self.files.writes.work(),
             reads: self.files.reads.work(),
+            removals: self.files.removals.work(),
             journal: self.files.journal.work(),
         }
     }
@@ -800,8 +801,7 @@ mod tests {
         let mut counts = |what: &str, expected: [u64; 4], call: &dyn Fn() -> io::Result<()>| {
             call().unwrap();
             let work = d.disks();
-            let removals = d.files.removals.work();
-            let work = [work.writes, work.reads, work.journal, removals];
+            let work = [work.writes, work.reads, work.journal, work.removals];
             assert!(work.iter().all(|work| !work.owes()), "{what}");
             let now = work.map(|work| work.started);
             let made = std::array::from_fn(|at| now[at] - last[at]);
