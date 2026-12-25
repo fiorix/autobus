@@ -3941,7 +3941,7 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
 fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
     writeln!(
         out,
-        "NODE\tREPLICA\tSTATE\tFULL\tTO_LEAVE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL"
+        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE"
     )?;
     for n in &resp.nodes {
         writeln!(
@@ -3950,8 +3950,6 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
             n.node_id,
             n.replica_id,
             n.state,
-            if n.full { "yes" } else { "no" },
-            n.shards_to_give_up,
             if n.up { "yes" } else { "no" },
             if n.voter { "yes" } else { "no" },
             if n.roles.is_empty() {
@@ -3965,7 +3963,9 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
             n.suspected_by.len(),
             n.banned.len(),
-            n.url
+            n.url,
+            if n.full { "yes" } else { "no" },
+            n.shards_to_give_up,
         )?;
     }
     if let Some(cursor) = &resp.next_cursor {
@@ -5897,12 +5897,9 @@ mod tests {
         let mut buf = Vec::new();
         write_node_list_text(&mut buf, &nl).expect("node list text");
         let nl_text = String::from_utf8(buf).expect("utf8");
+        assert!(nl_text.contains("URL\tFULL\tTO_LEAVE"), "text={nl_text}");
         assert!(
-            nl_text.contains("NODE\tREPLICA\tSTATE\tFULL\tTO_LEAVE\tUP"),
-            "text={nl_text}"
-        );
-        assert!(
-            nl_text.contains("3\t3\tdraining\tyes\t5\tyes"),
+            nl_text.contains("3\t3\tdraining\tyes\tyes") && nl_text.contains("\tyes\t5\n"),
             "text={nl_text}"
         );
     }
