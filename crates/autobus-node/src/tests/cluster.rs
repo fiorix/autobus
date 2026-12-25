@@ -2625,10 +2625,11 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     run_schedule_of(3, seed, Setting::default())
 }
 
-// How long a recovery may take while two nodes do not reach each other. One
-// of them can be the node that acts first and the other the one that steps
-// in after 15 seconds. Whoever is next, after 30, reaches everybody.
-const APART_SECONDS: u64 = 45;
+// How long an epoch that is owed may stay as it is while two nodes do not
+// reach each other. One of them can be the node that acts first and the
+// other the one that steps in after 15 seconds. Whoever is next, after 30,
+// reaches everybody. Each move of the epoch starts this again.
+const APART_MS: u64 = 35_000;
 
 // What a schedule does beside its publishes, stops, crashes and cuts.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2762,6 +2763,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             cluster.start(node);
         }
     }
+    let mut held_up = None;
     if apart {
         // Two stay apart for now. The shard loses its sequencer, if it has
         // one, and what recovery is owed is done all the same: each of the
@@ -2772,21 +2774,32 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             cluster.drop_node(old, true, &mut seen);
             cluster.start(old);
         }
-        let waited = (1..=APART_SECONDS).find(|_| {
+        let from = cluster.view().time_ms;
+        let mut waited = None;
+        for second in 1.. {
             cluster.pass(1_000);
             cluster.collect(&mut seen);
             let view = cluster.view();
             let shard = view.shard(shard_of(&queue("orders"), SHARDS));
-            shard.is_some_and(|shard| shard.unresolved().next().is_none())
-        });
-        // What a bad disk had alone waits for an operator, below.
-        let waited = waited.or(bad.and(Some(0))).unwrap_or_else(|| {
+            let mut owed = shard.expect("the shard").unresolved().peekable();
+            if owed.peek().is_none() {
+                waited = Some(second);
+                break;
+            }
+            if owed.any(|epoch| view.time_ms > epoch.last_transition_ms.max(from) + APART_MS) {
+                break;
+            }
+        }
+        if waited.is_none() {
             let view = cluster.view();
             let shard = view.shard(shard_of(&queue("orders"), SHARDS));
             let owed: Vec<_> = shard.expect("the shard").unresolved().collect();
-            panic!("seed {seed}: with {a} and {b} apart {owed:?} are not recovered")
-        });
-        covered.waited = waited;
+            let found = format!("with {a} and {b} apart {owed:?} are not recovered");
+            // What a bad disk had alone waits for an operator, below.
+            assert!(bad.is_some(), "seed {seed}: {found}");
+            held_up = Some(found);
+        }
+        covered.waited = waited.unwrap_or(0);
         cluster.heal(a, b);
     }
     for _ in 0..60 {
@@ -2795,6 +2808,10 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     }
     if let Some(bad) = bad {
         covered.given_up = cluster.give_up_what_is_gone(bad);
+        // With nothing to give up it was the cut that kept it.
+        if let Some(found) = held_up {
+            assert!(covered.given_up > 0, "seed {seed}: {found}");
+        }
         cluster.collect(&mut seen);
     }
     // Every publish has one outcome, unless its node went away with it.
@@ -3318,6 +3335,91 @@ fn the_oracle_sees_every_record_that_is_stored() {
     };
     cluster.core(sequencer).publish(900, publish);
     cluster.settle();
+}
+
+// Each disk loses other records, some before its node starts and some while
+// it runs. A read gives every record that some disk has, in batches that end
+// early only in front of one that no disk has.
+#[test]
+fn a_read_ends_early_only_in_front_of_what_no_disk_has() {
+    const RECORDS: usize = 10;
+    for seed in 1..=20u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut cluster = Cluster::of(4);
+        let sequencer = cluster.sequencer("orders").expect("an epoch");
+        for _ in 0..RECORDS {
+            cluster
+                .publish(sequencer, "orders", None)
+                .expect("acknowledged");
+            // What is written together goes bad together.
+            cluster.pass(1_000);
+        }
+        cluster.leave(sequencer, &mut BTreeMap::new());
+        cluster.start(sequencer);
+        cluster.pass(10_000);
+        let holders: BTreeSet<u64> = {
+            let view = cluster.view();
+            let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+            let epoch = &shard.expect("the shard").epochs[0];
+            assert_eq!(epoch.phase, Phase::Recovered);
+            epoch.locations.iter().map(|copy| copy.node.0).collect()
+        };
+        let mut left = BTreeSet::new();
+        for node in holders {
+            let runs = dice.roll(2) == 0;
+            if !runs {
+                cluster.crash(node);
+            }
+            let records = cluster.on_its_disk(node);
+            assert_eq!(records.len(), RECORDS);
+            for (nth, (file, at)) in records.iter().enumerate() {
+                if dice.roll(2) == 0 {
+                    left.insert(nth);
+                    continue;
+                }
+                let disk = &cluster.members[node as usize - 1].disk;
+                disk.corrupt(file, *at, 1).expect("a byte that is there");
+            }
+            if !runs {
+                cluster.start(node);
+                cluster.pass(10_000);
+            }
+        }
+        let whole = (0..RECORDS).take_while(|nth| left.contains(nth)).count();
+        for node in 1..=4 {
+            for max_items in [100, 1 + dice.roll(4) as usize] {
+                let mut start = ReadStart::Oldest;
+                let mut got = Vec::new();
+                while got.len() < whole {
+                    let request = ReadRequest {
+                        max_items: max_items as u32,
+                        ..orders_from(start, 0)
+                    };
+                    cluster.core(node).read(7, request);
+                    cluster.settle();
+                    let batch = cluster.read_of(node, 7);
+                    let more = (whole - got.len()).min(max_items);
+                    assert_eq!(batch.items.len(), more, "seed {seed} at node {node}");
+                    got.extend(delivered(&batch));
+                    start = ReadStart::After(batch.next_after);
+                }
+                let all: Vec<String> = (1..=whole).map(|at| format!("1:{at}")).collect();
+                assert_eq!(got, all, "seed {seed} at node {node}");
+                cluster.core(node).read(7, orders_from(start, 0));
+                cluster.settle();
+                let ended = cluster.core(node).take_reads();
+                let [(7, end)] = &ended[..] else {
+                    panic!("seed {seed} at node {node}: {ended:?}");
+                };
+                match end {
+                    Ok(batch) => assert!(whole == RECORDS && batch.items.is_empty()),
+                    Err(error) => {
+                        assert_eq!((whole < RECORDS, error), (true, &ReadError::Unavailable));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Four nodes, with the members of the open epoch of the shard of "orders"
@@ -4228,6 +4330,32 @@ fn random_schedules_with_power_cuts_lose_only_what_no_disk_has() {
 fn random_schedules_with_two_nodes_apart_lose_nothing_they_acknowledged() {
     let setting = Setting {
         strict: true,
+        apart: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
+// The one good copy can be on the far side of the cut from the node that
+// is to make another.
+#[test]
+fn random_schedules_with_two_nodes_apart_and_a_bad_disk_lose_nothing_they_acknowledged() {
+    let setting = Setting {
+        strict: true,
+        damage: true,
+        apart: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
+// Every member comes back without its tail, and two of them cannot compare
+// what they have.
+#[test]
+fn random_schedules_with_two_nodes_apart_and_power_cuts_lose_only_what_no_disk_has() {
+    let setting = Setting {
+        strict: true,
+        power: true,
         apart: true,
         ..Setting::default()
     };
