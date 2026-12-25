@@ -275,6 +275,9 @@ pub(crate) struct Shard {
     /// The cursor right after the last record or gap that is trimmed. It
     /// outlives the epoch that it names.
     pub trim: Option<Cursor>,
+    /// No record that is trimmed has a later timestamp. It moves only with
+    /// [`trim`](Self::trim).
+    pub trim_ms: u64,
     /// What was readable at a time, oldest first, until it is trimmed.
     pub marks: Vec<Mark>,
     /// The latest slot that fixed the end of any epoch of the shard. It
@@ -295,6 +298,7 @@ codec_struct!(Shard {
     high_water,
     epochs,
     trim,
+    trim_ms,
     marks,
     last_decision,
     chain,

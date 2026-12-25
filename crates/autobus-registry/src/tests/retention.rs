@@ -35,9 +35,20 @@ pub(super) fn short_lived(replication: u8, shards: u32, nodes: u64) -> Rig {
     rig
 }
 
+/// Tells of a commit whose sequencer has the clock of the registry.
 fn release(rig: &mut Rig, key: EpochKey, committed: u64) -> Outcome {
-    let commits = vec![rig.commit(key, committed)];
-    let sequencer = commits[0].sequencer;
+    let now_ms = rig.view().time_ms;
+    release_at(rig, key, &[(committed, now_ms)])
+}
+
+/// Tells of each of `commits`, with the newest timestamp through there.
+fn release_at(rig: &mut Rig, key: EpochKey, commits: &[(u64, u64)]) -> Outcome {
+    let sequencer = rig.epoch(key).sequencer;
+    let commits = commits.iter().map(|(committed, newest_ms)| Release {
+        commit: rig.commit(key, *committed),
+        newest_ms: *newest_ms,
+    });
+    let commits = commits.collect();
     rig.apply(Some(sequencer), Command::Released { commits })
 }
 
@@ -138,6 +149,7 @@ fn a_mark_is_trimmed_a_whole_age_after_the_first_tick_that_follows_it() {
     let marked = |since_ms| Mark {
         through: point(key, 40),
         since_ms,
+        newest_ms: 500,
     };
     assert_eq!(rig.shard().marks, [marked(None)]);
 
@@ -147,7 +159,8 @@ fn a_mark_is_trimmed_a_whole_age_after_the_first_tick_that_follows_it() {
     rig.elapse(AGE_MS - 1);
     let before = rig.view();
     assert_eq!(before.shards[0].floor(), Some(point(key, 0)));
-    assert_eq!(before.shards[0].trim, None);
+    let shard = &before.shards[0];
+    assert_eq!((shard.trim, shard.trim_ms), (None, 0));
     assert_eq!(before.trimmed(key), Some(Trimmed::Nothing));
 
     let base_seq = before.tick_seq;
@@ -161,7 +174,8 @@ fn a_mark_is_trimmed_a_whole_age_after_the_first_tick_that_follows_it() {
     let after = rig.view();
     let shard = &after.shards[0];
     assert_eq!(shard.floor(), Some(point(key, 40)));
-    assert_eq!((shard.trim, shard.marks.len()), (cursor(key, 40), 0));
+    assert_eq!((shard.trim, shard.trim_ms), (cursor(key, 40), 500));
+    assert_eq!(shard.marks, []);
     assert_eq!(after.trimmed(key), Some(Trimmed::Through(offset(40))));
     // What was readable was committed, and nobody is asked for it again.
     let epoch = rig.epoch(key);
@@ -226,10 +240,13 @@ fn only_a_sequencer_tells_of_its_own_epochs() {
     let (own, others): (Vec<&EpochView>, Vec<&EpochView>) =
         open.iter().partition(|epoch| epoch.sequencer == from);
     assert!(own.len() > 1 && !others.is_empty());
-    let report = |key, sequencer| CommitReport {
-        key,
-        sequencer,
-        committed: offset(9),
+    let report = |key, sequencer| Release {
+        commit: CommitReport {
+            key,
+            sequencer,
+            committed: offset(9),
+        },
+        newest_ms: 0,
     };
     let mut commits: Vec<_> = own.iter().map(|epoch| report(epoch.key, from)).collect();
     let marked = |rig: &Rig| -> BTreeSet<ShardId> {
@@ -249,7 +266,7 @@ fn only_a_sequencer_tells_of_its_own_epochs() {
         let refused = rig.apply(Some(from), Command::Released { commits });
         assert_eq!(refused, Err(Rejected::NotPermitted));
     }
-    let commits_of = |commits: &[CommitReport]| Command::Released {
+    let commits_of = |commits: &[Release]| Command::Released {
         commits: commits.to_vec(),
     };
     let refused = rig.apply(Some(foreign.sequencer), commits_of(&commits));
@@ -270,7 +287,7 @@ fn only_a_sequencer_tells_of_its_own_epochs() {
     commits.push(report(unknown, from));
     // Of several for one epoch the furthest does.
     let mut less = report(own[0].key, from);
-    less.committed = offset(4);
+    less.commit.committed = offset(4);
     commits.insert(0, less);
     commits.push(less);
     let entry = rig.entry(Some(from), vec![commits_of(&commits)]);
@@ -508,6 +525,93 @@ fn the_write_budget_is_the_same_whatever_is_trimmed() {
 }
 
 #[test]
+fn a_mark_covers_the_timestamps_of_all_before_it() {
+    let mut rig = short_lived(3, 1, 3);
+    let key = rig.current();
+    let newest = |rig: &Rig| -> Vec<u64> {
+        let shard = rig.shard();
+        shard.marks.iter().map(|mark| mark.newest_ms).collect()
+    };
+    // Of several for one epoch the latest counts, whichever has it.
+    release_at(&mut rig, key, &[(4, 900), (7, 800), (5, 850)]).expect("marked");
+    assert_eq!(rig.shard().marks[0].through, point(key, 7));
+    assert_eq!(newest(&rig), [900]);
+    // What gives no mark leaves nothing behind.
+    release_at(&mut rig, key, &[(8, 5_000)]).expect("too soon");
+    rig.tick(1).expect("ticks");
+    rig.elapse(SPACE_MS);
+    release_at(&mut rig, key, &[(7, 5_000)]).expect("nothing new");
+    assert_eq!(newest(&rig), [900]);
+
+    // The next one has a clock that is behind.
+    release_at(&mut rig, key, &[(9, 100)]).expect("marked");
+    assert_eq!(newest(&rig), [900, 900]);
+    rig.tick(1).expect("ticks");
+    rig.elapse(SPACE_MS);
+    release_at(&mut rig, key, &[(10, 1_000)]).expect("marked");
+    assert_eq!(newest(&rig), [900, 900, 1_000]);
+    rig.tick(1).expect("ticks");
+    rig.elapse(AGE_MS);
+    let shard = rig.shard();
+    assert_eq!((shard.marks.len(), shard.trim_ms), (0, 1_000));
+    // No mark is left to compare with, but the time of what is trimmed is.
+    release_at(&mut rig, key, &[(11, 200)]).expect("marked");
+    assert_eq!(newest(&rig), [1_000]);
+}
+
+#[test]
+fn a_time_is_told_only_of_what_is_gone() {
+    let mut rig = short_lived(3, 1, 3);
+    let state = |rig: &Rig| {
+        let shard = rig.shard();
+        (shard.epochs.len(), shard.trim, shard.trim_ms)
+    };
+    let trim_at = |rig: &mut Rig, committed, newest_ms| {
+        let key = rig.current();
+        release_at(rig, key, &[(committed, newest_ms)]).expect("marked");
+        rig.tick(1).expect("ticks");
+        rig.elapse(AGE_MS);
+        assert_eq!(rig.shard().marks, []);
+    };
+    // An epoch goes that never held anything.
+    hand_over(&mut rig, 0);
+    trim_at(&mut rig, 0, 700);
+    assert_eq!(state(&rig), (1, None, 0));
+
+    // All of the next one goes, and then the epoch itself.
+    let second = rig.current();
+    trim_at(&mut rig, 6, 800);
+    assert_eq!(state(&rig), (1, cursor(second, 6), 800));
+    hand_over(&mut rig, 6);
+    trim_at(&mut rig, 0, 900);
+    assert_eq!(state(&rig), (1, cursor(second, 6), 800));
+
+    // One goes whole at once, by the clock of the one after it.
+    let third = hand_over(&mut rig, 3);
+    trim_at(&mut rig, 0, 1_000);
+    assert_eq!(state(&rig), (1, cursor(third, 3), 1_000));
+
+    // A repair stops the floor below the mark, and what is gone by then may
+    // have any timestamp that the mark covers.
+    let fourth = rig.current();
+    release_at(&mut rig, fourth, &[(9, 1_100)]).expect("marked");
+    rig.tick(1).expect("ticks");
+    let epoch = rig.epoch(fourth);
+    let command = Command::Reseat {
+        key: fourth,
+        sequencer: epoch.sequencer,
+        timed_out: Vec::new(),
+        committed: offset(9),
+        durable: (1..=3).map(|node| rig.durable(fourth, node, 4)).collect(),
+        unreleased_bytes: 0,
+    };
+    rig.apply(Some(epoch.sequencer), command).expect("reseat");
+    rig.elapse(AGE_MS);
+    assert_eq!(rig.shard().marks.len(), 1);
+    assert_eq!(state(&rig), (2, cursor(fourth, 4), 1_100));
+}
+
+#[test]
 fn whatever_comes_for_an_epoch_that_is_gone_is_refused_for_good() {
     let mut rig = short_lived(3, 1, 3);
     let key = hand_over(&mut rig, 8);
@@ -541,7 +645,10 @@ fn whatever_comes_for_an_epoch_that_is_gone_is_refused_for_good() {
         forced,
         abandon(&rig, key),
     ];
-    let commits = vec![rig.commit(key, 8)];
+    let commits = vec![Release {
+        commit: rig.commit(key, 8),
+        newest_ms: 0,
+    }];
     trim(&mut rig, 0);
     let floor = point(rig.current(), 0);
     let trimmed = Err(Rejected::Trimmed { floor });
@@ -707,6 +814,7 @@ fn a_copy_of_what_is_trimmed_comes_on_no_record() {
 fn an_impossible_mark_or_floor_is_not_restored() {
     // The first epoch is trimmed in part, and the second has two marks.
     let mut rig = short_lived(3, 1, 3);
+    rig.elapse(1_000);
     let first = rig.current();
     trim(&mut rig, 5);
     hand_over(&mut rig, 9);
@@ -782,6 +890,14 @@ fn an_impossible_mark_or_floor_is_not_restored() {
         &|s| s.marks[0].since_ms = Some(u64::MAX - 1),
         &|s| s.marks[0].since_ms = None,
         &|s| s.marks[1].since_ms = s.marks[0].since_ms,
+        // A mark that covers less than what came before it, and a time of
+        // what is trimmed where nothing is.
+        &|s| s.marks[1].newest_ms = s.marks[0].newest_ms - 1,
+        &|s| s.marks[0].newest_ms = s.trim_ms - 1,
+        &|s| {
+            raise(s, 0, 0);
+            s.trim = None;
+        },
     ];
     for (index, edit) in edits.iter().enumerate() {
         let refused = restore(edit);
@@ -811,6 +927,7 @@ fn an_impossible_mark_or_floor_is_not_restored() {
             s.marks.push(Mark {
                 through: point(third, 1),
                 since_ms: None,
+                newest_ms: u64::MAX,
             });
         },
         &|s| s.chain.as_mut().expect("a chain").first = first,
@@ -895,10 +1012,13 @@ fn run_clock(seed: u64) -> (u32, u64) {
             readable.push(now);
         }
         if random.below(50) == 0 {
-            let commits = vec![CommitReport {
-                key: epoch.key,
-                sequencer: epoch.sequencer,
-                committed: offset(readable.len() as u64),
+            let commits = vec![Release {
+                commit: CommitReport {
+                    key: epoch.key,
+                    sequencer: epoch.sequencer,
+                    committed: offset(readable.len() as u64),
+                },
+                newest_ms: now,
             }];
             let at = now + random.below(slow);
             let sequencer = epoch.sequencer.node.0;
@@ -989,4 +1109,4 @@ fn a_trimmed_shard_has_a_fixed_digest() {
     assert_eq!(hex(&digest), TRIMMED_DIGEST);
 }
 
-const TRIMMED_DIGEST: &str = "00292ecfc2597326f70665e61c19c7d4013a63d706eb298033c3b4f1a537df5c";
+const TRIMMED_DIGEST: &str = "4f351540ef150f3b77d2c9038b0ac81023f9e4d7c26f5d9ea918908095394337";

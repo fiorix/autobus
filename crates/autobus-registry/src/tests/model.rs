@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{EpochKey, Incarnation, Slot};
+use autobus_core::position::LogPoint;
 use autobus_core::range::{LossRange, retained};
 use autobus_core::registry::{
     Command, ExpectedState, Phase, Rejected, StopEvidence, TailReport, Trimmed,
@@ -62,6 +63,9 @@ fn runs(mask: u64) -> Vec<OffsetRange> {
     runs
 }
 
+/// How much the clocks of two nodes can differ.
+const MAX_SKEW_MS: u64 = 3_600_000;
+
 /// One epoch as it really is, by node index.
 #[derive(Clone)]
 struct Truth {
@@ -106,6 +110,8 @@ struct Truth {
     readable: [Option<u64>; MAX_OFFSET as usize + 1],
     /// Since when all of it is, with every gap.
     whole: Option<u64>,
+    /// The timestamp of each record, by the clock of the sequencer.
+    stamps: [u64; MAX_OFFSET as usize + 1],
 }
 
 impl Truth {
@@ -151,6 +157,10 @@ struct World {
     /// Commands that applied, by what they are, which can come again.
     done: Vec<(&'static str, Command)>,
     now_ms: u64,
+    /// By how much the clock of each node is ahead of that.
+    ahead: [u64; NODES],
+    /// The timestamp that was last told of what is trimmed.
+    trim_ms: u64,
     /// The latest slot that fixed an end, also of an epoch that is gone.
     decided_at: Slot,
     /// When the last loss became final, until a full window has passed.
@@ -174,6 +184,8 @@ impl World {
             gone: 0,
             done: Vec::new(),
             now_ms: 0,
+            ahead: [0; NODES],
+            trim_ms: 0,
             decided_at: Slot(0),
             id_wait_from: None,
             loss_pending: false,
@@ -181,6 +193,8 @@ impl World {
             applied: BTreeMap::new(),
             last: String::new(),
         };
+        let mut clocks = Random::new(seed ^ 0xc10c);
+        world.ahead = world.ahead.map(|_| clocks.below(MAX_SKEW_MS));
         world.observe();
         world
     }
@@ -495,7 +509,18 @@ impl World {
         } else {
             committed
         };
-        let commits = vec![self.rig.commit(open.key, told)];
+        // Of the epochs before its own it knows only that they are over.
+        let last = shard.marks.last().map(|mark| mark.through);
+        let own = |point: LogPoint| point.epoch == open.key.epoch;
+        let newest_ms = if last.or(shard.floor()).is_some_and(own) {
+            self.epochs[e].stamps[told as usize]
+        } else {
+            self.now_ms + self.ahead[s]
+        };
+        let commits = vec![Release {
+            commit: self.rig.commit(open.key, told),
+            newest_ms,
+        }];
         self.submit_as("released", open.sequencer, Command::Released { commits });
         if self.rig.shard().marks.len() > shard.marks.len() {
             assert!(!self.epochs[..e].iter().any(|epoch| !epoch.released));
@@ -623,6 +648,26 @@ impl World {
             let durable = first.durable_prefix().min(first.committed_prefix);
             assert!(first.floor <= durable);
         }
+
+        // What a later sequencer told of earlier epochs is as good as its
+        // clock, and that of the epoch itself is exact.
+        assert!(shard.trim_ms >= self.trim_ms, "a time went back");
+        assert!(shard.trim_ms <= self.now_ms + MAX_SKEW_MS);
+        self.trim_ms = shard.trim_ms;
+        let clock = |epoch: &Truth| self.ahead[epoch.sequencer.node.0 as usize - 1];
+        for old in &self.epochs[self.gone..gone] {
+            let end = old.end.expect("recovered") as usize;
+            let newest = old.stamps[..=end].iter().max().expect("a start");
+            let behind = clock(old).saturating_sub(clock(epoch));
+            assert!(*newest <= shard.trim_ms + behind, "{newest} is not covered");
+            if *newest > shard.trim_ms {
+                let name = "a clock that was behind";
+                *self.applied.entry(name).or_default() += 1;
+            }
+        }
+        let newest = epoch.stamps[..=floor as usize].iter().max();
+        let newest = newest.expect("a start");
+        assert!(*newest <= shard.trim_ms, "{newest} is not covered");
         self.gone = gone;
     }
 
@@ -688,7 +733,11 @@ impl World {
         if !running || epoch.fenced[n] || next > MAX_OFFSET {
             return;
         }
-        epoch.issued = epoch.issued.max(next);
+        if next > epoch.issued {
+            epoch.issued = next;
+            let s = epoch.sequencer.node.0 as usize - 1;
+            epoch.stamps[next as usize] = self.now_ms + self.ahead[s];
+        }
         epoch.stored[n] = next;
         epoch.accepted[n] = epoch.accepted[n].max(next);
     }
@@ -1335,6 +1384,7 @@ impl World {
                 floors: [0; NODES],
                 readable: [None; MAX_OFFSET as usize + 1],
                 whole: None,
+                stamps: [0; MAX_OFFSET as usize + 1],
             });
         }
         self.check_floor(&shard);
@@ -1805,6 +1855,7 @@ fn random_schedules_keep_what_the_stores_hold() {
         "trimmed and unresolved",
         "a loss of what is trimmed",
         "for an epoch that is gone",
+        "a clock that was behind",
     ];
     for name in names {
         let count = applied.get(name).copied().unwrap_or(0);
