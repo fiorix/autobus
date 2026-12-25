@@ -741,18 +741,20 @@ fn a_node_has_caught_up_when_it_says_so_itself() {
 /// answers to a round arrive that left at a time, if they do. In
 /// milliseconds.
 fn found_after(interval: u64, timeout: u64, comes: impl Fn(u64) -> Option<u64>) -> Option<u64> {
-    found_after_beat(interval, timeout, 0, comes)
+    found_after_beat(interval, timeout, 0, None, comes)
 }
 
 /// The last round that node 4 answers.
 const LAST: u64 = 30_000;
 
 /// The same if only the heartbeats of node 4 end, and the last one arrives
-/// `beat` after that round has left. With 0 everything ends.
+/// `beat` after that round has left. With 0 everything ends. After that round
+/// the interval and the timeout can be others, those of `then`.
 fn found_after_beat(
     interval: u64,
     timeout: u64,
     beat: u64,
+    then: Option<(u64, u64)>,
     comes: impl Fn(u64) -> Option<u64>,
 ) -> Option<u64> {
     let mut post = Post::new(3, 4);
@@ -760,10 +762,18 @@ fn found_after_beat(
     let start = post.now;
     let mut answers = BTreeSet::new();
     post.observe();
-    let (me, view) = (post.me(), post.rig.view());
-    for ms in (0..LAST + 12 * timeout).step_by(10) {
+    let (me, mut view) = (post.me(), post.rig.view());
+    let longest = timeout.max(then.map_or(0, |(_, timeout)| timeout));
+    for ms in (0..LAST + 12 * longest).step_by(10) {
         let now = start + Duration::from_millis(ms);
+        post.now = now;
         let mut is_turn = false;
+        if let Some((interval, timeout)) = then.filter(|_| ms == LAST + 10) {
+            post.set(interval, timeout);
+            post.rig.tick(1).expect("a slot that shows it");
+            post.observe();
+            view = post.rig.view();
+        }
         let speak = |then| (2..=4).filter(move |node| *node != 4 || then <= LAST);
         let answer = |then| (2..=4).filter(move |node| *node != 4 || beat > 0 || then <= LAST);
         if beat > 0 && ms == LAST + beat {
@@ -819,6 +829,34 @@ fn answers_that_take_long_hide_no_silence() {
         for late in (timeout..timeout + interval).step_by(100) {
             let found = found_after(interval, timeout, |ms| Some(ms + late));
             assert_eq!(found, None, "{timeout}, {late}");
+        }
+    }
+}
+
+#[test]
+fn a_node_that_falls_silent_as_the_settings_change_is_found_in_time() {
+    let paces = [
+        (1_000, 3_000),
+        (100, 3_000),
+        (1_000, 20_000),
+        (5_000, 20_000),
+    ];
+    for (old_interval, old_timeout) in paces {
+        for (interval, timeout) in paces {
+            for before in [0, old_timeout - 100] {
+                for after in [0, timeout - 100] {
+                    let comes = |ms| Some(ms + if ms <= LAST { before } else { after });
+                    let then = Some((interval, timeout));
+                    let found = found_after_beat(old_interval, old_timeout, 0, then, comes);
+                    let case = format!(
+                        "{old_interval}/{old_timeout} {interval}/{timeout} {before} {after}"
+                    );
+                    let found = found.unwrap_or_else(|| panic!("{case}: never"));
+                    assert!(found >= timeout, "{case}: after {found}");
+                    let rounds = 2 * timeout.div_ceil(interval) + 1;
+                    assert!(found <= (rounds + 1) * interval, "{case}: after {found}");
+                }
+            }
         }
     }
 }
@@ -920,7 +958,7 @@ fn a_silence_is_found_with_a_certain_round_at_the_latest() {
                     let is_late = after.is_some_and(|at| at < rounds && late >> at & 1 == 1);
                     Some(if is_late { ms + timeout - 10 } else { ms })
                 };
-                found_after_beat(interval, timeout, beat, comes).expect("found")
+                found_after_beat(interval, timeout, beat, None, comes).expect("found")
             });
             let all = found.collect::<BTreeSet<_>>();
             let bounds = [all.first(), all.last()].map(|at| *at.expect("one") / interval);

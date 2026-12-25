@@ -17,6 +17,7 @@ use autobus_core::registry::{
 };
 
 use super::canonical::Random;
+use super::moves::{drain, limits, replicas, set_config, undrain};
 use super::retention::{AGE_MS, short_lived};
 use super::*;
 
@@ -415,7 +416,7 @@ impl World {
         let n = self.pick(NODES);
         let key = self.epochs[e].key;
         let phase = self.rig.epoch(key).phase;
-        match self.random.below(33) {
+        match self.random.below(34) {
             0..=4 => self.store(e, n),
             5 => self.sync(e, n),
             6 => self.learn(e, n),
@@ -488,8 +489,39 @@ impl World {
             30 => self.trim_stores(),
             31 => self.pass(),
             32 => self.come_again(),
+            33 => self.operate(n),
             _ => {}
         }
+    }
+
+    /// An operator changes what is wanted, or node `n` says whether it has
+    /// room. Whatever moves for that, the records are where they were.
+    fn operate(&mut self, n: usize) {
+        let view = self.rig.view();
+        let node = NodeId(n as u64 + 1);
+        let seen = view.nodes[&node].changed;
+        let configured = view.cluster.configured;
+        let (name, command) = match self.aside.below(8) {
+            0..=2 => ("drained", drain(n as u64 + 1, seen, true)),
+            3 | 4 => ("active again", undrain(n as u64 + 1, seen)),
+            5 if self.alive[n] => {
+                let incarnation = self.incarnation(n);
+                let full = self.aside.below(2) == 0;
+                let command = Command::Capacity { incarnation, full };
+                self.submit_as("capacity", incarnation, command);
+                return;
+            }
+            6 => {
+                let planned = self.aside.below(2) as u32;
+                let change = limits(planned, self.aside.below(2) as u32);
+                ("other limits", set_config(configured, change, false))
+            }
+            _ => {
+                let change = replicas([1, 3, 3][self.aside.below(3) as usize]);
+                ("other replication", set_config(configured, change, true))
+            }
+        };
+        self.submit(name, command);
     }
 
     /// The sequencer tells what it has committed, or had a while ago.
@@ -559,8 +591,9 @@ impl World {
     fn come_again(&mut self) {
         for _ in 0..6.min(self.done.len()) {
             let (name, command) = &self.done[self.aside.below(self.done.len() as u64) as usize];
-            // It may have been too soon for a mark then, and not now.
-            if *name == "released" {
+            // It may have been too soon for a mark then, and not now. And
+            // a node that runs says at any time how it is now.
+            if ["released", "capacity"].contains(name) {
                 continue;
             }
             let (name, command) = (*name, command.clone());
@@ -829,7 +862,17 @@ impl World {
                         commits: Vec::new(),
                         durable: Vec::new(),
                     };
-                    if !self.submit("decided", command) {
+                    // Nobody answers for a lone member whose disk is gone,
+                    // so the epoch is given up once its sequencer is over.
+                    if answers.is_empty() {
+                        let sequencer = self.epochs[e].sequencer;
+                        let n = sequencer.node.0 as usize - 1;
+                        if self.alive[n] && self.incarnation(n) == sequencer {
+                            self.kill(n, false);
+                            self.restart(n);
+                        }
+                        self.abandon(e);
+                    } else if !self.submit("decided", command) {
                         self.submit("fenced", Command::Fenced { key, answers });
                         self.force(e, Phase::Fenced);
                     }
@@ -1022,7 +1065,11 @@ impl World {
         let mut unmarked = self.rig.registry.clone();
         unmarked.edit(|state| state.shards[0].marks.clear());
         let mut unmarked = Rig::of(unmarked);
+        let open = self.rig.shard().current;
         if self.submit("tick", tick.clone()) {
+            if open.is_some() && self.rig.shard().current != open {
+                *self.applied.entry("moved").or_default() += 1;
+            }
             let Some(from) = self.speaker() else { return };
             let _ = unmarked.apply(Some(from), tick);
             let (shard, other) = (self.rig.shard(), unmarked.shard());
@@ -1468,7 +1515,11 @@ impl World {
                             .filter(|n| truth.members[*n].is_some())
                             .all(|n| truth.history[n] >= at);
                     let copies = (0..NODES).filter(|n| holds(truth.held(*n), at)).count();
-                    assert!(proven || copies >= 3, "offset {at} has {copies} copies");
+                    let need = truth.members.iter().flatten().count();
+                    assert!(
+                        proven || copies >= need,
+                        "offset {at} has {copies} of {need} copies"
+                    );
                 }
             }
         }
@@ -1856,6 +1907,12 @@ fn random_schedules_keep_what_the_stores_hold() {
         "a loss of what is trimmed",
         "for an epoch that is gone",
         "a clock that was behind",
+        "drained",
+        "active again",
+        "capacity",
+        "other limits",
+        "other replication",
+        "moved",
     ];
     for name in names {
         let count = applied.get(name).copied().unwrap_or(0);

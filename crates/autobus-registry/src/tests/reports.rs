@@ -231,7 +231,7 @@ fn more_voters_count_the_reports_again() {
     assert_eq!((rig.is_up(4), rig.held(4)), (false, 0));
     let command = Command::Promote {
         by: ADMIN,
-        expect: vec![ReplicaId(1)],
+        expect: Slot(0),
         nodes: vec![NodeId(2), NodeId(3)],
     };
     rig.run(command).expect("recorded");

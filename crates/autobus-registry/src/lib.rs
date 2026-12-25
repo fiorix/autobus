@@ -22,6 +22,8 @@ mod files;
 mod liveness;
 mod log;
 mod machine;
+mod moves;
+mod operator;
 mod peer;
 mod placement;
 mod record;

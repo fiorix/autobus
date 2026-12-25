@@ -81,10 +81,15 @@ fn brief(event: &RegistryEvent) -> (&'static str, Option<RequestId>, Option<Slot
             ("completed", Some(*request), Some(*slot))
         }
         RegistryEvent::Barrier { request, slot, .. } => ("barrier", Some(*request), Some(*slot)),
+        RegistryEvent::Rehearsed { request, slot, .. } => {
+            ("rehearsed", Some(*request), Some(*slot))
+        }
         RegistryEvent::Unknown { request } => ("unknown", Some(*request), None),
         RegistryEvent::Refused { request, .. } => ("refused", Some(*request), None),
         RegistryEvent::Leads(true) => ("leads", None, None),
         RegistryEvent::Leads(false) => ("follows", None, None),
+        RegistryEvent::VotersHoldAll(true) => ("held", None, None),
+        RegistryEvent::VotersHoldAll(false) => ("not held", None, None),
         RegistryEvent::ProbeNode { .. } => ("probe", None, None),
         RegistryEvent::DigestDiffers { .. } => ("differs", None, None),
         RegistryEvent::Halted(_) => ("halted", None, None),
@@ -151,7 +156,12 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
         let mut scripted = registry.start(N1, noop());
         let mut now = MonoTime::ZERO;
         for step in 0..150 {
-            match random.below(12) {
+            match random.below(13) {
+                12 => {
+                    let command = tick(&real.view());
+                    let request = real.rehearse(command.clone());
+                    assert_eq!(scripted.rehearse(command), request);
+                }
                 0..=4 => {
                     let mut commands = vec![tick(&real.view()); 1 + random.below(2) as usize];
                     if random.below(4) == 0 {
@@ -208,6 +218,9 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                 assert_eq!(scripted.submit(commands.clone()), real.submit(commands));
                 let started = MonoTime::from_millis(random.below(100));
                 assert_eq!(scripted.read_barrier(started), real.read_barrier(started));
+                let command = tick(&real.view());
+                let request = scripted.rehearse(command.clone());
+                assert_eq!(request, real.rehearse(command));
             }
         };
         ask(&mut real, &mut scripted);
@@ -230,7 +243,7 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
             format!("{:?}", real.view())
         );
     }
-    let kinds = ["applied", "barrier", "completed", "refused"];
+    let kinds = ["applied", "barrier", "completed", "refused", "rehearsed"];
     assert_eq!(met.into_iter().collect::<Vec<_>>(), kinds);
 }
 

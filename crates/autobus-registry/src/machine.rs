@@ -13,7 +13,7 @@ use autobus_core::registry::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::apply::{Changes, settle};
+use crate::apply::{Changes, apply, settle};
 use crate::record::{Fate, Settled};
 use crate::state::{SCHEMA_VERSION, State};
 use crate::view::ViewCache;
@@ -292,6 +292,18 @@ impl Registry {
             });
         }
         Ok((settled, changes))
+    }
+
+    /// What the only command of `proposal` would do in the next slot, with
+    /// the slot that the state is of. Nothing changes.
+    pub(crate) fn rehearse(&self, proposal: &Proposal) -> Option<(Slot, Outcome)> {
+        let [command] = proposal.commands.as_slice() else {
+            return None;
+        };
+        let mut state = self.state.clone();
+        let changes = &mut Changes::default();
+        let outcome = apply(&mut state, self.next_slot(), proposal, command, changes);
+        Some((self.applied?, outcome))
     }
 
     /// What the state tells of `proposal`. It keeps nothing of a process

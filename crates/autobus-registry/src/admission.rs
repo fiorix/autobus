@@ -109,6 +109,7 @@ impl State {
 
     pub(crate) fn admit(
         &mut self,
+        slot: Slot,
         checked: Checked,
         candidate: Candidate<'_>,
         changes: &mut Changes,
@@ -154,6 +155,7 @@ impl State {
             candidate.zone.cloned(),
             candidate.roles,
             candidate.weight,
+            slot,
         );
         self.nodes.insert(node, admitted);
         changes.tokens = true;
