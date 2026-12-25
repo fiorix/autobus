@@ -25,12 +25,16 @@ fn queue_of(shard: ShardId) -> QueueName {
 }
 
 pub(super) fn record_of(key: EpochKey, n: u64) -> Record {
+    record_with(key, n, 0)
+}
+
+fn record_with(key: EpochKey, n: u64, mask: u8) -> Record {
     Record::new(RecordFields {
         position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
         queue: queue_of(key.shard),
         timestamp_ms: n,
         headers: Bytes::new(),
-        payload: Bytes::from(vec![key.epoch.get() as u8 ^ n as u8; 128]),
+        payload: Bytes::from(vec![key.epoch.get() as u8 ^ n as u8 ^ mask; 128]),
         msg_id: n.is_multiple_of(4).then(|| Bytes::from(format!("id-{n}"))),
     })
 }
@@ -62,6 +66,8 @@ struct Kept {
     // What was in blocks that are damaged, and what of it is gone.
     hit: BTreeSet<u64>,
     lost: BTreeSet<u64>,
+    // What another member gave in place of what was lost.
+    copied: BTreeSet<u64>,
 }
 
 impl Kept {
@@ -85,6 +91,8 @@ fn is_missing(due: &BTreeSet<u64>, hole: OffsetRange) {
 // What the store was asked, and has not answered.
 enum Asked {
     Append(EpochKey, u64),
+    // Up to where, and which record is not the one that is there.
+    Repeat(EpochKey, u64, Option<u64>),
     Copy(EpochKey, OffsetRange),
     // With what has to be there of the epoch.
     Read(ReadOp, BTreeSet<u64>),
@@ -115,6 +123,8 @@ struct Rig {
     // The files, and those that were removed.
     parts: BTreeSet<u64>,
     removed: BTreeSet<u64>,
+    // The last record in each of them that has to be there, for each epoch.
+    contents: BTreeMap<u64, BTreeMap<EpochKey, u64>>,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -159,6 +169,18 @@ fn damage_any(
     true
 }
 
+// Somebody makes room if there is none.
+fn start(d: &Memory, seen: &mut BTreeMap<&'static str, u32>) -> Store {
+    let error = match d.open(small()) {
+        Ok(store) => return store,
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    *seen.entry("a start had no room").or_default() += 1;
+    d.make_room();
+    d.open(small()).unwrap()
+}
+
 impl Rig {
     fn new(seed: u64) -> Self {
         let d = Memory::default();
@@ -179,6 +201,7 @@ impl Rig {
             broken: BTreeSet::new(),
             parts: BTreeSet::new(),
             removed: BTreeSet::new(),
+            contents: BTreeMap::new(),
             seen: BTreeMap::new(),
         };
         rig.begin();
@@ -233,6 +256,82 @@ impl Rig {
         }
     }
 
+    // Records that it has already, and sometimes others behind them. One of
+    // them can be another one than it was.
+    fn repeat(&mut self) {
+        let boot = self.boot;
+        let open = |of: &Kept| {
+            let ours = of.member.is_some_and(|m| m.replica == boot);
+            ours && of.given > 0 && !of.closed && !of.is_behind()
+        };
+        let Some(key) = self.pick(|of| open(of) && of.floor != WHOLE) else {
+            return;
+        };
+        let given = self.kept[&key].given;
+        let first = 1 + self.dice.roll(given);
+        let last = (first + self.dice.roll(6)).min(given + self.dice.roll(3));
+        let other = first + self.dice.roll(last.min(given) + 1 - first);
+        let other = Some(other).filter(|_| self.dice.roll(4) == 0);
+        let record = |n| match other {
+            Some(other) if other == n => record_with(key, n, 0x55),
+            _ => record_of(key, n),
+        };
+        let append = Append {
+            member: self.kept[&key].member.unwrap(),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: (first..=last).map(record).collect(),
+        };
+        match self.s.submit(StoreOp::Append(append), self.now) {
+            Ok(Started::Pending(ticket)) => {
+                self.asked.insert(ticket, Asked::Repeat(key, last, other));
+                // What comes next has to follow these.
+                if last > given {
+                    self.settle();
+                }
+            }
+            Err(StoreError::Busy) => self.settle(),
+            Err(StoreError::Full) => assert!(self.refuses),
+            result => self.repeated(key, last, other, result.map(drop)),
+        }
+    }
+
+    fn repeated(
+        &mut self,
+        key: EpochKey,
+        last: u64,
+        other: Option<u64>,
+        result: Result<(), StoreError>,
+    ) {
+        let full = self.full || self.refuses;
+        let of = self.kept.get_mut(&key).unwrap();
+        match result {
+            Ok(()) => {
+                // Nobody compares what is trimmed.
+                assert!(other.is_none_or(|n| n <= of.floor), "{key} {other:?}");
+                of.given = of.given.max(last);
+                of.most = of.most.max(last);
+                of.taken = of.taken.max(last);
+                self.note("repeated");
+            }
+            Err(StoreError::Conflict) => {
+                assert!(other.is_some());
+                self.note("repeated as something else");
+            }
+            Err(StoreError::Trimmed { floor }) => {
+                assert_eq!(floor.get(), of.floor);
+                assert!(last <= of.floor);
+            }
+            // Some of it is trimmed meanwhile, or there is no room for more.
+            Err(StoreError::Busy) => {}
+            Err(StoreError::Full) => assert!(full),
+            Err(StoreError::Dirty | StoreError::Fenced) => {
+                assert!(of.closed || of.is_behind(), "{key}");
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
     fn append(&mut self) {
         let key = self.current();
         let member = Member {
@@ -274,7 +373,12 @@ impl Rig {
             return;
         }
         let gone = |of: &Kept| of.lost.range(of.floor.saturating_add(1)..).next().copied();
-        let again = self.pick(|of| of.member.is_none() && gone(of).is_some());
+        let again = self.pick(|of| (of.member.is_none() || of.fenced) && gone(of).is_some());
+        // One that was behind when its epoch ended gets the rest as well.
+        let behind = match self.dice.roll(3) {
+            0 => self.pick(|of| of.fenced && of.floor != WHOLE),
+            _ => None,
+        };
         let new = self.current();
         let mut known = self.kept.iter().filter(|(_, of)| of.member.is_none());
         let known = known.next_back().filter(|(_, of)| of.floor != WHOLE);
@@ -282,6 +386,13 @@ impl Rig {
             (Some(key), _) => {
                 let first = gone(&self.kept[&key]).unwrap();
                 (key, first, first)
+            }
+            _ if behind.is_some() => {
+                let key = behind.unwrap();
+                let of = &self.kept[&key];
+                let held = of.held.last().copied().unwrap_or(0);
+                let first = held.max(of.given).max(of.floor) + 1;
+                (key, first, first + self.dice.roll(3))
             }
             (_, Some((&key, of))) if self.dice.roll(3) != 0 => {
                 let held = of.held.last().copied().unwrap_or(0);
@@ -292,19 +403,24 @@ impl Rig {
             _ => (new, 1, 1 + self.dice.roll(3)),
         };
         let range = range(first, last);
+        let original = self.kept.get(&key).and_then(|of| of.member);
         let install = StoreOp::Install(Install {
             key,
             decided_at: Slot(35),
             required_slot: Slot(42),
-            original: None,
+            original,
             range,
             records: (first..=last).map(|n| record_of(key, n)).collect(),
         });
         self.kept.entry(key).or_default();
-        let Ok(Started::Pending(ticket)) = self.s.submit(install, self.now) else {
-            panic!()
-        };
-        self.asked.insert(ticket, Asked::Copy(key, range));
+        match self.s.submit(install, self.now) {
+            Ok(Started::Pending(ticket)) => {
+                self.asked.insert(ticket, Asked::Copy(key, range));
+            }
+            // Records of its own are still on their way.
+            Err(StoreError::Busy) if original.is_some() => self.settle(),
+            other => panic!("{other:?}"),
+        }
     }
 
     // Nothing is trimmed that not every member held. This one can have lost
@@ -348,7 +464,46 @@ impl Rig {
         self.tell(floors);
     }
 
+    // Before any of the files goes.
+    fn look_into_files(&mut self) {
+        for block in damage::written(&self.d) {
+            let part = block.path["log/p-".len()..][..8].parse().unwrap();
+            let of = self.contents.entry(part).or_default();
+            for (key, (_, offsets)) in block.keys.iter().zip(&block.chunks) {
+                let of_it = self.kept.get(key);
+                let there =
+                    |n: &u64| of_it.is_some_and(|of| of.held.contains(n) && !of.lost.contains(n));
+                if let Some(last) = offsets.iter().filter(|n| there(n)).max() {
+                    let known = of.entry(*key).or_default();
+                    *known = (*known).max(*last);
+                }
+            }
+        }
+    }
+
+    // Only the journal tells a start what was in a file that is removed,
+    // if no other file has it.
+    fn look_at_floors(&self) {
+        let state = unreadable::on_record(&self.d.after_process_loss());
+        let mut left = BTreeSet::new();
+        for block in damage::written(&self.d) {
+            for (key, (_, offsets)) in block.keys.iter().zip(&block.chunks) {
+                left.extend(offsets.iter().map(|n| (*key, *n)));
+            }
+        }
+        for (part, of) in &self.contents {
+            for (key, last) in of.iter().filter(|_| self.removed.contains(part)) {
+                let known = *last <= state.floors.of(*key).get();
+                assert!(
+                    known || left.contains(&(*key, *last)),
+                    "{key} {last} {part}"
+                );
+            }
+        }
+    }
+
     fn tell(&mut self, floors: Vec<Floor>) {
+        self.look_into_files();
         self.slot += 1;
         let applied = Slot(self.slot);
         let floors = StoreOp::SetFloors { applied, floors };
@@ -449,9 +604,11 @@ impl Rig {
         self.listen();
         let of = &self.kept[&key];
         let has = |n: u64| n <= report.tail.get() || covers(&report.beyond, n);
-        assert!(of.due().all(has), "{key} {report:?}");
+        let due = |n: u64| has(n) || of.copied.contains(&n);
+        assert!(of.due().all(due), "{key} {report:?}");
         let mut lost = of.lost.range(of.floor.saturating_add(1)..);
-        assert!(lost.all(|n| covers(&report.unavailable, *n) && !has(*n)));
+        let named = |n: u64| covers(&report.unavailable, n) || of.copied.contains(&n);
+        assert!(lost.all(|n| named(*n) && !has(*n)), "{key} {report:?}");
         if report.clean {
             assert!(!of.failed && of.taken <= report.tail.get(), "{report:?}");
         } else {
@@ -505,6 +662,13 @@ impl Rig {
     fn fill(&mut self) {
         self.full = !self.full;
         self.d.set_full(self.full);
+        if !self.full {
+            self.d.make_room();
+        } else if self.dice.roll(3) == 0 {
+            // Not even the journal has any.
+            self.d.fill();
+            self.trouble = true;
+        }
     }
 
     fn listen(&mut self) {
@@ -569,11 +733,13 @@ impl Rig {
                 let of = self.kept.get_mut(&key).unwrap();
                 of.taken = of.taken.max(last);
             }
+            Asked::Repeat(key, last, other) => self.repeated(key, last, other, result.map(drop)),
             Asked::Copy(key, range) => {
                 let of = self.kept.get_mut(&key).unwrap();
                 match result {
                     Ok(_) => {
                         for n in range.first().get()..=range.last().get() {
+                            of.copied.insert(n);
                             of.held.insert(n);
                             of.lost.remove(&n);
                             of.hit.remove(&n);
@@ -582,7 +748,8 @@ impl Rig {
                     Err(StoreError::Trimmed { .. }) => assert!(range.first().get() <= of.floor),
                     Err(error) => panic!("{error:?}"),
                 }
-                self.note("copied");
+                let own = of.member.is_some();
+                self.note(if own { "copied for a member" } else { "copied" });
             }
             Asked::Fence(key) => {
                 let of = self.kept.get_mut(&key).unwrap();
@@ -673,6 +840,7 @@ impl Rig {
 
     // The process ends, and sometimes the power goes as well.
     fn stop(mut self, power: bool) -> Self {
+        self.look_into_files();
         self.down = false;
         if self.s.is_halted() {
             self.note("halted");
@@ -694,6 +862,7 @@ impl Rig {
             // The next start does not get far either.
             let steps = self.dice.roll(80) as usize;
             drop(self.d.open_until(small(), &Trace::default(), steps));
+            let power = power || self.dice.roll(2) == 0;
             self.d = lose(self.d, power, &mut self.dice);
         }
         if self.dice.roll(6) == 0
@@ -701,26 +870,38 @@ impl Rig {
         {
             *self.seen.entry("damaged").or_default() += 1;
         }
-        // Sometimes there is a block that the next start cannot make out.
+        // Sometimes there is a block that the next start cannot make out, or
+        // that the disk does not read.
         let block = any_block(&self.d, &mut self.dice);
         let block = block.filter(|_| self.dice.roll(3) == 0);
+        let reads = self.dice.roll(2) == 0;
         if let Some(Written { path, at, .. }) = &block {
-            self.d.corrupt(path, *at, 0x40).unwrap();
+            if reads {
+                self.d.corrupt(path, *at, 0x40).unwrap();
+            } else {
+                self.d.inject(Fault::ReadError(*at as u64));
+            }
         }
-        self.s = self.d.open(small()).unwrap();
+        self.s = start(&self.d, &mut self.seen);
         if let Some(Written { path, at, .. }) = block {
+            if !reads && !self.d.is_armed() {
+                self.note("a block did not read");
+            }
+            self.d.disarm();
             self.run_without_it();
+            self.look_into_files();
             drop(self.s);
             self.d = lose(self.d, power, &mut self.dice);
             // The next one can make it out again.
-            if self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at) {
+            if reads && self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at) {
                 self.d.corrupt(&path, at, 0x40).unwrap();
             }
-            self.s = self.d.open(small()).unwrap();
+            self.s = start(&self.d, &mut self.seen);
         }
         self.parts = parts(&self.d).into_iter().collect();
         let back = self.parts.intersection(&self.removed);
         assert_eq!(back.count(), 0, "{:?}", self.parts);
+        self.look_at_floors();
         self.look();
         self.boot.boot_slot.0 += 20;
         if self.dice.roll(6) == 0 {
@@ -740,6 +921,9 @@ impl Rig {
         self.tell_all();
         for _ in 0..self.dice.roll(20) {
             self.settle();
+            if self.dice.roll(8) == 0 {
+                self.trim();
+            }
             self.s.step(Worker::Remover);
         }
         self.listen();
@@ -756,10 +940,18 @@ impl Rig {
         let mut forgotten = 0;
         for (key, of) in &mut self.kept {
             of.closed = true;
+            // A copy that a start names has to stay, also one of which
+            // nobody was told before.
+            let copies = startup.copies.iter().filter(|copy| copy.key == *key);
+            let copies: Vec<_> = copies.map(|copy| copy.range).collect();
+            for n in copies.iter().flat_map(|c| c.first().get()..=c.last().get()) {
+                of.held.insert(n);
+                of.copied.insert(n);
+                of.lost.remove(&n);
+                of.hit.remove(&n);
+            }
             let Some(member) = of.member else {
                 assert!(startup.epochs.iter().all(|found| found.key != *key));
-                let copies = startup.copies.iter().filter(|copy| copy.key == *key);
-                let copies: Vec<_> = copies.map(|copy| copy.range).collect();
                 for n in of.due().collect::<Vec<_>>() {
                     if !covers(&copies, n) {
                         assert!(of.hit.contains(&n), "{key} {n} {copies:?}");
@@ -777,7 +969,8 @@ impl Rig {
             };
             let durable = found.durable.get();
             let floor = found.floor.get();
-            let has = |n: u64| n <= durable || covers(&found.beyond, n);
+            let own = |n: u64| n <= durable || covers(&found.beyond, n);
+            let has = |n: u64| own(n) || covers(&copies, n);
             assert!(floor <= of.floor.min(durable), "{found:?}");
             assert!(found.floor <= found.saved_commit && found.saved_commit <= found.durable);
             let last = found
@@ -790,7 +983,9 @@ impl Rig {
                     assert!(!of.lost.contains(n), "{n} {found:?}");
                 } else {
                     assert!(of.hit.contains(n), "{n} {found:?}");
-                    assert!(covers(&found.unavailable, *n), "{n} {found:?}");
+                    // Copies do not count as what the member had.
+                    let named = covers(&found.unavailable, *n);
+                    assert!(named || of.copied.contains(n), "{n} {found:?}");
                     of.lost.insert(*n);
                 }
             }
@@ -838,6 +1033,7 @@ impl Rig {
     // Once all is trimmed no file is left, and no number comes back.
     fn end(mut self) -> BTreeMap<&'static str, u32> {
         self.d.disarm();
+        self.d.make_room();
         self.armed = None;
         self.settle();
         // What would not go is tried again while there is no room.
@@ -917,7 +1113,8 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
     rig.append();
     for _ in 0..160 {
         match rig.dice.roll(40) {
-            0..=9 => rig.append(),
+            0..=7 => rig.append(),
+            8..=9 => rig.repeat(),
             10..=12 => rig.copy(),
             13..=15 => rig.trim(),
             16..=18 => rig.read(),
@@ -962,6 +1159,6 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 20, "{seen:?}");
+    assert_eq!(seen.len(), 25, "{seen:?}");
     assert!(seen.values().all(|times| *times > 50), "{seen:?}");
 }
