@@ -207,8 +207,6 @@ struct Forwarding {
     // When it was handed over to be sent. What it then waits before it
     // leaves comes off the time it has for admission.
     made: MonoTime,
-    // When the wait for its outcome ends.
-    until: MonoTime,
 }
 
 /// How long a node whose store reported a failed flush waits for the store
@@ -816,6 +814,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.fresh_from.map(|from| from + timeout)
     }
 
+    // Past this wait the outcome of a publish that was handed over is
+    // unknown. It covers a store timeout at the sequencer and the way there
+    // and back.
+    fn forward_wait(&self) -> Duration {
+        Duration::from_millis(self.view.cluster.settings.node_timeout_ms)
+    }
+
     // Whether the last proof of contact with a majority of the voters
     // still holds at `now`.
     fn in_contact(&self, now: MonoTime) -> bool {
@@ -927,7 +932,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .values()
             .map(|asking| Some(asking.again.min(asking.until)));
         let grace = self.down.as_ref().and_then(|down| down.until);
-        let forwards = self.forwards.values().map(|forward| Some(forward.until));
+        let wait = self.forward_wait();
+        let forwards = self
+            .forwards
+            .values()
+            .map(|forward| Some(forward.made + wait));
         let scans = self.id_scans.values().map(|scan| match scan.reading {
             Some((Fetching::Peer { until, .. }, ..)) => Some(until),
             _ => scan.retry_at,
@@ -1004,22 +1013,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some(sequencer) = local {
             let mut out = Vec::new();
             let key = sequencer.key();
-            let is_full = self.full && sequencer.stores_here();
-            if (is_full || sequencer.has_full_member()) && sequencer.is_active() {
-                // Others may have room. The registry has to know first that
-                // this node has none, or it could put the shard here again.
-                let node = self.view.nodes.get(&me);
-                let is_known = !is_full || node.is_some_and(|node| node.full);
-                let why = if is_known && self.view.has_place() {
-                    sequencer.out_of_room(now, &mut out);
-                    PublishError::ShardUnavailable
-                } else {
-                    PublishError::CapacityExhausted
-                };
-                self.route_sequencer(key, out);
-                self.ack(token, Err(why));
-                return;
-            }
+            sequencer.set_full(self.full);
             sequencer.publish(now, wall_ms, token, publish, &mut out);
             self.stamped_ms = self.stamped_ms.max(sequencer.newest_ms());
             self.route_sequencer(key, out);
@@ -1039,16 +1033,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         self.forward_seq += 1;
         let id = self.forward_seq;
-        // Past this wait the outcome is unknown. It covers a store
-        // timeout at the sequencer and the way there and back.
-        let wait = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
         self.forwards.insert(
             id,
             Forwarding {
                 token,
                 link: None,
                 made: now,
-                until: now + wait,
             },
         );
         self.outbound.push(Outbound::To {
@@ -2107,10 +2097,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.ticks.observe(self.now, &view);
                 self.view = view;
                 // A shorter interval can come with a shorter node timeout.
-                // The proof that the last one allows for then comes too late.
+                // The next proof is due by that then, and at once if the last
+                // one does not hold for so long any more.
                 let every = self.view.cluster.settings.liveness_interval_ms;
                 let latest = self.now + Duration::from_millis(every);
-                self.freshness_at = self.freshness_at.min(latest);
+                let ends = self.fresh_until().is_some_and(|until| until <= latest);
+                let due = if ends { self.now } else { latest };
+                self.freshness_at = self.freshness_at.min(due);
                 // A boot of this node that this process did not make has
                 // taken its place: another process owns the identity now.
                 let mine = self
@@ -3256,10 +3249,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.route_holdings(held);
         }
         // A publish that went to another node and was never answered.
+        let wait = self.forward_wait();
         let overdue: Vec<u64> = self
             .forwards
             .iter()
-            .filter(|(_, forward)| now >= forward.until)
+            .filter(|(_, forward)| now >= forward.made + wait)
             .map(|(id, _)| *id)
             .collect();
         for id in overdue {

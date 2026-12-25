@@ -453,20 +453,55 @@ fn a_record_that_is_on_its_way_when_a_disk_fills_up_waits_for_room() {
 
 #[test]
 fn nodes_stay_ready_when_the_time_for_a_proof_of_contact_gets_shorter() {
-    let mut cluster = Cluster::strict(3);
-    cluster.configure(timers(60_000));
-    // The last proof is some time old, and the next one far away.
-    for _ in 0..3 {
-        cluster.pass(60_000);
-    }
-    cluster.pass(1_000);
-    cluster.configure(timers(1_000));
-    for second in 0..70 {
-        cluster.pass(1_000);
-        for node in cluster.nodes() {
-            assert!(cluster.core(node).is_ready(), "node {node}, {second} s");
+    // The last proof is so old, and the next one far away. With the timeout
+    // to come it holds for a while, or just not until the next one would be
+    // due, or it has long been too old.
+    for age in [1_000, 4_500, 40_000] {
+        let mut cluster = Cluster::strict(3);
+        cluster.configure(timers(60_000));
+        for _ in 0..3 {
+            cluster.pass(60_000);
+        }
+        cluster.pass(age);
+        cluster.configure(timers(1_000));
+        for step in 0..700 {
+            for node in cluster.nodes() {
+                let is_ready = cluster.core(node).is_ready();
+                assert!(is_ready, "{age} ms: node {node}, step {step}");
+            }
+            cluster.pass(100);
         }
     }
+}
+
+#[test]
+fn a_publish_that_another_node_has_waits_for_no_longer_than_the_timeout_in_force() {
+    let mut cluster = Cluster::strict(3);
+    cluster.configure(timers(60_000));
+    let (sequencer, ingress, _) = others(&cluster, "orders");
+    let first = cluster.publish(ingress, "orders", None);
+    first.expect("acknowledged");
+    // At a time of its own, at which nothing else is due.
+    cluster.pass(7);
+    let ends = MonoTime::from_millis(cluster.clock.0.0.get() + 5_000);
+    let token = cluster.submit(ingress, "orders", None);
+    let link = link_of(&cluster, ingress, sequencer, LinkClass::Data, true);
+    for outbound in cluster.core(ingress).take_outbound() {
+        let Outbound::To { message, .. } = &outbound else {
+            continue;
+        };
+        // It leaves, and then nothing is heard of it.
+        if matches!(message, PeerMessage::Forward(_)) {
+            cluster.core(ingress).sent(&outbound, link);
+        }
+    }
+    cluster.configure(timers(1_000));
+    cluster.pass(4_999);
+    assert_eq!(cluster.acked(ingress, token), None);
+    assert_eq!(cluster.core(ingress).next_deadline(), Some(ends));
+    cluster.pass(1);
+    let unknown = Some(Err(PublishError::UnknownOutcome));
+    assert_eq!(cluster.acked(ingress, token), unknown);
 }
 
 #[test]
