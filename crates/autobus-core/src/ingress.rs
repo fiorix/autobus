@@ -490,6 +490,19 @@ pub trait Backend: Send + Sync + 'static {
         let _ = (caller, command);
         async { Err(AdminError::NotReady) }
     }
+
+    /// Says what the registry would make of a command now, and proposes
+    /// nothing. It is checked as [`admin`](Self::admin) checks it, against a
+    /// state with everything in it that was decided before the call. What
+    /// others change afterwards can make the command end in another way.
+    fn rehearse(
+        &self,
+        caller: ClientKey,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
+        let _ = (caller, command);
+        async { Err(AdminError::NotReady) }
+    }
 }
 
 /// Why an admin command has no outcome.
