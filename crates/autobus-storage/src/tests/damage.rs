@@ -1,0 +1,407 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn verify(first: u64, last: u64) -> StoreOp {
+    StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(first, last),
+    }
+}
+
+// One block: where it is, and what each of its chunks has.
+struct Written {
+    path: String,
+    at: usize,
+    // The offsets of each chunk, and where its bytes begin.
+    chunks: Vec<(usize, Vec<u64>)>,
+}
+
+impl Written {
+    fn offsets(&self) -> impl Iterator<Item = u64> {
+        self.chunks.iter().flat_map(|(_, offsets)| offsets).copied()
+    }
+}
+
+fn written(d: &Memory) -> Vec<Written> {
+    let mut blocks = Vec::new();
+    for part in 1.. {
+        let path = partition::data_path(part);
+        let Some(bytes) = d.bytes(&path) else {
+            return blocks;
+        };
+        let mut at = 0;
+        while at < bytes.len() {
+            // Blocks begin at sectors. One can be damaged, or not used yet.
+            let Some(header) = block::header(&bytes[at..]) else {
+                at += 4096;
+                continue;
+            };
+            let mut start = at + block::header_len(&bytes[at..]).unwrap();
+            let mut chunks = Vec::new();
+            for chunk in &header.chunks {
+                let offsets = chunk.offsets.iter().map(|o| o.get()).collect();
+                chunks.push((start, offsets));
+                start += chunk.len as usize;
+            }
+            blocks.push(Written {
+                path: path.clone(),
+                at,
+                chunks,
+            });
+            at += header.address.len as usize;
+        }
+    }
+    unreachable!()
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % sides
+    }
+}
+
+// A store beside a plain list of what can still be read of it.
+struct Rig {
+    d: Memory,
+    s: Store,
+    dice: Dice,
+    end: u64,
+    queues: BTreeMap<u64, &'static str>,
+    // Which block has each offset now. A copy takes over from the original.
+    owner: BTreeMap<u64, (String, usize)>,
+    blocks: Vec<Written>,
+    gone: BTreeSet<u64>,
+    // What went bad while the store ran.
+    live: BTreeSet<u64>,
+    seen: BTreeMap<&'static str, u32>,
+}
+
+impl Rig {
+    fn new(seed: u64) -> Self {
+        let mut dice = Dice(seed);
+        let d = Memory::default();
+        let s = running(&d);
+        let end = 4 + dice.roll(20);
+        let queues = (1..=end)
+            .map(|n| (n, ["a", "b", "c"][dice.roll(3) as usize]))
+            .collect();
+        let mut rig = Self {
+            d,
+            s,
+            dice,
+            end,
+            queues,
+            owner: BTreeMap::new(),
+            blocks: Vec::new(),
+            gone: BTreeSet::new(),
+            live: BTreeSet::new(),
+            seen: BTreeMap::new(),
+        };
+        let mut first = 1;
+        while first <= end {
+            let last = end.min(first + rig.dice.roll(6));
+            let op = StoreOp::Append(Append {
+                member: member(),
+                required_slot: Slot(12),
+                committed: off(first - 1),
+                records: rig.records(first, last),
+            });
+            call(&mut rig.s, op).unwrap();
+            call(&mut rig.s, StoreOp::Flush).unwrap();
+            first = last + 1;
+        }
+        rig.take_over();
+        rig
+    }
+
+    fn records(&self, first: u64, last: u64) -> Vec<Record> {
+        (first..=last)
+            .map(|n| {
+                Record::new(RecordFields {
+                    position: record(n).position(),
+                    queue: QueueName::new(self.queues[&n]).unwrap(),
+                    timestamp_ms: n * 10,
+                    headers: Bytes::new(),
+                    payload: Bytes::from(vec![n as u8; 128]),
+                    msg_id: n.is_multiple_of(3).then(|| Bytes::from(format!("id-{n}"))),
+                })
+            })
+            .collect()
+    }
+
+    fn take_over(&mut self) {
+        for block in written(&self.d) {
+            let place = (block.path.clone(), block.at);
+            if self
+                .blocks
+                .iter()
+                .any(|b| (&b.path, b.at) == (&place.0, place.1))
+            {
+                continue;
+            }
+            for offset in block.offsets() {
+                self.owner.insert(offset, place.clone());
+                self.gone.remove(&offset);
+                self.live.remove(&offset);
+            }
+            self.blocks.push(block);
+        }
+    }
+
+    // Takes a chunk or a whole block from the disk.
+    fn damage(&mut self, live: bool) {
+        let block = &self.blocks[self.dice.roll(self.blocks.len() as u64) as usize];
+        let (at, offsets) = match self.dice.roll(3) {
+            0 => (block.at, block.offsets().collect()),
+            _ => {
+                let chunk = self.dice.roll(block.chunks.len() as u64) as usize;
+                let (start, offsets) = &block.chunks[chunk];
+                (start + 6, offsets.clone())
+            }
+        };
+        let place = (block.path.clone(), block.at);
+        let mine = |offset: &u64| self.owner[offset] == place;
+        let lost: Vec<u64> = offsets.into_iter().filter(mine).collect();
+        // Another bit each time, so that nothing is made good again.
+        let bytes = self.d.bytes(&block.path).unwrap();
+        if bytes[at] & 0x80 == 0 {
+            self.d.corrupt(&block.path, at, 0x80).unwrap();
+        }
+        if live {
+            self.live
+                .extend(lost.iter().filter(|n| !self.gone.contains(n)));
+        }
+        self.gone.extend(lost);
+    }
+
+    fn copy(&mut self) {
+        let first = 1 + self.dice.roll(self.end);
+        let last = self.end.min(first + self.dice.roll(4));
+        let page = Install {
+            key: member().key,
+            decided_at: Slot(35),
+            required_slot: Slot(42),
+            original: Some(member()),
+            range: range(first, last),
+            records: self.records(first, last),
+        };
+        call(&mut self.s, StoreOp::Install(page)).unwrap();
+        self.take_over();
+    }
+
+    fn is_good(&self, n: u64) -> bool {
+        n <= self.end && !self.gone.contains(&n)
+    }
+
+    // What `error` names begins with the first offset that is not here, and
+    // has nothing in it that is. Returns how far it goes.
+    fn names(&self, error: StoreError, first: u64) -> u64 {
+        let (named, damaged) = match error {
+            StoreError::Corrupt(named) => (named, true),
+            StoreError::Unavailable(named) => (named, false),
+            other => panic!("{other:?}"),
+        };
+        let (from, to) = (named.first().get(), named.last().get());
+        assert!(from <= first && first <= to, "{named:?} for {first}");
+        assert!((from..=to).all(|n| !self.is_good(n)), "{named:?}");
+        let live = (from..=to).any(|n| self.live.contains(&n));
+        assert!(damaged || !live, "{named:?} was damaged");
+        to
+    }
+
+    fn check(&mut self, first: u64, last: u64) {
+        let result = call(&mut self.s, verify(first, last));
+        let Some(lacks) = (first..=last).find(|n| !self.is_good(*n)) else {
+            let Ok(StoreReply::Verified(receipt)) = result else {
+                panic!("{result:?} for {first} to {last}")
+            };
+            assert_eq!(receipt.ranges, [range(first, last)]);
+            return self.note("verified");
+        };
+        let through = (lacks..=last).take_while(|n| !self.is_good(*n)).last();
+        let named = self.names(result.unwrap_err(), lacks);
+        assert_eq!(Some(named.min(last)), through, "{lacks} to {last}");
+        self.note(match named {
+            _ if named > last => "reaches out",
+            _ if self.owner.get(&lacks) != self.owner.get(&named) => "over blocks",
+            _ => "in a block",
+        });
+    }
+
+    fn page(&mut self, first: u64, last: u64) {
+        let (select, takes): (_, &dyn Fn(u64) -> bool) = match self.dice.roll(5) {
+            0 => (Select::Copy, &|_| true),
+            1 => (Select::Ids, &|n| n.is_multiple_of(3)),
+            _ => (read(1).select, &|n| self.queues.get(&n) == Some(&"a")),
+        };
+        let by_queue = matches!(select, Select::Queue(_));
+        let max_items = 1 + self.dice.roll(8) as u32;
+        let op = ReadOp {
+            after: off(first - 1),
+            select,
+            max_items,
+            ..read(last)
+        };
+        let page = match call(&mut self.s, StoreOp::Read(op)) {
+            Ok(StoreReply::Page(page)) => page,
+            Err(error) => {
+                assert!(!self.is_good(first), "{error:?} at {first}");
+                self.names(error, first);
+                return self.note("nothing to serve");
+            }
+            other => panic!("{other:?}"),
+        };
+        let through = page.scanned_through.get();
+        assert!((first..=last).contains(&through), "no progress");
+        // An index can tell that a queue has nothing in a block that is
+        // damaged. Nothing else is passed over.
+        let passed = (first..=through).filter(|n| !self.is_good(*n));
+        let passed: Vec<u64> = passed.collect();
+        assert!(by_queue || passed.is_empty(), "{passed:?}");
+        assert!(!passed.iter().any(|n| takes(*n)), "{passed:?}");
+        let wanted: Vec<u64> = (first..=through).filter(|n| takes(*n)).collect();
+        match page.items {
+            ReadItems::Records(records) => {
+                let expected = wanted.iter().flat_map(|n| self.records(*n, *n));
+                assert_eq!(records, expected.collect::<Vec<_>>());
+            }
+            ReadItems::Ids(ids) => {
+                let ids: Vec<u64> = ids.iter().map(|id| id.offset.get()).collect();
+                assert_eq!(ids, wanted);
+            }
+        }
+        if wanted.len() == max_items as usize {
+            return;
+        }
+        // It ends at the end of the stretch or in front of what is gone.
+        assert!(through == last || !self.is_good(through + 1));
+        if through < last {
+            self.note("served up to it");
+        }
+    }
+
+    fn note(&mut self, what: &'static str) {
+        *self.seen.entry(what).or_default() += 1;
+    }
+}
+
+#[test]
+fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
+    let mut seen: BTreeMap<_, u32> = BTreeMap::new();
+    for seed in 0..200 {
+        let mut rig = Rig::new(seed);
+        for _ in 0..rig.dice.roll(3) {
+            rig.damage(false);
+        }
+        rig.s = restart(rig.s, &rig.d);
+        call(&mut rig.s, fence()).unwrap();
+        call(&mut rig.s, seal()).unwrap();
+        for _ in 0..24 {
+            let first = 1 + rig.dice.roll(rig.end + 1);
+            let last = first + rig.dice.roll(rig.end);
+            match rig.dice.roll(12) {
+                0 => rig.damage(true),
+                1 => rig.copy(),
+                2..=6 => rig.check(first, last),
+                _ => rig.page(first, last),
+            }
+        }
+        for (what, times) in rig.seen {
+            *seen.entry(what).or_default() += times;
+        }
+    }
+    println!("{seen:?}");
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    assert!(seen.values().all(|times| *times > 10), "{seen:?}");
+}
+
+#[test]
+fn damage_behind_a_page_that_was_served_is_remembered() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 4)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, fence()).unwrap();
+    call(&mut s, seal()).unwrap();
+    s.advance(MonoTime::from_millis(5_000), 1);
+    let Ok(Started::Pending(check)) = s.submit(verify(1, 4), NOW) else {
+        panic!()
+    };
+    while s.step(Worker::Cold(0)) {}
+    // The chunk with the second and the fourth record.
+    let (at, offsets) = written(&d)[0].chunks[1].clone();
+    assert_eq!(offsets, [2, 4]);
+    d.corrupt(FILE, at + 6, 1).unwrap();
+    let Ok(Started::Pending(page)) = s.submit(StoreOp::Read(read(4)), NOW) else {
+        panic!()
+    };
+    // The receipt is not synced yet when the damage is found.
+    while s.step(Worker::Cold(0)) || s.step(Worker::Cold(1)) {}
+    let results: BTreeMap<_, _> = drive(&mut s)
+        .into_iter()
+        .filter_map(|event| match event {
+            StoreEvent::Complete { ticket, result } => Some((ticket, result)),
+            _ => None,
+        })
+        .collect();
+    let front = ReadPage {
+        items: ReadItems::Records(vec![record(1)]),
+        scanned_through: off(1),
+    };
+    assert_eq!(results[&page], Ok(StoreReply::Page(front.clone())));
+    let second = StoreError::Corrupt(range(2, 2));
+    assert_eq!(results[&check], Err(second));
+    assert_eq!(call(&mut s, seal()), Err(second));
+    // It is known now, and the next read is not sent into it.
+    assert_eq!(
+        call(&mut s, StoreOp::Read(read(4))),
+        Ok(StoreReply::Page(front))
+    );
+    let behind = ReadOp {
+        after: off(1),
+        ..read(4)
+    };
+    assert_eq!(call(&mut s, StoreOp::Read(behind)), Err(second));
+}
+
+#[test]
+fn a_read_that_fails_after_good_records_proves_nothing_of_the_rest() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for first in [1, 5] {
+        call(&mut s, append(first, first + 3)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    let refused = |s: &mut Store, op| {
+        d.inject(Fault::ReadRefused(4096));
+        call(s, op)
+    };
+    // A repeat is compared with what is stored.
+    assert_eq!(refused(&mut s, append(1, 8)), Err(StoreError::Io));
+    call(&mut s, fence()).unwrap();
+    assert_eq!(refused(&mut s, verify(1, 8)), Err(StoreError::Io));
+    // A page has what came before.
+    let page = ReadPage {
+        items: ReadItems::Records(vec![record(1), record(3)]),
+        scanned_through: off(4),
+    };
+    let copy = |after| ReadOp {
+        after: off(after),
+        ..read(8)
+    };
+    assert_eq!(
+        refused(&mut s, StoreOp::Read(copy(0))),
+        Ok(StoreReply::Page(page))
+    );
+    assert_eq!(refused(&mut s, StoreOp::Read(copy(4))), Err(StoreError::Io));
+    // It was no damage.
+    call(&mut s, verify(1, 8)).unwrap();
+    assert!(report(&mut s).clean);
+}

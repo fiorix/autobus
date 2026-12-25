@@ -395,7 +395,7 @@ impl Store {
             if !scan.blocks.is_empty() {
                 return self.cold(ticket, scan, AfterRead::Compare(a, tail));
             }
-            finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))?;
+            finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default())).result?;
         }
         self.accept(a, ticket)
     }
@@ -503,10 +503,18 @@ impl Store {
             })
             .cloned()
             .collect();
+        let mut blocks = read::plan(key, blocks);
+        // What a damaged block has outside of the stretch is named with it.
+        // Copies can have taken its place there, and are not looked at.
+        if self.copies.contains_key(&key) {
+            for (_, span) in &mut blocks {
+                *span = intersect(*span, range).unwrap_or(*span);
+            }
+        }
         Scan {
             key,
             range,
-            blocks: read::plan(key, blocks),
+            blocks,
             hot,
             purpose,
         }
@@ -522,39 +530,45 @@ impl Store {
         if op.deadline < self.now {
             return Err(StoreError::Busy);
         }
-        let Some(range) = OffsetRange::after(op.after, op.through) else {
+        let Some(mut range) = OffsetRange::after(op.after, op.through) else {
             return Ok(Started::Ready(StoreReply::Page(read::empty(&op))));
         };
         let deadline = op.deadline;
         let key = op.key;
         if !self.copies.contains_key(&key)
             && let Some(bad) = self.epochs.get(&key).and_then(|e| e.damage)
-            && bad.last() >= range.first()
-            && bad.first() <= range.last()
+            && intersect(bad, range).is_some()
         {
-            return Err(StoreError::Corrupt(bad));
+            // What is in front of it is served.
+            let front = Offset::new(bad.first().get() - 1);
+            range = front
+                .and_then(|last| OffsetRange::new(range.first(), last))
+                .ok_or(StoreError::Corrupt(bad))?;
         }
         let scan = self.scan(op.key, range, Purpose::Page(op));
         if scan.blocks.is_empty() {
-            let page = finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))?
+            let page = finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))
+                .result?
                 .expect("page requested");
             return Ok(Started::Ready(StoreReply::Page(page)));
         }
         self.cold(ticket, scan, AfterRead::Page(key, deadline))
     }
 
-    fn after_read(&mut self, ticket: Ticket, result: read::Result) {
+    fn after_read(&mut self, ticket: Ticket, outcome: read::Outcome) {
         self.pins.release(ticket);
         let after = self
             .reads
             .remove(&ticket)
             .expect("one completion per reader");
-        if let Err(StoreError::Corrupt(bad)) = result {
-            let key = match &after {
-                AfterRead::Page(key, _) => *key,
-                AfterRead::Verify(r) => r.key,
-                AfterRead::Compare(a, _) => a.member.key,
-            };
+        let read::Outcome { result, damaged } = outcome;
+        let key = match &after {
+            AfterRead::Page(key, _) => *key,
+            AfterRead::Verify(r) => r.key,
+            AfterRead::Compare(a, _) => a.member.key,
+        };
+        // From the last to the first, so that the first is the one kept.
+        for bad in damaged.into_iter().rev() {
             // Startup reconstructs an exact prefix from the device. If
             // bytes change later, withdraw the old evidence until then.
             if let Some(e) = self.epochs.get_mut(&key)

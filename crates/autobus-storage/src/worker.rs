@@ -39,7 +39,7 @@ pub(crate) enum Output {
     Written(io::Result<Vec<Arc<Block>>>, bool, Update),
     Rejected(StoreError),
     Fatal(io::Error),
-    Read(Ticket, read::Result),
+    Read(Ticket, read::Outcome),
     Capacity(io::Result<bool>, Update),
 }
 

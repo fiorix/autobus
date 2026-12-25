@@ -32,6 +32,9 @@ pub enum Fault {
     DataTear(usize),
     /// Fail a data read covering this file offset.
     ReadError(u64),
+    /// Refuse a data read covering this file offset, for a reason that says
+    /// nothing of the bytes.
+    ReadRefused(u64),
     /// Panic in the next payload reader.
     ReadPanic,
     /// Panic in the next payload writer.
@@ -197,6 +200,13 @@ impl Backend for Memory {
             if i.take(Fault::ReadPanic) {
                 drop(i);
                 panic!("injected read panic");
+            }
+            if let Some(Fault::ReadRefused(at)) = i.fault
+                && (offset..offset + buf.len() as u64).contains(&at)
+            {
+                i.fault = None;
+                let error = Error::new(ErrorKind::PermissionDenied, format!("refused {path}"));
+                return (buf, Err(error));
             }
             if let Some(Fault::ReadError(at)) = i.fault
                 && (offset..offset + buf.len() as u64).contains(&at)
