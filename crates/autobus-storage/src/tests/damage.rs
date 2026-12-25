@@ -489,7 +489,9 @@ impl Rig {
         {
             let block = self.beside(lacks);
             if self.owner[&lacks] < self.originals {
-                self.told.extend(&block);
+                // The report says of the holes that they are not there.
+                let told = block.iter().filter(|n| !self.holes.contains(n));
+                self.told.extend(told);
             }
             let below = (self.floor + 1..lacks)
                 .rev()
