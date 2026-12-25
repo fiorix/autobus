@@ -416,9 +416,9 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     adadadad070000000000000000000100000001010000000100000011111111111111111111111111111\
     11100000000010000001111111111111111111111111111111101000000000000000100000000000000\
     01000000111111111111111111111111111111110100000000000000010000000000000000000000000\
-    000000000c0d40100000000000100000000000000000000000000000000000000000000000000000000\
-    000000000000000000000000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "4b6762cf547e1ed9a95f4ede06a878af855cccab691d2df318915e8173d91253";
+    00000000000c0d401000000000001000000000000000000000000000000000000000000000000000000\
+    00000000000000000000000000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "89525b60685119ce1bcf6c5df6fe05b1f6b1699a89e26ad43cbc258ef4cad9b6";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -464,7 +464,7 @@ fn a_fixed_trace_has_a_fixed_digest() {
 const TRACE_DIGESTS: [&str; 3] = [
     "26097a7f09dcc509b18a5346805547fee54a6fdf7ef14a124fa0486f9bd784ab",
     "e75434fea581741a926d9270496a0c7da72e9f5904691fb883070f7bb4aa95c0",
-    "cdf6869c3cb5cdb170bdb52d02ebead0f4d77dd8440c931e030b588c4049c8a5",
+    "572a09d60e9b4d89bdad9b404cab02d1d1b26f99e6c58fc1013e86b3882b006f",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -563,7 +563,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "fef8bdf63d7ad65835fb691d90737589c0b9d0fff6720abe24b2a386ef904c8e";
+const TOLD_DIGEST: &str = "53684da386cb76a96895767c41e1d2fa43f924931b639834f4d342c385a31ac7";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -931,4 +931,45 @@ fn unchanged_parts_of_the_view_are_shared() {
         },
         Changed::default()
     );
+}
+
+#[test]
+fn a_report_is_restored_only_with_a_boot_of_its_member() {
+    type Edit<'a> = &'a dyn Fn(&mut crate::state::MemberState);
+    let mut rig = Rig::new(3, 1, 3);
+    let key = rig.current();
+    let member = rig.epoch(key).replicas[1];
+    rig.reseat(&[], 0).expect("reseat");
+    let node = member.node.0;
+    // It is assigned in one boot, reports in the next and runs as a third.
+    let reports = rig.boot(node);
+    let answers = rig.answers(key, &[(node, tail(false, 3, 0))]);
+    rig.run(Command::Fenced { key, answers }).expect("fenced");
+    let runs = rig.boot(node);
+    let state = rig.registry.state().expect("state");
+    let with = |edit: Edit<'_>| {
+        let mut state = state.clone();
+        let epoch = Arc::make_mut(&mut state.shards[0].epochs[0]);
+        edit(&mut epoch.members[1]);
+        restore(rig.applied(), state).map(|_| ())
+    };
+    let known = &state.shards[0].epochs[0].members[1];
+    assert_eq!(known.reported_by, Some(reports.boot_slot));
+    for by in [member.boot_slot, reports.boot_slot, runs.boot_slot] {
+        assert_eq!(with(&|m| m.reported_by = Some(by)), Ok(()), "{by:?}");
+    }
+    assert_eq!(with(&|m| (m.tail, m.reported_by) = (None, None)), Ok(()));
+    let before = Slot(member.boot_slot.0 - 1);
+    let after = Slot(runs.boot_slot.0 + 1);
+    let edits: [(&str, Edit<'_>); 4] = [
+        ("nobody reported it", &|m| m.reported_by = None),
+        ("a boot and no report", &|m| m.tail = None),
+        ("before it was assigned", &|m| m.reported_by = Some(before)),
+        ("after it booted last", &|m| m.reported_by = Some(after)),
+    ];
+    for (what, edit) in edits {
+        let refused = with(edit);
+        let expected = SnapshotError::Inconsistent("a tail report of no boot of its member");
+        assert_eq!(refused, Err(expected), "{what}");
+    }
 }

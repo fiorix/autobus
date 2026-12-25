@@ -3434,11 +3434,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 // other end; this ties what arrives on it to that, so that a machine never
 // takes evidence about one node from another.
 //
-// A member's node may have booted again since the member was assigned,
-// and again since it made a receipt: a later boot holds the same store
-// and answers for the earlier ones. So what a receipt names runs forward
-// in time on one node: the member, then the boot that made the receipt,
-// then the boot that sends it.
+// A member's node may have booted again since the member was assigned: a
+// later boot holds the same store and answers for the earlier ones, in its
+// own name. Which of two reports counts goes by the boots that gave them.
 pub(crate) fn speaks_for(sender: Incarnation, reply: &Reply) -> bool {
     let same_node =
         |other: Incarnation| other.node == sender.node && other.generation == sender.generation;
@@ -3446,7 +3444,7 @@ pub(crate) fn speaks_for(sender: Incarnation, reply: &Reply) -> bool {
         same_node(earlier) && same_node(later) && earlier.boot_slot <= later.boot_slot
     };
     let fence = |receipt: &autobus_core::registry::FenceReceipt| {
-        in_order(receipt.member, receipt.answered_by) && in_order(receipt.answered_by, sender)
+        receipt.answered_by == sender && in_order(receipt.member, sender)
     };
     match reply {
         Reply::Store { responder, .. } => *responder == sender,

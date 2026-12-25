@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use autobus_core::id::{EpochKey, Incarnation};
+use autobus_core::id::{EpochKey, Incarnation, Slot};
 use autobus_core::range::{LossRange, retained};
 use autobus_core::registry::{Command, ExpectedState, Phase, Rejected, StopEvidence, TailReport};
 
@@ -77,6 +77,10 @@ struct Truth {
     clean: [bool; NODES],
     /// Every answer to a seal that a member ever gave.
     answers: Vec<SealAnswer>,
+    /// The one report that each member gives in the boot it runs as.
+    said: [Option<(Slot, TailReport)>; NODES],
+    /// The report of the latest boot of each member that got through.
+    heard: [Option<(Slot, TailReport)>; NODES],
     committed: u64,
     stopped: bool,
     end: Option<u64>,
@@ -88,6 +92,16 @@ impl Truth {
     /// Everything node `n` can give a copy of.
     fn held(&self, n: usize) -> u64 {
         self.durable[n] | self.copied[n]
+    }
+
+    /// What member `n` has on its disk and told of, as far as anybody heard
+    /// from it. A report leaves out what the store failed to read.
+    fn known(&self, n: usize) -> u64 {
+        let heard = self.heard[n].as_ref().map(|(_, report)| report.held());
+        let ranges = heard.unwrap_or_default();
+        let told = |at: &u64| ranges.iter().any(|range| range.contains(offset(*at)));
+        let told = (1..=MAX_OFFSET).filter(told);
+        self.durable[n] & told.fold(0, |mask, at| mask | 1 << (at - 1))
     }
 }
 
@@ -174,14 +188,81 @@ impl World {
         );
         if outcome.is_ok() {
             *self.applied.entry(name).or_default() += 1;
+            self.hear(&command);
         }
         self.observe();
         self.last = format!("{name}: {outcome:?}");
         outcome.is_ok()
     }
 
-    /// The report a member gives after closing the epoch and flushing.
-    fn report(&mut self, e: usize, n: usize) -> TailReport {
+    /// Notes who is heard with `command`, which applied. Whatever comes
+    /// first, the latest boot of a member knows best what is on its disk.
+    fn hear(&mut self, command: &Command) {
+        let (Command::Fenced { key, answers }
+        | Command::SealClean { key, answers, .. }
+        | Command::Decided { key, answers, .. }
+        | Command::ForceEnd { key, answers, .. }) = command
+        else {
+            return;
+        };
+        let epoch = self.epochs.iter_mut().find(|epoch| epoch.key == *key);
+        let epoch = epoch.expect("a known epoch");
+        for answer in answers {
+            let Some(report) = &answer.tail else {
+                continue;
+            };
+            let boot = answer.fence.answered_by.boot_slot;
+            let heard = &mut epoch.heard[answer.fence.member.node.0 as usize - 1];
+            let name = match heard {
+                Some((latest, known)) if boot < *latest => {
+                    let (known, late) = (known.held(), report.held());
+                    let through = |held: &[OffsetRange]| held.iter().map(OffsetRange::len).sum();
+                    let (known, late): (u64, u64) = (through(&known), through(&late));
+                    match late.cmp(&known) {
+                        std::cmp::Ordering::Less => "an earlier boot had less",
+                        std::cmp::Ordering::Equal => "an earlier boot had the same",
+                        std::cmp::Ordering::Greater => "an earlier boot had more",
+                    }
+                }
+                Some((latest, _)) if boot == *latest => "the same boot again",
+                Some(_) => "a later boot",
+                None => "a first report",
+            };
+            if heard.as_ref().is_none_or(|(latest, _)| boot > *latest) {
+                *heard = Some((boot, report.clone()));
+            }
+            *self.applied.entry(name).or_default() += 1;
+        }
+    }
+
+    /// The report a member gives after closing the epoch and flushing, the
+    /// same one until it boots again. If it finds damage after that, it
+    /// gives none until then.
+    fn report(&mut self, e: usize, n: usize) -> Option<TailReport> {
+        let boot = self.incarnation(n).boot_slot;
+        let mut report = self.look(e, n);
+        let epoch = &mut self.epochs[e];
+        if let Some((by, said)) = &epoch.said[n]
+            && *by == boot
+        {
+            // Less than there is was said because of a read that failed.
+            let still = runs(epoch.damaged[n] & !epoch.durable[n]);
+            let same = said.clean == report.clean
+                && (said.unavailable == still || !said.clean && said.unavailable.is_empty());
+            return same.then(|| said.clone());
+        }
+        // A read that fails without a trace: the store tells of what comes
+        // before it, and does not know that there is more.
+        if !report.clean && report.tail > Offset::ZERO && self.aside.below(4) == 0 {
+            let short = self.aside.below(report.tail.get());
+            report = tail(false, short, report.committed.get());
+        }
+        epoch.said[n] = Some((boot, report.clone()));
+        Some(report)
+    }
+
+    /// What there is to report at member `n` now.
+    fn look(&mut self, e: usize, n: usize) -> TailReport {
         let epoch = &mut self.epochs[e];
         epoch.fenced[n] = true;
         if epoch.clean[n] {
@@ -209,10 +290,60 @@ impl World {
             if self.epochs[e].members[n].is_some() && self.alive[n] && self.chance(percent) {
                 let report = self.report(e, n);
                 let with_tail = self.chance(90);
+                let Some(report) = report else {
+                    continue;
+                };
                 answers.push(self.answer(e, n, with_tail.then_some(report)));
             }
         }
         answers
+    }
+
+    /// Puts in what members said before, as somebody has it who collected
+    /// answers at another time. It is in place of what they say now, or it
+    /// is all that is heard of them.
+    fn mix_in_earlier(&mut self, e: usize, answers: &mut Vec<SealAnswer>) {
+        for n in 0..NODES {
+            let node = NodeId(n as u64 + 1);
+            let given = self.epochs[e].answers.iter();
+            let given = given.filter(|a| a.fence.member.node == node && a.tail.is_some());
+            let given: Vec<SealAnswer> = given
+                .filter(|a| !self.is_banned(a.fence.answered_by))
+                .cloned()
+                .collect();
+            if given.is_empty() || self.aside.below(3) > 0 {
+                continue;
+            }
+            answers.retain(|answer| answer.fence.member.node != node);
+            answers.push(given[self.aside.below(given.len() as u64) as usize].clone());
+        }
+    }
+
+    /// The members are asked in each of a few boots, and what they say gets
+    /// through in any order.
+    fn answer_in_any_order(&mut self, e: usize) {
+        let key = self.epochs[e].key;
+        let running =
+            |world: &Self, n: &usize| world.alive[*n] && world.epochs[e].members[*n].is_some();
+        let members: Vec<usize> = (0..NODES).filter(|n| running(self, n)).collect();
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            for n in &members {
+                self.kill(*n, false);
+                self.restart(*n);
+                if let Some(report) = self.report(e, *n) {
+                    said.push(self.answer(e, *n, Some(report)));
+                }
+            }
+        }
+        self.aside.shuffle(&mut said);
+        for answer in said {
+            // A boot is banned once another epoch of it is given up.
+            if !self.is_banned(answer.fence.answered_by) {
+                let answers = vec![answer];
+                self.submit("fenced", Command::Fenced { key, answers });
+            }
+        }
     }
 
     fn step(&mut self) {
@@ -235,7 +366,11 @@ impl World {
             11 => self.reseat(),
             12 => self.tick(),
             13 | 14 if phase != Phase::Open && phase != Phase::Recovered => {
-                let answers = self.collect(e, 50);
+                if phase != Phase::Decided && self.aside.below(3) == 0 {
+                    self.answer_in_any_order(e);
+                }
+                let mut answers = self.collect(e, 50);
+                self.mix_in_earlier(e, &mut answers);
                 if !answers.is_empty() {
                     let name = match phase {
                         Phase::Decided => "told late",
@@ -256,6 +391,8 @@ impl World {
                         commits,
                     }
                 } else {
+                    let mut answers = answers;
+                    self.mix_in_earlier(e, &mut answers);
                     Command::Decided {
                         key,
                         answers,
@@ -433,7 +570,12 @@ impl World {
                     let mut answers = Vec::new();
                     for n in 0..NODES {
                         if self.alive[n] && self.epochs[e].members[n].is_some() {
-                            let tail = Some(self.report(e, n));
+                            let tail = self.report(e, n).or_else(|| {
+                                self.kill(n, false);
+                                self.restart(n);
+                                self.report(e, n)
+                            });
+                            assert!(tail.is_some(), "a store that just opened");
                             answers.push(self.answer(e, n, tail));
                         }
                     }
@@ -933,6 +1075,8 @@ impl World {
                 fenced: [false; NODES],
                 clean: [true; NODES],
                 answers: Vec::new(),
+                said: [const { None }; NODES],
+                heard: [const { None }; NODES],
                 committed: 0,
                 stopped: false,
                 end: None,
@@ -949,6 +1093,12 @@ impl World {
                 let n = replica.node.0 as usize - 1;
                 assert!(durable.get() <= truth.history[n], "progress nobody made");
             }
+            // The latest boot that was heard of each member speaks for it.
+            for (replica, known) in epoch.replicas.iter().zip(&epoch.evidence.members) {
+                let heard = truth.heard[replica.node.0 as usize - 1].as_ref();
+                let on_record = known.reported_by.zip(known.tail.as_ref());
+                assert_eq!(on_record, heard.map(|(boot, report)| (*boot, report)));
+            }
             let Some(decision) = &epoch.decision else {
                 if epoch.phase != Phase::Open {
                     gate = None;
@@ -961,8 +1111,8 @@ impl World {
             let unasked = epoch.evidence.forced.is_empty() && epoch.evidence.abandoned.is_none();
             if truth.end.is_none() && unasked && !decision.losses.is_empty() {
                 // Nobody gave anything up, so a record is lost only if it
-                // is on no disk.
-                let kept = truth.durable.iter().fold(0, |all, held| all | held);
+                // is on no disk, as far as the disks could be read.
+                let kept = (0..NODES).fold(0, |all, n| all | truth.known(n));
                 let mut lost = decision.losses.iter();
                 let wrong = lost
                     .find(|l| (1..=MAX_OFFSET).any(|at| l.contains(offset(at)) && holds(kept, at)));
@@ -1113,10 +1263,8 @@ impl World {
             for n in 0..NODES {
                 let node = NodeId(n as u64 + 1);
                 let truth = &self.epochs[e];
-                let told = epoch.evidence_of(node);
-                let reported = told.is_some_and(|told| told.tail.is_some());
                 let copied = holds(truth.told[n] & truth.held(n), at);
-                if copied || reported && holds(truth.durable[n], at) {
+                if copied || holds(truth.known(n), at) {
                     assert!(may_hold.contains(&node), "{node:?} has {at}: {epoch:?}");
                     let name = if copied { "copy named" } else { "on a disk" };
                     *self.applied.entry(name).or_default() += 1;
@@ -1345,6 +1493,10 @@ fn random_schedules_keep_what_the_stores_hold() {
         "reseat",
         "reviewed end",
         "seal clean",
+        "a later boot",
+        "the same boot again",
+        "an earlier boot had less",
+        "an earlier boot had more",
         "old answers that count",
         "answers of a boot that is over",
         "stopped",
