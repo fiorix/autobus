@@ -79,6 +79,11 @@ impl Dice {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         (z ^ (z >> 31)) % sides
     }
+
+    // The number of an ID does not say which of two came first.
+    pub(super) fn generation(&mut self) -> GenerationId {
+        GenerationId(std::array::from_fn(|_| self.roll(256) as u8))
+    }
 }
 
 // A store beside a plain list of what can still be read of it.
@@ -86,6 +91,9 @@ struct Rig {
     d: Memory,
     s: Store,
     dice: Dice,
+    boot: Incarnation,
+    // The last one that was given out.
+    slot: u64,
     end: u64,
     queues: BTreeMap<u64, &'static str>,
     // All blocks, the originals first, and what of each is broken.
@@ -129,6 +137,8 @@ impl Rig {
             d,
             s,
             dice,
+            boot: boot(1),
+            slot: 50,
             end,
             queues,
             blocks: Vec::new(),
@@ -174,7 +184,21 @@ impl Rig {
     fn restart(mut self) -> Self {
         let dice = &mut self.dice;
         self.d.settle_removals(|_| dice.roll(2) == 0);
-        self.s = restart(self.s, &self.d);
+        self.s = reopen(self.s, &self.d);
+        // Sometimes the cluster was recovered since, or that even twice.
+        let changes = self.dice.roll(8).saturating_sub(5);
+        for change in 1..=changes.max(1) {
+            if changes > 0 {
+                self.boot.generation = self.dice.generation();
+                self.note("in another generation");
+            }
+            self.slot += 1;
+            self.boot.boot_slot = Slot(self.slot);
+            call(&mut self.s, StoreOp::BeginBoot(self.boot)).unwrap();
+            if change < changes {
+                self.s = reopen(self.s, &self.d);
+            }
+        }
         for path in &self.removed {
             assert!(self.d.bytes(path).is_none(), "{path} is back");
         }
@@ -200,16 +224,29 @@ impl Rig {
         assert!(!(self.found && found.clean));
         let there = (found.durable, found.beyond, found.unavailable);
         assert_eq!(there, self.there(floor));
-        raise(&mut self.s, self.floor);
+        self.raise(self.floor);
         self
+    }
+
+    fn raise(&mut self, through: u64) {
+        self.slot += 1;
+        let told = StoreOp::SetFloors {
+            applied: Slot(self.slot),
+            floors: vec![Floor {
+                key: member().key,
+                trimmed: Trimmed::Through(off(through)),
+            }],
+        };
+        assert_eq!(call(&mut self.s, told), Ok(StoreReply::Done));
     }
 
     // A floor only ever rises, whatever the store is told.
     fn trim(&mut self) {
         let through = self.end.min(self.floor + self.dice.roll(4));
-        raise(&mut self.s, through);
+        self.raise(through);
         self.floor = through;
-        raise(&mut self.s, self.dice.roll(through + 1));
+        let less = self.dice.roll(through + 1);
+        self.raise(less);
     }
 
     fn trimmed(&self) -> StoreError {
@@ -392,6 +429,10 @@ impl Rig {
         let StoreReply::Fenced(fence) = call(&mut self.s, fence()).unwrap() else {
             panic!()
         };
+        assert_eq!(
+            (fence.member, fence.answered_by),
+            (member().replica, self.boot)
+        );
         let report = match call(&mut self.s, seal()) {
             Ok(StoreReply::Sealed(report)) => report,
             Err(StoreError::Corrupt(named)) => {
@@ -772,7 +813,7 @@ fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
         }
     });
     println!("{seen:?}");
-    assert_eq!(seen.len(), 16, "{seen:?}");
+    assert_eq!(seen.len(), 17, "{seen:?}");
     assert!(seen.values().all(|times| *times > 10), "{seen:?}");
 }
 
