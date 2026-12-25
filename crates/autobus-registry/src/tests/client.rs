@@ -765,14 +765,16 @@ impl Wake for Count {
 fn a_refusal_wakes_the_host_like_any_other_event() {
     let engine = create(&Memory::default(), bootstrap(1, 1)).expect("created");
     let wakes = Arc::new(Count(AtomicUsize::new(0)));
-    let mut registry = LocalRegistry::start(engine, wakes.clone().into()).expect("started");
-    assert!(poll(&mut registry).is_none());
-    registry.submit(vec![tick(&registry)]);
+    // The worker never runs, so nothing else can wake the host.
+    let (mut handle, _worker) = connect(engine, wakes.clone().into()).expect("connected");
+    assert!(handle.poll().is_none());
+    let base_seq = handle.view().tick_seq;
+    handle.submit(vec![Command::Tick {
+        base_seq,
+        delta_ms: 10,
+    }]);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        poll(&mut registry),
-        Some(RegistryEvent::Refused { .. })
-    ));
+    assert!(matches!(handle.poll(), Some(RegistryEvent::Refused { .. })));
 }
 
 /// Leads to the inboxes of the other nodes, once they are there.
