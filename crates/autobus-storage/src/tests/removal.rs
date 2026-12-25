@@ -1,9 +1,11 @@
 use super::damage::Dice;
 use super::*;
-use crate::io::Backend;
+use crate::io::{Backend, Device};
+use crate::journal::Journal;
 use crate::trace::{JournalKind, Operation, Trace};
 use autobus_core::hash::shard_of;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const SHARDS: u32 = 3;
 
@@ -59,6 +61,17 @@ fn lose(d: Memory, power: bool, dice: &mut Dice) -> Memory {
     d.settle_removals(|_| dice.roll(2) == 0);
     d.crash();
     d
+}
+
+// Sometimes there is a block that the next start cannot make out.
+fn misread_any(d: &Memory, dice: &mut Dice) -> Option<(String, usize)> {
+    let blocks = damage::written(d);
+    if blocks.is_empty() || dice.roll(3) != 0 {
+        return None;
+    }
+    let block = &blocks[dice.roll(blocks.len() as u64) as usize];
+    d.corrupt(&block.path, block.at, 0x80).unwrap();
+    Some((block.path.clone(), block.at))
 }
 
 const WHOLE: u64 = Offset::MAX.get();
@@ -367,7 +380,18 @@ impl Rig {
             drop(self.d.open_until(small(), &Trace::default(), steps));
             self.d = lose(self.d, power, &mut self.dice);
         }
+        let block = misread_any(&self.d, &mut self.dice);
         self.s = self.d.open(small()).unwrap();
+        if let Some((path, at)) = block {
+            self.run_without_it();
+            drop(self.s);
+            self.d = lose(self.d, power, &mut self.dice);
+            // The next one can make it out again.
+            if self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at) {
+                self.d.corrupt(&path, at, 0x80).unwrap();
+            }
+            self.s = self.d.open(small()).unwrap();
+        }
         self.parts = parts(&self.d).into_iter().collect();
         let back = self.parts.intersection(&self.removed);
         assert_eq!(back.count(), 0, "{:?}", self.parts);
@@ -377,6 +401,12 @@ impl Rig {
             self.boot.generation.0[0] += 1;
         }
         self.begin();
+        self.tell_all();
+        self.look_at_records();
+        self
+    }
+
+    fn tell_all(&mut self) {
         let floors = self.kept.iter().filter(|(_, of)| of.floor > 0);
         let floors = floors.map(|(&key, of)| Floor {
             key,
@@ -387,8 +417,22 @@ impl Rig {
         });
         let floors = floors.collect();
         self.tell(floors);
-        self.look_at_records();
-        self
+    }
+
+    // Nothing may go now that is needed once the block reads again.
+    fn run_without_it(&mut self) {
+        self.parts = parts(&self.d).into_iter().collect();
+        self.boot.boot_slot.0 += 20;
+        self.begin();
+        self.tell_all();
+        for _ in 0..self.dice.roll(20) {
+            self.settle();
+            self.s.step(Worker::Remover);
+        }
+        self.listen();
+        if self.s.pin_usage().unreadable_bytes > 0 {
+            self.note("kept what it could not make out");
+        }
     }
 
     // What a start finds: nothing is missing but what is trimmed.
@@ -556,7 +600,7 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen.len(), 6, "{seen:?}");
     assert!(seen.values().all(|times| *times > 50), "{seen:?}");
 }
 
@@ -680,14 +724,34 @@ fn a_file_with_a_header_that_does_not_read_stays_while_anything_is_missing() {
         s.startup().epochs[0].unavailable,
         [range(1, 3), range(7, 9)]
     );
-    raise(&mut s, 8);
+    // The epoch is not clean, so nobody knows how far it went here.
+    for through in [8, 9] {
+        raise(&mut s, through);
+        remove(&mut s);
+        assert_eq!(parts(&d), [1, 2]);
+    }
+    let usage = s.pin_usage();
+    assert_eq!(usage.unreadable_bytes, usage.allocated_bytes);
+    call(&mut s, floor(Trimmed::Whole)).unwrap();
     remove(&mut s);
-    assert_eq!(parts(&d), [1, 2]);
+    assert_eq!(parts(&d), []);
+    assert_eq!(s.pin_usage().unreadable_bytes, 0);
+}
+
+#[test]
+fn how_far_all_is_trimmed_is_on_record_as_the_holes_are() {
+    let (d, s) = two_files();
+    let blocks = damage::written(&d);
+    for block in [&blocks[0], &blocks[2]] {
+        d.corrupt(&block.path, block.chunks[0].0 + 6, 0x80).unwrap();
+    }
+    let mut s = restart(s, &d);
+    let found = &s.startup().epochs[0];
+    assert_eq!(found.durable, off(0));
+    assert!(!found.unavailable.is_empty());
     raise(&mut s, 9);
     remove(&mut s);
     assert_eq!(parts(&d), []);
-
-    // How far all is trimmed is on record, as the holes are.
     let mut s = restart(s, &d);
     let found = &s.startup().epochs[0];
     assert_eq!(
@@ -713,6 +777,8 @@ fn unreadable_copy() -> (Memory, Store) {
         call(&mut s, append(first, first + 2)).unwrap();
         call(&mut s, StoreOp::Flush).unwrap();
     }
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    let mut s = restart(s, &d);
     call(&mut s, fence()).unwrap();
     for (at, first) in [(4096, 4), (0, 1)] {
         d.inject(Fault::ReadError(at));
@@ -721,8 +787,8 @@ fn unreadable_copy() -> (Memory, Store) {
     }
     d.corrupt(&partition::data_path(2), 0, 0x80).unwrap();
     let mut s = restart(s, &d);
-    assert_eq!(s.startup().epochs[0].durable, off(6));
-    assert!(s.startup().epochs[0].unavailable.is_empty());
+    let found = &s.startup().epochs[0];
+    assert_eq!((found.durable, found.clean), (off(6), true));
     remove(&mut s);
     assert_eq!(parts(&d), [1, 2]);
     (d, s)
@@ -743,9 +809,181 @@ fn a_file_that_nobody_can_make_out_stays_once_its_records_can_be_the_last() {
     raise(&mut s, 3);
     remove(&mut s);
     assert_eq!(parts(&d), [1, 2]);
-    raise(&mut s, 6);
+    call(&mut s, floor(Trimmed::Whole)).unwrap();
     remove(&mut s);
     assert_eq!(parts(&d), []);
+}
+
+// A file with two copies of what others wrote, and one after it. Only the
+// first copy is trimmed, and a start cannot make out the second.
+fn misread_copy() -> (Memory, Store) {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for first in [1, 4, 7] {
+        let copy = install::page(first, first + 2, None);
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+    }
+    assert_eq!(parts(&d), [1, 2]);
+    misread(&d);
+    let mut s = restart(s, &d);
+    raise(&mut s, 3);
+    remove(&mut s);
+    assert_eq!(parts(&d), [1, 2]);
+    (d, s)
+}
+
+// The header of the second block of the first file, or as it was again.
+fn misread(d: &Memory) {
+    d.corrupt(FILE, 4096, 0x80).unwrap();
+}
+
+#[test]
+fn a_copy_that_one_start_cannot_make_out_is_there_for_the_next() {
+    let (d, s) = misread_copy();
+    let there = |s: &Store| {
+        s.startup()
+            .copies
+            .iter()
+            .map(|c| c.range)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(there(&s), [range(1, 3), range(7, 9)]);
+    let usage = s.pin_usage();
+    assert!(0 < usage.unreadable_bytes && usage.unreadable_bytes < usage.allocated_bytes);
+    misread(&d);
+    let mut s = restart(s, &d);
+    assert_eq!(there(&s), [range(1, 9)]);
+    assert_eq!(s.pin_usage().unreadable_bytes, 0);
+    assert!(call(&mut s, verify(4, 9)).is_ok());
+
+    // It is on record also if the journal was replaced since.
+    misread(&d);
+    drop(s);
+    d.crash();
+    let small = Config {
+        checkpoint_bytes: 1,
+        ..config()
+    };
+    let mut s = d.open(small).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(100))).unwrap();
+    let mut s = restart(s, &d);
+    raise(&mut s, 3);
+    remove(&mut s);
+    assert_eq!(parts(&d), [1, 2]);
+    // Trimmed, it is not missing.
+    raise(&mut s, 6);
+    remove(&mut s);
+    assert_eq!(parts(&d), [2]);
+}
+
+#[test]
+fn a_file_that_nobody_can_make_out_goes_once_its_copy_was_made_again() {
+    let (d, mut s) = misread_copy();
+    for (first, last, left) in [(4, 5, vec![1, 2, 3]), (6, 6, vec![2, 3])] {
+        let copy = install::page(first, last, None);
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+        remove(&mut s);
+        assert_eq!(parts(&d), left);
+    }
+}
+
+// The second copy was made twice, the first time in the file that nobody can
+// make out now. Returns where the good one is.
+fn copied_twice() -> (Memory, Store, damage::Written) {
+    let d = Memory::default();
+    let mut s = running(&d);
+    let mut copy = |first, last| {
+        let copy = install::page(first, last, None);
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+    };
+    copy(1, 3);
+    copy(4, 6);
+    d.inject(Fault::ReadError(4096));
+    copy(4, 6);
+    let new = damage::written(&d).pop().unwrap();
+    assert_eq!(new.path, partition::data_path(2));
+    misread(&d);
+    let s = restart(s, &d);
+    (d, s, new)
+}
+
+fn left_above(d: &Memory, s: &mut Store, floor: u64) -> Vec<u64> {
+    raise(s, floor);
+    remove(s);
+    parts(d)
+}
+
+#[test]
+fn a_copy_that_goes_bad_can_have_its_like_in_a_file_that_nobody_can_make_out() {
+    let (d, mut s, _) = copied_twice();
+    assert_eq!(left_above(&d, &mut s, 3), [2]);
+
+    let (d, mut s, new) = copied_twice();
+    d.corrupt(&new.path, new.chunks[0].0 + 6, 1).unwrap();
+    assert!(call(&mut s, verify(4, 6)).is_err());
+    assert_eq!(left_above(&d, &mut s, 3), [1, 2]);
+
+    // An error that passes, as the next check finds.
+    let (d, mut s, _) = copied_twice();
+    d.inject(Fault::ReadError(0));
+    assert!(call(&mut s, verify(4, 6)).is_err());
+    assert_eq!(left_above(&d, &mut s, 3), [1, 2]);
+    call(&mut s, verify(4, 6)).unwrap();
+    assert_eq!(left_above(&d, &mut s, 3), [2]);
+}
+
+#[test]
+fn an_install_that_relies_on_what_goes_bad_finds_nothing_again() {
+    let mut relied = 0;
+    for steps in 0..12 {
+        let (d, mut s, new) = copied_twice();
+        let copy = StoreOp::Install(install::page(4, 7, None));
+        let Ok(Started::Pending(copy)) = s.submit(copy, NOW) else {
+            panic!()
+        };
+        for _ in 0..steps {
+            s.step(Worker::Flusher);
+        }
+        d.corrupt(&new.path, 0, 0x80).unwrap();
+        assert!(matches!(
+            s.submit(verify(4, 6), NOW),
+            Ok(Started::Pending(_))
+        ));
+        while s.step(Worker::Cold(0)) {}
+        let copied = drive(&mut s).into_iter().find_map(|event| match event {
+            StoreEvent::Complete { ticket, result } if ticket == copy => Some(result),
+            _ => None,
+        });
+        let fails = copied.unwrap().is_err();
+        relied += u32::from(fails);
+        let left = left_above(&d, &mut s, 3);
+        assert_eq!(left.contains(&1), fails, "{left:?}");
+    }
+    assert!(relied > 5);
+}
+
+// The records are on the disk, and the journal could not say so any more.
+#[test]
+fn what_no_journal_tells_of_can_be_in_a_file_that_nobody_can_make_out() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 3)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(4, 6)).unwrap();
+    d.inject(Fault::MetaSync);
+    assert!(call(&mut s, StoreOp::Flush).is_err());
+    drop(s);
+    d.crash();
+    d.inject(Fault::ReadError(4096));
+    let mut s = d.open(config()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    let found = &s.startup().epochs[0];
+    assert_eq!((found.durable, found.unavailable.len()), (off(3), 0));
+    raise(&mut s, 3);
+    remove(&mut s);
+    assert_eq!(parts(&d), [1]);
+    let s = restart(s, &d);
+    assert_eq!(s.startup().epochs[0].durable, off(6));
 }
 
 #[test]
@@ -869,6 +1107,9 @@ fn an_epoch_can_be_forgotten_while_a_file_still_has_its_blocks() {
             last[last.len() - 2..],
             [JournalKind::Removed, JournalKind::Dropped]
         );
+        drop(s);
+        let journal = Journal::recover(&Device(Arc::new(d)), 4_096).unwrap();
+        assert!(journal.state.copies.is_empty());
     }
 }
 

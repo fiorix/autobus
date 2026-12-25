@@ -13,7 +13,7 @@ use crate::journal::{Entry, Journal, State, Status};
 use crate::pins::{self, Files, Update, Window};
 use crate::trim::{Held, above};
 use autobus_core::id::{EpochKey, Offset, Slot};
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, union, without};
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{CopyRange, Startup, Survivor};
 use autobus_core::time::MonoTime;
@@ -548,6 +548,8 @@ pub(crate) struct Recovery {
     pub startup: Startup,
     pub blocks: Vec<Arc<Block>>,
     pub coverage: BTreeMap<EpochKey, Verified>,
+    /// The copies on record that are not there, or are broken.
+    pub lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
     pub estimate: u64,
 }
 
@@ -744,7 +746,23 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             ends.push((part, valid_end));
         }
         file.unknown |= unreadable || (resync && end > valid_end);
+        // Nothing was needed any more of one that is given up.
+        file.unknown &= !state.dropped.contains(&part);
+        if file.unknown {
+            eprintln!("{path} has a block that nobody can make out");
+        }
         finish(file.measure(d, part));
+    }
+    let copies = merge_copies(copies);
+    let mut lost = BTreeMap::new();
+    for (&key, known) in &state.copies {
+        let here = copies.iter().filter(|copy| copy.key == key);
+        let own = coverage.get(&key).map_or(&[][..], |own| &own.spans);
+        let here = here.map(|copy| copy.range).chain(own.iter().copied());
+        let known = without(known, &union(here.collect()));
+        if !known.is_empty() {
+            lost.insert(key, known);
+        }
     }
     let mut epochs = Vec::new();
     for (&key, v) in &coverage {
@@ -795,7 +813,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         highest_slot: journal.state.high,
         full: d.full(0, false)?,
         epochs,
-        copies: merge_copies(copies),
+        copies,
     };
     let files = Partitions {
         config,
@@ -816,6 +834,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         startup,
         blocks,
         coverage,
+        lost,
         estimate,
     })
 }

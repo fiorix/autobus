@@ -168,6 +168,8 @@ pub struct Store {
     refuted: BTreeMap<Ticket, OffsetRange>,
     installing: Option<(Ticket, Box<Installation>)>,
     copies: BTreeMap<EpochKey, Slot>,
+    // What is on record of them and was not found, or went bad since.
+    lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
     active: Option<Active>,
     barriers: Vec<Barrier>,
     reads: BTreeMap<Ticket, AfterRead>,
@@ -263,6 +265,7 @@ impl Store {
                 .iter()
                 .map(|c| (c.key, c.decided_at))
                 .collect(),
+            lost: recovery.lost,
             installing: None,
             startup: recovery.startup,
             expected_node,
@@ -778,9 +781,24 @@ impl Store {
                 e.damage = union(std::mem::take(&mut e.damage));
                 e.sealed = None;
             }
+            if self.copies.contains_key(&key) {
+                let lost = self.lost.entry(key).or_default();
+                lost.push(bad);
+                *lost = union(std::mem::take(lost));
+            }
             self.refute(key, bad);
         }
         lost
+    }
+
+    fn is_here(&mut self, receipt: &RepairReceipt) {
+        if let Some(mut lost) = self.lost.remove(&receipt.key) {
+            lost = without(&lost, &receipt.ranges);
+            if !lost.is_empty() {
+                self.lost.insert(receipt.key, lost);
+            }
+            self.pins.look_again();
+        }
     }
 
     // Nobody else learns that a stretch is damaged that a check is about to
@@ -863,9 +881,11 @@ impl Store {
             return;
         }
         let floors = &self.pins.floors;
-        let lacks = |e: &Epoch| !e.unavailable.is_empty() || !e.damage.is_empty();
+        // Of an epoch that is not clean there can be more than is on record.
         let mut epochs = self.epochs.iter();
-        let missing = epochs.any(|(key, e)| lacks(e) && !floors.whole(*key));
+        let mut lost = self.lost.iter();
+        let missing = epochs.any(|(key, e)| e.dirty && !floors.whole(*key))
+            || lost.any(|(key, lost)| !above(floors.of(*key), lost).is_empty());
         let parts = self.pins.trimmed(missing);
         if parts.is_empty() {
             return;
@@ -901,6 +921,7 @@ impl Store {
             self.epochs.remove(&key);
         }
         self.copies.retain(|key, _| !self.pins.floors.whole(*key));
+        self.lost.retain(|key, _| !self.pins.floors.whole(*key));
         let idle = self.leaving.is_empty();
         self.leaving.extend(parts);
         if idle && let Some(&part) = self.leaving.front() {
@@ -1020,6 +1041,7 @@ impl Store {
                         }
                         continue;
                     }
+                    self.is_here(&receipt);
                     StoreReply::Verified(receipt)
                 }
                 Entry::Dropped { parts, retired, .. } => {
@@ -1201,7 +1223,10 @@ impl Store {
                     let vouched = self.untrimmed(receipt.key, receipt.ranges[0]);
                     let reply = vouched.and(match bad {
                         Some(bad) => Err(self.cut(receipt.key, StoreError::Corrupt(bad))),
-                        None => Ok(StoreReply::Verified(receipt)),
+                        None => {
+                            self.is_here(&receipt);
+                            Ok(StoreReply::Verified(receipt))
+                        }
                     });
                     self.complete(ticket, reply);
                 }

@@ -5,13 +5,14 @@ use std::io::{self, ErrorKind};
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{EpochKey, Incarnation, Member, Offset, Slot};
+use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::Marker;
 use autobus_core::{codec_enum, codec_struct};
 use crc32c::crc32c;
 
 use crate::io::{Device, context, finish, invalid, step};
-use crate::trim::Floors;
+use crate::trim::{Floors, above};
 
 const LOG: &str = "meta.journal";
 const SNAP: &str = "meta.checkpoint";
@@ -67,6 +68,9 @@ pub(crate) struct State {
     pub high: Slot,
     pub estimate: u64,
     pub epochs: BTreeMap<EpochKey, Saved>,
+    // What was vouched for of epochs that others wrote. A start knows by it
+    // which copies it did not find.
+    pub copies: BTreeMap<EpochKey, Vec<OffsetRange>>,
     pub confirmed: BTreeMap<u64, u64>,
     // Of those shards of which files went.
     pub floors: Floors,
@@ -83,6 +87,7 @@ codec_struct!(State {
     high,
     estimate,
     epochs,
+    copies,
     confirmed,
     floors,
     dropped,
@@ -228,6 +233,9 @@ impl State {
                 }
                 self.high = self.high.max(required_slot);
                 self.confirmed.extend(ends);
+                let known = self.copies.entry(receipt.key).or_default();
+                known.extend(receipt.ranges);
+                *known = union(std::mem::take(known));
             }
             Entry::Verified(receipt) => {
                 self.high = self.high.max(receipt.decided_at);
@@ -249,6 +257,10 @@ impl State {
                 for (key, floor) in floors {
                     self.floors.rise(key, floor);
                 }
+                self.copies.retain(|key, ranges| {
+                    *ranges = above(self.floors.of(*key), ranges);
+                    !ranges.is_empty()
+                });
                 for part in parts {
                     self.confirmed.remove(&part);
                     self.last = self.last.max(part);

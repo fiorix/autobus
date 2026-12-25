@@ -27,6 +27,10 @@ pub struct PinUsage {
     /// Recovery or a reader can hold more than the allowance. Further
     /// capped writes must wait while this is true.
     pub over_budget: bool,
+    /// Allocation of files with a block that nobody could make out when the
+    /// store started. They stay while anything is missing that could be in
+    /// there, however old they are.
+    pub unreadable_bytes: u64,
     /// Allocation held by each shard. A shared file counts once for
     /// each contributing shard, so these values need not sum to the total.
     pub by_shard: BTreeMap<ShardId, u64>,
@@ -249,6 +253,11 @@ impl Pins {
         news
     }
 
+    /// Something is here again that was missing.
+    pub fn look_again(&mut self) {
+        self.due = true;
+    }
+
     pub fn is_due(&self) -> bool {
         self.due
     }
@@ -324,6 +333,9 @@ impl Pins {
         for (&part, file) in &self.files {
             let bytes = file.data.saturating_add(file.index);
             usage.allocated_bytes = usage.allocated_bytes.saturating_add(bytes);
+            if file.unknown {
+                usage.unreadable_bytes = usage.unreadable_bytes.saturating_add(bytes);
+            }
             let mut shards = BTreeSet::new();
             if let Some(v) = &self.view {
                 if file.unknown {
