@@ -202,8 +202,12 @@ struct Recovery {
     // way of the others.
     last_source: BTreeMap<Held, NodeId>,
     // Since when each holder that was asked has not said what its store
-    // has of a stretch, and whether it was asked for a copy then.
+    // has of a stretch that is still wanted, and whether it was asked for a
+    // copy then.
     silent: BTreeMap<Held, (MonoTime, bool)>,
+    // When the next of them has said nothing for too long, or for twice as
+    // long as that, and so on.
+    stuck_at: Option<MonoTime>,
     // The number of the last call to anybody when a holder last said that
     // it lacks something. What it answers to that one or to an earlier one
     // can have been true before, and goes on no record.
@@ -235,11 +239,35 @@ struct Recovery {
 }
 
 impl Recovery {
-    // How long `holder` has said nothing, if that is too long.
-    fn stuck(&self, now: MonoTime, holder: &Incarnation) -> Option<Duration> {
-        let of = self.silent.iter().filter(|((node, _), _)| node == holder);
+    // How long `holder` has said nothing of something in `whole`, if that is
+    // too long.
+    fn stuck(
+        &self,
+        now: MonoTime,
+        holder: &Incarnation,
+        whole: &[OffsetRange],
+    ) -> Option<Duration> {
+        let of = self.silent.iter().filter(|((node, stretch), _)| {
+            node == holder && whole.iter().any(|part| overlaps(part, stretch))
+        });
         let since = of.map(|(_, (since, _))| *since).min()?;
         Some(now.saturating_since(since)).filter(|time| *time >= STUCK)
+    }
+
+    // `call` was answered in a way that shows that its holder's disk works.
+    // Its stretch can have been cut since, and the parts asked for anew.
+    fn heard(&mut self, call: &RangeCall, copied: bool) {
+        let verifying = &self.verifying;
+        self.silent.retain(|held, (since, copy)| {
+            if held.0 != call.to || !overlaps(&held.1, &call.range) || (*copy && !copied) {
+                return true;
+            }
+            let later = verifying.get(held).filter(|asked| asked.call != *call);
+            if let Some(asked) = later {
+                (*since, *copy) = (asked.at, asked.source.is_some());
+            }
+            later.is_some()
+        });
     }
 
     // Whether it was this node that brought `epoch` to where it stands:
@@ -471,16 +499,12 @@ impl Coordinator {
                 };
                 // That it lacks a stretch a store can say without its disk.
                 // It is no sign that a copy it was asked for goes on.
-                let copy = recovery.silent.get(&held).is_some_and(|(_, copy)| *copy);
-                let says = match result {
-                    Ok(_) => true,
+                match result {
+                    Ok(_) => recovery.heard(&call, true),
                     Err(RangeError::Unavailable(_) | RangeError::Corrupt(_)) => {
-                        !copy || call.id % 2 == 1
+                        recovery.heard(&call, call.id % 2 == 1);
                     }
-                    Err(_) => false,
-                };
-                if says {
-                    recovery.silent.remove(&held);
+                    Err(_) => {}
                 }
                 let proves = |receipt: &RepairReceipt| {
                     receipt.key == call.key
@@ -832,6 +856,7 @@ impl Coordinator {
                     recovery.stop_asked_at.map(|at| at + ASK_AGAIN),
                     recovery.proposed.map(|(at, ..)| at + PROPOSE_AGAIN),
                     recovery.tell_at,
+                    recovery.stuck_at,
                     verifying,
                     recovery
                         .first_receipt_at
@@ -900,7 +925,9 @@ impl Coordinator {
     // The nodes beside the members of `epoch` that are asked for what is
     // left of it, `whole`. The first make a copy in place of a member that
     // is away, one for each. A node that has made one stays in, also when
-    // the member is back: what it holds counts. Otherwise those come first
+    // the member is back: what it holds counts. So does one that is at it,
+    // for a member that comes and goes would have it start over each time.
+    // Otherwise those come first
     // that hold the shard's current epoch, and then by node, so that whoever
     // coordinates next picks the same. One more comes in for each holder
     // that is stuck, a member or one of these. It can be a copy that takes
@@ -954,13 +981,15 @@ impl Coordinator {
             .filter_map(here)
             .map(|(boot, known)| {
                 let made = recovery.receipts.iter().any(|made| made.holder == boot);
+                let mut silent = recovery.silent.iter();
+                let at_it = silent.any(|((holder, _), (_, copy))| *holder == boot && *copy);
                 let far = current.is_none_or(|current| current.replica(boot.node).is_none());
                 // A node on its way out keeps what it has and is given
                 // nothing new.
                 let free = known.state == NodeState::Active
                     && known.weight > 0
                     && known.roles.contains(Roles::STORAGE);
-                (!(made || listed(boot.node)), far, boot, free)
+                (!(made || at_it || listed(boot.node)), far, boot, free)
             })
             .collect();
         others.sort_unstable();
@@ -972,7 +1001,7 @@ impl Coordinator {
             .iter()
             .filter_map(|member| here(&member.node));
         let mut stuck: Vec<Duration> = members
-            .filter_map(|(boot, _)| recovery.stuck(now, &boot))
+            .filter_map(|(boot, _)| recovery.stuck(now, &boot, whole))
             .collect();
         let mut taken = 0;
         let few = loop {
@@ -983,7 +1012,7 @@ impl Coordinator {
             match makers.get(taken) {
                 Some(other) if !enough || made(other) => {
                     taken += 1;
-                    stuck.extend(recovery.stuck(now, &other.2));
+                    stuck.extend(recovery.stuck(now, &other.2, whole));
                 }
                 _ => break !enough,
             }
@@ -1329,13 +1358,13 @@ impl Coordinator {
         let here: Vec<Incarnation> = members.chain(&makers).chain(&listed).copied().collect();
         // It goes by the last word of each, also while they are asked again:
         // a search that ended then would be given up each time before a node
-        // that takes long has answered. One that is stuck has none.
+        // that takes long has answered. One that is stuck in it has none.
         let nobody = |recovery: &Recovery, stretch: &OffsetRange| {
             let made = &recovery.receipts;
             !made.iter().any(|by| holds(made, by.holder.node, stretch))
                 && here.iter().all(|holder| {
                     recovery.holes.contains_key(&(*holder, *stretch))
-                        || recovery.stuck(now, holder).is_some()
+                        || recovery.stuck(now, holder, &[*stretch]).is_some()
                 })
         };
         // A stretch that nobody has whole can still be there in pieces:
@@ -1348,7 +1377,7 @@ impl Coordinator {
                     && is_up(&held.0)
                     && !recovery.holes.contains_key(held)
                     && !recovery.expired.contains_key(held)
-                    && recovery.stuck(now, &held.0).is_none()
+                    && recovery.stuck(now, &held.0, &[*stretch]).is_none()
             });
             if looking || recovery.cuts.len() >= MAX_CUTS || !nobody(recovery, stretch) {
                 continue;
@@ -1483,9 +1512,11 @@ impl Coordinator {
         recovery.expired.retain(|held, _| current(held));
         recovery.lacking.retain(current);
         recovery.holes.retain(|held, _| current(held));
-        // A holder is no less silent for a stretch that was cut.
+        // A holder is no less silent for a stretch that was cut. Of one that
+        // is given no copy to make any more none is waited for.
         for ((holder, of), (since, copy)) in std::mem::take(&mut recovery.silent) {
             if holders.contains(&holder) {
+                let copy = copy && !searched.contains(&holder);
                 for part in stretches.iter().filter(|part| overlaps(part, &of)) {
                     let known = recovery.silent.entry((holder, *part));
                     let known = known.or_insert((since, copy));
@@ -1539,6 +1570,7 @@ impl Coordinator {
         for stretch in &stretches {
             let held = |holder: &&Incarnation| holds(&recovery.receipts, holder.node, stretch);
             if holders.iter().filter(held).count() >= epoch.replicas.len() {
+                recovery.silent.retain(|(_, of), _| of != stretch);
                 continue;
             }
             covered = false;
@@ -1646,6 +1678,11 @@ impl Coordinator {
                 });
             }
         }
+        let silences = recovery.silent.values().map(|(since, _)| {
+            let times = now.saturating_since(*since).as_secs() / STUCK.as_secs();
+            *since + STUCK * times.checked_ilog2().map_or(1, |power| 2 << power)
+        });
+        recovery.stuck_at = silences.min();
         // A look is due only at a holder that waits for one now. A timer left
         // behind by any other would stay due for ever.
         recovery
@@ -2830,9 +2867,11 @@ mod tests {
         let mut call = calls[0];
         while now < 3_600_000 {
             coordinator.on_unsent(at(now), &Request::Verify(call));
-            assert_eq!(coordinator.next_deadline(), Some(at(now + 500)));
             now += 500;
             out.clear();
+            coordinator.on_timeout(at(now - 1), &mut out);
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(coordinator.next_deadline(), Some(at(now)));
             coordinator.on_timeout(at(now), &mut out);
             let [again] = verifications(&out)[..] else {
                 panic!("expected the first member to be asked, got {out:?}");
@@ -3430,17 +3469,16 @@ mod tests {
         // The first member is silent until it is given as long as
         // silence earns.
         let next = |coordinator: &mut Coordinator| {
-            let now = coordinator
-                .next_deadline()
-                .expect("a call is out")
-                .as_nanos()
-                / 1_000_000;
-            let mut out = Vec::new();
-            coordinator.on_timeout(at(now), &mut out);
-            let [call] = verifications(&out)[..] else {
-                panic!("expected the first member to be asked, got {out:?}");
-            };
-            (now, call)
+            loop {
+                let due = coordinator.next_deadline().expect("a call is out");
+                let mut out = Vec::new();
+                coordinator.on_timeout(due, &mut out);
+                match verifications(&out)[..] {
+                    [] => {}
+                    [call] => return (due.as_nanos() / 1_000_000, call),
+                    _ => panic!("expected the first member to be asked, got {out:?}"),
+                }
+            }
         };
         let (mut now, mut call) = next(&mut coordinator);
         while call.timeout_ms < 640_000 {
@@ -4276,9 +4314,11 @@ mod tests {
                 panic!("expected a copy, got {out:?}");
             };
             given_up.push(copy);
-            now = coordinator.next_deadline().expect("the copy").as_nanos() / 1_000_000;
             out.clear();
-            coordinator.on_timeout(at(now), &mut out);
+            while out.is_empty() {
+                now = coordinator.next_deadline().expect("the copy").as_nanos() / 1_000_000;
+                coordinator.on_timeout(at(now), &mut out);
+            }
             let again = asked_of(&out);
             assert_eq!(again.len(), 2, "{out:?}");
             asked = again[&3];
@@ -5975,17 +6015,26 @@ mod tests {
         assert!(!asked_nodes(&out).contains(&4), "{out:?}");
     }
 
-    // Two stretches around a loss, and three members that lack both of them.
-    fn both_stretches_lost(others: u64) -> (Coordinator, Vec<Output>) {
+    // Two stretches around a loss, and three members.
+    fn two_stretches(others: u64, edit: impl Fn(u64, &mut NodeView)) -> Arc<RegistryView> {
         let hole = LossRange::bounded(OffsetRange::new(offset(20), offset(29)).expect("range"));
         let nodes: Vec<(u64, NodeView)> = (1..=3 + others)
-            .map(|node| (node, node_view(true, 4 + node)))
+            .map(|node| {
+                let mut view = node_view(true, 4 + node);
+                edit(node, &mut view);
+                (node, view)
+            })
             .collect();
         let view = handoff(3, Phase::Decided, 23, |epoch| {
             decided(40, vec![hole], 10)(epoch);
             epoch.stopped = true;
         });
-        let view = with_nodes(view, &nodes);
+        with_nodes(view, &nodes)
+    }
+
+    // The same, and the members lack both of them.
+    fn both_stretches_lost(others: u64) -> (Coordinator, Vec<Output>) {
+        let view = two_stretches(others, |_, _| {});
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
         coordinator.on_view(at(0), view, &mut out);
@@ -6260,6 +6309,194 @@ mod tests {
             }
         }
         assert!(now >= 60_000, "at {now}");
+    }
+
+    // Answers whatever `coordinator` asks with `answer`, and goes on in time
+    // until `until`. Where that returns nothing, no answer comes.
+    fn run(
+        coordinator: &mut Coordinator,
+        mut out: Vec<Output>,
+        until: u64,
+        mut answer: impl FnMut(u64, RangeCall, Option<Incarnation>) -> Option<Reply>,
+    ) {
+        let mut now = 0;
+        loop {
+            while !out.is_empty() {
+                let copies = repairs(&out).into_iter();
+                let copies = copies.map(|copy| (copy.call, Some(copy.source)));
+                let checks = verifications(&out).into_iter().map(|call| (call, None));
+                let calls: Vec<_> = checks.chain(copies).collect();
+                out.clear();
+                for (call, source) in calls {
+                    if let Some(reply) = answer(now, call, source) {
+                        coordinator.on_reply(at(now), reply, &mut out);
+                    }
+                }
+            }
+            let due = coordinator.next_deadline().expect("something is due");
+            now = due.as_nanos().div_ceil(1_000_000);
+            if now > until {
+                return;
+            }
+            coordinator.on_timeout(at(now), &mut out);
+        }
+    }
+
+    #[test]
+    fn a_node_that_answers_is_not_taken_for_stuck() {
+        // Node 3 could not say what it has of the lower stretch, and by the
+        // time it is asked again three others have it. One of them, node 4,
+        // is given nothing new. Of the upper one it says at once that it
+        // lacks it, like everybody, until node 1 can read it again.
+        let view = || {
+            two_stretches(3, |node, view| {
+                if node == 4 {
+                    view.weight = 0;
+                }
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let mut copied = BTreeSet::new();
+        run(&mut coordinator, out, 200_000, |now, call, source| {
+            let node = call.to.node.0;
+            if source.is_some() || copied.contains(&(node, call.range)) {
+                copied.insert((node, call.range));
+                return Some(verified(call, 23));
+            }
+            let lower = call.range.first().get() < 30;
+            match node {
+                3 if lower => {
+                    let result = Err(RangeError::Busy);
+                    Some(Reply::Range(Box::new(RangeReply { call, result })))
+                }
+                1 | 2 | 4 if lower => Some(verified(call, 23)),
+                1 if now > 100_000 => Some(verified(call, 23)),
+                _ => Some(lacks(call)),
+            }
+        });
+        let upper = copied
+            .iter()
+            .filter(|(_, range)| range.first() >= offset(30));
+        let copied: Vec<u64> = upper.map(|(node, _)| *node).collect();
+        assert_eq!(copied, [2, 3], "nobody else makes one");
+    }
+
+    #[test]
+    fn a_node_that_ended_a_copy_is_not_stuck_in_a_part_of_it() {
+        // Two members copy the stretch while their source finds a part of it
+        // damaged, so that the stretch is cut.
+        let view = || among(23, 2, &[], |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        out.clear();
+        coordinator.on_reply(at(2), lacks(calls[1]), &mut out);
+        coordinator.on_reply(at(2), lacks(calls[2]), &mut out);
+        let copies = repairs(&out);
+        assert_eq!(copies.len(), 2, "{out:?}");
+        let damaged = |call| {
+            let gap = OffsetRange::new(offset(40), offset(40)).expect("range");
+            let result = Err(RangeError::Corrupt(gap));
+            Reply::Range(Box::new(RangeReply { call, result }))
+        };
+        out.clear();
+        coordinator.on_reply(at(3), damaged(calls[0]), &mut out);
+        let [again] = verifications(&out)[..] else {
+            panic!("expected the source to be asked again, got {out:?}");
+        };
+        out.clear();
+        coordinator.on_reply(at(3), damaged(again), &mut out);
+        assert!(
+            verifications(&out)
+                .iter()
+                .all(|call| call.range != again.range)
+        );
+        // They hear of the damage as well, and say so.
+        for copy in copies {
+            coordinator.on_reply(at(4), damaged(copy.call), &mut out);
+        }
+        let mut copied = BTreeSet::new();
+        run(&mut coordinator, out, 200_000, |now, call, source| {
+            if source.is_some() || copied.contains(&(call.to.node.0, call.range)) {
+                copied.insert((call.to.node.0, call.range));
+                return Some(verified(call, 23));
+            }
+            match call.to.node.0 {
+                1 if call.range.last() < offset(40) || now > 100_000 => Some(verified(call, 23)),
+                _ => Some(lacks(call)),
+            }
+        });
+        let copied: BTreeSet<u64> = copied.into_iter().map(|(node, _)| node).collect();
+        assert_eq!(copied, BTreeSet::from([2, 3]), "nobody else makes one");
+    }
+
+    #[test]
+    fn who_stands_in_ends_its_copy_also_when_the_other_is_heard_again() {
+        let view = || among(23, 1, &[(1, 39, 40), (2, 39, 40)], |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let (mut late, mut copy) = (None, None);
+        run(
+            &mut coordinator,
+            out,
+            60_000,
+            |_, call, source| match call.to.node.0 {
+                1 | 2 => Some(verified(call, 23)),
+                4 if source.is_none() => Some(lacks(call)),
+                4 => {
+                    copy = Some(call);
+                    None
+                }
+                _ => {
+                    late = late.or(Some(call));
+                    None
+                }
+            },
+        );
+        // The third says that it lacks the stretch, and gets no further.
+        let mut out = Vec::new();
+        coordinator.on_reply(at(61_000), lacks(late.expect("asked")), &mut out);
+        coordinator.on_timeout(at(62_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        out.clear();
+        let copy = copy.expect("it makes a copy");
+        coordinator.on_reply(at(70_000), verified(copy, 23), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(commands.last(), Some(Command::Recovered { .. })),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_node_that_was_given_more_time_is_replaced_no_later() {
+        // Node 3 uses up its time over and over, and is given more each time.
+        // What the others have is on record, so that nothing else is due.
+        let view = || among(23, 1, &[(1, 39, 40), (2, 39, 40)], |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let mut replaced = None;
+        run(&mut coordinator, out, 200_000, |now, call, _| {
+            match call.to.node.0 {
+                1 | 2 => Some(verified(call, 23)),
+                3 if now < 40_000 => {
+                    let result = Err(RangeError::OutOfTime);
+                    Some(Reply::Range(Box::new(RangeReply { call, result })))
+                }
+                3 => None,
+                _ => {
+                    replaced = replaced.or(Some(now));
+                    None
+                }
+            }
+        });
+        assert_eq!(replaced, Some(60_000));
     }
 
     // Random numbers that are the same for the same seed.
