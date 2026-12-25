@@ -16,7 +16,7 @@ use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
 use crate::partition::{Batch, Block, Flush, Partitions, data_path};
 use crate::pins::{self, Update};
-use crate::read::{self, Scan};
+use crate::read::{self, Broken, Scan};
 use autobus_core::time::MonoTime;
 
 /// Independently scheduled workers on a memory image.
@@ -36,8 +36,8 @@ pub(crate) enum Job {
 }
 
 pub(crate) enum Output {
-    Written(io::Result<Vec<Arc<Block>>>, bool, Update),
-    Rejected(StoreError),
+    Written(io::Result<Vec<Arc<Block>>>, bool, Update, Vec<Broken>),
+    Rejected(StoreError, Vec<Broken>),
     Fatal(io::Error),
     Read(Ticket, read::Outcome),
     Capacity(io::Result<bool>, Update),
@@ -53,8 +53,9 @@ pub(crate) struct Installation {
 
 impl Installation {
     // Compare before reserving space. A retry may span old payload, an
-    // earlier partial copy and holes left by an interrupted flush.
-    async fn prepare(self, d: &Device) -> Result<Flush, StoreError> {
+    // earlier partial copy and holes left by an interrupted flush. Blocks
+    // that turn out to be broken reach beyond the page, and go to `broken`.
+    async fn prepare(self, d: &Device, broken: &mut Vec<Broken>) -> Result<Flush, StoreError> {
         let page = self.request;
         let mut held = vec![false; page.records.len()];
         let mut slot = ReadSlot::default();
@@ -72,10 +73,20 @@ impl Installation {
                 // A damaged block is a hole, and so is one the disk does
                 // not give back. Only verified records can contradict the
                 // source or satisfy part of the install.
+                broken.push(Broken {
+                    block: entry,
+                    bad: None,
+                });
                 continue;
             };
             if decoded.stamp != entry.stamp {
                 return Err(StoreError::Conflict);
+            }
+            if !decoded.bad.is_empty() {
+                broken.push(Broken {
+                    block: entry,
+                    bad: Some(decoded.bad),
+                });
             }
             for (key, record) in decoded.records {
                 let off = record.position().offset();
@@ -115,10 +126,11 @@ pub(crate) struct Writer {
 impl Writer {
     pub async fn run(&mut self, job: Job) -> Output {
         let d = &self.device;
+        let mut broken = Vec::new();
         let job = match job {
-            Job::Install(install) => match install.prepare(d).await {
+            Job::Install(install) => match install.prepare(d, &mut broken).await {
                 Ok(flush) => Job::Flush(flush),
-                Err(error) => return Output::Rejected(error),
+                Err(error) => return Output::Rejected(error, broken),
             },
             other => other,
         };
@@ -128,7 +140,8 @@ impl Writer {
             Job::Journal(entries) => {
                 closing = entries.iter().any(|e| matches!(e, Entry::Clean(..)));
                 if closing && let Err(e) = self.files.close(d).await {
-                    return Output::Written(Err(e), self.full, self.files.changes(d, true).await);
+                    let update = self.files.changes(d, true).await;
+                    return Output::Written(Err(e), self.full, update, broken);
                 }
                 self.journal.append(d, entries).await.map(|()| Vec::new())
             }
@@ -171,7 +184,8 @@ impl Writer {
         {
             self.full = true;
         }
-        Output::Written(result, self.full, self.files.changes(d, closing).await)
+        let update = self.files.changes(d, closing).await;
+        Output::Written(result, self.full, update, broken)
     }
 }
 

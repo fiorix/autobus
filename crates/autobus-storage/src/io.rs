@@ -138,6 +138,33 @@ impl Device {
         self.probe_into(path, offset, AlignedBuf::new(len, self.alignment())?)
     }
 
+    // One call can bring less than it was asked for, also where the file
+    // goes on. It is over when a call brings nothing more.
+    fn read_on(&self, path: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
+        let (start, len) = (buf.start, buf.len);
+        let mut got = 0;
+        // Direct IO begins at a sector, so a part of one is read again.
+        let mut from = 0;
+        let result = loop {
+            let (back, result) = self.read_at(path, offset + from as u64, buf);
+            buf = back;
+            let through = match result {
+                Ok(n) => from + n,
+                Err(e) => break Err(e),
+            };
+            if through == len || through <= got {
+                break Ok(through.max(got));
+            }
+            got = through;
+            from = got - got % self.alignment();
+            buf.start = start + from;
+            buf.len = len - from;
+        };
+        buf.start = start;
+        buf.len = len;
+        (buf, result)
+    }
+
     fn probe_into(
         &self,
         path: &str,
@@ -145,7 +172,7 @@ impl Device {
         buf: AlignedBuf,
     ) -> io::Result<Option<AlignedBuf>> {
         let len = buf.len();
-        let (buf, result) = self.read_at(path, offset, buf);
+        let (buf, result) = self.read_on(path, offset, buf);
         match result {
             Ok(n) if n == len => Ok(Some(buf)),
             Ok(_) => {
@@ -168,7 +195,7 @@ impl Device {
 
     fn read_into(&self, path: &str, offset: u64, buf: AlignedBuf) -> io::Result<AlignedBuf> {
         let len = buf.len();
-        let (buf, n) = self.read_at(path, offset, buf);
+        let (buf, n) = self.read_on(path, offset, buf);
         if n.map_err(|e| context("read", path, e))? != len {
             return Err(Error::new(
                 ErrorKind::UnexpectedEof,
