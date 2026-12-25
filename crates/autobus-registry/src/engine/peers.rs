@@ -483,8 +483,8 @@ impl<F: Files> Engine<F> {
 
     /// The voters that lead rather than this one. One that is not up comes
     /// after all that are: most voters cannot reach it, so whatever it led
-    /// would wait. One that is shut out never leads. `None` if this node is
-    /// no voter, or shut out itself.
+    /// would wait, and one that is shut out counts as down for good. `None`
+    /// if this node is no voter, or shut out itself.
     fn voters_before(&self) -> Option<Vec<quepaxa::MemberView>> {
         if !self.replica.is_member() {
             return None;
@@ -494,18 +494,15 @@ impl<F: Files> Engine<F> {
             let mut nodes = view.nodes.values();
             !nodes.any(|node| node.up && member(node.replica) == id)
         };
-        let is_out = |id| {
-            let mut nodes = view.nodes.values();
-            nodes.any(|node| is_shut_out(node) && member(node.replica) == id)
-        };
-        if is_out(self.replica.id()) {
+        let own = |node: &&NodeView| member(node.replica) == self.replica.id();
+        if view.nodes.values().find(own).is_some_and(is_shut_out) {
             return None;
         }
         let members = self.replica.members();
         let own = members.iter().position(|m| m.id == self.replica.id());
         let own = (is_down(self.replica.id()), own);
         let ranked = members.into_iter().enumerate();
-        let before = ranked.filter(|(at, m)| (is_down(m.id), Some(*at)) < own && !is_out(m.id));
+        let before = ranked.filter(|(at, m)| (is_down(m.id), Some(*at)) < own);
         Some(before.map(|(_, member)| member).collect())
     }
 

@@ -1,18 +1,21 @@
 //! Nodes that an operator shuts out, lets in again and removes.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use autobus_core::id::Paths;
 use autobus_core::registry::{Concern, Phase};
+use autobus_core::wire::RegistryMessage;
 
 use super::cluster::cluster;
 use super::leaving::{demote, go_on};
 use super::moves::{comes_late, drain, refused, too_few, undrain};
-use super::retention::{AGE_MS, hand_over, mark, members, short_lived};
-use super::voters::{self, SECOND, ids, promote};
+use super::retention::{AGE_MS, SPACE_MS, hand_over, mark, members, release, short_lived};
+use super::voters::{self, SECOND, has_mark, ids, marked, promote};
 use super::*;
 use crate::SnapshotError;
+use crate::reports::Report;
 
 pub(super) fn block(node: u64, expect: Slot, force: bool) -> Command {
     Command::Block {
@@ -639,6 +642,75 @@ fn an_operator_reads_how_long_a_node_still_has_copies() {
     rig.remove(node, false).expect("nothing is left there");
 }
 
+/// The records of a later epoch are safe elsewhere, those of an earlier one
+/// are not.
+#[test]
+fn a_last_copy_counts_in_whichever_epoch_it_is() {
+    let (mut rig, _, nodes) = recovered();
+    let [a, b, c] = nodes[..] else {
+        panic!("three members")
+    };
+    let later = hand_over(&mut rig, 3);
+    rig.finish_all();
+    let copy = rig.repaired(later, &[(c, &[range(1, 3)])]);
+    rig.run_by_voter(copy).expect("it has them as well");
+    rig.down(a).expect("stops");
+    rig.down(b).expect("stops");
+    let Err(Rejected::Unsafe { concerns }) = rig.remove(c, true) else {
+        panic!("nobody else has the earlier ones");
+    };
+    assert_eq!(concerns[0], takes_last());
+}
+
+#[test]
+fn an_epoch_is_unfinished_until_it_is_recovered() {
+    let mut rig = Rig::new(3, 1, 5);
+    let key = rig.current();
+    let nodes = members(&rig, key);
+    let node = nodes[0];
+    let is_unfinished = |rig: &Rig| {
+        let phase = rig.epoch(key).phase;
+        let concerns = match rig.clone().block(node, false) {
+            Err(Rejected::Unsafe { concerns }) => concerns,
+            Ok(_) => Vec::new(),
+            other => panic!("{other:?}"),
+        };
+        (phase, concerns.contains(&Concern::Unfinished { shards: 1 }))
+    };
+    assert_eq!(is_unfinished(&rig), (Phase::Open, false));
+    rig.reseat(&[], 0).expect("reseat");
+    assert_eq!(is_unfinished(&rig), (Phase::Closing, true));
+    let tails: Vec<_> = nodes.iter().map(|n| (*n, tail(false, 5, 5))).collect();
+    let answers = rig.answers(key, &tails);
+    rig.run(Command::Fenced { key, answers }).expect("fenced");
+    assert_eq!(is_unfinished(&rig), (Phase::Fenced, true));
+    let command = rig.decided(key, &tails);
+    rig.run(command).expect("decided");
+    assert_eq!(is_unfinished(&rig), (Phase::Decided, true));
+    let command = rig.stop(key, 5);
+    rig.run(command).expect("stopped");
+    let whole = [range(1, 5)];
+    let receipts: Vec<(u64, &[OffsetRange])> = nodes.iter().map(|n| (*n, &whole[..])).collect();
+    let command = rig.recovered(key, &receipts);
+    rig.run(command).expect("recovered");
+    assert_eq!(is_unfinished(&rig), (Phase::Recovered, false));
+}
+
+/// The shard that takes longest says how long it takes, whichever that is.
+/// One that was just marked waits for its next mark, the other one does not.
+#[test]
+fn copies_are_gone_once_the_last_shard_has_trimmed_its_own() {
+    for marked in [0, 1] {
+        let mut rig = short_lived(3, 2, 3);
+        let key = rig.view().shards[marked].current.expect("open");
+        assert_eq!(release(&mut rig, key, 5), Ok(Applied::Released));
+        rig.tick(1).expect("ticks");
+        let held = rig.registry.state().expect("a state").holdings(NodeId(1));
+        assert_eq!((held.shards, held.unfinished), (2, 0));
+        assert_eq!(held.for_ms, Some(SPACE_MS + AGE_MS), "shard {marked}");
+    }
+}
+
 #[test]
 fn a_removed_node_is_out_for_good() {
     let (mut rig, key, nodes) = recovered();
@@ -668,6 +740,31 @@ fn a_removed_node_is_out_for_good() {
     assert!(rig.view().nodes.contains_key(&NodeId(node)));
     let known: BTreeSet<_> = rig.view().nodes.keys().copied().collect();
     assert_eq!(known.len(), 7);
+}
+
+/// A former voter told of others while it voted. Nothing of that stays, not
+/// even that it did.
+#[test]
+fn nothing_that_a_removed_node_reported_stays() {
+    let mut rig = Rig::new(1, 1, 5);
+    let gone = idle(&rig);
+    let suspect = Command::Suspect {
+        target: rig.incarnation(1),
+        seq: 1,
+        failed: Paths::HEARTBEAT,
+    };
+    rig.by(gone, suspect).expect("reported");
+    let rest: Vec<u32> = (1..=5).filter(|id| u64::from(*id) != gone).collect();
+    rig.hand_votes(&rest);
+    let reporters = |rig: &Rig| {
+        let state = rig.registry.state().expect("a state");
+        let reports = state.nodes.values().flat_map(|node| node.reports.keys());
+        reports.copied().collect::<Vec<_>>()
+    };
+    rig.block(gone, false).expect("nothing speaks against it");
+    assert_eq!(reporters(&rig), [NodeId(gone)]);
+    rig.remove(gone, false).expect("nothing speaks against it");
+    assert_eq!(reporters(&rig), []);
 }
 
 #[test]
@@ -725,6 +822,59 @@ fn a_state_that_no_block_or_removal_leaves_is_not_restored() {
     }
 }
 
+/// Each of these is wrong in one way only.
+#[test]
+fn a_node_that_is_shut_out_has_no_part_in_a_restored_state() {
+    let restore = |rig: &Rig, edit: &dyn Fn(&mut State)| {
+        let mut rig = rig.clone();
+        assert!(Registry::from_snapshot(&rig.registry.snapshot()).is_ok());
+        rig.registry.edit(edit);
+        let restored = Registry::from_snapshot(&rig.registry.snapshot());
+        matches!(restored, Err(SnapshotError::Inconsistent(_)))
+    };
+    let reports = |rig: &Rig, by: u64, failed| {
+        let boot = rig.incarnation(by).boot_slot;
+        let report = Report {
+            boot,
+            seq: 1,
+            failed,
+        };
+        move |state: &mut State| {
+            let node = state.nodes.get_mut(&NodeId(1)).expect("a node");
+            node.reports.insert(NodeId(by), report);
+        }
+    };
+    let remove = |node: u64| {
+        move |state: &mut State| {
+            let node = state.nodes.get_mut(&NodeId(node)).expect("a node");
+            node.state = NodeState::Removed;
+            node.forget();
+        }
+    };
+
+    // All five vote, and one of them is blocked.
+    let mut rig = Rig::new(3, 1, 5);
+    let out = idle(&rig);
+    rig.block(out, false).expect("it has nothing");
+    assert!(!restore(&rig, &reports(&rig, out, Paths::NONE)));
+    assert!(restore(&rig, &reports(&rig, out, Paths::PROBE)), "stands");
+    assert!(restore(&rig, &remove(out)), "a removed voter");
+
+    let mut rig = one_votes(3, 1, 5);
+    let mut others = members(&rig, rig.current()).into_iter();
+    let member = others.find(|node| *node != 1).expect("three members");
+    rig.block(member, true).expect("blocked");
+    let first = &rig.shard().epochs[0];
+    assert_eq!(first.phase, Phase::Closing);
+    assert!(restore(&rig, &remove(member)), "an epoch waits for it");
+
+    let mut rig = one_votes(3, 1, 5);
+    let gone = idle(&rig);
+    rig.block(gone, false).expect("it has nothing");
+    rig.remove(gone, false).expect("it has nothing");
+    assert!(restore(&rig, &reports(&rig, gone, Paths::NONE)), "a report");
+}
+
 /// Whoever leads is blocked. Nobody hears it, and the next one takes over
 /// without the time that a voter has to be silent for.
 #[test]
@@ -767,8 +917,10 @@ fn another_voter_leads_as_soon_as_the_leader_is_blocked() {
             network.view(from).tick_seq >= ticks + 5,
             "time stands still"
         );
-        let next = leaders(&mut network);
-        assert!(!next.contains(&leader) || next.len() > 1, "{next:?}");
+        // The one that is cut off cannot know.
+        let mut next = leaders(&mut network);
+        next.retain(|node| *node != leader);
+        assert_eq!(next.len(), 1, "{next:?}");
 
         // It comes back as the process that it was, and its vote counts.
         let expect = network.view(from).nodes[&leader].changed;
@@ -811,6 +963,54 @@ fn nobody_listens_to_a_blocked_voter() {
     network.restart(NodeId(2)).expect("opens");
     network.catch_up(NodeId(2));
     network.boot(NodeId(2), 77);
+}
+
+/// A leader whose links go on reads that it is blocked, and says so itself.
+#[test]
+fn a_blocked_leader_knows_that_it_leads_no_more() {
+    let mut network = cluster(3, 1, 2, 8);
+    network.boot_all();
+    go_on(&mut network, 3);
+    assert!(network.leads(NodeId(1)));
+    let expect = network.view(NodeId(2)).nodes[&NodeId(1)].changed;
+    let command = block(1, expect, true);
+    network.submit(NodeId(2), command).expect("blocked");
+    go_on(&mut network, 5);
+    let blocked = |network: &mut super::cluster::Cluster| {
+        network.view(NodeId(1)).nodes[&NodeId(1)].state == NodeState::Blocked
+    };
+    assert!(blocked(&mut network), "it still follows");
+    assert!(!network.leads(NodeId(1)) && network.leads(NodeId(2)));
+    // Nor does it when it hears nobody any more.
+    network.lose_if(|to, origin, _, _| to == NodeId(1) || origin.peer.node == NodeId(1));
+    go_on(&mut network, 20);
+    assert!(!network.leads(NodeId(1)) && network.leads(NodeId(2)));
+}
+
+/// What a blocked node hands in is not even put to consensus.
+#[test]
+fn nothing_is_carried_for_a_blocked_node() {
+    let mut network = cluster(3, 1, 2, 9);
+    network.boot_all();
+    let node = NodeId(4);
+    let is_carried = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&is_carried);
+    network.lose_if(move |_, _, message, bytes| {
+        if matches!(message, RegistryMessage::Consensus(_)) && has_mark(bytes) {
+            seen.store(true, Ordering::Relaxed);
+        }
+        false
+    });
+    assert_eq!(network.submit(node, marked(1)), Err(Rejected::TokenRefused));
+    assert!(is_carried.swap(false, Ordering::Relaxed));
+
+    let expect = network.view(NodeId(1)).nodes[&node].changed;
+    let command = block(node.0, expect, true);
+    network.submit(NodeId(1), command).expect("blocked");
+    network.pass(SECOND);
+    network.send(node, marked(1));
+    network.pass(20 * SECOND);
+    assert!(!is_carried.load(Ordering::Relaxed));
 }
 
 /// An epoch that only the blocked node could end waits for it, or for the

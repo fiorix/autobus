@@ -17,7 +17,7 @@ use crate::{SnapshotError, TickTimer};
 /// between two marks: the longest window and what a clock may be off, and a
 /// sixteenth of that.
 pub(super) const AGE_MS: u64 = 121_875;
-const SPACE_MS: u64 = 7_617;
+pub(super) const SPACE_MS: u64 = 7_617;
 
 /// A cluster that keeps records for as short as its windows allow.
 pub(super) fn short_lived(replication: u8, shards: u32, nodes: u64) -> Rig {
