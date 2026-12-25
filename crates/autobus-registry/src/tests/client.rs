@@ -398,7 +398,8 @@ fn a_rehearsal_tells_what_a_command_would_do_and_does_nothing() {
 fn commands_are_tried_out_one_by_one_beside_everything_else() {
     let memory = Memory::default();
     let engine = create(&memory, bootstrap(1, 1)).expect("created");
-    let (mut handle, mut worker) = connect(engine, waker()).expect("connected");
+    let wakes = Arc::new(Count(AtomicUsize::new(0)));
+    let (mut handle, mut worker) = connect(engine, wakes.clone().into()).expect("connected");
     let now = worker.deadline().unwrap_or(MonoTime::ZERO);
     let told = |handle: &mut Handle| {
         let events = std::iter::from_fn(|| handle.poll());
@@ -438,7 +439,10 @@ fn commands_are_tried_out_one_by_one_beside_everything_else() {
     // command is tried.
     let mut submitted = all;
     for (index, rehearsal) in tried.iter().enumerate() {
+        let before = wakes.0.load(Ordering::SeqCst);
         assert!(worker.turn(None, now));
+        // Nobody waits for the one that is tried to hear of the others.
+        assert_eq!(wakes.0.load(Ordering::SeqCst), before + 2);
         let is_last = index + 1 == MAX_REHEARSALS;
         assert_eq!(worker.deadline() == Some(now), !is_last, "{index}");
         let slot = Slot(2 + index as u64);
