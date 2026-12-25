@@ -1419,6 +1419,12 @@ impl Coordinator {
                         || recovery.stuck(now, holder, &[*stretch]).is_some()
                 })
         };
+        // Who says that it has a stretch may serve it to nobody, for as long
+        // as its link for that is down. Then it is worth a look elsewhere.
+        let fails = |recovery: &Recovery, stretch: &OffsetRange| {
+            let mut failing = recovery.failing.iter();
+            failing.any(|((_, of), since)| of == stretch && now >= *since + STUCK)
+        };
         // A stretch that nobody has whole can still be there in pieces:
         // each holder lacks another part of it. It is cut where their
         // damage begins and ends, and each piece has its own holders. A
@@ -1431,7 +1437,8 @@ impl Coordinator {
                     && !recovery.expired.contains_key(held)
                     && recovery.stuck(now, &held.0, &[*stretch]).is_none()
             });
-            if looking || recovery.cuts.len() >= MAX_CUTS || !nobody(recovery, stretch) {
+            let gone = nobody(recovery, stretch) || fails(recovery, stretch);
+            if looking || recovery.cuts.len() >= MAX_CUTS || !gone {
                 continue;
             }
             for ((_, of), hole) in &recovery.holes {
@@ -1464,6 +1471,7 @@ impl Coordinator {
         let nowhere = stretches.iter().copied();
         let nowhere: Vec<_> = nowhere.filter(|of| nobody(recovery, of)).collect();
         let lost = !nowhere.is_empty();
+        let search = lost || stretches.iter().any(|of| fails(recovery, of));
         // The end stands, and it can rest on a record that its source has
         // lost since, with its power or with its disk. Only the member can
         // say so, and the record has to say it: whoever may declare a
@@ -1482,7 +1490,7 @@ impl Coordinator {
         // Who is only looked through is given no copy to make: it would be
         // given up when the search is over, and that casts doubt on where it
         // was made from.
-        let (makers, searched) = self.spares(epoch, recovery, now, &whole, lost);
+        let (makers, searched) = self.spares(epoch, recovery, now, &whole, search);
         holders.extend(makers);
         holders.extend(&searched);
         recovery.room = holders.len() * stretches.len() * 4;
@@ -6814,6 +6822,46 @@ mod tests {
     }
 
     #[test]
+    fn what_no_copy_can_be_made_of_is_looked_for_elsewhere_and_in_pieces() {
+        // Node 1 has all of it, and serves none of it to anybody. Node 2 has
+        // the second record, and node 4 the first, which nobody knows of.
+        let view = || {
+            among(23, 1, &[], |node, view| {
+                if node == 4 {
+                    view.weight = 0;
+                }
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let mut has: BTreeSet<(u64, u64)> = [(1, 39), (1, 40), (2, 40), (4, 39)].into();
+        let proposed = run(&mut coordinator, out, 600_000, |_, call, source| {
+            let wanted = call.range.first().get()..=call.range.last().get();
+            let from = source.map_or(call.to.node.0, |source| source.node.0);
+            let fails = |reason| {
+                let result = Err(reason);
+                Some(Reply::Range(Box::new(RangeReply { call, result })))
+            };
+            if source.is_some() && from == 1 {
+                return fails(RangeError::Unfinished);
+            }
+            if let Some(gap) = wanted.clone().find(|at| !has.contains(&(from, *at))) {
+                let gap = OffsetRange::new(offset(gap), offset(gap)).expect("range");
+                return fails(RangeError::Unavailable(gap));
+            }
+            has.extend(wanted.map(|at| (call.to.node.0, at)));
+            Some(verified(call, 23))
+        });
+        let recovered = |command: &Command| matches!(command, Command::Recovered { .. });
+        let done = proposed.iter().find(|(_, command)| recovered(command));
+        assert!(
+            done.is_some_and(|(at, _)| *at < 200_000),
+            "{done:?} {has:?}"
+        );
+    }
+
+    #[test]
     fn a_copy_that_ends_well_after_all_is_looked_at_without_a_pause() {
         // Each copy takes a little longer than it is given. The second ends
         // while the third member is left alone for a while.
@@ -6963,6 +7011,8 @@ mod tests {
         spoil: BTreeSet<u64>,
         // Those that take long each time to read a stretch to its end.
         slow: BTreeSet<u64>,
+        // The one that says what it has and serves nobody a copy of it.
+        serves_none: Option<u64>,
         // Where each copy that was asked for comes from.
         sources: BTreeMap<u64, Incarnation>,
         // Whether something went on record that was not shown yet.
@@ -7028,6 +7078,7 @@ mod tests {
                 stuck: None,
                 spoil: BTreeSet::new(),
                 slow,
+                serves_none: None,
                 sources: BTreeMap::new(),
                 news: false,
                 on_record: Vec::new(),
@@ -7074,6 +7125,9 @@ mod tests {
             let from = source.map_or(node, |source| source.node.0);
             if self.stuck == Some(from) {
                 return None;
+            }
+            if source.is_some() && self.serves_none == Some(from) {
+                return fails(RangeError::Unfinished);
             }
             let gap = wanted.difference(&self.held[&from]).copied().next();
             if let Some(first) = gap {
@@ -7232,7 +7286,8 @@ mod tests {
 
         fn disturb(&mut self) {
             let node = 1 + self.dice.below(6);
-            match self.dice.below(7) {
+            match self.dice.below(8) {
+                7 => self.serves_none = Some(node).filter(|_| self.dice.below(3) > 0),
                 5 => self.stuck = Some(node).filter(|_| self.dice.below(3) > 0),
                 6 if !self.spoil.remove(&node) => {
                     self.spoil.insert(node);
@@ -7273,7 +7328,8 @@ mod tests {
             stores.go_on();
         }
         // Everybody is back but for one at times, and nothing breaks any
-        // more. A disk that is stuck or spoils its copies stays so.
+        // more. A disk that is stuck or spoils its copies stays so, and a
+        // node that serves none.
         let gone = stores.dice.below(12);
         for node in 1..=6 {
             if node == gone {
@@ -7289,7 +7345,8 @@ mod tests {
             .filter(|node| stores.stuck != Some(*node) && *node != gone)
             .collect();
         let has = |node: &u64, at: u64| stores.held[node].contains(&at);
-        let there = |at: u64| working.iter().any(|node| has(node, at));
+        let serves = |node: &u64| stores.serves_none != Some(*node);
+        let there = |at: u64| working.iter().any(|node| serves(node) && has(node, at));
         // A node that can be given nothing new counts if it has all of it.
         let whole = |node: &u64| has(node, 39) && has(node, 40);
         let given = |node: &u64| !stores.spoil.contains(node) && !stores.full.contains(node);
@@ -7303,10 +7360,11 @@ mod tests {
         let recovered = stores.recovered;
         assert!(
             recovered || !all,
-            "seed {seed}: {:?}, {:?} is stuck, {:?} spoil their copies, {gone} is gone",
+            "seed {seed}: {:?}, {:?} is stuck, {:?} spoil their copies, {:?} serves none, {gone} is gone",
             stores.held,
             stores.stuck,
-            stores.spoil
+            stores.spoil,
+            stores.serves_none
         );
         recovered
     }
