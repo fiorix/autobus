@@ -41,16 +41,18 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use crate::admin::{
     AdminBuildError, ClusterCancelVotersRequest, ClusterCancelVotersResponse, ConfigSetRequest,
     ConfigSetResponse, ForceEndPlanError, ForceEndReviewError, KeyListRequest, LossRangeInfo,
-    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest,
-    NodePromoteRequest, NodePromoteResponse, NodeUndrainRequest, NodeUndrainResponse,
-    OffsetRangeInfo, ParsedNodePromote, ParsedShardConfirmStop, ParsedTokenCreate,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
-    ShardForceEndResponse, ShardInfoRequest, ShardListRequest, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, build_cluster_info, build_force_end_plan,
-    build_force_end_review, build_key_list, build_node_list, build_shard_info, build_shard_list,
-    build_token_list, format_missing_gone_description, parse_canonical_u32,
-    parse_empty_json_request, parse_optional_json_request, phase_str, roles_to_strings,
+    NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest,
+    NodeDrainResponse, NodeListRequest, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    NodeRemoveResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
+    NodeUndrainResponse, OffsetRangeInfo, ParsedNodePromote, ParsedShardConfirmStop,
+    ParsedTokenCreate, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
+    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardListRequest,
+    TokenCreateRequest, TokenCreateResponse, TokenListRequest, build_cluster_info,
+    build_force_end_plan, build_force_end_review, build_key_list, build_node_list,
+    build_shard_info, build_shard_list, build_token_list, format_missing_gone_description,
+    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request, phase_str,
+    roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -78,6 +80,9 @@ const API_CONFIG_SET: &str = "$AB.API.CONFIG.SET";
 const API_NODE_LIST: &str = "$AB.API.NODE.LIST";
 const API_NODE_DRAIN: &str = "$AB.API.NODE.DRAIN";
 const API_NODE_UNDRAIN: &str = "$AB.API.NODE.UNDRAIN";
+const API_NODE_BLOCK: &str = "$AB.API.NODE.BLOCK";
+const API_NODE_UNBLOCK: &str = "$AB.API.NODE.UNBLOCK";
+const API_NODE_REMOVE: &str = "$AB.API.NODE.REMOVE";
 const API_NODE_PROMOTE: &str = "$AB.API.NODE.PROMOTE";
 const API_NODE_DEMOTE: &str = "$AB.API.NODE.DEMOTE";
 const API_CLUSTER_CANCEL_VOTERS: &str = "$AB.API.CLUSTER.CANCEL_VOTERS";
@@ -1576,6 +1581,33 @@ fn handle_publish_op<B: Backend>(
                 handle_api_node_undrain,
             );
         }
+        API_NODE_BLOCK => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<NodeBlockRequest>("node block", p),
+                handle_api_node_block,
+            );
+        }
+        API_NODE_UNBLOCK => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<NodeUnblockRequest>("node unblock", p),
+                handle_api_node_unblock,
+            );
+        }
+        API_NODE_REMOVE => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| decode_json_request::<NodeRemoveRequest>("node remove", p),
+                handle_api_node_remove,
+            );
+        }
         API_NODE_PROMOTE => {
             return dispatch_api(
                 rt,
@@ -2501,18 +2533,29 @@ async fn handle_api_config_set<B: Backend>(
     }
 }
 
+async fn resolve_node_changed_slot<B: Backend>(
+    backend: &B,
+    node: NodeId,
+    expect: Option<u64>,
+) -> Result<Slot, Vec<u8>> {
+    match expect {
+        Some(slot) => Ok(Slot(slot)),
+        None => match backend.registry().await {
+            Ok(view) => Ok(view.nodes.get(&node).map_or(Slot(0), |n| n.changed)),
+            Err(_) => Err(ErrorEnvelope::ingress_not_ready().to_json_bytes()),
+        },
+    }
+}
+
 async fn handle_api_node_drain<B: Backend>(
     caller: ClientKey,
     backend: Arc<B>,
     req: NodeDrainRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match req.expect {
-        Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.nodes.get(&node).map_or(Slot(0), |n| n.changed),
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+        Ok(slot) => slot,
+        Err(body) => return body,
     };
     let dry_run = req.dry_run;
     let cmd = Command::Drain {
@@ -2544,12 +2587,9 @@ async fn handle_api_node_undrain<B: Backend>(
     req: NodeUndrainRequest,
 ) -> Vec<u8> {
     let node = NodeId(req.node);
-    let expect = match req.expect {
-        Some(slot) => Slot(slot),
-        None => match backend.registry().await {
-            Ok(view) => view.nodes.get(&node).map_or(Slot(0), |n| n.changed),
-            Err(_) => return ErrorEnvelope::ingress_not_ready().to_json_bytes(),
-        },
+    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+        Ok(slot) => slot,
+        Err(body) => return body,
     };
     let dry_run = req.dry_run;
     let cmd = Command::Undrain {
@@ -2569,6 +2609,107 @@ async fn handle_api_node_undrain<B: Backend>(
             "unexpected registry outcome for Undrain: {other:?}"
         ))
         .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_node_block<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    req: NodeBlockRequest,
+) -> Vec<u8> {
+    let node = NodeId(req.node);
+    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+        Ok(slot) => slot,
+        Err(body) => return body,
+    };
+    let dry_run = req.dry_run;
+    let cmd = Command::Block {
+        by: caller,
+        node,
+        expect,
+        force: req.force,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::Block { changed })) => serde_json::to_vec(&NodeBlockResponse {
+            dry_run,
+            node: node.0,
+            expect: expect.0,
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("NodeBlockResponse serialization cannot fail"),
+        Ok(Ok(other)) => {
+            ErrorEnvelope::internal(format!("unexpected registry outcome for Block: {other:?}"))
+                .to_json_bytes()
+        }
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_node_unblock<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    req: NodeUnblockRequest,
+) -> Vec<u8> {
+    let node = NodeId(req.node);
+    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+        Ok(slot) => slot,
+        Err(body) => return body,
+    };
+    let dry_run = req.dry_run;
+    let cmd = Command::Unblock {
+        by: caller,
+        node,
+        expect,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::Unblock { changed })) => serde_json::to_vec(&NodeUnblockResponse {
+            dry_run,
+            node: node.0,
+            expect: expect.0,
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("NodeUnblockResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for Unblock: {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_node_remove<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    req: NodeRemoveRequest,
+) -> Vec<u8> {
+    let node = NodeId(req.node);
+    let expect = match resolve_node_changed_slot(&*backend, node, req.expect).await {
+        Ok(slot) => slot,
+        Err(body) => return body,
+    };
+    let dry_run = req.dry_run;
+    let cmd = Command::Remove {
+        by: caller,
+        node,
+        expect,
+        force: req.force,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::Remove { changed })) => serde_json::to_vec(&NodeRemoveResponse {
+            dry_run,
+            node: node.0,
+            expect: expect.0,
+            changed_slot: (!dry_run).then_some(changed.0),
+        })
+        .expect("NodeRemoveResponse serialization cannot fail"),
+        Ok(Ok(other)) => {
+            ErrorEnvelope::internal(format!("unexpected registry outcome for Remove: {other:?}"))
+                .to_json_bytes()
+        }
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }

@@ -11,7 +11,7 @@ use autobus_core::ingress::{
 };
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
-use autobus_core::registry::Rejected;
+use autobus_core::registry::{NodeState, Rejected};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::{ConcernInfo, LossRangeInfo};
@@ -103,6 +103,17 @@ pub struct ErrorBody {
     /// `force` passes over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concerns: Option<Vec<ConcernInfo>>,
+    /// Present on `node_is` errors to report the node's current state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_state: Option<String>,
+    /// Present on `still_assigned` errors to report how many shards still name
+    /// the node in open or unrecovered epochs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<u32>,
+    /// Present on `node_not_reached` errors to identify the node that counts as
+    /// up in the registry view but did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<u64>,
 }
 
 impl ErrorBody {
@@ -125,6 +136,9 @@ impl ErrorBody {
             losses: None,
             current_slot: None,
             concerns: None,
+            node_state: None,
+            shards: None,
+            node: None,
         }
     }
 }
@@ -189,19 +203,49 @@ impl ErrorEnvelope {
 
     /// Builds an envelope from a backend [`AdminError`].
     pub fn from_admin_error(err: AdminError) -> Self {
-        let (code, err_code, retryable, reason) = match err {
-            AdminError::NotReady => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, true, "not_ready"),
-            AdminError::NotAdmin => (403, ERR_CODE_PERMISSION_DENIED, false, "permission_denied"),
-            AdminError::TooLarge => (413, ERR_CODE_TOO_LARGE, false, "too_large"),
-            AdminError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME, false, "unknown_outcome"),
-        };
-        Self::from_body(ErrorBody::new(
-            code,
-            err_code,
-            err.to_string(),
-            retryable,
-            reason,
-        ))
+        match err {
+            AdminError::NotReady => Self::from_body(ErrorBody::new(
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                err.to_string(),
+                true,
+                "not_ready",
+            )),
+            AdminError::NotAdmin => Self::from_body(ErrorBody::new(
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                err.to_string(),
+                false,
+                "permission_denied",
+            )),
+            AdminError::TooLarge => Self::from_body(ErrorBody::new(
+                413,
+                ERR_CODE_TOO_LARGE,
+                err.to_string(),
+                false,
+                "too_large",
+            )),
+            AdminError::NotReached { node } => {
+                let mut error = ErrorBody::new(
+                    503,
+                    ERR_CODE_TEMPORARY_UNAVAILABLE,
+                    format!(
+                        "node {node} counts as up but did not answer; nothing was proposed; try again after a few seconds"
+                    ),
+                    true,
+                    "node_not_reached",
+                );
+                error.node = Some(node.0);
+                Self::from_body(error)
+            }
+            AdminError::UnknownOutcome => Self::from_body(ErrorBody::new(
+                504,
+                ERR_CODE_UNKNOWN_OUTCOME,
+                err.to_string(),
+                false,
+                "unknown_outcome",
+            )),
+        }
     }
 
     /// Builds an envelope from a registry [`Rejected`] outcome.
@@ -437,6 +481,49 @@ impl ErrorEnvelope {
                 let mut error =
                     ErrorBody::new(409, ERR_CODE_CONFLICT, description, false, "unsafe");
                 error.concerns = Some(infos);
+                return Self::from_body(error);
+            }
+            Rejected::NodeIs { state } => {
+                let state_name = crate::admin::node_state_str(state);
+                let description = match state {
+                    NodeState::Active => {
+                        "node is active; from active, a node can be drained or blocked"
+                    }
+                    NodeState::Draining => {
+                        "node is draining; from draining, a node can be undrained, blocked, or removed once its shards have left"
+                    }
+                    NodeState::Blocked => {
+                        "node is blocked; from blocked, a node can be unblocked or removed"
+                    }
+                    NodeState::Removed => {
+                        "node is removed; a removed node cannot change state and can return only by joining as a new node"
+                    }
+                };
+                let mut error =
+                    ErrorBody::new(409, ERR_CODE_CONFLICT, description, false, "node_is");
+                error.node_state = Some(state_name.to_owned());
+                return Self::from_body(error);
+            }
+            Rejected::StillVotes => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "still_votes",
+                "node still votes (or is part of a pending voter change); demote it first"
+                    .to_owned(),
+            ),
+            Rejected::StillAssigned { shards } => {
+                let noun = if shards == 1 { "shard" } else { "shards" };
+                let mut error = ErrorBody::new(
+                    409,
+                    ERR_CODE_CONFLICT,
+                    format!(
+                        "node is still assigned to open or unrecovered epochs on {shards} {noun}; drain or block it and wait for them to finish"
+                    ),
+                    false,
+                    "still_assigned",
+                );
+                error.shards = Some(shards);
                 return Self::from_body(error);
             }
             Rejected::StaleReport { seq } => (
@@ -930,6 +1017,17 @@ mod tests {
             Concern::NoMajority { left: 1, need: 2 },
             Concern::Replication { now: 3 },
             Concern::ShorterRetention { now_ms: 86_400_000 },
+            Concern::Unfinished { shards: 2 },
+            Concern::HidesLastCopy { shards: 1 },
+            Concern::TakesLastCopy { shards: 3 },
+            Concern::HasCopies {
+                shards: 4,
+                for_ms: Some(7_200_000),
+            },
+            Concern::HasCopies {
+                shards: 1,
+                for_ms: None,
+            },
         ];
         let unsafe_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
             concerns: all_concerns,
@@ -941,7 +1039,7 @@ mod tests {
         assert!(unsafe_env.error.current_slot.is_none());
 
         let concerns = unsafe_env.error.concerns.as_ref().expect("concerns");
-        assert_eq!(concerns.len(), 5);
+        assert_eq!(concerns.len(), 10);
 
         assert_eq!(concerns[0].kind, "too_few_stores");
         assert!(concerns[0].forceable);
@@ -975,6 +1073,45 @@ mod tests {
         assert!(concerns[4].description.contains("86400000"));
         assert!(concerns[4].description.contains("force"));
 
+        assert_eq!(concerns[5].kind, "unfinished");
+        assert!(concerns[5].forceable);
+        assert_eq!(concerns[5].shards, Some(2));
+        assert!(concerns[5].description.contains("2 shards"));
+        assert!(concerns[5].description.contains("force"));
+
+        assert_eq!(concerns[6].kind, "hides_last_copy");
+        assert!(concerns[6].forceable);
+        assert_eq!(concerns[6].shards, Some(1));
+        assert!(concerns[6].description.contains("1 shard"));
+        assert!(concerns[6].description.contains("blocked"));
+        assert!(concerns[6].description.contains("force"));
+
+        assert_eq!(concerns[7].kind, "takes_last_copy");
+        assert!(!concerns[7].forceable);
+        assert_eq!(concerns[7].shards, Some(3));
+        assert!(concerns[7].description.contains("3 shards"));
+        assert!(concerns[7].description.contains("cannot be overridden"));
+
+        assert_eq!(concerns[8].kind, "has_copies");
+        assert!(concerns[8].forceable);
+        assert_eq!(concerns[8].shards, Some(4));
+        assert_eq!(concerns[8].for_ms, Some(7_200_000));
+        assert!(concerns[8].description.contains("4 shards"));
+        assert!(concerns[8].description.contains("7200000 ms"));
+        assert!(concerns[8].description.contains("force"));
+
+        assert_eq!(concerns[9].kind, "has_copies");
+        assert!(concerns[9].forceable);
+        assert_eq!(concerns[9].shards, Some(1));
+        assert_eq!(concerns[9].for_ms, None);
+        assert!(concerns[9].description.contains("no time is known"));
+        assert!(concerns[9].description.contains("no open epoch"));
+        assert!(
+            concerns[9]
+                .description
+                .contains("go only once the shard has one again")
+        );
+
         for c in concerns {
             assert!(unsafe_env.error.description.contains(&c.description));
         }
@@ -982,5 +1119,72 @@ mod tests {
         let unsafe_json = serde_json::to_string(&unsafe_env).expect("unsafe json");
         let unsafe_rt: ErrorEnvelope = serde_json::from_str(&unsafe_json).expect("round-trip");
         assert_eq!(unsafe_rt, unsafe_env);
+
+        for (state, name, lead_hint) in [
+            (NodeState::Active, "active", "drained or blocked"),
+            (
+                NodeState::Draining,
+                "draining",
+                "undrained, blocked, or removed",
+            ),
+            (NodeState::Blocked, "blocked", "unblocked or removed"),
+            (NodeState::Removed, "removed", "joining as a new node"),
+        ] {
+            let env = ErrorEnvelope::from_rejected(Rejected::NodeIs { state });
+            assert_eq!(env.error.code, 409);
+            assert_eq!(env.error.err_code, ERR_CODE_CONFLICT);
+            assert!(!env.error.retryable);
+            assert_eq!(env.error.reason, "node_is");
+            assert_eq!(env.error.node_state.as_deref(), Some(name));
+            assert!(env.error.description.contains(name));
+            assert!(env.error.description.contains(lead_hint));
+            let json = serde_json::to_string(&env).expect("node_is json");
+            let rt: ErrorEnvelope = serde_json::from_str(&json).expect("round-trip");
+            assert_eq!(rt, env);
+        }
+
+        let votes = ErrorEnvelope::from_rejected(Rejected::StillVotes);
+        assert_eq!(votes.error.code, 409);
+        assert_eq!(votes.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!votes.error.retryable);
+        assert_eq!(votes.error.reason, "still_votes");
+        assert!(votes.error.description.contains("demote it first"));
+
+        let assigned = ErrorEnvelope::from_rejected(Rejected::StillAssigned { shards: 7 });
+        assert_eq!(assigned.error.code, 409);
+        assert_eq!(assigned.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!assigned.error.retryable);
+        assert_eq!(assigned.error.reason, "still_assigned");
+        assert_eq!(assigned.error.shards, Some(7));
+        assert!(assigned.error.description.contains("7 shards"));
+        assert!(
+            assigned
+                .error
+                .description
+                .contains("drain or block it and wait")
+        );
+        let assigned_json = serde_json::to_string(&assigned).expect("still_assigned json");
+        let assigned_rt: ErrorEnvelope = serde_json::from_str(&assigned_json).expect("round-trip");
+        assert_eq!(assigned_rt, assigned);
+
+        let not_reached = ErrorEnvelope::from_admin_error(AdminError::NotReached {
+            node: autobus_core::id::NodeId(3),
+        });
+        assert_eq!(not_reached.error.code, 503);
+        assert_eq!(not_reached.error.err_code, ERR_CODE_TEMPORARY_UNAVAILABLE);
+        assert!(not_reached.error.retryable);
+        assert_eq!(not_reached.error.reason, "node_not_reached");
+        assert_eq!(not_reached.error.node, Some(3));
+        assert!(not_reached.error.description.contains("node 3"));
+        assert!(
+            not_reached
+                .error
+                .description
+                .contains("nothing was proposed")
+        );
+        assert!(not_reached.error.description.contains("try again"));
+        let nr_json = serde_json::to_string(&not_reached).expect("node_not_reached json");
+        let nr_rt: ErrorEnvelope = serde_json::from_str(&nr_json).expect("round-trip");
+        assert_eq!(nr_rt, not_reached);
     }
 }

@@ -15,15 +15,17 @@ use autobus_nats::{
     Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
     ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
     ForceEndPlanEntry, ForceEndPlanExcluded, KeyInfo, KeyListRequest, KeyListResponse,
-    LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NodeDemoteRequest, NodeDemoteResponse,
-    NodeDrainRequest, NodeDrainResponse, NodeInfo, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, NodePromoteResponse, NodeUndrainRequest, NodeUndrainResponse,
-    OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
-    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
-    ShardForceEndRequest, ShardForceEndResponse, ShardInfoResponse, ShardListRequest,
-    ShardListResponse, ShardSummary, TokenCreateRequest, TokenInfo, TokenListRequest,
-    TokenListResponse, decode_user_public_key, encode_lower_hex, format_unheld_down_nodes_warning,
-    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
+    LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NodeBlockRequest, NodeBlockResponse,
+    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo,
+    NodeListRequest, NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    NodeRemoveResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
+    NodeUndrainResponse, OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardForceEndPlanRequest, ShardForceEndRequest, ShardForceEndResponse, ShardInfoResponse,
+    ShardListRequest, ShardListResponse, ShardSummary, TokenCreateRequest, TokenInfo,
+    TokenListRequest, TokenListResponse, decode_user_public_key, encode_lower_hex,
+    format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64, parse_lower_hex,
+    parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -184,6 +186,12 @@ enum NodeCommand {
     Drain(NodeDrainArgs),
     /// Return a draining node to active seat-taking.
     Undrain(NodeUndrainArgs),
+    /// Shut a node out of the cluster: cut its links and supersede its open epochs.
+    Block(NodeBlockArgs),
+    /// Let a blocked node back into the cluster as active.
+    Unblock(NodeUnblockArgs),
+    /// Permanently remove a node from the cluster.
+    Remove(NodeRemoveArgs),
     /// Promote one or more nodes into the consensus voter set.
     Promote(NodePromoteArgs),
     /// Remove a node from the consensus voter set.
@@ -216,6 +224,46 @@ pub struct NodeUndrainArgs {
     /// Rehearse the undrain against the registry without proposing anything.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Arguments for `autobus node block`.
+#[derive(Args, Debug)]
+pub struct NodeBlockArgs {
+    /// Numeric node ID to block.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// Rehearse the block against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Pass over forceable safety concerns.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `autobus node unblock`.
+#[derive(Args, Debug)]
+pub struct NodeUnblockArgs {
+    /// Numeric node ID to unblock.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+}
+
+/// Arguments for `autobus node remove`.
+#[derive(Args, Debug)]
+pub struct NodeRemoveArgs {
+    /// Numeric node ID to remove permanently.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// Rehearse the removal against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Pass over forceable safety concerns.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Arguments for `autobus node promote`.
@@ -529,6 +577,20 @@ struct NodeDrainJsonOutput {
     shards_to_give_up: Option<u32>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Serialize)]
+struct NodeBlockJsonOutput {
+    #[serde(flatten)]
+    response: NodeBlockResponse,
+    #[serde(skip_serializing_if = "is_false")]
+    voter: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
 /// Runs `autobus info` and returns the process exit code.
 pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
     let (mut client, op_timeout) = match connect_admin_client(global, "info").await {
@@ -742,6 +804,7 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
     };
 
     // Read pending voter change slot once and pin it as `requested` across all retries.
+    // If no voter change is pending, report that directly without asking the registry.
     let info =
         match fetch_cluster_info(&mut client, global, "cluster cancel-voters", op_timeout).await {
             Ok(info) => info,
@@ -750,8 +813,13 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
                 return code;
             }
         };
+    let Some(change) = info.voter_change else {
+        eprintln!("autobus cluster cancel-voters: no voter change is pending");
+        client.close().await;
+        return EXIT_ERR;
+    };
     let req = ClusterCancelVotersRequest {
-        requested: Some(info.voter_change.map_or(0, |c| c.requested_slot)),
+        requested: Some(change.requested_slot),
         dry_run: args.dry_run,
     };
 
@@ -788,6 +856,9 @@ pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
         NodeCommand::List(list) => run_node_list(global, list).await,
         NodeCommand::Drain(drain) => run_node_drain(global, drain).await,
         NodeCommand::Undrain(undrain) => run_node_undrain(global, undrain).await,
+        NodeCommand::Block(block) => run_node_block(global, block).await,
+        NodeCommand::Unblock(unblock) => run_node_unblock(global, unblock).await,
+        NodeCommand::Remove(remove) => run_node_remove(global, remove).await,
         NodeCommand::Promote(promote) => run_node_promote(global, promote).await,
         NodeCommand::Demote(demote) => run_node_demote(global, demote).await,
     }
@@ -912,6 +983,189 @@ async fn run_node_undrain(global: &GlobalOpts, args: NodeUndrainArgs) -> u8 {
             write_json_line(out, &resp)
         } else {
             write_node_undrain_text(out, &resp)
+        }
+    })
+}
+
+async fn run_node_block(global: &GlobalOpts, args: NodeBlockArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node block").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot (and voter status) once from NODE.LIST and pin
+    // `expect` across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node block", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let target = nodes.iter().find(|n| n.node_id == args.node);
+    let expect = target.map_or(0, |n| n.changed_slot);
+    let is_voter = target.is_some_and(|n| n.voter);
+    let req = NodeBlockRequest {
+        node: args.node,
+        expect: Some(expect),
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node block",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.block_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    let note = is_voter.then(|| {
+        if resp.dry_run {
+            format!(
+                "node {} is a voter and still counts among the voters while blocked; demote it next with: autobus node demote {}",
+                resp.node, resp.node
+            )
+        } else {
+            format!(
+                "node {} is still a voter and counts toward quorum while blocked; demote it next with: autobus node demote {}",
+                resp.node, resp.node
+            )
+        }
+    });
+
+    write_stdout("node block", |out| {
+        if global.json {
+            write_json_line(
+                out,
+                &NodeBlockJsonOutput {
+                    response: resp,
+                    voter: is_voter,
+                    note,
+                },
+            )
+        } else {
+            write_node_block_text(out, &resp, note.as_deref())
+        }
+    })
+}
+
+async fn run_node_unblock(global: &GlobalOpts, args: NodeUnblockArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node unblock").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot once from NODE.LIST and pin it across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node unblock", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = nodes
+        .iter()
+        .find(|n| n.node_id == args.node)
+        .map_or(0, |n| n.changed_slot);
+    let req = NodeUnblockRequest {
+        node: args.node,
+        expect: Some(expect),
+        dry_run: false,
+    };
+
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node unblock",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.unblock_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("node unblock", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_node_unblock_text(out, &resp)
+        }
+    })
+}
+
+async fn run_node_remove(global: &GlobalOpts, args: NodeRemoveArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node remove").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot once from NODE.LIST and pin it across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node remove", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = nodes
+        .iter()
+        .find(|n| n.node_id == args.node)
+        .map_or(0, |n| n.changed_slot);
+    let req = NodeRemoveRequest {
+        node: args.node,
+        expect: Some(expect),
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+
+    let resp = match retry_admin_raw(
+        &mut client,
+        global,
+        "node remove",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.remove_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(ClientError::Server(env)) if env.error.reason == "not_ready" => {
+            eprintln!(
+                "autobus node remove: node is not ready (cannot reach the registry, or voters may not yet hold all slots from before a recent voter change); nothing was proposed; try again"
+            );
+            client.close().await;
+            return EXIT_RETRYABLE;
+        }
+        Err(err) => {
+            client.close().await;
+            return report_client_error("node remove", err);
+        }
+    };
+    client.close().await;
+
+    write_stdout("node remove", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_node_remove_text(out, &resp)
         }
     })
 }
@@ -3683,6 +3937,76 @@ fn write_node_undrain_text(out: &mut impl Write, resp: &NodeUndrainResponse) -> 
     }
 }
 
+fn write_node_block_text(
+    out: &mut impl Write,
+    resp: &NodeBlockResponse,
+    voter_note: Option<&str>,
+) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} would be blocked (expect_slot={})",
+            resp.node, resp.expect
+        )?;
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "node {} blocked (changed_slot={slot}, expect_slot={})",
+            resp.node, resp.expect
+        )?;
+    } else {
+        writeln!(
+            out,
+            "node {} blocked (expect_slot={})",
+            resp.node, resp.expect
+        )?;
+    }
+    if let Some(note) = voter_note {
+        writeln!(out, "note: {note}")?;
+    }
+    Ok(())
+}
+
+fn write_node_unblock_text(out: &mut impl Write, resp: &NodeUnblockResponse) -> io::Result<()> {
+    if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "node {} active (changed_slot={slot}, expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "node {} active (expect_slot={})",
+            resp.node, resp.expect
+        )
+    }
+}
+
+fn write_node_remove_text(out: &mut impl Write, resp: &NodeRemoveResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} would be removed permanently (expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "node {} removed permanently (changed_slot={slot}, expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "node {} removed permanently (expect_slot={})",
+            resp.node, resp.expect
+        )
+    }
+}
+
 fn write_node_promote_text(out: &mut impl Write, resp: &NodePromoteResponse) -> io::Result<()> {
     if resp.dry_run {
         writeln!(out, "dry run: nothing was changed")?;
@@ -4310,18 +4634,46 @@ fn write_unsafe_refusal(
     writeln!(out, "autobus {cmd}: refused as unsafe:")?;
     let mut forceable_count = 0usize;
     let mut blocking_count = 0usize;
+    let has_takes_last_copy = concerns.iter().any(|c| c.kind == "takes_last_copy");
     for concern in concerns {
-        let base = concern
-            .description
-            .trim_end_matches("; retry with force to override")
-            .trim_end_matches("; cannot be overridden with force");
+        let formatted = if concern.kind == "has_copies"
+            && let Some(shards) = concern.shards
+        {
+            let noun = if shards == 1 { "shard" } else { "shards" };
+            let scope = if has_takes_last_copy {
+                "including shards where it holds the last copy"
+            } else {
+                "other nodes have them too"
+            };
+            match concern.for_ms {
+                Some(ms) => format!(
+                    "this node still holds retained copies on {shards} {noun} ({scope}; the last of them is trimmed in about {})",
+                    format_duration_ms(ms)
+                ),
+                None => format!(
+                    "this node still holds retained copies on {shards} {noun} ({scope}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again)"
+                ),
+            }
+        } else {
+            concern
+                .description
+                .trim_end_matches("; retry with force to override")
+                .trim_end_matches("; cannot be overridden with force")
+                .to_owned()
+        };
         if concern.forceable {
             forceable_count += 1;
-            writeln!(out, "  - {base} (--force passes over this)")?;
+            writeln!(out, "  - {formatted} (--force passes over this)")?;
         } else {
             blocking_count += 1;
-            writeln!(out, "  - {base} (cannot be overridden)")?;
+            writeln!(out, "  - {formatted} (cannot be overridden)")?;
         }
+    }
+    if has_takes_last_copy {
+        writeln!(
+            out,
+            "declare lost records with `autobus shard force-end` first, or wait until they expire"
+        )?;
     }
     if forceable_count > 0 && blocking_count == 0 {
         let noun = if forceable_count == 1 {
@@ -4364,6 +4716,12 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
                         "autobus {cmd}: state was changed by someone else in the meantime; inspect the current state and try again"
                     ),
                 }
+                return EXIT_ERR;
+            }
+            if cmd == "node block" && env.error.reason == "change_pending" {
+                eprintln!(
+                    "autobus node block: a voter reconfiguration is already pending; wait for it to finish or run `autobus cluster cancel-voters` first"
+                );
                 return EXIT_ERR;
             }
             eprintln!("autobus {cmd}: {}", env.error.description);
@@ -5765,6 +6123,174 @@ mod tests {
         assert!(
             nl_text.contains("3\t3\tdraining\tyes\tyes") && nl_text.contains("\tyes\t5\n"),
             "text={nl_text}"
+        );
+    }
+
+    #[test]
+    fn block_unblock_remove_text_and_copy_refusal_formatters() {
+        use autobus_core::registry::Concern;
+
+        // HasCopies alone with known duration: human-readable duration + --force hint.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node remove",
+            &[ConcernInfo::from(Concern::HasCopies {
+                shards: 2,
+                for_ms: Some(7_200_000),
+            })],
+        )
+        .expect("render");
+        let hc_timed = String::from_utf8(buf).expect("utf8");
+        assert!(hc_timed.contains("2 shards"), "text={hc_timed}");
+        assert!(hc_timed.contains("trimmed in about 2h"), "text={hc_timed}");
+        assert!(
+            hc_timed.contains("(--force passes over this)"),
+            "text={hc_timed}"
+        );
+        assert!(
+            hc_timed.contains("re-run with --force to pass over this concern"),
+            "text={hc_timed}"
+        );
+        assert!(!hc_timed.contains("shard force-end"), "text={hc_timed}");
+
+        // HasCopies alone with None duration: explains open-epoch requirement.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node remove",
+            &[ConcernInfo::from(Concern::HasCopies {
+                shards: 1,
+                for_ms: None,
+            })],
+        )
+        .expect("render");
+        let hc_none = String::from_utf8(buf).expect("utf8");
+        assert!(hc_none.contains("1 shard"), "text={hc_none}");
+        assert!(hc_none.contains("no open epoch"), "text={hc_none}");
+        assert!(
+            hc_none.contains("once the shard has one again"),
+            "text={hc_none}"
+        );
+        assert!(hc_none.contains("re-run with --force"), "text={hc_none}");
+
+        // TakesLastCopy + HasCopies together: clarifies overlap, suggests `shard force-end`,
+        // and does NOT suggest re-running with `--force`.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node remove",
+            &[
+                ConcernInfo::from(Concern::TakesLastCopy { shards: 1 }),
+                ConcernInfo::from(Concern::HasCopies {
+                    shards: 3,
+                    for_ms: Some(122_000),
+                }),
+            ],
+        )
+        .expect("render");
+        let both = String::from_utf8(buf).expect("utf8");
+        assert!(both.contains("(cannot be overridden)"), "text={both}");
+        assert!(both.contains("(--force passes over this)"), "text={both}");
+        assert!(
+            both.contains("including shards where it holds the last copy"),
+            "text={both}"
+        );
+        assert!(both.contains("trimmed in about 2m2s"), "text={both}");
+        assert!(both.contains("autobus shard force-end"), "text={both}");
+        assert!(!both.contains("re-run with --force"), "text={both}");
+        assert!(
+            both.contains("cannot proceed while non-overridable concerns remain"),
+            "text={both}"
+        );
+
+        // Block, unblock, and remove text formatters (including voter note on block).
+        let mut buf = Vec::new();
+        write_node_block_text(
+            &mut buf,
+            &NodeBlockResponse {
+                dry_run: true,
+                node: 2,
+                expect: 12,
+                changed_slot: None,
+            },
+            Some("node 2 is a voter; demote it next"),
+        )
+        .expect("render");
+        let b_dry = String::from_utf8(buf).expect("utf8");
+        assert_eq!(b_dry.lines().next(), Some("dry run: nothing was changed"));
+        assert!(b_dry.contains("node 2 would be blocked"), "text={b_dry}");
+        assert!(b_dry.contains("note: node 2 is a voter"), "text={b_dry}");
+
+        let mut buf = Vec::new();
+        write_node_block_text(
+            &mut buf,
+            &NodeBlockResponse {
+                dry_run: false,
+                node: 4,
+                expect: 14,
+                changed_slot: Some(55),
+            },
+            None,
+        )
+        .expect("render");
+        let b_real = String::from_utf8(buf).expect("utf8");
+        assert!(
+            b_real.contains("node 4 blocked (changed_slot=55, expect_slot=14)"),
+            "text={b_real}"
+        );
+        assert!(!b_real.contains("note:"), "text={b_real}");
+
+        let mut buf = Vec::new();
+        write_node_unblock_text(
+            &mut buf,
+            &NodeUnblockResponse {
+                dry_run: false,
+                node: 4,
+                expect: 55,
+                changed_slot: Some(56),
+            },
+        )
+        .expect("render");
+        let u_real = String::from_utf8(buf).expect("utf8");
+        assert!(
+            u_real.contains("node 4 active (changed_slot=56, expect_slot=55)"),
+            "text={u_real}"
+        );
+
+        let mut buf = Vec::new();
+        write_node_remove_text(
+            &mut buf,
+            &NodeRemoveResponse {
+                dry_run: true,
+                node: 4,
+                expect: 56,
+                changed_slot: None,
+            },
+        )
+        .expect("render");
+        let r_dry = String::from_utf8(buf).expect("utf8");
+        assert_eq!(r_dry.lines().next(), Some("dry run: nothing was changed"));
+        assert!(
+            r_dry.contains("node 4 would be removed permanently"),
+            "text={r_dry}"
+        );
+
+        let mut buf = Vec::new();
+        write_node_remove_text(
+            &mut buf,
+            &NodeRemoveResponse {
+                dry_run: false,
+                node: 4,
+                expect: 56,
+                changed_slot: Some(60),
+            },
+        )
+        .expect("render");
+        let r_real = String::from_utf8(buf).expect("utf8");
+        assert!(
+            r_real.contains("node 4 removed permanently (changed_slot=60, expect_slot=56)"),
+            "text={r_real}"
         );
     }
 }

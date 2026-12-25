@@ -240,7 +240,8 @@ impl From<&Settings> for ClusterSettingsInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConcernInfo {
     /// Machine-readable concern kind (`"too_few_stores"`, `"no_sequencer"`,
-    /// `"no_majority"`, `"replication"`, `"shorter_retention"`).
+    /// `"no_majority"`, `"replication"`, `"shorter_retention"`, `"unfinished"`,
+    /// `"hides_last_copy"`, `"takes_last_copy"`, `"has_copies"`).
     pub kind: String,
     /// Whether retrying the command with `force: true` passes over this
     /// concern.
@@ -260,6 +261,15 @@ pub struct ConcernInfo {
     /// Current retention window in milliseconds (`"shorter_retention"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_ms: Option<u64>,
+    /// Affected shard count (`"unfinished"`, `"hides_last_copy"`,
+    /// `"takes_last_copy"`, `"has_copies"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<u32>,
+    /// Estimated milliseconds until the last retained copy is trimmed
+    /// (`"has_copies"`), omitted when unknown because a shard has no open
+    /// epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_ms: Option<u64>,
 }
 
 impl From<Concern> for ConcernInfo {
@@ -277,6 +287,8 @@ impl From<Concern> for ConcernInfo {
                 need: Some(need),
                 now: None,
                 now_ms: None,
+                shards: None,
+                for_ms: None,
             },
             Concern::NoSequencer => Self {
                 kind: "no_sequencer".to_owned(),
@@ -286,6 +298,8 @@ impl From<Concern> for ConcernInfo {
                 need: None,
                 now: None,
                 now_ms: None,
+                shards: None,
+                for_ms: None,
             },
             Concern::NoMajority { left, need } => Self {
                 kind: "no_majority".to_owned(),
@@ -298,6 +312,8 @@ impl From<Concern> for ConcernInfo {
                 need: Some(need),
                 now: None,
                 now_ms: None,
+                shards: None,
+                for_ms: None,
             },
             Concern::Replication { now } => Self {
                 kind: "replication".to_owned(),
@@ -309,6 +325,8 @@ impl From<Concern> for ConcernInfo {
                 need: None,
                 now: Some(now),
                 now_ms: None,
+                shards: None,
+                for_ms: None,
             },
             Concern::ShorterRetention { now_ms } => Self {
                 kind: "shorter_retention".to_owned(),
@@ -320,7 +338,73 @@ impl From<Concern> for ConcernInfo {
                 need: None,
                 now: None,
                 now_ms: Some(now_ms),
+                shards: None,
+                for_ms: None,
             },
+            Concern::Unfinished { shards } => Self {
+                kind: "unfinished".to_owned(),
+                forceable,
+                description: format!(
+                    "{shards} {} an unfinished recovery that would have to continue without this node and may find less; retry with force to override",
+                    if shards == 1 { "shard has" } else { "shards have" }
+                ),
+                left: None,
+                need: None,
+                now: None,
+                now_ms: None,
+                shards: Some(shards),
+                for_ms: None,
+            },
+            Concern::HidesLastCopy { shards } => Self {
+                kind: "hides_last_copy".to_owned(),
+                forceable,
+                description: format!(
+                    "this node holds the only copy of retained records on {shards} {}, so nobody can read them while it is blocked; retry with force to override",
+                    if shards == 1 { "shard" } else { "shards" }
+                ),
+                left: None,
+                need: None,
+                now: None,
+                now_ms: None,
+                shards: Some(shards),
+                for_ms: None,
+            },
+            Concern::TakesLastCopy { shards } => Self {
+                kind: "takes_last_copy".to_owned(),
+                forceable,
+                description: format!(
+                    "this node holds the only copy of retained records on {shards} {} that nobody declared lost, so removing it would lose them permanently and leave readers waiting; cannot be overridden with force",
+                    if shards == 1 { "shard" } else { "shards" }
+                ),
+                left: None,
+                need: None,
+                now: None,
+                now_ms: None,
+                shards: Some(shards),
+                for_ms: None,
+            },
+            Concern::HasCopies { shards, for_ms } => {
+                let noun = if shards == 1 { "shard" } else { "shards" };
+                let description = match for_ms {
+                    Some(ms) => format!(
+                        "this node still holds retained copies on {shards} {noun} (others have them too, and the last of them is trimmed in about {ms} ms); retry with force to override"
+                    ),
+                    None => format!(
+                        "this node still holds retained copies on {shards} {noun} (others have them too); no time is known because at least one shard has no open epoch, so such records go only once the shard has one again; retry with force to override"
+                    ),
+                };
+                Self {
+                    kind: "has_copies".to_owned(),
+                    forceable,
+                    description,
+                    left: None,
+                    need: None,
+                    now: None,
+                    now_ms: None,
+                    shards: Some(shards),
+                    for_ms,
+                }
+            }
         }
     }
 }
@@ -667,6 +751,108 @@ pub struct NodeUndrainResponse {
     /// The `expect` slot used for the command (`NodeView::changed`).
     pub expect: u64,
     /// Resulting node-change slot (`Applied::Undrain::changed`), omitted on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.NODE.BLOCK`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeBlockRequest {
+    /// Permanent node ID to block.
+    pub node: u64,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether to pass over forceable safety concerns.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.NODE.BLOCK`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeBlockResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Resulting node-change slot (`Applied::Block::changed`), omitted on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.NODE.UNBLOCK`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeUnblockRequest {
+    /// Permanent node ID to let back in.
+    pub node: u64,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.NODE.UNBLOCK`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeUnblockResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Resulting node-change slot (`Applied::Unblock::changed`), omitted on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.NODE.REMOVE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRemoveRequest {
+    /// Permanent node ID to remove permanently.
+    pub node: u64,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether to pass over forceable safety concerns.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.NODE.REMOVE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeRemoveResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Resulting node-change slot (`Applied::Remove::changed`), omitted on `dry_run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_slot: Option<u64>,
 }
