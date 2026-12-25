@@ -52,6 +52,7 @@ mod memory;
 mod partition;
 mod pins;
 mod read;
+mod recent;
 mod trim;
 mod worker;
 

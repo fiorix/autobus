@@ -2608,6 +2608,7 @@ mod crashes;
 mod damage;
 mod floors;
 mod install;
+mod pages;
 mod pins;
 mod removal;
 mod schedules;

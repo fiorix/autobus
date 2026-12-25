@@ -15,6 +15,7 @@ use crate::pins::{self, File, Files, Update, Window};
 use crate::trim::{Held, above};
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::{OffsetRange, union, without};
+use autobus_core::record::Record;
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{CopyRange, Startup, Survivor};
 use autobus_core::time::MonoTime;
@@ -60,10 +61,13 @@ impl Block {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Batch {
     pub records: Vec<Keyed>,
     pub bytes: usize,
+    // Where the records of each epoch are, in their order. Every read looks
+    // here, and there can be a great many records.
+    places: BTreeMap<EpochKey, Vec<u32>>,
 }
 
 impl Batch {
@@ -74,7 +78,61 @@ impl Batch {
         records
             .try_reserve_exact(budget / block::OVERHEAD)
             .map_err(io::Error::other)?;
-        Ok(Self { records, bytes: 0 })
+        Ok(Self {
+            records,
+            ..Self::default()
+        })
+    }
+
+    /// Records that are only written, and that nobody looks for in here.
+    pub fn of_copy(records: Vec<Keyed>) -> Self {
+        Self {
+            records,
+            ..Self::default()
+        }
+    }
+
+    /// Takes further records of an epoch, in their order.
+    pub fn extend(&mut self, key: EpochKey, records: impl IntoIterator<Item = Record>) {
+        let places = self.places.entry(key).or_default();
+        for record in records {
+            places.push(self.records.len() as u32);
+            self.bytes += block::charge(&record);
+            self.records.push((key, record));
+        }
+    }
+
+    /// The epochs of which something is in here.
+    pub fn keys(&self) -> impl Iterator<Item = EpochKey> {
+        self.places.keys().copied()
+    }
+
+    pub fn has(&self, key: EpochKey) -> bool {
+        self.places.contains_key(&key)
+    }
+
+    /// What is here of an epoch, from `first` on.
+    pub fn of(&self, key: EpochKey, first: Offset) -> impl Iterator<Item = &Record> {
+        let record = |at: &u32| &self.records[*at as usize].1;
+        let places = self.places.get(&key).map_or(&[][..], Vec::as_slice);
+        let from = places.partition_point(|at| record(at).position().offset() < first);
+        places[from..].iter().map(record)
+    }
+
+    pub fn retain(&mut self, keeps: impl Fn(EpochKey) -> bool) {
+        let records = std::mem::take(&mut self.records);
+        self.clear();
+        for (key, record) in records {
+            if keeps(key) {
+                self.extend(key, [record]);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.places.clear();
+        self.bytes = 0;
     }
 }
 

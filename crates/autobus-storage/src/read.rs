@@ -23,8 +23,13 @@ pub(crate) struct Scan {
     pub range: OffsetRange,
     /// Which block has which part of the range, in order.
     pub blocks: Vec<Part>,
+    /// Whether there are blocks behind these. A page that gets that far
+    /// goes on with a further scan.
+    pub more: bool,
     pub hot: Hot,
     pub purpose: Purpose,
+    /// What the scans before this one have of the page.
+    pub begun: Option<Collector>,
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -34,6 +39,8 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub(crate) struct Outcome {
     pub result: Result<Option<ReadPage>>,
     pub broken: Vec<Broken>,
+    /// A page that is not through, which takes the place of the result.
+    pub rest: Option<Box<(ReadOp, Collector)>>,
 }
 
 /// A block that does not give everything back. That concerns whoever relies
@@ -69,6 +76,7 @@ impl From<StoreError> for Outcome {
         Self {
             result: Err(error),
             broken: Vec::new(),
+            rest: None,
         }
     }
 }
@@ -163,8 +171,8 @@ impl Hot {
     }
 }
 
-struct Collector {
-    next: u64,
+pub(crate) struct Collector {
+    pub next: u64,
     used: u64,
     page: Option<ReadPage>,
     // The offsets in a row that are not here, once the first of them was
@@ -221,6 +229,7 @@ impl Collector {
         Outcome {
             result,
             broken: self.broken,
+            rest: None,
         }
     }
 
@@ -304,14 +313,30 @@ impl Scan {
     /// more call. It never reads more for that than it does of a stretch
     /// that is intact, and stops at the first record that is good. The
     /// others name what the block or the gap has that stopped them.
-    pub async fn run_on(self, d: &Device, slot: &mut ReadSlot) -> Outcome {
-        let mut out = Collector::new(&self);
+    pub async fn run_on(mut self, d: &Device, slot: &mut ReadSlot) -> Outcome {
+        let begun = self.begun.take();
+        let mut out = begun.unwrap_or_else(|| Collector::new(&self));
         let first = self.range.first();
-        let result = self.walk(d, slot, &mut out).await;
+        let result = match self.walk(d, slot, &mut out).await {
+            Ok(true) if self.more => {
+                let Purpose::Page(op) = self.purpose else {
+                    unreachable!("only a page is made in several scans");
+                };
+                return Outcome {
+                    result: Ok(None),
+                    broken: std::mem::take(&mut out.broken),
+                    rest: Some(Box::new((op, out))),
+                };
+            }
+            Ok(true) => self.recall(&mut out),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
         out.end(first, result)
     }
 
-    async fn walk(self, d: &Device, slot: &mut ReadSlot, out: &mut Collector) -> Result<()> {
+    // Goes through the blocks. Returns whether it got past the last one.
+    async fn walk(&self, d: &Device, slot: &mut ReadSlot, out: &mut Collector) -> Result<bool> {
         let mut loaded = None;
         let mut partition = None;
         let reads_on = matches!(self.purpose, Purpose::Verify);
@@ -322,7 +347,7 @@ impl Scan {
             if range.first().get() > out.next {
                 out.lack_through(range.first().get() - 1);
                 if !reads_on {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             let addr = entry.addr;
@@ -362,7 +387,7 @@ impl Scan {
                     let through = range.last();
                     out.page.as_mut().expect("page collector").scanned_through = through;
                     if through == self.range.last() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     out.next = through.get() + 1;
                     continue;
@@ -382,7 +407,7 @@ impl Scan {
                     // A check that got here has proven nothing.
                     let paged = out.page.is_some() && out.next > self.range.first().get();
                     if paged || out.lacking.is_some() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     return Err(StoreError::Io);
                 }
@@ -400,7 +425,7 @@ impl Scan {
                     });
                     out.damage(*range);
                     if !reads_on {
-                        return Ok(());
+                        return Ok(false);
                     }
                     continue;
                 }
@@ -424,17 +449,22 @@ impl Scan {
             while out.next <= last {
                 let at = Offset::new(out.next).expect("within the block");
                 if let Some(r) = records.next_if(|r| r.position().offset() == at) {
-                    if out.lacking.is_some() || out.push(&self, r)? {
-                        return Ok(());
+                    if out.lacking.is_some() || out.push(self, r)? {
+                        return Ok(false);
                     }
                 } else {
                     out.damage(OffsetRange::new(at, at).expect("record offset"));
                 }
             }
             if out.lacking.is_some() && !reads_on {
-                return Ok(());
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    // Goes on with what is in memory.
+    fn recall(self, out: &mut Collector) -> Result<()> {
         let last = self.range.last();
         if self.hot.first.map(Offset::get) != Some(out.next) {
             let hot = self.hot.first.map_or(u64::MAX, |first| first.get() - 1);
