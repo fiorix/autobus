@@ -102,10 +102,10 @@ fn booted(registry: &mut LocalRegistry, nonce: u8) -> Incarnation {
 }
 
 /// A directory that goes away with the test.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("autobus-registry-{name}-{}", std::process::id()));
         std::fs::create_dir(&path).expect("a fresh directory");

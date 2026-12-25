@@ -8,6 +8,7 @@ mod cluster;
 mod commands;
 mod digests;
 mod durable;
+mod files;
 mod health;
 mod liveness;
 mod log;
