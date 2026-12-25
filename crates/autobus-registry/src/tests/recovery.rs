@@ -133,6 +133,21 @@ fn a_seal_recorded_earlier_does_not_stand_in_for_a_clean_answer() {
     );
 }
 
+#[test]
+fn a_clean_handoff_goes_by_the_report_that_is_on_record() {
+    // One that is running has said that it lost something. A boot gives
+    // one report, so another in its name is none.
+    let mut s = closing(0);
+    let [a, ..] = s.members;
+    let key = s.key;
+    let answers = s.answers(key, &[(a, tail(false, 3, 0))]);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    let tails = s.members.map(|node| (node, tail(true, 5, 0)));
+    let seal = s.seal_clean(key, &tails);
+    let missing = vec![NodeId(a)];
+    assert_eq!(s.run(seal), Err(Rejected::IncompleteEvidence { missing }));
+}
+
 /// Every member has answered clean, and then `spoil` happens to one of
 /// them and says why its word no longer counts for a clean handoff.
 fn no_clean_handoff_after(spoil: impl Fn(&mut Shard, u64) -> Rejected) {
@@ -653,13 +668,27 @@ fn tail_reports_must_agree_with_themselves_and_their_past() {
         assert_eq!(report(&mut s, tail), contradiction, "edit {index}");
     }
 
-    report(&mut s, tail(true, 10, 0)).expect("clean");
-    report(&mut s, tail(true, 10, 0)).expect("a repeat");
+    let clean = s.answers(key, &[(a, tail(true, 10, 0))]);
+    let repeat = Command::Fenced {
+        key,
+        answers: clean,
+    };
+    s.run(repeat.clone()).expect("clean");
+    s.run(repeat.clone()).expect("a repeat");
+    // The next boot can have less, and nothing that joined a clean tail.
+    s.boot(a);
     assert_eq!(report(&mut s, tail(true, 11, 0)), contradiction);
+    assert_eq!(report(&mut s, tail(true, 9, 0)), contradiction);
     assert_eq!(report(&mut s, tail(false, 11, 0)), contradiction);
     // Damage found later withdraws the clean claim for good.
     report(&mut s, tail(false, 7, 0)).expect("damaged");
+    s.boot(a);
     assert_eq!(report(&mut s, tail(true, 10, 0)), contradiction);
+    assert_eq!(report(&mut s, tail(true, 7, 0)), contradiction);
+    // That it was clean before stays true, and changes nothing.
+    let by = reported(&s, a).1;
+    s.run(repeat).expect("true when it was said");
+    assert_eq!(reported(&s, a), (tail(false, 7, 0), by));
     // The sync itself stays history.
     assert_eq!(s.epoch(key).durable[0], offset(10));
 }
@@ -1488,7 +1517,8 @@ fn a_delayed_forced_end_never_declares_more_than_was_reviewed() {
     assert_eq!(s.run(delayed.clone()), now(30));
     assert_eq!(s.epoch(key).phase, Phase::Fenced);
 
-    // The answers of the command itself count too.
+    // The answers of the command itself count too, here of one more boot.
+    s.boot(a);
     let mut answered = force(&s, None, &[b, c], 1);
     let answer = s.answer(key, a, Some(tail(false, 20, 0)));
     set(&mut answered, |f| f.answers.push(answer));
@@ -1526,7 +1556,7 @@ fn a_delayed_forced_end_never_declares_more_than_was_reviewed() {
 }
 
 #[test]
-fn known_damage_survives_a_delayed_copy_of_an_earlier_report() {
+fn a_delayed_copy_of_an_earlier_report_brings_nothing_back() {
     let mut rig = Rig::new(1, 1, 1);
     let key = rig.current();
     rig.reseat(&[], 100).expect("reseat");
@@ -1546,11 +1576,10 @@ fn known_damage_survives_a_delayed_copy_of_an_earlier_report() {
         let tail = member.tail.clone().expect("reported");
         (tail.tail, tail.beyond, tail.unavailable, member.durable)
     };
-    // What was missing without a word is as gone as what was named.
     let expected = (
         offset(30),
         vec![range(51, 60)],
-        vec![range(31, 50), range(61, 100)],
+        vec![range(31, 40)],
         offset(100),
     );
     assert_eq!(held(&rig), expected);
@@ -1559,6 +1588,7 @@ fn known_damage_survives_a_delayed_copy_of_an_earlier_report() {
     rig.run(command).expect("decided");
     let decision = rig.epoch(key).decision.expect("decided");
     assert_eq!(decision.end, offset(60));
+    // What was missing without a word is as lost as what was named.
     let hole = LossRange::bounded(range(31, 50));
     assert_eq!(decision.losses, [hole, unknown_tail(61)]);
     assert_eq!(decision.sources, [at(1, 1, 30), at(1, 51, 60)]);
@@ -1631,34 +1661,120 @@ fn a_member_that_was_given_up_is_not_listed_with_what_it_once_proved() {
     assert_eq!(s.epoch(key).locations, expected);
 }
 
+/// The tail on record of member `node`, and the boot that reported it.
+fn reported(s: &Shard, node: u64) -> (TailReport, Slot) {
+    let epoch = s.epoch(s.key);
+    let known = epoch.evidence_of(NodeId(node)).expect("a member");
+    let by = known.reported_by.expect("a boot");
+    (known.tail.clone().expect("a report"), by)
+}
+
 #[test]
-fn a_member_may_report_more_when_nothing_was_damaged() {
+fn a_later_boot_may_report_more_and_an_earlier_one_changes_nothing() {
     let mut s = closing(0);
     let [a, ..] = s.members;
     let key = s.key;
-    let fence = |s: &mut Shard, report| {
-        let answers = s.answers(key, &[(a, report)]);
-        s.run(Command::Fenced { key, answers }).expect("fenced");
-        let state = s.registry.state().expect("state");
-        let member = state.shards[0].epochs[0].members.iter();
-        let tail = member.filter_map(|m| m.tail.clone()).next();
-        tail.expect("reported")
+    // What the member says in three boots. Nothing it lacks in one of them
+    // was named as damaged, so it can be back in the next.
+    let mut said = Vec::new();
+    for through in [10, 4, 25] {
+        let by = s.incarnation(a).boot_slot;
+        said.push((
+            tail(false, through, 0),
+            by,
+            s.answers(key, &[(a, tail(false, through, 0))]),
+        ));
+        s.boot(a);
+    }
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let mut s = Shard {
+            rig: s.rig.clone(),
+            ..s
+        };
+        let (mut latest, mut most) = (0, 0);
+        for at in order.into_iter().chain(order) {
+            let answers = said[at].2.clone();
+            s.run(Command::Fenced { key, answers }).expect("true");
+            latest = latest.max(at);
+            most = most.max(said[at].0.tail.get());
+            let (report, by, _) = &said[latest];
+            assert_eq!(reported(&s, a), (report.clone(), *by), "{order:?}");
+            // That a sync was proved once counts whoever says it.
+            assert_eq!(s.epoch(key).durable[0], offset(most), "{order:?}");
+        }
+    }
+    // The commit that an earlier boot knew of counts as well.
+    let (mut early, _, _) = said.swap_remove(0);
+    early.committed = offset(3);
+    s.boot(a);
+    let now = s.answers(key, &[(a, tail(false, 10, 0))]);
+    s.run(Command::Fenced { key, answers: now })
+        .expect("fenced");
+    let on_record = reported(&s, a);
+    let mut answers = said.swap_remove(0).2;
+    answers[0].tail = Some(early);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    assert_eq!(reported(&s, a), on_record);
+    assert_eq!(s.epoch(key).committed_prefix, offset(3));
+}
+
+#[test]
+fn a_short_report_that_comes_late_gives_up_no_record() {
+    // A read failed when the member was asked first, and it told of four
+    // records. In its next boot it reads all eight again. The others have
+    // less, and nobody is clean.
+    let mut s = closing(0);
+    let [a, b, c] = s.members;
+    let key = s.key;
+    let early = s.answers(key, &[(a, tail(false, 4, 0))]);
+    s.boot(a);
+    let tails = [(a, tail(false, 8, 0)), (b, tail(false, 3, 0))];
+    let answers = s.answers(key, &tails);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    let late = Command::Fenced {
+        key,
+        answers: early,
     };
-    fence(&mut s, tail(false, 10, 0));
-    assert_eq!(fence(&mut s, tail(false, 25, 0)), tail(false, 25, 0));
-    // A tail between two reports keeps the larger size.
-    let mut hole = tail(false, 10, 0);
-    hole.unavailable = vec![range(21, 22)];
-    let mut merged = tail(false, 10, 0);
-    merged.unavailable = vec![range(11, 25)];
-    assert_eq!(fence(&mut s, hole), merged);
-    let mut all_gone = tail(false, 0, 0);
-    all_gone.unavailable = vec![range(1, 1)];
-    let nothing = fence(&mut s, all_gone);
-    assert_eq!((nothing.tail, nothing.retained_bytes), (Offset::ZERO, 0));
-    assert_eq!(nothing.unavailable, [range(1, 25)]);
-    let nothing = fence(&mut s, tail(false, 10, 0));
-    assert_eq!((nothing.tail, nothing.retained_bytes), (Offset::ZERO, 0));
+    s.run(late).expect("true when it was said");
+    let command = s.decided(key, &[(c, tail(false, 2, 0))]);
+    s.run(command).expect("decided");
+    let decision = s.epoch(key).decision.expect("decided");
+    assert_eq!(decision.end, offset(8));
+    assert_eq!(decision.losses, [unknown_tail(9)]);
+    assert_eq!(decision.sources, [at(a, 1, 8), at(b, 1, 3), at(c, 1, 2)]);
+}
+
+#[test]
+fn a_long_report_that_comes_late_does_not_end_the_epoch_where_nobody_is() {
+    // The member had eight records when it was asked first, and has lost
+    // half of them since.
+    let mut s = closing(0);
+    let [a, b, c] = s.members;
+    let key = s.key;
+    let early = s.answers(key, &[(a, tail(false, 8, 0))]);
+    s.boot(a);
+    let tails = [(a, tail(false, 4, 0)), (b, tail(false, 3, 0))];
+    let answers = s.answers(key, &tails);
+    s.run(Command::Fenced { key, answers }).expect("fenced");
+    let late = Command::Fenced {
+        key,
+        answers: early,
+    };
+    s.run(late).expect("true when it was said");
+    let command = s.decided(key, &[(c, tail(false, 2, 0))]);
+    s.run(command).expect("decided");
+    let decision = s.epoch(key).decision.expect("decided");
+    assert_eq!(
+        (decision.end, decision.losses),
+        (offset(4), vec![unknown_tail(5)])
+    );
 }
 
 #[test]
@@ -1890,12 +2006,13 @@ fn a_member_takes_back_what_it_lost_after_the_end_was_fixed() {
     assert_eq!(epoch.may_hold(range(4, 5)), both);
 
     // What the member said before does not come true again.
-    let contradiction = Err(Rejected::Contradiction { node: NodeId(a) });
     let delayed = Command::Fenced {
         key,
         answers: early,
     };
-    assert_eq!(s.run(delayed), contradiction);
+    let before = s.state_bytes();
+    assert_eq!(s.run(delayed), Ok(Applied::Fenced { phase }));
+    assert_eq!(s.state_bytes(), before);
     // But what was proved before still counts.
     let proved = Command::AdvanceProven {
         key,
@@ -1937,7 +2054,9 @@ fn a_member_that_speaks_up_after_the_end_was_fixed_has_to_be_given_up() {
     given_up.run(command).expect("ended");
     for mut s in [silent, given_up] {
         let sixth = range(6, 6);
-        s.boot(c);
+        for node in s.members {
+            s.boot(node);
+        }
         let lost = |node| {
             let mut left = tail(false, 5, 5);
             left.unavailable = vec![range(6, 7)];

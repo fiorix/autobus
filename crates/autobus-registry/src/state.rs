@@ -515,8 +515,11 @@ pub(crate) struct MemberState {
     /// The incarnation the assignment names.
     pub replica: Incarnation,
     pub fence: Option<Fence>,
-    /// The latest tail report.
+    /// The tail report of the latest boot that gave one.
     pub tail: Option<TailReport>,
+    /// That boot. A report of an earlier one, however late it comes, says
+    /// nothing about what the member holds now.
+    pub reported_by: Option<Slot>,
     /// The highest offset through which the member ever proved a contiguous
     /// sync, capped at the end once decided. It states history, not what is
     /// available now.
@@ -527,6 +530,7 @@ codec_struct!(MemberState {
     replica,
     fence,
     tail,
+    reported_by,
     durable
 });
 
@@ -610,6 +614,20 @@ impl State {
 
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
+    }
+
+    /// Whether the tail on record of `member` names the boot that reported
+    /// it, one from the assigned boot through the one its node runs as.
+    fn has_sound_report(&self, member: &MemberState) -> bool {
+        let assigned = member.replica;
+        match (&member.tail, member.reported_by) {
+            (None, None) => true,
+            (Some(_), Some(by)) => {
+                let current = self.incarnation(assigned.node);
+                assigned.boot_slot <= by && current.is_some_and(|boot| by <= boot.boot_slot)
+            }
+            _ => false,
+        }
     }
 
     /// Checks the invariants that the transitions through `applied`
@@ -752,6 +770,13 @@ impl State {
                     epoch.phase > Phase::Closing
                         || epoch.members.iter().all(|member| member.fence.is_none()),
                     "a fence and no fenced epoch",
+                )?;
+                ensure(
+                    epoch
+                        .members
+                        .iter()
+                        .all(|member| self.has_sound_report(member)),
+                    "a tail report of no boot of its member",
                 )?;
                 ensure(
                     epoch.phase != Phase::Open

@@ -826,6 +826,10 @@ fn the_view_shows_everything_that_was_recorded_of_an_epoch() {
     gone.sort_unstable();
 
     let members = answers.into_iter().map(|answer| MemberEvidence {
+        reported_by: answer
+            .tail
+            .as_ref()
+            .map(|_| answer.fence.answered_by.boot_slot),
         fence: Some(answer.fence),
         tail: answer.tail,
     });

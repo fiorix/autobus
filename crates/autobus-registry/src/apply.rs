@@ -641,6 +641,7 @@ impl State {
                     replica: self.incarnation(*node)?,
                     fence: None,
                     tail: None,
+                    reported_by: None,
                     durable: Offset::ZERO,
                 })
             })
