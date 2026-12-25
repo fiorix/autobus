@@ -612,9 +612,18 @@ impl Coordinator {
                         }
                     }
                     // A damaged block can have more than what is named of it,
-                    // on the other side of a copy.
-                    Kind::Verification if matches!(result, Err(RangeError::Corrupt(_))) => {
-                        doubt_all(recovery, call.to);
+                    // on the other side of a copy. That is news once: who is
+                    // asked again and again about damage that is known must
+                    // get to the end of what else it is asked.
+                    Kind::Verification => {
+                        if let Err(RangeError::Corrupt(found)) = &result
+                            && !recovery
+                                .holes
+                                .get(&held)
+                                .is_some_and(|hole| hole.covers(found))
+                        {
+                            doubt_all(recovery, call.to);
+                        }
                     }
                     _ => {}
                 }
@@ -6363,35 +6372,54 @@ mod tests {
     // what it proposed, of which nothing goes on record.
     fn run(
         coordinator: &mut Coordinator,
-        mut out: Vec<Output>,
+        out: Vec<Output>,
         until: u64,
         mut answer: impl FnMut(u64, RangeCall, Option<Incarnation>) -> Option<Reply>,
     ) -> Vec<(u64, Command)> {
+        run_late(coordinator, out, until, |now, call, source| {
+            answer(now, call, source).map(|reply| (0, reply))
+        })
+    }
+
+    // The same, and each answer comes with the time that it takes.
+    fn run_late(
+        coordinator: &mut Coordinator,
+        mut out: Vec<Output>,
+        until: u64,
+        mut answer: impl FnMut(u64, RangeCall, Option<Incarnation>) -> Option<(u64, Reply)>,
+    ) -> Vec<(u64, Command)> {
         let (mut now, mut proposed) = (0, Vec::new());
+        let (mut mail, mut sent) = (BTreeMap::new(), 0_u64);
         loop {
-            while !out.is_empty() {
-                for output in &out {
-                    if let Output::Propose(commands) = output {
-                        proposed.extend(commands.iter().map(|command| (now, command.clone())));
-                    }
-                }
-                let copies = repairs(&out).into_iter();
-                let copies = copies.map(|copy| (copy.call, Some(copy.source)));
-                let checks = verifications(&out).into_iter().map(|call| (call, None));
-                let calls: Vec<_> = checks.chain(copies).collect();
-                out.clear();
-                for (call, source) in calls {
-                    if let Some(reply) = answer(now, call, source) {
-                        coordinator.on_reply(at(now), reply, &mut out);
-                    }
+            let copies = repairs(&out).into_iter();
+            let copies = copies.map(|copy| (copy.call, Some(copy.source)));
+            let checks = verifications(&out).into_iter().map(|call| (call, None));
+            for (call, source) in checks.chain(copies) {
+                if let Some((takes, reply)) = answer(now, call, source) {
+                    sent += 1;
+                    mail.insert((now + takes, sent), reply);
                 }
             }
-            let due = coordinator.next_deadline().expect("something is due");
-            now = due.as_nanos().div_ceil(1_000_000);
+            for output in out.drain(..) {
+                if let Output::Propose(commands) = output {
+                    proposed.extend(commands.into_iter().map(|command| (now, command)));
+                }
+            }
+            let due = coordinator.next_deadline();
+            let due = due.map(|due| due.as_nanos().div_ceil(1_000_000));
+            let first = mail.first_key_value().map(|((at, _), _)| *at);
+            now = due
+                .into_iter()
+                .chain(first)
+                .min()
+                .expect("something is due");
             if now > until {
                 return proposed;
             }
-            coordinator.on_timeout(at(now), &mut out);
+            match mail.first_entry().filter(|entry| entry.key().0 <= now) {
+                Some(entry) => coordinator.on_reply(at(now), entry.remove(), &mut out),
+                None => coordinator.on_timeout(at(now), &mut out),
+            }
         }
     }
 
@@ -6707,6 +6735,31 @@ mod tests {
     }
 
     #[test]
+    fn damage_that_is_known_does_not_hold_up_what_the_same_holder_has() {
+        // Each of two members has one stretch and cannot read the other, and
+        // the third has neither. To read one through takes longer than it
+        // takes until a holder is asked again what it lacks.
+        let view = || two_stretches(0, |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let lower = offset(11);
+        let mut has = BTreeSet::from([(1, true), (2, false)]);
+        let proposed = run_late(&mut coordinator, out, 120_000, |_, call, source| {
+            let held = (call.to.node.0, call.range.first() == lower);
+            if source.is_some() || has.contains(&held) {
+                has.insert(held);
+                return Some((6_000, verified(call, 23)));
+            }
+            let result = Err(RangeError::Corrupt(call.range));
+            Some((1, Reply::Range(Box::new(RangeReply { call, result }))))
+        });
+        let recovered = |command: &Command| matches!(command, Command::Recovered { .. });
+        let done = proposed.iter().find(|(_, command)| recovered(command));
+        assert!(done.is_some_and(|(at, _)| *at < 60_000), "{proposed:?}");
+    }
+
+    #[test]
     fn a_denial_from_an_unknown_source_counts_against_every_copy_not_yet_told() {
         // Node 4 has verified the stretch and is on its way out of the
         // epoch's repair: three others have it too. Then comes the end of a
@@ -6798,6 +6851,8 @@ mod tests {
         // cannot read back what they are given.
         stuck: Option<u64>,
         spoil: BTreeSet<u64>,
+        // Those that take long each time to read a stretch to its end.
+        slow: BTreeSet<u64>,
         // Where each copy that was asked for comes from.
         sources: BTreeMap<u64, Incarnation>,
         // Whether something went on record that was not shown yet.
@@ -6851,6 +6906,7 @@ mod tests {
                 }
             }
             let full = (4..=6).filter(|_| dice.below(3) == 0).collect();
+            let slow = (1..=6).filter(|_| dice.below(4) == 0).collect();
             let mut stores = Self {
                 dice,
                 now: 0,
@@ -6861,6 +6917,7 @@ mod tests {
                 full,
                 stuck: None,
                 spoil: BTreeSet::new(),
+                slow,
                 sources: BTreeMap::new(),
                 news: false,
                 on_record: Vec::new(),
@@ -6956,8 +7013,12 @@ mod tests {
                     self.sources.insert(call.id, source);
                 }
                 if let Some(answer) = self.answer(call, source) {
-                    let slow = [10, 100, 3_000, 12_000][self.dice.below(4) as usize];
-                    let later = 1 + self.dice.below(slow);
+                    let most = [10, 100, 3_000, 12_000][self.dice.below(4) as usize];
+                    let read = matches!(&answer, Reply::Range(reply) if reply.result.is_ok());
+                    let later = match read && self.slow.contains(&call.to.node.0) {
+                        true => 6_000 + self.dice.below(3_000),
+                        false => 1 + self.dice.below(most),
+                    };
                     self.mail.push((self.now + later, answer));
                 }
             }
