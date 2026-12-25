@@ -73,7 +73,7 @@ impl Cluster {
             kind => {
                 let change = match kind {
                     7 => SettingsChange {
-                        replication: Some(2 + dice.roll(2) as u8),
+                        replication: Some(1 + 2 * dice.roll(2) as u8),
                         ..SettingsChange::default()
                     },
                     _ => SettingsChange {
