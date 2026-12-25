@@ -20,7 +20,7 @@ use bytes::Bytes;
 
 use crate::coordinator::{self, Coordinator};
 use crate::model::{ModelStore, epoch_view, incarnation, key, offset, queue, view, with_node};
-use crate::oracle::{Oracle, hold};
+use crate::oracle::{Began, Oracle, hold};
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
 use crate::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
@@ -260,7 +260,6 @@ impl World {
             .as_ref()
             .filter(|s| shard.current == Some(s.key()))
             .map_or(Offset::ZERO, Sequencer::committed);
-        let from_oldest = matches!(start, ReadStart::Oldest);
         let request = ReadRequest {
             queue: queue(queue_name),
             start,
@@ -287,17 +286,11 @@ impl World {
                 Step::Done(result) => break (result.expect("batch"), false),
             }
         };
-        if from_oldest {
-            let verdict = self.oracle.read(
-                shard,
-                &queue(queue_name),
-                ReadStart::Oldest,
-                committed,
-                &batch,
-                complete,
-            );
-            hold(verdict);
-        }
+        let (queue, began) = (queue(queue_name), Began::under(shard, start));
+        let verdict = self
+            .oracle
+            .read(shard, &queue, began, committed, &batch, complete);
+        hold(verdict);
         batch
     }
 }

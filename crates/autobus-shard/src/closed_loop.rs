@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use crate::coordinator::{self, Coordinator};
 use crate::model::{ModelStore, queue};
-use crate::oracle::{Oracle, hold};
+use crate::oracle::{Began, Oracle, hold};
 
 use crate::reader::{Reader, Step};
 use crate::replica::{self, Replica};
@@ -712,9 +712,10 @@ impl Rig {
         // released, so a read that went idle must have delivered it all.
         // Short of that, the only copy of a proven record may be gone.
         let complete = idle && shard.unresolved().next().is_none();
-        let verdict =
-            self.oracle
-                .read(shard, &name, ReadStart::Oldest, committed, &batch, complete);
+        let began = Began::under(shard, ReadStart::Oldest);
+        let verdict = self
+            .oracle
+            .read(shard, &name, began, committed, &batch, complete);
         hold(verdict);
         batch
             .items

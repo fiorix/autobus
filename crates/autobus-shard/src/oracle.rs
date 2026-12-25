@@ -30,7 +30,7 @@ use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::LossRange;
 use autobus_core::record::Record;
-use autobus_core::registry::{Phase, RegistryView, ShardView};
+use autobus_core::registry::{EpochView, Phase, RegistryView, ShardView};
 use bytes::Bytes;
 
 use crate::sequencer::Token;
@@ -110,6 +110,31 @@ struct Expected {
 struct Hold {
     since: Slot,
     until_ms: u64,
+}
+
+// Where a gap for a loss resumes.
+fn gap_after(item: &ReadItem) -> Option<Place> {
+    match item {
+        ReadItem::Gap(gap) if gap.kind == GapKind::Loss => Some(place(&gap.next_after)),
+        _ => None,
+    }
+}
+
+/// How a read began.
+#[derive(Clone, Copy, Debug)]
+pub struct Began {
+    /// What it asked for.
+    pub start: ReadStart,
+    /// Where what was trimmed of the shard ended by then.
+    pub trim: Option<Cursor>,
+}
+
+impl Began {
+    /// A read that began and ended under one state of `shard`.
+    pub fn under(shard: &ShardView, start: ReadStart) -> Self {
+        let trim = shard.trim;
+        Self { start, trim }
+    }
 }
 
 /// The independent account of one run.
@@ -569,7 +594,14 @@ impl Oracle {
                         );
                     }
                 }
-                self.losses.insert(key, decision.losses.clone());
+                let known = self.losses.insert(key, decision.losses.clone());
+                for loss in &decision.losses {
+                    ensure!(
+                        loss.first() > epoch.floor
+                            || known.as_ref().is_some_and(|known| known.contains(loss)),
+                        "declared lost what was trimmed: {key:?} {loss:?}"
+                    );
+                }
                 if epoch.phase != Phase::Recovered {
                     ensure!(!self.recovered.contains(&key), "recovery undone: {key:?}");
                     continue;
@@ -680,7 +712,7 @@ impl Oracle {
             ensure!(none, "every epoch of {:?} is gone", shard.shard);
             return Ok(());
         };
-        let age = view.cluster.settings.retention_ms.max(self.window_ms);
+        let age = view.cluster.settings.trim_after_ms(self.window_ms);
         let floor = first.floor.get();
         let readable_for = |key: &EpochKey, through: u64| {
             let steps = self.readable.get(key).into_iter().flatten();
@@ -718,6 +750,17 @@ impl Oracle {
             );
             trim = Some((first.key.epoch.get(), floor));
         }
+        let most = match first.phase {
+            Phase::Open => Offset::MAX,
+            Phase::Recovered => first.decision.as_ref().map_or(Offset::ZERO, |d| d.end),
+            // The rest is still to be compared and copied.
+            _ => first.committed_prefix.min(first.durable_prefix()),
+        };
+        ensure!(
+            first.floor <= most,
+            "{:?} is trimmed through {floor}, and only {most:?} may go",
+            first.key
+        );
         for later in shard.epochs.iter().skip(1) {
             ensure!(
                 later.floor == Offset::ZERO,
@@ -776,12 +819,15 @@ impl Oracle {
 
     // What a read of `queue` from the first record ever may deliver under
     // `shard`, also of what is trimmed by now, and the place the release
-    // reaches. `open_committed` is the commit of the current epoch.
+    // reaches. `open_committed` is the commit of the current epoch. With
+    // `by_commit` a closed epoch counts as far as its sequencer committed it,
+    // and not only as far as the state says.
     fn released(
         &self,
         shard: &ShardView,
         queue: &QueueName,
         open_committed: Offset,
+        by_commit: bool,
     ) -> Result<(Vec<Expected>, Place), String> {
         let mut expected = Vec::new();
         let mut tip: Place = (0, 0);
@@ -796,7 +842,10 @@ impl Oracle {
         let held = shard.epochs.iter().map(|epoch| {
             let losses = epoch.decision.as_ref().map_or(&none, |d| &d.losses);
             let recovered = epoch.phase == Phase::Recovered;
-            let limit = limit(shard, epoch, open_committed);
+            let mut limit = limit(shard, epoch, open_committed);
+            if by_commit {
+                limit = limit.max(self.committed_of(shard, epoch));
+            }
             (epoch.key, recovered, limit, losses)
         });
         for (key, recovered, limit, losses) in gone.chain(held) {
@@ -873,7 +922,7 @@ impl Oracle {
                 let at = (position.epoch_key(shard.shard), position.offset());
                 self.issued[&at].timestamp_ms() >= since_ms
             }
-            Entry::Gap(_) => true,
+            Entry::Gap(_) => false,
         };
         let mut begun = (u32::MAX, u64::MAX);
         let mut told = (0, 0);
@@ -897,37 +946,42 @@ impl Oracle {
         let passed = trim.min(place(&batch.next_after));
         let missed = expected.iter().find(|entry| {
             let is_gone = entry.last > told && entry.last <= passed && entry.last < begun;
-            is_gone && matches!(entry.entry, Entry::Data(_)) && is_due(entry)
+            is_gone && is_due(entry)
         });
         ensure!(
             missed.is_none(),
             "read from {since_ms} was not told that {missed:?} is trimmed"
         );
-        expected.retain(|entry| is_due(entry) || entry.last >= begun);
+        ensure!(
+            told == (0, 0) || since_ms <= shard.trim_ms,
+            "read from {since_ms} was told of a trim of {} at the latest",
+            shard.trim_ms
+        );
+        // A gap that was trimmed before the read came to it is not told of
+        // unless a record is.
+        let delivered: BTreeSet<Place> = batch.items.iter().filter_map(gap_after).collect();
+        expected.retain(|entry| match entry.entry {
+            Entry::Data(_) => is_due(entry) || entry.last >= begun,
+            Entry::Gap(_) => entry.last > trim || delivered.contains(&entry.last),
+        });
         Ok(())
     }
 
-    /// A read of `queue` that began at `start` returned `batch`. `complete`
-    /// says the read ended because nothing more was released, not because
-    /// the batch was full.
+    /// A read of `queue` returned `batch`. `complete` says the read ended
+    /// because nothing more was released, not because the batch was full.
     pub fn read(
         &self,
         shard: &ShardView,
         queue: &QueueName,
-        start: ReadStart,
+        began: Began,
         open_committed: Offset,
         batch: &ReadBatch,
         complete: bool,
     ) -> Result<(), String> {
-        let (from, since_ms) = match start {
-            ReadStart::Oldest => (None, None),
-            ReadStart::After(cursor) => (Some(cursor), None),
-            ReadStart::Time(ms) => (None, Some(ms)),
-            // Nobody says where that was when the read began.
-            ReadStart::Tail => return Ok(()),
-        };
-        let (mut expected, tip) = self.released(shard, queue, open_committed)?;
-        if let Some(since_ms) = since_ms {
+        // One that has all there is has what the state releases. Any other
+        // may have come further while an epoch was open.
+        let (mut expected, tip) = self.released(shard, queue, open_committed, !complete)?;
+        if let ReadStart::Time(since_ms) = began.start {
             self.since(shard, &mut expected, since_ms, batch)?;
         }
         let none = BTreeSet::new();
@@ -935,13 +989,43 @@ impl Oracle {
         let mark = place(&batch.next_after);
         // The entry a reader at a place is owed next.
         let next = |at: Place| expected.iter().find(|entry| entry.last > at);
-        // One that asks for the oldest record begins behind what is trimmed
-        // by then. More may be before it has its first item.
-        let begins = |before: Place| {
-            let below = trims.iter().rev().find(|trim| **trim < before);
-            below.copied().unwrap_or((0, 0))
+        // What was trimmed when the read began, it can neither deliver nor
+        // pass in silence.
+        let trim = began.trim.as_ref().map_or((0, 0), place);
+        let told = match batch.items.first() {
+            Some(ReadItem::Gap(gap)) if gap.kind == GapKind::Trimmed => {
+                Some(place(&gap.next_after))
+            }
+            _ => None,
         };
-        let mut at = from.as_ref().map(place);
+        let from = match began.start {
+            ReadStart::After(cursor) => Some(cursor),
+            _ => None,
+        };
+        let mut at = match began.start {
+            ReadStart::Oldest => trim,
+            ReadStart::After(cursor) => place(&cursor),
+            ReadStart::Time(_) if told.is_some() => (0, 0),
+            ReadStart::Time(_) => trim,
+            // Nobody says where that was. It delivers all that follows on
+            // whatever comes first.
+            ReadStart::Tail if told.is_some() => trim,
+            ReadStart::Tail => {
+                let first = batch.items.first().map(|item| match item {
+                    ReadItem::Record(record) => place(&record.position().cursor()),
+                    ReadItem::Gap(gap) => place(&gap.next_after),
+                });
+                let before = |first| {
+                    let before = expected.iter().rev().find(|entry| entry.last < first);
+                    before.map_or(trim, |entry| entry.last.max(trim))
+                };
+                first.map_or(mark, before)
+            }
+        };
+        ensure!(
+            at >= trim || told.is_some_and(|told| told >= trim),
+            "read from {at:?} was not told that {trim:?} was trimmed"
+        );
         for item in &batch.items {
             let (got, reached) = match item {
                 ReadItem::Record(record) => {
@@ -960,35 +1044,30 @@ impl Oracle {
                 ReadItem::Gap(gap) if gap.kind == GapKind::Trimmed => {
                     let through = place(&gap.next_after);
                     ensure!(
-                        trims.contains(&through),
+                        trims.contains(&through) && Some(gap.next_after) <= shard.trim,
                         "read told of a trim that never was, to {}",
                         gap.next_after
                     );
-                    let before = at.unwrap_or_else(|| begins(through));
                     ensure!(
-                        before < through,
-                        "read told at {before:?} of a trim it was past, to {}",
+                        at < through,
+                        "read told at {at:?} of a trim it was past, to {}",
                         gap.next_after
                     );
-                    at = Some(through);
+                    at = through;
                     continue;
                 }
                 ReadItem::Gap(gap) => (Entry::Gap(gap.next_after), place(&gap.next_after)),
             };
-            let before = at.unwrap_or_else(|| begins(reached));
-            let owed = next(before).map(|entry| &entry.entry);
+            let owed = next(at).map(|entry| &entry.entry);
             ensure!(
                 owed == Some(&got),
-                "read passed an unresolved end, skipped or reordered: got {got:?} at {before:?}, \
+                "read passed an unresolved end, skipped or reordered: got {got:?} at {at:?}, \
                  where {owed:?} is released"
             );
-            at = Some(reached);
+            at = reached;
         }
         // What a read had not reached when it was trimmed it was told of,
-        // so nothing is owed below where the last item left it.
-        let trim = shard.trim.as_ref().map(place);
-        let begun = || trim.unwrap_or((0, 0)).min(mark);
-        let at = at.unwrap_or_else(begun);
+        // so everything is owed that is behind the last item.
         let owed = next(at);
         ensure!(
             !complete || owed.is_none(),
@@ -1077,7 +1156,10 @@ impl Oracle {
         match *cursor {
             Cursor::At { offset, .. } => {
                 let through = match held {
-                    Some(epoch) => Some(limit(shard, epoch, open_committed)),
+                    Some(epoch) => {
+                        let limit = limit(shard, epoch, open_committed);
+                        Some(limit.max(self.committed_of(shard, epoch)))
+                    }
                     None => self.ends.get(&key).copied().filter(|_| gone),
                 };
                 ensure!(
@@ -1097,6 +1179,18 @@ impl Oracle {
             }
         }
         Ok(())
+    }
+
+    // How far the sequencer of an epoch that is closed by now had committed
+    // it, where that still counts. A read that came so far while the epoch
+    // was open keeps what it has, also if the registry did not hear of it.
+    fn committed_of(&self, shard: &ShardView, epoch: &EpochView) -> Offset {
+        if shard.current == Some(epoch.key) {
+            return Offset::ZERO;
+        }
+        let committed = self.commits.get(&epoch.key).copied();
+        let end = epoch.decision.as_ref().map_or(Offset::MAX, |d| d.end);
+        committed.unwrap_or(Offset::ZERO).min(end)
     }
 
     // The last place released in the epochs of `shard` before the one with
@@ -1130,7 +1224,7 @@ impl Oracle {
         queue: &QueueName,
         open_committed: Offset,
     ) -> Result<usize, String> {
-        let (expected, _) = self.released(shard, queue, open_committed)?;
+        let (expected, _) = self.released(shard, queue, open_committed, false)?;
         let trim = shard.trim.as_ref().map_or((0, 0), place);
         Ok(expected.iter().filter(|entry| entry.last > trim).count())
     }
@@ -1144,11 +1238,7 @@ impl Oracle {
 
 // How far `epoch` of `shard` is released, where `open_committed` is the
 // commit of the current epoch.
-fn limit(
-    shard: &ShardView,
-    epoch: &autobus_core::registry::EpochView,
-    open_committed: Offset,
-) -> Offset {
+fn limit(shard: &ShardView, epoch: &EpochView, open_committed: Offset) -> Offset {
     match (&epoch.decision, epoch.phase) {
         (Some(decision), Phase::Recovered) => decision.end,
         (_, Phase::Open) if shard.current == Some(epoch.key) => open_committed,
@@ -1173,7 +1263,7 @@ mod tests {
     use autobus_core::ingress::Gap;
     use autobus_core::range::OffsetRange;
     use autobus_core::record::RecordFields;
-    use autobus_core::registry::Decision;
+    use autobus_core::registry::{Decision, window_over_ms};
 
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, queue, view};
@@ -1686,7 +1776,7 @@ mod tests {
             .read(
                 shard,
                 &orders,
-                ReadStart::Oldest,
+                Began::under(shard, ReadStart::Oldest),
                 offset(2),
                 &batch(full.clone()),
                 true,
@@ -1696,7 +1786,7 @@ mod tests {
             .read(
                 shard,
                 &orders,
-                ReadStart::Oldest,
+                Began::under(shard, ReadStart::Oldest),
                 offset(2),
                 &batch(full[..3].to_vec()),
                 false,
@@ -1704,15 +1794,21 @@ mod tests {
             .expect("a full batch may stop anywhere");
         // Stopping early while claiming there is no more.
         let short = batch(full[..3].to_vec());
-        let error =
-            failure(oracle.read(shard, &orders, ReadStart::Oldest, offset(2), &short, true));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            Began::under(shard, ReadStart::Oldest),
+            offset(2),
+            &short,
+            true,
+        ));
         assert!(error.contains("before the release tip"), "{error}");
         // The lost records read through with no gap.
         let through = batch(vec![data(1, 1), data(1, 2), data(1, 3)]);
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &through,
             false,
@@ -1723,7 +1819,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &skipped,
             false,
@@ -1744,7 +1840,7 @@ mod tests {
             .read(
                 shard,
                 &orders,
-                ReadStart::Oldest,
+                Began::under(shard, ReadStart::Oldest),
                 offset(2),
                 &batch(old.clone()),
                 true,
@@ -1755,7 +1851,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &batch(past),
             false,
@@ -1776,7 +1872,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &batch(vec![forged]),
             false,
@@ -1784,7 +1880,14 @@ mod tests {
         assert!(error.contains("nobody sent"), "{error}");
         // Both were acknowledged, and the commit covers only one.
         let one = batch(vec![data(1, 1)]);
-        let error = failure(oracle.read(shard, &orders, ReadStart::Oldest, offset(1), &one, true));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            Began::under(shard, ReadStart::Oldest),
+            offset(1),
+            &one,
+            true,
+        ));
         assert!(error.contains("past the commit"), "{error}");
     }
 
@@ -1797,7 +1900,14 @@ mod tests {
         // A full batch of one item may stop after it.
         let honest = marked(vec![data(1, 1)], at(1, 1).cursor());
         oracle
-            .read(shard, &orders, ReadStart::Oldest, offset(2), &honest, false)
+            .read(
+                shard,
+                &orders,
+                Began::under(shard, ReadStart::Oldest),
+                offset(2),
+                &honest,
+                false,
+            )
             .expect("stands after its last item");
         // One record delivered and the watermark after the second: the
         // next read would never see it.
@@ -1805,7 +1915,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &skipping,
             false,
@@ -1816,7 +1926,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &repeating,
             false,
@@ -1834,25 +1944,53 @@ mod tests {
         // over them again.
         let seen = marked(Vec::new(), at(2, 2).cursor());
         oracle
-            .read(shard, &none, ReadStart::Oldest, offset(2), &seen, true)
+            .read(
+                shard,
+                &none,
+                Began::under(shard, ReadStart::Oldest),
+                offset(2),
+                &seen,
+                true,
+            )
             .expect("nothing to deliver, and all of it seen");
         let short = marked(Vec::new(), at(2, 1).cursor());
-        let error = failure(oracle.read(shard, &none, ReadStart::Oldest, offset(2), &short, true));
+        let error = failure(oracle.read(
+            shard,
+            &none,
+            Began::under(shard, ReadStart::Oldest),
+            offset(2),
+            &short,
+            true,
+        ));
         assert!(error.contains("stops short"), "{error}");
         oracle
-            .read(shard, &none, ReadStart::Oldest, offset(2), &short, false)
+            .read(
+                shard,
+                &none,
+                Began::under(shard, ReadStart::Oldest),
+                offset(2),
+                &short,
+                false,
+            )
             .expect("a node that may know less");
         // Nothing in the open epoch yet: the end of the one before is as
         // far as there is to see.
         let seen = marked(Vec::new(), at(1, 2).cursor());
         oracle
-            .read(shard, &none, ReadStart::Oldest, Offset::ZERO, &seen, true)
+            .read(
+                shard,
+                &none,
+                Began::under(shard, ReadStart::Oldest),
+                Offset::ZERO,
+                &seen,
+                true,
+            )
             .expect("the end of the epoch before");
         let start = Cursor::GenerationStart(key(0, 1).generation);
         let error = failure(oracle.read(
             shard,
             &none,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             Offset::ZERO,
             &marked(Vec::new(), start),
             true,
@@ -1863,7 +2001,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &none,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &marked(Vec::new(), nowhere),
             false,
@@ -1929,7 +2067,7 @@ mod tests {
             .read(
                 shard,
                 &orders,
-                ReadStart::Oldest,
+                Began::under(shard, ReadStart::Oldest),
                 Offset::ZERO,
                 &batch(whole.clone()),
                 true,
@@ -1945,7 +2083,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             Offset::ZERO,
             &no_tail,
             true,
@@ -1955,7 +2093,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             Offset::ZERO,
             &beyond,
             true,
@@ -1969,7 +2107,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             Offset::ZERO,
             &ahead,
             true,
@@ -1996,7 +2134,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &orders,
-            ReadStart::Oldest,
+            Began::under(shard, ReadStart::Oldest),
             offset(2),
             &batch(items),
             false,
@@ -2067,14 +2205,15 @@ mod tests {
             let error = failure(judged(since + RETENTION - 1));
             assert!(error.contains("is trimmed"), "{trim}: {error}");
         }
-        // Nor before the longest window of a message ID is over.
+        // Nor before the longest window of a message ID is over for certain.
+        let over = window_over_ms(RETENTION + 50);
         let judged = |now_ms| {
             let (mut oracle, state) = aged();
             oracle.window_ms = RETENTION + 50;
             oracle.applied(&floored(&state, 15, 1, 3, at(1, 3)), now_ms)
         };
-        assert_eq!(judged(1_050 + RETENTION), Ok(()));
-        assert!(judged(1_049 + RETENTION).is_err());
+        assert_eq!(judged(1_000 + over), Ok(()));
+        assert!(judged(999 + over).is_err());
     }
 
     #[test]
@@ -2145,8 +2284,9 @@ mod tests {
         let orders = queue("orders");
         let judged = |since: u64, items: Vec<ReadItem>| {
             let start = ReadStart::Time(BASE + since);
-            let batch = batch(items);
-            oracle.read(&state.shards[0], &orders, start, offset(2), &batch, true)
+            let (shard, batch) = (&state.shards[0], batch(items));
+            let began = Began::under(shard, start);
+            oracle.read(shard, &orders, began, offset(2), &batch, true)
         };
         let told = ReadItem::Gap(Gap {
             kind: GapKind::Trimmed,
@@ -2157,16 +2297,18 @@ mod tests {
             let first = (from..=6).map(|offset| data(1, offset));
             first.chain([data(2, 1), data(2, 2)]).collect::<Vec<_>>()
         };
-        let with_gap: Vec<_> = [told].into_iter().chain(rest(4)).collect();
+        let with_gap: Vec<_> = [told.clone()].into_iter().chain(rest(4)).collect();
         for since in [0, 1, 3] {
             assert_eq!(judged(since, with_gap.clone()), Ok(()));
             let error = failure(judged(since, rest(4)));
             assert!(error.contains("was not told"), "{since}: {error}");
         }
-        // Nothing that is gone was as late as that. To be told all the same
-        // does no harm.
+        // Nothing that is gone was as late as that. The state knows only
+        // that nothing was later than offset 6, and goes by that.
         assert_eq!(judged(4, rest(4)), Ok(()));
-        assert_eq!(judged(4, with_gap), Ok(()));
+        assert_eq!(judged(4, with_gap.clone()), Ok(()));
+        let error = failure(judged(7, vec![told]));
+        assert!(error.contains("of a trim of"), "{error}");
         // What follows the first is owed whatever its timestamp, and what
         // comes before it is not delivered.
         assert_eq!(judged(5, rest(5)), Ok(()));
@@ -2178,7 +2320,8 @@ mod tests {
         let nothing = marked(Vec::new(), at(2, 2).cursor());
         let start = ReadStart::Time(BASE + 7);
         let shard = &state.shards[0];
-        let judged = oracle.read(shard, &orders, start, offset(2), &nothing, true);
+        let began = Began::under(shard, start);
+        let judged = oracle.read(shard, &orders, began, offset(2), &nothing, true);
         assert_eq!(judged, Ok(()));
     }
 
@@ -2198,7 +2341,8 @@ mod tests {
                 reason: None,
             })
         };
-        let judged = |from: Option<Position>, batch: &ReadBatch| {
+        // The floor was at `began` of the first epoch then, and is at 3 now.
+        let judged = |from: Option<Position>, began: u64, batch: &ReadBatch| {
             let (mut oracle, state) = aged();
             for (applied, trim) in [(15, 2), (16, 3)] {
                 let state = floored(&state, applied, 1, trim, at(1, trim));
@@ -2206,37 +2350,63 @@ mod tests {
             }
             let state = floored(&state, 16, 1, 3, at(1, 3));
             let start = from.map_or(ReadStart::Oldest, |at| ReadStart::After(at.cursor()));
-            oracle.read(&state.shards[0], &orders, start, offset(2), batch, true)
+            let trim = (began > 0).then(|| at(1, began).cursor());
+            let began = Began { start, trim };
+            oracle.read(&state.shards[0], &orders, began, offset(2), batch, true)
         };
-        // The oldest there is, now or when the read began, and the gap where
-        // the floor passed the read or was above it from the start.
+        // The oldest there was when the read began, and the gap where the
+        // floor passed the read or was above it from the start.
         let trimmed = gap(at(1, 3));
-        for (from, before) in [
-            (None, vec![]),
-            (None, vec![data(1, 3)]),
-            (None, vec![data(1, 1), trimmed.clone()]),
-            (None, vec![data(1, 1), gap(at(1, 2)), data(1, 3)]),
-            (Some(at(1, 1)), vec![trimmed.clone()]),
-            (Some(at(1, 1)), vec![gap(at(1, 2)), trimmed.clone()]),
-            (Some(at(1, 2)), vec![data(1, 3)]),
-            (Some(at(1, 3)), vec![]),
+        for (from, began, before) in [
+            (None, 3, vec![]),
+            (None, 2, vec![data(1, 3)]),
+            (None, 2, vec![trimmed.clone()]),
+            (None, 0, vec![data(1, 1), trimmed.clone()]),
+            (None, 0, vec![data(1, 1), gap(at(1, 2)), data(1, 3)]),
+            (Some(at(1, 1)), 3, vec![trimmed.clone()]),
+            (Some(at(1, 1)), 0, vec![gap(at(1, 2)), trimmed.clone()]),
+            (Some(at(1, 2)), 2, vec![data(1, 3)]),
+            (Some(at(1, 3)), 3, vec![]),
         ] {
-            assert_eq!(judged(from, &all(&before)), Ok(()), "{from:?} {before:?}");
+            let judged = judged(from, began, &all(&before));
+            assert_eq!(judged, Ok(()), "{from:?} {began} {before:?}");
         }
-        for (from, before, why) in [
-            (Some(at(1, 1)), vec![], "skipped"),
-            (None, vec![data(1, 1)], "skipped"),
-            (None, vec![data(1, 2), data(1, 3)], "skipped"),
-            (Some(at(1, 1)), vec![gap(at(1, 1))], "a trim that never was"),
-            (Some(at(1, 3)), vec![trimmed.clone()], "it was past"),
-            (None, vec![data(1, 3), trimmed.clone()], "it was past"),
+        for (from, began, before, why) in [
+            (Some(at(1, 1)), 0, vec![], "skipped"),
+            (Some(at(1, 1)), 3, vec![], "was not told"),
+            (
+                Some(at(1, 1)),
+                3,
+                vec![gap(at(1, 2)), data(1, 3)],
+                "was not told",
+            ),
+            (None, 0, vec![data(1, 1)], "skipped"),
+            (None, 0, vec![data(1, 2), data(1, 3)], "skipped"),
+            // It cannot have what was gone before it began.
+            (None, 2, vec![data(1, 2), data(1, 3)], "skipped"),
+            (
+                Some(at(1, 1)),
+                0,
+                vec![gap(at(1, 1))],
+                "a trim that never was",
+            ),
+            (Some(at(1, 3)), 3, vec![trimmed.clone()], "it was past"),
+            (None, 3, vec![trimmed.clone()], "it was past"),
+            (None, 2, vec![data(1, 3), trimmed.clone()], "it was past"),
         ] {
-            let error = failure(judged(from, &all(&before)));
-            assert!(error.contains(why), "{from:?} {before:?}: {error}");
+            let error = failure(judged(from, began, &all(&before)));
+            assert!(error.contains(why), "{from:?} {began} {before:?}: {error}");
         }
         // One that delivers nothing passes nothing in silence either.
         let nothing = marked(Vec::new(), at(2, 2).cursor());
-        let error = failure(judged(Some(at(1, 1)), &nothing));
+        let error = failure(judged(Some(at(1, 1)), 0, &nothing));
         assert!(error.contains("stopped before"), "{error}");
+        // Nor does it stay where it was: no copy is needed to say so.
+        let error = failure(judged(
+            Some(at(1, 1)),
+            2,
+            &marked(vec![], at(1, 1).cursor()),
+        ));
+        assert!(error.contains("was not told"), "{error}");
     }
 }

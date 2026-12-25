@@ -21,6 +21,8 @@ use autobus_core::ingress::{
 use autobus_core::peer::{
     AskCommit, Commits, Forward, Forwarded, LinkClass, Origin, PeerId, PeerMessage,
 };
+#[cfg(test)]
+use autobus_core::position::Cursor;
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
@@ -476,7 +478,7 @@ pub struct Core<S, R, C> {
     failing: Option<MonoTime>,
     // Writes of records, reads of them, the store's journal and the
     // registry's log.
-    disks: [Watch; 4],
+    disks: [Watch; 5],
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
@@ -495,7 +497,7 @@ pub struct Core<S, R, C> {
     #[cfg(test)]
     noted: BTreeMap<EpochKey, Offset>,
     #[cfg(test)]
-    asked: BTreeMap<ReadId, ReadRequest>,
+    asked: BTreeMap<ReadId, (ReadRequest, Option<Cursor>)>,
     #[cfg(test)]
     shorts: BTreeSet<ReadId>,
 }
@@ -561,6 +563,8 @@ pub(crate) enum Traced {
     Read {
         /// What was asked for.
         request: ReadRequest,
+        /// Where what was trimmed of the shard ended when it began.
+        trim: Option<Cursor>,
         /// What it gives.
         batch: ReadBatch,
         /// The state the node had applied.
@@ -836,6 +840,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let work = [
             (Disk::Records, store.writes),
             (Disk::Records, store.reads),
+            (Disk::Records, store.removals),
             (Disk::Journal, store.journal),
             (Disk::Registry, self.registry.disk()),
         ];
@@ -1692,7 +1697,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         let deadline = self.now + Duration::from_millis(request.wait_ms);
         #[cfg(test)]
-        self.asked.insert(id, request.clone());
+        self.asked.insert(id, (request.clone(), None));
         let opening = Opening {
             request,
             deadline,
@@ -1736,6 +1741,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             return;
         };
         let committed = self.committed_for(shard_id, reported);
+        #[cfg(test)]
+        if let Some((_, trim)) = self.asked.get_mut(&id) {
+            *trim = shard.trim;
+        }
         match Reader::new(request.clone(), &self.view, shard, committed) {
             Ok(reader) => {
                 // An epoch that has its only copy here ends for a reader
@@ -3295,7 +3304,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     fn end_read(&mut self, id: ReadId, result: Result<ReadBatch, ReadError>) {
         #[cfg(test)]
         if let Some(trace) = &self.trace
-            && let (Some(request), Ok(batch)) = (self.asked.remove(&id), &result)
+            && let (Some((request, trim)), Ok(batch)) = (self.asked.remove(&id), &result)
         {
             let shard = shard_of(&request.queue, self.view.cluster.shard_count);
             let current = self.view.shard(shard).and_then(|shard| shard.current);
@@ -3307,6 +3316,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Traced::Read {
                     request,
+                    trim,
                     batch: batch.clone(),
                     view: Arc::clone(&self.view),
                     sequences,
