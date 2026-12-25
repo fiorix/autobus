@@ -1019,7 +1019,7 @@ impl MemberState {
         }
     }
 
-    fn clean_tail(&self) -> Option<Offset> {
+    pub(crate) fn clean_tail(&self) -> Option<Offset> {
         self.tail
             .as_ref()
             .filter(|tail| tail.clean)

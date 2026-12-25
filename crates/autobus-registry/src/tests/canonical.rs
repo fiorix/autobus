@@ -973,3 +973,28 @@ fn a_report_is_restored_only_with_a_boot_of_its_member() {
         assert_eq!(refused, Err(expected), "{what}");
     }
 }
+
+#[test]
+fn a_clean_tail_is_restored_only_with_all_that_its_member_has_synced() {
+    let mut rig = Rig::new(3, 1, 3);
+    let key = rig.current();
+    let node = rig.epoch(key).replicas[1].node.0;
+    rig.reseat(&[], 0).expect("reseat");
+    let answers = rig.answers(key, &[(node, tail(true, 5, 0))]);
+    rig.run(Command::Fenced { key, answers }).expect("fenced");
+    let state = rig.registry.state().expect("state");
+    let with = |clean: bool, durable: u64| {
+        let mut state = state.clone();
+        let member = &mut Arc::make_mut(&mut state.shards[0].epochs[0]).members[1];
+        member.durable = offset(durable);
+        member.tail = Some(tail(clean, 5, 0));
+        restore(rig.applied(), state).map(|_| ())
+    };
+    let expected = SnapshotError::Inconsistent("a clean tail below what its member has synced");
+    assert_eq!(with(true, 6), Err(expected));
+    // A later boot can have lost what an earlier one had, and says so. And
+    // a fixed end cuts what is proven, but not the report.
+    for (clean, durable) in [(true, 5), (true, 3), (false, 6)] {
+        assert_eq!(with(clean, durable), Ok(()), "{clean} {durable}");
+    }
+}

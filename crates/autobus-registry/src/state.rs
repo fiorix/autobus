@@ -778,6 +778,15 @@ impl State {
                         .all(|member| self.has_sound_report(member)),
                     "a tail report of no boot of its member",
                 )?;
+                // An end is fixed at a clean tail without a loss, and would
+                // leave out what the member has beyond it.
+                ensure(
+                    epoch
+                        .members
+                        .iter()
+                        .all(|m| m.clean_tail().is_none_or(|tail| m.durable <= tail)),
+                    "a clean tail below what its member has synced",
+                )?;
                 ensure(
                     epoch.phase != Phase::Open
                         || !epoch.incarnations().any(|named| self.is_banned(named)),
