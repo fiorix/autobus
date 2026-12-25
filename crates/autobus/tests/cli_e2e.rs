@@ -23,6 +23,24 @@ use tempfile::tempdir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_autobus");
 
+// A port that is free and outside the system ephemeral range, so outgoing
+// connections do not claim it before or between node binds. Each call and
+// process starts in a disjoint slot in 20000..=32767.
+fn free_port() -> u16 {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    static CALLS: AtomicU16 = AtomicU16::new(0);
+    let slot = CALLS.fetch_add(1, Ordering::Relaxed) % 10;
+    let process = (std::process::id() % 1_000) as u16;
+    let first = 20_000 + process * 10 + slot;
+    (first..32_768)
+        .step_by(10)
+        .chain((20_000 + slot..first).step_by(10))
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
+}
+
 async fn spawn_server(
     backend: Arc<StubBackend>,
 ) -> (SocketAddr, IngressHandle, tokio::task::JoinHandle<()>) {
@@ -3662,7 +3680,6 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
 #[tokio::test]
 async fn cli_shard_confirm_stop_against_real_node() {
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
 
     use autobus_nats::{ShardConfirmStopResponse, ShardInfoResponse};
 
@@ -3717,11 +3734,7 @@ async fn cli_shard_confirm_stop_against_real_node() {
     let unpriv_seed = NKeySeed::generate_user();
     let unpriv_key_path = write_seed_file(dir.path(), "unpriv.nk", &unpriv_seed);
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .expect("free port")
-        .local_addr()
-        .expect("local_addr")
-        .port();
+    let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let url = format!("ws://{listen}");
 
@@ -6201,7 +6214,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
 #[tokio::test]
 async fn cli_shard_force_end_against_real_node() {
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
 
     use autobus_nats::{NodeListResponse, ShardForceEndResponse, ShardInfoResponse};
 
@@ -6254,11 +6266,7 @@ async fn cli_shard_force_end_against_real_node() {
     let data = dir.path().join("data");
     let admin_key_path = dir.path().join("admin.nk");
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .expect("free port")
-        .local_addr()
-        .expect("local_addr")
-        .port();
+    let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let url = format!("ws://{listen}");
 
