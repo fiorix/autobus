@@ -1101,8 +1101,11 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             changes.push(Entry::CopyScan(high));
         }
     }
+    let mut startup = found.startup;
     if !changes.is_empty() {
         finish(journal.append(d, changes))?;
+        // That took room, or made some.
+        startup.full = d.full(0, false)?;
     }
     let files = Partitions {
         config,
@@ -1121,7 +1124,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         files,
         allocations: found.allocations,
         headroom: d.headroom()?,
-        startup: found.startup,
+        startup,
         blocks: found.blocks,
         coverage: found.coverage,
         lost: found.lost,
