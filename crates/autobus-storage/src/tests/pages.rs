@@ -342,6 +342,21 @@ fn a_page_that_goes_on_is_given_up_when_its_time_is_over() {
         }
     }
     assert!((4..30).contains(&late), "{late}");
+
+    // Nor is it read to its end first.
+    let steps = |now| {
+        let (_d, mut s, _, op) = ten_blocks();
+        s.submit(StoreOp::Read(op), NOW).unwrap();
+        s.advance(now, 0);
+        let mut steps = 0;
+        while s.poll().is_none() {
+            assert!(s.step(Worker::Cold(0)));
+            steps += 1;
+        }
+        steps
+    };
+    let (all, few) = (steps(NOW), steps(MonoTime::from_millis(60_001)));
+    assert!(few * 3 < all, "{few} of {all}");
 }
 
 #[test]
