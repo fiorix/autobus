@@ -4987,6 +4987,9 @@ mod hosts {
         (host, handle)
     }
 
+    // The node timeout of a cluster of one, which is not the default.
+    const SOLO_TIMEOUT: Duration = Duration::from_secs(4);
+
     // The same, with the log its registry stands on.
     fn solo_on_log(
         advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
@@ -5000,6 +5003,7 @@ mod hosts {
             max_dedup_window_ms: 120_000,
             settings: Settings {
                 replication: 1,
+                node_timeout_ms: SOLO_TIMEOUT.as_millis() as u64,
                 ..Settings::default()
             },
             node_key: NodeKey([1; 32]),
@@ -5084,6 +5088,7 @@ mod hosts {
         fn registry(&self, _: Origin, _: RegistryMessage) {}
 
         fn probe(&self, probe: crate::Probe) -> bool {
+            assert_eq!(probe.patience, SOLO_TIMEOUT);
             self.0
                 .try_send(LinkEvent::Probed(probe.probe, Some(self.1)))
                 .is_ok()
@@ -5122,7 +5127,7 @@ mod hosts {
             running.abort();
             let _ = running.await;
             let left = handle.ready_for().expect("ready when the loop stopped");
-            assert!(left <= Duration::from_secs(5), "{left:?}");
+            assert!(left <= SOLO_TIMEOUT, "{left:?}");
             // The last proof of contact runs out by the clock, and with
             // it what the edge admits on: there is no flag that somebody
             // would have to clear.

@@ -241,18 +241,22 @@ pub enum Alert {
     },
 }
 
-/// A question the registry has before it lets a boot through: who
-/// answers at a node's address under that node's key.
+/// A question the registry has, before it lets a boot through or to see
+/// that a node can be reached: who answers at a node's address under that
+/// node's key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Probe {
     /// Names the question.
     pub probe: u64,
-    /// The node whose boot is asked for.
+    /// The node that is asked for.
     pub node: NodeId,
     /// Its registered URL.
     pub url: String,
     /// Its pinned key.
     pub key: NodeKey,
+    /// How long the registry waits for the answer. One that comes later
+    /// counts as none.
+    pub patience: Duration,
 }
 
 /// What came of a question to the registry.
@@ -2263,6 +2267,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 node,
                 url,
                 key,
+                patience: Duration::from_millis(self.view.cluster.settings.node_timeout_ms),
             }),
             // A proposal is conditional at the registry. Its outcome shows
             // in the next view, and the machines make it again if not.

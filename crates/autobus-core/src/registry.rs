@@ -2217,14 +2217,16 @@ pub enum RegistryEvent {
     /// begin, and after a start until enough voters have been heard. It is
     /// what this node knows, so no command is accepted or refused by it.
     VotersHoldAll(bool),
-    /// The handle needs to know who answers at `url` before it lets a
-    /// boot of `node` through: a live original refuses the boot. The
-    /// consumer opens a new connection there and answers with
-    /// [`RegistryClient::probed`].
+    /// The handle needs to know who answers at `url`. It asks before it
+    /// lets a boot of `node` through, which a live original refuses, and
+    /// from time to time to see that new connections to `node` still work.
+    /// The consumer opens a new one there and answers with
+    /// [`RegistryClient::probed`]. An answer that takes longer than
+    /// `node_timeout` counts as none.
     ProbeNode {
         /// Names the question.
         probe: u64,
-        /// The node whose boot is asked for.
+        /// The node that is asked for.
         node: NodeId,
         /// Its registered URL.
         url: String,

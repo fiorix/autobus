@@ -29,8 +29,8 @@ use crate::core::Probe;
 use crate::daemon::Notice;
 use crate::host::{Dial, Handle, LinkEvent, LinkEvents, Links, Reached, SystemClock};
 
-/// How long a probe of another node's address may take. A voter holds a
-/// boot back for the answer, so it is short.
+/// How long a probe of another node's address may take at most. A voter
+/// holds a boot back for the answer, so it is short.
 const PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the admission of one node may take, from its request to its
@@ -131,7 +131,8 @@ impl Links for NodeLinks {
         let peer = self.peer.clone();
         let answers = self.answers.clone();
         tokio::spawn(async move {
-            let found = peer.probe(&probe.url, Some(probe.key), PROBE_WAIT).await;
+            let wait = probe_wait(probe.patience);
+            let found = peer.probe(&probe.url, Some(probe.key), wait).await;
             // Who the answering process says it is, and nothing more. A
             // process that holds the key and names no node, as one that
             // is still joining does, is reported as nobody: it is not
@@ -141,6 +142,12 @@ impl Links for NodeLinks {
         });
         true
     }
+}
+
+// How long to try for a voter that waits for `patience`. Half of it leaves
+// time for the answer to reach the voter, which a full queue can delay.
+fn probe_wait(patience: Duration) -> Duration {
+    PROBE_WAIT.min(patience / 2)
 }
 
 // Answers on the connection of the request. When that is gone, whoever asked
@@ -699,6 +706,14 @@ mod tests {
         class: Bulk,
         queued_bytes: 8 << 20,
     };
+
+    #[test]
+    fn a_probe_ends_well_before_the_voter_gives_up_on_it() {
+        let wait = |patience| probe_wait(Duration::from_millis(patience));
+        assert_eq!(wait(60_000), PROBE_WAIT);
+        assert_eq!(wait(5_000), Duration::from_millis(2_500));
+        assert_eq!(wait(1_000), Duration::from_millis(500));
+    }
 
     #[test]
     fn who_waits_for_a_page_hears_that_the_queue_had_no_room_for_it() {
