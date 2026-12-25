@@ -840,3 +840,28 @@ fn one_of_four_voters_leaves_while_another_is_down() {
     network.level();
     assert_eq!(network.view(third).cluster.voters, ids(&[1, 2, 3]));
 }
+
+/// Only who hears of a new voter can tell that it is ready, and that need
+/// not be the leader.
+#[test]
+fn a_change_does_not_wait_for_a_leader_that_cannot_reach_the_new_voter() {
+    let mut network = cluster(3, 1, 4, 71);
+    network.boot_all();
+    go_on(&mut network, 5);
+    let (second, fourth) = (NodeId(2), NodeId(4));
+    network.cut(FIRST, fourth);
+    network.cut(fourth, FIRST);
+    go_on(&mut network, 10);
+    assert!(network.view(second).nodes[&fourth].up);
+    let expect = network.view(second).cluster.elected;
+    let outcome = network.submit(second, promote(expect.0, &[4]));
+    assert!(
+        matches!(outcome, Ok(Applied::Promote { .. })),
+        "{outcome:?}"
+    );
+    go_on_until(&mut network, second, &[1, 2, 3, 4]);
+    assert_eq!(leaders(&mut network), [FIRST]);
+    network.heal();
+    network.level();
+    assert_eq!(network.view(fourth).cluster.voters.len(), 4);
+}
