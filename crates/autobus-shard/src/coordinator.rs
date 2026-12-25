@@ -1316,12 +1316,14 @@ impl Coordinator {
         } else {
             // Give the remaining members a moment to answer clean, unless
             // one already answered dirty or none remains. One that the
-            // voters took down for its silence is not waited for. One that
-            // reported its own shutdown is: it answers while it stops. The
-            // wait runs from the first answer that came to this node.
+            // voters took down for its silence is not waited for, and nor
+            // is one that is blocked or removed, whose word does not count.
+            // One that reported its own shutdown is: it answers while it
+            // stops. The wait runs from the first answer that came to this
+            // node.
             let silent = epoch.replicas.iter().any(|member| {
                 let known = self.view.nodes.get(&member.node);
-                known.is_some_and(|node| !node.up && !node.stopped)
+                known.is_some_and(|node| !node.state.is_member() || (!node.up && !node.stopped))
                     && !recovery.answers.contains_key(&member.node)
             });
             if !any_dirty && !all_answered && !silent {
