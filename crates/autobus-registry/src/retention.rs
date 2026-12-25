@@ -15,7 +15,7 @@ use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::registry::{Applied, Mark, Outcome, Phase, Rejected, Release};
 
 use crate::apply::Changes;
-use crate::state::{EpochState, Shard, State};
+use crate::state::{Cluster, EpochState, Shard, State};
 
 impl State {
     /// Marks what `from` has committed, wherever that can be marked now.
@@ -59,11 +59,7 @@ impl State {
     /// Why `key` is not among the epochs of `shard`: it is trimmed, or this
     /// state has not heard of it.
     pub(crate) fn why_missing(&self, shard: &Shard, key: EpochKey) -> Rejected {
-        // Generations have an order only in their history.
-        let place = |generation| {
-            let known = &self.cluster.generations;
-            known.iter().position(|known| *known == generation)
-        };
+        let place = |generation| self.cluster.place(generation);
         let before = |floor: &LogPoint| {
             let floor = (place(floor.generation), floor.epoch);
             place(key.generation).is_some_and(|of| (Some(of), key.epoch) < floor)
@@ -186,7 +182,11 @@ impl Shard {
     }
 
     /// Checks what [`mark`](Self::mark) and [`age`](Self::age) maintain.
-    pub(crate) fn check_retention(&self, now_ms: u64) -> Result<(), &'static str> {
+    pub(crate) fn check_retention(
+        &self,
+        cluster: &Cluster,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
         let ensure = |ok: bool, what| if ok { Ok(()) } else { Err(what) };
         let later = self.epochs.iter().skip(1);
         ensure(
@@ -206,9 +206,12 @@ impl Shard {
             // What was trimmed came before the first record of the epoch.
             Some(Cursor::At { offset, .. }) if offset == Offset::ZERO => false,
             Some(Cursor::GenerationStart(_)) => false,
-            Some(trim) => {
-                trim.generation() != epoch.key.generation || trim < epoch.cursor(Offset::ZERO)
+            Some(trim) if trim.generation() == epoch.key.generation => {
+                trim < epoch.cursor(Offset::ZERO)
             }
+            Some(trim) => cluster
+                .place(trim.generation())
+                .is_some_and(|place| Some(place) < cluster.place(epoch.key.generation)),
             None => true,
         };
         ensure(
