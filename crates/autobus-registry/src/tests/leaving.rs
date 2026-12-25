@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use autobus_core::id::{NodeId, Paths, ReplicaId, Slot};
-use autobus_core::registry::{Applied, Command, Concern, RegistryEvent, Rejected};
+use autobus_core::registry::{Applied, Command, Concern, RegistryClient, RegistryEvent, Rejected};
 use autobus_core::wire::RegistryMessage;
 
 use super::cluster::{Cluster, LONG, cluster};
@@ -511,6 +511,47 @@ fn it_is_asked_again_who_holds_all_when_voters_begin() {
         network.lose_if(|_, _, _, _| false);
         network.pass(5 * SECOND);
         assert!(network.holds_all(FIRST));
+    }
+}
+
+/// Whoever waits for a barrier goes by what was said last before it.
+#[test]
+fn no_barrier_comes_before_the_word_on_the_voters_that_it_proves() {
+    for (seed, behind) in [(34, 3), (35, 5)] {
+        let mut network = cluster(3, 2, 4, seed);
+        network.boot_all();
+        network.pass(5 * SECOND);
+        let behind = NodeId(behind);
+        network.lose_if(move |to, _, _, _| to == behind);
+        let expect = network.view(FIRST).cluster.elected;
+        network
+            .submit(FIRST, promote(expect.0, &[4]))
+            .expect("recorded");
+        decided_change(&mut network, FIRST);
+        settle(&mut network, FIRST);
+        assert_eq!(network.view(FIRST).cluster.voters.len(), 4);
+        assert_eq!(network.view(behind).cluster.voters.len(), 3);
+        assert!(network.holds_all(behind), "of the voters that it knows");
+
+        // It hears what was decided, and not what the others have.
+        network.lose_if(move |to, _, message, _| {
+            to == behind && !matches!(message, RegistryMessage::Consensus(_))
+        });
+        network.deaf.insert(behind);
+        let now = network.now();
+        let registry = network.registry(behind).expect("running");
+        let barrier = registry.read_barrier(now);
+        network.pass(3 * SECOND);
+        let registry = network.registry(behind).expect("running");
+        let events: Vec<_> = std::iter::from_fn(|| registry.poll()).collect();
+        let is_barrier = |event: &RegistryEvent| matches!(event, RegistryEvent::Barrier { request, .. } if *request == barrier);
+        let at = events.iter().position(is_barrier).expect("answered");
+        let word = events[..at].iter().rev().find_map(|event| match event {
+            RegistryEvent::VotersHoldAll(holds_all) => Some(*holds_all),
+            _ => None,
+        });
+        assert_eq!(network.view(behind).cluster.voters.len(), 4);
+        assert_eq!(word, Some(false), "{behind}: {events:?}");
     }
 }
 
