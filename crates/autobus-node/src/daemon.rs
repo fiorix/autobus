@@ -32,7 +32,7 @@ use autobus_nats::peer::{
     JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
     peer_transport,
 };
-use autobus_nats::{NKeySeed, Server, ServerConfig};
+use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
 use autobus_registry::{
     Admitted, LocalRegistry, OpenError, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis,
 };
@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{Alert, Config, Core, Status};
 use crate::disk::SILENT;
-use crate::host::{Handle, Host, Readiness, SystemClock, Wakeup};
+use crate::host::{Edge, Handle, Host, Readiness, SystemClock, Wakeup};
 use crate::peers::{self, Wire};
 
 const NODE_FILE: &str = "node.json";
@@ -1018,6 +1018,16 @@ async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, String> {
     }
 }
 
+impl Edge for IngressHandle {
+    fn changed(&self, key: ClientKey) {
+        self.revoke_key(key);
+    }
+
+    fn moved(&self, urls: &[String]) {
+        self.update_connect_urls(urls.to_vec());
+    }
+}
+
 // The client address a node advertises, as `host:port`.
 fn client_address(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -1259,6 +1269,7 @@ pub async fn run(
     let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), edge)
         .await
         .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
+    let host = host.with_edge(Box::new(ingress.clone()));
     notify(Notice::Listening(ingress.local_addr()));
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());

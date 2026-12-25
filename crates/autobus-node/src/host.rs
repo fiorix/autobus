@@ -31,7 +31,9 @@ use autobus_core::ingress::{
 };
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
-use autobus_core::registry::{Command, Outcome, RegistryClient, RegistryView};
+use autobus_core::registry::{
+    Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView,
+};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -276,6 +278,57 @@ impl Handle {
     }
 }
 
+impl Handle {
+    // Finds out what `command` counts on and the registry cannot know: that
+    // the nodes answer which it takes for alive, or that a node is there at
+    // the address it is to have.
+    async fn reach_for(&self, caller: ClientKey, command: &Command) -> Result<(), AdminError> {
+        let counts = match command {
+            Command::Remove { force, .. } => *force,
+            Command::UpdateNode { change, .. } => change.url.is_some(),
+            _ => false,
+        };
+        if !counts {
+            return Ok(());
+        }
+        let view = self.registry().await.map_err(|_| AdminError::NotReady)?;
+        // The registry refuses it. This node calls no address for somebody
+        // who may not ask for that.
+        if !view.permissions(&caller).contains(Permissions::ADMIN) {
+            return Ok(());
+        }
+        let dial = self.shared.dial.get().map(|dial| &**dial);
+        match command {
+            // By force a node goes although it has copies. That none of them
+            // is the last one goes by who is up, and a node that has just
+            // died counts as up until the voters notice.
+            Command::Remove { node, .. } => reach_all_but(&view, *node, dial).await,
+            // The others dial the address on record. With a wrong one the
+            // node is lost to them once its links break.
+            Command::UpdateNode { node, change, .. } => reach_at(&view, *node, change, dial).await,
+            _ => Ok(()),
+        }
+    }
+}
+
+// Whether `node` itself answers at the address that `change` gives it.
+async fn reach_at(
+    view: &RegistryView,
+    node: NodeId,
+    change: &NodeChange,
+    dial: Option<&dyn Dial>,
+) -> Result<(), AdminError> {
+    let known = view.nodes.get(&node);
+    let member = known.filter(|known| known.state != NodeState::Removed);
+    // The registry knows better what is wrong with one that is not there.
+    let (Some(known), Some(url)) = (member, &change.url) else {
+        return Ok(());
+    };
+    let dial = dial.ok_or(AdminError::NotReached { node })?;
+    let reached = dial.reach(url.clone(), known.key).await;
+    reached.then_some(()).ok_or(AdminError::NotReached { node })
+}
+
 /// Opens a new connection to every node that counts as up in `view`, other
 /// than `gone`. The error names one that does not answer.
 pub(crate) async fn reach_all_but(
@@ -425,18 +478,7 @@ impl Backend for Handle {
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
         let handle = self.clone();
         async move {
-            // By force a node goes although it has copies. That none of them
-            // is the last one goes by who is up, and a node that has just
-            // died counts as up until the voters notice.
-            if let Command::Remove {
-                node, force: true, ..
-            } = &command
-            {
-                let view = handle.registry().await;
-                let view = view.map_err(|_| AdminError::NotReady)?;
-                let dial = handle.shared.dial.get().map(|dial| &**dial);
-                reach_all_but(&view, *node, dial).await?;
-            }
+            handle.reach_for(caller, &command).await?;
             handle.ask(Some(caller), command).await
         }
     }
@@ -446,14 +488,19 @@ impl Backend for Handle {
         caller: ClientKey,
         command: Command,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
-        let calls = self.calls.clone();
+        let handle = self.clone();
         async move {
             let (reply, outcome) = oneshot::channel();
-            let call = Call::Rehearse(caller, command, reply);
-            if calls.send(call).await.is_err() {
+            let call = Call::Rehearse(caller, command.clone(), reply);
+            if handle.calls.send(call).await.is_err() {
                 return Err(AdminError::NotReady);
             }
-            outcome.await.unwrap_or(Err(AdminError::NotReady))
+            let outcome = outcome.await.unwrap_or(Err(AdminError::NotReady))?;
+            // What the registry has against it comes first.
+            if outcome.is_ok() {
+                handle.reach_for(caller, &command).await?;
+            }
+            Ok(outcome)
         }
     }
 }
@@ -572,6 +619,16 @@ impl Links for NoLinks {
     fn registry(&self, _: Origin, _: RegistryMessage) {}
 }
 
+/// The client edge, as the loop uses it. No call may block.
+pub(crate) trait Edge: Send {
+    /// What `key` may do has changed. The view that says so is out already,
+    /// so whoever asks from now on is told of it.
+    fn changed(&self, key: ClientKey);
+
+    /// The client addresses of the cluster are now `urls`.
+    fn moved(&self, urls: &[String]);
+}
+
 /// The host loop of one node.
 pub struct Host<S, R> {
     core: Core<S, R, SystemClock>,
@@ -582,6 +639,8 @@ pub struct Host<S, R> {
     info: ServerInfo,
     advertise: ConnectUrls,
     links: Box<dyn Links>,
+    // Nobody to tell while no clients are served.
+    edge: Option<Box<dyn Edge>>,
     // The events of the links by class, each absent for a node without
     // links or once its queue has closed.
     control: Option<mpsc::Receiver<LinkEvent>>,
@@ -629,6 +688,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             info,
             advertise: Box::new(connect_urls),
             links: Box::new(NoLinks),
+            edge: None,
             control: None,
             data: None,
             bulk: None,
@@ -645,6 +705,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         self.control = Some(events.control);
         self.data = Some(events.data);
         self.bulk = Some(events.bulk);
+        self
+    }
+
+    /// Gives the node the edge that its clients are connected to.
+    #[must_use]
+    pub(crate) fn with_edge(mut self, edge: Box<dyn Edge>) -> Self {
+        self.edge = Some(edge);
         self
     }
 
@@ -923,7 +990,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             }
         }
         let urls = (self.advertise)(&view);
-        if urls != self.info.connect_urls || view.cluster.max_payload != self.info.max_payload {
+        let moved = urls != self.info.connect_urls;
+        if moved || view.cluster.max_payload != self.info.max_payload {
             self.info.connect_urls = urls;
             self.info.max_payload = view.cluster.max_payload;
             *self
@@ -932,12 +1000,36 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = self.info.clone();
         }
-        *self
+        let before = self
             .shared
             .view
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(view);
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::clone(&view));
+        // Only now: a client that is let in again asks the view.
+        let Some(edge) = &self.edge else { return };
+        if let Some(before) = before {
+            for key in changed_keys(&before, &view) {
+                edge.changed(key);
+            }
+        }
+        if moved {
+            edge.moved(&self.info.connect_urls);
+        }
     }
+}
+
+// The keys that may do more or less than they could. One that is new has no
+// connections yet.
+fn changed_keys(before: &RegistryView, now: &RegistryView) -> Vec<ClientKey> {
+    if Arc::ptr_eq(&before.keys, &now.keys) {
+        return Vec::new();
+    }
+    let known = before.keys.iter();
+    known
+        .filter(|(key, could)| now.permissions(key) != could.permissions)
+        .map(|(key, _)| *key)
+        .collect()
 }
 
 // The next event of one queue, or never when the node has none.

@@ -528,6 +528,7 @@ mod tests {
                 change: None,
                 configured: Slot(0),
                 elected: Slot(0),
+                rebalance: None,
             }),
             nodes: Arc::new(BTreeMap::from([(NodeId(3), node)])),
             keys: Arc::default(),
