@@ -17,7 +17,28 @@ fn one_queue_per_shard() -> Vec<String> {
     (0..SHARDS).map(in_shard).collect()
 }
 
+// Has nodes look at each other every `every` ms, and give up after the times
+// that go with it. For a second they are the default.
+fn timers(every: u64) -> SettingsChange {
+    SettingsChange {
+        liveness_interval_ms: Some(every),
+        node_timeout_ms: Some(5 * every),
+        store_timeout_ms: Some(3 * every),
+        ..SettingsChange::default()
+    }
+}
+
 impl Cluster {
+    fn configure(&mut self, change: SettingsChange) {
+        let command = Command::SetConfig {
+            by: ADMIN,
+            expect: self.view().cluster.configured,
+            change: Box::new(change),
+            force: true,
+        };
+        assert!(matches!(self.ask(1, command, false), Ok(Ok(_))));
+    }
+
     // Asks `node` as an admin and returns what it says.
     fn ask(&mut self, node: u64, command: Command, dry: bool) -> Result<Outcome, AdminError> {
         let core = self.core(node);
@@ -67,7 +88,7 @@ impl Cluster {
         let through = running[dice.roll(running.len() as u64) as usize];
         let node = 1 + dice.roll(self.members.len() as u64);
         let view = self.view();
-        let command = match dice.roll(10) {
+        let command = match dice.roll(12) {
             0..=3 => self.drain_of(node, dice.roll(4) == 0),
             4..=6 => self.undrain_of(node),
             kind => {
@@ -76,6 +97,10 @@ impl Cluster {
                         replication: Some(1 + 2 * dice.roll(2) as u8),
                         ..SettingsChange::default()
                     },
+                    10.. => {
+                        let every = [300, 1_000, 2_000][dice.roll(3) as usize];
+                        timers(every)
+                    }
                     _ => SettingsChange {
                         max_planned_moves: Some(dice.roll(4) as u32),
                         max_stalled_moves: Some(dice.roll(3) as u32),
@@ -99,19 +124,11 @@ impl Cluster {
 
     // The operator goes home: moves may start, and there are nodes to go to.
     pub(super) fn end_of_shift(&mut self) {
-        let configured = self.view().cluster.configured;
-        let change = SettingsChange {
+        self.configure(SettingsChange {
             max_planned_moves: Some(2),
             max_stalled_moves: Some(2),
-            ..SettingsChange::default()
-        };
-        let command = Command::SetConfig {
-            by: ADMIN,
-            expect: configured,
-            change: Box::new(change),
-            force: true,
-        };
-        assert!(matches!(self.ask(1, command, false), Ok(Ok(_))));
+            ..timers(1_000)
+        });
         for node in self.nodes() {
             self.members[node as usize - 1].disk.set_full(false);
         }
@@ -359,6 +376,97 @@ fn a_shard_leaves_a_full_disk_only_for_one_with_room() {
     cluster.pass(1_000);
     assert_ne!(cluster.sequencer("orders"), Some(node));
     assert_eq!(cluster.publish(node, "orders", None), Ok((2, 1, false)));
+}
+
+#[test]
+fn a_shard_stays_where_it_is_if_all_disks_but_that_of_its_sequencer_are_full() {
+    let mut cluster = Cluster::strict(4);
+    assert_eq!(cluster.publish(1, "orders", None), Ok((1, 1, false)));
+    let node = cluster.sequencer("orders").expect("an epoch");
+    let set_full = |cluster: &Cluster, full| {
+        for other in cluster.nodes().filter(|other| *other != node) {
+            cluster.members[other as usize - 1].disk.set_full(full);
+        }
+    };
+    set_full(&cluster, true);
+    for _ in 0..3 {
+        cluster.pass(1_000);
+        let taken = cluster.publish(node, "orders", None);
+        assert_eq!(taken, Err(PublishError::CapacityExhausted));
+    }
+    assert_eq!(cluster.current("orders"), Some(1));
+    set_full(&cluster, false);
+    cluster.pass(1_000);
+    assert_eq!(cluster.publish(node, "orders", None), Ok((1, 2, false)));
+}
+
+#[test]
+fn a_record_that_is_on_its_way_when_a_disk_fills_up_waits_for_room() {
+    let mut cluster = Cluster::strict(4);
+    let has_seat = |cluster: &Cluster, name: &str, node| {
+        let view = cluster.view();
+        let epoch = view.shard(shard_of(&queue(name), SHARDS));
+        let epoch = epoch.and_then(|shard| shard.current()).expect("an epoch");
+        epoch.replica(NodeId(node)).is_some()
+    };
+    let mut names = one_queue_per_shard().into_iter();
+    let name = names.find(|name| has_seat(&cluster, name, 4));
+    let name = name.expect("node 4 has a seat");
+    let sequencer = cluster.sequencer(&name).expect("an epoch");
+    assert_eq!(cluster.publish(1, &name, None), Ok((1, 1, false)));
+    let mut others = cluster.nodes().filter(|node| *node != sequencer).rev();
+    let member = others.find(|node| has_seat(&cluster, &name, *node));
+    let member = member.expect("three members");
+    let mut others = cluster.nodes();
+    let other = others.find(|node| !has_seat(&cluster, &name, *node));
+    let other = other.expect("a fourth node");
+
+    // The fourth node has no room, so there is nowhere to go. The member gets
+    // the record only once its own disk is full.
+    let set_full = |cluster: &Cluster, node: u64, full| {
+        cluster.members[node as usize - 1].disk.set_full(full);
+    };
+    set_full(&cluster, other, true);
+    cluster.cut(sequencer, member);
+    let token = cluster.submit(sequencer, &name, None);
+    set_full(&cluster, member, true);
+    cluster.pass(1_000);
+    for node in [other, member] {
+        assert!(cluster.view().nodes[&NodeId(node)].full);
+    }
+    cluster.heal(sequencer, member);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+        assert_eq!(cluster.acked(sequencer, token), None);
+        let taken = cluster.publish(sequencer, &name, None);
+        assert_eq!(taken, Err(PublishError::CapacityExhausted));
+    }
+    assert_eq!(cluster.current(&name), Some(1));
+
+    // The store may see that there is room only after it refused once more.
+    set_full(&cluster, member, false);
+    cluster.pass(1_000);
+    cluster.pass(1_000);
+    assert_eq!(cluster.acked(sequencer, token), Some(Ok((1, 2, false))));
+    assert_eq!(cluster.publish(1, &name, None), Ok((1, 3, false)));
+}
+
+#[test]
+fn nodes_stay_ready_when_the_time_for_a_proof_of_contact_gets_shorter() {
+    let mut cluster = Cluster::strict(3);
+    cluster.configure(timers(60_000));
+    // The last proof is some time old, and the next one far away.
+    for _ in 0..3 {
+        cluster.pass(60_000);
+    }
+    cluster.pass(1_000);
+    cluster.configure(timers(1_000));
+    for second in 0..70 {
+        cluster.pass(1_000);
+        for node in cluster.nodes() {
+            assert!(cluster.core(node).is_ready(), "node {node}, {second} s");
+        }
+    }
 }
 
 #[test]

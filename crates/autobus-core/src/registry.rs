@@ -1441,7 +1441,20 @@ impl RegistryView {
     /// waits for a node, and otherwise for a free slot. It is the same for
     /// every shard.
     pub fn has_place(&self) -> bool {
-        let taking = |role| self.nodes.values().filter(move |n| n.takes_seat(role));
+        self.has_place_among(|_| true)
+    }
+
+    /// The same without a seat on `node`. It can have told that it is full
+    /// before the registry knows.
+    pub fn has_place_besides(&self, node: NodeId) -> bool {
+        self.has_place_among(|other| other != node)
+    }
+
+    fn has_place_among(&self, counts: impl Fn(NodeId) -> bool) -> bool {
+        let taking = |role| {
+            let nodes = self.nodes.iter().filter(|(id, _)| counts(**id));
+            nodes.filter(move |(_, node)| node.takes_seat(role))
+        };
         let need = usize::from(self.cluster.settings.replication);
         taking(Roles::STORAGE).count() >= need && taking(Roles::SEQUENCER).next().is_some()
     }
@@ -2935,6 +2948,13 @@ mod tests {
             has_place(|node| node.roles = Roles::STORAGE),
             (false, false)
         );
+        // One node more than an epoch needs, and one is not counted.
+        let more = [1, 2, 3, 4].map(|node| node_view(node, NodeState::Active));
+        for (nodes, expected) in [(&more[..3], false), (&more, true)] {
+            let view = view(3, nodes, Vec::new());
+            assert!(view.has_place());
+            assert_eq!(view.has_place_besides(NodeId(2)), expected);
+        }
 
         // A shard that is handed off already does not wait for a move, and
         // it is stalled once nothing of it went on for a minute.
