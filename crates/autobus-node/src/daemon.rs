@@ -896,6 +896,12 @@ async fn admission(
                     zone.as_deref().unwrap_or("-"),
                     autobus_nats::roles_to_strings(roles).join(",")
                 ),
+                JoinRefusal::Unknown
+                | JoinRefusal::OtherGeneration
+                | JoinRefusal::StillVotes
+                | JoinRefusal::StillRuns
+                | JoinRefusal::OtherBoot
+                | JoinRefusal::Rebound { .. } => "it answered something else".to_owned(),
             };
             return Err(Error::new(format!("{seed} refused the join: {why}")));
         }
