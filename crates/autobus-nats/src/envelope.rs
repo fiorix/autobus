@@ -110,6 +110,10 @@ pub struct ErrorBody {
     /// the node in open or unrecovered epochs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<u32>,
+    /// Present on `node_not_reached` errors to identify the node that counts as
+    /// up in the registry view but did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<u64>,
 }
 
 impl ErrorBody {
@@ -134,6 +138,7 @@ impl ErrorBody {
             concerns: None,
             node_state: None,
             shards: None,
+            node: None,
         }
     }
 }
@@ -198,19 +203,49 @@ impl ErrorEnvelope {
 
     /// Builds an envelope from a backend [`AdminError`].
     pub fn from_admin_error(err: AdminError) -> Self {
-        let (code, err_code, retryable, reason) = match err {
-            AdminError::NotReady => (503, ERR_CODE_TEMPORARY_UNAVAILABLE, true, "not_ready"),
-            AdminError::NotAdmin => (403, ERR_CODE_PERMISSION_DENIED, false, "permission_denied"),
-            AdminError::TooLarge => (413, ERR_CODE_TOO_LARGE, false, "too_large"),
-            AdminError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME, false, "unknown_outcome"),
-        };
-        Self::from_body(ErrorBody::new(
-            code,
-            err_code,
-            err.to_string(),
-            retryable,
-            reason,
-        ))
+        match err {
+            AdminError::NotReady => Self::from_body(ErrorBody::new(
+                503,
+                ERR_CODE_TEMPORARY_UNAVAILABLE,
+                err.to_string(),
+                true,
+                "not_ready",
+            )),
+            AdminError::NotAdmin => Self::from_body(ErrorBody::new(
+                403,
+                ERR_CODE_PERMISSION_DENIED,
+                err.to_string(),
+                false,
+                "permission_denied",
+            )),
+            AdminError::TooLarge => Self::from_body(ErrorBody::new(
+                413,
+                ERR_CODE_TOO_LARGE,
+                err.to_string(),
+                false,
+                "too_large",
+            )),
+            AdminError::NotReached { node } => {
+                let mut error = ErrorBody::new(
+                    503,
+                    ERR_CODE_TEMPORARY_UNAVAILABLE,
+                    format!(
+                        "node {node} counts as up but did not answer; nothing was proposed; try again after a few seconds"
+                    ),
+                    true,
+                    "node_not_reached",
+                );
+                error.node = Some(node.0);
+                Self::from_body(error)
+            }
+            AdminError::UnknownOutcome => Self::from_body(ErrorBody::new(
+                504,
+                ERR_CODE_UNKNOWN_OUTCOME,
+                err.to_string(),
+                false,
+                "unknown_outcome",
+            )),
+        }
     }
 
     /// Builds an envelope from a registry [`Rejected`] outcome.
@@ -1131,5 +1166,25 @@ mod tests {
         let assigned_json = serde_json::to_string(&assigned).expect("still_assigned json");
         let assigned_rt: ErrorEnvelope = serde_json::from_str(&assigned_json).expect("round-trip");
         assert_eq!(assigned_rt, assigned);
+
+        let not_reached = ErrorEnvelope::from_admin_error(AdminError::NotReached {
+            node: autobus_core::id::NodeId(3),
+        });
+        assert_eq!(not_reached.error.code, 503);
+        assert_eq!(not_reached.error.err_code, ERR_CODE_TEMPORARY_UNAVAILABLE);
+        assert!(not_reached.error.retryable);
+        assert_eq!(not_reached.error.reason, "node_not_reached");
+        assert_eq!(not_reached.error.node, Some(3));
+        assert!(not_reached.error.description.contains("node 3"));
+        assert!(
+            not_reached
+                .error
+                .description
+                .contains("nothing was proposed")
+        );
+        assert!(not_reached.error.description.contains("try again"));
+        let nr_json = serde_json::to_string(&not_reached).expect("node_not_reached json");
+        let nr_rt: ErrorEnvelope = serde_json::from_str(&nr_json).expect("round-trip");
+        assert_eq!(nr_rt, not_reached);
     }
 }

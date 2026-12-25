@@ -4948,6 +4948,49 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
     assert_eq!(named.expect, 80);
     assert_eq!(named.changed_slot, Some(90));
 
+    // 7. AdminError::NotReached { node } maps to retryable 503 naming the node
+    //    (e.g. remove --force when another up node just died and does not answer).
+    backend.script_admin(Err(AdminError::NotReached { node: NodeId(3) }));
+    let not_reached = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: Some(90),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect_err("not reached");
+    let ClientError::Server(env) = not_reached else {
+        panic!("expected server error for NotReached");
+    };
+    assert_eq!(env.error.code, 503);
+    assert_eq!(env.error.err_code, ERR_CODE_TEMPORARY_UNAVAILABLE);
+    assert!(env.error.retryable);
+    assert_eq!(env.error.reason, "node_not_reached");
+    assert_eq!(env.error.node, Some(3));
+    assert!(env.error.description.contains("node 3"));
+    assert!(env.error.description.contains("nothing was proposed"));
+
+    // AdminError::NotReady on remove maps to retryable 503 (e.g. voters do not
+    // yet hold all prior slots after a recent voter change).
+    backend.script_admin(Err(AdminError::NotReady));
+    let not_ready = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: Some(90),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("not ready");
+    let ClientError::Server(env) = not_ready else {
+        panic!("expected server error for NotReady");
+    };
+    assert_eq!(env.error.code, 503);
+    assert_eq!(env.error.err_code, ERR_CODE_TEMPORARY_UNAVAILABLE);
+    assert!(env.error.retryable);
+    assert_eq!(env.error.reason, "not_ready");
+
     admin_client.close().await;
     read_client.close().await;
     pub_client.close().await;
