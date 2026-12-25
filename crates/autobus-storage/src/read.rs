@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, intersect, union};
 use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
@@ -21,6 +21,7 @@ pub(crate) enum Purpose {
 pub(crate) struct Scan {
     pub key: EpochKey,
     pub range: OffsetRange,
+    /// Which block has which part of the range, in order.
     pub blocks: Vec<(Arc<Block>, OffsetRange)>,
     pub hot: Hot,
     pub purpose: Purpose,
@@ -32,14 +33,42 @@ type Result<T> = std::result::Result<T, StoreError>;
 /// scan can succeed and still have seen damage.
 pub(crate) struct Outcome {
     pub result: Result<Option<ReadPage>>,
-    pub damaged: Vec<OffsetRange>,
+    pub broken: Vec<Broken>,
+}
+
+/// A block that does not give everything back. That concerns whoever relies
+/// on it, and not only the stretch and the epoch that were read.
+pub(crate) struct Broken {
+    pub block: Arc<Block>,
+    /// What is gone, if that is not all of it.
+    pub bad: Option<Vec<(EpochKey, Offset)>>,
+}
+
+impl Broken {
+    /// The parts of `held`, what the block counts for in `key`, that are
+    /// gone.
+    pub fn lost(&self, key: EpochKey, held: &[OffsetRange]) -> Vec<OffsetRange> {
+        let Some(bad) = &self.bad else {
+            return held.to_vec();
+        };
+        let bad = bad.iter().filter(|(of, _)| *of == key);
+        let bad = union(
+            bad.filter_map(|(_, at)| OffsetRange::new(*at, *at))
+                .collect(),
+        );
+        let parts = held.iter().flat_map(|part| {
+            let gone = bad.iter().filter_map(|gone| intersect(*part, *gone));
+            gone.collect::<Vec<_>>()
+        });
+        parts.collect()
+    }
 }
 
 impl From<StoreError> for Outcome {
     fn from(error: StoreError) -> Self {
         Self {
             result: Err(error),
-            damaged: Vec::new(),
+            broken: Vec::new(),
         }
     }
 }
@@ -139,9 +168,10 @@ struct Collector {
     used: u64,
     page: Option<ReadPage>,
     // The offsets in a row that are not here, once the first of them was
-    // met, and which of them are damaged.
+    // met, and whether any of them is damaged.
     lacking: Option<OffsetRange>,
-    damaged: Vec<OffsetRange>,
+    damaged: bool,
+    broken: Vec<Broken>,
 }
 
 impl Collector {
@@ -155,12 +185,11 @@ impl Collector {
             used: 0,
             page,
             lacking: None,
-            damaged: Vec::new(),
+            damaged: false,
+            broken: Vec::new(),
         }
     }
 
-    // A block that cannot be read is named whole, also where it reaches
-    // out of the stretch that was asked for.
     fn lack(&mut self, range: OffsetRange) {
         let first = self.lacking.map_or(range.first(), |run| run.first());
         self.lacking = OffsetRange::new(first, range.last());
@@ -175,28 +204,23 @@ impl Collector {
     }
 
     fn damage(&mut self, range: OffsetRange) {
-        match self.damaged.last_mut() {
-            Some(last) if last.last().next() == Some(range.first()) => {
-                *last = OffsetRange::new(last.first(), range.last()).expect("in order");
-            }
-            _ => self.damaged.push(range),
-        }
+        self.damaged = true;
         self.lack(range);
     }
 
     fn end(self, first: Offset, result: Result<()>) -> Outcome {
         let result = result.and_then(|()| match (self.lacking, self.page) {
             (Some(run), page) if page.as_ref().is_none_or(|p| p.scanned_through < first) => {
-                Err(match self.damaged[..] {
-                    [] => StoreError::Unavailable(run),
-                    _ => StoreError::Corrupt(run),
+                Err(match self.damaged {
+                    false => StoreError::Unavailable(run),
+                    true => StoreError::Corrupt(run),
                 })
             }
             (_, page) => Ok(page),
         });
         Outcome {
             result,
-            damaged: self.damaged,
+            broken: self.broken,
         }
     }
 
@@ -334,9 +358,6 @@ impl Scan {
         let mut partition = None;
         let reads_on = matches!(self.purpose, Purpose::Verify);
         for (entry, range) in &self.blocks {
-            if range.last() < self.range.first() || range.first() > self.range.last() {
-                continue;
-            }
             // Name the hole before a block behind it can turn out to be
             // damaged. The caller goes up to the first offset that is
             // missing here and asks another store for the rest.
@@ -380,7 +401,7 @@ impl Scan {
                     || matches!(&loaded, Some((_, Some(segment)))
                     if !segment.may_match(self.key, queue, addr, *start_ms))
                 {
-                    let through = range.last().min(self.range.last());
+                    let through = range.last();
                     out.page.as_mut().expect("page collector").scanned_through = through;
                     if through == self.range.last() {
                         return Ok(());
@@ -415,6 +436,10 @@ impl Scan {
                         let why = result.map_or_else(|e| e.to_string(), |_| "another stamp".into());
                         eprintln!("decode {path} at {}: {why}", addr.offset);
                     }
+                    out.broken.push(Broken {
+                        block: entry.clone(),
+                        bad: None,
+                    });
                     out.damage(*range);
                     if !reads_on {
                         return Ok(());
@@ -422,6 +447,12 @@ impl Scan {
                     continue;
                 }
             };
+            if !decoded.bad.is_empty() {
+                out.broken.push(Broken {
+                    block: entry.clone(),
+                    bad: Some(decoded.bad),
+                });
+            }
             // Whatever a decoded block has of its span and gives no record
             // for is damaged.
             let next = out.next;
@@ -431,7 +462,7 @@ impl Scan {
                 .filter(|(k, r)| *k == self.key && r.position().offset().get() >= next)
                 .map(|(_, r)| r)
                 .peekable();
-            let last = range.last().min(self.range.last()).get();
+            let last = range.last().get();
             while out.next <= last {
                 let at = Offset::new(out.next).expect("within the block");
                 if let Some(r) = records.next_if(|r| r.position().offset() == at) {

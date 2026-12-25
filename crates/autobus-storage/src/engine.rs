@@ -6,7 +6,7 @@ use std::time::Duration;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
-use autobus_core::range::{OffsetRange, intersect};
+use autobus_core::range::{OffsetRange, intersect, union};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
@@ -15,7 +15,7 @@ use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
 use crate::partition::{self, Batch, Block, Flush};
 use crate::pins::{PinUsage, Pins};
-use crate::read::{self, Purpose, Scan};
+use crate::read::{self, Broken, Purpose, Scan};
 use crate::worker::{Driver, Installation, Job, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
 
@@ -72,6 +72,11 @@ impl Epoch {
             retained_bytes: self.durable_bytes,
         }
     }
+}
+
+// The first of what two stretches name, with both where they touch.
+fn first_of(one: OffsetRange, other: OffsetRange) -> OffsetRange {
+    union(vec![one, other])[0]
 }
 
 enum AfterRead {
@@ -464,6 +469,14 @@ impl Store {
         Ok(Started::Pending(ticket))
     }
 
+    // The blocks with something of a stretch, the originals before the
+    // copies that take their place.
+    fn blocks_of(&self, key: EpochKey, range: OffsetRange) -> impl Iterator<Item = &Arc<Block>> {
+        let touches = move |of: &OffsetRange| intersect(*of, range).is_some();
+        let blocks = self.blocks.iter();
+        blocks.filter(move |block| block.ranges.get(&key).is_some_and(touches))
+    }
+
     fn scan(&self, key: EpochKey, range: OffsetRange, purpose: Purpose) -> Scan {
         let disk_only = matches!(
             purpose,
@@ -492,25 +505,14 @@ impl Store {
         };
         let first_hot = hot.first.map_or(u64::MAX, Offset::get);
         let blocks = self
-            .blocks
-            .iter()
-            .filter(|b| {
-                b.ranges.get(&key).is_some_and(|s| {
-                    s.last() >= range.first()
-                        && s.first() <= range.last()
-                        && s.last().get() < first_hot
-                })
-            })
+            .blocks_of(key, range)
+            .filter(|b| b.ranges[&key].last().get() < first_hot)
             .cloned()
             .collect();
-        let mut blocks = read::plan(key, blocks);
-        // What a damaged block has outside of the stretch is named with it.
-        // Copies can have taken its place there, and are not looked at.
-        if self.copies.contains_key(&key) {
-            for (_, span) in &mut blocks {
-                *span = intersect(*span, range).unwrap_or(*span);
-            }
-        }
+        let blocks = read::plan(key, blocks)
+            .into_iter()
+            .filter_map(|(block, part)| Some((block, intersect(part, range)?)))
+            .collect();
         Scan {
             key,
             range,
@@ -561,25 +563,24 @@ impl Store {
             .reads
             .remove(&ticket)
             .expect("one completion per reader");
-        let read::Outcome { result, damaged } = outcome;
+        let read::Outcome { result, broken } = outcome;
         let key = match &after {
             AfterRead::Page(key, _) => *key,
             AfterRead::Verify(r) => r.key,
             AfterRead::Compare(a, _) => a.member.key,
         };
-        // From the last to the first, so that the first is the one kept.
-        for bad in damaged.into_iter().rev() {
-            // Startup reconstructs an exact prefix from the device. If
-            // bytes change later, withdraw the old evidence until then.
-            if let Some(e) = self.epochs.get_mut(&key)
-                && !e.unavailable.iter().any(|r| r.covers(&bad))
-            {
-                e.dirty = true;
-                e.damage = Some(bad);
-                e.sealed = None;
+        let lost = self.withdraw(&broken);
+        // The scan names what is gone of the stretch it was given. Whoever
+        // asked can rely on the rest of the block as well.
+        let result = result.map_err(|error| match error {
+            StoreError::Corrupt(bad) => {
+                let lost = lost.into_iter().filter(|(of, _)| *of == key);
+                let all = union(lost.map(|(_, part)| part).chain([bad]).collect());
+                let whole = all.into_iter().find(|run| run.covers(&bad));
+                StoreError::Corrupt(whole.expect("it is one of them"))
             }
-            self.refute(key, bad);
-        }
+            other => other,
+        });
         let result = match self.refuted.remove(&ticket) {
             Some(bad) if result.is_ok() => Err(StoreError::Corrupt(bad)),
             _ => result,
@@ -622,6 +623,42 @@ impl Store {
         self.complete(ticket, reply);
     }
 
+    // Takes back what was said on the strength of blocks that turn out to be
+    // broken, in every epoch that has something in them. What a copy has
+    // taken over since is not touched. Returns what is gone.
+    //
+    // This is where that is worked out, and not for each scan: it takes a
+    // look at all blocks for each epoch with copies.
+    fn withdraw(&mut self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
+        let mut lost = Vec::new();
+        for of in broken {
+            for (&key, &span) in &of.block.ranges {
+                let held = if self.copies.contains_key(&key) {
+                    let blocks = self.blocks_of(key, span).cloned().collect();
+                    let parts = read::plan(key, blocks).into_iter();
+                    let own = parts.filter(|(block, _)| Arc::ptr_eq(block, &of.block));
+                    own.map(|(_, part)| part).collect()
+                } else {
+                    vec![span]
+                };
+                lost.extend(of.lost(key, &held).into_iter().map(|bad| (key, bad)));
+            }
+        }
+        for &(key, bad) in &lost {
+            // Startup reconstructs an exact prefix from the device. If
+            // bytes change later, withdraw the old evidence until then.
+            if let Some(e) = self.epochs.get_mut(&key)
+                && !e.unavailable.iter().any(|r| r.covers(&bad))
+            {
+                e.dirty = true;
+                e.damage = Some(e.damage.map_or(bad, |known| first_of(known, bad)));
+                e.sealed = None;
+            }
+            self.refute(key, bad);
+        }
+        lost
+    }
+
     // Nobody else learns that a stretch is damaged that a check is about to
     // vouch for: what found it may be the read of a client. One that is
     // refused in vain, because a new copy was checked, costs a check.
@@ -643,9 +680,8 @@ impl Store {
         });
         for (receipt, ticket) in waiting.chain(reading) {
             if receipt.key == key && receipt.ranges.iter().any(|r| intersect(*r, bad).is_some()) {
-                // The first of what is damaged is named.
                 let known = self.refuted.entry(ticket).or_insert(bad);
-                *known = bad.min(*known);
+                *known = first_of(*known, bad);
             }
         }
     }
@@ -986,16 +1022,7 @@ impl Store {
         if self.installing.is_some() || matches!(self.active, Some(Active::Install(..))) {
             return Err(StoreError::Busy);
         }
-        let existing: Vec<_> = self
-            .blocks
-            .iter()
-            .filter(|block| {
-                block.ranges.get(&key).is_some_and(|range| {
-                    range.first() <= request.range.last() && request.range.first() <= range.last()
-                })
-            })
-            .cloned()
-            .collect();
+        let existing: Vec<_> = self.blocks_of(key, request.range).cloned().collect();
         self.pins
             .hold(ticket, key, existing.iter().map(|b| b.addr.part));
         let receipt = RepairReceipt {
@@ -1183,17 +1210,20 @@ impl LocalStore for Store {
                         self.halt(StoreError::Io);
                     }
                 }
-                Output::Written(result, full, delta) => {
+                Output::Written(result, full, delta, broken) => {
                     self.pins.update(delta);
                     self.capacity(full);
                     self.on_write(result);
+                    // What was just copied counts by now, and stands.
+                    self.withdraw(&broken);
                 }
-                Output::Rejected(error) => {
+                Output::Rejected(error, broken) => {
                     let Some(Active::Install(ticket, _)) = self.active.take() else {
                         unreachable!("only comparison of an install can reject a write");
                     };
                     self.pins.release(ticket);
                     self.complete(ticket, Err(error));
+                    self.withdraw(&broken);
                 }
                 Output::Read(t, result) => self.after_read(t, result),
                 Output::Capacity(full, delta) => {
