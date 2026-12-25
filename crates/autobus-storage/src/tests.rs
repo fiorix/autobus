@@ -397,7 +397,7 @@ fn tail_and_cold_pages_obey_limits() {
             scanned_through: off(3)
         }))
     );
-    d.inject(Fault::ShortRead);
+    d.inject(Fault::ShortReads { most: 0, times: 1 });
     assert_eq!(
         call(&mut s, StoreOp::Read(op)),
         Err(StoreError::Corrupt(range(1, 3)))

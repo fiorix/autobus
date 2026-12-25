@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 fn verify(first: u64, last: u64) -> StoreOp {
     StoreOp::Verify {
@@ -473,4 +474,50 @@ fn damage_that_is_found_takes_back_a_check_that_still_reads() {
     assert_eq!(results[&check], first);
     // What it has not to do with stands.
     call(&mut s, verify(5, 8)).unwrap();
+}
+
+#[test]
+fn a_read_goes_on_until_nothing_more_comes() {
+    use crate::io::{Backend, Device};
+    let d = Memory::default();
+    let device = Device(Arc::new(d.clone()));
+    let bytes: Vec<u8> = (0..4 * 4096u32).map(|n| (n % 251) as u8).collect();
+    device.write(FILE, 0, &bytes).unwrap();
+    let asked = &bytes[4096..];
+    let probe = || device.probe(FILE, 4096, asked.len()).unwrap();
+    // One call brings a part, or each of them does.
+    let once = [1, 512, 4095, 4096, 4097, 8192, asked.len() - 1].map(|most| (most, 1));
+    let each = [4096, 4097, 8191, 8192].map(|most| (most, 9));
+    for (most, times) in once.into_iter().chain(each) {
+        let short = Fault::ShortReads { most, times };
+        d.inject(short);
+        assert!(probe().is_some_and(|got| *got == *asked), "{short:?}");
+        d.inject(short);
+        let got = device.read(FILE, 4096, asked.len()).unwrap();
+        assert!(*got == *asked, "{short:?}");
+    }
+    d.inject(Fault::ShortReads { most: 0, times: 1 });
+    assert!(probe().is_none());
+    // The file ends within a sector, between two, and before all of it.
+    for len in [bytes.len() as u64 - 1, 5_000, 8_192, 4_096, 100] {
+        d.truncate(FILE, len).unwrap();
+        assert!(probe().is_none(), "{len}");
+        let error = device.read(FILE, 4096, asked.len()).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{len}");
+    }
+}
+
+#[test]
+fn a_block_that_comes_in_parts_is_not_damaged() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 4)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, fence()).unwrap();
+    d.inject(Fault::ShortReads {
+        most: 512,
+        times: 1,
+    });
+    call(&mut s, verify(1, 4)).unwrap();
+    assert!(report(&mut s).clean);
 }

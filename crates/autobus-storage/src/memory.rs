@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::io::{AlignedBuf, Backend, PAGE, Transfer};
+use crate::io::{AlignedBuf, Backend, PAGE, Transfer, invalid};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod trace;
@@ -39,8 +39,13 @@ pub enum Fault {
     ReadPanic,
     /// Panic in the next payload writer.
     WritePanic,
-    /// Return a short positional read.
-    ShortRead,
+    /// Positional reads bring less than they were asked for.
+    ShortReads {
+        /// The most bytes that one of them brings.
+        most: usize,
+        /// How many of them do.
+        times: u32,
+    },
 }
 
 #[derive(Default)]
@@ -195,6 +200,11 @@ impl Backend for Memory {
         Ok(())
     }
     fn read_at(&self, path: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
+        // Direct IO on a real disk refuses the same.
+        let aligned = |n: usize| n.is_multiple_of(PAGE);
+        if !aligned(offset as usize) || !aligned(buf.len()) || !aligned(buf.as_ptr().addr()) {
+            return (buf, Err(invalid("misaligned direct IO")));
+        }
         let mut i = self.image();
         if path.ends_with(".data") {
             if i.take(Fault::ReadPanic) {
@@ -222,15 +232,19 @@ impl Backend for Memory {
                 return (buf, Err(error));
             }
         }
-        let short = i.take(Fault::ShortRead);
+        let most = match i.fault {
+            Some(Fault::ShortReads { most, times }) => {
+                let left = times.checked_sub(2);
+                i.fault = left.map(|n| Fault::ShortReads { most, times: n + 1 });
+                most
+            }
+            _ => usize::MAX,
+        };
         let Some(data) = i.current.get(path) else {
             return (buf, Err(missing(path)));
         };
         let slice = data.get(offset as usize..).unwrap_or_default();
-        let n = buf
-            .len()
-            .min(slice.len())
-            .saturating_sub(usize::from(short));
+        let n = buf.len().min(slice.len()).min(most);
         buf[..n].copy_from_slice(&slice[..n]);
         (buf, Ok(n))
     }
