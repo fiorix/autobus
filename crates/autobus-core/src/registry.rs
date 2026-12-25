@@ -14,7 +14,7 @@ use crate::id::{
     Offset, Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
 use crate::peer::PeerId;
-use crate::position::LogPoint;
+use crate::position::{Cursor, LogPoint};
 use crate::range::{LossRange, OffsetRange, retained};
 use crate::time::MonoTime;
 use crate::wire::Digest;
@@ -1318,6 +1318,13 @@ pub struct ShardView {
     /// The highest epoch allocated in the active generation, or `None`
     /// before the first.
     pub high_water: Option<Epoch>,
+    /// The cursor right after the last record or gap that is trimmed, or
+    /// `None` while nothing is. Whoever has read this far missed nothing.
+    ///
+    /// It agrees with [`floor`](Self::floor) wherever that names a record.
+    /// Where the floor is the start of an epoch, this is the end of what the
+    /// epochs before it had, which nobody else knows by then.
+    pub trim: Option<Cursor>,
     /// What was readable at a time and is not trimmed yet, oldest first.
     pub marks: Vec<Mark>,
     /// Whether the current epoch may store. `None`: a predecessor has no
@@ -2488,6 +2495,7 @@ mod tests {
             current: Some(current.key),
             epochs: vec![Arc::new(older), Arc::new(current)],
             high_water: Epoch::new(7),
+            trim: None,
             marks: Vec::new(),
             store_gate: Some(Slot(8)),
             write_cap: None,

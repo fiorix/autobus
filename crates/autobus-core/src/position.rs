@@ -5,8 +5,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader};
-use crate::codec_struct;
 use crate::id::{Epoch, EpochKey, GenerationId, Offset, ShardId, parse_canonical_u64};
+use crate::{codec_enum, codec_struct};
 
 /// The position of one record in a shard: generation, epoch and offset.
 ///
@@ -169,6 +169,26 @@ pub enum Cursor {
     },
 }
 
+codec_enum!(Cursor {
+    0 => GenerationStart(generation),
+    1 => At { generation, epoch, offset },
+    2 => EpochEnd { generation, epoch },
+});
+
+/// Cursors of one generation compare by where they stand. Those of
+/// different generations are ordered only by registry history.
+impl PartialOrd for Cursor {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let place = |cursor: &Self| match *cursor {
+            Self::GenerationStart(_) => (0, 0),
+            Self::At { epoch, offset, .. } => (epoch.get(), offset.get()),
+            // Past every offset an epoch can have.
+            Self::EpochEnd { epoch, .. } => (epoch.get(), u64::MAX),
+        };
+        (self.generation() == other.generation()).then(|| place(self).cmp(&place(other)))
+    }
+}
+
 impl Cursor {
     /// The generation the cursor belongs to.
     pub fn generation(&self) -> GenerationId {
@@ -268,6 +288,28 @@ mod tests {
             Offset::new(offset).expect("offset"),
         )
         .expect("record position")
+    }
+
+    #[test]
+    fn cursors_of_one_generation_compare_by_where_they_stand() {
+        let generation = |byte| GenerationId([byte; 16]);
+        let at = |epoch, offset| Cursor::At {
+            generation: generation(1),
+            epoch: Epoch::new(epoch).expect("epoch"),
+            offset: Offset::new(offset).expect("offset"),
+        };
+        let end = |epoch| Cursor::EpochEnd {
+            generation: generation(1),
+            epoch: Epoch::new(epoch).expect("epoch"),
+        };
+        let start = Cursor::GenerationStart(generation(1));
+        let order = [start, at(1, 0), at(1, 7), end(1), at(2, 0), at(2, 1)];
+        assert!(order.is_sorted_by(|a, b| a < b));
+        let other = Cursor::GenerationStart(generation(2));
+        assert_eq!(start.partial_cmp(&other), None);
+        for cursor in order {
+            assert_eq!(Cursor::from_slice(&cursor.to_bytes()), Ok(cursor));
+        }
     }
 
     #[test]
