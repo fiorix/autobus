@@ -8,6 +8,7 @@ use autobus_core::registry::{FenceReceipt, TailReport};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
+use std::collections::BTreeMap;
 
 const NOW: MonoTime = MonoTime::ZERO;
 const FILE: &str = "log/p-00000001.data";
@@ -1418,6 +1419,57 @@ fn a_start_takes_the_time_from_a_block_whose_journal_record_is_lost() {
     call(&mut s, StoreOp::Append(first)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     assert_eq!(stamps(&image), [100_000, 100_000]);
+}
+
+// The store alone knows of both: the check that found all intact, and the
+// read that found it damaged a moment later.
+#[test]
+fn damage_that_is_found_first_takes_a_waiting_receipt_back() {
+    // The writer is busy with something else, or at the receipt already.
+    for writer_is_busy in [true, false] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        for n in [1, 5] {
+            call(&mut s, append(n, n + 3)).unwrap();
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+        call(&mut s, fence()).unwrap();
+        call(&mut s, seal()).unwrap();
+        if writer_is_busy {
+            s.advance(MonoTime::from_millis(5_000), 1);
+        }
+        let checks = [range(1, 4), range(5, 8)].map(|range| {
+            let op = StoreOp::Verify {
+                key: member().key,
+                decided_at: Slot(35),
+                range,
+            };
+            let Ok(Started::Pending(ticket)) = s.submit(op, NOW) else {
+                panic!()
+            };
+            ticket
+        });
+        while s.step(Worker::Cold(0)) || s.step(Worker::Cold(1)) {}
+        assert_eq!(s.poll(), None);
+        d.corrupt(FILE, 300, 0xff).unwrap();
+        let Ok(Started::Pending(found)) = s.submit(StoreOp::Read(read(4)), NOW) else {
+            panic!()
+        };
+        while s.step(Worker::Cold(0)) || s.step(Worker::Cold(1)) {}
+        let damaged = Err(StoreError::Corrupt(range(1, 1)));
+        let mut results: BTreeMap<_, _> = drive(&mut s)
+            .into_iter()
+            .filter_map(|event| match event {
+                StoreEvent::Complete { ticket, result } => Some((ticket, result)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.remove(&found), Some(damaged.clone()));
+        assert_eq!(results.remove(&checks[0]), Some(damaged));
+        // What the damage does not touch stands.
+        let other = results.remove(&checks[1]);
+        assert!(matches!(other, Some(Ok(StoreReply::Verified(_)))));
+    }
 }
 
 #[test]

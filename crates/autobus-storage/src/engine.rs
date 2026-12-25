@@ -6,7 +6,7 @@ use std::time::Duration;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
-use autobus_core::range::OffsetRange;
+use autobus_core::range::{OffsetRange, intersect};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
@@ -113,6 +113,9 @@ pub struct Store {
     events: VecDeque<StoreEvent>,
     epochs: BTreeMap<EpochKey, Epoch>,
     changes: Vec<Change>,
+    // Checks whose stretch was found damaged after they had read it. The
+    // receipt waits for its sync by then.
+    refuted: BTreeMap<Ticket, OffsetRange>,
     installing: Option<(Ticket, Box<Installation>)>,
     copies: BTreeMap<EpochKey, Slot>,
     active: Option<Active>,
@@ -221,6 +224,7 @@ impl Store {
             ticket: 0,
             events: VecDeque::new(),
             epochs,
+            refuted: BTreeMap::new(),
             changes: Vec::new(),
             active: None,
             barriers: Vec::new(),
@@ -560,6 +564,7 @@ impl Store {
                 e.damage = Some(bad);
                 e.sealed = None;
             }
+            self.refute(key, bad);
         }
         let reply = match (result, after) {
             (Err(error), _) => Err(error),
@@ -597,6 +602,25 @@ impl Store {
             _ => Err(StoreError::Io),
         };
         self.complete(ticket, reply);
+    }
+
+    // Nobody else learns that a stretch is damaged that a waiting receipt
+    // vouches for: what found it may be the read of a client. One that is
+    // refused in vain, because a new copy was checked, costs a check.
+    fn refute(&mut self, key: EpochKey, bad: OffsetRange) {
+        let syncing = match &self.active {
+            Some(Active::Journal(changes)) => changes.as_slice(),
+            _ => &[],
+        };
+        for (entry, ticket) in self.changes.iter().chain(syncing) {
+            if let Entry::Verified(receipt) | Entry::Installed { receipt, .. } = entry
+                && receipt.key == key
+                && receipt.ranges.iter().any(|r| intersect(*r, bad).is_some())
+                && let Some(ticket) = ticket
+            {
+                self.refuted.insert(*ticket, bad);
+            }
+        }
     }
 
     fn barrier_done(&mut self, waiters: Vec<Barrier>, error: Option<StoreError>) {
@@ -709,6 +733,12 @@ impl Store {
                     StoreReply::Sealed(report)
                 }
                 Entry::Verified(receipt) | Entry::Installed { receipt, .. } => {
+                    if let Some(t) = ticket
+                        && let Some(bad) = self.refuted.remove(&t)
+                    {
+                        self.complete(t, Err(StoreError::Corrupt(bad)));
+                        continue;
+                    }
                     StoreReply::Verified(receipt)
                 }
                 Entry::CopyScan(_) => StoreReply::Done,
