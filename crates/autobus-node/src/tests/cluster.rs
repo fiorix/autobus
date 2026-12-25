@@ -799,7 +799,21 @@ impl Cluster {
         let mut log = self.log.borrow_mut();
         for seen in seen {
             match seen {
-                Traced::Applied { view, now } => hold(log.oracle.applied(&view, ms(now))),
+                Traced::Applied { view, now } => {
+                    // What the registry has as committed, some sequencer
+                    // had committed before. Reads go by it.
+                    for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
+                        let known = self.commits.get(&epoch.key).copied();
+                        assert!(
+                            epoch.committed_prefix <= known.unwrap_or(Offset::ZERO),
+                            "oracle: the registry has {:?} of {:?} as committed, and its \
+                             sequencer {known:?}",
+                            epoch.committed_prefix,
+                            epoch.key
+                        );
+                    }
+                    hold(log.oracle.applied(&view, ms(now)));
+                }
                 Traced::Assigned {
                     key,
                     record,
@@ -875,6 +889,19 @@ impl Cluster {
                         log.oracle
                             .read(shard, &request.queue, committed, &batch, complete),
                     );
+                    // Every node owes what the state it had applied
+                    // releases, and the sequencer's its commit as well,
+                    // also while an earlier epoch is being recovered.
+                    if !short && (batch.items.len() as u64) < u64::from(request.max_items) {
+                        let open = if sequences { committed } else { Offset::ZERO };
+                        let owed = log.oracle.owed(shard, &request.queue, open);
+                        let owed = owed.unwrap_or_else(|violation| panic!("oracle: {violation}"));
+                        assert!(
+                            batch.items.len() >= owed,
+                            "oracle: a read gave {} of {owed} items its node knew of",
+                            batch.items.len()
+                        );
+                    }
                 }
             }
         }
@@ -2163,6 +2190,20 @@ impl Cluster {
             .is_some_and(|(file, at)| disk.corrupt(file, *at, 1).is_ok())
     }
 
+    // The nodes that have `record` on their disks, whole.
+    fn on_disks(&self, record: &Record) -> Vec<u64> {
+        let mut body = Vec::new();
+        record.encode_body(&mut body);
+        let holds = |node: &u64| {
+            let disk = &self.members[*node as usize - 1].disk;
+            (0..64).any(|id| {
+                let bytes = disk.bytes(&format!("log/p-{id:08}.data"));
+                bytes.is_some_and(|bytes| bytes.windows(body.len()).any(|part| part == body))
+            })
+        };
+        self.nodes().filter(holds).collect()
+    }
+
     fn damage_one(&mut self, node: u64, dice: &mut Dice) -> bool {
         let records = self.on_its_disk(node).len() as u64;
         records > 0 && self.damage_nth(node, dice.roll(records) as usize)
@@ -2526,15 +2567,77 @@ fn check_served(seed: u64, history: &History) {
     }
 }
 
+// Holds what is on the disks at rest against what the registry says of it.
+// Only for schedules in which no disk is damaged.
+fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
+    let History {
+        view, seen, batch, ..
+    } = history;
+    let place = |position: Position| (position.epoch(), position.offset());
+    let served: BTreeSet<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ReadItem::Record(record) => Some(place(record.position())),
+            ReadItem::Gap(_) => None,
+        })
+        .collect();
+    for (token, outcome) in seen {
+        let Seen::Acked(ack, _) = outcome else {
+            continue;
+        };
+        if ack.duplicate {
+            continue;
+        }
+        let key = ack.position.epoch_key(ack.shard);
+        let log = cluster.log.borrow();
+        let record = log.oracle.record(key, ack.position.offset());
+        let disks = cluster.on_disks(record.expect("it was acknowledged"));
+        if !served.contains(&place(ack.position)) {
+            // An acknowledged record may be given up only when no disk
+            // has it.
+            assert!(
+                disks.is_empty(),
+                "seed {seed}: publish {token} at {} is lost, and on the disks of {disks:?}",
+                ack.position
+            );
+            continue;
+        }
+        // An epoch is recovered when as many nodes as it had members hold
+        // what is left of it.
+        let epoch = view.epoch(key).expect("a retained epoch");
+        assert!(
+            epoch.phase != Phase::Recovered || disks.len() >= epoch.replicas.len(),
+            "seed {seed}: publish {token} at {} is on the disks of {disks:?} only",
+            ack.position
+        );
+    }
+}
+
 // One schedule of publishes, pauses, stops, crashes and cut links, then
 // rest, then the checks every schedule must pass.
 fn run_schedule(seed: u64) -> (Covered, History) {
-    run_schedule_of(3, seed, false, false)
+    run_schedule_of(3, seed, Setting::default())
 }
 
-// With `damage` one of the nodes has a bad disk: whenever it crashes, one
-// of its records does not read back any more.
-fn run_schedule_of(count: usize, seed: u64, strict: bool, damage: bool) -> (Covered, History) {
+// What a schedule does beside its publishes, stops, crashes and cuts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Setting {
+    // Nothing is decided without a majority of the voters.
+    strict: bool,
+    // One of the nodes has a bad disk: whenever it crashes, one of its
+    // records does not read back any more.
+    damage: bool,
+    // A crash takes all nodes at once, and all but one are back at once.
+    power: bool,
+}
+
+fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, History) {
+    let Setting {
+        strict,
+        damage,
+        power,
+    } = setting;
     let nodes = count as u64;
     let pairs: Vec<(u64, u64)> = (1..=nodes)
         .flat_map(|a| (a + 1..=nodes).map(move |b| (a, b)))
@@ -2585,7 +2688,14 @@ fn run_schedule_of(count: usize, seed: u64, strict: bool, damage: bool) -> (Cove
             }
             70..=77 if running.len() == count => {
                 let node = running[dice.roll(nodes) as usize];
+                let others = running.iter().filter(|other| power && **other != node);
+                for other in others.clone() {
+                    cluster.drop_node(*other, true, &mut seen);
+                }
                 cluster.drop_node(node, true, &mut seen);
+                for other in others {
+                    cluster.start(*other);
+                }
                 covered.crashes += 1;
                 if bad == Some(node) && cluster.damage_one(node, &mut hits) {
                     covered.damaged += 1;
@@ -2682,6 +2792,9 @@ fn run_schedule_of(count: usize, seed: u64, strict: bool, damage: bool) -> (Cove
         batch: batches.swap_remove(0),
     };
     check_served(seed, &history);
+    if !damage {
+        check_disks(seed, &cluster, &history);
+    }
     let History { seen, batch, .. } = &history;
     // Nothing is due in the past once the cluster is at rest.
     let now = MonoTime::from_millis(cluster.clock.0.0.get());
@@ -3347,6 +3460,81 @@ fn another_node_makes_the_copies_of_one_that_never_returns() {
 }
 
 #[test]
+fn a_member_that_comes_back_with_its_records_goes_on_record() {
+    // It was only cut off and never restarted, or its process ended.
+    for crashes in [false, true] {
+        let mut cluster = Cluster::strict(4);
+        let old = cluster.sequencer("orders").expect("an epoch");
+        for _ in 0..3 {
+            cluster.publish(old, "orders", None).expect("acknowledged");
+        }
+        let shard = shard_of(&queue("orders"), SHARDS);
+        let epoch = |cluster: &Cluster| {
+            let view = cluster.view();
+            (*view.shard(shard).expect("known").epochs[0]).clone()
+        };
+        let away = epoch(&cluster)
+            .replicas
+            .iter()
+            .map(|member| member.node.0)
+            .find(|node| *node != old)
+            .expect("another member");
+        let others: Vec<u64> = cluster.nodes().filter(|node| *node != away).collect();
+        // Before it has said that the records are on its disk.
+        for other in &others {
+            cluster.cut(away, *other);
+        }
+        if crashes {
+            cluster.pass(1_000);
+            cluster.crash(away);
+        }
+        for _ in 0..20 {
+            cluster.pass(1_000);
+        }
+        // It is recovered without it: nobody is waited for that is not
+        // needed, and nobody knows what the member has.
+        let listed = |cluster: &Cluster| {
+            let epoch = epoch(cluster);
+            assert_eq!(epoch.phase, Phase::Recovered, "{crashes}");
+            let own = epoch.locations.iter().filter(|copy| copy.node.0 == away);
+            own.map(|copy| (copy.range.first().get(), copy.range.last().get()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&cluster), [], "{crashes}");
+        let told = |cluster: &Cluster| {
+            let log = cluster.log.borrow();
+            let told = log.applied.iter().filter_map(|(command, outcome)| {
+                matches!(command, Command::Repaired { .. }).then_some(outcome.is_ok())
+            });
+            told.collect::<Vec<_>>()
+        };
+        let before = told(&cluster).len();
+        for other in &others {
+            cluster.heal(away, *other);
+        }
+        if crashes {
+            cluster.start(away);
+        }
+        for _ in 0..5 {
+            cluster.pass(1_000);
+        }
+        assert_eq!(listed(&cluster), [(1, 3)], "{crashes}");
+        // Each epoch it was away for is told once, and after another start
+        // there is nothing left to tell.
+        let after = told(&cluster);
+        assert!(after[before..].iter().all(|taken| *taken), "{after:?}");
+        assert!(after.len() - before <= SHARDS as usize, "{after:?}");
+        cluster.crash(away);
+        cluster.start(away);
+        for _ in 0..20 {
+            cluster.pass(1_000);
+        }
+        let own = told(&cluster).len();
+        assert_eq!(own, after.len(), "{crashes}");
+    }
+}
+
+#[test]
 fn a_node_that_is_behind_catches_up_before_it_turns_a_cursor_away() {
     let mut cluster = Cluster::of(4);
     let old = cluster.sequencer("orders").expect("an epoch");
@@ -3875,14 +4063,14 @@ fn the_checks_of_a_schedule_refuse_a_history_that_is_wrong() {
 
 #[test]
 fn random_schedules_of_three_nodes_lose_nothing_they_acknowledged() {
-    random_schedules(3, 40, false, false);
+    random_schedules(3, 40, Setting::default());
 }
 
 // With a fourth node every shard has one that holds nothing of it, and
 // epochs of a shard end up on different nodes.
 #[test]
 fn random_schedules_of_four_nodes_lose_nothing_they_acknowledged() {
-    random_schedules(4, 20, false, false);
+    random_schedules(4, 20, Setting::default());
 }
 
 // The registry decides only for those who reach a majority of the voters,
@@ -3890,17 +4078,39 @@ fn random_schedules_of_four_nodes_lose_nothing_they_acknowledged() {
 // closed without it.
 #[test]
 fn random_schedules_under_a_majority_lose_nothing_they_acknowledged() {
-    random_schedules(4, 20, true, false);
+    let setting = Setting {
+        strict: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
 }
 
 // One node has a disk that loses a record whenever the node crashes. The
 // others have what it lacks, or the loss is told.
 #[test]
 fn random_schedules_with_a_bad_disk_lose_nothing_they_acknowledged() {
-    random_schedules(4, 20, true, true);
+    let setting = Setting {
+        strict: true,
+        damage: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
 }
 
-fn random_schedules(count: usize, runs: u64, strict: bool, damage: bool) {
+// The power goes for every node at once, and with it what no disk had yet.
+// Epochs end without a member that closed them in order, which a schedule
+// that takes one node at a time hardly ever sees.
+#[test]
+fn random_schedules_with_power_cuts_lose_only_what_no_disk_has() {
+    let setting = Setting {
+        strict: true,
+        power: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
+fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
         .and_then(|runs| runs.parse().ok())
@@ -3925,7 +4135,7 @@ fn random_schedules(count: usize, runs: u64, strict: bool, damage: bool) {
     for seed in seeds {
         // A schedule that fails says which it was.
         let _named = Named(seed);
-        let (covered, _) = run_schedule_of(count, seed, strict, damage);
+        let (covered, _) = run_schedule_of(count, seed, setting);
         total.acked += covered.acked;
         total.duplicates += covered.duplicates;
         total.refused += covered.refused;
@@ -3943,9 +4153,7 @@ fn random_schedules(count: usize, runs: u64, strict: bool, damage: bool) {
         total.damaged += covered.damaged;
         total.given_up += covered.given_up;
     }
-    println!(
-        "{runs} schedules: {total:?}, {count} nodes, a majority needed: {strict}, a bad disk: {damage}"
-    );
+    println!("{runs} schedules: {total:?}, {count} nodes, {setting:?}");
     if only.is_some() {
         return;
     }
@@ -3959,8 +4167,9 @@ fn random_schedules(count: usize, runs: u64, strict: bool, damage: bool) {
     assert!(total.reads >= 20 * runs, "{total:?}");
     assert!(total.whole >= runs, "{total:?}");
     assert!(total.short * 20 <= total.reads, "{total:?}");
-    assert!(!strict || total.taken_down >= runs / 2, "{total:?}");
-    assert!(!damage || total.damaged >= runs / 10, "{total:?}");
+    assert!(!setting.strict || total.taken_down >= runs / 2, "{total:?}");
+    assert!(!setting.damage || total.damaged >= runs / 10, "{total:?}");
+    assert!(!setting.power || total.gaps >= runs / 10, "{total:?}");
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

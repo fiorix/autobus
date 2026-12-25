@@ -819,6 +819,25 @@ impl Oracle {
         Ok(())
     }
 
+    /// The record that a sequencer sent to be stored at `offset` of `key`.
+    pub fn record(&self, key: EpochKey, offset: Offset) -> Option<&Record> {
+        self.issued.get(&(key, offset))
+    }
+
+    /// How many items a read of `queue` from the oldest record owes by
+    /// `shard` alone, where the commit of the current epoch is known to be
+    /// `open_committed` at least. A node that knows of a state has no
+    /// reason to give less than that state releases.
+    pub fn owed(
+        &self,
+        shard: &ShardView,
+        queue: &QueueName,
+        open_committed: Offset,
+    ) -> Result<usize, String> {
+        let (expected, _) = self.released(shard, queue, open_committed)?;
+        Ok(expected.len())
+    }
+
     /// How many records were sent to be stored, acknowledged and counted as
     /// appended. A run that exercised nothing proves nothing.
     pub fn stats(&self) -> (usize, usize, usize) {
