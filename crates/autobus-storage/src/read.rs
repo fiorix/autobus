@@ -391,8 +391,11 @@ impl Scan {
             }
             let path = data_path(addr.part);
             step().await;
-            let bytes = match slot.read(d, &path, addr.offset, addr.len as usize) {
-                Ok(bytes) => bytes,
+            // A sector that does not read is damage like any other. Were it
+            // only a failed read, whoever checks the copy would try again
+            // until the next start, and never make another.
+            let decoded = match slot.probe(d, &path, addr.offset, addr.len as usize) {
+                Ok(bytes) => bytes.map(|bytes| block::decode(bytes, addr)),
                 Err(e) => {
                     eprintln!("{e}");
                     // A page, and what is known to be missing, stand as far
@@ -405,11 +408,13 @@ impl Scan {
                     return Err(StoreError::Io);
                 }
             };
-            let decoded = match block::decode(bytes, addr) {
-                Ok(decoded) if decoded.stamp == entry.stamp => decoded,
+            let decoded = match decoded {
+                Some(Ok(decoded)) if decoded.stamp == entry.stamp => decoded,
                 other => {
-                    let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
-                    eprintln!("decode {path} at {}: {why}", addr.offset);
+                    if let Some(result) = other {
+                        let why = result.map_or_else(|e| e.to_string(), |_| "another stamp".into());
+                        eprintln!("decode {path} at {}: {why}", addr.offset);
+                    }
                     out.damage(*range);
                     if !reads_on {
                         return Ok(());

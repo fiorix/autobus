@@ -405,3 +405,25 @@ fn a_read_that_fails_after_good_records_proves_nothing_of_the_rest() {
     call(&mut s, verify(1, 8)).unwrap();
     assert!(report(&mut s).clean);
 }
+
+#[test]
+fn a_sector_that_does_not_read_is_damage_while_the_store_runs() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for first in [1, 5, 9] {
+        call(&mut s, append(first, first + 3)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    assert!(report(&mut s).clean);
+    d.inject(Fault::ReadError(4096 + 512));
+    let block = StoreError::Corrupt(range(5, 8));
+    assert_eq!(call(&mut s, verify(1, 12)), Err(block));
+    assert_eq!(call(&mut s, seal()), Err(block));
+    // What is not in it stands, and a copy takes its place.
+    call(&mut s, verify(1, 4)).unwrap();
+    call(&mut s, verify(9, 12)).unwrap();
+    let page = install::page(5, 8, Some(member()));
+    d.inject(Fault::ReadError(4096 + 512));
+    call(&mut s, StoreOp::Install(page)).unwrap();
+    call(&mut s, verify(1, 12)).unwrap();
+}
