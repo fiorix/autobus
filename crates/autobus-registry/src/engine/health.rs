@@ -1,11 +1,12 @@
 //! What this node and others tell each other of themselves, and what a voter
 //! makes of the silence of a node.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use autobus_core::codec::Encode;
-use autobus_core::id::{Incarnation, NodeId};
+use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::peer::{LinkClass, Origin};
 use autobus_core::registry::{
     Command, HaltReason, Proposal, ProposalId, RegistryEvent, RegistryView,
@@ -32,6 +33,9 @@ pub(super) struct Contact {
     /// Numbers the proposals of this process, its client's and its own.
     pub next_proposal: Arc<AtomicU64>,
     owed: Vec<Owed>,
+    /// The latest slot that each other node said to have applied. What it
+    /// said once holds for good, because it was durable there.
+    applied: BTreeMap<NodeId, Slot>,
     /// The round to send with this turn.
     round: Option<u64>,
     digests: Digests,
@@ -74,6 +78,9 @@ impl<F: Files> Engine<F> {
         if speaker != Some(health.from) {
             return;
         }
+        let applied = &mut self.contact.applied;
+        let applied = applied.entry(origin.peer.node).or_default();
+        *applied = health.applied.max(*applied);
         let Contact { liveness, owed, .. } = &mut self.contact;
         let answer = |kind| Owed {
             origin,
@@ -128,6 +135,26 @@ impl<F: Files> Engine<F> {
                 sha256: digest.sha256,
             })
         })
+    }
+
+    /// Whether more than half of the voters hold every slot before the one
+    /// that they began with, as far as this node was told.
+    pub(super) fn voters_hold_all(&self) -> bool {
+        let Some(view) = self.registry.view() else {
+            return false;
+        };
+        let own = self.node();
+        let holds = |id: &NodeId| {
+            let applied = if own == Some(*id) {
+                Some(view.applied)
+            } else {
+                self.contact.applied.get(id).copied()
+            };
+            // The next one is the first that they decide, or a later one.
+            applied.is_some_and(|applied| applied.0 + 1 >= view.cluster.elected.0)
+        };
+        let voters = voters(&view);
+        2 * voters.iter().filter(|id| holds(id)).count() > voters.len()
     }
 
     /// Begins a round if one is due, and proposes what a voter has to report.

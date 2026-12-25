@@ -301,7 +301,8 @@ pub(crate) fn apply(
             };
             state.set_config(slot, order, change, changes)
         }
-        Command::Demote { .. } | Command::CancelVoters { .. } => Err(Rejected::NotPermitted),
+        Command::Demote { by, expect, node } => state.demote(slot, by, *expect, *node, changes),
+        Command::CancelVoters { by, requested } => state.cancel_voters(by, *requested, changes),
     }
 }
 
