@@ -32,6 +32,16 @@ fn holds(mask: u64, offset: u64) -> bool {
     mask >> (offset - 1) & 1 == 1
 }
 
+/// An end can be fixed at a clean tail, so none may leave out what its
+/// member proved to have.
+fn hold_clean_tails(epoch: &EpochView) {
+    for (known, durable) in epoch.evidence.members.iter().zip(&epoch.durable) {
+        let clean = known.tail.as_ref().filter(|tail| tail.clean);
+        let below = clean.is_some_and(|tail| tail.tail < *durable);
+        assert!(!below, "{known:?} is proven through {durable:?}");
+    }
+}
+
 fn runs(mask: u64) -> Vec<OffsetRange> {
     let mut runs = Vec::new();
     let mut first = None;
@@ -1088,6 +1098,7 @@ impl World {
         let mut gate = shard.current().map(|epoch| epoch.created);
         for (epoch, truth) in shard.epochs.iter().zip(&mut self.epochs) {
             assert_eq!(epoch.key, truth.key);
+            hold_clean_tails(epoch);
             assert!(epoch.committed_prefix.get() <= truth.committed);
             for (replica, durable) in epoch.replicas.iter().zip(&epoch.durable) {
                 let n = replica.node.0 as usize - 1;
@@ -1219,6 +1230,7 @@ impl World {
         let mut entry = registry.apply(slot, &proposal).expect("next slot");
         let view = registry.view().expect("bootstrapped");
         let epoch = view.epoch(key).expect("retained").clone();
+        hold_clean_tails(&epoch);
         Some((entry.outcomes.remove(0), epoch))
     }
 
@@ -1391,6 +1403,21 @@ impl World {
             let Some((outcome, after)) = self.try_on(&mut copy, epoch.key, command) else {
                 return;
             };
+            // Two reports of one boot that differ. A store gives only one.
+            let known = epoch.evidence_of(answer.fence.member.node);
+            let said = |tail: &TailReport| (tail.clean, tail.tail);
+            let differs = known.is_some_and(|known| {
+                known.reported_by == Some(answer.fence.answered_by.boot_slot)
+                    && answer.tail.is_some()
+                    && known.tail.as_ref().map(said) != answer.tail.as_ref().map(said)
+            });
+            if differs {
+                let name = match outcome {
+                    Ok(_) => "another report of one boot",
+                    Err(_) => "an impossible report of one boot",
+                };
+                *self.applied.entry(name).or_default() += 1;
+            }
             let record = |epoch: &EpochView| {
                 let members = epoch.evidence.members.clone();
                 (members, epoch.committed_prefix, epoch.durable.clone())
@@ -1495,6 +1522,8 @@ fn random_schedules_keep_what_the_stores_hold() {
         "seal clean",
         "a later boot",
         "the same boot again",
+        "another report of one boot",
+        "an impossible report of one boot",
         "an earlier boot had less",
         "an earlier boot had more",
         "old answers that count",
