@@ -47,7 +47,7 @@ impl Parts {
             self.parts.push_back(part);
             return;
         };
-        self.mixed |= place(last.addr) > place(block.addr);
+        debug_assert!(place(last.addr) <= place(block.addr));
         if of.last() < range.first() {
             self.parts.push_back(part);
             return;
@@ -81,7 +81,8 @@ impl Parts {
 
 impl Blocks {
     /// A later block counts for all that it has, whatever was there before:
-    /// that is how a copy takes the place of what is broken.
+    /// that is how a copy takes the place of what is broken. They come in
+    /// the order in which they were written.
     pub fn add(&mut self, key: EpochKey, range: OffsetRange, block: &Arc<Block>) {
         self.epochs.entry(key).or_default().add(block, range);
     }

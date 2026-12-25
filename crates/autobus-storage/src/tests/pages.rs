@@ -346,7 +346,7 @@ fn a_page_that_goes_on_is_given_up_when_its_time_is_over() {
 
 #[test]
 fn a_store_knows_of_no_block_that_is_trimmed() {
-    let (d, mut s, _, _) = ten_blocks();
+    let (_d, mut s, _, _) = ten_blocks();
     let raise = |s: &mut Store, trimmed| {
         let floors = vec![Floor {
             key: member_of(0).key,
@@ -354,28 +354,41 @@ fn a_store_knows_of_no_block_that_is_trimmed() {
         }];
         let applied = Slot(100);
         call(s, StoreOp::SetFloors { applied, floors }).unwrap();
-        drive(s);
+        while !drive(s).is_empty() || s.step(Worker::Remover) {}
     };
-    // Two records are on their way, and one block is trimmed in part.
-    let append = Append {
-        member: member_of(0),
-        required_slot: Slot(12),
-        committed: off(0),
-        records: vec![record_of(0, 21, 4), record_of(0, 22, 4)],
+    let write = |s: &mut Store, first| {
+        let append = Append {
+            member: member_of(0),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![record_of(0, first, 4), record_of(0, first + 1, 4)],
+        };
+        call(s, StoreOp::Append(append)).unwrap();
+        s.submit(StoreOp::Flush, NOW).unwrap();
     };
-    call(&mut s, StoreOp::Append(append)).unwrap();
-    s.submit(StoreOp::Flush, NOW).unwrap();
+    // A block that is trimmed in part stays, and so does what is behind it.
+    write(&mut s, 21);
     raise(&mut s, Trimmed::Through(off(13)));
     assert_eq!(s.listed(), (1, 5));
+    raise(&mut s, Trimmed::Through(off(14)));
+    assert_eq!(s.listed(), (1, 4));
+
+    // The floor overtakes two records that are on their way.
+    let (_d, mut s, _, _) = ten_blocks();
+    write(&mut s, 21);
+    raise(&mut s, Trimmed::Through(off(22)));
+    assert_eq!(s.listed(), (0, 0));
+
+    // A start finds the last block that is trimmed, for the next one is in
+    // the same file.
+    let (d, mut s, _, _) = ten_blocks();
+    raise(&mut s, Trimmed::Through(off(14)));
     drop(s);
     d.crash();
+    assert_eq!(removal::parts(&d), [4, 5]);
     let cfg = Config {
         shards: SHARDS,
         ..config()
     };
-    let mut s = d.open(cfg).unwrap();
-    assert!(s.listed().1 <= 6);
-    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
-    raise(&mut s, Trimmed::Whole);
-    assert_eq!(s.listed(), (0, 0));
+    assert_eq!(d.open(cfg).unwrap().listed(), (1, 3));
 }
