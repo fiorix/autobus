@@ -6880,6 +6880,56 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_hangs_after_it_was_checked_is_not_waited_for() {
+        // Node 1 proves that it has all of it, and then its disk hangs: it
+        // answers nothing more, and who copies from it runs out of time.
+        // Node 2 has the second record, and node 4 the first, which nobody
+        // knows of. There are enough others for the third copy.
+        let view = || {
+            among(23, 11, &[], |node, view| {
+                if node == 4 {
+                    view.weight = 0;
+                }
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let mut has: BTreeSet<(u64, u64)> = [(2, 40), (4, 39)].into();
+        let mut proved = false;
+        let proposed = run_late(&mut coordinator, out, 3_600_000, |_, call, source| {
+            let wanted = call.range.first().get()..=call.range.last().get();
+            let from = source.map_or(call.to.node.0, |source| source.node.0);
+            let fails = |reason| {
+                let result = Err(reason);
+                Reply::Range(Box::new(RangeReply { call, result }))
+            };
+            if from == 1 {
+                return match source {
+                    Some(_) => Some((call.timeout_ms, fails(RangeError::OutOfTime))),
+                    None if proved => None,
+                    None => {
+                        proved = true;
+                        Some((1, verified(call, 23)))
+                    }
+                };
+            }
+            if let Some(gap) = wanted.clone().find(|at| !has.contains(&(from, *at))) {
+                let gap = OffsetRange::new(offset(gap), offset(gap)).expect("range");
+                return Some((1, fails(RangeError::Unavailable(gap))));
+            }
+            has.extend(wanted.map(|at| (call.to.node.0, at)));
+            Some((1, verified(call, 23)))
+        });
+        let recovered = |command: &Command| matches!(command, Command::Recovered { .. });
+        let done = proposed.iter().find(|(_, command)| recovered(command));
+        assert!(
+            proved && done.is_some_and(|(at, _)| *at < 400_000),
+            "{done:?} {has:?}"
+        );
+    }
+
+    #[test]
     fn a_copy_that_only_had_to_wait_has_not_failed_meanwhile() {
         // It fails once, waits for others for an hour, and fails once more.
         // The other source could give it the stretch.
