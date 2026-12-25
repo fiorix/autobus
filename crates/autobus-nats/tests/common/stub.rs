@@ -25,9 +25,9 @@ use autobus_core::registry::{
     Abandoned, Applied, Command, Concern, Decision, ForcedLoss, Location, NodeState, Outcome,
     Phase, RegistryView, Rejected, StopEvidence, TokenView, VoterChange,
 };
-use autobus_nats::MAX_OPERATOR_REASON_BYTES;
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
+use autobus_nats::{IngressHandle, MAX_OPERATOR_REASON_BYTES};
 use bytes::Bytes;
 use tokio::sync::Notify;
 
@@ -88,6 +88,8 @@ pub struct StubBackend {
     publish_delay: Mutex<Duration>,
     accept_then_err: Mutex<VecDeque<PublishError>>,
     accept_then_delay: Mutex<VecDeque<Duration>>,
+    admin_apply_then_err: Mutex<VecDeque<AdminError>>,
+    admin_apply_then_close: Mutex<VecDeque<IngressHandle>>,
 }
 
 impl StubBackend {
@@ -143,6 +145,8 @@ impl StubBackend {
             publish_delay: Mutex::new(Duration::ZERO),
             accept_then_err: Mutex::new(VecDeque::new()),
             accept_then_delay: Mutex::new(VecDeque::new()),
+            admin_apply_then_err: Mutex::new(VecDeque::new()),
+            admin_apply_then_close: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -413,6 +417,26 @@ impl StubBackend {
             .push_back(result);
     }
 
+    /// Applies the next ops admin command to the stub view and then returns
+    /// `err` instead of the applied outcome (simulating a lost answer after
+    /// apply).
+    pub fn script_admin_apply_then_err(&self, err: AdminError) {
+        self.admin_apply_then_err
+            .lock()
+            .expect("admin_apply_then_err lock")
+            .push_back(err);
+    }
+
+    /// Applies the next ops admin command to the stub view, drops all active
+    /// client connections via `handle.close_all_clients()`, and stalls before
+    /// answering so the caller observes a real disconnect after apply.
+    pub fn script_admin_apply_then_close(&self, handle: IngressHandle) {
+        self.admin_apply_then_close
+            .lock()
+            .expect("admin_apply_then_close lock")
+            .push_back(handle);
+    }
+
     pub fn recorded_rehearse_commands(&self) -> Vec<(ClientKey, Command)> {
         self.state.lock().expect("stub lock").rehearse_log.clone()
     }
@@ -449,6 +473,14 @@ impl StubBackend {
         self.accept_then_delay
             .lock()
             .expect("accept_then_delay lock")
+            .clear();
+        self.admin_apply_then_err
+            .lock()
+            .expect("admin_apply_then_err lock")
+            .clear();
+        self.admin_apply_then_close
+            .lock()
+            .expect("admin_apply_then_close lock")
             .clear();
     }
 
@@ -865,6 +897,27 @@ impl Backend for StubBackend {
     }
 
     async fn admin(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        let mut close_handle: Option<IngressHandle> = None;
+        let result = self.admin_sync(caller, command, &mut close_handle);
+        if let Some(handle) = close_handle {
+            handle.close_all_clients(Duration::ZERO);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        result
+    }
+
+    async fn rehearse(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        self.rehearse_sync(caller, command)
+    }
+}
+
+impl StubBackend {
+    fn admin_sync(
+        &self,
+        caller: ClientKey,
+        command: Command,
+        close_handle: &mut Option<IngressHandle>,
+    ) -> Result<Outcome, AdminError> {
         if !self.is_ready() {
             return Err(AdminError::NotReady);
         }
@@ -1409,15 +1462,33 @@ impl Backend for StubBackend {
                     .unwrap_or(Permissions::NONE)
                     .contains(Permissions::ADMIN);
                 if !is_admin {
-                    return Ok(Err(Rejected::NotPermitted));
+                    Ok(Err(Rejected::NotPermitted))
+                } else {
+                    let outcome = eval_ops_command(&mut s.registry_view, cmd);
+                    if let Some(err) = self
+                        .admin_apply_then_err
+                        .lock()
+                        .expect("admin_apply_then_err lock")
+                        .pop_front()
+                    {
+                        Err(err)
+                    } else {
+                        *close_handle = self
+                            .admin_apply_then_close
+                            .lock()
+                            .expect("admin_apply_then_close lock")
+                            .pop_front();
+                        Ok(outcome)
+                    }
                 }
-                Ok(eval_ops_command(&mut s.registry_view, cmd))
             }
             _ => Err(AdminError::NotAdmin),
         }
     }
+}
 
-    async fn rehearse(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+impl StubBackend {
+    fn rehearse_sync(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
         if !self.is_ready() {
             return Err(AdminError::NotReady);
         }
@@ -1447,9 +1518,6 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
     match command {
         Command::Promote { expect, nodes, .. } => {
             if let Some(view_arc) = view_opt {
-                if view_arc.cluster.change.is_some() {
-                    return Err(Rejected::ChangePending);
-                }
                 if expect != view_arc.cluster.elected {
                     return Err(Rejected::Changed {
                         current: view_arc.cluster.elected,
@@ -1466,6 +1534,13 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                     if !voters.contains(&nv.replica) {
                         voters.push(nv.replica);
                     }
+                }
+                voters.sort_unstable();
+                if let Some(existing) = view_arc.cluster.change.as_ref() {
+                    if !existing.cancelled && existing.voters == voters {
+                        return Ok(Applied::Promote { voters });
+                    }
+                    return Err(Rejected::ChangePending);
                 }
                 let view = Arc::make_mut(view_arc);
                 view.applied = Slot(view.applied.0 + 1);
@@ -1484,9 +1559,6 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
         }
         Command::Demote { expect, node, .. } => {
             if let Some(view_arc) = view_opt {
-                if view_arc.cluster.change.is_some() {
-                    return Err(Rejected::ChangePending);
-                }
                 if expect != view_arc.cluster.elected {
                     return Err(Rejected::Changed {
                         current: view_arc.cluster.elected,
@@ -1508,6 +1580,12 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                     .collect();
                 if voters.is_empty() {
                     return Err(Rejected::Invalid);
+                }
+                if let Some(existing) = view_arc.cluster.change.as_ref() {
+                    if !existing.cancelled && existing.voters == voters {
+                        return Ok(Applied::Demote { voters });
+                    }
+                    return Err(Rejected::ChangePending);
                 }
                 let up_left = voters
                     .iter()
@@ -1653,12 +1731,17 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
             ..
         } => {
             if let Some(view_arc) = view_opt {
+                let next = view_arc.cluster.settings.with(&change);
+                if next == view_arc.cluster.settings {
+                    return Ok(Applied::SetConfig {
+                        changed: view_arc.cluster.configured,
+                    });
+                }
                 if expect != view_arc.cluster.configured {
                     return Err(Rejected::Changed {
                         current: view_arc.cluster.configured,
                     });
                 }
-                let next = view_arc.cluster.settings.with(&change);
                 if (next.replication != 1 && next.replication != 3)
                     || next.store_timeout_ms >= next.node_timeout_ms
                     || next.dedup_window_ms < 4
