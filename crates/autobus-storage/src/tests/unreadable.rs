@@ -1,7 +1,7 @@
 //! Files of which a start cannot make out all blocks.
 
 use super::removal::{append_to, parts, remove, second, two_files};
-use super::schedules::small;
+use super::schedules::{record_of, small};
 use super::*;
 use crate::io::Device;
 use crate::journal::{Journal, State};
@@ -335,6 +335,56 @@ fn what_no_journal_tells_of_can_be_in_a_file_that_nobody_can_make_out() {
 pub(super) fn on_record(d: &Memory) -> State {
     let journal = Journal::recover(&Device(Arc::new(d.clone())), 1 << 20);
     journal.unwrap().state
+}
+
+// One file goes at a time when something is missing that can be in the other.
+// Before the journal has written that, the other one can go as well.
+#[test]
+fn a_floor_that_comes_while_a_file_is_given_up_is_written_with_the_next() {
+    let cfg = Config {
+        shards: small().shards,
+        ..config()
+    };
+    let d = Memory::default();
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for first in [1, 4] {
+        let mut copy = install::page(first, first + 2, None);
+        let records = first..=first + 2;
+        copy.records = records.map(|n| record_of(copy.key, n)).collect();
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+    }
+    let mut own = member();
+    own.key.shard = ShardId(1);
+    for last in [3, 6, 9] {
+        let mut op = append_to(own, last);
+        op.records.drain(..last as usize - 3);
+        call(&mut s, StoreOp::Append(op)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    drop(s);
+    assert_eq!(parts(&d), [1, 2, 3]);
+    for at in [0, 4096] {
+        d.corrupt(FILE, at, 0x80).unwrap();
+    }
+
+    let mut s = d.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(20))).unwrap();
+    let tell = |s: &mut Store, key, trimmed| {
+        let floors = vec![Floor { key, trimmed }];
+        let applied = Slot(50);
+        let told = s.submit(StoreOp::SetFloors { applied, floors }, NOW);
+        assert_eq!(told, Ok(Started::Ready(StoreReply::Done)));
+    };
+    tell(&mut s, own.key, Trimmed::Through(off(6)));
+    assert!(s.step(Worker::Flusher));
+    tell(&mut s, member().key, Trimmed::Whole);
+    remove(&mut s);
+    assert_eq!(parts(&d), [3]);
+    let floors = on_record(&d.after_process_loss()).floors;
+    assert_eq!(floors.of(own.key), off(6));
+    assert!(floors.whole(member().key));
 }
 
 // The header says what the block has, also where the disk does not give the
