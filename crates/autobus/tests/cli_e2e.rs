@@ -8334,9 +8334,17 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     let nl_text = run_cli(&["--server", &url, "--key", reader, "node", "list"], None).await;
     assert_eq!(nl_text.status.code(), Some(0));
     let nl_out = String::from_utf8(nl_text.stdout).expect("utf8");
-    assert!(nl_out.contains("STATE\tFULL\tTO_LEAVE"), "out={nl_out}");
-    assert!(nl_out.contains("3\t3\tdraining\tno\t2\t"), "out={nl_out}");
-    assert!(nl_out.contains("4\t4\tactive\tyes\t0\t"), "out={nl_out}");
+    assert!(nl_out.contains("URL\tFULL\tTO_LEAVE"), "out={nl_out}");
+    assert!(
+        nl_out.contains("3\t3\tdraining\tyes\tyes")
+            && nl_out.contains("node-3.example:7422\tno\t2\n"),
+        "out={nl_out}"
+    );
+    assert!(
+        nl_out.contains("4\t4\tactive\tyes\tno")
+            && nl_out.contains("node-4.example:7422\tyes\t0\n"),
+        "out={nl_out}"
+    );
 
     let info_no_place = run_cli(&["--server", &url, "--key", reader, "info"], None).await;
     assert_eq!(info_no_place.status.code(), Some(0));

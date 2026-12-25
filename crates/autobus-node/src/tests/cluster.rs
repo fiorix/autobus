@@ -28,7 +28,7 @@ use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, CommitReport, ExpectedState, HaltReason, Outcome, Phase,
-    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
+    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, Trimmed,
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
@@ -276,6 +276,12 @@ struct Cluster {
     behind: u64,
     // The cursors that readers were given to go on from.
     handed: Vec<Cursor>,
+    // What was in the files of each node when time last passed, and how many
+    // of them went since the start.
+    files: Vec<BTreeMap<u64, Vec<u8>>>,
+    files_gone: u64,
+    // The highest number that a file of each node ever had.
+    newest_file: Vec<u64>,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -292,6 +298,13 @@ struct Cluster {
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
+}
+
+// Whether `record` is in what a file has, whole.
+fn has_record(file: &[u8], record: &Record) -> bool {
+    let mut body = Vec::new();
+    record.encode_body(&mut body);
+    file.windows(body.len()).any(|part| part == body)
 }
 
 // The name the rig knows a kind of request by.
@@ -391,6 +404,9 @@ impl Cluster {
             by_time: [0; 2],
             behind: 0,
             handed: Vec::new(),
+            files: vec![BTreeMap::new(); count],
+            newest_file: vec![0; count],
+            files_gone: 0,
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -680,6 +696,55 @@ impl Cluster {
         self.watch();
         self.clock.0.0.set(self.clock.0.0.get() + ms);
         self.settle();
+        self.look_at_files();
+    }
+
+    // Finds the files that went from the disks since the last look. No
+    // record in one may be needed yet, unless the node has it in another. A
+    // read does not show that: it waits, and is told of a gap once the
+    // record is trimmed.
+    fn look_at_files(&mut self) {
+        let view = self.view();
+        // What is behind the end of an epoch never became part of it, and goes
+        // with it.
+        let is_trimmed = |key: EpochKey, offset: Offset| {
+            let shard = view.shard(key.shard).expect("a shard");
+            shard.epochs.first().is_some_and(|oldest| {
+                let through = match oldest.trimmed() {
+                    Trimmed::Nothing => Offset::ZERO,
+                    Trimmed::Through(through) => through,
+                    Trimmed::Whole => Offset::MAX,
+                };
+                (key.epoch, offset) <= (oldest.key.epoch, through)
+            })
+        };
+        for node in self.nodes() {
+            // Looking for every number there can be takes too long to do it
+            // each time. The next ones are close to the last one that was
+            // there, also if none is left.
+            let known = std::mem::take(&mut self.files[node as usize - 1]);
+            let newest = self.newest_file[node as usize - 1];
+            let ids = known.keys().copied().chain(newest + 1..newest + 8);
+            let there: BTreeMap<_, _> = ids
+                .filter_map(|id| Some((id, self.file(node, id)?)))
+                .collect();
+            let gone = known.into_iter().filter(|(id, _)| !there.contains_key(id));
+            let gone: Vec<_> = gone.collect();
+            let last = there.keys().last().copied().unwrap_or(0);
+            self.newest_file[node as usize - 1] = newest.max(last);
+            self.files[node as usize - 1] = there;
+            for (id, bytes) in gone {
+                self.files_gone += 1;
+                for (key, offset, record) in self.log.borrow().oracle.records() {
+                    assert!(
+                        is_trimmed(key, offset)
+                            || !has_record(&bytes, record)
+                            || self.on_disks(record).contains(&node),
+                        "node {node} removed file {id}, and {offset:?} of {key:?} is needed"
+                    );
+                }
+            }
+        }
     }
 
     // Both directions between two nodes stop carrying, and each end is
@@ -2224,15 +2289,26 @@ impl Cluster {
         }
     }
 
+    fn file(&self, node: u64, id: u64) -> Option<Vec<u8>> {
+        let disk = &self.members[node as usize - 1].disk;
+        disk.bytes(&format!("log/p-{id:08}.data"))
+    }
+
+    // The numbers of the files with records on the disk of a node. None is
+    // given twice.
+    fn files_of(&self, node: u64) -> Vec<u64> {
+        let is_there = |id: &u64| self.file(node, *id).is_some();
+        (0..512).filter(is_there).collect()
+    }
+
     // The file and the place of every record on the disk of a node, in the
     // order they were written.
     fn on_its_disk(&self, node: u64) -> Vec<(String, usize)> {
-        let disk = &self.members[node as usize - 1].disk;
         let body = b"payload-";
         let mut found = Vec::new();
-        for id in 0..64 {
+        for id in self.files_of(node) {
             let file = format!("log/p-{id:08}.data");
-            let bytes = disk.bytes(&file).unwrap_or_default();
+            let bytes = self.file(node, id).unwrap_or_default();
             let parts = bytes.windows(body.len()).enumerate();
             let here = parts.filter(|(_, part)| *part == body).map(|(at, _)| at);
             found.extend(here.map(|at| (file.clone(), at)));
@@ -2253,14 +2329,9 @@ impl Cluster {
 
     // The nodes that have `record` on their disks, whole.
     fn on_disks(&self, record: &Record) -> Vec<u64> {
-        let mut body = Vec::new();
-        record.encode_body(&mut body);
         let holds = |node: &u64| {
-            let disk = &self.members[*node as usize - 1].disk;
-            (0..64).any(|id| {
-                let bytes = disk.bytes(&format!("log/p-{id:08}.data"));
-                bytes.is_some_and(|bytes| bytes.windows(body.len()).any(|part| part == body))
-            })
+            let mut files = self.files_of(*node).into_iter();
+            files.any(|id| has_record(&self.file(*node, id).unwrap_or_default(), record))
         };
         self.nodes().filter(holds).collect()
     }
@@ -2432,6 +2503,8 @@ struct Covered {
     behind: u64,
     // What an operator changed.
     orders: u64,
+    // Files that were deleted since all in them was trimmed.
+    files_gone: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2710,6 +2783,32 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
             "seed {seed}: publish {token} at {} is on the disks of {disks:?} only",
             ack.position
         );
+    }
+}
+
+// Holds the files that a node has at rest, when everything but the last
+// publish is trimmed, against that. Only the one that is written to may be
+// without a record that is needed.
+fn check_files(seed: u64, cluster: &Cluster, last: u64) {
+    let needed = format!("payload-{last}");
+    for node in cluster.nodes() {
+        let files = cluster.files_of(node);
+        // None escaped the look that is taken each time that time passes.
+        let seen = cluster.files[node as usize - 1].keys().copied();
+        let seen: Vec<_> = seen.collect();
+        assert_eq!(files, seen, "seed {seed}: the files of node {node}");
+        let Some((_, closed)) = files.split_last() else {
+            continue;
+        };
+        for id in closed {
+            let bytes = cluster.file(node, *id).unwrap_or_default();
+            assert!(
+                bytes
+                    .windows(needed.len())
+                    .any(|part| part == needed.as_bytes()),
+                "seed {seed}: node {node} keeps file {id}, and all of it is trimmed"
+            );
+        }
     }
 }
 
@@ -3071,6 +3170,10 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.by_time = cluster.by_time;
     covered.behind = cluster.behind;
     covered.trimmed = covered.acked - left.len() as u64;
+    covered.files_gone = cluster.files_gone;
+    if trims {
+        check_files(seed, &cluster, history.last);
+    }
     covered.gaps = batch
         .items
         .iter()
@@ -4664,6 +4767,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.trims_told += covered.trims_told;
         total.behind += covered.behind;
         total.orders += covered.orders;
+        total.files_gone += covered.files_gone;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
         }
@@ -4691,6 +4795,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     assert!(!gaps || total.gaps >= runs / 10, "{total:?}");
     assert!(!setting.trims || total.trimmed >= 2 * runs, "{total:?}");
     assert!(!setting.trims || total.behind >= 5 * runs, "{total:?}");
+    assert!(!setting.trims || total.files_gone >= 3 * runs, "{total:?}");
     let by_time = total.by_time.iter().all(|reads| *reads >= runs);
     assert!(!setting.trims || by_time, "{total:?}");
     assert!(!setting.moves || total.orders >= 3 * runs, "{total:?}");

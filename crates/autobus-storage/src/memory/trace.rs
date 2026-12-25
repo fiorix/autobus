@@ -36,6 +36,10 @@ pub enum JournalKind {
     Clean,
     /// Recover tails and file lengths from the payload scan.
     Rescanned,
+    /// Give up files and epochs of which all is trimmed.
+    Dropped,
+    /// Forget files that are gone for good.
+    Removed,
 }
 
 impl From<Entry> for JournalKind {
@@ -52,6 +56,8 @@ impl From<Entry> for JournalKind {
             Entry::Installed { .. } => Self::Installed,
             Entry::Clean(..) => Self::Clean,
             Entry::Rescanned { .. } => Self::Rescanned,
+            Entry::Dropped { .. } => Self::Dropped,
+            Entry::Removed(_) => Self::Removed,
         }
     }
 }
@@ -83,6 +89,8 @@ pub enum Operation {
     Rename(String),
     /// Sync a file.
     Sync,
+    /// Remove a file.
+    Remove,
     /// Sync a directory.
     SyncDir,
     /// Measure the size of the disk.
@@ -379,6 +387,9 @@ impl Backend for Traced {
     }
     fn sync_data(&self, path: &str) -> io::Result<()> {
         self.run(path, Operation::Sync, |d| d.sync_data(path))
+    }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.run(path, Operation::Remove, |d| d.remove(path))
     }
     fn sync_dir(&self, log: bool) -> io::Result<()> {
         self.run(if log { "log" } else { "." }, Operation::SyncDir, |d| {

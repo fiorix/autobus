@@ -1,13 +1,12 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
+use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::disk::StoreWork;
 use autobus_core::hash::shard_of;
-use autobus_core::id::{
-    Epoch as EpochId, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, ShardId, Slot,
-};
+use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
@@ -19,6 +18,7 @@ use crate::journal::{Entry, Journal, Status};
 use crate::partition::{self, Batch, Block, Flush};
 use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Purpose, Scan};
+use crate::trim::{Held, above, part_above};
 use crate::worker::{Driver, Installation, Job, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
 
@@ -88,6 +88,12 @@ impl Epoch {
         range.first() <= self.durable || self.beyond.iter().any(held)
     }
 
+    fn hold(&mut self, held: Held) {
+        self.durable = held.through;
+        self.durable_bytes = held.bytes;
+        self.beyond = held.beyond;
+    }
+
     // Everything through `floor` is trimmed. It counts neither as held nor
     // as damaged from now on, and what lies behind a hole in it follows on.
     fn raise(&mut self, floor: Offset) {
@@ -97,37 +103,15 @@ impl Epoch {
         // All that is trimmed was on the disk of every member. One that
         // knows of less has lost something.
         self.dirty |= self.tail < floor;
-        self.floor = floor;
+        let before = std::mem::replace(&mut self.floor, floor);
         self.committed = self.committed.max(floor);
         self.damage = above(floor, &self.damage);
         self.unavailable = above(floor, &self.unavailable);
-        let beyond = std::mem::take(&mut self.beyond).into_iter();
-        let kept = beyond.filter_map(|(range, size)| Some((part_above(floor, range)?, size)));
-        self.beyond = kept.collect();
-        if self.durable <= floor {
-            self.durable = floor;
-            self.durable_bytes = 0;
-        }
-        if let Some(&(range, size)) = self.beyond.first()
-            && self.durable.next() == Some(range.first())
-        {
-            self.beyond.remove(0);
-            self.durable = range.last();
-            self.durable_bytes += size;
-        }
+        let own = OffsetRange::after(before, self.durable).map(|own| (own, self.durable_bytes));
+        let beyond = std::mem::take(&mut self.beyond);
+        self.hold(Held::above(floor, own.into_iter().chain(beyond)));
         self.sealed = None;
     }
-}
-
-fn part_above(floor: Offset, range: OffsetRange) -> Option<OffsetRange> {
-    OffsetRange::new(range.first().max(floor.next()?), range.last())
-}
-
-fn above(floor: Offset, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
-    let ranges = ranges.iter();
-    ranges
-        .filter_map(|range| part_above(floor, *range))
-        .collect()
 }
 
 // The first of what two stretches name, with both where they touch.
@@ -139,6 +123,12 @@ enum AfterRead {
     Page(EpochKey, OffsetRange, MonoTime),
     Compare(Append, Offset),
     Verify(RepairReceipt),
+}
+
+#[derive(Clone, Copy)]
+enum Missing {
+    Epoch(EpochKey),
+    Copy(EpochKey),
 }
 
 enum Barrier {
@@ -174,15 +164,23 @@ pub struct Store {
     ticket: u64,
     events: VecDeque<StoreEvent>,
     epochs: BTreeMap<EpochKey, Epoch>,
-    // Per shard and generation the oldest epoch of which something may be
-    // left, and through where it is trimmed.
-    floors: BTreeMap<(GenerationId, ShardId), (EpochId, Offset)>,
+    // What was missing the last time that anybody looked.
+    missing: Option<Missing>,
+    // Of the state from which the floors are.
+    trimmed_at: Slot,
+    // Files on their way out, one at a time, those that would not go, and
+    // those that are gone.
+    leaving: VecDeque<u64>,
+    stuck: Vec<u64>,
+    gone: Vec<u64>,
     changes: Vec<Change>,
     // Checks whose stretch was found damaged after they had read it. They
     // read on elsewhere, or their receipt waits for its sync.
     refuted: BTreeMap<Ticket, OffsetRange>,
     installing: Option<(Ticket, Box<Installation>)>,
     copies: BTreeMap<EpochKey, Slot>,
+    // What is on record of them and was not found, or went bad since.
+    lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
     active: Option<Active>,
     barriers: Vec<Barrier>,
     reads: BTreeMap<Ticket, AfterRead>,
@@ -244,14 +242,10 @@ impl Store {
             let saved = &journal.state.epochs[&s.key];
             let coverage = &recovery.coverage[&s.key];
             let mut e = Epoch::new(saved.member);
+            e.floor = s.floor;
             e.tail = s.durable;
-            e.durable = s.durable;
-            e.committed = saved.committed.max(coverage.commit);
-            let spans = coverage.spans.iter().copied();
-            e.beyond = spans.zip(coverage.sizes.iter().copied()).collect();
-            if s.durable != Offset::ZERO {
-                e.durable_bytes = e.beyond.remove(0).1;
-            }
+            e.hold(coverage.held(s.floor));
+            e.committed = saved.committed.max(coverage.commit).max(s.floor);
             e.unavailable = s.unavailable.clone();
             e.dirty = !s.clean;
             e.fence = saved.fence;
@@ -262,6 +256,7 @@ impl Store {
             }
             epochs.insert(s.key, e);
         }
+        let floors = journal.state.floors.clone();
         let full = recovery.startup.full;
         let buffer = Batch::new(cfg.buffer_bytes)?;
         let spare = Some(Batch::new(cfg.buffer_bytes)?);
@@ -271,7 +266,7 @@ impl Store {
             files: recovery.files,
             full,
         })?;
-        Ok(Self {
+        let mut store = Self {
             cfg,
             d,
             driver,
@@ -281,6 +276,7 @@ impl Store {
                 .iter()
                 .map(|c| (c.key, c.decided_at))
                 .collect(),
+            lost: recovery.lost,
             installing: None,
             startup: recovery.startup,
             expected_node,
@@ -293,7 +289,11 @@ impl Store {
             ticket: 0,
             events: VecDeque::new(),
             epochs,
-            floors: BTreeMap::new(),
+            missing: None,
+            trimmed_at: Slot::default(),
+            leaving: VecDeque::new(),
+            stuck: Vec::new(),
+            gone: Vec::new(),
             refuted: BTreeMap::new(),
             changes: Vec::new(),
             active: None,
@@ -304,14 +304,16 @@ impl Store {
             ring: VecDeque::new(),
             hot_bytes: 0,
             blocks: recovery.blocks,
-            pins: Pins::new(recovery.allocations, recovery.headroom),
+            pins: Pins::new(recovery.allocations, recovery.headroom, floors),
             swap: false,
             now: MonoTime::ZERO,
             estimate: recovery.estimate,
             estimate_at: MonoTime::ZERO,
             buffered_at: MonoTime::ZERO,
             probe_at: MonoTime::ZERO,
-        })
+        };
+        store.leave(recovery.left);
+        Ok(store)
     }
 
     /// Whether a fatal writer or journal error stopped all submissions.
@@ -361,20 +363,16 @@ impl Store {
         if floors.iter().any(|f| f.key.shard.0 >= self.cfg.shards) {
             return Err(StoreError::Invalid);
         }
+        self.trimmed_at = self.trimmed_at.max(applied);
         for Floor { key, trimmed } in floors {
             let floor = match trimmed {
                 Trimmed::Nothing => Offset::ZERO,
                 Trimmed::Through(offset) => offset,
                 Trimmed::Whole => Offset::MAX,
             };
-            let shard = (key.generation, key.shard);
-            let told = (key.epoch, floor);
-            if self.floors.get(&shard).is_some_and(|known| told <= *known) {
-                continue;
-            }
-            self.floors.insert(shard, told);
             // Nobody asks any more what is here of one that is trimmed whole.
-            if floor != Offset::MAX
+            if self.pins.rise(key, floor)
+                && floor != Offset::MAX
                 && let Some(e) = self.epochs.get_mut(&key)
             {
                 e.raise(floor);
@@ -383,14 +381,8 @@ impl Store {
         Ok(())
     }
 
-    // Through where `key` is trimmed. All of it is where that is the
-    // highest offset there can be.
     fn floor(&self, key: EpochKey) -> Offset {
-        match self.floors.get(&(key.generation, key.shard)) {
-            Some((oldest, _)) if key.epoch < *oldest => Offset::MAX,
-            Some((oldest, floor)) if key.epoch == *oldest => *floor,
-            _ => Offset::ZERO,
-        }
+        self.pins.floors.of(key)
     }
 
     fn untrimmed(&self, key: EpochKey, range: OffsetRange) -> Result<()> {
@@ -758,17 +750,15 @@ impl Store {
                 self.changes.push((entry, Some(ticket)));
                 return;
             }
-            (Ok(None), AfterRead::Compare(a, tail)) => {
-                if self.epochs[&a.member.key].tail != tail {
-                    Err(StoreError::Busy)
-                } else {
-                    match self.accept(a, ticket) {
-                        Ok(Started::Ready(r)) => Ok(r),
-                        Ok(Started::Pending(_)) => return,
-                        Err(e) => Err(e),
-                    }
-                }
-            }
+            (Ok(None), AfterRead::Compare(a, tail)) => match self.writable(a.member) {
+                Ok((now, _)) if now != tail => Err(StoreError::Busy),
+                Ok(_) => match self.accept(a, ticket) {
+                    Ok(Started::Ready(r)) => Ok(r),
+                    Ok(Started::Pending(_)) => return,
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
             _ => Err(StoreError::Io),
         };
         self.complete(ticket, reply);
@@ -806,9 +796,24 @@ impl Store {
                 e.damage = union(std::mem::take(&mut e.damage));
                 e.sealed = None;
             }
+            if self.copies.contains_key(&key) {
+                let lost = self.lost.entry(key).or_default();
+                lost.push(bad);
+                *lost = union(std::mem::take(lost));
+            }
             self.refute(key, bad);
         }
         lost
+    }
+
+    fn is_here(&mut self, receipt: &RepairReceipt) {
+        if let Some(mut lost) = self.lost.remove(&receipt.key) {
+            lost = without(&lost, &receipt.ranges);
+            if !lost.is_empty() {
+                self.lost.insert(receipt.key, lost);
+            }
+            self.pins.look_again();
+        }
     }
 
     // Nobody else learns that a stretch is damaged that a check is about to
@@ -884,6 +889,124 @@ impl Store {
         }
     }
 
+    // Gives up the files of which all is trimmed. The journal has to say so
+    // before the first one goes: a start would miss what was in them.
+    fn give_up(&mut self) {
+        if !self.pins.is_due() || self.boot.is_none() || self.shutdown {
+            return;
+        }
+        let (mut parts, unknown) = self.pins.trimmed();
+        if !unknown.is_empty() && !self.is_any_missing() {
+            parts.extend(unknown);
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let mut floors = self.pins.floors_of(&parts);
+        let known = &self.pins.floors;
+        // What is still to be written of an epoch needs its member.
+        let owed: BTreeSet<_> = self.owed().collect();
+        let retired = self.epochs.keys().copied();
+        let retired: Vec<_> = retired
+            .filter(|key| known.whole(*key) && !owed.contains(key))
+            .collect();
+        // Copies that were not found can have been in there.
+        let unseen = retired.iter().chain(self.lost.keys());
+        floors.extend(unseen.filter_map(|key| known.beside(*key)));
+        if !self.gone.is_empty() {
+            let gone = std::mem::take(&mut self.gone);
+            self.changes.push((Entry::Removed(gone), None));
+        }
+        let entry = Entry::Dropped {
+            applied: self.trimmed_at,
+            floors: floors.into_iter().collect(),
+            parts,
+            retired,
+        };
+        self.changes.push((entry, None));
+    }
+
+    // Whether there is anything that a block can have that nobody can make
+    // out. Floors rise all the time, and there can be very many epochs, so
+    // this goes on from where it found something the last time.
+    fn is_any_missing(&mut self) -> bool {
+        let floors = &self.pins.floors;
+        // Of an epoch that is not clean there can be more than is on record.
+        let epochs = |from| {
+            let epochs = self.epochs.range((from, Unbounded));
+            let dirty = epochs.filter(|(key, e)| e.dirty && !floors.whole(**key));
+            dirty.map(|(key, _)| Missing::Epoch(*key))
+        };
+        let copies = |from| {
+            let copies = self.lost.range((from, Unbounded));
+            let lost = copies.filter(|(key, lost)| !above(floors.of(**key), lost).is_empty());
+            lost.map(|(key, _)| Missing::Copy(*key))
+        };
+        let (epoch, copy) = match self.missing {
+            Some(Missing::Epoch(key)) => (Some(Included(key)), Unbounded),
+            Some(Missing::Copy(key)) => (None, Included(key)),
+            None => (Some(Unbounded), Unbounded),
+        };
+        let ahead = epoch.into_iter().flat_map(epochs).chain(copies(copy));
+        let mut all = ahead.chain(epochs(Unbounded)).chain(copies(Unbounded));
+        let found = all.next();
+        self.missing = found;
+        found.is_some()
+    }
+
+    fn given_up(&mut self, parts: Vec<u64>, retired: Vec<EpochKey>) {
+        self.blocks
+            .retain(|block| !parts.contains(&block.addr.part));
+        self.pins.drop_files(&parts);
+        for key in retired {
+            self.epochs.remove(&key);
+        }
+        self.copies.retain(|key, _| !self.pins.floors.whole(*key));
+        let floors = &self.pins.floors;
+        self.lost
+            .retain(|key, lost| !above(floors.of(*key), lost).is_empty());
+        self.leave(parts);
+    }
+
+    fn leave(&mut self, parts: Vec<u64>) {
+        let idle = self.leaving.is_empty();
+        self.leaving.extend(parts);
+        // Whatever kept these can have passed.
+        self.leaving
+            .append(&mut std::mem::take(&mut self.stuck).into());
+        if idle && let Some(&part) = self.leaving.front() {
+            self.driver.remove(part);
+        }
+    }
+
+    // The epochs of which records are still to be written, or just are. How
+    // far one is durable does not tell, since a floor raises that as well.
+    fn owed(&self) -> impl Iterator<Item = EpochKey> {
+        let writing = match &self.active {
+            Some(Active::Flush(batch, _)) => batch.records.as_slice(),
+            _ => &[],
+        };
+        let records = self.buffer.records.iter().chain(writing);
+        records.map(|(key, _)| *key)
+    }
+
+    fn removed(&mut self, part: u64, result: io::Result<()>) {
+        self.leaving.pop_front();
+        match result {
+            Ok(()) => {
+                self.pins.removed(part);
+                self.gone.push(part);
+            }
+            Err(e) => {
+                eprintln!("remove {}: {e}", partition::data_path(part));
+                self.stuck.push(part);
+            }
+        }
+        if let Some(&part) = self.leaving.front() {
+            self.driver.remove(part);
+        }
+    }
+
     fn dispatch(&mut self) {
         if self.active.is_some() || self.halted {
             return;
@@ -892,6 +1015,7 @@ impl Store {
             let barriers = std::mem::take(&mut self.barriers);
             self.barrier_done(barriers, None);
         }
+        self.give_up();
         if !self.changes.is_empty() {
             let changes = std::mem::take(&mut self.changes);
             self.driver.write(Job::Journal(
@@ -901,6 +1025,11 @@ impl Store {
         } else if self.pins.shared_at().is_none()
             && let Some((ticket, job)) = self.installing.take()
         {
+            if let Err(error) = self.untrimmed(job.request.key, job.request.range) {
+                self.pins.release(ticket);
+                self.complete(ticket, Err(error));
+                return self.dispatch();
+            }
             self.active = Some(Active::Install(ticket, job.receipt.clone(), Vec::new()));
             self.driver.write(Job::Install(job));
         } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
@@ -927,7 +1056,13 @@ impl Store {
             && self.now.saturating_since(self.probe_at) >= Duration::from_secs(1)
         {
             self.probe_at = self.now;
-            self.driver.write(Job::Capacity(self.now));
+            if self.full {
+                self.leave(Vec::new());
+            }
+            // It could be the one that makes room.
+            let needed = !self.full || !self.pins.is_open_trimmed();
+            let now = self.now;
+            self.driver.write(Job::Capacity { now, needed });
             self.active = Some(Active::Capacity);
         }
     }
@@ -980,10 +1115,16 @@ impl Store {
                         }
                         continue;
                     }
+                    self.is_here(&receipt);
                     StoreReply::Verified(receipt)
                 }
-                Entry::CopyScan(_) => StoreReply::Done,
-                Entry::Clean(..)
+                Entry::Dropped { parts, retired, .. } => {
+                    self.given_up(parts, retired);
+                    StoreReply::Done
+                }
+                Entry::CopyScan(_)
+                | Entry::Removed(_)
+                | Entry::Clean(..)
                 | Entry::Quiesced(..)
                 | Entry::Progress { .. }
                 | Entry::Rescanned { .. } => StoreReply::Done,
@@ -1025,7 +1166,7 @@ impl Store {
         if let Some((ticket, _)) = self.installing.take() {
             self.complete(ticket, Err(error));
         }
-        let mut affected = std::collections::BTreeSet::new();
+        let mut affected = BTreeSet::new();
         for (entry, ticket) in std::mem::take(&mut self.changes) {
             if let Entry::Open(m, _) = entry {
                 affected.insert(m.key);
@@ -1156,7 +1297,10 @@ impl Store {
                     let vouched = self.untrimmed(receipt.key, receipt.ranges[0]);
                     let reply = vouched.and(match bad {
                         Some(bad) => Err(self.cut(receipt.key, StoreError::Corrupt(bad))),
-                        None => Ok(StoreReply::Verified(receipt)),
+                        None => {
+                            self.is_here(&receipt);
+                            Ok(StoreReply::Verified(receipt))
+                        }
                     });
                     self.complete(ticket, reply);
                 }
@@ -1199,10 +1343,7 @@ impl Store {
         }
         match (request.original, self.epochs.get(&key)) {
             (Some(m), Some(e)) if m == e.member && e.fence.is_some() => {
-                if self.buffer.records.iter().any(|(k, _)| *k == key)
-                    || matches!(&self.active,
-                    Some(Active::Flush(b, _)) if b.records.iter().any(|(k,_)| *k == key))
-                {
+                if self.owed().any(|owed| owed == key) {
                     return Err(StoreError::Busy);
                 }
             }
@@ -1433,6 +1574,7 @@ impl LocalStore for Store {
                     self.withdraw(&broken);
                 }
                 Output::Read(t, result) => self.after_read(t, result),
+                Output::Removed(part, result) => self.removed(part, result),
                 Output::Capacity(full, delta) => {
                     self.pins.update(delta);
                     self.active = None;
@@ -1462,18 +1604,30 @@ impl LocalStore for Store {
         {
             self.swap = true;
         }
-        for e in self.epochs.values_mut() {
-            if e.open
+        let rests = |e: &Epoch| {
+            e.open
                 && !e.dirty
                 && !e.fencing
                 && e.fence.is_none()
                 && e.tail == e.durable
                 && self.now.saturating_since(e.last) >= self.cfg.quiesce_after
-            {
-                e.open = false;
-                self.changes
-                    .push((Entry::Quiesced(e.member, e.committed), None));
-            }
+        };
+        let floors = &self.pins.floors;
+        let mut resting: Vec<_> = self
+            .epochs
+            .iter()
+            .filter(|(key, e)| rests(e) && !floors.whole(**key))
+            .collect();
+        if !resting.is_empty() {
+            let owed: BTreeSet<_> = self.owed().collect();
+            resting.retain(|(key, _)| !owed.contains(key));
+        }
+        let resting: Vec<_> = resting.into_iter().map(|(key, _)| *key).collect();
+        for key in resting {
+            let e = self.epochs.get_mut(&key).expect("it rests");
+            e.open = false;
+            self.changes
+                .push((Entry::Quiesced(e.member, e.committed), None));
         }
         self.dispatch();
     }

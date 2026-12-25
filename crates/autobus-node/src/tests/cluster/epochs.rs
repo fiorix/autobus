@@ -1496,24 +1496,30 @@ fn a_member_that_never_said_what_it_holds_is_taken_to_hold_nothing() {
     }
 }
 
-#[test]
-fn an_id_that_a_clean_end_kept_is_not_taken_for_a_window_from_there() {
-    let mut cluster = Cluster::strict(6);
+// Ends the epoch of "orders" with one record, whose ID is "m". Everybody has
+// it on disk, its sequencer never heard so, and nobody could seal it for
+// longer than a window. Returns who takes the publishes from now on. If it is
+// `alone` it gets nothing from those who have the record.
+fn seal_late(cluster: &mut Cluster, alone: bool) -> u64 {
     let members = cluster.copies("orders");
     let [old, others @ ..] = members;
-    // Everybody has the record on disk, and its sequencer never hears so.
     cluster.submit(old, "orders", Some("m"));
     cluster.hold_back(old, |_| false);
     for other in others {
         assert_eq!(cluster.hold_back(other, is_answer).len(), 1);
     }
     cluster.pass(1_000);
-    // Nobody can seal it for longer than a window.
     for member in members {
         cluster.core(member).store_mut().hold = true;
     }
     cluster.seconds(179);
     assert_eq!(cluster.epochs("orders")[0].phase, Phase::Closing);
+    if alone {
+        let next = cluster.sequencer("orders").expect("an epoch");
+        assert!(!members.contains(&next));
+        let links = members.map(|member| (next, member, LinkClass::Bulk));
+        cluster.full.extend(links);
+    }
     for member in members {
         cluster.core(member).store_mut().hold = false;
     }
@@ -1525,17 +1531,49 @@ fn an_id_that_a_clean_end_kept_is_not_taken_for_a_window_from_there() {
         .as_ref()
         .map(|d| (d.end.get(), d.losses.len()));
     assert_eq!((epoch.committed_prefix.get(), end), (0, Some((1, 0))));
+    cluster.sequencer("orders").expect("an epoch")
+}
+
+#[test]
+fn an_id_that_a_clean_end_kept_is_not_taken_for_a_window_from_there() {
     // The record is served from now on, so its ID counts from now on, and
     // not from when it was written.
-    let next = cluster.sequencer("orders").expect("an epoch");
-    let refused = Err(PublishError::IdNotReady);
-    assert_eq!(cluster.publish(next, "orders", Some("m")), refused);
+    let mut cluster = Cluster::strict(6);
+    let next = seal_late(&mut cluster, false);
+    let known = Ok((1, 1, true));
+    assert_eq!(cluster.publish(next, "orders", Some("m")), known);
     cluster.pass(119_999);
-    assert_eq!(cluster.publish(next, "orders", Some("m")), refused);
+    assert_eq!(cluster.publish(next, "orders", Some("m")), known);
     cluster.pass(1);
     let acked = cluster.publish(next, "orders", Some("m"));
     assert!(matches!(acked, Ok((_, 1, false))), "{acked:?}");
     assert_eq!(cluster.read(2, "orders")[0], "1:1");
+}
+
+#[test]
+fn ids_that_nobody_can_tell_of_are_refused_for_a_window_from_a_clean_end() {
+    let mut cluster = Cluster::strict(6);
+    let next = seal_late(&mut cluster, true);
+    // It cannot know which ones were taken, so it takes none, and those
+    // that come without one.
+    let refused = Err(PublishError::IdNotReady);
+    for id in ["m", "new"] {
+        assert_eq!(cluster.publish(next, "orders", Some(id)), refused, "{id}");
+    }
+    let plain = cluster.publish(next, "orders", None);
+    let Ok((epoch, 1, false)) = plain else {
+        panic!("{plain:?}");
+    };
+    cluster.pass(119_999);
+    for id in ["m", "new"] {
+        assert_eq!(cluster.publish(next, "orders", Some(id)), refused, "{id}");
+    }
+    // After a window it does not matter any more.
+    cluster.pass(1);
+    for (id, offset) in [("m", 2), ("new", 3)] {
+        let acked = cluster.publish(next, "orders", Some(id));
+        assert_eq!(acked, Ok((epoch, offset, false)), "{id}");
+    }
 }
 
 #[test]

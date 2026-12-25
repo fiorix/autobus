@@ -1,0 +1,605 @@
+#!/bin/sh
+# End-to-end check of operator commands against four real nodes at three
+# replicas per epoch while continuous publishers write through every node:
+#   1. Drain a node that sequences at least one shard (--dry-run first, then
+#      real): node list counts down to 0 shards to leave while the node stays
+#      up and still serves reads and publishes; a second drain without --force
+#      is refused.
+#   2. Undrain it: shows active again and receives shards on later placement.
+#   3. Settings: --max-planned-moves 0 pauses a drain (nothing moves); setting
+#      it back lets the shards leave and places shards back on the undrained
+#      node.
+#   4. Voter demote and promote: demote a voter (node 1, first in leader order)
+#      so info shows two voters, verify cluster continues and node 1 still
+#      serves, promote it back to three voters, and check cluster cancel-voters
+#      with no pending change refuses cleanly.
+#   5. Stop publishers and read back every acknowledged record from every node,
+#      once and in order, with --fail-on-gap.
+#
+# Measures and prints:
+#   - Longest publish acknowledgement wait during a move (and overall)
+#   - Drain durations (from command to 0 shards leaving)
+#
+# The data directories must be on a filesystem the store accepts, so they
+# are created under target/ and not under /tmp.
+set -eu
+
+cd "$(dirname "$0")/.."
+cargo build --locked -p autobus
+BIN=$PWD/target/debug/autobus
+DIR=$(mktemp -d "$PWD/target/e2e-ops.XXXXXX")
+BASE=${AUTOBUS_E2E_PORT:-17510}
+PIDS=""
+PUB_PIDS=""
+FEEDER_PIDS=""
+
+cleanup() {
+    : > "$DIR/stop_pubs" 2>/dev/null || true
+    for pid in $FEEDER_PIDS $PUB_PIDS $PIDS; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+    for n in 1 2 3 4; do
+        if [ -f "$DIR/pid$n" ]; then
+            pid=$(cat "$DIR/pid$n" 2>/dev/null || true)
+            [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    wait 2>/dev/null || true
+    if [ "${AUTOBUS_E2E_KEEP_LOGS:-0}" = "1" ]; then
+        echo "e2e-operator: kept logs under $DIR" >&2
+    else
+        rm -rf "$DIR"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+url() {
+    echo "ws://127.0.0.1:$((BASE + $1))"
+}
+
+dump_cluster() {
+    echo "--- info (node 1) ---" >&2
+    "$BIN" --server "$(url 1)" info >&2 || true
+    echo "--- node list (node 1) ---" >&2
+    "$BIN" --server "$(url 1)" node list >&2 || true
+    echo "--- shard list (node 1) ---" >&2
+    "$BIN" --server "$(url 1)" shard list >&2 || true
+    for s in 0 1 2 3; do
+        echo "--- shard $s info (node 1) ---" >&2
+        "$BIN" --server "$(url 1)" shard info "$s" >&2 || true
+    done
+    for n in 1 2 3 4; do
+        [ -f "$DIR/lat.$n" ] && echo "--- lat.$n (tail 10) ---" >&2 && tail -n 10 "$DIR/lat.$n" >&2
+        [ -f "$DIR/pub$n.err" ] && [ -s "$DIR/pub$n.err" ] && sed "s/^/pub $n err: /" "$DIR/pub$n.err" >&2
+        [ -f "$DIR/run$n.log" ] && sed "s/^/node $n: /" "$DIR/run$n.log" >&2
+    done
+}
+
+fail() {
+    echo "e2e-operator: FAILED: $1" >&2
+    dump_cluster
+    exit 1
+}
+
+expect() {
+    [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
+}
+
+client() {
+    node=$1
+    shift
+    "$BIN" --server "$(url "$node")" "$@" 2> "$DIR/client.err" \
+        || fail "autobus $* at node $node: exit $?: $(cat "$DIR/client.err")"
+}
+
+# Column $3 of node $2 in `node list` as shown by node $1:
+#   3=STATE 4=UP 5=VOTER 13=FULL 14=TO_LEAVE
+node_col() {
+    "$BIN" --server "$(url "$1")" node list 2> /dev/null \
+        | awk -F '\t' -v n="$2" -v col="$3" 'NR > 1 && $1 == n { print $col }'
+}
+
+start() {
+    "$BIN" run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
+    pid=$!
+    PIDS="$PIDS $pid"
+    echo "$pid" > "$DIR/pid$1"
+    for _ in $(seq 1 300); do
+        if grep -q "listening on" "$DIR/run$1.log" \
+            && "$BIN" --server "$(url "$1")" info > /dev/null 2>&1; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || fail "node $1 exited"
+        sleep 0.1
+    done
+    fail "node $1 did not start serving"
+}
+
+stop() {
+    pid=$(cat "$DIR/pid$1")
+    kill "-$2" "$pid"
+    code=0
+    { wait "$pid" || code=$?; } 2> /dev/null
+    rm -f "$DIR/pid$1"
+    [ "$code" = "$3" ] || fail "node $1 ended with $code after SIG$2, expected $3"
+}
+
+join() {
+    node=$1
+    seed=$2
+    shift 2
+    "$BIN" join --data "$DIR/n$node" --seed "$(url "$seed")" --advertise "$(url "$node")" \
+        --listen "127.0.0.1:$((BASE + node))" --token-file "$DIR/token" "$@" \
+        2> "$DIR/join$node.log"
+}
+
+nodes_up() {
+    for _ in $(seq 1 300); do
+        up=$("$BIN" --server "$(url "$1")" node list 2> /dev/null \
+            | awk -F '\t' 'NR > 1 && $4 == "yes"' | wc -l)
+        [ "$up" = "$2" ] && return 0
+        sleep 0.1
+    done
+    fail "node $1 does not see $2 nodes up: $("$BIN" --server "$(url "$1")" node list 2>&1)"
+}
+
+shards_open() {
+    for _ in $(seq 1 600); do
+        open=$("$BIN" --server "$(url "$1")" shard list 2> /dev/null \
+            | awk -F '\t' 'NR > 1 && $3 == "open" && $4 == "0"' | wc -l)
+        [ "$open" = 4 ] && return 0
+        sleep 0.1
+    done
+    fail "shards did not open: $("$BIN" --server "$(url "$1")" shard list 2>&1)"
+}
+
+wait_voters() {
+    node=$1
+    want=$2
+    for _ in $(seq 1 400); do
+        got=$("$BIN" --server "$(url "$node")" info 2> /dev/null | awk '$1 == "voters:" { print $2 }')
+        [ "$got" = "$want" ] && return 0
+        sleep 0.1
+    done
+    fail "voters at node $node stayed '$got', expected '$want': $("$BIN" --server "$(url "$node")" info 2>&1)"
+}
+
+# Counts how many open epochs across shards 0..3 currently assign node $2
+# (as sequencer or replica).
+open_shards_on_node() {
+    qnode=$1
+    target=$2
+    count=0
+    for s in 0 1 2 3; do
+        line=$("$BIN" --server "$(url "$qnode")" shard info "$s" 2> /dev/null \
+            | grep 'phase=open ' | tail -n 1 || true)
+        if printf '%s\n' "$line" | grep -qE "(seq=[^ ]*:${target}:|replicas=\[[^]]*:${target}:)"; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
+
+set_phase() {
+    printf '%s\n' "$1" > "$DIR/phase"
+}
+
+# Starts a persistent `autobus pub --lines --json` worker attached to node $1
+# writing to queue $2 (which hashes to shard $3). Each line waits for its JSON
+# ack before sending the next, recording:
+#   - exact acked payload in $DIR/acked.$3
+#   - latency sample "<wait_ms> <phase> <node> <shard>" in $DIR/lat.$1
+start_publisher() {
+    pnode=$1
+    pqueue=$2
+    pshard=$3
+    mkfifo "$DIR/in.$pnode" "$DIR/out.$pnode"
+    "$BIN" -v --server "$(url "$pnode")" pub "$pqueue" --lines --json --retry-timeout 30s \
+        < "$DIR/in.$pnode" > "$DIR/out.$pnode" 2> "$DIR/pub$pnode.err" &
+    pub_pid=$!
+    PUB_PIDS="$PUB_PIDS $pub_pid"
+    echo "$pub_pid" > "$DIR/pubpid.$pnode"
+
+    (
+        exec 3> "$DIR/in.$pnode"
+        exec 4< "$DIR/out.$pnode"
+        seq_no=0
+        while [ ! -f "$DIR/stop_pubs" ]; do
+            seq_no=$((seq_no + 1))
+            payload="n${pnode}-s${pshard}-m${seq_no}"
+            ph=$(cat "$DIR/phase" 2>/dev/null || echo "steady")
+            t0=$(date +%s%N)
+            printf '%s\n' "$payload" >&3 || break
+            if ! IFS= read -r ack <&4; then
+                echo "publisher $pnode EOF waiting for ack of $payload" > "$DIR/pub$pnode.fail"
+                break
+            fi
+            t1=$(date +%s%N)
+            wait_ms=$(((t1 - t0) / 1000000))
+            ph_after=$(cat "$DIR/phase" 2>/dev/null || echo "steady")
+            # Tag the sample as a move if either start or completion overlapped a move.
+            case "$ph:$ph_after" in
+                *move:*) sample_ph="move" ;;
+                *) sample_ph="$ph_after" ;;
+            esac
+            printf '%s\n' "$payload" >> "$DIR/acked.$pshard"
+            printf '%s %s %s %s %s\n' "$wait_ms" "$sample_ph" "$pnode" "$pshard" "$payload" >> "$DIR/lat.$pnode"
+            sleep 0.02
+        done
+        exec 3>&-
+        exec 4<&-
+    ) &
+    feeder_pid=$!
+    FEEDER_PIDS="$FEEDER_PIDS $feeder_pid"
+    echo "$feeder_pid" > "$DIR/feederpid.$pnode"
+}
+
+stop_publishers() {
+    : > "$DIR/stop_pubs"
+    for n in 1 2 3 4; do
+        fpid=$(cat "$DIR/feederpid.$n")
+        wait "$fpid" || fail "feeder $n exited non-zero"
+        ppid=$(cat "$DIR/pubpid.$n")
+        wait "$ppid" || fail "publisher $n exited non-zero: $(cat "$DIR/pub$n.err")"
+        if [ -f "$DIR/pub$n.fail" ]; then
+            fail "publisher $n failed: $(cat "$DIR/pub$n.fail"); stderr: $(cat "$DIR/pub$n.err")"
+        fi
+    done
+}
+
+# Ensures every background publisher is still alive and making progress.
+check_publishers_alive() {
+    for n in 1 2 3 4; do
+        ppid=$(cat "$DIR/pubpid.$n")
+        kill -0 "$ppid" 2>/dev/null || fail "publisher $n died early: $(cat "$DIR/pub$n.err")"
+        [ ! -f "$DIR/pub$n.fail" ] || fail "publisher $n failed: $(cat "$DIR/pub$n.fail")"
+    done
+}
+
+# Checks that node $1 ITSELF serves a read on $2 and an ID-bearing publish on
+# dedicated queue $3 (so ordering never races with a background publisher),
+# without failing over to another node in INFO.connect_urls.
+check_direct_node() {
+    dnode=$1
+    dreadq=$2
+    dpubq=$3
+    dtag=$4
+    dport=$((BASE + dnode))
+    dpayload="direct-${dtag}-n${dnode}"
+    "$BIN" -v --server "$(url "$dnode")" read "$dreadq" --limit 1 --fail-on-gap \
+        > /dev/null 2> "$DIR/direct.read.err" \
+        || fail "direct read $dreadq at node $dnode ($dtag) failed: $(cat "$DIR/direct.read.err")"
+    grep -q "ws://127.0.0.1:${dport}" "$DIR/direct.read.err" \
+        || fail "direct read ($dtag) did not connect to node $dnode: $(cat "$DIR/direct.read.err")"
+    if grep -q "retrying" "$DIR/direct.read.err"; then
+        fail "direct read ($dtag) at node $dnode retried/failed over: $(cat "$DIR/direct.read.err")"
+    fi
+    "$BIN" -v --server "$(url "$dnode")" pub "$dpubq" "$dpayload" --id "$dpayload" --retry-timeout 15s \
+        > /dev/null 2> "$DIR/direct.pub.err" \
+        || fail "direct pub $dpubq at node $dnode ($dtag) failed: $(cat "$DIR/direct.pub.err")"
+    grep -q "ws://127.0.0.1:${dport}" "$DIR/direct.pub.err" \
+        || fail "direct pub ($dtag) did not connect to node $dnode: $(cat "$DIR/direct.pub.err")"
+    printf '%s\t%s\n' "$dpubq" "$dpayload" >> "$DIR/direct.acked"
+}
+
+echo "== setup: four nodes at replication 3 (voters 1,2,3; node 4 joins after shards open)"
+"$BIN" init --data "$DIR/n1" --advertise "$(url 1)" --admin-key-out "$DIR/admin.nk" \
+    --listen "127.0.0.1:$((BASE + 1))" --shards 4 --replication 3 2> "$DIR/init.log" \
+    || fail "init: $(cat "$DIR/init.log")"
+export AUTOBUS_KEY="$DIR/admin.nk"
+start 1
+nodes_up 1 1
+
+if [ -n "${AUTOBUS_E2E_DEDUP_WINDOW:-}" ]; then
+    OUT=$(client 1 config set --dedup-window "$AUTOBUS_E2E_DEDUP_WINDOW")
+    echo "   configured dedup-window=${AUTOBUS_E2E_DEDUP_WINDOW} (override)"
+fi
+
+(umask 077 && : > "$DIR/token")
+"$BIN" --server "$(url 1)" token create --ttl 10m --uses 3 > "$DIR/token" 2> "$DIR/token.err" \
+    || fail "token create: $(cat "$DIR/token.err")"
+join 2 1 || fail "join 2: $(cat "$DIR/join2.log")"
+start 2
+join 3 1 || fail "join 3: $(cat "$DIR/join3.log")"
+start 3
+nodes_up 1 3
+
+OUT=$(client 1 node promote 2 3)
+wait_voters 3 "1,2,3"
+shards_open 1
+
+join 4 1 --roles storage,sequencer || fail "join 4: $(cat "$DIR/join4.log")"
+start 4
+nodes_up 1 4
+nodes_up 4 4
+
+# Discover one queue name per shard (0..3) so background publishers hit every
+# shard AND arrive at every node (node 1->s0, node 2->s1, node 3->s2, node 4->s3).
+for s in 0 1 2 3; do
+    rm -f "$DIR/q.$s" "$DIR/acked.$s"
+done
+cand=0
+found=0
+while [ "$found" -lt 4 ]; do
+    cand=$((cand + 1))
+    qname="ops-q-$cand"
+    info_json=$("$BIN" --server "$(url 1)" --json pub "$qname" "seed-$qname" --id "seed-$qname" 2> "$DIR/client.err") \
+        || fail "seed pub $qname: $(cat "$DIR/client.err")"
+    sh=$(printf '%s\n' "$info_json" | sed -n 's/.*"stream":"shard-\([0-9][0-9]*\)-[^"]*".*/\1/p')
+    case "$sh" in
+        0 | 1 | 2 | 3)
+            if [ ! -f "$DIR/q.$sh" ]; then
+                printf '%s\n' "$qname" > "$DIR/q.$sh"
+                printf '%s\n' "seed-$qname" > "$DIR/acked.$sh"
+                found=$((found + 1))
+            fi
+            ;;
+    esac
+done
+Q0=$(cat "$DIR/q.0")
+Q1=$(cat "$DIR/q.1")
+Q2=$(cat "$DIR/q.2")
+Q3=$(cat "$DIR/q.3")
+echo "   queues mapped to shards 0..3: $Q0, $Q1, $Q2, $Q3"
+
+# Pick a node among 1..3 that currently sequences at least one shard.
+DRAIN_NODE=""
+for s in 0 1 2 3; do
+    seq_node=$("$BIN" --server "$(url 1)" shard list 2> /dev/null \
+        | awk -F '\t' -v s="$s" 'NR > 1 && $1 == s { print $8 }' | cut -d: -f2)
+    case "$seq_node" in
+        1 | 2 | 3)
+            DRAIN_NODE=$seq_node
+            break
+            ;;
+    esac
+done
+[ -n "$DRAIN_NODE" ] || fail "could not find a sequencer node among 1..3"
+OTHER_NODE=""
+for n in 1 2 3; do
+    if [ "$n" != "$DRAIN_NODE" ]; then
+        OTHER_NODE=$n
+        break
+    fi
+done
+echo "   selected drain target: node $DRAIN_NODE (second drain target: node $OTHER_NODE)"
+
+set_phase "steady"
+start_publisher 1 "$Q0" 0
+start_publisher 2 "$Q1" 1
+start_publisher 3 "$Q2" 2
+start_publisher 4 "$Q3" 3
+sleep 0.3
+check_publishers_alive
+
+echo "== 1. drain node $DRAIN_NODE (--dry-run first, then real; second drain refused without --force)"
+DRY_DRAIN=$(client "$OTHER_NODE" node drain "$DRAIN_NODE" --dry-run)
+FIRST_LINE=$(printf '%s\n' "$DRY_DRAIN" | head -n 1)
+expect "$FIRST_LINE" "dry run: nothing was changed" "node drain --dry-run first line"
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)" "active" "node $DRAIN_NODE state after --dry-run"
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 14)" "0" "node $DRAIN_NODE TO_LEAVE after --dry-run"
+
+set_phase "move:drain1"
+drain1_start=$(date +%s%N)
+REAL_DRAIN=$(client "$OTHER_NODE" node drain "$DRAIN_NODE")
+printf '%s\n' "$REAL_DRAIN" | grep -q "autobus node list" \
+    || fail "node drain output missing progress hint: $REAL_DRAIN"
+printf '%s\n' "$REAL_DRAIN" | sed 's/^/   /'
+
+# Wait until node list counts down to 0 shards leaving and all shards are open.
+seen_zero=""
+for _ in $(seq 1 600); do
+    st=$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)
+    up=$(node_col "$OTHER_NODE" "$DRAIN_NODE" 4)
+    left=$(node_col "$OTHER_NODE" "$DRAIN_NODE" 14)
+    expect "$st" "draining" "node $DRAIN_NODE state while draining"
+    expect "$up" "yes" "node $DRAIN_NODE stays up while draining"
+    if [ "$left" = "0" ]; then
+        seen_zero=yes
+        break
+    fi
+    sleep 0.05
+done
+drain1_ms=$((($(date +%s%N) - drain1_start) / 1000000))
+[ -n "$seen_zero" ] || fail "node $DRAIN_NODE did not reach 0 shards to leave within ${drain1_ms}ms"
+shards_open "$OTHER_NODE"
+set_phase "steady"
+echo "   node $DRAIN_NODE drained to 0 shards in ${drain1_ms}ms"
+
+# Wait for every publisher to observe at least one ack after the move settles
+# (bounded so a stalled shard surfaces promptly), then confirm drained node
+# holds 0 open shards, stays up, and serves direct reads and publishes itself.
+expect "$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")" "0" "open shards on drained node $DRAIN_NODE"
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 4)" "yes" "drained node $DRAIN_NODE still up"
+check_direct_node "$DRAIN_NODE" "$Q1" "ops-direct-drained" "drained"
+check_publishers_alive
+for n in 1 2 3 4; do
+    wc -l < "$DIR/lat.$n" > "$DIR/before.$n"
+done
+for n in 1 2 3 4; do
+    before_cnt=$(cat "$DIR/before.$n")
+    progressed=""
+    for _ in $(seq 1 100); do
+        check_publishers_alive
+        after_cnt=$(wc -l < "$DIR/lat.$n")
+        if [ "$after_cnt" -gt "$before_cnt" ]; then
+            progressed=yes
+            break
+        fi
+        sleep 0.1
+    done
+    [ -n "$progressed" ] \
+        || fail "publisher on node $n (shard $((n - 1))) made no progress for 10s after drain ($before_cnt -> $after_cnt)"
+done
+check_publishers_alive
+
+# Draining a second node without --force must be refused (3 copies need 3 nodes).
+code=0
+"$BIN" --server "$(url "$OTHER_NODE")" node drain "$OTHER_NODE" \
+    > "$DIR/drain2-refuse.out" 2> "$DIR/drain2-refuse.err" || code=$?
+expect "$code" 1 "second drain without --force exit code (stderr: $(cat "$DIR/drain2-refuse.err"))"
+grep -q -- "--force" "$DIR/drain2-refuse.err" \
+    || fail "second drain refusal missing --force guidance: $(cat "$DIR/drain2-refuse.err")"
+expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE stayed active after refusal"
+echo "   second drain (node $OTHER_NODE) refused without --force as expected"
+
+echo "== 2. undrain node $DRAIN_NODE"
+UNDRAIN_OUT=$(client "$OTHER_NODE" node undrain "$DRAIN_NODE")
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)" "active" "node $DRAIN_NODE state after undrain"
+echo "   $UNDRAIN_OUT"
+
+echo "== 3. settings: --max-planned-moves 0 pauses drain, restoring it lets shards leave"
+OUT=$(client "$OTHER_NODE" config set --max-planned-moves 0)
+CFG_GET=$(client "$OTHER_NODE" config get)
+printf '%s\n' "$CFG_GET" | grep -qx "max-planned-moves: 0" \
+    || fail "config get did not show max-planned-moves: 0: $CFG_GET"
+
+BEFORE_PAUSE=$(open_shards_on_node "$OTHER_NODE" "$OTHER_NODE")
+[ "$BEFORE_PAUSE" -ge 1 ] || fail "node $OTHER_NODE has no open shards to pause drain"
+OUT=$(client "$OTHER_NODE" node drain "$OTHER_NODE")
+expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "draining" "node $OTHER_NODE state under paused moves"
+sleep 3
+AFTER_PAUSE=$(node_col "$OTHER_NODE" "$OTHER_NODE" 14)
+expect "$AFTER_PAUSE" "$BEFORE_PAUSE" "shards moved despite --max-planned-moves 0"
+INFO_PAUSED=$(client "$OTHER_NODE" info)
+printf '%s\n' "$INFO_PAUSED" | grep -q "moves: waiting=$BEFORE_PAUSE running=0 stalled=0" \
+    || fail "info did not show waiting=$BEFORE_PAUSE running=0 under paused moves: $INFO_PAUSED"
+echo "   paused drain held at $AFTER_PAUSE/$BEFORE_PAUSE shards for 3s"
+
+set_phase "move:drain2"
+drain2_start=$(date +%s%N)
+OUT=$(client "$OTHER_NODE" config set --max-planned-moves 8)
+seen_zero2=""
+for _ in $(seq 1 600); do
+    left=$(node_col "$OTHER_NODE" "$OTHER_NODE" 14)
+    if [ "$left" = "0" ]; then
+        seen_zero2=yes
+        break
+    fi
+    sleep 0.05
+done
+drain2_ms=$((($(date +%s%N) - drain2_start) / 1000000))
+[ -n "$seen_zero2" ] || fail "node $OTHER_NODE did not drain after restoring max-planned-moves within ${drain2_ms}ms"
+shards_open "$OTHER_NODE"
+set_phase "steady"
+echo "   node $OTHER_NODE drained to 0 shards in ${drain2_ms}ms after restoring max-planned-moves=8"
+
+# Undrained node $DRAIN_NODE must now hold shards again (replication 3 across the 3 active nodes).
+REGAINED=$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")
+[ "$REGAINED" -ge 1 ] || fail "undrained node $DRAIN_NODE did not receive any shards after draining node $OTHER_NODE"
+echo "   undrained node $DRAIN_NODE now holds $REGAINED open shard(s) again"
+
+OUT=$(client "$OTHER_NODE" node undrain "$OTHER_NODE")
+expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE active after undrain"
+check_publishers_alive
+
+echo "== 4. voter demote (node 1, first in leader order), continue, promote back, cancel-voters refusal"
+set_phase "voter:demote"
+demote_start=$(date +%s%N)
+DEMOTE_OUT=$(client 2 node demote 1)
+echo "   $DEMOTE_OUT"
+wait_voters 2 "2,3"
+wait_voters 1 "2,3"
+demote_ms=$((($(date +%s%N) - demote_start) / 1000000))
+echo "   voters are now 2,3 (took ${demote_ms}ms); verifying cluster and demoted node 1 continue serving"
+check_direct_node 1 "$Q1" "ops-direct-demoted" "demoted"
+before_n1=$(wc -l < "$DIR/lat.1")
+before_n2=$(wc -l < "$DIR/lat.2")
+sleep 0.5
+after_n1=$(wc -l < "$DIR/lat.1")
+after_n2=$(wc -l < "$DIR/lat.2")
+[ "$after_n1" -gt "$before_n1" ] || fail "demoted node 1 stopped serving publishes"
+[ "$after_n2" -gt "$before_n2" ] || fail "voter node 2 stopped serving publishes after demote"
+check_publishers_alive
+
+set_phase "voter:promote"
+promote_start=$(date +%s%N)
+PROMOTE_OUT=$(client 2 node promote 1)
+echo "   $PROMOTE_OUT"
+wait_voters 2 "1,2,3"
+wait_voters 1 "1,2,3"
+promote_ms=$((($(date +%s%N) - promote_start) / 1000000))
+set_phase "steady"
+echo "   voters restored to 1,2,3 (took ${promote_ms}ms)"
+
+code=0
+"$BIN" --server "$(url 1)" cluster cancel-voters \
+    > "$DIR/cancel.out" 2> "$DIR/cancel.err" || code=$?
+expect "$code" 1 "cluster cancel-voters without pending change exit code (stderr: $(cat "$DIR/cancel.err"))"
+[ -s "$DIR/cancel.err" ] || fail "cluster cancel-voters refusal printed empty stderr"
+echo "   cluster cancel-voters with no pending change refused (exit $code): $(cat "$DIR/cancel.err")"
+
+echo "== 5. stop publishers, read every acknowledged record from every node with --fail-on-gap"
+stop_publishers
+
+total_acked=0
+for s in 0 1 2 3; do
+    q=$(cat "$DIR/q.$s")
+    cnt=$(wc -l < "$DIR/acked.$s")
+    total_acked=$((total_acked + cnt))
+    [ "$cnt" -gt 10 ] || fail "shard $s queue $q had too few acknowledged records ($cnt)"
+    for n in 1 2 3 4; do
+        "$BIN" --server "$(url "$n")" read "$q" --fail-on-gap > "$DIR/read.s$s.n$n" 2> "$DIR/read.err" \
+            || fail "read $q at node $n failed: exit $?: $(cat "$DIR/read.err")"
+        if ! diff -u "$DIR/acked.$s" "$DIR/read.s$s.n$n" > "$DIR/diff.out"; then
+            head -n 40 "$DIR/diff.out" >&2
+            fail "mismatch reading $q (shard $s) from node $n"
+        fi
+    done
+done
+if [ -f "$DIR/direct.acked" ]; then
+    while IFS="$(printf '\t')" read -r dq dpay; do
+        for n in 1 2 3 4; do
+            got=$("$BIN" --server "$(url "$n")" read "$dq" --fail-on-gap 2> "$DIR/read.err") \
+                || fail "read direct queue $dq at node $n failed: $(cat "$DIR/read.err")"
+            expect "$got" "$dpay" "direct queue $dq payload at node $n"
+        done
+    done < "$DIR/direct.acked"
+fi
+echo "   verified all $total_acked acknowledged records across 4 queues from all 4 nodes (--fail-on-gap)"
+
+# Compute max ack wait during moves and overall.
+cat "$DIR"/lat.* > "$DIR/lat.all"
+MOVE_MAX=$(awk '$2 == "move" { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+ALL_MAX=$(awk '{ if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+MOVE_MS=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $1 }')
+MOVE_NODE=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $3 }')
+MOVE_SHARD=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $4 }')
+ALL_MS=$(printf '%s\n' "$ALL_MAX" | awk '{ print $1 }')
+ALL_PHASE=$(printf '%s\n' "$ALL_MAX" | awk '{ print $2 }')
+ALL_NODE=$(printf '%s\n' "$ALL_MAX" | awk '{ print $3 }')
+ALL_SHARD=$(printf '%s\n' "$ALL_MAX" | awk '{ print $4 }')
+
+VOTER_MAX=$(awk '$2 ~ /^voter:/ { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+VOTER_MS=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $1 }')
+VOTER_PHASE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $2 }')
+VOTER_NODE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $3 }')
+VOTER_SHARD=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $4 }')
+
+echo "== metrics"
+echo "   total acknowledged records: $total_acked"
+echo "   drain 1 (node $DRAIN_NODE) duration to 0 shards: ${drain1_ms} ms"
+echo "   drain 2 (node $OTHER_NODE) duration to 0 shards: ${drain2_ms} ms"
+echo "   voter demote (node 1) duration: ${demote_ms} ms"
+echo "   voter promote (node 1) duration: ${promote_ms} ms"
+echo "   max publish ack wait during a move: ${MOVE_MS} ms (node=${MOVE_NODE} shard=${MOVE_SHARD})"
+echo "   max publish ack wait during voter change: ${VOTER_MS} ms (phase=${VOTER_PHASE} node=${VOTER_NODE} shard=${VOTER_SHARD})"
+echo "   max publish ack wait overall: ${ALL_MS} ms (phase=${ALL_PHASE} node=${ALL_NODE} shard=${ALL_SHARD})"
+for s in 0 1 2 3; do
+    smax=$(awk -v s="$s" '$2 == "move" && $4 == s { if ($1 + 0 >= max) max = $1 + 0 } END { print max + 0 }' "$DIR/lat.all")
+    echo "   shard $s max move ack wait: ${smax} ms"
+done
+
+if [ "$MOVE_MS" -gt 1000 ] && [ "$MOVE_SHARD" != "-" ]; then
+    echo "WARNING: publish ack wait during a move exceeded 1000 ms on shard $MOVE_SHARD:" >&2
+    "$BIN" --server "$(url 1)" shard info "$MOVE_SHARD" >&2 || true
+fi
+
+echo "== stop"
+stop 4 TERM 0
+stop 3 TERM 0
+stop 2 TERM 0
+stop 1 TERM 0
+echo "e2e-operator: ok"

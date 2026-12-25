@@ -345,3 +345,52 @@ fn only_a_budget_counts_the_files_that_are_held_already() {
         assert_eq!(call(&mut s, first), reply, "{allowance:?}");
     }
 }
+
+#[test]
+fn a_file_is_held_only_for_records_that_are_left() {
+    let d = Memory::default();
+    let mut s = open(&d, FILE_BUDGET);
+    let of = |epoch, n| {
+        let key = EpochKey {
+            epoch: Epoch::new(epoch).unwrap(),
+            ..member().key
+        };
+        let record = Record::new(RecordFields {
+            position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
+            queue: QueueName::new("a").unwrap(),
+            timestamp_ms: n,
+            headers: Bytes::new(),
+            payload: Bytes::new(),
+            msg_id: None,
+        });
+        StoreOp::Append(Append {
+            member: Member { key, ..member() },
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![record],
+        })
+    };
+    // The first file has two epochs, and a third is to go on elsewhere.
+    for op in [append(1, 3), of(3, 1), of(3, 2)] {
+        call(&mut s, op).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    let capped = EpochKey {
+        epoch: Epoch::new(2).unwrap(),
+        ..member().key
+    };
+    s.set_pins(Slot(12), vec![member().key], vec![capped])
+        .unwrap();
+    let held = s.pin_usage();
+    assert!(held.pinned_partition_bytes > 0 && held.pinned_partition_bytes < held.allocated_bytes);
+    assert_eq!(call(&mut s, of(2, 1)), Err(StoreError::RecoveryStalled));
+    raise(&mut s, 2);
+    assert_eq!(s.pin_usage(), held);
+    raise(&mut s, 3);
+    let left = PinUsage {
+        allocated_bytes: held.allocated_bytes,
+        ..PinUsage::default()
+    };
+    assert_eq!(s.pin_usage(), left);
+    call(&mut s, of(2, 1)).unwrap();
+}
