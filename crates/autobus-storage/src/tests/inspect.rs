@@ -455,6 +455,25 @@ fn a_look_refuses_the_journal_of_another_node() {
     assert_eq!(look(NodeId(2)).unwrap_err().kind(), ErrorKind::InvalidData);
 }
 
+// What it cuts off can be all that the disk was short of.
+#[test]
+fn a_start_measures_the_disk_after_its_repairs() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 3)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    drop(s);
+    let trace = Trace::default();
+    d.open_traced(config(), &trace).unwrap();
+    let events = trace.take();
+    let last = |is: &dyn Fn(&Operation) -> bool| {
+        let last = events.iter().rposition(|event| is(&event.io.operation));
+        last.unwrap()
+    };
+    let cut = last(&|operation| matches!(operation, Operation::Truncate(_)));
+    assert!(cut < last(&|operation| *operation == Operation::Full));
+}
+
 #[test]
 fn nobody_looks_while_the_store_is_open() {
     let d = Memory::default();

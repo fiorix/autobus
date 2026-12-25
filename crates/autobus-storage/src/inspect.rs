@@ -250,13 +250,10 @@ pub(crate) fn inspect(d: &dyn Reads, node: Option<NodeId>, look: Look) -> io::Re
 
 fn file(d: &dyn Reads, state: &State, part: u64) -> io::Result<DataFile> {
     let bytes = d.len(&partition::data_path(part))?;
+    // Nothing of one that is given up is vouched for any more.
     let given_up = state.dropped.contains(&part);
     let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
-    let (headers, trouble) = if given_up {
-        (0, None)
-    } else {
-        partition::walk(d, part, bytes, confirmed)?
-    };
+    let (headers, trouble) = partition::walk(d, part, bytes, confirmed)?;
     Ok(DataFile {
         part,
         bytes,
