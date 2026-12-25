@@ -735,26 +735,28 @@ impl<F: Files> Worker<F> {
             self.shared.halt(reason, events, rest);
             return false;
         }
-        self.rehearse(stops, &mut events);
         let view = self.engine.registry().view();
         self.shared.publish(view, events);
+        self.rehearse(stops);
         !stops
     }
 
     /// Tries out the command that waits longest, or `all` of them if there is
-    /// no other turn. What arrives meanwhile gets one before the next.
-    fn rehearse(&mut self, all: bool, events: &mut Vec<RegistryEvent>) {
+    /// no other turn. What arrives meanwhile gets one before the next, and
+    /// what came of this turn is told already.
+    fn rehearse(&mut self, all: bool) {
         let count = if all { self.rehearsals.len() } else { 1 };
         let count = count.min(self.rehearsals.len());
         for (request, proposal) in self.rehearsals.drain(..count) {
-            events.push(match self.engine.registry().rehearse(&proposal) {
+            let answer = match self.engine.registry().rehearse(&proposal) {
                 Some((slot, outcome)) => RegistryEvent::Rehearsed {
                     request,
                     slot,
                     outcome,
                 },
                 None => RegistryEvent::Unknown { request },
-            });
+            };
+            self.shared.publish(None, vec![answer]);
         }
         if !self.rehearsals.is_empty() {
             self.deadline = Some(self.engine.now());
