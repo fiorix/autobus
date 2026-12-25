@@ -1296,6 +1296,102 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
     assert_eq!(block::header(&data).unwrap().estimate, 16000);
 }
 
+// What every block on the disk is stamped with, in the order they were
+// written.
+fn stamps(image: &Memory) -> Vec<u64> {
+    let mut stamps = Vec::new();
+    for data in (1..).map_while(|part| image.bytes(&partition::data_path(part))) {
+        let mut at = 0;
+        while let Some(header) = data.get(at..).and_then(block::header) {
+            stamps.push(header.estimate);
+            at += header.address.len as usize;
+        }
+    }
+    stamps
+}
+
+#[test]
+fn a_tick_that_comes_late_moves_no_stamp_back() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    let store = |s: &mut Store, op, at, registry_ms| {
+        s.advance(MonoTime::from_millis(at), registry_ms);
+        call(s, op).unwrap();
+        call(s, StoreOp::Flush).unwrap();
+    };
+    store(&mut s, append(1, 1), 0, 100_000);
+    // A minute goes by without a word of the registry's time, and then
+    // comes a tick of one second.
+    store(&mut s, append(2, 2), 60_000, 100_000);
+    store(&mut s, append(3, 3), 60_000, 101_000);
+    store(&mut s, append(4, 4), 61_500, 101_000);
+    // One that is ahead of what was guessed counts.
+    store(&mut s, append(5, 5), 62_000, 170_000);
+    // The next process starts its clock anew, and may hear of an earlier
+    // time than the last one did.
+    let mut s = restart(s, &image);
+    let mut next = member();
+    next.key.epoch = Epoch::new(2).unwrap();
+    next.replica = boot(21);
+    let first = Record::new(RecordFields {
+        position: Position::new(next.key.generation, next.key.epoch, off(1)).unwrap(),
+        queue: QueueName::new("a").unwrap(),
+        timestamp_ms: 10,
+        headers: Bytes::new(),
+        payload: Bytes::new(),
+        msg_id: None,
+    });
+    let op = StoreOp::Append(Append {
+        member: next,
+        required_slot: Slot(40),
+        committed: Offset::ZERO,
+        records: vec![first],
+    });
+    store(&mut s, op, 500, 101_000);
+    assert_eq!(
+        stamps(&image),
+        [100_000, 160_000, 160_000, 161_500, 170_000, 170_500]
+    );
+}
+
+#[test]
+fn a_start_takes_the_time_from_a_block_whose_journal_record_is_lost() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    call(&mut s, append(1, 1)).unwrap();
+    s.advance(NOW, 100_000);
+    // The power goes after the block is on the disk and before the
+    // journal says so.
+    image.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    let mut s = restart(s, &image);
+    assert_eq!(s.startup().epochs[0].durable, off(1));
+    let first = Append {
+        member: Member {
+            key: EpochKey {
+                epoch: Epoch::new(2).unwrap(),
+                ..member().key
+            },
+            sequencer: boot(21),
+            replica: boot(21),
+        },
+        required_slot: Slot(40),
+        committed: Offset::ZERO,
+        records: vec![Record::new(RecordFields {
+            position: Position::new(member().key.generation, Epoch::new(2).unwrap(), off(1))
+                .unwrap(),
+            queue: QueueName::new("a").unwrap(),
+            timestamp_ms: 10,
+            headers: Bytes::new(),
+            payload: Bytes::new(),
+            msg_id: None,
+        })],
+    };
+    call(&mut s, StoreOp::Append(first)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    assert_eq!(stamps(&image), [100_000, 100_000]);
+}
+
 #[test]
 fn failed_partition_is_never_reused_by_another_epoch() {
     let image = Memory::default();
