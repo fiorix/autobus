@@ -127,6 +127,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
             current: epoch.superseded.is_none().then_some(epoch.key),
             high_water: Some(Epoch::FIRST),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(epoch.created),
             write_cap: None,
