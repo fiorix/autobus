@@ -6,7 +6,7 @@ use std::time::Duration;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
-use autobus_core::range::{OffsetRange, intersect, union};
+use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
@@ -72,6 +72,12 @@ impl Epoch {
             retained_bytes: self.durable_bytes,
         }
     }
+    // Whether the report says that anything of `range` is here. It speaks
+    // of the blocks of the member, and never of copies.
+    fn reports(&self, range: OffsetRange) -> bool {
+        let held = |held: &OffsetRange| intersect(*held, range).is_some();
+        range.first() <= self.durable || self.beyond.iter().any(held)
+    }
 }
 
 // The first of what two stretches name, with both where they touch.
@@ -96,7 +102,8 @@ type Change = (Entry, Option<Ticket>);
 enum Active {
     Journal(Vec<Change>),
     Flush(Arc<Batch>, Vec<Barrier>),
-    Install(Ticket, RepairReceipt),
+    // With what was found damaged of the epoch since it began.
+    Install(Ticket, RepairReceipt, Vec<OffsetRange>),
     Capacity,
 }
 
@@ -326,7 +333,7 @@ impl Store {
                     .installing
                     .as_ref()
                     .is_some_and(|(_, job)| job.request.key == m.key)
-                || matches!(&self.active, Some(Active::Install(_, r)) if r.key == m.key))
+                || matches!(&self.active, Some(Active::Install(_, r, _)) if r.key == m.key))
         {
             return Err(StoreError::Stale);
         }
@@ -469,12 +476,15 @@ impl Store {
         Ok(Started::Pending(ticket))
     }
 
-    // The blocks with something of a stretch, the originals before the
-    // copies that take their place.
-    fn blocks_of(&self, key: EpochKey, range: OffsetRange) -> impl Iterator<Item = &Arc<Block>> {
-        let touches = move |of: &OffsetRange| intersect(*of, range).is_some();
+    // Which block counts for which part of a stretch, in order.
+    fn parts(&self, key: EpochKey, range: OffsetRange) -> Vec<(Arc<Block>, OffsetRange)> {
+        let touches = |of: &OffsetRange| intersect(*of, range).is_some();
         let blocks = self.blocks.iter();
-        blocks.filter(move |block| block.ranges.get(&key).is_some_and(touches))
+        let blocks = blocks.filter(|block| block.ranges.get(&key).is_some_and(touches));
+        read::plan(key, blocks.cloned().collect())
+            .into_iter()
+            .filter_map(|(block, part)| Some((block, intersect(part, range)?)))
+            .collect()
     }
 
     fn scan(&self, key: EpochKey, range: OffsetRange, purpose: Purpose) -> Scan {
@@ -504,15 +514,8 @@ impl Store {
             read::Hot::capture(&purpose, range, records)
         };
         let first_hot = hot.first.map_or(u64::MAX, Offset::get);
-        let blocks = self
-            .blocks_of(key, range)
-            .filter(|b| b.ranges[&key].last().get() < first_hot)
-            .cloned()
-            .collect();
-        let blocks = read::plan(key, blocks)
-            .into_iter()
-            .filter_map(|(block, part)| Some((block, intersect(part, range)?)))
-            .collect();
+        let mut blocks = self.parts(key, range);
+        blocks.retain(|(_, part)| part.last().get() < first_hot);
         Scan {
             key,
             range,
@@ -532,21 +535,13 @@ impl Store {
         if op.deadline < self.now {
             return Err(StoreError::Busy);
         }
-        let Some(mut range) = OffsetRange::after(op.after, op.through) else {
+        let Some(range) = OffsetRange::after(op.after, op.through) else {
             return Ok(Started::Ready(StoreReply::Page(read::empty(&op))));
         };
         let deadline = op.deadline;
         let key = op.key;
-        if !self.copies.contains_key(&key)
-            && let Some(bad) = self.epochs.get(&key).and_then(|e| e.damage)
-            && intersect(bad, range).is_some()
-        {
-            // What is in front of it is served.
-            let front = Offset::new(bad.first().get() - 1);
-            range = front
-                .and_then(|last| OffsetRange::new(range.first(), last))
-                .ok_or(StoreError::Corrupt(bad))?;
-        }
+        // What was found damaged before is read again, as a check does. An
+        // error can pass, and what a check vouches for is handed out.
         let scan = self.scan(op.key, range, Purpose::Page(op));
         if scan.blocks.is_empty() {
             let page = finish(scan.run_on(&self.d, &mut crate::io::ReadSlot::default()))
@@ -634,8 +629,7 @@ impl Store {
         for of in broken {
             for (&key, &span) in &of.block.ranges {
                 let held = if self.copies.contains_key(&key) {
-                    let blocks = self.blocks_of(key, span).cloned().collect();
-                    let parts = read::plan(key, blocks).into_iter();
+                    let parts = self.parts(key, span).into_iter();
                     let own = parts.filter(|(block, _)| Arc::ptr_eq(block, &of.block));
                     own.map(|(_, part)| part).collect()
                 } else {
@@ -648,7 +642,7 @@ impl Store {
             // Startup reconstructs an exact prefix from the device. If
             // bytes change later, withdraw the old evidence until then.
             if let Some(e) = self.epochs.get_mut(&key)
-                && !e.unavailable.iter().any(|r| r.covers(&bad))
+                && e.reports(bad)
             {
                 e.dirty = true;
                 e.damage = Some(e.damage.map_or(bad, |known| first_of(known, bad)));
@@ -662,7 +656,15 @@ impl Store {
     // Nobody else learns that a stretch is damaged that a check is about to
     // vouch for: what found it may be the read of a client. One that is
     // refused in vain, because a new copy was checked, costs a check.
+    //
+    // A copy that is being made relies on what it found here already. One
+    // that waits for its turn has not looked yet.
     fn refute(&mut self, key: EpochKey, bad: OffsetRange) {
+        if let Some(Active::Install(_, receipt, found)) = &mut self.active
+            && receipt.key == key
+        {
+            found.push(bad);
+        }
         let syncing = match &self.active {
             Some(Active::Journal(changes)) => changes.as_slice(),
             _ => &[],
@@ -733,7 +735,7 @@ impl Store {
         } else if self.pins.shared_at().is_none()
             && let Some((ticket, job)) = self.installing.take()
         {
-            self.active = Some(Active::Install(ticket, job.receipt.clone()));
+            self.active = Some(Active::Install(ticket, job.receipt.clone(), Vec::new()));
             self.driver.write(Job::Install(job));
         } else if (self.swap || !self.barriers.is_empty()) && !self.buffer.records.is_empty() {
             self.swap = false;
@@ -841,7 +843,7 @@ impl Store {
         match self.active.take() {
             Some(Active::Journal(changes)) => self.changes.extend(changes),
             Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
-            Some(Active::Install(ticket, _)) => self.complete(ticket, Err(error)),
+            Some(Active::Install(ticket, ..)) => self.complete(ticket, Err(error)),
             Some(Active::Capacity) | None => {}
         }
         if let Some((ticket, _)) = self.installing.take() {
@@ -956,17 +958,28 @@ impl Store {
                 }
                 self.barrier_done(waiters, err);
             }
-            Active::Install(ticket, receipt) => {
+            Active::Install(ticket, receipt, found) => {
                 self.pins.release(ticket);
                 if let Some(error) = err {
                     self.complete(ticket, Err(error));
                 } else {
                     let blocks = result.expect("successful install");
+                    let made: Vec<_> = blocks.iter().flat_map(|b| b.copies.clone()).collect();
                     if !blocks.is_empty() {
                         self.copies.insert(receipt.key, receipt.decided_at);
                         self.blocks.extend(blocks);
                     }
-                    self.complete(ticket, Ok(StoreReply::Verified(receipt)));
+                    // What it wrote itself is good, whatever was there.
+                    let lost = without(&union(found), &union(made));
+                    let relied = |bad: &OffsetRange| {
+                        let mut ranges = receipt.ranges.iter();
+                        ranges.any(|range| intersect(*range, *bad).is_some())
+                    };
+                    let reply = match lost.into_iter().find(relied) {
+                        Some(bad) => Err(StoreError::Corrupt(bad)),
+                        None => Ok(StoreReply::Verified(receipt)),
+                    };
+                    self.complete(ticket, reply);
                 }
             }
             Active::Capacity => unreachable!("capacity returns a separate output"),
@@ -1022,9 +1035,9 @@ impl Store {
         if self.installing.is_some() || matches!(self.active, Some(Active::Install(..))) {
             return Err(StoreError::Busy);
         }
-        let existing: Vec<_> = self.blocks_of(key, request.range).cloned().collect();
+        let existing = self.parts(key, request.range);
         self.pins
-            .hold(ticket, key, existing.iter().map(|b| b.addr.part));
+            .hold(ticket, key, existing.iter().map(|(b, _)| b.addr.part));
         let receipt = RepairReceipt {
             key,
             decided_at: request.decided_at,
@@ -1218,7 +1231,7 @@ impl LocalStore for Store {
                     self.withdraw(&broken);
                 }
                 Output::Rejected(error, broken) => {
-                    let Some(Active::Install(ticket, _)) = self.active.take() else {
+                    let Some(Active::Install(ticket, ..)) = self.active.take() else {
                         unreachable!("only comparison of an install can reject a write");
                     };
                     self.pins.release(ticket);

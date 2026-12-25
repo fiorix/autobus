@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use autobus_core::id::Offset;
+use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{Install, StoreError, Ticket};
 
@@ -46,7 +47,8 @@ pub(crate) enum Output {
 pub(crate) struct Installation {
     pub request: Install,
     pub receipt: RepairReceipt,
-    pub existing: Vec<Arc<Block>>,
+    /// Which block counts for which part of the page now.
+    pub existing: Vec<(Arc<Block>, OffsetRange)>,
     pub now: MonoTime,
     pub estimate: u64,
 }
@@ -59,7 +61,7 @@ impl Installation {
         let page = self.request;
         let mut held = vec![false; page.records.len()];
         let mut slot = ReadSlot::default();
-        for entry in self.existing {
+        for (entry, part) in self.existing {
             let addr = entry.addr;
             let path = data_path(addr.part);
             step().await;
@@ -90,7 +92,9 @@ impl Installation {
             }
             for (key, record) in decoded.records {
                 let off = record.position().offset();
-                if key == page.key && page.range.contains(off) {
+                // A record that a copy has taken the place of is not what a
+                // read gets, and is no reason to leave the copy as it is.
+                if key == page.key && part.contains(off) {
                     let index = (off.get() - page.range.first().get()) as usize;
                     if page.records[index] != record {
                         return Err(StoreError::Conflict);

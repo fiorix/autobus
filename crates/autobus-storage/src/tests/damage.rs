@@ -75,12 +75,19 @@ struct Rig {
     dice: Dice,
     end: u64,
     queues: BTreeMap<u64, &'static str>,
-    // Which block has each offset now. A copy takes over from the original.
-    owner: BTreeMap<u64, (String, usize)>,
+    // All blocks, the originals first, and what of each is broken.
     blocks: Vec<Written>,
+    originals: usize,
+    bad: BTreeSet<(usize, u64)>,
+    // Which block has each offset now. A copy takes over from what was there.
+    owner: BTreeMap<u64, usize>,
     gone: BTreeSet<u64>,
     // What went bad while the store ran.
     live: BTreeSet<u64>,
+    // Whether the store can have met anything of that, or an error, and
+    // whether it has named some of what the member had.
+    doubted: bool,
+    told: bool,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -99,10 +106,14 @@ impl Rig {
             dice,
             end,
             queues,
-            owner: BTreeMap::new(),
             blocks: Vec::new(),
+            originals: 0,
+            bad: BTreeSet::new(),
+            owner: BTreeMap::new(),
             gone: BTreeSet::new(),
             live: BTreeSet::new(),
+            doubted: false,
+            told: false,
             seen: BTreeMap::new(),
         };
         let mut first = 1;
@@ -119,7 +130,31 @@ impl Rig {
             first = last + 1;
         }
         rig.take_over();
+        rig.originals = rig.blocks.len();
         rig
+    }
+
+    // Of a copy only what is good counts from the next start on. Where it
+    // is broken, what it had replaced counts again.
+    fn restart(mut self) -> Self {
+        self.s = restart(self.s, &self.d);
+        for (index, block) in self.blocks.iter().enumerate() {
+            for offset in block.offsets() {
+                if index < self.originals || !self.bad.contains(&(index, offset)) {
+                    self.owner.insert(offset, index);
+                }
+            }
+        }
+        self.settle();
+        self.live.clear();
+        (self.doubted, self.told) = (false, false);
+        self
+    }
+
+    fn settle(&mut self) {
+        let owned = self.owner.iter().map(|(n, block)| (*block, *n));
+        let gone = owned.filter(|owned| self.bad.contains(owned));
+        self.gone = gone.map(|(_, n)| n).collect();
     }
 
     fn records(&self, first: u64, last: u64) -> Vec<Record> {
@@ -139,26 +174,23 @@ impl Rig {
 
     fn take_over(&mut self) {
         for block in written(&self.d) {
-            let place = (block.path.clone(), block.at);
-            if self
-                .blocks
-                .iter()
-                .any(|b| (&b.path, b.at) == (&place.0, place.1))
-            {
+            let known = |b: &Written| (&b.path, b.at) == (&block.path, block.at);
+            if self.blocks.iter().any(known) {
                 continue;
             }
             for offset in block.offsets() {
-                self.owner.insert(offset, place.clone());
-                self.gone.remove(&offset);
+                self.owner.insert(offset, self.blocks.len());
                 self.live.remove(&offset);
             }
             self.blocks.push(block);
         }
+        self.settle();
     }
 
     // Takes a chunk or a whole block from the disk. Returns what went.
     fn damage(&mut self, live: bool) -> Vec<u64> {
-        let block = &self.blocks[self.dice.roll(self.blocks.len() as u64) as usize];
+        let index = self.dice.roll(self.blocks.len() as u64) as usize;
+        let block = &self.blocks[index];
         let (at, offsets) = match self.dice.roll(3) {
             0 => (block.at, block.offsets().collect()),
             _ => {
@@ -167,31 +199,77 @@ impl Rig {
                 (start + 6, offsets.clone())
             }
         };
-        let place = (block.path.clone(), block.at);
-        let mine = |offset: &u64| self.owner[offset] == place;
-        let lost: Vec<u64> = offsets.into_iter().filter(mine).collect();
         // Another bit each time, so that nothing is made good again.
         let bytes = self.d.bytes(&block.path).unwrap();
         if bytes[at] & 0x80 == 0 {
             self.d.corrupt(&block.path, at, 0x80).unwrap();
         }
-        let new: Vec<u64> = lost
-            .into_iter()
-            .filter(|n| !self.gone.contains(n))
-            .collect();
+        let before = self.gone.clone();
+        self.bad.extend(offsets.into_iter().map(|n| (index, n)));
+        self.settle();
+        let new: Vec<u64> = self.gone.difference(&before).copied().collect();
         if live {
             self.live.extend(&new);
+            self.doubted |= !new.is_empty();
         }
-        self.gone.extend(&new);
         new
     }
 
     fn copy(&mut self) {
         let first = 1 + self.dice.roll(self.end);
         let last = self.end.min(first + self.dice.roll(4));
+        self.make(first, last);
+    }
+
+    fn make(&mut self, first: u64, last: u64) {
         let page = self.install(first, last);
         call(&mut self.s, page).unwrap();
         self.take_over();
+        self.hands_out(first, last);
+    }
+
+    // What the store has just vouched for is what a read gets.
+    fn hands_out(&mut self, first: u64, last: u64) {
+        let page = ReadPage {
+            items: ReadItems::Records(self.records(first, last)),
+            scanned_through: off(last),
+        };
+        let handed = call(&mut self.s, install::copy(first, last));
+        assert_eq!(handed, Ok(StoreReply::Page(page)));
+    }
+
+    // The disk fails to read a block, and can read it the next time.
+    fn hiccup(&mut self, first: u64, last: u64) {
+        let hit = first + self.dice.roll(last - first + 1);
+        // One that a start could not make out is not read at all.
+        if !self.is_good(hit) {
+            return;
+        }
+        let at = self.blocks[self.owner[&hit]].at as u64;
+        self.d.inject(Fault::ReadError(at));
+        self.doubted = true;
+        match self.dice.roll(3) {
+            0 => self.make(first, last),
+            1 => drop(call(&mut self.s, verify(first, last))),
+            _ => drop(call(&mut self.s, install::copy(first, last))),
+        }
+        // Whoever stopped in front of that block has not met the error.
+        self.d.inject(Fault::ShortReads {
+            most: usize::MAX,
+            times: 1,
+        });
+        self.note("after an error");
+        self.check(first, last);
+    }
+
+    // The report is about the member's own blocks. It stands until one of
+    // them, or a copy in its place, was in doubt.
+    fn seal(&mut self) {
+        match call(&mut self.s, seal()) {
+            Ok(StoreReply::Sealed(_)) => assert!(!self.told),
+            Err(StoreError::Corrupt(_)) => assert!(self.doubted),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn install(&self, first: u64, last: u64) -> StoreOp {
@@ -232,6 +310,7 @@ impl Rig {
                 panic!("{result:?} for {first} to {last}")
             };
             assert_eq!(receipt.ranges, [range(first, last)]);
+            self.hands_out(first, last);
             return self.note("verified");
         };
         let through = (lacks..=last).take_while(|n| !self.is_good(*n)).last();
@@ -241,6 +320,7 @@ impl Rig {
         if let StoreError::Corrupt(all) = error
             && self.live.contains(&lacks)
         {
+            self.told |= self.owner[&lacks] < self.originals;
             let block = self.beside(lacks);
             let below = (1..lacks).rev().take_while(|n| block.contains(n)).last();
             assert!(below.is_none_or(|n| all.first().get() <= n), "{all:?}");
@@ -314,23 +394,28 @@ impl Rig {
             .collect()
     }
 
-    // A check is out while a block goes bad, and something else can find
-    // that. The check vouches for nothing that the store knows is gone.
+    // A check or a copy is out while a block goes bad, and something else
+    // can find that. Neither vouches for what the store knows is gone.
     fn overlap(&mut self, [first, last]: [u64; 2], [from, to]: [u64; 2]) {
         let gone = self.gone.clone();
-        let Ok(Started::Pending(check)) = self.s.submit(verify(first, last), NOW) else {
+        let making = self.dice.roll(3) == 0;
+        let (op, worker) = match making {
+            true => (self.install(first, last), Worker::Flusher),
+            false => (verify(first, last), Worker::Cold(0)),
+        };
+        let Ok(Started::Pending(out)) = self.s.submit(op, NOW) else {
             return;
         };
-        for _ in 0..self.dice.roll(8) {
-            self.s.step(Worker::Cold(0));
+        for _ in 0..self.dice.roll(10) {
+            self.s.step(worker);
         }
         let new = self.damage(true);
-        let kind = self.dice.roll(3);
+        // Only one copy is made at a time.
+        let kind = match making {
+            true => 1 + self.dice.roll(2),
+            false => self.dice.roll(3),
+        };
         let to = if kind == 0 { to.min(self.end) } else { to };
-        if from > to {
-            completed(&mut self.s);
-            return;
-        }
         let other = match kind {
             0 => self.install(from, to),
             1 => verify(from, to),
@@ -341,54 +426,56 @@ impl Rig {
             }),
         };
         let other = self.s.submit(other, NOW);
-        let mut results = BTreeMap::new();
+        let mut results = Vec::new();
         if kind == 0 {
             // The writer goes first, unless the check is done reading.
             for _ in 0..20 {
-                while let Some(event) = self.s.poll() {
-                    if let StoreEvent::Complete { ticket, result } = event {
-                        results.insert(ticket, result);
-                    }
-                }
+                results.extend(ended(&mut self.s));
                 self.s.step(Worker::Flusher);
             }
         }
         while self.s.step(Worker::Cold(1)) || self.s.step(Worker::Cold(0)) {}
-        let early = results.contains_key(&check);
-        results.extend(completed(&mut self.s));
-        let other = match other {
-            Ok(Started::Pending(ticket)) => results.remove(&ticket).unwrap(),
-            Ok(Started::Ready(reply)) => Ok(reply),
-            Err(error) => Err(error),
+        while {
+            results.extend(ended(&mut self.s));
+            self.s.step(Worker::Flusher) || self.s.step(Worker::Cold(0))
+        } {}
+        let take = |ticket| {
+            let at = results.iter().position(|(of, _)| *of == ticket).unwrap();
+            (at, results[at].1.clone())
+        };
+        let (at, result) = take(out);
+        let (early, other) = match other {
+            Ok(Started::Pending(ticket)) => {
+                let (other_at, other) = take(ticket);
+                (at < other_at, other)
+            }
+            Ok(Started::Ready(reply)) => (false, Ok(reply)),
+            Err(error) => (false, Err(error)),
         };
         // Which of the records that went the other one came across.
         let found = match &other {
+            // It reads every block that counts for some of its stretch.
+            Ok(StoreReply::Verified(_)) if kind == 0 => (from..=to).collect(),
             Ok(StoreReply::Page(page)) => {
                 let next = page.scanned_through.get() + 1;
-                (next <= to).then_some(vec![next])
+                (next <= to).then_some(next).into_iter().collect()
             }
             Err(StoreError::Corrupt(named)) => {
-                Some((named.first().get().max(from)..=named.last().get().min(to)).collect())
+                (named.first().get().max(from)..=named.last().get().min(to)).collect()
             }
-            _ => None,
+            _ => Vec::new(),
         };
-        let found = found.unwrap_or_default().into_iter();
         let mut known: BTreeSet<u64> = found
+            .into_iter()
             .filter(|n| new.contains(n))
             .flat_map(|n| self.beside(n))
             .collect();
-        if kind == 0 {
-            other.unwrap();
-            // It reads every block that has something of its stretch.
-            let read = (from..=to).filter(|n| new.contains(n));
-            known = read.flat_map(|n| self.beside(n)).collect();
-            self.take_over();
-            known.retain(|n| self.gone.contains(n));
-        }
+        self.take_over();
+        known.retain(|n| self.gone.contains(n));
         let mut stretch = first..=last;
-        match results.remove(&check).unwrap() {
+        match result {
             Ok(_) => {
-                assert!(last <= self.end && stretch.clone().all(|n| !gone.contains(&n)));
+                assert!(making || stretch.clone().all(|n| !gone.contains(&n)));
                 let vouched = stretch.find(|n| known.contains(n));
                 assert!(early || vouched.is_none(), "{vouched:?} of {known:?}");
             }
@@ -399,12 +486,19 @@ impl Rig {
                 let lost = |n: &u64| gone.contains(n) || new.contains(n) || *n > self.end;
                 assert!(named.clone().all(|n| lost(&n)), "{named:?}");
                 if known.iter().any(|n| (first..=last).contains(n)) {
-                    self.note(
-                        ["install found it", "check found it", "page found it"][kind as usize],
-                    );
+                    self.note(match (making, kind) {
+                        (true, _) => "found beside an install",
+                        (_, 0) => "install found it",
+                        (_, 1) => "check found it",
+                        _ => "page found it",
+                    });
                 }
             }
             Err(error) => panic!("{error:?}"),
+        }
+        if making {
+            // Once more, and it is made good.
+            self.make(first, last);
         }
     }
 
@@ -421,22 +515,31 @@ fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
         for _ in 0..rig.dice.roll(3) {
             rig.damage(false);
         }
-        rig.s = restart(rig.s, &rig.d);
+        rig = rig.restart();
         call(&mut rig.s, fence()).unwrap();
-        call(&mut rig.s, seal()).unwrap();
-        for _ in 0..24 {
+        rig.seal();
+        for _ in 0..32 {
             let first = 1 + rig.dice.roll(rig.end + 1);
             let last = first + rig.dice.roll(rig.end);
-            match rig.dice.roll(16) {
+            let end = rig.end;
+            let held = [first.min(end), last.min(end)];
+            match rig.dice.roll(24) {
                 0 => drop(rig.damage(true)),
                 1 => rig.copy(),
-                2..=6 => rig.check(first, last),
-                7..=11 => rig.page(first, last),
+                2 => rig.seal(),
+                3 => rig = rig.restart(),
+                4..=5 => {
+                    rig.damage(false);
+                    rig = rig.restart();
+                    rig.seal();
+                }
+                6..=8 => rig.hiccup(held[0], held[1]),
+                9..=12 => rig.check(first, last),
+                13..=16 => rig.page(first, last),
                 _ => {
-                    let from = 1 + rig.dice.roll(rig.end);
+                    let from = 1 + rig.dice.roll(end);
                     let to = from + rig.dice.roll(6);
-                    let end = rig.end;
-                    rig.overlap([first.min(end), last.min(end)], [from, to]);
+                    rig.overlap(held, [from, to]);
                 }
             }
         }
@@ -445,7 +548,7 @@ fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
         }
     }
     println!("{seen:?}");
-    assert_eq!(seen.len(), 9, "{seen:?}");
+    assert_eq!(seen.len(), 11, "{seen:?}");
     assert!(seen.values().all(|times| *times > 10), "{seen:?}");
 }
 
@@ -630,6 +733,18 @@ fn started(s: &mut Store, op: StoreOp) -> Ticket {
         Ok(Started::Pending(ticket)) => ticket,
         other => panic!("{other:?}"),
     }
+}
+
+type Ended = (Ticket, Result<StoreReply, StoreError>);
+
+// What ended by now, in that order.
+fn ended(s: &mut Store) -> Vec<Ended> {
+    let events = std::iter::from_fn(|| s.poll());
+    let results = events.filter_map(|event| match event {
+        StoreEvent::Complete { ticket, result } => Some((ticket, result)),
+        _ => None,
+    });
+    results.collect()
 }
 
 fn completed(s: &mut Store) -> BTreeMap<Ticket, Result<StoreReply, StoreError>> {
@@ -823,4 +938,148 @@ fn a_block_that_comes_in_parts_is_not_damaged() {
     });
     call(&mut s, verify(1, 4)).unwrap();
     assert!(report(&mut s).clean);
+}
+
+// A sealed member with so many records in one block.
+fn sealed(records: u64) -> (Memory, Store) {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, records)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    report(&mut s);
+    (d, s)
+}
+
+fn page(first: u64, last: u64) -> StoreOp {
+    StoreOp::Install(install::page(first, last, Some(member())))
+}
+
+fn handed(first: u64, last: u64) -> Result<StoreReply, StoreError> {
+    Ok(StoreReply::Page(ReadPage {
+        items: ReadItems::Records((first..=last).map(record).collect()),
+        scanned_through: off(last),
+    }))
+}
+
+#[test]
+fn damage_that_is_found_takes_back_what_an_install_relies_on() {
+    let mut relied = 0;
+    for steps in 0..12 {
+        let (d, mut s) = sealed(5);
+        let copy = started(&mut s, page(1, 10));
+        for _ in 0..steps {
+            s.step(Worker::Flusher);
+        }
+        d.corrupt(FILE, 0, 0x80).unwrap();
+        let check = started(&mut s, verify(1, 5));
+        while s.step(Worker::Cold(0)) {}
+        let mut results = completed(&mut s);
+        let lost = Err(StoreError::Corrupt(range(1, 5)));
+        assert_eq!(results[&check], lost);
+        let copied = results.remove(&copy).unwrap();
+        if copied.is_err() {
+            assert_eq!(copied, lost);
+            relied += 1;
+            // What it wrote is here, and the rest is made up for.
+            call(&mut s, verify(6, 10)).unwrap();
+            call(&mut s, page(1, 10)).unwrap();
+        }
+        assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
+    }
+    // One that had not looked yet wrote all of it.
+    assert_eq!(relied, 10);
+}
+
+#[test]
+fn an_install_that_waits_finds_the_damage_itself() {
+    let (d, mut s) = sealed(5);
+    // The journal is written for a check, and the install is next.
+    let first = started(&mut s, verify(1, 1));
+    while s.step(Worker::Cold(0)) {}
+    assert_eq!(s.poll(), None);
+    let copy = started(&mut s, page(1, 10));
+    d.corrupt(FILE, 0, 0x80).unwrap();
+    let check = started(&mut s, verify(1, 5));
+    while s.step(Worker::Cold(0)) {}
+    let results = completed(&mut s);
+    let lost = Err(StoreError::Corrupt(range(1, 5)));
+    assert_eq!([&results[&first], &results[&check]], [&lost, &lost]);
+    assert!(results[&copy].is_ok(), "{:?}", results[&copy]);
+    assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
+}
+
+#[test]
+fn what_is_vouched_for_after_an_error_that_passed_is_handed_out() {
+    for vouch in [verify(1, 10), page(1, 10)] {
+        let (d, mut s) = sealed(10);
+        d.inject(Fault::ReadError(0));
+        let lost = Err(StoreError::Corrupt(range(1, 10)));
+        assert_eq!(call(&mut s, install::copy(1, 10)), lost);
+        assert!(matches!(call(&mut s, vouch), Ok(StoreReply::Verified(_))));
+        assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
+        // The tail is a matter for the next start.
+        assert_eq!(call(&mut s, seal()), lost);
+        let mut s = restart(s, &d);
+        assert!(report(&mut s).clean);
+    }
+}
+
+// An error that passes makes for a copy of what is here. Then that breaks.
+fn broken_copy_of_what_is_here(whole: bool) -> (Memory, Store) {
+    let (d, mut s) = sealed(10);
+    d.inject(Fault::ReadError(0));
+    call(&mut s, page(1, 5)).unwrap();
+    let blocks = written(&d);
+    assert_eq!(blocks.len(), 2);
+    let copy = &blocks[1];
+    match whole {
+        true => d.corrupt(&copy.path, copy.at, 0x80).unwrap(),
+        false => {
+            for (at, _) in &copy.chunks {
+                d.corrupt(&copy.path, at + 6, 1).unwrap();
+            }
+        }
+    }
+    (d, s)
+}
+
+#[test]
+fn an_install_makes_a_broken_copy_again_though_the_original_is_good() {
+    for whole in [true, false] {
+        let (_, mut s) = broken_copy_of_what_is_here(whole);
+        let lost = Err(StoreError::Corrupt(range(1, 5)));
+        assert_eq!(call(&mut s, verify(1, 5)), lost);
+        call(&mut s, page(1, 5)).unwrap();
+        assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
+        call(&mut s, verify(1, 10)).unwrap();
+    }
+}
+
+#[test]
+fn a_copy_that_a_start_found_broken_takes_nothing_from_the_original() {
+    for whole in [true, false] {
+        let (d, s) = broken_copy_of_what_is_here(whole);
+        let mut s = restart(s, &d);
+        assert!(s.startup().copies.is_empty());
+        let sealed = report(&mut s);
+        assert!(sealed.clean);
+        call(&mut s, page(1, 5)).unwrap();
+        assert_eq!(call(&mut s, install::copy(1, 10)), handed(1, 10));
+        assert_eq!(report(&mut s), sealed);
+        assert_eq!(written(&d).len(), 2 - usize::from(whole));
+    }
+}
+
+#[test]
+fn a_broken_copy_past_the_tail_is_nothing_that_the_member_reported() {
+    let (d, mut s) = sealed(3);
+    let sealed = report(&mut s);
+    call(&mut s, page(4, 9)).unwrap();
+    let copy = &written(&d)[1];
+    d.corrupt(&copy.path, copy.at, 0x80).unwrap();
+    let lost = Err(StoreError::Corrupt(range(4, 9)));
+    assert_eq!(call(&mut s, verify(1, 9)), lost);
+    assert_eq!(report(&mut s), sealed);
+    let mut s = restart(s, &d);
+    assert_eq!(report(&mut s), sealed);
 }
