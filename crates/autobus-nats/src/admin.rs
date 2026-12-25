@@ -6,13 +6,14 @@ use std::fmt;
 
 use autobus_core::id::{
     ClientKey, Epoch, EpochKey, GenerationId, Incarnation, JoinToken, NodeId, Offset, Paths,
-    Permissions, ReplicaId, Roles, ShardId, TokenId,
+    Permissions, Roles, ShardId, Slot, TokenId,
 };
 use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
 use autobus_core::registry::{
-    Abandoned, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold, Location,
-    NodeState, NodeView, Phase, RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings,
-    ShardView, StopEvidence, TailReport, TokenView, Trimmed, VoterChange, WriteCap,
+    Abandoned, Concern, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold,
+    Location, NodeState, NodeView, Phase, RegistryView, Rejected, RepairReceipt, ReviewedEnd,
+    Settings, SettingsChange, ShardView, StopEvidence, TailReport, TokenView, Trimmed, VoterChange,
+    WriteCap, keeps_seat,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -235,6 +236,115 @@ impl From<&Settings> for ClusterSettingsInfo {
     }
 }
 
+/// One safety concern returned when a registry command is rejected as `Unsafe`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConcernInfo {
+    /// Machine-readable concern kind (`"too_few_stores"`, `"no_sequencer"`,
+    /// `"no_majority"`, `"replication"`, `"shorter_retention"`).
+    pub kind: String,
+    /// Whether retrying the command with `force: true` passes over this
+    /// concern.
+    pub forceable: bool,
+    /// Operator-readable sentence explaining the concern with its numbers.
+    pub description: String,
+    /// Remaining eligible nodes or up voters (`"too_few_stores"`,
+    /// `"no_majority"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u32>,
+    /// Required nodes or majority voters (`"too_few_stores"`, `"no_majority"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<u32>,
+    /// Current replication factor (`"replication"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<u8>,
+    /// Current retention window in milliseconds (`"shorter_retention"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_ms: Option<u64>,
+}
+
+impl From<Concern> for ConcernInfo {
+    fn from(concern: Concern) -> Self {
+        let forceable = concern.yields_to_force();
+        match concern {
+            Concern::TooFewStores { left, need } => Self {
+                kind: "too_few_stores".to_owned(),
+                forceable,
+                description: format!(
+                    "only {left} eligible storage {} would remain, fewer than the {need} needed per epoch, so a shard whose epoch ends could take no more; retry with force to override",
+                    if left == 1 { "node" } else { "nodes" }
+                ),
+                left: Some(left),
+                need: Some(need),
+                now: None,
+                now_ms: None,
+            },
+            Concern::NoSequencer => Self {
+                kind: "no_sequencer".to_owned(),
+                forceable,
+                description: "no active, up node with the sequencer role would remain to sequence shards; retry with force to override".to_owned(),
+                left: None,
+                need: None,
+                now: None,
+                now_ms: None,
+            },
+            Concern::NoMajority { left, need } => Self {
+                kind: "no_majority".to_owned(),
+                forceable,
+                description: format!(
+                    "only {left} up {} would remain, below the majority of {need} needed to keep consensus deciding; cannot be overridden with force",
+                    if left == 1 { "voter" } else { "voters" }
+                ),
+                left: Some(left),
+                need: Some(need),
+                now: None,
+                now_ms: None,
+            },
+            Concern::Replication { now } => Self {
+                kind: "replication".to_owned(),
+                forceable,
+                description: format!(
+                    "changing replication from {now} will move every shard to new epochs with the new replica count while existing records keep their current copies; retry with force to override"
+                ),
+                left: None,
+                need: None,
+                now: Some(now),
+                now_ms: None,
+            },
+            Concern::ShorterRetention { now_ms } => Self {
+                kind: "shorter_retention".to_owned(),
+                forceable,
+                description: format!(
+                    "shortening retention from {now_ms} ms will permanently trim records already older than the new window; retry with force to override"
+                ),
+                left: None,
+                need: None,
+                now: None,
+                now_ms: Some(now_ms),
+            },
+        }
+    }
+}
+
+/// Summary of planned and active shard handoffs reported by `$AB.API.INFO`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MovesInfo {
+    /// Shards whose open epoch has to move and are waiting to start.
+    pub waiting: u32,
+    /// Active handoffs consuming `max_planned_moves` slots
+    /// (`unresolved - stalled`).
+    pub running: u32,
+    /// Handoffs in the stalled set (`blocked.min(max_stalled_moves)`).
+    pub stalled: u32,
+    /// Total shards with an unresolved superseded epoch (`running + stalled`).
+    pub unresolved: u32,
+    /// Unresolved shards without a transition for `STALLED_AFTER_MS`.
+    pub blocked: u32,
+    /// Free planned-move slots available to start now.
+    pub may_start: u32,
+    /// Whether new epochs can currently be placed (`RegistryView::has_place`).
+    pub has_place: bool,
+}
+
 /// Pending consensus voter reconfiguration reported by `$AB.API.INFO`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VoterChangeInfo {
@@ -245,6 +355,9 @@ pub struct VoterChangeInfo {
     /// Slot at which the new voter set activates, once fixed by consensus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_slot: Option<u64>,
+    /// Whether an admin has called off this pending change.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl From<&VoterChange> for VoterChangeInfo {
@@ -253,6 +366,7 @@ impl From<&VoterChange> for VoterChangeInfo {
             requested_slot: change.requested.0,
             voters: change.voters.iter().map(|r| r.0).collect(),
             effective_slot: change.effective.map(|s| s.0),
+            cancelled: change.cancelled,
         }
     }
 }
@@ -281,6 +395,11 @@ pub struct ClusterInfoResponse {
     pub max_payload: u32,
     /// Fixed upper bound on configurable deduplication window in milliseconds.
     pub max_dedup_window_ms: u64,
+    /// Slot that last changed mutable cluster settings
+    /// (`ClusterView::configured`).
+    pub configured_slot: u64,
+    /// First slot decided by the current voter set (`ClusterView::elected`).
+    pub elected_slot: u64,
     /// Consensus replica IDs currently voting.
     pub voters: Vec<u32>,
     /// Permanent node IDs corresponding to `voters`, where resolved in the view.
@@ -290,6 +409,8 @@ pub struct ClusterInfoResponse {
     pub voter_change: Option<VoterChangeInfo>,
     /// Current mutable cluster settings.
     pub settings: ClusterSettingsInfo,
+    /// Summary of planned, running, and stalled shard moves.
+    pub moves: MovesInfo,
     /// Total registered nodes in the view.
     pub node_count: usize,
     /// Active join tokens still able to admit.
@@ -309,6 +430,17 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
                 .map(|(node_id, _)| node_id.0)
         })
         .collect();
+    let raw_moves = view.moves();
+    let stalled = raw_moves.stalled(&view.cluster.settings);
+    let moves = MovesInfo {
+        waiting: raw_moves.waiting,
+        running: raw_moves.unresolved.saturating_sub(stalled),
+        stalled,
+        unresolved: raw_moves.unresolved,
+        blocked: raw_moves.blocked,
+        may_start: raw_moves.may_start(&view.cluster.settings),
+        has_place: view.has_place(),
+    };
     ClusterInfoResponse {
         cluster_id: view.cluster.cluster_id.to_string(),
         cluster_version: view.cluster.cluster_version,
@@ -325,13 +457,218 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
         shard_count: view.cluster.shard_count,
         max_payload: view.cluster.max_payload,
         max_dedup_window_ms: view.cluster.max_dedup_window_ms,
+        configured_slot: view.cluster.configured.0,
+        elected_slot: view.cluster.elected.0,
         voters: view.cluster.voters.iter().map(|r| r.0).collect(),
         voter_nodes,
         voter_change: view.cluster.change.as_ref().map(VoterChangeInfo::from),
         settings: ClusterSettingsInfo::from(&view.cluster.settings),
+        moves,
         node_count: view.nodes.len(),
         active_tokens: view.tokens.len(),
     }
+}
+
+/// JSON request payload for `$AB.API.CONFIG.SET`.
+///
+/// Only named settings are changed; omitted settings keep their current values.
+/// Setting values and cross-field constraints are checked by the registry.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSetRequest {
+    /// Optional expected settings slot (`ClusterView::configured`); when
+    /// omitted, the edge reads `view.cluster.configured` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether to pass over forceable safety concerns.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Replicas per new epoch (`1` or `3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication: Option<u8>,
+    /// Age, in registry time, after which a released record can be trimmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<u64>,
+    /// Deduplication window of new epochs in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_window_ms: Option<u64>,
+    /// Interval of node heartbeats, reverse probes and ingress barriers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_interval_ms: Option<u64>,
+    /// Local time a proposer waits after a base tick applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_interval_ms: Option<u64>,
+    /// Silence after which a node is suspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_timeout_ms: Option<u64>,
+    /// Silence from a replica after which its sequencer asks for a reseat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_timeout_ms: Option<u64>,
+    /// Window in which repeated reseats of a shard move its sequencer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reseat_cooldown_ms: Option<u64>,
+    /// Polling interval of nodes that follow decided slots. Takes effect with
+    /// the next start of each node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_interval_ms: Option<u64>,
+    /// Largest registry time advance one tick can carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tick_delta_ms: Option<u64>,
+    /// Delay before placing unassigned shards on a cold start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_holddown_ms: Option<u64>,
+    /// Background rebalance pace, in shards per minute. Zero disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trickle_rebalance_rate: Option<u32>,
+    /// Registry time without a transition before the next ranked candidate
+    /// may take over a recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_takeover_timeout_ms: Option<u64>,
+    /// Interval between fresh TLS dials of each node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_dial_interval_ms: Option<u64>,
+    /// Total time a sequencer accepts `behind` and `busy` replies before it
+    /// asks for a reseat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_reply_budget_ms: Option<u64>,
+    /// Wait after the first fence receipt for the remaining clean answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_clean_wait_ms: Option<u64>,
+    /// Planned handoffs in progress at once. Zero pauses new ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_planned_moves: Option<u32>,
+    /// Handoffs that may sit in the stalled set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stalled_moves: Option<u32>,
+    /// Encoded bytes a shard may accept while a predecessor is unrecovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecovered_write_cap_bytes: Option<u64>,
+    /// Registry time a shard may accept writes while a predecessor is
+    /// unrecovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecovered_write_cap_age_ms: Option<u64>,
+}
+
+impl ConfigSetRequest {
+    /// Converts the requested setting updates into [`SettingsChange`].
+    pub fn to_settings_change(&self) -> SettingsChange {
+        SettingsChange {
+            replication: self.replication,
+            retention_ms: self.retention_ms,
+            dedup_window_ms: self.dedup_window_ms,
+            liveness_interval_ms: self.liveness_interval_ms,
+            tick_interval_ms: self.tick_interval_ms,
+            node_timeout_ms: self.node_timeout_ms,
+            store_timeout_ms: self.store_timeout_ms,
+            reseat_cooldown_ms: self.reseat_cooldown_ms,
+            follow_interval_ms: self.follow_interval_ms,
+            max_tick_delta_ms: self.max_tick_delta_ms,
+            placement_holddown_ms: self.placement_holddown_ms,
+            trickle_rebalance_rate: self.trickle_rebalance_rate,
+            recovery_takeover_timeout_ms: self.recovery_takeover_timeout_ms,
+            fresh_dial_interval_ms: self.fresh_dial_interval_ms,
+            lag_reply_budget_ms: self.lag_reply_budget_ms,
+            seal_clean_wait_ms: self.seal_clean_wait_ms,
+            max_planned_moves: self.max_planned_moves,
+            max_stalled_moves: self.max_stalled_moves,
+            unrecovered_write_cap_bytes: self.unrecovered_write_cap_bytes,
+            unrecovered_write_cap_age_ms: self.unrecovered_write_cap_age_ms,
+        }
+    }
+}
+
+/// JSON reply payload for `$AB.API.CONFIG.SET`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConfigSetResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `expect` slot used for the command (`ClusterView::configured`).
+    pub expect: u64,
+    /// Resulting settings-change slot (`Applied::SetConfig::changed`), omitted
+    /// on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+    /// `true` when `follow_interval_ms` was named in the change and therefore
+    /// takes effect on the next start of each node.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restart_required: bool,
+    /// Operator-facing note when a setting requires restart (such as
+    /// `follow_interval_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// JSON request payload for `$AB.API.NODE.DRAIN`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDrainRequest {
+    /// Permanent node ID to drain.
+    pub node: u64,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// Whether to pass over forceable safety concerns.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.NODE.DRAIN`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeDrainResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Resulting node-change slot (`Applied::Drain::changed`), omitted on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
+}
+
+/// JSON request payload for `$AB.API.NODE.UNDRAIN`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeUndrainRequest {
+    /// Permanent node ID to undrain.
+    pub node: u64,
+    /// Optional expected last node-change slot (`NodeView::changed`); when
+    /// omitted, the edge reads `view.nodes[node].changed` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.NODE.UNDRAIN`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeUndrainResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID.
+    pub node: u64,
+    /// The `expect` slot used for the command (`NodeView::changed`).
+    pub expect: u64,
+    /// Resulting node-change slot (`Applied::Undrain::changed`), omitted on `dry_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_slot: Option<u64>,
 }
 
 /// JSON request payload for `$AB.API.NODE.PROMOTE`.
@@ -340,10 +677,15 @@ pub fn build_cluster_info(view: &RegistryView) -> ClusterInfoResponse {
 pub struct NodePromoteRequest {
     /// One or more permanent node IDs to add to the consensus voter set.
     pub nodes: Vec<u64>,
-    /// Optional expected current voter consensus replica IDs; when omitted,
-    /// the edge reads `view.cluster.voters` from `Backend::registry()`.
+    /// Optional expected voter election slot (`ClusterView::elected`); when
+    /// omitted, the edge reads `view.cluster.elected` from
+    /// `Backend::registry()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expect: Option<Vec<u32>>,
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Validated fields extracted from [`NodePromoteRequest`].
@@ -351,13 +693,20 @@ pub struct NodePromoteRequest {
 pub struct ParsedNodePromote {
     /// Deduplicated node IDs in ascending order (at least one).
     pub nodes: Vec<NodeId>,
-    /// Optional caller-supplied expected voters.
-    pub expect: Option<Vec<ReplicaId>>,
+    /// Optional caller-supplied expected voter election slot.
+    pub expect: Option<Slot>,
+    /// Whether to rehearse without proposing.
+    pub dry_run: bool,
 }
 
 /// JSON reply payload for `$AB.API.NODE.PROMOTE`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodePromoteResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `expect` slot used for the command (`ClusterView::elected`).
+    pub expect: u64,
     /// Consensus replica IDs that will vote once the recorded change activates.
     pub voters: Vec<u32>,
 }
@@ -376,12 +725,68 @@ impl NodePromoteRequest {
                 return Err(format!("duplicate node id {}", pair[0]));
             }
         }
-        let expect = self
-            .expect
-            .as_ref()
-            .map(|ids| ids.iter().copied().map(ReplicaId).collect());
-        Ok(ParsedNodePromote { nodes, expect })
+        Ok(ParsedNodePromote {
+            nodes,
+            expect: self.expect.map(Slot),
+            dry_run: self.dry_run,
+        })
     }
+}
+
+/// JSON request payload for `$AB.API.NODE.DEMOTE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDemoteRequest {
+    /// Permanent node ID of the voter to remove from the consensus voter set.
+    pub node: u64,
+    /// Optional expected voter election slot (`ClusterView::elected`); when
+    /// omitted, the edge reads `view.cluster.elected` from
+    /// `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.NODE.DEMOTE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeDemoteResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Permanent node ID being demoted.
+    pub node: u64,
+    /// The `expect` slot used for the command (`ClusterView::elected`).
+    pub expect: u64,
+    /// Consensus replica IDs that will vote once the recorded change activates.
+    pub voters: Vec<u32>,
+}
+
+/// JSON request payload for `$AB.API.CLUSTER.CANCEL_VOTERS`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterCancelVotersRequest {
+    /// Optional slot that recorded the pending voter change
+    /// (`VoterChange::requested`); when omitted, the edge reads
+    /// `view.cluster.change.requested` from `Backend::registry()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<u64>,
+    /// When `true`, rehearse the command via `Backend::rehearse` without
+    /// proposing any change.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// JSON reply payload for `$AB.API.CLUSTER.CANCEL_VOTERS`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterCancelVotersResponse {
+    /// `true` when this reply came from `dry_run` (nothing was proposed or changed).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The `requested` slot used for the command (`VoterChange::requested`).
+    pub requested: u64,
 }
 
 /// JSON request payload for `$AB.API.NODE.LIST`.
@@ -430,6 +835,15 @@ pub struct NodeInfo {
     pub weight: u32,
     /// Administrative state (`"active"`, `"draining"`, `"blocked"`, `"removed"`).
     pub state: String,
+    /// Slot that last changed this node's administrative state, roles, URL,
+    /// zone, or weight (`NodeView::changed`).
+    pub changed_slot: u64,
+    /// Whether this node's current boot reported its store full.
+    pub full: bool,
+    /// Whether this node is currently draining (`state == "draining"`).
+    pub draining: bool,
+    /// Number of shards whose open epoch still has a seat this node must give up.
+    pub shards_to_give_up: u32,
     /// Whether the registry currently considers this node up.
     pub up: bool,
     /// Slot of the node's current boot, or `null` before first boot.
@@ -553,6 +967,23 @@ pub fn build_node_list(
     Ok(resp)
 }
 
+fn shards_to_give_up_for_node(view: &RegistryView, node_id: NodeId, node: &NodeView) -> u32 {
+    let keeps_seq = keeps_seat(node.state, node.roles, node.weight, Roles::SEQUENCER);
+    let keeps_store = keeps_seat(node.state, node.roles, node.weight, Roles::STORAGE);
+    if keeps_seq && keeps_store {
+        return 0;
+    }
+    view.shards
+        .iter()
+        .filter(|shard| {
+            shard.current().is_some_and(|epoch| {
+                (!keeps_seq && epoch.sequencer.node == node_id)
+                    || (!keeps_store && epoch.replicas.iter().any(|r| r.node == node_id))
+            })
+        })
+        .count() as u32
+}
+
 fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> NodeInfo {
     let suspected_by = node
         .suspected_by
@@ -573,6 +1004,10 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
         roles: roles_to_strings(node.roles),
         weight: node.weight,
         state: node_state_str(node.state).to_owned(),
+        changed_slot: node.changed.0,
+        full: node.full,
+        draining: node.state == NodeState::Draining,
+        shards_to_give_up: shards_to_give_up_for_node(view, node_id, node),
         up: node.up,
         boot_slot: node.boot.map(|s| s.0),
         stopped: node.stopped,
@@ -968,6 +1403,13 @@ pub struct ShardSummary {
     /// Whether the shard needs recovery/placement attention (unassigned,
     /// unresolved predecessor, closed store gate, active write cap, or ID hold).
     pub stalled: bool,
+    /// Whether this shard's open epoch has to move (`RegistryView::has_to_move`).
+    #[serde(default)]
+    pub has_to_move: bool,
+    /// When `has_to_move` is `true`, whether the move waits for a free planned-move
+    /// `"slot"` or for an eligible `"node"` (from `RegistryView::has_place`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_waiting_for: Option<String>,
     /// Registry-time age in milliseconds of the oldest unresolved epoch since
     /// its last transition, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3193,8 +3635,22 @@ pub struct ShardInfoResponse {
     pub id_ready: bool,
     /// Whether the shard needs recovery/placement attention.
     pub stalled: bool,
+    /// Whether this shard's open epoch has to move (`RegistryView::has_to_move`).
+    #[serde(default)]
+    pub has_to_move: bool,
+    /// When `has_to_move` is `true`, whether the move waits for a free planned-move
+    /// `"slot"` or for an eligible `"node"` (from `RegistryView::has_place`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_waiting_for: Option<String>,
     /// Retained epochs in history order.
     pub epochs: Vec<EpochInfo>,
+}
+
+fn shard_move_waiting_for(view: &RegistryView, has_to_move: bool) -> Option<String> {
+    if !has_to_move {
+        return None;
+    }
+    Some(if view.has_place() { "slot" } else { "node" }.to_owned())
 }
 
 /// Builds a [`ShardInfoResponse`] for `shard` from an applied [`RegistryView`].
@@ -3218,6 +3674,7 @@ pub fn build_shard_info(
         .iter()
         .map(|e| build_epoch_info(view, e, include_operator_details))
         .collect();
+    let has_to_move = view.has_to_move(shard_view);
     Ok(ShardInfoResponse {
         applied_slot: view.applied.0,
         registry_time_ms: view.time_ms,
@@ -3233,6 +3690,8 @@ pub fn build_shard_info(
         id_hold: shard_view.id_hold.map(IdHoldInfo::from),
         id_ready: is_shard_id_ready(shard_view),
         stalled: is_shard_stalled(shard_view),
+        has_to_move,
+        move_waiting_for: shard_move_waiting_for(view, has_to_move),
         epochs,
     })
 }
@@ -3433,6 +3892,8 @@ fn build_shard_summary(view: &RegistryView, shard: &ShardView) -> ShardSummary {
             .count()
     });
 
+    let has_to_move = view.has_to_move(shard);
+
     ShardSummary {
         shard: shard.shard.0,
         current_generation: shard.current.map(|k| k.generation.to_string()),
@@ -3451,6 +3912,8 @@ fn build_shard_summary(view: &RegistryView, shard: &ShardView) -> ShardSummary {
         id_hold: shard.id_hold.map(IdHoldInfo::from),
         id_ready: is_shard_id_ready(shard),
         stalled: is_shard_stalled(shard),
+        has_to_move,
+        move_waiting_for: shard_move_waiting_for(view, has_to_move),
         oldest_unresolved_age_ms,
         blocked_on,
         loss_ranges_count,
@@ -3855,6 +4318,8 @@ mod tests {
                     } else {
                         NodeState::Active
                     },
+                    changed: Slot(4 + id),
+                    full: id == 2,
                     up: id != 3,
                     boot: if id == 5 { None } else { Some(Slot(5 + id)) },
                     stopped: false,
@@ -4048,11 +4513,14 @@ mod tests {
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
                 settings: Settings::default(),
+                configured: Slot(25),
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(20),
                 change: Some(VoterChange {
                     requested: Slot(28),
                     voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(4)],
                     effective: Some(Slot(35)),
+                    cancelled: false,
                 }),
             }),
             nodes: Arc::new(nodes),
@@ -4099,20 +4567,34 @@ mod tests {
         let req = NodePromoteRequest {
             nodes: vec![3, 2],
             expect: None,
+            dry_run: false,
         };
         let parsed = req.parse_and_validate().expect("valid");
         assert_eq!(parsed.nodes, vec![NodeId(2), NodeId(3)]);
         assert_eq!(parsed.expect, None);
+        assert!(!parsed.dry_run);
+
+        let with_expect = NodePromoteRequest {
+            nodes: vec![4],
+            expect: Some(20),
+            dry_run: true,
+        };
+        let parsed_expect = with_expect.parse_and_validate().expect("valid");
+        assert_eq!(parsed_expect.nodes, vec![NodeId(4)]);
+        assert_eq!(parsed_expect.expect, Some(Slot(20)));
+        assert!(parsed_expect.dry_run);
 
         let empty = NodePromoteRequest {
             nodes: Vec::new(),
             expect: None,
+            dry_run: false,
         };
         assert!(empty.parse_and_validate().is_err());
 
         let dup = NodePromoteRequest {
             nodes: vec![2, 3, 2],
             expect: None,
+            dry_run: false,
         };
         assert!(dup.parse_and_validate().is_err());
     }
@@ -4160,6 +4642,8 @@ mod tests {
         assert_eq!(info.registry_time_ms, 70_000);
         assert_eq!(info.tick_seq, 42);
         assert_eq!(info.shard_count, 3);
+        assert_eq!(info.configured_slot, 25);
+        assert_eq!(info.elected_slot, 20);
         assert_eq!(info.voters, vec![1, 2, 3]);
         assert_eq!(info.voter_nodes, vec![1, 2, 3]);
         assert_eq!(
@@ -4168,6 +4652,7 @@ mod tests {
                 requested_slot: 28,
                 voters: vec![1, 2, 4],
                 effective_slot: Some(35),
+                cancelled: false,
             })
         );
         assert_eq!(info.node_count, 5);
@@ -5697,6 +6182,8 @@ mod tests {
                     roles: Roles::ALL,
                     weight: 10,
                     state: NodeState::Active,
+                    changed: Slot(1),
+                    full: false,
                     up: id != 3,
                     boot: Some(Slot(10 + id)),
                     stopped: false,
@@ -6047,7 +6534,9 @@ mod tests {
                 shard_count: 6,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
+                configured: Slot(1),
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(1),
                 change: None,
                 settings: Settings::default(),
             }),
@@ -6303,6 +6792,8 @@ mod tests {
                 roles: Roles::SEQUENCER,
                 weight: 0,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: true,
                 boot: Some(Slot(11)),
                 stopped: false,
@@ -6320,6 +6811,8 @@ mod tests {
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Blocked,
+                changed: Slot(1),
+                full: false,
                 up: false,
                 boot: Some(Slot(12)),
                 stopped: false,
@@ -6337,6 +6830,8 @@ mod tests {
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: false,
                 boot: Some(Slot(13)),
                 stopped: false,
@@ -6354,6 +6849,8 @@ mod tests {
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Removed,
+                changed: Slot(1),
+                full: false,
                 up: false,
                 boot: Some(Slot(14)),
                 stopped: false,
@@ -6584,7 +7081,9 @@ mod tests {
                 shard_count: 4,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
+                configured: Slot(1),
                 voters: vec![ReplicaId(1)],
+                elected: Slot(1),
                 change: None,
                 settings: Settings::default(),
             }),
@@ -6685,6 +7184,8 @@ mod tests {
                     roles: Roles::ALL,
                     weight: 10,
                     state: NodeState::Active,
+                    changed: Slot(1),
+                    full: false,
                     up: id != 3,
                     boot: Some(Slot(10 + id)),
                     stopped: false,
@@ -6823,7 +7324,9 @@ mod tests {
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
+                configured: Slot(1),
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(1),
                 change: None,
                 settings: Settings::default(),
             }),
@@ -6991,6 +7494,8 @@ mod tests {
             roles,
             weight: 10,
             state,
+            changed: Slot(1),
+            full: false,
             up,
             boot,
             stopped: false,
@@ -7474,7 +7979,9 @@ mod tests {
                 shard_count: 4,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
+                configured: Slot(1),
                 voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(1),
                 change: None,
                 settings: Settings::default(),
             }),
@@ -8019,5 +8526,285 @@ mod tests {
                 blocking_epoch: None,
             })
         );
+    }
+
+    #[test]
+    fn config_set_request_matches_cluster_settings_info_names_and_maps_all_fields() {
+        let all_set = ConfigSetRequest {
+            expect: Some(12),
+            force: true,
+            dry_run: true,
+            replication: Some(1),
+            retention_ms: Some(1_000_000),
+            dedup_window_ms: Some(60_000),
+            liveness_interval_ms: Some(1_500),
+            tick_interval_ms: Some(2_000),
+            node_timeout_ms: Some(6_000),
+            store_timeout_ms: Some(2_500),
+            reseat_cooldown_ms: Some(45_000),
+            follow_interval_ms: Some(500),
+            max_tick_delta_ms: Some(30_000),
+            placement_holddown_ms: Some(15_000),
+            trickle_rebalance_rate: Some(4),
+            recovery_takeover_timeout_ms: Some(20_000),
+            fresh_dial_interval_ms: Some(90_000),
+            lag_reply_budget_ms: Some(8_000),
+            seal_clean_wait_ms: Some(750),
+            max_planned_moves: Some(16),
+            max_stalled_moves: Some(12),
+            unrecovered_write_cap_bytes: Some(128 << 20),
+            unrecovered_write_cap_age_ms: Some(900_000),
+        };
+        let change = all_set.to_settings_change();
+        let applied = Settings::default().with(&change);
+        let info = ClusterSettingsInfo::from(&applied);
+
+        // Every setting key in INFO must exist with the exact same name in CONFIG.SET.
+        let info_val = serde_json::to_value(&info).expect("info json");
+        let req_val = serde_json::to_value(&all_set).expect("req json");
+        let info_keys: BTreeSet<&str> = info_val
+            .as_object()
+            .expect("info obj")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let req_setting_keys: BTreeSet<&str> = req_val
+            .as_object()
+            .expect("req obj")
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "expect" | "force" | "dry_run"))
+            .collect();
+        assert_eq!(info_keys, req_setting_keys);
+        assert_eq!(info_keys.len(), 20);
+        for key in &info_keys {
+            assert_eq!(info_val[*key], req_val[*key], "setting {key}");
+        }
+
+        // Only named fields change; omitted fields stay None.
+        let partial: ConfigSetRequest =
+            serde_json::from_str(r#"{"follow_interval_ms":350}"#).expect("partial");
+        let partial_change = partial.to_settings_change();
+        assert_eq!(partial_change.follow_interval_ms, Some(350));
+        assert_eq!(partial_change.replication, None);
+        assert_eq!(partial_change.retention_ms, None);
+
+        // Unknown fields are refused on decode.
+        assert!(serde_json::from_str::<ConfigSetRequest>(r#"{"bogus_setting":1}"#).is_err());
+    }
+
+    #[test]
+    fn views_expose_ops_slots_moves_draining_seats_and_move_wait_reason() {
+        let mut view = sample_view();
+        // Configure view at time_ms = 100_000 with:
+        // - shard 0: open on nodes 1, 2, 4 (node 4 is Draining!) -> waiting to move
+        // - shard 1: unresolved epoch 1 with last_transition_ms = 20_000 (80 s >= 60 s -> blocked/stalled)
+        // - shard 2: unassigned -> neither waiting nor unresolved
+        // Add shard 3: unresolved epoch 1 with last_transition_ms = 90_000 (10 s < 60 s -> running)
+        // Add shard 4: open with node 4 as BOTH sequencer and replica -> counts once for node 4's shards_to_give_up,
+        //   plus an already-superseded epoch on shard 1 with node 4 -> must NOT count toward shards_to_give_up.
+        view.time_ms = 100_000;
+        let gen2 = GenerationId([0x33; 16]);
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen2,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let off = |v: u64| Offset::new(v).expect("offset");
+
+        // Put node 4 (Draining) on shard 0's open epoch, and make nodes 1, 2, 5 active & up
+        // with node 2 full so has_place() can be toggled cleanly.
+        {
+            let nodes = Arc::make_mut(&mut view.nodes);
+            for (id, n) in nodes.iter_mut() {
+                n.up = true;
+                n.boot = Some(Slot(5 + id.0));
+                n.full = id.0 == 2;
+                n.changed = Slot(10 + id.0);
+                n.roles = if id.0 == 5 {
+                    Roles::STORAGE
+                } else {
+                    Roles::ALL
+                };
+            }
+            // Nodes taking STORAGE: 1 (ALL), 3 (ALL), 5 (STORAGE) -> 3 storage nodes >= R=3,
+            // and 1 & 3 take SEQUENCER -> has_place() == true.
+        }
+        {
+            let s0 = Arc::make_mut(&mut view.shards[0]);
+            let ep0 = Arc::make_mut(&mut s0.epochs[0]);
+            ep0.replicas = vec![inc(1, 6), inc(2, 7), inc(4, 9)];
+        }
+        // Shard 1 has node 4 ONLY in superseded epoch 1 (not open epoch 2),
+        // confirming superseded epochs do not count toward shards_to_give_up.
+        {
+            let s1 = Arc::make_mut(&mut view.shards[1]);
+            let ep1 = Arc::make_mut(&mut s1.epochs[0]);
+            ep1.replicas = vec![inc(1, 6), inc(2, 7), inc(4, 9)];
+            let ep2 = Arc::make_mut(&mut s1.epochs[1]);
+            ep2.replicas = vec![inc(1, 6), inc(2, 7), inc(3, 8)];
+        }
+        // Shard 1 has unresolved epoch 1 (last_transition_ms = 15_000 -> age 85_000 >= 60_000 -> blocked/stalled).
+        // Add shard 3 (running handoff: age 10_000 < 60_000) and shard 4 (node 4 is both sequencer and replica).
+        let k3_1 = EpochKey {
+            generation: gen2,
+            shard: ShardId(3),
+            epoch: Epoch::FIRST,
+        };
+        let k3_2 = EpochKey {
+            generation: gen2,
+            shard: ShardId(3),
+            epoch: Epoch::new(2).expect("epoch 2"),
+        };
+        view.shards.push(Arc::new(ShardView {
+            shard: ShardId(3),
+            current: Some(k3_2),
+            epochs: vec![
+                Arc::new(EpochView {
+                    key: k3_1,
+                    sequencer: inc(1, 6),
+                    replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+                    dedup_window_ms: 120_000,
+                    created: Slot(10),
+                    floor: Offset::ZERO,
+                    superseded: Some(Slot(20)),
+                    phase: Phase::Fenced,
+                    last_transition_ms: 90_000,
+                    fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
+                    committed_prefix: off(5),
+                    durable: vec![off(5), off(5), off(5)],
+                    decision: None,
+                    stopped: false,
+                    recovered: None,
+                    locations: Vec::new(),
+                    evidence: Arc::default(),
+                }),
+                Arc::new(EpochView {
+                    key: k3_2,
+                    sequencer: inc(1, 6),
+                    replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+                    dedup_window_ms: 120_000,
+                    created: Slot(20),
+                    floor: Offset::ZERO,
+                    superseded: None,
+                    phase: Phase::Open,
+                    last_transition_ms: 90_000,
+                    fenced: Vec::new(),
+                    committed_prefix: Offset::ZERO,
+                    durable: vec![Offset::ZERO; 3],
+                    decision: None,
+                    stopped: false,
+                    recovered: None,
+                    locations: Vec::new(),
+                    evidence: Arc::default(),
+                }),
+            ],
+            high_water: Epoch::new(2),
+            trim: None,
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        }));
+        let k4_1 = EpochKey {
+            generation: gen2,
+            shard: ShardId(4),
+            epoch: Epoch::FIRST,
+        };
+        view.shards.push(Arc::new(ShardView {
+            shard: ShardId(4),
+            current: Some(k4_1),
+            epochs: vec![Arc::new(EpochView {
+                key: k4_1,
+                sequencer: inc(4, 9),
+                replicas: vec![inc(1, 6), inc(3, 8), inc(4, 9)],
+                dedup_window_ms: 120_000,
+                created: Slot(12),
+                floor: Offset::ZERO,
+                superseded: None,
+                phase: Phase::Open,
+                last_transition_ms: 10_000,
+                fenced: Vec::new(),
+                committed_prefix: off(1),
+                durable: vec![off(1); 3],
+                decision: None,
+                stopped: false,
+                recovered: None,
+                locations: Vec::new(),
+                evidence: Arc::default(),
+            })],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(12)),
+            write_cap: None,
+            id_hold: None,
+        }));
+
+        // Mark pending voter change cancelled to verify VoterChangeInfo::cancelled.
+        {
+            let cluster = Arc::make_mut(&mut view.cluster);
+            cluster.configured = Slot(25);
+            cluster.elected = Slot(20);
+            cluster.change.as_mut().expect("change").cancelled = true;
+        }
+
+        let info = build_cluster_info(&view);
+        assert_eq!(info.configured_slot, 25);
+        assert_eq!(info.elected_slot, 20);
+        assert!(info.voter_change.as_ref().expect("change").cancelled);
+        assert_eq!(
+            info.moves,
+            MovesInfo {
+                waiting: 2,    // shards 0 and 4
+                running: 1,    // shard 3
+                stalled: 1,    // shard 1
+                unresolved: 2, // shards 1 and 3
+                blocked: 1,    // shard 1
+                may_start: 7,  // max_planned_moves (8) - running (1)
+                has_place: true,
+            }
+        );
+
+        let nodes = build_node_list(&view, &NodeListRequest::default(), 1 << 20).expect("nodes");
+        let n2 = nodes.nodes.iter().find(|n| n.node_id == 2).expect("n2");
+        assert_eq!(n2.changed_slot, 12);
+        assert!(n2.full);
+        assert!(!n2.draining);
+        assert_eq!(n2.shards_to_give_up, 0);
+
+        let n4 = nodes.nodes.iter().find(|n| n.node_id == 4).expect("n4");
+        assert_eq!(n4.changed_slot, 14);
+        assert!(!n4.full);
+        assert!(n4.draining);
+        // Node 4 holds open seats on shards 0 and 4 (counted once each).
+        assert_eq!(n4.shards_to_give_up, 2);
+
+        // With has_place() == true, shard 0 waits for a free "slot", shard 2 does not move.
+        let s0_info = build_shard_info(&view, ShardId(0), true).expect("s0");
+        assert!(s0_info.has_to_move);
+        assert_eq!(s0_info.move_waiting_for.as_deref(), Some("slot"));
+        let s2_info = build_shard_info(&view, ShardId(2), true).expect("s2");
+        assert!(!s2_info.has_to_move);
+        assert_eq!(s2_info.move_waiting_for, None);
+
+        // Take node 5 down -> only 2 eligible storage nodes left (< R=3) -> has_place() == false -> waits for "node".
+        {
+            let nodes = Arc::make_mut(&mut view.nodes);
+            nodes.get_mut(&NodeId(5)).expect("n5").up = false;
+        }
+        let info_no_place = build_cluster_info(&view);
+        assert!(!info_no_place.moves.has_place);
+        let s0_no_place = build_shard_info(&view, ShardId(0), true).expect("s0 no place");
+        assert!(s0_no_place.has_to_move);
+        assert_eq!(s0_no_place.move_waiting_for.as_deref(), Some("node"));
+
+        let list = build_shard_list(&view, &ShardListRequest::default(), 1 << 20).expect("list");
+        assert!(list.shards[0].has_to_move);
+        assert_eq!(list.shards[0].move_waiting_for.as_deref(), Some("node"));
+        assert!(!list.shards[2].has_to_move);
+        assert_eq!(list.shards[2].move_waiting_for, None);
     }
 }

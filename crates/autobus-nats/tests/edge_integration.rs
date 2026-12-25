@@ -205,12 +205,12 @@ async fn auth_permissions_and_non_fatal_err_keep_connection_open() {
     );
 
     // 4. Connection is STILL open: subscribe to valid reply inbox and check 403
-    //    envelope with reply + 501 for unsupported $AB.API.CONFIG.SET.
+    //    envelope with reply + 501 for unsupported $AB.API.CLUSTER.UPGRADE_FINALIZE.
     let mut batch = Vec::new();
     batch.extend_from_slice(&encode_sub("_INBOX.mux.*", "2"));
     batch.extend_from_slice(&encode_pub("orders", Some("_INBOX.mux.1"), b"hi"));
     batch.extend_from_slice(&encode_pub(
-        "$AB.API.CONFIG.SET",
+        "$AB.API.CLUSTER.UPGRADE_FINALIZE",
         Some("_INBOX.mux.2"),
         b"{}",
     ));

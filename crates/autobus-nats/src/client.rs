@@ -25,12 +25,15 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
-    ClusterInfoResponse, KeyListRequest, KeyListResponse, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, NodePromoteResponse, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
-    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
-    ShardForceEndPlanResponse, ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest,
-    ShardInfoResponse, ShardListRequest, ShardListResponse, TokenCreateRequest,
-    TokenCreateResponse, TokenListRequest, TokenListResponse,
+    ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse, ConfigSetRequest,
+    ConfigSetResponse, KeyListRequest, KeyListResponse, NodeDemoteRequest, NodeDemoteResponse,
+    NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    NodePromoteResponse, NodeUndrainRequest, NodeUndrainResponse, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardForceEndPlanRequest, ShardForceEndPlanResponse, ShardForceEndRequest,
+    ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
+    TokenListResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -437,6 +440,96 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<NodePromoteResponse>(&payload)
+    }
+
+    /// Removes one voter from the consensus voter set via `$AB.API.NODE.DEMOTE`
+    /// (admin permission).
+    pub async fn demote_node(
+        &self,
+        req: &NodeDemoteRequest,
+    ) -> Result<NodeDemoteResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeDemoteRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.DEMOTE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeDemoteResponse>(&payload)
+    }
+
+    /// Calls off a recorded pending voter change via
+    /// `$AB.API.CLUSTER.CANCEL_VOTERS` (admin permission).
+    pub async fn cancel_voters(
+        &self,
+        req: &ClusterCancelVotersRequest,
+    ) -> Result<ClusterCancelVotersResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ClusterCancelVotersRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.CLUSTER.CANCEL_VOTERS",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ClusterCancelVotersResponse>(&payload)
+    }
+
+    /// Begins draining a node so it gives up its seats via `$AB.API.NODE.DRAIN`
+    /// (admin permission).
+    pub async fn drain_node(
+        &self,
+        req: &NodeDrainRequest,
+    ) -> Result<NodeDrainResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeDrainRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.DRAIN",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeDrainResponse>(&payload)
+    }
+
+    /// Returns a draining node to active seat-taking via `$AB.API.NODE.UNDRAIN`
+    /// (admin permission).
+    pub async fn undrain_node(
+        &self,
+        req: &NodeUndrainRequest,
+    ) -> Result<NodeUndrainResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeUndrainRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.UNDRAIN",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeUndrainResponse>(&payload)
+    }
+
+    /// Updates mutable cluster settings via `$AB.API.CONFIG.SET` (admin
+    /// permission).
+    pub async fn config_set(
+        &self,
+        req: &ConfigSetRequest,
+    ) -> Result<ConfigSetResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ConfigSetRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.CONFIG.SET",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ConfigSetResponse>(&payload)
     }
 
     /// Fetches one page of shard summaries via `$AB.API.SHARD.LIST` (read permission).

@@ -14,7 +14,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::registry::Rejected;
 use serde::{Deserialize, Serialize};
 
-use crate::admin::LossRangeInfo;
+use crate::admin::{ConcernInfo, LossRangeInfo};
 use crate::headers::parse_rfc3339_ceil_ms;
 use crate::proto::EdgeLimits;
 
@@ -96,6 +96,13 @@ pub struct ErrorBody {
     /// Present on `review_changed` errors to report the current derived loss ranges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub losses: Option<Vec<LossRangeInfo>>,
+    /// Present on `changed` errors to report the slot to expect now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_slot: Option<u64>,
+    /// Present on `unsafe` errors to list every safety concern and whether
+    /// `force` passes over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concerns: Option<Vec<ConcernInfo>>,
 }
 
 impl ErrorBody {
@@ -116,6 +123,8 @@ impl ErrorBody {
             required_bytes: None,
             end: None,
             losses: None,
+            current_slot: None,
+            concerns: None,
         }
     }
 }
@@ -123,11 +132,19 @@ impl ErrorBody {
 /// Nested JetStream error envelope (`{"error": {...}}`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErrorEnvelope {
-    /// Error details.
-    pub error: ErrorBody,
+    /// Error details (boxed so `Result<_, ClientError>` stays compact on the
+    /// stack).
+    pub error: Box<ErrorBody>,
 }
 
 impl ErrorEnvelope {
+    /// Wraps an [`ErrorBody`] in an [`ErrorEnvelope`].
+    pub fn from_body(error: ErrorBody) -> Self {
+        Self {
+            error: Box::new(error),
+        }
+    }
+
     /// Builds an envelope from a backend [`PublishError`].
     pub fn from_publish_error(err: PublishError) -> Self {
         let (code, err_code) = match err {
@@ -141,15 +158,13 @@ impl ErrorEnvelope {
             | PublishError::CapacityExhausted => (503, ERR_CODE_TEMPORARY_UNAVAILABLE),
             PublishError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME),
         };
-        Self {
-            error: ErrorBody::new(
-                code,
-                err_code,
-                err.to_string(),
-                err.is_retryable(),
-                err.reason(),
-            ),
-        }
+        Self::from_body(ErrorBody::new(
+            code,
+            err_code,
+            err.to_string(),
+            err.is_retryable(),
+            err.reason(),
+        ))
     }
 
     /// Builds an envelope from a backend [`ReadError`].
@@ -169,7 +184,7 @@ impl ErrorEnvelope {
             err.reason(),
         );
         error.required_bytes = required_bytes;
-        Self { error }
+        Self::from_body(error)
     }
 
     /// Builds an envelope from a backend [`AdminError`].
@@ -180,9 +195,13 @@ impl ErrorEnvelope {
             AdminError::TooLarge => (413, ERR_CODE_TOO_LARGE, false, "too_large"),
             AdminError::UnknownOutcome => (504, ERR_CODE_UNKNOWN_OUTCOME, false, "unknown_outcome"),
         };
-        Self {
-            error: ErrorBody::new(code, err_code, err.to_string(), retryable, reason),
-        }
+        Self::from_body(ErrorBody::new(
+            code,
+            err_code,
+            err.to_string(),
+            retryable,
+            reason,
+        ))
     }
 
     /// Builds an envelope from a registry [`Rejected`] outcome.
@@ -381,7 +400,7 @@ impl ErrorEnvelope {
                 );
                 error.end = Some(now.end.get());
                 error.losses = Some(loss_infos);
-                return Self { error };
+                return Self::from_body(error);
             }
             Rejected::ChangePending => (
                 409,
@@ -390,15 +409,35 @@ impl ErrorEnvelope {
                 "change_pending",
                 "a voter reconfiguration is already pending".to_owned(),
             ),
-            Rejected::VotersChanged { voters } => {
-                let ids: Vec<String> = voters.iter().map(|v| v.0.to_string()).collect();
-                (
+            Rejected::Changed { current } => {
+                let mut error = ErrorBody::new(
                     409,
                     ERR_CODE_CONFLICT,
+                    format!(
+                        "state changed since expected slot (expect slot {} now)",
+                        current.0
+                    ),
                     false,
-                    "voters_changed",
-                    format!("voter set changed (current voters: [{}])", ids.join(",")),
-                )
+                    "changed",
+                );
+                error.current_slot = Some(current.0);
+                return Self::from_body(error);
+            }
+            Rejected::Unsafe { concerns } => {
+                let infos: Vec<ConcernInfo> = concerns.into_iter().map(ConcernInfo::from).collect();
+                let description = if infos.is_empty() {
+                    "command rejected as unsafe".to_owned()
+                } else {
+                    infos
+                        .iter()
+                        .map(|c| c.description.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                let mut error =
+                    ErrorBody::new(409, ERR_CODE_CONFLICT, description, false, "unsafe");
+                error.concerns = Some(infos);
+                return Self::from_body(error);
             }
             Rejected::StaleReport { seq } => (
                 409,
@@ -415,97 +454,99 @@ impl ErrorEnvelope {
                 format!("epoch is trimmed (shard floor {floor})"),
             ),
         };
-        Self {
-            error: ErrorBody::new(code, err_code, description, retryable, reason),
-        }
+        Self::from_body(ErrorBody::new(
+            code,
+            err_code,
+            description,
+            retryable,
+            reason,
+        ))
     }
 
     /// Builds a non-retryable refusal envelope when a `TokenCreate` command
     /// applied at or after its own `expires_ms`.
     pub fn token_expired() -> Self {
-        Self {
-            error: ErrorBody::new(
-                409,
-                ERR_CODE_CONFLICT,
-                "token expiry had already passed when the command applied",
-                false,
-                "token_expired",
-            ),
-        }
+        Self::from_body(ErrorBody::new(
+            409,
+            ERR_CODE_CONFLICT,
+            "token expiry had already passed when the command applied",
+            false,
+            "token_expired",
+        ))
     }
 
     /// Builds a 403 permission-denied envelope for a refused publish carrying a
     /// reply subject.
     pub fn permission_denied(description: impl Into<String>) -> Self {
-        Self {
-            error: ErrorBody::new(
-                403,
-                ERR_CODE_PERMISSION_DENIED,
-                description,
-                false,
-                "permission_denied",
-            ),
-        }
+        Self::from_body(ErrorBody::new(
+            403,
+            ERR_CODE_PERMISSION_DENIED,
+            description,
+            false,
+            "permission_denied",
+        ))
     }
 
     /// Builds a 503 temporary unavailability envelope when ingress is not ready.
     pub fn ingress_not_ready() -> Self {
-        Self {
-            error: ErrorBody::new(
-                503,
-                ERR_CODE_TEMPORARY_UNAVAILABLE,
-                "ingress is not ready",
-                true,
-                "ingress_not_ready",
-            ),
-        }
+        Self::from_body(ErrorBody::new(
+            503,
+            ERR_CODE_TEMPORARY_UNAVAILABLE,
+            "ingress is not ready",
+            true,
+            "ingress_not_ready",
+        ))
     }
 
     /// Builds a 501 envelope for unimplemented `$AB.API.*` subjects.
     pub fn unsupported(description: impl Into<String>) -> Self {
-        Self {
-            error: ErrorBody::new(501, ERR_CODE_UNSUPPORTED, description, false, "unsupported"),
-        }
+        Self::from_body(ErrorBody::new(
+            501,
+            ERR_CODE_UNSUPPORTED,
+            description,
+            false,
+            "unsupported",
+        ))
     }
 
     /// Builds a 400 invalid-request envelope.
     pub fn invalid_request(description: impl Into<String>) -> Self {
-        Self {
-            error: ErrorBody::new(
-                400,
-                ERR_CODE_INVALID_REQUEST,
-                description,
-                false,
-                "invalid_request",
-            ),
-        }
+        Self::from_body(ErrorBody::new(
+            400,
+            ERR_CODE_INVALID_REQUEST,
+            description,
+            false,
+            "invalid_request",
+        ))
     }
 
     /// Builds a 404 not-found envelope.
     pub fn not_found(description: impl Into<String>) -> Self {
-        Self {
-            error: ErrorBody::new(
-                404,
-                ERR_CODE_INVALID_REQUEST,
-                description,
-                false,
-                "not_found",
-            ),
-        }
+        Self::from_body(ErrorBody::new(
+            404,
+            ERR_CODE_INVALID_REQUEST,
+            description,
+            false,
+            "not_found",
+        ))
     }
 
     /// Builds a 413 payload-too-large envelope reporting the required limit.
     pub fn too_large(description: impl Into<String>, required_bytes: u64) -> Self {
         let mut error = ErrorBody::new(413, ERR_CODE_TOO_LARGE, description, false, "too_large");
         error.required_bytes = Some(required_bytes);
-        Self { error }
+        Self::from_body(error)
     }
 
     /// Builds a 500 internal-error envelope.
     pub fn internal(description: impl Into<String>) -> Self {
-        Self {
-            error: ErrorBody::new(500, ERR_CODE_INTERNAL, description, false, "internal_error"),
-        }
+        Self::from_body(ErrorBody::new(
+            500,
+            ERR_CODE_INTERNAL,
+            description,
+            false,
+            "internal_error",
+        ))
     }
 
     /// Serializes this envelope to JSON bytes.
@@ -863,5 +904,83 @@ mod tests {
         assert!(trimmed.error.description.contains("trimmed"));
         assert!(trimmed.error.description.contains(&floor.to_string()));
         assert!(!trimmed.error.description.contains("unknown"));
+    }
+
+    #[test]
+    fn from_rejected_maps_changed_and_every_unsafe_concern() {
+        use autobus_core::id::Slot;
+        use autobus_core::registry::Concern;
+
+        let changed = ErrorEnvelope::from_rejected(Rejected::Changed { current: Slot(77) });
+        assert_eq!(changed.error.code, 409);
+        assert_eq!(changed.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!changed.error.retryable);
+        assert_eq!(changed.error.reason, "changed");
+        assert_eq!(changed.error.current_slot, Some(77));
+        assert!(changed.error.concerns.is_none());
+        assert!(changed.error.description.contains("77"));
+        let changed_json = serde_json::to_string(&changed).expect("changed json");
+        assert!(changed_json.contains(r#""current_slot":77"#));
+        let changed_rt: ErrorEnvelope = serde_json::from_str(&changed_json).expect("round-trip");
+        assert_eq!(changed_rt, changed);
+
+        let all_concerns = vec![
+            Concern::TooFewStores { left: 2, need: 3 },
+            Concern::NoSequencer,
+            Concern::NoMajority { left: 1, need: 2 },
+            Concern::Replication { now: 3 },
+            Concern::ShorterRetention { now_ms: 86_400_000 },
+        ];
+        let unsafe_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: all_concerns,
+        });
+        assert_eq!(unsafe_env.error.code, 409);
+        assert_eq!(unsafe_env.error.err_code, ERR_CODE_CONFLICT);
+        assert!(!unsafe_env.error.retryable);
+        assert_eq!(unsafe_env.error.reason, "unsafe");
+        assert!(unsafe_env.error.current_slot.is_none());
+
+        let concerns = unsafe_env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns.len(), 5);
+
+        assert_eq!(concerns[0].kind, "too_few_stores");
+        assert!(concerns[0].forceable);
+        assert_eq!(concerns[0].left, Some(2));
+        assert_eq!(concerns[0].need, Some(3));
+        assert!(concerns[0].description.contains('2') && concerns[0].description.contains('3'));
+        assert!(concerns[0].description.contains("force"));
+
+        assert_eq!(concerns[1].kind, "no_sequencer");
+        assert!(concerns[1].forceable);
+        assert!(concerns[1].left.is_none() && concerns[1].need.is_none());
+        assert!(concerns[1].description.contains("sequencer"));
+        assert!(concerns[1].description.contains("force"));
+
+        assert_eq!(concerns[2].kind, "no_majority");
+        assert!(!concerns[2].forceable);
+        assert_eq!(concerns[2].left, Some(1));
+        assert_eq!(concerns[2].need, Some(2));
+        assert!(concerns[2].description.contains('1') && concerns[2].description.contains('2'));
+        assert!(concerns[2].description.contains("cannot be overridden"));
+
+        assert_eq!(concerns[3].kind, "replication");
+        assert!(concerns[3].forceable);
+        assert_eq!(concerns[3].now, Some(3));
+        assert!(concerns[3].description.contains('3'));
+        assert!(concerns[3].description.contains("force"));
+
+        assert_eq!(concerns[4].kind, "shorter_retention");
+        assert!(concerns[4].forceable);
+        assert_eq!(concerns[4].now_ms, Some(86_400_000));
+        assert!(concerns[4].description.contains("86400000"));
+        assert!(concerns[4].description.contains("force"));
+
+        for c in concerns {
+            assert!(unsafe_env.error.description.contains(&c.description));
+        }
+
+        let unsafe_json = serde_json::to_string(&unsafe_env).expect("unsafe json");
+        let unsafe_rt: ErrorEnvelope = serde_json::from_str(&unsafe_json).expect("round-trip");
+        assert_eq!(unsafe_rt, unsafe_env);
     }
 }
