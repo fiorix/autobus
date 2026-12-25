@@ -17,7 +17,7 @@ use super::leaving::{cancel, demote};
 use super::moves::{drain, limits, set_config};
 use super::network::Sent;
 use super::*;
-use crate::apply::apply;
+use crate::apply::{Changes, apply};
 use crate::engine::{Engine, Seat};
 use crate::machine::ApplyError;
 use crate::testing::disk::{Memory, aftermaths};
@@ -303,7 +303,11 @@ fn a_rehearsal_is_about_the_voters_of_the_slot_that_it_tries() {
             };
             let (_, outcome) = rig.registry.rehearse(&proposal).expect("a cluster");
             let entry = rig.registry.clone().apply(slot, &proposal).expect("next");
-            assert_eq!([outcome.clone()], *entry.outcomes, "{slot}: {command:?}");
+            assert_eq!(
+                std::slice::from_ref(&outcome),
+                &*entry.outcomes,
+                "{slot}: {command:?}"
+            );
             if outcome.is_ok() {
                 accepted.push(slot);
             }
@@ -369,6 +373,9 @@ fn a_command_that_changes_no_shard_copies_none() {
     other.shards[0].trim_ms = 7;
     assert_eq!(state.shards[0].trim_ms, 0);
     assert_ne!(other.shards, state.shards);
+    let place = other.shards.as_ptr();
+    other.shards[0].trim_ms = 8;
+    assert_eq!(other.shards.as_ptr(), place, "nobody else has these");
 }
 
 /// Lets the voters advance the time as they do anyway, until the change is
