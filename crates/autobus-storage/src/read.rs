@@ -1,6 +1,5 @@
 //! A bounded scan of one contiguous interval, shared by hot and cold reads.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
@@ -9,6 +8,7 @@ use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
 use crate::block;
+use crate::blocks::Part;
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
 
@@ -22,7 +22,7 @@ pub(crate) struct Scan {
     pub key: EpochKey,
     pub range: OffsetRange,
     /// Which block has which part of the range, in order.
-    pub blocks: Vec<(Arc<Block>, OffsetRange)>,
+    pub blocks: Vec<Part>,
     pub hot: Hot,
     pub purpose: Purpose,
 }
@@ -292,48 +292,6 @@ pub(crate) fn empty(op: &ReadOp) -> ReadPage {
         },
         scanned_through: op.after,
     }
-}
-
-// Apply newer verified copies over the corresponding offsets of older
-// blocks. An intact suffix of the original can still follow the copy.
-pub(crate) fn plan(key: EpochKey, blocks: Vec<Arc<Block>>) -> Vec<(Arc<Block>, OffsetRange)> {
-    if blocks.iter().all(|b| b.stamp.is_none()) {
-        return blocks
-            .into_iter()
-            .map(|b| {
-                let range = b.ranges[&key];
-                (b, range)
-            })
-            .collect();
-    }
-    let mut by_start: BTreeMap<Offset, (Arc<Block>, OffsetRange)> = BTreeMap::new();
-    for block in blocks {
-        let spans = if block.stamp.is_some() {
-            block.copies.as_slice()
-        } else {
-            std::slice::from_ref(&block.ranges[&key])
-        };
-        for &range in spans {
-            while let Some((&start, (_, old))) = by_start.range(..=range.last()).next_back() {
-                if old.last() < range.first() {
-                    break;
-                }
-                let (prior, old) = by_start.remove(&start).expect("selected span");
-                if old.first() < range.first() {
-                    let last = Offset::new(range.first().get() - 1).expect("positive offset");
-                    let left = OffsetRange::new(old.first(), last).expect("nonempty left");
-                    by_start.insert(left.first(), (prior.clone(), left));
-                }
-                if old.last() > range.last() {
-                    let first = range.last().next().expect("higher offset exists");
-                    let right = OffsetRange::new(first, old.last()).expect("nonempty right");
-                    by_start.insert(first, (prior, right));
-                }
-            }
-            by_start.insert(range.first(), (block.clone(), range));
-        }
-    }
-    by_start.into_values().collect()
 }
 
 impl Scan {

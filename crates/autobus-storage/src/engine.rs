@@ -13,9 +13,10 @@ use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 
+use crate::blocks::{Blocks, Placed};
 use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
-use crate::partition::{self, Batch, Block, Flush};
+use crate::partition::{self, Batch, Flush};
 use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Purpose, Scan};
 use crate::trim::{Held, above, part_above};
@@ -188,7 +189,7 @@ pub struct Store {
     spare: Option<Batch>,
     ring: VecDeque<Batch>,
     hot_bytes: usize,
-    blocks: Vec<Arc<Block>>,
+    blocks: Blocks,
     pins: Pins,
     swap: bool,
     now: MonoTime,
@@ -371,11 +372,13 @@ impl Store {
                 Trimmed::Whole => Offset::MAX,
             };
             // Nobody asks any more what is here of one that is trimmed whole.
-            if self.pins.rise(key, floor)
-                && floor != Offset::MAX
-                && let Some(e) = self.epochs.get_mut(&key)
-            {
-                e.raise(floor);
+            if self.pins.rise(key, floor) {
+                self.blocks.trim(key, floor);
+                if floor != Offset::MAX
+                    && let Some(e) = self.epochs.get_mut(&key)
+                {
+                    e.raise(floor);
+                }
             }
         }
         Ok(())
@@ -608,17 +611,6 @@ impl Store {
         Ok(Started::Pending(ticket))
     }
 
-    // Which block counts for which part of a stretch, in order.
-    fn parts(&self, key: EpochKey, range: OffsetRange) -> Vec<(Arc<Block>, OffsetRange)> {
-        let touches = |of: &OffsetRange| intersect(*of, range).is_some();
-        let blocks = self.blocks.iter();
-        let blocks = blocks.filter(|block| block.ranges.get(&key).is_some_and(touches));
-        read::plan(key, blocks.cloned().collect())
-            .into_iter()
-            .filter_map(|(block, part)| Some((block, intersect(part, range)?)))
-            .collect()
-    }
-
     fn scan(&self, key: EpochKey, range: OffsetRange, purpose: Purpose) -> Scan {
         let disk_only = matches!(
             purpose,
@@ -646,8 +638,9 @@ impl Store {
             read::Hot::capture(&purpose, range, records)
         };
         let first_hot = hot.first.map_or(u64::MAX, Offset::get);
-        let mut blocks = self.parts(key, range);
-        blocks.retain(|(_, part)| part.last().get() < first_hot);
+        let blocks = self.blocks.parts(key, range);
+        let blocks = blocks.take_while(|(_, part)| part.last().get() < first_hot);
+        let blocks = blocks.collect();
         Scan {
             key,
             range,
@@ -767,20 +760,10 @@ impl Store {
     // Takes back what was said on the strength of blocks that turn out to be
     // broken, in every epoch that has something in them. What a copy has
     // taken over since is not touched. Returns what is gone.
-    //
-    // This is where that is worked out, and not for each scan: it takes a
-    // look at all blocks for each epoch with copies.
     fn withdraw(&mut self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
         let mut lost = Vec::new();
         for of in broken {
-            for (&key, &span) in &of.block.ranges {
-                let held = if self.copies.contains_key(&key) {
-                    let parts = self.parts(key, span).into_iter();
-                    let own = parts.filter(|(block, _)| Arc::ptr_eq(block, &of.block));
-                    own.map(|(_, part)| part).collect()
-                } else {
-                    vec![span]
-                };
+            for (key, held) in self.blocks.held_by(&of.block) {
                 let bad = above(self.floor(key), &of.lost(key, &held));
                 lost.extend(bad.into_iter().map(|bad| (key, bad)));
             }
@@ -955,8 +938,6 @@ impl Store {
     }
 
     fn given_up(&mut self, parts: Vec<u64>, retired: Vec<EpochKey>) {
-        self.blocks
-            .retain(|block| !parts.contains(&block.addr.part));
         self.pins.drop_files(&parts);
         for key in retired {
             self.epochs.remove(&key);
@@ -1193,7 +1174,18 @@ impl Store {
         self.events.push_back(StoreEvent::Halted);
     }
 
-    fn on_write(&mut self, result: io::Result<Vec<Arc<Block>>>) {
+    fn place(&mut self, blocks: Vec<Placed>) {
+        for (block, held) in blocks {
+            for (key, range) in held {
+                // The floor can have risen since they were on their way.
+                if self.floor(key) < range.last() {
+                    self.blocks.add(key, range, &block);
+                }
+            }
+        }
+    }
+
+    fn on_write(&mut self, result: io::Result<Vec<Placed>>) {
         let op = self.active.take().expect("writer was active");
         let err = result.as_ref().err().map(|e| {
             eprintln!("storage write failed: {e}");
@@ -1237,7 +1229,7 @@ impl Store {
                 if let Ok(blocks) = result {
                     if self.cfg.tail_bytes != 0 {
                         let mut records = batch.records.drain(..);
-                        for block in &blocks {
+                        for (block, _) in &blocks {
                             let records: Vec<_> = records.by_ref().take(block.count).collect();
                             let bytes = records.iter().map(|(_, r)| block::charge(r)).sum();
                             self.hot_bytes += bytes;
@@ -1248,7 +1240,7 @@ impl Store {
                             }
                         }
                     }
-                    self.blocks.extend(blocks);
+                    self.place(blocks);
                 } else {
                     self.buffer.records.retain(|(k, _)| !self.epochs[k].dirty);
                     self.buffer.bytes = self
@@ -1282,10 +1274,11 @@ impl Store {
                     self.complete(ticket, Err(error));
                 } else {
                     let blocks = result.expect("successful install");
-                    let made: Vec<_> = blocks.iter().flat_map(|b| b.copies.clone()).collect();
+                    let made = blocks.iter().flat_map(|(_, held)| held);
+                    let made: Vec<_> = made.map(|(_, range)| *range).collect();
                     if !blocks.is_empty() {
                         self.copies.insert(receipt.key, receipt.decided_at);
-                        self.blocks.extend(blocks);
+                        self.place(blocks);
                     }
                     // What it wrote itself is good, whatever was there.
                     let lost = without(&union(found), &union(made));
@@ -1356,7 +1349,7 @@ impl Store {
         if self.installing.is_some() || matches!(self.active, Some(Active::Install(..))) {
             return Err(StoreError::Busy);
         }
-        let existing = self.parts(key, request.range);
+        let existing: Vec<_> = self.blocks.parts(key, request.range).collect();
         self.pins
             .hold(ticket, key, existing.iter().map(|(b, _)| b.addr.part));
         let receipt = RepairReceipt {

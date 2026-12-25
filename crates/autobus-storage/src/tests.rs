@@ -2603,6 +2603,7 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
     assert_eq!(s.poll(), None);
 }
 
+mod blocks;
 mod crashes;
 mod damage;
 mod floors;

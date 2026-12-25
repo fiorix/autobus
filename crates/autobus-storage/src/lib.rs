@@ -43,6 +43,7 @@
 #![warn(missing_docs)]
 
 mod block;
+mod blocks;
 mod engine;
 mod index;
 mod io;

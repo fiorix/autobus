@@ -186,7 +186,7 @@ pub(crate) struct Index {
     bytes: u64,
     window: usize,
     since: MonoTime,
-    open: Vec<Arc<Block>>,
+    open: Vec<(Arc<Block>, Ranges)>,
     directory: Names,
     segments: Vec<Pointer>,
     ranges: Ranges,
@@ -233,7 +233,8 @@ impl Index {
         }
         let at = self.open.len() as u32;
         self.window += len;
-        for (key, span) in &block.ranges {
+        let ranges: Ranges = header.ranges.iter().map(|(k, (of, _))| (*k, *of)).collect();
+        for (key, span) in &ranges {
             self.ranges
                 .entry(*key)
                 .and_modify(|s| *s = extend(*s, *span))
@@ -268,7 +269,7 @@ impl Index {
             }
         }
         let _ = block.footer.set(self.footer.clone());
-        self.open.push(block);
+        self.open.push((block, ranges));
         if self.window == cfg.segment_bytes {
             self.cut(d).await?;
         }
@@ -331,7 +332,7 @@ impl Index {
         let Some(first) = self.open.first() else {
             return Ok(());
         };
-        let part = first.addr.part;
+        let part = first.0.addr.part;
         let mut directory = std::mem::take(&mut self.directory);
         for runs in directory.values_mut() {
             for run in runs.values_mut() {
@@ -357,8 +358,8 @@ impl Index {
         let segment = Segment {
             blocks: self
                 .open
-                .iter()
-                .map(|b| (b.addr, b.ranges.clone()))
+                .iter_mut()
+                .map(|(block, ranges)| (block.addr, std::mem::take(ranges)))
                 .collect(),
             filter: bloom(hashes, directory.len()),
             directory,
@@ -366,7 +367,7 @@ impl Index {
         let bytes = frame(SEG, &segment.to_bytes(), d.alignment());
         let pointer = self.write(d, part, &bytes).await?;
         self.segments.push(pointer);
-        for block in self.open.drain(..) {
+        for (block, _) in self.open.drain(..) {
             let _ = block.index.set(pointer);
         }
         self.window = 0;
