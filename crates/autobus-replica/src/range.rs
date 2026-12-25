@@ -11,7 +11,7 @@ use autobus_core::id::{Incarnation, Member, NodeId, Offset, Roles};
 use autobus_core::peer::{LinkClass, MAX_RECORD_BYTES, Origin};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
+    Decision, EpochView, Location, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
 };
 use autobus_core::store::{LocalStore, ReadOp, Select, Startup, StoreError, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -222,9 +222,10 @@ impl Replica {
             Select::Ids => Step::Page { ids: true },
         };
         let work = Work::new(origin, fetch.call, now, step);
-        if let Err(error) = self.check_range(store.startup(), &work) {
-            return work.answer(Err(error), out);
-        }
+        let through = match self.check_range(store.startup(), &work) {
+            Ok((_, through)) => through,
+            Err(error) => return work.answer(Err(error), out),
+        };
         let valid = match &fetch.select {
             Select::Ids | Select::Copy => fetch.start_ms.is_none(),
             Select::Queue(queue) => {
@@ -237,16 +238,24 @@ impl Replica {
         if self.range_count + self.pulls.len() >= MAX_RANGES {
             return work.answer(Err(RangeError::Busy), out);
         }
-        let op = StoreOp::Read(page_request(fetch, work.deadline));
-        self.start(store, now, op, Pending::Range(work), out);
+        let mut op = page_request(fetch, work.deadline);
+        op.through = op.through.min(through);
+        self.start(store, now, StoreOp::Read(op), Pending::Range(work), out);
     }
 
-    fn check_range(&self, startup: &Startup, work: &Work) -> Result<&EpochView, RangeError> {
+    // Returns how far the stretch can be served, which is less than all of
+    // it only for a page.
+    fn check_range(
+        &self,
+        startup: &Startup,
+        work: &Work,
+    ) -> Result<(&EpochView, Offset), RangeError> {
         let (shard, epoch) = self.check_call(work)?;
-        if let Step::Page { ids } = work.step {
-            self.check_page(startup, shard, epoch, &work.call, ids)?;
-        }
-        Ok(epoch)
+        let through = match work.step {
+            Step::Page { ids } => self.check_page(startup, shard, epoch, &work.call, ids)?,
+            _ => work.call.range.last(),
+        };
+        Ok((epoch, through))
     }
 
     // Copy requests can change sources on a timer. All their admission
@@ -301,35 +310,31 @@ impl Replica {
             if call.required_slot < d.decided_at {
                 return Err(RangeError::Invalid);
             }
-            // Only recovered reads and repair can cross a bounded loss
-            // by asking for the next intact stretch. Before recovery a
-            // client read stops at the first loss in the epoch.
-            if epoch.phase == Phase::Recovered || !matches!(work.step, Step::Page { .. }) {
-                for loss in &d.losses {
-                    if let Some(part) = OffsetRange::new(
-                        call.range.first().max(loss.first()),
-                        call.range.last().min(loss.last().unwrap_or(Offset::MAX)),
-                    ) {
-                        return Err(RangeError::Unavailable(part));
-                    }
-                }
-                check_limit(call.range, d.end)?;
+            if !matches!(work.step, Step::Page { .. })
+                && let Some(gap) = undecided(d, call.range)
+            {
+                return Err(RangeError::Unavailable(gap));
             }
         }
         if !matches!(work.step, Step::Page { .. }) {
             if decision.is_none() {
                 return Err(RangeError::Invalid);
             }
-            let spare = epoch.replica(self.boot.node).is_none();
-            if spare
-                && !self.view.nodes.get(&self.boot.node).is_some_and(|node| {
-                    node.roles.contains(Roles::STORAGE)
-                        && (work.source.is_none() || (node.up && node.state == NodeState::Active))
-                })
-            {
-                return Err(RangeError::Unavailable(call.range));
-            }
             if let Some(source) = work.source {
+                // Only a node that stores is given a copy it was not
+                // assigned. What a node has it is asked for and copied from
+                // whatever its role is now: the role can have been taken
+                // since, and the copy can be the last one.
+                let spare = epoch.replica(self.boot.node).is_none();
+                if spare
+                    && !self.view.nodes.get(&self.boot.node).is_some_and(|node| {
+                        node.roles.contains(Roles::STORAGE)
+                            && node.up
+                            && node.state == NodeState::Active
+                    })
+                {
+                    return Err(RangeError::Unavailable(call.range));
+                }
                 if source.node == self.boot.node {
                     return Err(RangeError::Invalid);
                 }
@@ -337,8 +342,6 @@ impl Replica {
                     || !self.view.nodes.get(&source.node).is_some_and(|node| {
                         node.boot == Some(source.boot_slot)
                             && !matches!(node.state, NodeState::Blocked | NodeState::Removed)
-                            && (node.roles.contains(Roles::STORAGE)
-                                || epoch.replica(source.node).is_some())
                     })
                 {
                     return Err(RangeError::Stale);
@@ -382,7 +385,7 @@ impl Replica {
         epoch: &EpochView,
         call: &RangeCall,
         ids: bool,
-    ) -> Result<(), RangeError> {
+    ) -> Result<Offset, RangeError> {
         let unavailable = RangeError::Unavailable(call.range);
         for earlier in shard.epochs.iter().take_while(|e| e.key != call.key) {
             if earlier.phase != Phase::Recovered {
@@ -400,10 +403,15 @@ impl Replica {
             if epoch.recovered.is_none_or(|slot| slot > call.required_slot) {
                 return Err(RangeError::Stale);
             }
-            if let Some(gap) = missing(&epoch.locations, self.boot.node, call.range) {
-                return Err(RangeError::Unavailable(gap));
-            }
-            return Ok(());
+            // Only recovered reads and repair can cross a bounded loss
+            // by asking for the next intact stretch. Before recovery a
+            // client read stops at the first loss in the epoch.
+            let lost = epoch
+                .decision
+                .as_ref()
+                .and_then(|d| undecided(d, call.range));
+            let away = missing(&epoch.locations, self.boot.node, call.range);
+            return before(call.range, lost.into_iter().chain(away).min());
         }
         if ids || epoch.replica(self.boot.node).is_none() || self.faults.contains(&call.key) {
             return Err(unavailable);
@@ -432,7 +440,7 @@ impl Replica {
         {
             limit = limit.min(saved.saved_commit).min(saved.durable);
         }
-        check_limit(call.range, limit)
+        before(call.range, beyond(call.range, limit))
     }
 
     pub(super) fn finish_range(
@@ -443,8 +451,8 @@ impl Replica {
         result: Result<StoreReply, StoreError>,
         out: &mut Vec<Output>,
     ) {
-        let epoch = match self.check_range(store.startup(), &work) {
-            Ok(epoch) => epoch,
+        let (epoch, through) = match self.check_range(store.startup(), &work) {
+            Ok(checked) => checked,
             Err(error) => return self.end_range(store, now, work, Err(error), out),
         };
         let call = work.call;
@@ -493,7 +501,14 @@ impl Replica {
                 (work.verify(), Step::Verify)
             }
             (Step::Page { .. } | Step::Copy, Ok(StoreReply::Page(page))) => {
-                return self.end_range(store, now, work, Ok(RangeDone::Page(page)), out);
+                // Less may be given out than when the read began.
+                let result = match beyond(call.range, through) {
+                    Some(gap) if page.scanned_through > through => {
+                        Err(RangeError::Unavailable(gap))
+                    }
+                    _ => Ok(RangeDone::Page(page)),
+                };
+                return self.end_range(store, now, work, result, out);
             }
             (_, Err(error)) => {
                 let error = range_error(error, &work, now);
@@ -511,16 +526,29 @@ impl Replica {
     }
 }
 
-fn check_limit(range: OffsetRange, through: Offset) -> Result<(), RangeError> {
-    if range.last() > through {
-        let first = range
-            .first()
-            .max(through.next().expect("range extends beyond the limit"));
-        return Err(RangeError::Unavailable(
-            OffsetRange::new(first, range.last()).expect("nonempty suffix"),
-        ));
+// The part of `range` that lies past `limit`.
+fn beyond(range: OffsetRange, limit: Offset) -> Option<OffsetRange> {
+    OffsetRange::new(range.first().max(limit.next()?), range.last())
+}
+
+// The first part of `range` that the decided epoch does not have.
+fn undecided(decision: &Decision, range: OffsetRange) -> Option<OffsetRange> {
+    let losses = decision.losses.iter().filter_map(|loss| {
+        let last = loss.last().unwrap_or(Offset::MAX);
+        OffsetRange::new(range.first().max(loss.first()), range.last().min(last))
+    });
+    losses.chain(beyond(range, decision.end)).min()
+}
+
+// A page ends in front of the first gap. Where the gap is first, there is
+// none.
+fn before(range: OffsetRange, gap: Option<OffsetRange>) -> Result<Offset, RangeError> {
+    match gap {
+        None => Ok(range.last()),
+        Some(gap) => Offset::new(gap.first().get() - 1)
+            .filter(|last| *last >= range.first())
+            .ok_or(RangeError::Unavailable(gap)),
     }
-    Ok(())
 }
 
 fn missing(locations: &[Location], node: NodeId, range: OffsetRange) -> Option<OffsetRange> {

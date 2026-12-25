@@ -26,7 +26,23 @@ pub(crate) struct Scan {
     pub purpose: Purpose,
 }
 
-pub(crate) type Result = std::result::Result<Option<ReadPage>, StoreError>;
+type Result<T> = std::result::Result<T, StoreError>;
+
+/// What a scan came to. A page ends in front of what is missing, so a
+/// scan can succeed and still have seen damage.
+pub(crate) struct Outcome {
+    pub result: Result<Option<ReadPage>>,
+    pub damaged: Vec<OffsetRange>,
+}
+
+impl From<StoreError> for Outcome {
+    fn from(error: StoreError) -> Self {
+        Self {
+            result: Err(error),
+            damaged: Vec::new(),
+        }
+    }
+}
 
 enum Item {
     Record(Record),
@@ -122,19 +138,10 @@ struct Collector {
     next: u64,
     used: u64,
     page: Option<ReadPage>,
-}
-
-// A scan proves coverage through the previous offset. Keep that
-// information even when it cannot return the requested page.
-fn missing(range: OffsetRange, first: u64, next: Option<Offset>) -> StoreError {
-    let last = next
-        .map_or(range.last().get(), |o| o.get().saturating_sub(1))
-        .min(range.last().get());
-    let gap = Offset::new(first)
-        .zip(Offset::new(last))
-        .and_then(|(a, b)| OffsetRange::new(a, b))
-        .unwrap_or(range);
-    StoreError::Unavailable(gap)
+    // The offsets in a row that are not here, once the first of them was
+    // met, and which of them are damaged.
+    lacking: Option<OffsetRange>,
+    damaged: Vec<OffsetRange>,
 }
 
 impl Collector {
@@ -147,10 +154,53 @@ impl Collector {
             next: scan.range.first().get(),
             used: 0,
             page,
+            lacking: None,
+            damaged: Vec::new(),
         }
     }
 
-    fn selected(&mut self, op: &ReadOp, item: Item) -> std::result::Result<bool, StoreError> {
+    // A block that cannot be read is named whole, also where it reaches
+    // out of the stretch that was asked for.
+    fn lack(&mut self, range: OffsetRange) {
+        let first = self.lacking.map_or(range.first(), |run| run.first());
+        self.lacking = OffsetRange::new(first, range.last());
+        self.next = range.last().get().saturating_add(1);
+    }
+
+    fn lack_through(&mut self, last: u64) {
+        let gap = Offset::new(self.next).zip(Offset::new(last));
+        if let Some(gap) = gap.and_then(|(first, last)| OffsetRange::new(first, last)) {
+            self.lack(gap);
+        }
+    }
+
+    fn damage(&mut self, range: OffsetRange) {
+        match self.damaged.last_mut() {
+            Some(last) if last.last().next() == Some(range.first()) => {
+                *last = OffsetRange::new(last.first(), range.last()).expect("in order");
+            }
+            _ => self.damaged.push(range),
+        }
+        self.lack(range);
+    }
+
+    fn end(self, first: Offset, result: Result<()>) -> Outcome {
+        let result = result.and_then(|()| match (self.lacking, self.page) {
+            (Some(run), page) if page.as_ref().is_none_or(|p| p.scanned_through < first) => {
+                Err(match self.damaged[..] {
+                    [] => StoreError::Unavailable(run),
+                    _ => StoreError::Corrupt(run),
+                })
+            }
+            (_, page) => Ok(page),
+        });
+        Outcome {
+            result,
+            damaged: self.damaged,
+        }
+    }
+
+    fn selected(&mut self, op: &ReadOp, item: Item) -> Result<bool> {
         let page = self.page.as_mut().expect("page collector");
         let off = item.offset();
         let required = item.size();
@@ -177,14 +227,9 @@ impl Collector {
         Ok(count == op.max_items as usize)
     }
 
-    fn push(&mut self, scan: &Scan, record: &Record) -> std::result::Result<bool, StoreError> {
+    // Takes the next record. Returns whether the scan is done.
+    fn push(&mut self, scan: &Scan, record: &Record) -> Result<bool> {
         let off = record.position().offset();
-        if off.get() < self.next {
-            return Ok(false);
-        }
-        if off.get() != self.next {
-            return Err(missing(scan.range, self.next, Some(off)));
-        }
         match &scan.purpose {
             Purpose::Compare(expected) => {
                 let index = (off.get() - scan.range.first().get()) as usize;
@@ -268,11 +313,26 @@ pub(crate) fn plan(key: EpochKey, blocks: Vec<Arc<Block>>) -> Vec<(Arc<Block>, O
 }
 
 impl Scan {
-    pub async fn run_on(self, d: &Device, slot: &mut ReadSlot) -> Result {
+    /// A page ends in front of the first offset that is not here. Where
+    /// nothing is in front of it, and for everything else, the answer names
+    /// the offsets in a row that are missing or damaged from there on.
+    ///
+    /// Only a verification reads on for the end of them: it is what they
+    /// are cut out by, and each part that it did not name would cost it one
+    /// more call. It never reads more for that than it does of a stretch
+    /// that is intact, and stops at the first record that is good. The
+    /// others name what the block or the gap has that stopped them.
+    pub async fn run_on(self, d: &Device, slot: &mut ReadSlot) -> Outcome {
         let mut out = Collector::new(&self);
+        let first = self.range.first();
+        let result = self.walk(d, slot, &mut out).await;
+        out.end(first, result)
+    }
+
+    async fn walk(self, d: &Device, slot: &mut ReadSlot, out: &mut Collector) -> Result<()> {
         let mut loaded = None;
         let mut partition = None;
-        let copy = matches!(&self.purpose, Purpose::Page(op) if op.select == Select::Copy);
+        let reads_on = matches!(self.purpose, Purpose::Verify);
         for (entry, range) in &self.blocks {
             if range.last() < self.range.first() || range.first() > self.range.last() {
                 continue;
@@ -281,10 +341,10 @@ impl Scan {
             // damaged. The caller goes up to the first offset that is
             // missing here and asks another store for the rest.
             if range.first().get() > out.next {
-                if copy && out.used > 0 {
-                    return Ok(out.page);
+                out.lack_through(range.first().get() - 1);
+                if !reads_on {
+                    return Ok(());
                 }
-                return Err(missing(self.range, out.next, Some(range.first())));
             }
             let addr = entry.addr;
             if let Purpose::Page(ReadOp {
@@ -323,7 +383,7 @@ impl Scan {
                     let through = range.last().min(self.range.last());
                     out.page.as_mut().expect("page collector").scanned_through = through;
                     if through == self.range.last() {
-                        return Ok(out.page);
+                        return Ok(());
                     }
                     out.next = through.get() + 1;
                     continue;
@@ -331,44 +391,71 @@ impl Scan {
             }
             let path = data_path(addr.part);
             step().await;
-            let bytes = slot
-                .read(d, &path, addr.offset, addr.len as usize)
-                .map_err(|e| {
+            // A sector that does not read is damage like any other. Were it
+            // only a failed read, whoever checks the copy would try again
+            // until the next start, and never make another.
+            let decoded = match slot.probe(d, &path, addr.offset, addr.len as usize) {
+                Ok(bytes) => bytes.map(|bytes| block::decode(bytes, addr)),
+                Err(e) => {
                     eprintln!("{e}");
-                    StoreError::Io
-                })?;
-            let decoded = block::decode(bytes, addr).map_err(|e| {
-                eprintln!("decode {path} at {}: {e}", addr.offset);
-                StoreError::Corrupt(*range)
-            })?;
-            if decoded.stamp != entry.stamp {
-                return Err(StoreError::Corrupt(*range));
-            }
-            if let Some((_, off)) = decoded
-                .bad
+                    // A page, and what is known to be missing, stand as far
+                    // as they go. Whoever goes on from there hears of this.
+                    // A check that got here has proven nothing.
+                    let paged = out.page.is_some() && out.next > self.range.first().get();
+                    if paged || out.lacking.is_some() {
+                        return Ok(());
+                    }
+                    return Err(StoreError::Io);
+                }
+            };
+            let decoded = match decoded {
+                Some(Ok(decoded)) if decoded.stamp == entry.stamp => decoded,
+                other => {
+                    if let Some(result) = other {
+                        let why = result.map_or_else(|e| e.to_string(), |_| "another stamp".into());
+                        eprintln!("decode {path} at {}: {why}", addr.offset);
+                    }
+                    out.damage(*range);
+                    if !reads_on {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            // Whatever a decoded block has of its span and gives no record
+            // for is damaged.
+            let next = out.next;
+            let mut records = decoded
+                .records
                 .iter()
-                .find(|(k, o)| *k == self.key && range.contains(*o) && self.range.contains(*o))
-            {
-                return Err(StoreError::Corrupt(
-                    OffsetRange::new(*off, *off).expect("record offset"),
-                ));
-            }
-            for (k, r) in &decoded.records {
-                if *k == self.key && range.contains(r.position().offset()) && out.push(&self, r)? {
-                    return Ok(out.page);
+                .filter(|(k, r)| *k == self.key && r.position().offset().get() >= next)
+                .map(|(_, r)| r)
+                .peekable();
+            let last = range.last().min(self.range.last()).get();
+            while out.next <= last {
+                let at = Offset::new(out.next).expect("within the block");
+                if let Some(r) = records.next_if(|r| r.position().offset() == at) {
+                    if out.lacking.is_some() || out.push(&self, r)? {
+                        return Ok(());
+                    }
+                } else {
+                    out.damage(OffsetRange::new(at, at).expect("record offset"));
                 }
             }
+            if out.lacking.is_some() && !reads_on {
+                return Ok(());
+            }
         }
-        if copy && out.used > 0 {
-            return Ok(out.page);
-        }
+        let last = self.range.last();
         if self.hot.first.map(Offset::get) != Some(out.next) {
-            return Err(missing(self.range, out.next, self.hot.first));
+            let hot = self.hot.first.map_or(u64::MAX, |first| first.get() - 1);
+            out.lack_through(hot.min(last.get()));
+            return Ok(());
         }
         if let Purpose::Page(op) = &self.purpose {
             for item in self.hot.items {
                 if out.selected(op, item)? {
-                    return Ok(out.page);
+                    return Ok(());
                 }
             }
             if self.hot.through != Offset::ZERO {
@@ -377,13 +464,14 @@ impl Scan {
         }
         if let Some(error) = self.hot.error {
             if matches!(error, StoreError::TooLarge { .. }) && out.used != 0 {
-                return Ok(out.page);
+                return Ok(());
             }
             return Err(error);
         }
-        if self.hot.through == self.range.last() {
-            return Ok(out.page);
+        if self.hot.through < last {
+            out.next = self.hot.through.get() + 1;
+            out.lack_through(last.get());
         }
-        Err(missing(self.range, self.hot.through.get() + 1, None))
+        Ok(())
     }
 }

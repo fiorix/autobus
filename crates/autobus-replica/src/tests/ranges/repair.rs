@@ -538,6 +538,52 @@ fn a_spare_pulls_unreleased_records_and_retries_a_lost_final_answer_without_a_co
     assert!(matches!(page.items, ReadItems::Records(records) if records.len()==3));
 }
 
+// It was given the copy as a node that stores, and is none any more. The
+// members can have lost the records since.
+#[test]
+fn a_node_whose_role_was_taken_answers_for_the_copy_it_has() {
+    let (mut source, mut kept) = pair(&Memory::default(), &Memory::default());
+    let given = request(&source, &kept);
+    start(&mut kept, given);
+    for _ in 0..2 {
+        let fetch = take_fetch(&mut kept);
+        let reply = serve(&mut source, &kept, fetch);
+        deliver(&mut kept, link(source.replica.boot, true), reply);
+    }
+    done(&mut kept, given);
+
+    let mut member = Host::open(&Memory::default(), boot(3, 9));
+    let mut epoch = decided();
+    epoch.committed_prefix = Offset::ZERO;
+    let mut taken = view(epoch, 21);
+    for host in [&source, &kept, &member] {
+        taken = with_boot(taken, host.replica.boot);
+    }
+    let nodes = Arc::make_mut(&mut Arc::make_mut(&mut taken).nodes);
+    nodes.get_mut(&NodeId(4)).unwrap().roles = Roles::default();
+    for host in [&mut kept, &mut member] {
+        host.replica.on_view(taken.clone());
+    }
+    assert!(matches!(
+        kept.query(Request::Verify(given.call)),
+        Ok(RangeDone::Verified(receipt)) if receipt.ranges == [span(1, 3)]
+    ));
+    // It is given no copy, not even of what it has.
+    start(&mut kept, given);
+    assert_eq!(
+        kept.receive(origin(LinkClass::Control, 77), given.call),
+        Err(RangeError::Unavailable(span(1, 3)))
+    );
+    let repair = request(&kept, &member);
+    start(&mut member, repair);
+    for _ in 0..2 {
+        let fetch = take_from(&mut member, NodeId(4));
+        let reply = serve(&mut kept, &member, fetch);
+        deliver(&mut member, link(kept.replica.boot, true), reply);
+    }
+    done(&mut member, repair);
+}
+
 #[test]
 fn both_sides_can_crash_between_pages_and_resume_from_the_first_missing_offset() {
     for crash_source in [true, false] {

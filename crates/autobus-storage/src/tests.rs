@@ -398,7 +398,10 @@ fn tail_and_cold_pages_obey_limits() {
         }))
     );
     d.inject(Fault::ShortRead);
-    assert_eq!(call(&mut s, StoreOp::Read(op)), Err(StoreError::Io));
+    assert_eq!(
+        call(&mut s, StoreOp::Read(op)),
+        Err(StoreError::Corrupt(range(1, 3)))
+    );
 }
 
 #[test]
@@ -453,6 +456,7 @@ fn intact_summary_cannot_restore_a_bad_chunk_or_hide_later_records() {
     assert_eq!(r.unavailable, [range(2, 2)]);
     assert_eq!(r.beyond, [range(3, 4)]);
     let mut op = read(2);
+    op.after = off(1);
     op.select = Select::Ids;
     assert_eq!(
         call(&mut s, StoreOp::Read(op)),
@@ -1355,10 +1359,10 @@ fn a_tick_that_comes_late_moves_no_stamp_back() {
     );
 }
 
-// Whoever asks goes up to the first record that is missing here, and to
-// another store for the rest.
+// Whoever asks takes what is in front of the first record that is missing
+// here, and goes to another store for the rest.
 #[test]
-fn a_hole_is_named_before_the_damage_behind_it() {
+fn a_hole_and_the_damage_behind_it_are_named_at_once() {
     let d = Memory::default();
     let mut s = running(&d);
     for n in 0..3 {
@@ -1373,14 +1377,27 @@ fn a_hole_is_named_before_the_damage_behind_it() {
     assert_eq!(beyond, &[range(9, 12)]);
     d.corrupt(&partition::data_path(2), 300, 0xff).unwrap();
     call(&mut s, fence()).unwrap();
+    assert_eq!(
+        call(&mut s, StoreOp::Read(read(12))),
+        Ok(StoreReply::Page(ReadPage {
+            items: ReadItems::Records(vec![record(1), record(3)]),
+            scanned_through: off(4),
+        }))
+    );
+    // A read has its answer without a look at the block behind the hole.
+    let behind = ReadOp {
+        after: off(4),
+        ..read(12)
+    };
+    let gap = Err(StoreError::Unavailable(range(5, 8)));
+    assert_eq!(call(&mut s, StoreOp::Read(behind)), gap);
     let verify = StoreOp::Verify {
         key: member().key,
         decided_at: Slot(35),
         range: range(1, 12),
     };
-    let gap = Err(StoreError::Unavailable(range(5, 8)));
-    assert_eq!(call(&mut s, StoreOp::Read(read(12))), gap);
-    assert_eq!(call(&mut s, verify), gap);
+    let both = Err(StoreError::Corrupt(range(5, 9)));
+    assert_eq!(call(&mut s, verify), both);
 }
 
 #[test]
@@ -2066,8 +2083,20 @@ fn read_reports_only_the_missing_interval() {
     for n in [3, 4] {
         call(&mut s, if n == 3 { append(1, 3) } else { append(4, 4) }).unwrap();
         for _ in 0..2 {
+            let page = ReadPage {
+                items: ReadItems::Records(vec![record(1), record(3)]),
+                scanned_through: off(n),
+            };
             assert_eq!(
                 call(&mut s, StoreOp::Read(read(n + 1))),
+                Ok(StoreReply::Page(page))
+            );
+            let next = ReadOp {
+                after: off(n),
+                ..read(n + 1)
+            };
+            assert_eq!(
+                call(&mut s, StoreOp::Read(next)),
                 Err(StoreError::Unavailable(range(n + 1, n + 1)))
             );
             call(&mut s, StoreOp::Flush).unwrap();
@@ -2338,6 +2367,7 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
 }
 
 mod crashes;
+mod damage;
 mod install;
 mod pins;
 
