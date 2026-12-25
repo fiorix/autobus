@@ -27,8 +27,9 @@
 #      non-zero by itself with the same reason.
 #
 # Measures and prints:
-#   - Longest publish acknowledgement wait during a move (and overall)
+#   - Longest publish acknowledgement wait by phase (and overall)
 #   - Drain durations (from command to 0 shards leaving)
+#   - Time until each blocked node refuses direct reads (must be <= 7 s)
 #
 # The data directories must be on a filesystem the store accepts, so they
 # are created under target/ and not under /tmp.
@@ -193,6 +194,52 @@ open_shards_on_node() {
     echo "$count"
 }
 
+# Prints one of Q0..Q3 whose open epoch currently assigns node $2, so a
+# blocked-node read probe tests a shard that node holds locally.
+held_queue_for_node() {
+    hq_qnode=$1
+    hq_target=$2
+    for s in 0 1 2 3; do
+        line=$("$BIN" --server "$(url "$hq_qnode")" shard info "$s" 2> /dev/null \
+            | grep 'phase=open ' | tail -n 1 || true)
+        if printf '%s\n' "$line" | grep -qE "(seq=[^ ]*:${hq_target}:|replicas=\[[^]]*:${hq_target}:)"; then
+            cat "$DIR/q.$s"
+            return 0
+        fi
+    done
+    cat "$DIR/q.1"
+}
+
+# Polls direct reads against blocked node $1 on queue $2 until refused with
+# exit 3 (HTTP 503 / unavailable), failing if that takes longer than 7 s from
+# $3 (nanoseconds). Prints elapsed milliseconds on stdout.
+wait_blocked_read_refusal() {
+    wbr_node=$1
+    wbr_queue=$2
+    wbr_since_ns=$3
+    wbr_tag=$4
+    while :; do
+        wbr_code=0
+        "$BIN" --server "$(url "$wbr_node")" --timeout 500ms read "$wbr_queue" --limit 1 \
+            > "$DIR/${wbr_tag}-read.out" 2> "$DIR/${wbr_tag}-read.err" || wbr_code=$?
+        wbr_ms=$((($(date +%s%N) - wbr_since_ns) / 1000000))
+        if [ "$wbr_code" -eq 3 ]; then
+            if [ "$wbr_ms" -gt 7000 ]; then
+                fail "blocked node $wbr_node took ${wbr_ms}ms (> 7000ms) to refuse read"
+            fi
+            echo "$wbr_ms"
+            return 0
+        fi
+        if [ "$wbr_code" -ne 0 ]; then
+            fail "blocked node $wbr_node read exited $wbr_code (expected 0 then 3): $(cat "$DIR/${wbr_tag}-read.err")"
+        fi
+        if [ "$wbr_ms" -gt 7000 ]; then
+            fail "blocked node $wbr_node still answered read after ${wbr_ms}ms (> 7000ms)"
+        fi
+        sleep 0.1
+    done
+}
+
 set_phase() {
     printf '%s\n' "$1" > "$DIR/phase"
 }
@@ -230,10 +277,21 @@ start_publisher() {
             t1=$(date +%s%N)
             wait_ms=$(((t1 - t0) / 1000000))
             ph_after=$(cat "$DIR/phase" 2>/dev/null || echo "steady")
-            # Tag the sample as a move if either start or completion overlapped a move.
-            case "$ph:$ph_after" in
-                *move:*) sample_ph="move" ;;
-                *) sample_ph="$ph_after" ;;
+            # Keep the full phase name, preferring a move phase if overlapped.
+            case "$ph" in
+                move:*) sample_ph="$ph" ;;
+                *)
+                    case "$ph_after" in
+                        move:*) sample_ph="$ph_after" ;;
+                        *)
+                            if [ "$ph" != "steady" ]; then
+                                sample_ph="$ph"
+                            else
+                                sample_ph="$ph_after"
+                            fi
+                            ;;
+                    esac
+                    ;;
             esac
             printf '%s\n' "$payload" >> "$DIR/acked.$pshard"
             printf '%s %s %s %s %s\n' "$wait_ms" "$sample_ph" "$pnode" "$pshard" "$payload" >> "$DIR/lat.$pnode"
@@ -548,6 +606,7 @@ echo "== 5. block and unblock non-voter node 4 and voter node $DRAIN_NODE (both 
 #     admitting clients once freshness runs out, then rejoins after unblock).
 N4_BLOCK_SHARDS=$(open_shards_on_node "$OTHER_NODE" 4)
 [ "$N4_BLOCK_SHARDS" -ge 1 ] || fail "node 4 has no open shards to test block"
+BLOCK4_QUEUE=$(held_queue_for_node "$OTHER_NODE" 4)
 
 set_phase "move:block4"
 block4_start=$(date +%s%N)
@@ -570,30 +629,18 @@ done
 [ -n "$blocked4_settled" ] || fail "node 4 did not settle to state=blocked up=no"
 shards_open "$OTHER_NODE"
 block4_ms=$((($(date +%s%N) - block4_start) / 1000000))
-set_phase "steady"
+set_phase "blocked:4"
 expect "$(open_shards_on_node "$OTHER_NODE" 4)" "0" "open shards on blocked node 4"
 echo "   non-voter node 4 blocked and all 4 shards reopened without it in ${block4_ms}ms"
 
-# Confirm blocked non-voter node 4 stops taking clients (may take up to node_timeout=5s).
-client4_refused=""
-for _ in $(seq 1 150); do
-    b4code=0
-    "$BIN" --server "$(url 4)" --timeout 1s info \
-        > "$DIR/block4-info.out" 2> "$DIR/block4-info.err" || b4code=$?
-    if [ "$b4code" -eq 3 ]; then
-        client4_refused=yes
-        break
-    fi
-    sleep 0.1
-done
-[ -n "$client4_refused" ] \
-    || fail "blocked node 4 still admitted info clients (last exit=$b4code err=$(cat "$DIR/block4-info.err"))"
-
-r4code=0
-"$BIN" --server "$(url 4)" --timeout 1s read "$Q1" --limit 1 \
-    > "$DIR/block4-read.out" 2> "$DIR/block4-read.err" || r4code=$?
-expect "$r4code" 3 "blocked node 4 direct read exit code (stderr: $(cat "$DIR/block4-read.err"))"
-echo "   blocked node 4 refused client info and read (exit 3 / 503)"
+# A blocked node may serve reads until its last proof of contact expires (up to
+# node_timeout=5s); poll read until refused (<= 7s), then verify info refuses too.
+read4_refuse_ms=$(wait_blocked_read_refusal 4 "$BLOCK4_QUEUE" "$block4_start" "block4")
+b4code=0
+"$BIN" --server "$(url 4)" --timeout 1s info \
+    > "$DIR/block4-info.out" 2> "$DIR/block4-info.err" || b4code=$?
+expect "$b4code" 3 "blocked node 4 direct info exit code (stderr: $(cat "$DIR/block4-info.err"))"
+echo "   blocked node 4 refused client read after ${read4_refuse_ms}ms and info (exit 3 / 503)"
 
 check_publishers_alive
 for n in 1 2 3 4; do
@@ -621,6 +668,7 @@ expect "$(node_col "$OTHER_NODE" 4 3)" "active" "node 4 state after unblock"
 nodes_up "$OTHER_NODE" 4
 nodes_up 4 4
 check_direct_node 4 "$Q1" "ops-direct-unblocked4" "unblocked4"
+set_phase "steady"
 check_publishers_alive
 echo "   node 4 unblocked, rejoined cluster (4 up), and serves directly again"
 
@@ -629,6 +677,7 @@ echo "   node 4 unblocked, rejoined cluster (4 up), and serves directly again"
 BLOCK_NODE="$DRAIN_NODE"
 BLOCK_SHARDS=$(open_shards_on_node "$OTHER_NODE" "$BLOCK_NODE")
 [ "$BLOCK_SHARDS" -ge 1 ] || fail "node $BLOCK_NODE has no open shards to test block"
+BLOCK_QUEUE=$(held_queue_for_node "$OTHER_NODE" "$BLOCK_NODE")
 
 DRY_BLOCK=$(client "$OTHER_NODE" node block "$BLOCK_NODE" --dry-run)
 expect "$(printf '%s\n' "$DRY_BLOCK" | head -n 1)" "dry run: nothing was changed" "node block --dry-run first line"
@@ -656,30 +705,17 @@ done
 [ -n "$blocked_settled" ] || fail "node $BLOCK_NODE did not settle to state=blocked up=no"
 shards_open "$OTHER_NODE"
 block_ms=$((($(date +%s%N) - block_start) / 1000000))
-set_phase "steady"
+set_phase "blocked:voter"
 expect "$(open_shards_on_node "$OTHER_NODE" "$BLOCK_NODE")" "0" "open shards on blocked node $BLOCK_NODE"
 echo "   node $BLOCK_NODE blocked and all 4 shards reopened without it in ${block_ms}ms"
 
-# Confirm the blocked voter stops taking clients (rejects info and read with 503 / exit 3).
-client_refused=""
-for _ in $(seq 1 150); do
-    bcode=0
-    "$BIN" --server "$(url "$BLOCK_NODE")" --timeout 1s info \
-        > "$DIR/block-info.out" 2> "$DIR/block-info.err" || bcode=$?
-    if [ "$bcode" -eq 3 ]; then
-        client_refused=yes
-        break
-    fi
-    sleep 0.1
-done
-[ -n "$client_refused" ] \
-    || fail "blocked node $BLOCK_NODE still admitted info clients (last exit=$bcode err=$(cat "$DIR/block-info.err"))"
-
-rcode=0
-"$BIN" --server "$(url "$BLOCK_NODE")" --timeout 1s read "$Q1" --limit 1 \
-    > "$DIR/block-read.out" 2> "$DIR/block-read.err" || rcode=$?
-expect "$rcode" 3 "blocked node $BLOCK_NODE direct read exit code (stderr: $(cat "$DIR/block-read.err"))"
-echo "   blocked node $BLOCK_NODE refused client info and read (exit 3 / 503)"
+# Confirm the blocked voter stops taking reads within 7 s, then refuses info too.
+read_refuse_ms=$(wait_blocked_read_refusal "$BLOCK_NODE" "$BLOCK_QUEUE" "$block_start" "block")
+bcode=0
+"$BIN" --server "$(url "$BLOCK_NODE")" --timeout 1s info \
+    > "$DIR/block-info.out" 2> "$DIR/block-info.err" || bcode=$?
+expect "$bcode" 3 "blocked node $BLOCK_NODE direct info exit code (stderr: $(cat "$DIR/block-info.err"))"
+echo "   blocked node $BLOCK_NODE refused client read after ${read_refuse_ms}ms and info (exit 3 / 503)"
 
 # Confirm every background publisher (including the one started against $BLOCK_NODE,
 # which must have failed over via INFO.connect_urls) keeps making progress.
@@ -709,6 +745,7 @@ expect "$(node_col "$OTHER_NODE" "$BLOCK_NODE" 3)" "active" "node $BLOCK_NODE st
 nodes_up "$OTHER_NODE" 4
 nodes_up "$BLOCK_NODE" 4
 check_direct_node "$BLOCK_NODE" "$Q1" "ops-direct-unblocked" "unblocked"
+set_phase "steady"
 check_publishers_alive
 echo "   node $BLOCK_NODE unblocked, rejoined cluster (4 up), and serves directly again"
 
@@ -741,11 +778,12 @@ if [ -f "$DIR/direct.acked" ]; then
 fi
 echo "   verified all $total_acked acknowledged records across 4 queues from all 4 nodes (--fail-on-gap)"
 
-# Compute max ack wait during moves and overall.
+# Compute max ack wait during moves, by phase, and overall.
 cat "$DIR"/lat.* > "$DIR/lat.all"
-MOVE_MAX=$(awk '$2 == "move" { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+MOVE_MAX=$(awk '$2 ~ /^move:/ { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
 ALL_MAX=$(awk '{ if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
 MOVE_MS=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $1 }')
+MOVE_PHASE=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $2 }')
 MOVE_NODE=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $3 }')
 MOVE_SHARD=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $4 }')
 ALL_MS=$(printf '%s\n' "$ALL_MAX" | awk '{ print $1 }')
@@ -881,18 +919,43 @@ echo "== metrics"
 echo "   total acknowledged records: $total_acked"
 echo "   drain 1 (node $DRAIN_NODE) duration to 0 shards: ${drain1_ms} ms"
 echo "   drain 2 (node $OTHER_NODE) duration to 0 shards: ${drain2_ms} ms"
-echo "   block (node 4, non-voter) duration to 4 shards open: ${block4_ms} ms"
-echo "   block (node $BLOCK_NODE, voter) duration to 4 shards open: ${block_ms} ms"
+echo "   block (node 4, non-voter) duration to 4 shards open: ${block4_ms} ms (read refused after ${read4_refuse_ms} ms)"
+echo "   block (node $BLOCK_NODE, voter) duration to 4 shards open: ${block_ms} ms (read refused after ${read_refuse_ms} ms)"
 echo "   drain 4 (node 4) duration to 0 shards: ${drain4_ms} ms"
 echo "   node 4 copy trim wait at 122s retention: ${trim_wait_s} s"
 echo "   voter demote (node 1) duration: ${demote_ms} ms"
 echo "   voter promote (node 1) duration: ${promote_ms} ms"
-echo "   max publish ack wait during a move: ${MOVE_MS} ms (node=${MOVE_NODE} shard=${MOVE_SHARD})"
+echo "   max publish ack wait during a move: ${MOVE_MS} ms (phase=${MOVE_PHASE} node=${MOVE_NODE} shard=${MOVE_SHARD})"
 echo "   max publish ack wait during voter change: ${VOTER_MS} ms (phase=${VOTER_PHASE} node=${VOTER_NODE} shard=${VOTER_SHARD})"
 echo "   max publish ack wait overall: ${ALL_MS} ms (phase=${ALL_PHASE} node=${ALL_NODE} shard=${ALL_SHARD})"
+echo "   max publish ack wait by phase:"
+awk '
+{
+    ph = $2
+    ms = $1 + 0
+    if (!(ph in seen)) {
+        order[++n] = ph
+        seen[ph] = 1
+        max[ph] = -1
+    }
+    if (ms >= max[ph]) {
+        max[ph] = ms
+        node[ph] = $3
+        shard[ph] = $4
+        msg[ph] = $5
+    }
+}
+END {
+    for (i = 1; i <= n; i++) {
+        ph = order[i]
+        printf "      %-16s %5d ms (node=%s shard=%s msg=%s)\n", ph, max[ph], node[ph], shard[ph], msg[ph]
+    }
+}' "$DIR/lat.all"
 for s in 0 1 2 3; do
-    smax=$(awk -v s="$s" '$2 == "move" && $4 == s { if ($1 + 0 >= max) max = $1 + 0 } END { print max + 0 }' "$DIR/lat.all")
-    echo "   shard $s max move ack wait: ${smax} ms"
+    sline=$(awk -v s="$s" '$2 ~ /^move:/ && $4 == s { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+    smax=$(printf '%s\n' "$sline" | awk '{ print $1 }')
+    sphase=$(printf '%s\n' "$sline" | awk '{ print $2 }')
+    echo "   shard $s max move ack wait: ${smax} ms (phase=${sphase})"
 done
 
 if [ "$MOVE_MS" -gt 1000 ] && [ "$MOVE_SHARD" != "-" ]; then
