@@ -14,6 +14,7 @@ use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::duration::{parse_byte_size, parse_duration};
 use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, GlobalOpts};
@@ -295,7 +296,7 @@ impl StopSignals {
         })
     }
 
-    async fn received(mut self) {
+    async fn received(&mut self) {
         tokio::select! {
             _ = self.terminate.recv() => {}
             _ = self.interrupt.recv() => {}
@@ -314,31 +315,45 @@ const START_STOP_WAIT: Duration = Duration::from_secs(5);
 // nobody listens to that: opening waits for the disk, and a disk that
 // hangs would keep a process that says nothing and cannot be stopped.
 // Nothing was admitted by then, so the process may end as it stands.
-async fn asked_to_stop(signals: StopSignals, opened: Arc<Notify>, data: PathBuf) {
-    let asked = signals.received();
-    tokio::pin!(asked);
+//
+// One signal gives the start a moment to get through. A second one does
+// not.
+async fn asked_to_stop(mut signals: StopSignals, opened: Arc<Notify>, place: String) {
     tokio::select! {
         biased;
-        () = opened.notified() => return asked.await,
-        () = &mut asked => {}
+        () = opened.notified() => return signals.received().await,
+        () = signals.received() => {}
         () = tokio::time::sleep(START_NOTICE) => {
             eprintln!(
-                "autobus: still opening the store in {}: it is large, or a disk is slow or hangs",
-                data.display()
+                "autobus: still opening the store in {place}: \
+                 it is large, or a disk is slow or hangs"
             );
             tokio::select! {
                 biased;
-                () = opened.notified() => return asked.await,
-                () = &mut asked => {}
+                () = opened.notified() => return signals.received().await,
+                () = signals.received() => {}
             }
         }
     }
-    if tokio::time::timeout(START_STOP_WAIT, opened.notified())
-        .await
-        .is_err()
-    {
-        eprintln!("autobus: run failed: stopped while its store was still being opened");
-        std::process::exit(i32::from(EXIT_ERR));
+    tokio::select! {
+        biased;
+        () = opened.notified() => return,
+        () = signals.received() => {}
+        () = tokio::time::sleep(START_STOP_WAIT) => {}
+    }
+    eprintln!(
+        "autobus: run failed: stopped while its store was still being opened. \
+         If a disk hangs, {place} can stay in use until it answers"
+    );
+    std::process::exit(i32::from(EXIT_ERR));
+}
+
+// Aborts a task when it goes out of scope.
+struct Aborted<T>(JoinHandle<T>);
+
+impl<T> Drop for Aborted<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -356,8 +371,12 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
     };
     // On a task of its own: opening keeps this one.
     let opened = Arc::new(Notify::new());
-    let asked = asked_to_stop(signals, Arc::clone(&opened), args.data.clone());
-    let asked = tokio::spawn(asked);
+    let place = match &args.meta_dir {
+        Some(meta) => format!("{} and {}", args.data.display(), meta.display()),
+        None => args.data.display().to_string(),
+    };
+    let asked = asked_to_stop(signals, Arc::clone(&opened), place);
+    let mut asked = Aborted(tokio::spawn(asked));
     let options = RunOptions {
         data: args.data,
         meta: args.meta_dir,
@@ -428,7 +447,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
     };
     let asked = async {
-        let _ = asked.await;
+        let _ = (&mut asked.0).await;
     };
     match daemon::run(options, asked, notify).await {
         Ok(()) => {
