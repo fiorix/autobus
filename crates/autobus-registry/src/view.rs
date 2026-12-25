@@ -188,6 +188,7 @@ fn shard_view(
             .collect(),
         high_water: shard.high_water,
         trim: shard.trim,
+        trim_ms: shard.trim_ms,
         marks: shard.marks.clone(),
         store_gate: shard.store_gate(),
         write_cap: shard.chain.as_ref().map(|chain| WriteCap {

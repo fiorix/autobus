@@ -34,8 +34,8 @@ use autobus_core::id::{
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, CommitReport, DurableReport, EpochView, FenceReceipt, NodeState,
-    Outcome, Proposal, ProposalId, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer,
-    Settings, ShardView, StopEvidence, TailReport,
+    Outcome, Proposal, ProposalId, RegistryView, Rejected, Release, RepairReceipt, ReviewedEnd,
+    SealAnswer, Settings, ShardView, StopEvidence, TailReport,
 };
 
 use crate::record::Record;

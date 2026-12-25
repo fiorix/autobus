@@ -712,9 +712,9 @@ impl Rig {
         // released, so a read that went idle must have delivered it all.
         // Short of that, the only copy of a proven record may be gone.
         let complete = idle && shard.unresolved().next().is_none();
-        let verdict = self
-            .oracle
-            .read(shard, &name, None, committed, &batch, complete);
+        let verdict =
+            self.oracle
+                .read(shard, &name, ReadStart::Oldest, committed, &batch, complete);
         hold(verdict);
         batch
             .items

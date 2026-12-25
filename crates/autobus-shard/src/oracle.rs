@@ -23,7 +23,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{EpochKey, Offset, ShardId, Slot};
-use autobus_core::ingress::{GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem};
+use autobus_core::ingress::{
+    GapKind, Publish, PublishAck, PublishError, ReadBatch, ReadItem, ReadStart,
+};
 use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_core::range::LossRange;
@@ -148,6 +150,8 @@ pub struct Oracle {
     // state that was looked at for it.
     trims: BTreeMap<ShardId, BTreeSet<Place>>,
     newest: BTreeMap<ShardId, Slot>,
+    // The latest timestamp each shard has named for what is trimmed.
+    trim_ms: BTreeMap<ShardId, u64>,
 }
 
 impl Oracle {
@@ -734,6 +738,31 @@ impl Oracle {
             shard.shard,
             trims.last()
         );
+        // What the state says of the timestamps of all that is gone. A read
+        // by time is told of a trim or not by that alone.
+        let known = self.trim_ms.entry(shard.shard).or_default();
+        ensure!(
+            shard.trim_ms >= *known,
+            "the newest timestamp trimmed of {:?} fell from {known} to {}",
+            shard.shard,
+            shard.trim_ms
+        );
+        *known = shard.trim_ms;
+        let before = trims.last().copied().unwrap_or((0, 0));
+        let is_new = |key: &&EpochKey| key.shard == shard.shard && key.epoch.get() >= before.0;
+        for key in self.seen.iter().filter(is_new) {
+            let end = self.ends.get(key).copied().unwrap_or(Offset::MAX);
+            for ((_, offset), record) in self.issued.range((*key, Offset::ZERO)..=(*key, end)) {
+                let at = (key.epoch.get(), offset.get());
+                ensure!(
+                    at <= before || Some(at) > trim || record.timestamp_ms() <= shard.trim_ms,
+                    "{:?} is trimmed to {trim:?}, of {} at the latest, and {at:?} was of {}",
+                    shard.shard,
+                    shard.trim_ms,
+                    record.timestamp_ms()
+                );
+            }
+        }
         trims.extend(trim);
         Ok(())
     }
@@ -828,19 +857,79 @@ impl Oracle {
         Ok((expected, tip))
     }
 
-    /// A read of `queue` returned `batch`. It began after the cursor `from`,
-    /// or with the oldest record there was. `complete` says the read ended
-    /// because nothing more was released, not because the batch was full.
+    // Leaves of what a read is owed what one that starts at `since_ms` is:
+    // the first record that is not older and all that follow, whatever their
+    // timestamps. A record that is trimmed and was not older has to be told
+    // of.
+    fn since(
+        &self,
+        shard: &ShardView,
+        expected: &mut Vec<Expected>,
+        since_ms: u64,
+        batch: &ReadBatch,
+    ) -> Result<(), String> {
+        let is_due = |entry: &Expected| match &entry.entry {
+            Entry::Data(position) => {
+                let at = (position.epoch_key(shard.shard), position.offset());
+                self.issued[&at].timestamp_ms() >= since_ms
+            }
+            Entry::Gap(_) => true,
+        };
+        let mut begun = (u32::MAX, u64::MAX);
+        let mut told = (0, 0);
+        for item in &batch.items {
+            match item {
+                ReadItem::Record(record) => {
+                    ensure!(
+                        record.timestamp_ms() >= since_ms,
+                        "read from {since_ms} began at {}, which is of {}",
+                        record.position(),
+                        record.timestamp_ms()
+                    );
+                    begun = place(&record.position().cursor());
+                    break;
+                }
+                ReadItem::Gap(gap) if gap.kind == GapKind::Trimmed => told = place(&gap.next_after),
+                ReadItem::Gap(_) => {}
+            }
+        }
+        let trim = shard.trim.as_ref().map_or((0, 0), place);
+        let passed = trim.min(place(&batch.next_after));
+        let missed = expected.iter().find(|entry| {
+            let is_gone = entry.last > told && entry.last <= passed && entry.last < begun;
+            is_gone && matches!(entry.entry, Entry::Data(_)) && is_due(entry)
+        });
+        ensure!(
+            missed.is_none(),
+            "read from {since_ms} was not told that {missed:?} is trimmed"
+        );
+        expected.retain(|entry| is_due(entry) || entry.last >= begun);
+        Ok(())
+    }
+
+    /// A read of `queue` that began at `start` returned `batch`. `complete`
+    /// says the read ended because nothing more was released, not because
+    /// the batch was full.
     pub fn read(
         &self,
         shard: &ShardView,
         queue: &QueueName,
-        from: Option<Cursor>,
+        start: ReadStart,
         open_committed: Offset,
         batch: &ReadBatch,
         complete: bool,
     ) -> Result<(), String> {
-        let (expected, tip) = self.released(shard, queue, open_committed)?;
+        let (from, since_ms) = match start {
+            ReadStart::Oldest => (None, None),
+            ReadStart::After(cursor) => (Some(cursor), None),
+            ReadStart::Time(ms) => (None, Some(ms)),
+            // Nobody says where that was when the read began.
+            ReadStart::Tail => return Ok(()),
+        };
+        let (mut expected, tip) = self.released(shard, queue, open_committed)?;
+        if let Some(since_ms) = since_ms {
+            self.since(shard, &mut expected, since_ms, batch)?;
+        }
         let none = BTreeSet::new();
         let trims = self.trims.get(&shard.shard).unwrap_or(&none);
         let mark = place(&batch.next_after);
@@ -1089,6 +1178,8 @@ mod tests {
     use super::*;
     use crate::model::{epoch_view, incarnation, key, offset, queue, view};
 
+    // The record at each offset is stamped that much later, in any epoch.
+    const BASE: u64 = 1_800_000_000_000;
     const WINDOW: u64 = 120_000;
 
     fn id(text: &str) -> Bytes {
@@ -1152,7 +1243,7 @@ mod tests {
         Record::new(RecordFields {
             position: at(epoch, offset),
             queue: queue("orders"),
-            timestamp_ms: 1_800_000_000_000 + offset,
+            timestamp_ms: BASE + offset,
             msg_id: msg_id.map(id),
             headers: Bytes::new(),
             payload,
@@ -1592,13 +1683,20 @@ mod tests {
             data(2, 2),
         ];
         oracle
-            .read(shard, &orders, None, offset(2), &batch(full.clone()), true)
+            .read(
+                shard,
+                &orders,
+                ReadStart::Oldest,
+                offset(2),
+                &batch(full.clone()),
+                true,
+            )
             .expect("the whole released log");
         oracle
             .read(
                 shard,
                 &orders,
-                None,
+                ReadStart::Oldest,
                 offset(2),
                 &batch(full[..3].to_vec()),
                 false,
@@ -1606,15 +1704,30 @@ mod tests {
             .expect("a full batch may stop anywhere");
         // Stopping early while claiming there is no more.
         let short = batch(full[..3].to_vec());
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &short, true));
+        let error =
+            failure(oracle.read(shard, &orders, ReadStart::Oldest, offset(2), &short, true));
         assert!(error.contains("before the release tip"), "{error}");
         // The lost records read through with no gap.
         let through = batch(vec![data(1, 1), data(1, 2), data(1, 3)]);
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &through, false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &through,
+            false,
+        ));
         assert!(error.contains("skipped or reordered"), "{error}");
         // The gap left out.
         let skipped = batch(vec![data(1, 1), data(1, 2), data(1, 5)]);
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &skipped, false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &skipped,
+            false,
+        ));
         assert!(error.contains("skipped or reordered"), "{error}");
     }
 
@@ -1628,11 +1741,25 @@ mod tests {
         let shard = &state.shards[0];
         let old: Vec<ReadItem> = (1..=6).map(|offset| data(1, offset)).collect();
         oracle
-            .read(shard, &orders, None, offset(2), &batch(old.clone()), true)
+            .read(
+                shard,
+                &orders,
+                ReadStart::Oldest,
+                offset(2),
+                &batch(old.clone()),
+                true,
+            )
             .expect("through the proven commit");
         let mut past = old;
         past.push(data(2, 1));
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &batch(past), false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &batch(past),
+            false,
+        ));
         assert!(error.contains("passed an unresolved end"), "{error}");
     }
 
@@ -1646,12 +1773,18 @@ mod tests {
         let orders = queue("orders");
         // Another record at an assigned position.
         let forged = ReadItem::Record(carrying(1, 1, None, body(1, 9)));
-        let error =
-            failure(oracle.read(shard, &orders, None, offset(2), &batch(vec![forged]), false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &batch(vec![forged]),
+            false,
+        ));
         assert!(error.contains("nobody sent"), "{error}");
         // Both were acknowledged, and the commit covers only one.
         let one = batch(vec![data(1, 1)]);
-        let error = failure(oracle.read(shard, &orders, None, offset(1), &one, true));
+        let error = failure(oracle.read(shard, &orders, ReadStart::Oldest, offset(1), &one, true));
         assert!(error.contains("past the commit"), "{error}");
     }
 
@@ -1664,16 +1797,30 @@ mod tests {
         // A full batch of one item may stop after it.
         let honest = marked(vec![data(1, 1)], at(1, 1).cursor());
         oracle
-            .read(shard, &orders, None, offset(2), &honest, false)
+            .read(shard, &orders, ReadStart::Oldest, offset(2), &honest, false)
             .expect("stands after its last item");
         // One record delivered and the watermark after the second: the
         // next read would never see it.
         let skipping = marked(vec![data(1, 1)], at(1, 2).cursor());
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &skipping, false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &skipping,
+            false,
+        ));
         assert!(error.contains("passes"), "{error}");
         // A watermark before the item delivered: the next read repeats it.
         let repeating = marked(vec![data(1, 1), data(1, 2)], at(1, 1).cursor());
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &repeating, false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &repeating,
+            false,
+        ));
         assert!(error.contains("behind the last item"), "{error}");
     }
 
@@ -1687,25 +1834,25 @@ mod tests {
         // over them again.
         let seen = marked(Vec::new(), at(2, 2).cursor());
         oracle
-            .read(shard, &none, None, offset(2), &seen, true)
+            .read(shard, &none, ReadStart::Oldest, offset(2), &seen, true)
             .expect("nothing to deliver, and all of it seen");
         let short = marked(Vec::new(), at(2, 1).cursor());
-        let error = failure(oracle.read(shard, &none, None, offset(2), &short, true));
+        let error = failure(oracle.read(shard, &none, ReadStart::Oldest, offset(2), &short, true));
         assert!(error.contains("stops short"), "{error}");
         oracle
-            .read(shard, &none, None, offset(2), &short, false)
+            .read(shard, &none, ReadStart::Oldest, offset(2), &short, false)
             .expect("a node that may know less");
         // Nothing in the open epoch yet: the end of the one before is as
         // far as there is to see.
         let seen = marked(Vec::new(), at(1, 2).cursor());
         oracle
-            .read(shard, &none, None, Offset::ZERO, &seen, true)
+            .read(shard, &none, ReadStart::Oldest, Offset::ZERO, &seen, true)
             .expect("the end of the epoch before");
         let start = Cursor::GenerationStart(key(0, 1).generation);
         let error = failure(oracle.read(
             shard,
             &none,
-            None,
+            ReadStart::Oldest,
             Offset::ZERO,
             &marked(Vec::new(), start),
             true,
@@ -1716,7 +1863,7 @@ mod tests {
         let error = failure(oracle.read(
             shard,
             &none,
-            None,
+            ReadStart::Oldest,
             offset(2),
             &marked(Vec::new(), nowhere),
             false,
@@ -1782,7 +1929,7 @@ mod tests {
             .read(
                 shard,
                 &orders,
-                None,
+                ReadStart::Oldest,
                 Offset::ZERO,
                 &batch(whole.clone()),
                 true,
@@ -1795,17 +1942,38 @@ mod tests {
             epoch: key(0, 1).epoch,
         };
         let no_tail = marked(whole.clone(), end);
-        let error = failure(oracle.read(shard, &orders, None, Offset::ZERO, &no_tail, true));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            Offset::ZERO,
+            &no_tail,
+            true,
+        ));
         assert!(error.contains("no released lost tail"), "{error}");
         let beyond = marked(whole.clone(), at(1, 2).cursor());
-        let error = failure(oracle.read(shard, &orders, None, Offset::ZERO, &beyond, true));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            Offset::ZERO,
+            &beyond,
+            true,
+        ));
         assert!(
             error.contains("not a position of the released log"),
             "{error}"
         );
         // Past the commit of the open epoch.
         let ahead = marked(whole, at(2, 1).cursor());
-        let error = failure(oracle.read(shard, &orders, None, Offset::ZERO, &ahead, true));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            Offset::ZERO,
+            &ahead,
+            true,
+        ));
         assert!(
             error.contains("not a position of the released log"),
             "{error}"
@@ -1825,7 +1993,14 @@ mod tests {
             reason: None,
         });
         let items = vec![data(1, 1), data(1, 2), trimmed];
-        let error = failure(oracle.read(shard, &orders, None, offset(2), &batch(items), false));
+        let error = failure(oracle.read(
+            shard,
+            &orders,
+            ReadStart::Oldest,
+            offset(2),
+            &batch(items),
+            false,
+        ));
         assert!(error.contains("a trim that never was"), "{error}");
     }
 
@@ -1849,6 +2024,7 @@ mod tests {
         first.floor = offset(floor);
         shard.epochs[0] = Arc::new(first);
         shard.trim = Some(trim.cursor());
+        shard.trim_ms = BASE + 6;
         state.shards[0] = Arc::new(shard);
         Arc::new(state)
     }
@@ -1930,6 +2106,83 @@ mod tests {
     }
 
     #[test]
+    fn a_state_names_the_newest_timestamp_that_is_trimmed() {
+        let late = 9_000 + RETENTION;
+        let of = |state: &RegistryView, applied, floor, newest| {
+            let mut state = (*floored(state, applied, 1, floor, at(1, floor))).clone();
+            let mut shard = (*state.shards[0]).clone();
+            shard.trim_ms = BASE + newest;
+            state.shards[0] = Arc::new(shard);
+            state
+        };
+        // It can be more than the newest there was, and not less.
+        for (newest, ok) in [(3, true), (900, true), (2, false)] {
+            let (mut oracle, state) = aged();
+            let judged = oracle.applied(&of(&state, 15, 3, newest), late);
+            assert_eq!(judged.is_ok(), ok, "{judged:?}");
+        }
+        let (mut oracle, state) = aged();
+        oracle.applied(&of(&state, 15, 3, 9), late).expect("floor");
+        let error = failure(oracle.applied(&of(&state, 16, 4, 8), late));
+        assert!(error.contains("fell from"), "{error}");
+        oracle.applied(&of(&state, 17, 5, 9), late).expect("floor");
+        // The end of a trimmed epoch counts as much as what is below a floor.
+        let (mut oracle, state) = aged();
+        let mut gone = (*floored(&state, 15, 2, 0, at(1, 6))).clone();
+        let mut shard = (*gone.shards[0]).clone();
+        shard.trim_ms = BASE + 5;
+        gone.shards[0] = Arc::new(shard);
+        let error = failure(oracle.applied(&gone, late));
+        assert!(error.contains("at the latest"), "{error}");
+    }
+
+    #[test]
+    fn a_read_by_time_is_owed_what_is_not_older_and_word_of_what_is_gone() {
+        let late = 9_000 + RETENTION;
+        let (mut oracle, state) = aged();
+        let state = floored(&state, 15, 1, 3, at(1, 3));
+        oracle.applied(&state, late).expect("a floor");
+        let orders = queue("orders");
+        let judged = |since: u64, items: Vec<ReadItem>| {
+            let start = ReadStart::Time(BASE + since);
+            let batch = batch(items);
+            oracle.read(&state.shards[0], &orders, start, offset(2), &batch, true)
+        };
+        let told = ReadItem::Gap(Gap {
+            kind: GapKind::Trimmed,
+            next_after: at(1, 3).cursor(),
+            reason: None,
+        });
+        let rest = |from: u64| {
+            let first = (from..=6).map(|offset| data(1, offset));
+            first.chain([data(2, 1), data(2, 2)]).collect::<Vec<_>>()
+        };
+        let with_gap: Vec<_> = [told].into_iter().chain(rest(4)).collect();
+        for since in [0, 1, 3] {
+            assert_eq!(judged(since, with_gap.clone()), Ok(()));
+            let error = failure(judged(since, rest(4)));
+            assert!(error.contains("was not told"), "{since}: {error}");
+        }
+        // Nothing that is gone was as late as that. To be told all the same
+        // does no harm.
+        assert_eq!(judged(4, rest(4)), Ok(()));
+        assert_eq!(judged(4, with_gap), Ok(()));
+        // What follows the first is owed whatever its timestamp, and what
+        // comes before it is not delivered.
+        assert_eq!(judged(5, rest(5)), Ok(()));
+        let error = failure(judged(5, rest(4)));
+        assert!(error.contains("began at"), "{error}");
+        assert!(judged(5, rest(6)).is_err());
+        assert!(judged(5, vec![data(1, 5), data(1, 6)]).is_err());
+        // Nobody published that late.
+        let nothing = marked(Vec::new(), at(2, 2).cursor());
+        let start = ReadStart::Time(BASE + 7);
+        let shard = &state.shards[0];
+        let judged = oracle.read(shard, &orders, start, offset(2), &nothing, true);
+        assert_eq!(judged, Ok(()));
+    }
+
+    #[test]
     fn a_read_that_misses_what_is_trimmed_says_so() {
         let late = 9_000 + RETENTION;
         let orders = queue("orders");
@@ -1952,8 +2205,8 @@ mod tests {
                 oracle.applied(&state, late).expect("a floor");
             }
             let state = floored(&state, 16, 1, 3, at(1, 3));
-            let from = from.map(|at| at.cursor());
-            oracle.read(&state.shards[0], &orders, from, offset(2), batch, true)
+            let start = from.map_or(ReadStart::Oldest, |at| ReadStart::After(at.cursor()));
+            oracle.read(&state.shards[0], &orders, start, offset(2), batch, true)
         };
         // The oldest there is, now or when the read began, and the gap where
         // the floor passed the read or was above it from the start.

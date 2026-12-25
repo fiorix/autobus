@@ -536,6 +536,7 @@ mod tests {
                 epochs: epochs.into_iter().map(Arc::new).collect(),
                 high_water: None,
                 trim: None,
+                trim_ms: 0,
                 marks: Vec::new(),
                 store_gate: None,
                 write_cap: None,

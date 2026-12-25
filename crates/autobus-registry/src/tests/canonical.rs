@@ -250,10 +250,15 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     }
 
     // The sequencer of the last epoch of shard 1 tells of two commits in it,
-    // of which the further one counts.
+    // of which the further one counts, and the later timestamp.
     let last = rig.view().shards[1].current.expect("assigned");
     let sequencer = rig.epoch(last).sequencer;
-    let commits = vec![rig.commit(last, 3), rig.commit(last, 8)];
+    let commits = [(3, 1_900_000_000_002), (8, 1_900_000_000_001)];
+    let commits = commits.map(|(committed, newest_ms)| Release {
+        commit: rig.commit(last, committed),
+        newest_ms,
+    });
+    let commits = commits.to_vec();
     run(&mut rig, sequencer.node.0, Command::Released { commits }).expect("told");
     (rig, outcomes)
 }
@@ -425,8 +430,8 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     010000001111111111111111111111111111111101000000000000000100000000000000010000001111\
     1111111111111111111111111111010000000000000001000000000000000000000000000000000000c0\
     d40100000000000100000000000000000000000000000000000000000000000000000000000000000000\
-    00000000000000000000000000000000000000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "be0ca9a6ced4cf1a1ffe0c3565d63c9b50fc2ff714cb95f5e5a0fbf67240d39f";
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "7cb71e3133015887e4dbc56280ca1c1ccdeab5ffbeba939eb25f78b8c9aaa2e9";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -470,9 +475,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "653a3fd38b912cf1a6e79c40cc1e413957d700d3efbfb0ddcc967f6dcf2c9462",
+    "e084af87d395c3a343a4915bfcf2f832c45a0138e82fc06f5b67db7f44ca5add",
     "2326bc5a40f0d48d226a7db8cdf7f9365ea939502c514b35532cea38d25f985c",
-    "f3274494bf169be5143ea5b53cf8d45821a525ad27690a8169f288e8dac40667",
+    "ffe6d4dcd7c8b91c76860ceff28ca4c2d249c616b9fcc88a804d9e4b0eee4181",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -571,7 +576,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "1731cb072023f53dff85bd7e398f28d131250015380b6fab8be1be601196bfa1";
+const TOLD_DIGEST: &str = "348afa905d86edf507d333d021b5edef112b90982b532f7ea98b3fc528dca829";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
