@@ -114,11 +114,14 @@ fn records_age_through_a_rolling_restart() {
     );
     for node in 1..=4 {
         let mut read = |start| cluster.read_from(node, start);
-        assert_eq!(read(ReadStart::Oldest), [later.clone()]);
+        assert_eq!(read(ReadStart::Oldest), std::slice::from_ref(&later));
         let told = ["gap>1:3".to_owned(), later.clone()];
         assert_eq!(read(ReadStart::After(cursor(1, 1))), told);
         assert_eq!(read(ReadStart::Time(stamped)), told);
-        assert_eq!(read(ReadStart::After(cursor(1, 3))), [later.clone()]);
+        assert_eq!(
+            read(ReadStart::After(cursor(1, 3))),
+            std::slice::from_ref(&later)
+        );
     }
 }
 
