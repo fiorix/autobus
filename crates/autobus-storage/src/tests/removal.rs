@@ -868,6 +868,32 @@ fn an_epoch_does_not_rest_while_a_flush_is_under_way() {
     }
 }
 
+// There would be a hole in front of them.
+#[test]
+fn what_follows_a_write_that_failed_is_not_written() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 9)).unwrap();
+    call(&mut s, StoreOp::Append(append_to(second(), 1))).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(10, 11)).unwrap();
+    d.inject(Fault::Tear(0));
+    s.submit(StoreOp::Flush, NOW).unwrap();
+    // These wait behind the write.
+    s.submit(append(12, 13), NOW).unwrap();
+    let mut other = append_to(second(), 3);
+    other.records.remove(0);
+    s.submit(StoreOp::Append(other), NOW).unwrap();
+    drive(&mut s);
+    assert_eq!(call(&mut s, append(14, 14)), Err(StoreError::Dirty));
+    call(&mut s, StoreOp::Flush).unwrap();
+    let s = restart(s, &d);
+    let found = &s.startup().epochs;
+    assert_eq!(found[0].durable, off(9));
+    assert!(found[0].beyond.is_empty() && !found[0].clean);
+    assert_eq!(found[1].durable, off(3));
+}
+
 // The floor is past them, and the journal fails before they are on record.
 #[test]
 fn a_halt_names_every_epoch_with_records_on_their_way() {
