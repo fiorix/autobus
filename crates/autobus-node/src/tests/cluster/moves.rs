@@ -61,6 +61,14 @@ impl Cluster {
         }
     }
 
+    fn unblock_of(&self, node: u64) -> Command {
+        Command::Unblock {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+        }
+    }
+
     // How many open epochs have a seat on `node`.
     fn seats(&self, node: u64) -> usize {
         let view = self.view();
@@ -79,9 +87,14 @@ impl Cluster {
         let through = running[dice.roll(running.len() as u64) as usize];
         let node = 1 + dice.roll(self.members.len() as u64);
         let view = self.view();
-        let command = match dice.roll(10) {
+        let blocked = self.blocked();
+        let command = match dice.roll(14) {
             0..=3 => self.drain_of(node, dice.roll(4) == 0),
             4..=6 => self.undrain_of(node),
+            10 | 11 => self.block_of(node),
+            12.. if !blocked.is_empty() => {
+                self.unblock_of(blocked[dice.roll(blocked.len() as u64) as usize])
+            }
             kind => {
                 let change = match kind {
                     7 => SettingsChange {
@@ -109,21 +122,55 @@ impl Cluster {
         answers.iter().any(taken)
     }
 
-    // The operator goes home: moves may start, and there are nodes to go to.
+    fn blocked(&self) -> Vec<u64> {
+        let view = self.view();
+        let blocked = |node: &u64| view.nodes[&NodeId(*node)].state == NodeState::Blocked;
+        self.nodes().filter(blocked).collect()
+    }
+
+    // Has an operator ask for the same until it is done, through a node that
+    // is in.
+    fn insist(&mut self, command: impl Fn(&Self) -> Command) {
+        let blocked = self.blocked();
+        let through = self.nodes().find(|node| !blocked.contains(node));
+        let through = through.expect("a majority of the voters is in");
+        let mut told = Vec::new();
+        for _ in 0..10 {
+            self.core(through).take_answers();
+            let command = command(self);
+            self.core(through).admin(901, ADMIN, command);
+            self.pass(1_000);
+            let answers = self.core(through).take_answers();
+            if matches!(answers[..], [(901, Answer::Outcome(Ok(Ok(_))))]) {
+                return;
+            }
+            told.push(answers);
+        }
+        panic!("node {through} says {told:?}");
+    }
+
+    // The operator goes home: nobody is shut out, moves may start, and there
+    // are nodes to go to.
     pub(super) fn end_of_shift(&mut self) {
-        let configured = self.view().cluster.configured;
-        let change = SettingsChange {
-            max_planned_moves: Some(2),
-            max_stalled_moves: Some(2),
-            ..SettingsChange::default()
-        };
-        let command = Command::SetConfig {
-            by: ADMIN,
-            expect: configured,
-            change: Box::new(change),
-            force: true,
-        };
-        assert!(matches!(self.ask(1, command, false), Ok(Ok(_))));
+        // What was asked through a node that was shut out itself can still
+        // be done once that one is in again. So this looks more than once.
+        while let Some(node) = self.blocked().first().copied() {
+            self.insist(|cluster| cluster.unblock_of(node));
+            self.pass(1_000);
+        }
+        self.insist(|cluster| {
+            let change = SettingsChange {
+                max_planned_moves: Some(2),
+                max_stalled_moves: Some(2),
+                ..SettingsChange::default()
+            };
+            Command::SetConfig {
+                by: ADMIN,
+                expect: cluster.view().cluster.configured,
+                change: Box::new(change),
+                force: true,
+            }
+        });
         for node in self.nodes() {
             self.members[node as usize - 1].disk.set_full(false);
         }
@@ -132,8 +179,7 @@ impl Cluster {
             if self.view().has_place() {
                 break;
             }
-            let back = self.undrain_of(node);
-            assert!(matches!(self.ask(1, back, false), Ok(Ok(_))));
+            self.insist(|cluster| cluster.undrain_of(node));
         }
         assert!(self.view().has_place());
     }
@@ -315,11 +361,7 @@ fn a_blocked_node_takes_nobody_until_it_is_let_in_again() {
         Ok((1, 1, true))
     );
     assert_eq!(cluster.seats(old), 0);
-    let unblock = Command::Unblock {
-        by: ADMIN,
-        node: NodeId(old),
-        expect: cluster.view().nodes[&NodeId(old)].changed,
-    };
+    let unblock = cluster.unblock_of(old);
     assert!(matches!(
         cluster.ask(publisher, unblock, false),
         Ok(Ok(Applied::Unblock { .. }))
@@ -329,6 +371,28 @@ fn a_blocked_node_takes_nobody_until_it_is_let_in_again() {
     }
     assert!(cluster.core(old).is_ready());
     assert_eq!(cluster.publish(old, "orders", Some("a")), Ok((1, 1, true)));
+}
+
+#[test]
+fn a_blocked_node_that_starts_again_waits_until_it_is_let_in() {
+    let mut cluster = Cluster::strict(5);
+    let block = cluster.block_of(5);
+    assert!(matches!(cluster.ask(1, block, false), Ok(Ok(_))));
+    cluster.crash(5);
+    cluster.start(5);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    // It has no boot, takes nobody, and did not give up.
+    assert_eq!(cluster.core(5).boot(), None);
+    assert!(!cluster.core(5).status().is_over());
+    let unblock = cluster.unblock_of(5);
+    assert!(matches!(cluster.ask(1, unblock, false), Ok(Ok(_))));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.core(5).boot().is_some());
+    assert!(cluster.core(5).is_ready());
 }
 
 #[test]

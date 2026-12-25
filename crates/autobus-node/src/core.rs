@@ -2187,6 +2187,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         });
                     }
                     Some(Ok(Applied::Boot { incarnation })) => self.open(*incarnation),
+                    // The node was blocked before the boot was decided.
+                    _ if self.own_state() == Some(NodeState::Blocked) => {
+                        self.boot_retry_at = Some(self.now + BOOT_RETRY);
+                    }
                     // The registry holds a boot this process did not make,
                     // or refuses this binary: there is nothing to run as.
                     _ => self.halt(HaltReason::Superseded {
@@ -2372,6 +2376,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         };
+        if self.own_state() == Some(NodeState::Blocked) {
+            // Nobody takes a word from this node. It waits until an operator
+            // lets it in again.
+            self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            return;
+        }
         let expected_prev = self
             .view
             .nodes
