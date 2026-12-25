@@ -285,10 +285,6 @@ impl Rig {
         match self.s.submit(StoreOp::Append(append), self.now) {
             Ok(Started::Pending(ticket)) => {
                 self.asked.insert(ticket, Asked::Repeat(key, last, other));
-                // What comes next has to follow these.
-                if last > given {
-                    self.settle();
-                }
             }
             Err(StoreError::Busy) => self.settle(),
             Err(StoreError::Full) => assert!(self.refuses),
