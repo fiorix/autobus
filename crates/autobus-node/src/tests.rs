@@ -48,20 +48,20 @@ const WALL: u64 = 1_800_000_000_000;
 
 // The clocks of a test. Time stands still unless a test moves it, or has
 // it move by a step on every reading, as it does for a node that spends
-// real time on its work.
+// real time on its work. The last is how far the wall clock was set back.
 #[derive(Clone, Default)]
-struct TestClock(Rc<(Cell<u64>, Cell<u64>)>);
+struct TestClock(Rc<(Cell<u64>, Cell<u64>, Cell<u64>)>);
 
 impl Clock for TestClock {
     fn now(&self) -> MonoTime {
-        let (ms, step) = &*self.0;
+        let (ms, step, _) = &*self.0;
         let reading = ms.get();
         ms.set(reading + step.get());
         MonoTime::from_millis(reading)
     }
 
     fn wall_ms(&self) -> u64 {
-        WALL + self.0.0.get()
+        WALL + self.0.0.get() - self.0.2.get()
     }
 }
 

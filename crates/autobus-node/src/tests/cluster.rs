@@ -872,7 +872,7 @@ impl Cluster {
                 }
                 Traced::Read {
                     request,
-                    trim,
+                    trim: (trim, trim_ms),
                     batch,
                     view,
                     sequences,
@@ -920,6 +920,7 @@ impl Cluster {
                     let began = Began {
                         start: request.start,
                         trim,
+                        trim_ms,
                     };
                     if self.handed.last() != Some(&batch.next_after) {
                         self.handed.push(batch.next_after);
@@ -4200,7 +4201,7 @@ fn a_read_of_the_sequencer_that_leaves_something_out_is_refused() {
         &mut cluster,
         Traced::Read {
             request,
-            trim: None,
+            trim: (None, 0),
             batch,
             view,
             sequences: true,

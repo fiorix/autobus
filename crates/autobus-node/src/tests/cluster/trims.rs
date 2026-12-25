@@ -35,6 +35,13 @@ impl Cluster {
         view.shard(shard_of(&queue(name), SHARDS))?.trim
     }
 
+    // The epoch that takes what is published to `name`.
+    fn current(&self, name: &str) -> Option<u32> {
+        let view = self.view();
+        let shard = view.shard(shard_of(&queue(name), SHARDS))?;
+        shard.current().map(|epoch| epoch.key.epoch.get())
+    }
+
     fn oldest_epoch(&self, name: &str) -> EpochView {
         let view = self.view();
         let shard = view.shard(shard_of(&queue(name), SHARDS)).expect("known");
@@ -123,6 +130,31 @@ fn records_age_through_a_rolling_restart() {
             std::slice::from_ref(&later)
         );
     }
+}
+
+#[test]
+fn a_clock_that_is_set_back_hides_nothing_that_is_trimmed() {
+    let mut cluster = trimming(4);
+    cluster.publish(1, "orders", None).expect("acknowledged");
+    cluster.pass(500);
+    // This one is not marked before its epoch ends.
+    cluster.publish(1, "orders", None).expect("acknowledged");
+    let stamped = cluster.clock.wall_ms();
+    cluster.clock.0.2.set(60_000);
+    // The same process sequences the next epoch.
+    let sequencer = cluster.sequencer("orders").expect("a sequencer");
+    let members = cluster.oldest_epoch("orders").replicas;
+    let mut others = members.iter().map(|member| member.node.0);
+    let other = others.find(|node| *node != sequencer);
+    cluster.crash(other.expect("another member"));
+    while cluster.current("orders").is_none_or(|epoch| epoch == 1) {
+        cluster.pass(500);
+    }
+    let later = cluster.publish(sequencer, "orders", None);
+    assert_eq!(cluster.sequencer("orders"), Some(sequencer));
+    cluster.trimmed_at("orders", cursor(1, 2));
+    let read = cluster.read_from(sequencer, ReadStart::Time(stamped));
+    assert_eq!(read, ["gap>1:2"], "and {later:?} is older by its timestamp");
 }
 
 #[test]

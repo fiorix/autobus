@@ -127,13 +127,18 @@ pub struct Began {
     pub start: ReadStart,
     /// Where what was trimmed of the shard ended by then.
     pub trim: Option<Cursor>,
+    /// The newest timestamp of it, by the state.
+    pub trim_ms: u64,
 }
 
 impl Began {
     /// A read that began and ended under one state of `shard`.
     pub fn under(shard: &ShardView, start: ReadStart) -> Self {
-        let trim = shard.trim;
-        Self { start, trim }
+        Self {
+            start,
+            trim: shard.trim,
+            trim_ms: shard.trim_ms,
+        }
     }
 }
 
@@ -790,6 +795,12 @@ impl Oracle {
             shard.shard,
             shard.trim_ms
         );
+        ensure!(
+            shard.trim_ms == *known || trim > trims.last().copied(),
+            "the newest timestamp trimmed of {:?} went from {known} to {}, and nothing with it",
+            shard.shard,
+            shard.trim_ms
+        );
         *known = shard.trim_ms;
         let before = trims.last().copied().unwrap_or((0, 0));
         let is_new = |key: &&EpochKey| key.shard == shard.shard && key.epoch.get() >= before.0;
@@ -982,6 +993,15 @@ impl Oracle {
         // may have come further while an epoch was open.
         let (mut expected, tip) = self.released(shard, queue, open_committed, !complete)?;
         if let ReadStart::Time(since_ms) = began.start {
+            // Nobody knows what a lost record was of, so the state alone says
+            // whether something may be missing.
+            let first = batch.items.first();
+            let is_told = matches!(first, Some(ReadItem::Gap(gap)) if gap.kind == GapKind::Trimmed);
+            ensure!(
+                is_told || began.trim.is_none() || since_ms > began.trim_ms,
+                "read from {since_ms} was not told of a trim of {} at the latest",
+                began.trim_ms
+            );
             self.since(shard, &mut expected, since_ms, batch)?;
         }
         let none = BTreeSet::new();
@@ -2297,25 +2317,26 @@ mod tests {
             let first = (from..=6).map(|offset| data(1, offset));
             first.chain([data(2, 1), data(2, 2)]).collect::<Vec<_>>()
         };
-        let with_gap: Vec<_> = [told.clone()].into_iter().chain(rest(4)).collect();
-        for since in [0, 1, 3] {
-            assert_eq!(judged(since, with_gap.clone()), Ok(()));
+        let with_gap = |from: u64| {
+            let gap = [told.clone()].into_iter();
+            gap.chain(rest(from)).collect::<Vec<_>>()
+        };
+        // Nothing that is gone was as late as 4. The state knows only that
+        // nothing was later than offset 6, and goes by that.
+        for since in [0, 1, 3, 4] {
+            assert_eq!(judged(since, with_gap(4)), Ok(()));
             let error = failure(judged(since, rest(4)));
             assert!(error.contains("was not told"), "{since}: {error}");
         }
-        // Nothing that is gone was as late as that. The state knows only
-        // that nothing was later than offset 6, and goes by that.
-        assert_eq!(judged(4, rest(4)), Ok(()));
-        assert_eq!(judged(4, with_gap.clone()), Ok(()));
-        let error = failure(judged(7, vec![told]));
+        let error = failure(judged(7, vec![told.clone()]));
         assert!(error.contains("of a trim of"), "{error}");
         // What follows the first is owed whatever its timestamp, and what
         // comes before it is not delivered.
-        assert_eq!(judged(5, rest(5)), Ok(()));
-        let error = failure(judged(5, rest(4)));
+        assert_eq!(judged(5, with_gap(5)), Ok(()));
+        let error = failure(judged(5, with_gap(4)));
         assert!(error.contains("began at"), "{error}");
-        assert!(judged(5, rest(6)).is_err());
-        assert!(judged(5, vec![data(1, 5), data(1, 6)]).is_err());
+        assert!(judged(5, with_gap(6)).is_err());
+        assert!(judged(5, vec![told.clone(), data(1, 5), data(1, 6)]).is_err());
         // Nobody published that late.
         let nothing = marked(Vec::new(), at(2, 2).cursor());
         let start = ReadStart::Time(BASE + 7);
@@ -2351,7 +2372,12 @@ mod tests {
             let state = floored(&state, 16, 1, 3, at(1, 3));
             let start = from.map_or(ReadStart::Oldest, |at| ReadStart::After(at.cursor()));
             let trim = (began > 0).then(|| at(1, began).cursor());
-            let began = Began { start, trim };
+            let trim_ms = 0;
+            let began = Began {
+                start,
+                trim,
+                trim_ms,
+            };
             oracle.read(&state.shards[0], &orders, began, offset(2), batch, true)
         };
         // The oldest there was when the read began, and the gap where the

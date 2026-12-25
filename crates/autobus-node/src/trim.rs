@@ -36,12 +36,12 @@ impl Reports {
 
     /// What to propose at `now`, if anything: the commits of those epochs
     /// for which the registry would take a new mark. Each comes with the
-    /// newest timestamp in its own epoch. `wall_ms` is the clock that
-    /// stamps the records.
+    /// newest timestamp in its own epoch. `latest_ms` is
+    /// the latest that a record stamped by now can be of.
     pub fn due(
         &mut self,
         now: MonoTime,
-        wall_ms: u64,
+        latest_ms: u64,
         view: &RegistryView,
         commits: impl IntoIterator<Item = Release>,
     ) -> Option<Command> {
@@ -55,7 +55,7 @@ impl Reports {
             .into_iter()
             .filter_map(|release| {
                 let shard = view.shard(release.commit.key.shard)?;
-                marked(shard, view.time_ms, every, wall_ms, release)
+                marked(shard, view.time_ms, every, latest_ms, release)
             })
             .take(MAX_COMMITS)
             .collect();
@@ -70,7 +70,7 @@ fn marked(
     shard: &ShardView,
     time_ms: u64,
     every_ms: u64,
-    wall_ms: u64,
+    latest_ms: u64,
     release: Release,
 ) -> Option<Release> {
     let commit = release.commit;
@@ -95,7 +95,7 @@ fn marked(
     // records were stamped by another node, and all of them before now.
     let newest_ms = match own {
         Some(_) => release.newest_ms,
-        None => release.newest_ms.max(wall_ms),
+        None => release.newest_ms.max(latest_ms),
     };
     (is_due && is_news).then_some(Release { commit, newest_ms })
 }
