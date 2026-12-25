@@ -8124,15 +8124,20 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     .await;
     assert_eq!(cg_pub.status.code(), Some(4));
 
-    // 2. Exit 4 (permission denied) for READ and PUBLISH on all 6 mutating commands.
+    // 2. Exit 4 (permission denied) for READ and PUBLISH on mutating commands.
+    //    (`cluster cancel-voters` with no pending change stops locally after INFO for
+    //    READ keys; READ permission denial on cancel-voters is checked once a change
+    //    is pending below.)
     for key in [reader, publisher] {
         for sub in [
             &["config", "set", "--trickle-rebalance-rate", "2"][..],
             &["node", "drain", "3"][..],
             &["node", "undrain", "3"][..],
+            &["node", "block", "3"][..],
+            &["node", "unblock", "3"][..],
+            &["node", "remove", "4"][..],
             &["node", "promote", "4"][..],
             &["node", "demote", "3"][..],
-            &["cluster", "cancel-voters"][..],
         ] {
             let mut argv = vec!["--server", &url, "--key", key];
             argv.extend_from_slice(sub);
@@ -8145,10 +8150,41 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
             );
         }
     }
+    let pub_cancel = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            publisher,
+            "cluster",
+            "cancel-voters",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(pub_cancel.status.code(), Some(4));
+
+    // `cluster cancel-voters` with no pending voter change says so directly without
+    // proposing anything to the registry.
+    let no_change = run_cli(
+        &["--server", &url, "--key", admin, "cluster", "cancel-voters"],
+        None,
+    )
+    .await;
+    assert_eq!(no_change.status.code(), Some(1));
+    let nc_err = String::from_utf8_lossy(&no_change.stderr);
+    assert!(
+        nc_err.contains("no voter change is pending"),
+        "stderr={nc_err}"
+    );
+    assert!(
+        !nc_err.contains("changed by someone else"),
+        "stderr={nc_err}"
+    );
     assert!(backend.recorded_admin_commands().is_empty());
 
     // 3. Exit 2 (invalid CLI args, empty config set, bad dur/size, bad value at registry,
-    //    duplicate promote, unknown --force on demote).
+    //    duplicate promote, unknown --force on demote, unknown flags on unblock).
     for bad in [
         &["config", "set"][..],
         &["config", "set", "--retention", "not-a-dur"][..],
@@ -8156,6 +8192,8 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
         &["config", "set", "--replication", "2"][..],
         &["node", "promote", "4", "4"][..],
         &["node", "demote", "3", "--force"][..],
+        &["node", "unblock", "3", "--dry-run"][..],
+        &["node", "unblock", "3", "--force"][..],
     ] {
         let mut argv = vec!["--server", &url, "--key", admin];
         argv.extend_from_slice(bad);
@@ -8492,6 +8530,21 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     assert!(!pr.dry_run);
     assert_eq!(pr.expect, 30);
     assert_eq!(pr.voters, vec![1, 2, 3, 4]);
+
+    // While a voter change is pending, a READ-only key gets exit 4 on cancel-voters.
+    let reader_cancel = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            reader,
+            "cluster",
+            "cancel-voters",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reader_cancel.status.code(), Some(4));
 
     let cancel_dry = run_cli(
         &[
@@ -9120,6 +9173,525 @@ async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
             ..
         }
     ));
+
+    // 7. `node block`: first answer lost after apply -> retry names same node.changed (14).
+    let n4_initial = backend
+        .registry_view_snapshot()
+        .expect("view")
+        .nodes
+        .get(&NodeId(4))
+        .expect("n4")
+        .changed;
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let block_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "block",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        block_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&block_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::Block {
+            node: NodeId(4),
+            expect,
+            force: false,
+            ..
+        } if expect == n4_initial
+    ));
+
+    // 8. `node unblock`: first answer lost after apply -> retry names same blocked slot.
+    let n4_blocked = backend
+        .registry_view_snapshot()
+        .expect("view")
+        .nodes
+        .get(&NodeId(4))
+        .expect("n4")
+        .changed;
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let unblock_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "unblock",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        unblock_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&unblock_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::Unblock {
+            node: NodeId(4),
+            expect,
+            ..
+        } if expect == n4_blocked
+    ));
+
+    // 9. `node remove`: block node 4 first, then first answer lost after apply -> retry names
+    //    same blocked slot.
+    let reblock = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(reblock.status.code(), Some(0));
+    let n4_reblocked = backend
+        .registry_view_snapshot()
+        .expect("view")
+        .nodes
+        .get(&NodeId(4))
+        .expect("n4")
+        .changed;
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let remove_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "remove",
+            "4",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        remove_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&remove_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::Remove {
+            node: NodeId(4),
+            expect,
+            force: true,
+            ..
+        } if expect == n4_reblocked
+    ));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
+    use autobus_core::id::NodeId;
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::{Concern, NodeState, Rejected};
+    use autobus_nats::{NodeRemoveResponse, NodeUnblockResponse};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x73; 16]);
+    let gen_id: GenerationId = "73737373737373737373737373737373".parse().expect("gen");
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
+
+    let admin_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. `node block` on a voter prints the demote-next reminder in dry-run, real text, and JSON.
+    backend.clear_admin_commands();
+    let block_voter_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "block",
+            "3",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        block_voter_dry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&block_voter_dry.stderr)
+    );
+    let bvd_out = String::from_utf8(block_voter_dry.stdout).expect("utf8");
+    assert_eq!(bvd_out.lines().next(), Some("dry run: nothing was changed"));
+    assert!(bvd_out.contains("autobus node demote 3"), "out={bvd_out}");
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let block_voter_real = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(block_voter_real.status.code(), Some(0));
+    let bvr_out = String::from_utf8(block_voter_real.stdout).expect("utf8");
+    assert!(bvr_out.contains("node 3 blocked"), "out={bvr_out}");
+    assert!(bvr_out.contains("autobus node demote 3"), "out={bvr_out}");
+
+    let block_voter_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "block", "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(block_voter_json.status.code(), Some(0));
+    let bvj: serde_json::Value = serde_json::from_slice(&block_voter_json.stdout).expect("json");
+    assert_eq!(bvj["node"], 3);
+    assert_eq!(bvj["voter"], true);
+    assert!(
+        bvj["note"]
+            .as_str()
+            .expect("note")
+            .contains("autobus node demote 3")
+    );
+
+    // Unblock voter 3 back to active.
+    let unblock3 = run_cli(
+        &["--server", &url, "--key", admin, "node", "unblock", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(unblock3.status.code(), Some(0));
+    assert!(
+        String::from_utf8(unblock3.stdout)
+            .expect("utf8")
+            .contains("node 3 active")
+    );
+
+    // 2. `node block` on non-voter (node 4) omits voter reminder in text and JSON.
+    let block_nonvoter = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(block_nonvoter.status.code(), Some(0));
+    let bnv_out = String::from_utf8(block_nonvoter.stdout).expect("utf8");
+    assert!(bnv_out.contains("node 4 blocked"), "out={bnv_out}");
+    assert!(!bnv_out.contains("demote"), "out={bnv_out}");
+
+    let block_nonvoter_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "block", "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(block_nonvoter_json.status.code(), Some(0));
+    let bnvj: serde_json::Value =
+        serde_json::from_slice(&block_nonvoter_json.stdout).expect("json");
+    assert!(bnvj.get("voter").is_none(), "json={bnvj}");
+    assert!(bnvj.get("note").is_none(), "json={bnvj}");
+
+    // Unblock node 4 (--json).
+    let unblock4_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "unblock", "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(unblock4_json.status.code(), Some(0));
+    let u4: NodeUnblockResponse = serde_json::from_slice(&unblock4_json.stdout).expect("json");
+    assert_eq!(u4.node, 4);
+    assert!(!u4.dry_run);
+
+    // 3. `node block` refusals: ChangePending points to `cluster cancel-voters`;
+    //    forceable Unfinished+HidesLastCopy suggests `--force`.
+    backend.script_admin(Ok(Err(Rejected::ChangePending)));
+    let block_pending = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(block_pending.status.code(), Some(1));
+    let bp_err = String::from_utf8_lossy(&block_pending.stderr);
+    assert!(
+        bp_err.contains("autobus cluster cancel-voters"),
+        "stderr={bp_err}"
+    );
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![
+            Concern::Unfinished { shards: 2 },
+            Concern::HidesLastCopy { shards: 1 },
+        ],
+    })));
+    let block_unsafe = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(block_unsafe.status.code(), Some(1));
+    let bu_err = String::from_utf8_lossy(&block_unsafe.stderr);
+    assert!(bu_err.contains("unfinished recovery"), "stderr={bu_err}");
+    assert!(bu_err.contains("only copy"), "stderr={bu_err}");
+    assert!(bu_err.contains("re-run with --force"), "stderr={bu_err}");
+
+    // 4. `node remove` refusals: Active (`NodeIs`), `StillVotes`, `StillAssigned`,
+    //    `TakesLastCopy` + `HasCopies` (no `--force` hint), `HasCopies(for_ms: None)`.
+    let rem_active = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_active.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&rem_active.stderr).contains("active"),
+        "stderr={}",
+        String::from_utf8_lossy(&rem_active.stderr)
+    );
+
+    backend.script_admin(Ok(Err(Rejected::StillVotes)));
+    let rem_voter = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_voter.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&rem_voter.stderr).contains("demote"),
+        "stderr={}",
+        String::from_utf8_lossy(&rem_voter.stderr)
+    );
+
+    backend.script_admin(Ok(Err(Rejected::StillAssigned { shards: 2 })));
+    let rem_assigned = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_assigned.status.code(), Some(1));
+    let ra_err = String::from_utf8_lossy(&rem_assigned.stderr);
+    assert!(
+        ra_err.contains("drain") && ra_err.contains("block"),
+        "stderr={ra_err}"
+    );
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![
+            Concern::TakesLastCopy { shards: 1 },
+            Concern::HasCopies {
+                shards: 3,
+                for_ms: Some(122_000),
+            },
+        ],
+    })));
+    let rem_last = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_last.status.code(), Some(1));
+    let rl_err = String::from_utf8_lossy(&rem_last.stderr);
+    assert!(rl_err.contains("cannot be overridden"), "stderr={rl_err}");
+    assert!(rl_err.contains("trimmed in about 2m2s"), "stderr={rl_err}");
+    assert!(
+        rl_err.contains("autobus shard force-end"),
+        "stderr={rl_err}"
+    );
+    assert!(!rl_err.contains("re-run with --force"), "stderr={rl_err}");
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HasCopies {
+            shards: 2,
+            for_ms: None,
+        }],
+    })));
+    let rem_none = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_none.status.code(), Some(1));
+    let rn_err = String::from_utf8_lossy(&rem_none.stderr);
+    assert!(rn_err.contains("no open epoch"), "stderr={rn_err}");
+    assert!(rn_err.contains("re-run with --force"), "stderr={rn_err}");
+
+    // 5. Block node 4, test `node remove --dry-run`, transient & persistent `NotReached`
+    //    and `NotReady`, then real removal and `NodeIs { Removed }` on unblock.
+    let block4 = run_cli(
+        &["--server", &url, "--key", admin, "node", "block", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(block4.status.code(), Some(0));
+
+    backend.clear_admin_commands();
+    let rem_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "remove",
+            "4",
+            "--dry-run",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(rem_dry.status.code(), Some(0));
+    let rd_out = String::from_utf8(rem_dry.stdout).expect("utf8");
+    assert_eq!(rd_out.lines().next(), Some("dry run: nothing was changed"));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // Persistent `NotReached { node: 3 }` exits 3 and names node 3.
+    for _ in 0..8 {
+        backend.script_admin(Err(AdminError::NotReached { node: NodeId(3) }));
+    }
+    let nr_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "150ms",
+            "node",
+            "remove",
+            "4",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(nr_fail.status.code(), Some(3));
+    let nr_err = String::from_utf8_lossy(&nr_fail.stderr);
+    assert!(nr_err.contains("node 3"), "stderr={nr_err}");
+    assert!(nr_err.contains("nothing was proposed"), "stderr={nr_err}");
+    backend.clear_scripts();
+
+    // Persistent `NotReady` on `node remove` exits 3 and explains voters holding prior slots.
+    for _ in 0..8 {
+        backend.script_admin(Err(AdminError::NotReady));
+    }
+    let nready_fail = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "150ms",
+            "node",
+            "remove",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(nready_fail.status.code(), Some(3));
+    let nready_err = String::from_utf8_lossy(&nready_fail.stderr);
+    assert!(nready_err.contains("voters"), "stderr={nready_err}");
+    assert!(
+        nready_err.contains("nothing was proposed"),
+        "stderr={nready_err}"
+    );
+    backend.clear_scripts();
+
+    // Transient `NotReady` then `NotReached` before succeeding within `--timeout`.
+    backend.script_admin(Err(AdminError::NotReady));
+    backend.script_admin(Err(AdminError::NotReached { node: NodeId(2) }));
+    let rem_ok = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "--json",
+            "node",
+            "remove",
+            "4",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        rem_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rem_ok.stderr)
+    );
+    let rresp: NodeRemoveResponse = serde_json::from_slice(&rem_ok.stdout).expect("json");
+    assert_eq!(rresp.node, 4);
+    assert!(!rresp.dry_run);
+    assert!(rresp.changed_slot.is_some());
+    assert_eq!(
+        backend
+            .registry_view_snapshot()
+            .expect("view")
+            .nodes
+            .get(&NodeId(4))
+            .expect("n4")
+            .state,
+        NodeState::Removed
+    );
+
+    // Unblocking a removed node fails with exit 1 (`NodeIs { Removed }`).
+    let unblock_removed = run_cli(
+        &["--server", &url, "--key", admin, "node", "unblock", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(unblock_removed.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&unblock_removed.stderr).contains("removed"),
+        "stderr={}",
+        String::from_utf8_lossy(&unblock_removed.stderr)
+    );
 
     handle.shutdown();
     task.await.expect("stopped");
