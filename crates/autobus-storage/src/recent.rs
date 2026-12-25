@@ -54,6 +54,12 @@ impl Recent {
         }
     }
 
+    /// The number of epochs and of blocks that are known.
+    #[cfg(test)]
+    pub fn size(&self) -> usize {
+        self.epochs.len() + self.blocks.len()
+    }
+
     /// What is here of an epoch, from `first` on.
     pub fn of(&self, key: EpochKey, first: Offset) -> impl Iterator<Item = &Record> {
         let of = self.epochs.get(&key).into_iter();

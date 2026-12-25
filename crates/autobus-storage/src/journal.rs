@@ -123,6 +123,7 @@ pub(crate) enum Entry {
     Clean(Incarnation, Vec<(Member, Offset)>),
     Rescanned {
         tails: Vec<(Member, Offset, Offset)>,
+        copies: Vec<(EpochKey, Vec<OffsetRange>)>,
         ends: Vec<(u64, u64)>,
     },
     // Synced before any of the files goes, with all that a start would miss
@@ -141,7 +142,7 @@ codec_enum!(Entry {
     0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
     3=>Quiesced(member,commit),4=>Fence(member,receipt),5=>Sealed(member,report),
     6=>Verified(receipt),7=>Clean(boot,commits),
-    8=>Rescanned {tails,ends},
+    8=>Rescanned {tails,copies,ends},
     9=>Installed {receipt,required_slot,ends},10=>CopyScan(slot),
     11=>Dropped {applied,floors,parts,retired},12=>Removed(parts),
 });
@@ -161,6 +162,12 @@ impl State {
             return Err(invalid("meta.journal: conflicting member"));
         }
         Ok(e)
+    }
+
+    fn copied(&mut self, key: EpochKey, ranges: Vec<OffsetRange>) {
+        let known = self.copies.entry(key).or_default();
+        known.extend(ranges);
+        *known = union(std::mem::take(known));
     }
 
     fn mark_interrupted(&mut self) {
@@ -201,7 +208,11 @@ impl State {
                 self.estimate = self.estimate.max(estimate);
                 self.confirmed.extend(ends);
             }
-            Entry::Rescanned { tails, ends } => {
+            Entry::Rescanned {
+                tails,
+                copies,
+                ends,
+            } => {
                 for (member, through, committed) in tails {
                     let e = self.epoch(member)?;
                     // Recovered bytes prove a historical sync, never that
@@ -209,6 +220,9 @@ impl State {
                     e.dirty = true;
                     e.tail = e.tail.max(through);
                     e.committed = e.committed.max(committed);
+                }
+                for (key, ranges) in copies {
+                    self.copied(key, ranges);
                 }
                 self.confirmed.extend(ends);
             }
@@ -239,9 +253,7 @@ impl State {
                 }
                 self.high = self.high.max(required_slot);
                 self.confirmed.extend(ends);
-                let known = self.copies.entry(receipt.key).or_default();
-                known.extend(receipt.ranges);
-                *known = union(std::mem::take(known));
+                self.copied(receipt.key, receipt.ranges);
             }
             Entry::Verified(receipt) => {
                 self.high = self.high.max(receipt.decided_at);
@@ -424,14 +436,14 @@ impl Journal {
         // sync. Persist the verified prefix on a fresh inode before use.
         let kept = &data[..bytes];
         if let Err(e) = finish(replace(d, LOG, kept)) {
-            if e.kind() != ErrorKind::StorageFull || safe.is_empty() {
+            if e.kind() != ErrorKind::StorageFull {
                 return Err(e);
             }
-            // What is on its way out can make the room that this takes.
-            for part in safe {
-                finish(partition::remove(d, part))?;
+            finish(make_room(d, safe));
+            if let Err(e) = finish(replace(d, LOG, kept)) {
+                finish(make_room(d, BTreeSet::new()));
+                return Err(e);
             }
-            finish(replace(d, LOG, kept))?;
         }
         state.mark_interrupted();
         Ok(Self {
@@ -473,8 +485,29 @@ impl Journal {
     }
 }
 
+// What was begun of a new file, and what is on its way out, can take the
+// room that the journal needs. One that does not go is no reason to give up:
+// the others may be enough.
+async fn make_room(d: &Device, parts: BTreeSet<u64>) {
+    for path in [LOG, SNAP] {
+        step().await;
+        if let Err(e) = d.remove(&tmp(path)) {
+            eprintln!("remove {}: {e}", tmp(path));
+        }
+    }
+    for part in parts {
+        if let Err(e) = partition::remove(d, part).await {
+            eprintln!("remove {}: {e}", partition::data_path(part));
+        }
+    }
+}
+
+fn tmp(path: &str) -> String {
+    format!("{path}.tmp")
+}
+
 async fn replace(d: &Device, path: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = format!("{path}.tmp");
+    let tmp = tmp(path);
     step().await;
     d.write_meta(&tmp, bytes, false)?;
     step().await;

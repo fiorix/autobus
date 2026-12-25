@@ -1,6 +1,7 @@
 use super::damage::Dice;
 use super::schedules::SHARDS;
 use super::*;
+use crate::recent::Recent;
 use autobus_core::hash::shard_of;
 
 // Nothing stays in memory, little does, and everything.
@@ -326,6 +327,54 @@ fn a_page_that_goes_on_ends_in_front_of_what_does_not_read() {
     }
 }
 
+// The damage is in another epoch, so the page goes on past it.
+#[test]
+fn what_an_early_part_of_a_page_finds_broken_is_not_forgotten() {
+    let d = Memory::default();
+    let cfg = Config {
+        shards: SHARDS,
+        ..config()
+    };
+    let mut s = d.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for n in 1..=10 {
+        for shard in 0..2 {
+            let append = Append {
+                member: member_of(shard),
+                required_slot: Slot(12),
+                committed: off(0),
+                records: vec![record_of(shard, n, 4)],
+            };
+            call(&mut s, StoreOp::Append(append)).unwrap();
+        }
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    let block = damage::written(&d).swap_remove(0);
+    let of_other = |key: &EpochKey| *key == member_of(1).key;
+    let chunk = block.keys.iter().position(of_other).unwrap();
+    d.corrupt(&block.path, block.chunks[chunk].0 + 6, 0x80)
+        .unwrap();
+    let page = StoreOp::Read(ReadOp {
+        key: member_of(0).key,
+        select: Select::Copy,
+        ..read(10)
+    });
+    let StoreReply::Page(page) = call(&mut s, page).unwrap() else {
+        panic!()
+    };
+    assert_eq!(page.scanned_through, off(10));
+    let more = |shard| {
+        StoreOp::Append(Append {
+            member: member_of(shard),
+            required_slot: Slot(12),
+            committed: off(0),
+            records: vec![record_of(shard, 11, 4)],
+        })
+    };
+    call(&mut s, more(0)).unwrap();
+    assert_eq!(call(&mut s, more(1)), Err(StoreError::Dirty));
+}
+
 #[test]
 fn a_page_that_goes_on_is_given_up_when_its_time_is_over() {
     let mut late = 0;
@@ -406,4 +455,49 @@ fn a_store_knows_of_no_block_that_is_trimmed() {
         ..config()
     };
     assert_eq!(d.open(cfg).unwrap().listed(), (1, 3));
+}
+
+#[test]
+fn what_stays_of_a_batch_keeps_its_places_and_its_room() {
+    let mut batch = partition::Batch::new(1 << 20).unwrap();
+    let room = batch.records.capacity();
+    for n in 1..=6 {
+        for shard in 0..2 {
+            batch.extend(member_of(shard).key, [record_of(shard, n, 4)]);
+        }
+    }
+    let bytes = batch.bytes;
+    let (gone, kept) = (member_of(0).key, member_of(1).key);
+    batch.retain(|key| key == kept);
+    assert_eq!(batch.records.capacity(), room);
+    assert_eq!(batch.bytes, bytes / 2);
+    assert!(!batch.has(gone));
+    let of = batch.of(kept, off(3)).cloned();
+    let wanted: Vec<_> = (3..=6).map(|n| record_of(1, n, 4)).collect();
+    assert_eq!(of.collect::<Vec<_>>(), wanted);
+}
+
+#[test]
+fn no_more_stays_in_memory_than_the_limit() {
+    let mut recent = Recent::default();
+    // That is what the last three of them have.
+    let last = [(0, 7), (1, 7), (0, 8), (1, 8), (0, 9)];
+    let last = last.map(|(shard, n)| block::charge(&record_of(shard, n, 4)));
+    let limit = last.into_iter().sum();
+    for n in 1..=9 {
+        let records = (0..2).map(|shard| (member_of(shard).key, record_of(shard, n, 4)));
+        let held = [0, 1].map(|shard| (member_of(shard).key, range(n, n)));
+        // The third block and every third after it has nothing of the other.
+        let some = if n % 3 == 0 { 1 } else { 2 };
+        recent.add(&held[..some], records.take(some));
+        recent.shrink(limit);
+    }
+    let of = |shard: u32| {
+        let records = recent.of(member_of(shard).key, off(1));
+        let offsets = records.map(|r| r.position().offset().get());
+        offsets.collect::<Vec<_>>()
+    };
+    assert_eq!((of(0), of(1)), (vec![7, 8, 9], vec![7, 8]));
+    recent.shrink(0);
+    assert_eq!(recent.size(), 0);
 }

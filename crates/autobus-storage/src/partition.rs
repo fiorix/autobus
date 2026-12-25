@@ -120,12 +120,13 @@ impl Batch {
     }
 
     pub fn retain(&mut self, keeps: impl Fn(EpochKey) -> bool) {
-        let records = std::mem::take(&mut self.records);
-        self.clear();
-        for (key, record) in records {
-            if keeps(key) {
-                self.extend(key, [record]);
-            }
+        // In place: the room for them is set aside once and for all.
+        self.records.retain(|(key, _)| keeps(*key));
+        self.places.clear();
+        self.bytes = 0;
+        for (at, (key, record)) in self.records.iter().enumerate() {
+            self.places.entry(*key).or_default().push(at as u32);
+            self.bytes += block::charge(record);
         }
     }
 
@@ -821,13 +822,24 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         if valid_end > confirmed {
             ends.push((part, valid_end));
         }
-        file.unknown |= unreadable || (resync && end > valid_end);
+        file.unknown |= resync && end > valid_end;
         if file.unknown {
             eprintln!("{path} has a block that nobody can make out");
         }
         finish(file.measure(d, part));
     }
     let copies = merge_copies(copies);
+    // A copy that was on the disk when the last run ended, and of which the
+    // journal did not say so any more.
+    let mut news: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for copy in &copies {
+        news.entry(copy.key).or_default().push(copy.range);
+    }
+    news.retain(|key, found| {
+        let known = state.copies.get(key).map_or(&[][..], Vec::as_slice);
+        *found = without(&above(state.floors.of(*key), found), known);
+        !found.is_empty()
+    });
     let mut lost = BTreeMap::new();
     for (&key, known) in &state.copies {
         let at = copies.partition_point(|copy| copy.key < key);
@@ -871,10 +883,16 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             retired,
         });
     }
-    if !ends.is_empty() || !tails.is_empty() || high > state.high {
+    if !(ends.is_empty() && tails.is_empty() && news.is_empty()) || high > state.high {
         // Do not let the next crash turn a prefix we advertised into
-        // an unconfirmed write. Every contributing file was synced above.
-        changes.push(Entry::Rescanned { tails, ends });
+        // an unconfirmed write, or lose a copy that nobody misses. Every
+        // contributing file was synced above.
+        let copies = news.into_iter().collect();
+        changes.push(Entry::Rescanned {
+            tails,
+            copies,
+            ends,
+        });
         if high > state.high {
             changes.push(Entry::CopyScan(high));
         }

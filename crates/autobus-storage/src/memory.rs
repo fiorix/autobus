@@ -157,6 +157,10 @@ impl Memory {
     pub fn fill(&self) {
         self.image().filled = true;
     }
+    /// Makes room again where [`Self::fill`] left none.
+    pub fn make_room(&self) {
+        self.image().filled = false;
+    }
     /// Sets the size of the disk. A new image has no end.
     pub fn set_capacity(&self, bytes: u64) {
         self.image().capacity = Some(bytes);

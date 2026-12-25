@@ -350,6 +350,41 @@ fn a_start_without_room_makes_some_of_what_is_given_up() {
     }
 }
 
+// The first of the two that can go does not.
+#[test]
+fn a_start_without_room_goes_on_after_a_file_that_stays() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for n in 1..=3 {
+        call(&mut s, append(n, n)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        s.advance(MonoTime::from_millis(n * 3_600_000), 0);
+        drive(&mut s);
+    }
+    raise(&mut s, 2);
+    drive(&mut s);
+    call(&mut s, append(4, 4)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    assert_eq!(parts(&d), [1, 2, 3, 4]);
+    drop(s);
+    d.crash();
+    let begun = ["meta.journal.tmp", "meta.checkpoint.tmp"];
+    for path in begun {
+        Device(Arc::new(d.clone()))
+            .write_meta(path, b"half of it", false)
+            .unwrap();
+    }
+    d.fill();
+    // What was begun goes first.
+    d.inject(Fault::Remove(2));
+    let s = d.open(config()).unwrap();
+    assert!(!d.is_armed());
+    assert_eq!(begun.map(|path| d.bytes(path)), [None, None]);
+    // With the room that the other one made, it was tried again.
+    assert_eq!(parts(&d), [3, 4]);
+    assert_eq!(s.startup().epochs[0].durable, off(4));
+}
+
 // The journal cannot say that a file goes, and so it stays.
 #[test]
 fn a_file_stays_if_there_is_no_room_to_give_it_up() {
@@ -360,8 +395,13 @@ fn a_file_stays_if_there_is_no_room_to_give_it_up() {
     assert!(s.is_halted());
     assert_eq!(parts(&d), [1, 2]);
     drop(s);
+    let begun = "meta.checkpoint.tmp";
+    Device(Arc::new(d.clone()))
+        .write_meta(begun, b"", false)
+        .unwrap();
     let error = d.open(config()).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(d.bytes(begun), None);
     assert_eq!(parts(&d), [1, 2]);
 }
 
@@ -798,6 +838,92 @@ fn an_epoch_does_not_rest_while_records_are_on_their_way() {
     let found = &s.startup().epochs[0];
     assert_eq!((found.floor, found.durable), (off(0), off(9)));
     assert!(!found.clean, "{found:?}");
+}
+
+#[test]
+fn an_epoch_does_not_rest_while_a_flush_is_under_way() {
+    for fails in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 9)).unwrap();
+        let other = StoreOp::Append(append_to(second(), 1));
+        call(&mut s, other).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        // Nothing is in front of it.
+        call(&mut s, append(10, 11)).unwrap();
+        s.submit(StoreOp::Flush, NOW).unwrap();
+        raise(&mut s, 11);
+        s.advance(MonoTime::from_millis(60_000), 0);
+        if fails {
+            d.inject(Fault::Tear(0));
+        }
+        while s.step(Worker::Flusher) {
+            while s.poll().is_some() {}
+        }
+        let s = restart(s, &d);
+        let found = &s.startup().epochs[0];
+        let durable = if fails { 9 } else { 11 };
+        assert_eq!((found.floor, found.durable), (off(0), off(durable)));
+        assert!(!found.clean, "{found:?}");
+    }
+}
+
+// There would be a hole in front of them.
+#[test]
+fn what_follows_a_write_that_failed_is_not_written() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    call(&mut s, append(1, 9)).unwrap();
+    call(&mut s, StoreOp::Append(append_to(second(), 1))).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    call(&mut s, append(10, 11)).unwrap();
+    d.inject(Fault::Tear(0));
+    s.submit(StoreOp::Flush, NOW).unwrap();
+    // These wait behind the write.
+    s.submit(append(12, 13), NOW).unwrap();
+    let mut other = append_to(second(), 3);
+    other.records.remove(0);
+    s.submit(StoreOp::Append(other), NOW).unwrap();
+    drive(&mut s);
+    assert_eq!(call(&mut s, append(14, 14)), Err(StoreError::Dirty));
+    call(&mut s, StoreOp::Flush).unwrap();
+    let s = restart(s, &d);
+    let found = &s.startup().epochs;
+    assert_eq!(found[0].durable, off(9));
+    assert!(found[0].beyond.is_empty() && !found[0].clean);
+    assert_eq!(found[1].durable, off(3));
+}
+
+// The floor is past them, and the journal fails before they are on record.
+#[test]
+fn a_halt_names_every_epoch_with_records_on_their_way() {
+    for flushing in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 9)).unwrap();
+        call(&mut s, StoreOp::Append(append_to(second(), 1))).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        call(&mut s, append(10, 11)).unwrap();
+        if flushing {
+            s.submit(StoreOp::Flush, NOW).unwrap();
+        } else {
+            let fence = StoreOp::Fence {
+                member: second(),
+                applied: Slot(100),
+            };
+            s.submit(fence, NOW).unwrap();
+        }
+        raise(&mut s, 11);
+        d.inject(Fault::MetaSync);
+        let events = drive(&mut s);
+        assert!(s.is_halted());
+        let faults = events.iter().filter_map(|event| match event {
+            StoreEvent::Fault { key, .. } => Some(*key),
+            _ => None,
+        });
+        assert_eq!(faults.collect::<Vec<_>>(), [member().key], "{flushing}");
+        assert_eq!(events.last(), Some(&StoreEvent::Halted));
+    }
 }
 
 #[test]

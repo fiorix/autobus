@@ -157,6 +157,39 @@ fn mixed_spans_retain_the_original_tail_even_across_a_checkpoint() {
     );
 }
 
+// Nobody could compare it with what is not on disk yet.
+#[test]
+fn a_copy_for_a_member_waits_for_what_the_member_has_still_to_write() {
+    let mut s = running(&Memory::default());
+    call(&mut s, append(1, 3)).unwrap();
+    let Started::Pending(_) = s.submit(fence(), NOW).unwrap() else {
+        panic!()
+    };
+    while s.step(Worker::Flusher) {}
+    while s.poll().is_some() {}
+    let mut other = page(1, 3, Some(member()));
+    other.records[1] = record_with(2, b"other");
+    for op in [page(1, 3, Some(member())), other.clone()] {
+        let copy = s.submit(StoreOp::Install(op), NOW);
+        assert_eq!(copy, Err(StoreError::Busy));
+    }
+    call(&mut s, StoreOp::Flush).unwrap();
+    let copy = call(&mut s, StoreOp::Install(other));
+    assert_eq!(copy, Err(StoreError::Conflict));
+    call(&mut s, StoreOp::Install(page(1, 3, Some(member())))).unwrap();
+}
+
+fn record_with(n: u64, payload: &'static [u8]) -> Record {
+    Record::new(RecordFields {
+        position: record(n).position(),
+        timestamp_ms: record(n).timestamp_ms(),
+        headers: Bytes::new(),
+        payload: Bytes::from_static(payload),
+        msg_id: None,
+        queue: QueueName::new("a").unwrap(),
+    })
+}
+
 #[test]
 fn retries_compare_every_overlap_before_writing_and_never_change_a_decision() {
     let d = Memory::default();
@@ -165,14 +198,7 @@ fn retries_compare_every_overlap_before_writing_and_never_change_a_decision() {
     let before = (d.bytes(FILE), d.bytes("meta.journal"));
     assert_eq!(call(&mut s, spare(3, 4)), Ok(receipt));
     let mut conflict = page(1, 5, None);
-    conflict.records[3] = Record::new(RecordFields {
-        position: record(4).position(),
-        timestamp_ms: 40,
-        headers: Bytes::new(),
-        payload: Bytes::from_static(b"other"),
-        msg_id: None,
-        queue: QueueName::new("a").unwrap(),
-    });
+    conflict.records[3] = record_with(4, b"other");
     assert_eq!(
         call(&mut s, StoreOp::Install(conflict)),
         Err(StoreError::Conflict)
