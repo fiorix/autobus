@@ -34,6 +34,9 @@ pub struct StoreWork {
     /// The same disk, as asked by the threads that only read. One of them
     /// can wait for a bad spot while the others go on.
     pub reads: DiskWork,
+    /// The same disk, as asked by the thread that removes files whose
+    /// records are all trimmed. The others go on while it waits.
+    pub removals: DiskWork,
     /// The disk with the journal, also when it is the same.
     pub journal: DiskWork,
 }
