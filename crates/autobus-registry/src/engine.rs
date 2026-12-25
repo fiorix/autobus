@@ -287,10 +287,9 @@ pub(crate) struct Engine<F> {
     driving: Option<quepaxa::ProposalId>,
     /// When it may try again, if it could not.
     drive_from: MonoTime,
-    /// The slot that recorded the change that waits and whether it was
-    /// called off, and since when this voter could have put that to
-    /// consensus.
-    ready: Option<((Slot, bool), MonoTime)>,
+    /// The slot that recorded the change that waits, and since when this
+    /// voter could have put it to consensus.
+    ready: Option<(Slot, MonoTime)>,
     /// The slot that recorded a change which consensus can never accept.
     impossible: Option<Slot>,
     contact: Contact,
@@ -702,7 +701,7 @@ impl<F: Files> Engine<F> {
         let Some(header) = quepaxa::peek_header(&frame) else {
             return;
         };
-        if !self.registry.is_banned(origin.peer)
+        if !self.registry.is_shut_out(origin.peer)
             && !origin.dialed
             && Some(header.from) == self.replica_of(origin.peer.node)
             && link_class(header.class()) == origin.class

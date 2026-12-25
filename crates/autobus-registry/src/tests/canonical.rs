@@ -10,6 +10,7 @@ use autobus_core::registry::{
 use sha2::{Digest, Sha256};
 
 use super::leaving::{cancel, demote};
+use super::shut_out::{block, remove, unblock};
 use super::*;
 use crate::record::Record;
 use crate::reports::Report;
@@ -269,6 +270,36 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     let command = cancel(change.requested);
     run(&mut rig, 1, command).expect("called off");
     let elected = rig.decide(&[1, 2, 3, 4]);
+
+    // One node is blocked in spite of what speaks against it, and let in
+    // again. Another one comes and is removed before it ever ran.
+    let changed = |rig: &Rig, node| rig.view().nodes[&NodeId(node)].changed;
+    let command = block(4, changed(&rig, 4), false);
+    run(&mut rig, 1, command).expect_err("it has a part in much");
+    let command = block(4, changed(&rig, 4), true);
+    run(&mut rig, 1, command).expect("blocked");
+    let command = remove(4, changed(&rig, 4), true);
+    run(&mut rig, 1, command).expect_err("it votes");
+    let command = unblock(4, changed(&rig, 4));
+    run(&mut rig, 1, command).expect("let in");
+    let command = Command::Admit {
+        token,
+        secret_sha256: [8; 32],
+        expires_ms: 600_000_000,
+        key: NodeKey([10; 32]),
+        url: "https://node-6.test".to_owned(),
+        zone: None,
+        roles: Roles::STORAGE,
+        weight: 1,
+    };
+    run(&mut rig, 2, command).expect("admitted");
+    let command = remove(6, changed(&rig, 6), true);
+    run(&mut rig, 1, command).expect_err("it is active");
+    let command = block(6, changed(&rig, 6), false);
+    run(&mut rig, 1, command).expect("blocked");
+    let command = remove(6, changed(&rig, 6), false);
+    run(&mut rig, 1, command).expect("removed");
+
     run(&mut rig, 1, demote(elected.0, 2)).expect("recorded");
 
     // Two nodes are full and one drains, for a while and in spite of what
@@ -323,7 +354,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=25).filter(|kind| *kind != 2).collect();
+    let all: Vec<u8> = (1..=28).filter(|kind| *kind != 2).collect();
     assert_eq!(kinds, all);
 }
 
@@ -526,9 +557,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "d22b8e9610e4f867d765d6ae429a439078adc7ef69acfaf37480c5d94284a4d2",
-    "3167de74295f6a82320617723e6fdb9f8ba0cbbdac226ccfa5fdbda8ce0c2ec2",
-    "9e82b9b1acda61416bcd5f77e02b27564e2742c0b9ad20fa2c726dde0f91f236",
+    "065722f2c9a93e474db0a2e5a243d030e6ab98350cb8ca86f37b89aa741ba588",
+    "de06c17bbe759e2fbd320f40e18472368589b08e88b8d6de2c40e05fd99a37c3",
+    "ddd9ee20a95dacfc08c65b51c4f67bc13e3d9428e8faf737bc8e1ff828d7fc89",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never

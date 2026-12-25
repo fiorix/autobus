@@ -58,11 +58,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, Slot};
-use autobus_core::registry::{Command, NodeState, NodeView, RegistryView};
+use autobus_core::registry::{Command, NodeView, RegistryView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
-use crate::view::is_banned;
+use crate::view::{is_banned, is_shut_out};
 use crate::voters::LEAD_TIME;
 
 /// The paths that have to work before a report is taken back.
@@ -514,7 +514,6 @@ fn votes(view: &RegistryView, node: NodeId) -> bool {
 
 /// The boot of `node`, if that has reason to answer.
 fn running(node: &NodeView) -> Option<Slot> {
-    let takes_part = matches!(node.state, NodeState::Active | NodeState::Draining);
     node.boot
-        .filter(|boot| takes_part && !node.stopped && !is_banned(node, *boot))
+        .filter(|boot| !is_shut_out(node) && !node.stopped && !is_banned(node, *boot))
 }

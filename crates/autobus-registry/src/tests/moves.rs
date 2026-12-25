@@ -6,13 +6,17 @@ use autobus_core::id::Epoch;
 use autobus_core::registry::{Concern, Moves, NodeView, Phase, STALLED_AFTER_MS, SettingsChange};
 
 use super::canonical::Random;
+use super::leaving::demote;
+use super::shut_out::{block, remove, unblock};
+use super::voters::promote;
 use super::*;
 use crate::SnapshotError;
+use crate::view::is_shut_out;
 
 const SECOND_MS: u64 = 1_000;
 
 impl Rig {
-    fn changed(&self, node: u64) -> Slot {
+    pub(super) fn changed(&self, node: u64) -> Slot {
         self.view().nodes[&NodeId(node)].changed
     }
 
@@ -51,7 +55,7 @@ impl Rig {
     }
 
     /// The shards that are handed off.
-    fn unresolved(&self) -> Vec<ShardId> {
+    pub(super) fn unresolved(&self) -> Vec<ShardId> {
         let view = self.view();
         let is_handed_off = |shard: &&Arc<ShardView>| shard.unresolved().next().is_some();
         let shards = view.shards.iter().filter(is_handed_off);
@@ -59,7 +63,7 @@ impl Rig {
     }
 
     /// The shards whose open epoch names `node`.
-    fn held_by(&self, node: u64) -> Vec<ShardId> {
+    pub(super) fn held_by(&self, node: u64) -> Vec<ShardId> {
         let view = self.view();
         let holds = |shard: &&Arc<ShardView>| {
             shard.current().is_some_and(|epoch| {
@@ -72,12 +76,13 @@ impl Rig {
     }
 
     /// Ends the handoff of `shard` as members do that never got a record.
-    fn finish(&mut self, shard: ShardId) {
+    pub(super) fn finish(&mut self, shard: ShardId) {
         let view = self.view();
         for epoch in view.shard(shard).expect("a shard").unresolved() {
             while self.epoch(epoch.key).phase != Phase::Recovered {
                 let command = self.next_step(epoch.key);
-                self.run(command).expect("goes on");
+                let from = self.speaker();
+                self.apply(from, command).expect("goes on");
             }
         }
     }
@@ -87,13 +92,53 @@ impl Rig {
         let epoch = self.epoch(key);
         match epoch.phase {
             Phase::Decided if epoch.stopped => self.recovered(key, &[]),
-            Phase::Decided => self.stop(key, 0),
+            Phase::Decided if self.is_heard(epoch.sequencer) => self.stop(key, 0),
+            Phase::Decided => Command::StopSequencer {
+                key,
+                sequencer: epoch.sequencer,
+                evidence: StopEvidence::Operator {
+                    key: ADMIN,
+                    reason: "nobody hears it".to_owned(),
+                },
+            },
             _ => {
                 let members = epoch.replicas.iter().map(|member| member.node.0);
-                let tails: Vec<_> = members.map(|node| (node, tail(false, 0, 0))).collect();
+                let is_heard = |id: &u64| self.is_heard(self.incarnation(*id));
+                let members: Vec<_> = members.filter(is_heard).collect();
+                if members.is_empty() {
+                    return self.given_up(key);
+                }
+                // Without the word of all members only a clean tail tells
+                // that nothing is missing.
+                let clean = members.len() < epoch.replicas.len();
+                let members = members.into_iter();
+                let tails: Vec<_> = members.map(|node| (node, tail(clean, 0, 0))).collect();
                 self.decided(key, &tails)
             }
         }
+    }
+
+    /// The end of `key` if nobody is there to close it.
+    fn given_up(&self, key: EpochKey) -> Command {
+        let mut request_id = [0; 16];
+        request_id[..8].copy_from_slice(&self.registry.next_slot().0.to_le_bytes());
+        let epoch = self.epoch(key);
+        Command::AbandonEpoch {
+            request_id,
+            by: ADMIN,
+            key,
+            sequencer: epoch.sequencer,
+            members: epoch.replicas,
+            waive_order: true,
+            accept_loss: true,
+            reason: "nobody hears any of its members".to_owned(),
+        }
+    }
+
+    /// Whether what `boot` says counts.
+    fn is_heard(&self, boot: Incarnation) -> bool {
+        let node = &self.view().nodes[&boot.node];
+        !is_shut_out(node) && !node.banned.contains(&boot)
     }
 
     /// The first node that runs.
@@ -103,7 +148,7 @@ impl Rig {
         up.map(|(id, _)| self.incarnation(id.0))
     }
 
-    fn finish_all(&mut self) {
+    pub(super) fn finish_all(&mut self) {
         for shard in self.unresolved() {
             self.finish(shard);
         }
@@ -492,11 +537,11 @@ fn a_shard_without_a_further_epoch_is_not_closed_for_a_move() {
     assert_ne!(after[1], before[1], "and is in nobody's way");
 }
 
-fn too_few(left: u32, need: u32) -> Concern {
+pub(super) fn too_few(left: u32, need: u32) -> Concern {
     Concern::TooFewStores { left, need }
 }
 
-fn refused(concerns: &[Concern]) -> Outcome {
+pub(super) fn refused(concerns: &[Concern]) -> Outcome {
     let concerns = concerns.to_vec();
     Err(Rejected::Unsafe { concerns })
 }
@@ -547,7 +592,7 @@ fn an_operator_reads_what_speaks_against_a_drain_and_can_insist() {
 }
 
 #[test]
-fn only_an_admin_drains_and_only_a_node_that_takes_part() {
+fn only_an_admin_drains_and_only_a_node_that_is_known() {
     let mut rig = Rig::new(1, 1, 3);
     let stranger = ClientKey([0; 32]);
     let expect = rig.changed(2);
@@ -568,22 +613,17 @@ fn only_an_admin_drains_and_only_a_node_that_takes_part() {
     for command in [drain(9, expect, true), undrain(9, expect)] {
         assert_eq!(rig.run(command), Err(Rejected::UnknownNode));
     }
-    for state in [NodeState::Blocked, NodeState::Removed] {
-        rig.set_state(3, state);
-        let expect = rig.changed(3);
-        for command in [drain(3, expect, true), undrain(3, expect)] {
-            assert_eq!(rig.run(command), Err(Rejected::Invalid));
-        }
-    }
 }
 
 /// `first` applies, comes again, is undone by what `undo` makes of the slot
 /// that it named, and comes once more.
-fn comes_late(rig: &mut Rig, first: &Command, undo: impl Fn(Slot) -> Command) {
+pub(super) fn comes_late(rig: &mut Rig, first: &Command, undo: impl Fn(Slot) -> Command) {
     let changed = |outcome: Outcome| match outcome {
         Ok(
             Applied::Drain { changed }
             | Applied::Undrain { changed }
+            | Applied::Block { changed }
+            | Applied::Unblock { changed }
             | Applied::SetConfig { changed },
         ) => changed,
         other => panic!("{other:?}"),
@@ -716,7 +756,8 @@ fn an_operator_reads_what_a_change_of_settings_leads_to() {
 
 const NODES: u64 = 6;
 
-/// Many shards on a few nodes that come and go, drain and fill up.
+/// Many shards on a few nodes that come and go, drain and fill up, vote or
+/// not, are blocked, let in again and removed.
 struct Crowd {
     rig: Rig,
     random: Random,
@@ -738,6 +779,7 @@ impl Crowd {
         (1..=NODES).for_each(|node| {
             rig.boot(node);
         });
+        rig.hand_votes(&[1, 2, 3]);
         Self {
             rig,
             random,
@@ -753,10 +795,11 @@ impl Crowd {
         let id = 1 + self.random.below(NODES);
         let node = self.node(id);
         let Some(from) = self.rig.speaker() else {
-            self.rig.boot(id);
+            let members = (1..=NODES).find(|id| !is_shut_out(&self.node(*id)));
+            self.rig.boot(members.expect("most voters are"));
             return;
         };
-        let command = match self.random.below(16) {
+        let command = match self.random.below(22) {
             0 => drain(id, node.changed, self.random.below(2) == 0),
             1 => undrain(id, node.changed),
             2 => {
@@ -776,7 +819,7 @@ impl Crowd {
                 self.rig.down(id).expect("down");
                 return;
             }
-            6 | 7 if !node.up => {
+            6 | 7 if !node.up && !is_shut_out(&node) => {
                 self.rig.boot(id);
                 return;
             }
@@ -786,6 +829,10 @@ impl Crowd {
                 return;
             }
             9..=11 => return self.tick(),
+            16 | 17 => block(id, node.changed, self.random.below(2) == 0),
+            18 => unblock(id, node.changed),
+            19 | 20 => remove(id, node.changed, self.random.below(2) == 0),
+            21 if self.random.below(4) == 0 => return self.elect(id),
             _ => {
                 let shards = self.rig.unresolved();
                 if shards.is_empty() {
@@ -798,17 +845,89 @@ impl Crowd {
                 self.rig.next_step(epoch.key)
             }
         };
+        let held = self.rig.held_by(id);
         let outcome = self.rig.apply(Some(from), command);
-        let is_answer = matches!(outcome, Ok(_) | Err(Rejected::Unsafe { .. }));
+        let now = self.node(id);
+        let is_answer = match &outcome {
+            Ok(Applied::Block { .. }) => {
+                // Whatever the limits are.
+                let unresolved = self.rig.unresolved();
+                assert!(held.iter().all(|shard| unresolved.contains(shard)));
+                self.seen.insert("blocked");
+                now.state == NodeState::Blocked
+            }
+            Ok(Applied::Unblock { .. }) => {
+                self.seen.insert("let in");
+                now.state == NodeState::Active
+            }
+            Ok(Applied::Remove { .. }) => {
+                self.seen.insert("removed");
+                assert_eq!(held, []);
+                now.state == NodeState::Removed
+            }
+            Ok(_) | Err(Rejected::Unsafe { .. }) => true,
+            Err(Rejected::NodeIs { state }) => *state == node.state,
+            Err(Rejected::StillVotes) => {
+                let voters = &self.rig.view().cluster.voters;
+                voters.contains(&node.replica)
+            }
+            Err(Rejected::StillAssigned { .. }) => {
+                let shards = self.rig.view().shards.clone();
+                let mut epochs = shards.iter().flat_map(|shard| &shard.epochs);
+                let id = NodeId(id);
+                epochs.any(|epoch| {
+                    let is_named = epoch.sequencer.node == id || epoch.replica(id).is_some();
+                    epoch.phase != Phase::Recovered && is_named
+                })
+            }
+            Err(_) => false,
+        };
         assert!(is_answer, "{outcome:?}");
+        if is_shut_out(&now) {
+            assert!(!now.up && self.rig.held_by(id).is_empty());
+        }
+    }
+
+    /// Has node `id` vote from now on, or no more.
+    fn elect(&mut self, id: u64) {
+        let cluster = self.rig.view().cluster.clone();
+        let votes = cluster.voters.contains(&self.node(id).replica);
+        let command = if votes {
+            demote(cluster.elected.0, id)
+        } else {
+            promote(cluster.elected.0, &[id])
+        };
+        let from = self.rig.speaker();
+        let voters = match self.rig.apply(from, command) {
+            Ok(Applied::Promote { voters } | Applied::Demote { voters }) => voters,
+            Err(Rejected::NotReady { .. } | Rejected::Unsafe { .. } | Rejected::Invalid) => return,
+            other => panic!("{other:?}"),
+        };
+        let blocked = self.rig.apply(from, block(1, self.node(1).changed, true));
+        let is_refused = matches!(
+            blocked,
+            Err(Rejected::ChangePending | Rejected::NodeIs { .. })
+        );
+        assert!(is_refused || self.node(1).state == NodeState::Blocked);
+        let voters: Vec<u32> = voters.iter().map(|voter| voter.0).collect();
+        self.rig.decide(&voters);
+        self.seen.insert(if votes {
+            "a voter less"
+        } else {
+            "a voter more"
+        });
     }
 
     /// Lets time pass, and holds what a tick starts to what it may start.
     fn tick(&mut self) {
-        let Some(from) = (1..=NODES).find(|id| self.node(*id).up) else {
+        let before = self.rig.view();
+        let votes = |id: &u64| {
+            let node = &before.nodes[&NodeId(*id)];
+            node.up && before.cluster.voters.contains(&node.replica)
+        };
+        let Some(from) = (1..=NODES).find(votes) else {
             return;
         };
-        let before = self.rig.view();
         let delta_ms = [SECOND_MS, 20_000, 60_000][self.random.below(3) as usize];
         let base_seq = before.tick_seq;
         let tick = Command::Tick { base_seq, delta_ms };
@@ -880,10 +999,26 @@ impl Crowd {
     /// Everybody comes back and every handoff ends, until nothing moves any
     /// more. Whoever drains is in no epoch then, if there is room elsewhere.
     fn settle(&mut self) {
-        (1..=NODES).for_each(|id| {
-            self.rig.boot(id);
-        });
-        self.rig.limit(2, 0);
+        for id in 1..=NODES {
+            if !is_shut_out(&self.node(id)) {
+                self.rig.boot(id);
+            }
+        }
+        for id in 1..=NODES {
+            let node = self.node(id);
+            if node.state == NodeState::Blocked && self.random.below(2) == 0 {
+                let from = self.rig.speaker();
+                let outcome = self.rig.apply(from, unblock(id, node.changed));
+                outcome.expect("nothing speaks against it");
+                self.rig.boot(id);
+            }
+        }
+        let expect = self.rig.view().cluster.configured;
+        let from = self.rig.speaker();
+        let outcome = self
+            .rig
+            .apply(from, set_config(expect, limits(2, 0), false));
+        outcome.expect("may change");
         for _ in 0..40 {
             self.rig.finish_all();
             self.tick();
@@ -933,11 +1068,16 @@ fn moves_stay_within_the_limits_whatever_happens() {
     let all = [
         "a move beside a stall",
         "a pause",
+        "a voter less",
+        "a voter more",
+        "blocked",
         "drained",
+        "let in",
         "moves",
         "no place",
         "no place in the end",
         "no slot",
+        "removed",
         "several moves at once",
     ];
     assert_eq!(seen, BTreeSet::from(all));

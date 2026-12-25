@@ -870,6 +870,43 @@ pub enum Command {
         /// The change: the slot that recorded it.
         requested: Slot,
     },
+    /// Shuts a node out: nobody talks to it any more, its open epochs end at
+    /// once, and what it holds counts as out of reach. It can be let in again
+    /// with all it has.
+    Block {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The node, which is active or drains.
+        node: NodeId,
+        /// The last change of the node that the admin saw
+        /// ([`NodeView::changed`]).
+        expect: Slot,
+        /// Whether to pass over the concerns that an operator may pass over.
+        force: bool,
+    },
+    /// Lets a blocked node in again. It is active then, also if it drained
+    /// before, and takes seats again.
+    Unblock {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The node.
+        node: NodeId,
+        /// The last change of the node that the admin saw.
+        expect: Slot,
+    },
+    /// Takes a node out for good, with its key: it can come back only as
+    /// another one. It must have no part in anything any more, so it is
+    /// drained or blocked first, and no voter.
+    Remove {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The node.
+        node: NodeId,
+        /// The last change of the node that the admin saw.
+        expect: Slot,
+        /// Whether to pass over the concerns that an operator may pass over.
+        force: bool,
+    },
 }
 
 impl Command {
@@ -886,6 +923,9 @@ impl Command {
             | Self::CancelVoters { by, .. }
             | Self::Drain { by, .. }
             | Self::Undrain { by, .. }
+            | Self::Block { by, .. }
+            | Self::Unblock { by, .. }
+            | Self::Remove { by, .. }
             | Self::SetConfig { by, .. }
             | Self::AbandonEpoch { by, .. } => Some(*by),
             // A stop that an operator confirms is the operator's command,
@@ -947,6 +987,9 @@ codec_enum!(Command {
     23 => Capacity { incarnation, full },
     24 => Demote { by, expect, node },
     25 => CancelVoters { by, requested },
+    26 => Block { by, node, expect, force },
+    27 => Unblock { by, node, expect },
+    28 => Remove { by, node, expect, force },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1129,6 +1172,21 @@ pub enum Applied {
     /// It is on record that the change is not wanted any more. The view tells
     /// how it ends.
     CancelVoters,
+    /// The node is shut out.
+    Block {
+        /// The slot of its last change.
+        changed: Slot,
+    },
+    /// The node is let in.
+    Unblock {
+        /// The slot of its last change.
+        changed: Slot,
+    },
+    /// The node is out for good.
+    Remove {
+        /// The slot of its last change.
+        changed: Slot,
+    },
 }
 
 codec_enum!(Applied {
@@ -1158,6 +1216,9 @@ codec_enum!(Applied {
     23 => Capacity,
     24 => Demote { voters },
     25 => CancelVoters,
+    26 => Block { changed },
+    27 => Unblock { changed },
+    28 => Remove { changed },
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1284,6 +1345,18 @@ pub enum Rejected {
         /// All that speaks against it, at least one.
         concerns: Vec<Concern>,
     },
+    /// The command does not lead from the state that the node is in.
+    NodeIs {
+        /// That state.
+        state: NodeState,
+    },
+    /// The node is a voter, or is about to become one or to stop being one.
+    StillVotes,
+    /// Epochs that are open or not recovered name the node.
+    StillAssigned {
+        /// How many shards have one.
+        shards: u32,
+    },
 }
 
 /// What speaks against a command of an operator.
@@ -1318,6 +1391,34 @@ pub enum Concern {
         /// The retention now.
         now_ms: u64,
     },
+    /// The recovery of epochs that are not finished has to do without the
+    /// node, and may find less.
+    Unfinished {
+        /// How many shards have such an epoch.
+        shards: u32,
+    },
+    /// Nobody can read some records for as long as the node is shut out: it
+    /// has the only copy.
+    HidesLastCopy {
+        /// How many shards have such records.
+        shards: u32,
+    },
+    /// Some records would be gone for good, with readers that wait for them:
+    /// the node has the only copy, and nobody declared them lost.
+    TakesLastCopy {
+        /// How many shards have such records.
+        shards: u32,
+    },
+    /// The node has a copy of records that are retained. Others have them as
+    /// well, and fewer once it is gone.
+    HasCopies {
+        /// How many shards have such records.
+        shards: u32,
+        /// How long it takes until the last of them is trimmed, if the shards
+        /// go on as they do. Never, if one of these shards has no open epoch:
+        /// nothing says of its newest records how old they are.
+        for_ms: Option<u64>,
+    },
 }
 
 codec_enum!(Concern {
@@ -1326,12 +1427,17 @@ codec_enum!(Concern {
     2 => NoMajority { left, need },
     3 => Replication { now },
     4 => ShorterRetention { now_ms },
+    5 => Unfinished { shards },
+    6 => HidesLastCopy { shards },
+    7 => TakesLastCopy { shards },
+    8 => HasCopies { shards, for_ms },
 });
 
 impl Concern {
-    /// Whether an operator can pass over it with `--force`.
+    /// Whether an operator can pass over it with `--force`. That holds for
+    /// what can be taken back, and for what an operator can know better.
     pub fn yields_to_force(&self) -> bool {
-        !matches!(self, Self::NoMajority { .. })
+        !matches!(self, Self::NoMajority { .. } | Self::TakesLastCopy { .. })
     }
 }
 
@@ -1363,6 +1469,9 @@ codec_enum!(Rejected {
     24 => Trimmed { floor },
     25 => Changed { current },
     26 => Unsafe { concerns },
+    27 => NodeIs { state },
+    28 => StillVotes,
+    29 => StillAssigned { shards },
 });
 
 /// The result of applying one command.
@@ -2434,6 +2543,23 @@ mod tests {
                 by: ClientKey([0x44; 32]),
                 requested: Slot(14),
             },
+            Command::Block {
+                by: ClientKey([0x44; 32]),
+                node: NodeId(3),
+                expect: Slot(91),
+                force: true,
+            },
+            Command::Unblock {
+                by: ClientKey([0x44; 32]),
+                node: NodeId(3),
+                expect: Slot(92),
+            },
+            Command::Remove {
+                by: ClientKey([0x44; 32]),
+                node: NodeId(3),
+                expect: Slot(93),
+                force: false,
+            },
         ]
     }
 
@@ -2443,8 +2569,8 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..26)
-            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24 | 25))
+        let expected: Vec<bool> = (0..29)
+            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=28))
             .collect();
         assert_eq!(authors, expected);
     }
@@ -2540,10 +2666,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[26]),
+            Command::from_slice(&[29]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 26
+                tag: 29
             })
         );
     }
@@ -2668,6 +2794,9 @@ mod tests {
                 voters: vec![ReplicaId(1), ReplicaId(3)],
             },
             Applied::CancelVoters,
+            Applied::Block { changed: Slot(92) },
+            Applied::Unblock { changed: Slot(93) },
+            Applied::Remove { changed: Slot(94) },
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -2737,8 +2866,24 @@ mod tests {
                     Concern::ShorterRetention {
                         now_ms: 259_200_000,
                     },
+                    Concern::Unfinished { shards: 1 },
+                    Concern::HidesLastCopy { shards: 2 },
+                    Concern::TakesLastCopy { shards: 3 },
+                    Concern::HasCopies {
+                        shards: 40,
+                        for_ms: Some(7_200_000),
+                    },
+                    Concern::HasCopies {
+                        shards: 1,
+                        for_ms: None,
+                    },
                 ],
             },
+            Rejected::NodeIs {
+                state: NodeState::Blocked,
+            },
+            Rejected::StillVotes,
+            Rejected::StillAssigned { shards: 7 },
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
