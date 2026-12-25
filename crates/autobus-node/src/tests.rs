@@ -178,6 +178,16 @@ impl RegistryClient for Handle {
         request
     }
 
+    // One that can try nothing. The registry of several nodes can.
+    fn rehearse(&mut self, _: Command) -> RequestId {
+        self.requests += 1;
+        let request = RequestId(self.requests);
+        let reason = SubmitError::Busy;
+        let refused = RegistryEvent::Refused { request, reason };
+        self.events.push_back(refused);
+        request
+    }
+
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         self.requests += 1;
         let request = RequestId(self.requests);

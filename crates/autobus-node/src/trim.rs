@@ -250,6 +250,8 @@ mod tests {
                 settings: Settings::default(),
                 voters: vec![ReplicaId(1)],
                 change: None,
+                configured: Slot(0),
+                elected: Slot(0),
             }),
             nodes: Arc::default(),
             keys: Arc::default(),

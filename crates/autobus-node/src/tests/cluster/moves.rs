@@ -1,0 +1,292 @@
+//! Shards leave a node that drains or whose disk is full, a few at a time,
+//! while everybody goes on to publish and to read.
+
+use autobus_core::id::{ClientKey, ShardId};
+use autobus_core::ingress::AdminError;
+use autobus_core::registry::{Concern, NodeState, Rejected, SettingsChange};
+
+use super::*;
+
+// A queue in each shard.
+fn one_queue_per_shard() -> Vec<String> {
+    let in_shard = |shard| {
+        let names = (0..).map(|number| format!("queue-{number}"));
+        let mut names = names.filter(|name| shard_of(&queue(name), SHARDS) == ShardId(shard));
+        names.next().expect("every shard has queues")
+    };
+    (0..SHARDS).map(in_shard).collect()
+}
+
+impl Cluster {
+    // Asks `node` as an admin and returns what it says.
+    fn ask(&mut self, node: u64, command: Command, dry: bool) -> Result<Outcome, AdminError> {
+        let core = self.core(node);
+        match dry {
+            true => core.rehearse(52, ADMIN, command),
+            false => core.admin(52, ADMIN, command),
+        }
+        self.settle();
+        match self.core(node).take_answers().pop() {
+            Some((52, Answer::Outcome(outcome))) => outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn drain_of(&self, node: u64, force: bool) -> Command {
+        Command::Drain {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+            force,
+        }
+    }
+
+    fn undrain_of(&self, node: u64) -> Command {
+        Command::Undrain {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+        }
+    }
+
+    // How many open epochs have a seat on `node`.
+    fn seats(&self, node: u64) -> usize {
+        let view = self.view();
+        let open = view.shards.iter().filter_map(|shard| shard.current());
+        open.filter(|epoch| {
+            let mut stores = epoch.replicas.iter();
+            epoch.sequencer.node.0 == node || stores.any(|member| member.node.0 == node)
+        })
+        .count()
+    }
+
+    // An operator changes something, or takes something back. Returns
+    // whether the registry took it, as far as the node that was asked knows.
+    pub(super) fn operate(&mut self, dice: &mut Dice) -> bool {
+        let running = self.running_nodes();
+        let through = running[dice.roll(running.len() as u64) as usize];
+        let node = 1 + dice.roll(self.members.len() as u64);
+        let view = self.view();
+        let command = match dice.roll(10) {
+            0..=3 => self.drain_of(node, dice.roll(4) == 0),
+            4..=6 => self.undrain_of(node),
+            kind => {
+                let change = match kind {
+                    7 => SettingsChange {
+                        replication: Some(2 + dice.roll(2) as u8),
+                        ..SettingsChange::default()
+                    },
+                    _ => SettingsChange {
+                        max_planned_moves: Some(dice.roll(4) as u32),
+                        max_stalled_moves: Some(dice.roll(3) as u32),
+                        ..SettingsChange::default()
+                    },
+                };
+                Command::SetConfig {
+                    by: ADMIN,
+                    expect: view.cluster.configured,
+                    change: Box::new(change),
+                    force: true,
+                }
+            }
+        };
+        self.core(through).admin(900, ADMIN, command);
+        self.settle();
+        let answers = self.core(through).take_answers();
+        let taken = |(_, answer): &(u64, Answer)| matches!(answer, Answer::Outcome(Ok(Ok(_))));
+        answers.iter().any(taken)
+    }
+
+    // The operator goes home: moves may start, and there are nodes to go to.
+    pub(super) fn end_of_shift(&mut self) {
+        let configured = self.view().cluster.configured;
+        let change = SettingsChange {
+            max_planned_moves: Some(2),
+            max_stalled_moves: Some(2),
+            ..SettingsChange::default()
+        };
+        let command = Command::SetConfig {
+            by: ADMIN,
+            expect: configured,
+            change: Box::new(change),
+            force: true,
+        };
+        assert!(matches!(self.ask(1, command, false), Ok(Ok(_))));
+        for node in self.nodes() {
+            self.members[node as usize - 1].disk.set_full(false);
+        }
+        self.pass(1_000);
+        for node in self.nodes() {
+            if self.view().has_place() {
+                break;
+            }
+            let back = self.undrain_of(node);
+            assert!(matches!(self.ask(1, back, false), Ok(Ok(_))));
+        }
+        assert!(self.view().has_place());
+    }
+
+    // At rest nothing has to move any more.
+    pub(super) fn check_moved(&self, seed: u64) {
+        let view = self.view();
+        assert_eq!(view.moves(), Default::default(), "seed {seed}");
+        for shard in &view.shards {
+            let epoch = shard.current().expect("an epoch");
+            let copies = usize::from(view.cluster.settings.replication);
+            assert_eq!(epoch.replicas.len(), copies, "seed {seed}");
+        }
+        for (id, node) in view.nodes.iter() {
+            assert!(!node.full, "seed {seed}: node {id:?}");
+            let left = self.seats(id.0);
+            let drains = node.state == NodeState::Draining;
+            assert!(!drains || left == 0, "seed {seed}: {left} on node {id:?}");
+        }
+    }
+}
+
+#[test]
+fn a_node_drains_while_everybody_publishes() {
+    let mut cluster = Cluster::strict(4);
+    let names = one_queue_per_shard();
+    let node = cluster.sequencer("orders").expect("an epoch");
+    let through = 1 + node % 4;
+    let mut acked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut last: BTreeMap<&str, u64> = BTreeMap::new();
+    let (mut refused, mut longest) = (0, 0);
+    assert!(cluster.seats(node) > 0);
+    for round in 0..200 {
+        if round == 20 {
+            let drain = cluster.drain_of(node, false);
+            assert!(matches!(cluster.ask(through, drain, false), Ok(Ok(_))));
+        }
+        for name in &names {
+            // Every node publishes, the one that drains as well.
+            let from = 1 + round % 4;
+            match cluster.publish(from, name, None) {
+                Ok((epoch, offset, duplicate)) => {
+                    assert!(!duplicate);
+                    let place = format!("{epoch}:{offset}");
+                    acked.entry(name).or_default().push(place);
+                    let now = cluster.clock.0.0.get();
+                    let before = last.insert(name, now).unwrap_or(now);
+                    longest = longest.max(now - before);
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        cluster.pass(10);
+    }
+    println!("{refused} publishes refused, at most {longest} ms without one");
+    assert_eq!(cluster.seats(node), 0);
+    assert_eq!(cluster.view().moves(), Default::default());
+    // An orderly handoff: the sequencer that leaves says where it ends, and
+    // nothing has to be found out, compared or copied.
+    assert!(cluster.proposed().contains(&"SealClean"));
+    assert!(!cluster.proposed().contains(&"Decided"));
+    let kinds: BTreeSet<_> = cluster.carried.iter().copied().collect();
+    assert!(!kinds.contains("Verify") && !kinds.contains("Repair"));
+    // Nothing is lost, and nothing is there twice. The node that drained
+    // still serves what it has, and what it has not.
+    cluster.pass(1_000);
+    for name in &names {
+        for node in 1..=4 {
+            assert_eq!(cluster.read(node, name), acked[name.as_str()], "{name}");
+        }
+    }
+    // It comes back empty, and new epochs may go there.
+    let back = cluster.undrain_of(node);
+    assert!(matches!(cluster.ask(through, back, false), Ok(Ok(_))));
+    assert_eq!(cluster.view().nodes[&NodeId(node)].state, NodeState::Active);
+}
+
+#[test]
+fn a_node_with_a_full_disk_gets_no_seats_until_it_has_room() {
+    let mut cluster = Cluster::strict(5);
+    let is_full = |cluster: &Cluster, node| cluster.view().nodes[&NodeId(node)].full;
+    let node = cluster.sequencer("orders").expect("an epoch");
+    // It cannot tell anybody at first.
+    for other in cluster.nodes().filter(|other| *other != node) {
+        cluster.cut(node, other);
+    }
+    cluster.members[node as usize - 1].disk.set_full(true);
+    cluster.pass(2_000);
+    assert!(!is_full(&cluster, node));
+    for other in cluster.nodes().filter(|other| *other != node) {
+        cluster.heal(node, other);
+    }
+    for _ in 0..20 {
+        cluster.pass(1_000);
+    }
+    assert!(is_full(&cluster, node));
+    // It keeps the seats of epochs that nobody writes to. The others go to
+    // nodes that have room, with the first publish that it cannot store.
+    assert!(cluster.view().nodes[&NodeId(node)].up);
+    for name in one_queue_per_shard() {
+        let mut tries = 0..100;
+        while cluster.publish(1 + node % 5, &name, None).is_err() {
+            cluster.pass(100);
+            assert!(tries.next().is_some(), "{name} takes nothing");
+        }
+    }
+    assert_eq!(cluster.seats(node), 0);
+    // Whatever ends the epochs now, none begins there.
+    let next = cluster.sequencer("orders").expect("an epoch");
+    cluster.leave(next, &mut BTreeMap::new());
+    cluster.pass(5_000);
+    assert_eq!(cluster.seats(node), 0);
+    cluster.start(next);
+    cluster.pass(5_000);
+
+    cluster.members[node as usize - 1].disk.set_full(false);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    assert!(!is_full(&cluster, node));
+}
+
+#[test]
+fn a_dry_run_says_what_would_be_and_changes_nothing() {
+    let mut cluster = Cluster::strict(3);
+    let steps = |cluster: &Cluster| cluster.log.borrow().applied.len();
+    let before = steps(&cluster);
+    let drain = cluster.drain_of(2, false);
+    let concerns = vec![Concern::TooFewStores { left: 2, need: 3 }];
+    let unsafe_ = Ok(Err(Rejected::Unsafe { concerns }));
+    assert_eq!(cluster.ask(3, drain.clone(), true), unsafe_);
+    let forced = cluster.drain_of(2, true);
+    let would = cluster.ask(3, forced.clone(), true);
+    assert!(matches!(would, Ok(Ok(Applied::Drain { .. }))), "{would:?}");
+    assert_eq!(cluster.view().nodes[&NodeId(2)].state, NodeState::Active);
+    let drains = |cluster: &Cluster| {
+        let log = cluster.log.borrow();
+        let mut since = log.applied[before..].iter();
+        since.any(|(command, _)| matches!(command, Command::Drain { .. }))
+    };
+    assert!(!drains(&cluster));
+    // Only for the admin who would ask it for real.
+    let other = ClientKey([8; 32]);
+    cluster.core(3).rehearse(53, other, forced.clone());
+    let answers = cluster.core(3).take_answers();
+    let [(53, Answer::Outcome(Err(AdminError::NotAdmin)))] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    // The real one does what was foretold, and the same question now finds
+    // it done.
+    assert_eq!(cluster.ask(3, drain, false), unsafe_);
+    assert!(matches!(cluster.ask(3, forced.clone(), false), Ok(Ok(_))));
+    assert!(drains(&cluster));
+    assert_eq!(cluster.view().nodes[&NodeId(2)].state, NodeState::Draining);
+    // Its shards wait: there is nowhere to go for them.
+    assert!(!cluster.view().has_place());
+    // A node that cannot prove its state fresh says nothing about it.
+    cluster.cut(3, 1);
+    cluster.cut(3, 2);
+    cluster.core(3).rehearse(54, ADMIN, forced);
+    for _ in 0..30 {
+        cluster.pass(1_000);
+    }
+    let answers = cluster.core(3).take_answers();
+    let [(54, Answer::Outcome(Err(AdminError::NotReady)))] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+}

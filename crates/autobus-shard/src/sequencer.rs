@@ -771,6 +771,17 @@ impl Sequencer {
         }
     }
 
+    /// Whether this node is a member of the epoch as well.
+    pub fn stores_here(&self) -> bool {
+        self.members.iter().any(|member| member.replica == self.me)
+    }
+
+    /// Gives the epoch up, because the store of this node takes nothing. It
+    /// is what a member with a full disk brings about by refusing a store.
+    pub fn out_of_room(&mut self, now: MonoTime, out: &mut Vec<Output>) {
+        self.request_reseat(now, vec![self.me.node], out);
+    }
+
     /// Handles a request to stop for good, which arrived from `from`.
     pub fn on_stop(&mut self, from: NodeId, stop: Stop, out: &mut Vec<Output>) {
         if stop.key != self.key || stop.sequencer != self.me {
@@ -1931,6 +1942,27 @@ mod tests {
         );
         assert!(reseats(&out).is_empty());
         assert!(!seq.is_active());
+    }
+
+    #[test]
+    fn a_sequencer_whose_own_disk_is_full_gives_its_epoch_up() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        assert!(seq.stores_here());
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        out.clear();
+        seq.out_of_room(at(1), &mut out);
+        assert_eq!(reseats(&out), [(vec![1], 0)]);
+        assert!(!seq.is_active());
+        out.clear();
+        seq.publish(at(2), WALL, 2, message("orders", None), &mut out);
+        assert_eq!(acks(&out), [(2, Err(PublishError::ShardUnavailable))]);
+        // What it sent before can still be stored by all.
+        out.clear();
+        for member in 1..=3 {
+            stored(&mut seq, at(3), member, 1, &mut out);
+        }
+        assert_eq!(acks(&out), [(1, Ok((1, false)))]);
     }
 
     #[test]

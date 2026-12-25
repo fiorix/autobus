@@ -183,6 +183,10 @@ const MAX_FORWARDS: usize = 4_096;
 /// peer named and a first attempt did not reach.
 const CATCH_UP_PACE: Duration = Duration::from_millis(100);
 
+/// How long the node waits for the registry to show whether its disk is full
+/// before it says so again. The reports of commits wake it as often as that.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
+
 // A publish handed to the node that sequences its shard.
 struct Forwarding {
     token: Token,
@@ -293,6 +297,8 @@ struct Process {
     coordinator: Coordinator,
     holdings: Holdings,
     reports: Reports,
+    // Before when the registry is not told again whether the disk is full.
+    full_told: Option<MonoTime>,
 }
 
 // Messages and proposals waiting to be carried out.
@@ -345,10 +351,12 @@ struct Pull {
 }
 
 // What waits for a state with everything in it that was decided before.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum Question {
     // Somebody who asked for that state.
     View(AskId),
+    // Somebody who asked what a command would do to it.
+    Rehearsal(AskId, Box<Command>),
     // A read from a cursor that this node knows nothing of.
     Cursor(ReadId),
 }
@@ -448,6 +456,8 @@ pub struct Core<S, R, C> {
     fresh_next: Vec<Question>,
     // Commands proposed for a caller, by their submission.
     proposed: BTreeMap<RequestId, AskId>,
+    // Commands that are tried for a caller, and never proposed.
+    rehearsed: BTreeMap<RequestId, AskId>,
     answers: Vec<(AskId, Answer)>,
     // What the registry wants to know of other nodes' addresses.
     probes: Vec<Probe>,
@@ -640,6 +650,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             fresh: None,
             fresh_next: Vec::new(),
             proposed: BTreeMap::new(),
+            rehearsed: BTreeMap::new(),
             answers: Vec::new(),
             probes: Vec::new(),
             alerts: Vec::new(),
@@ -961,10 +972,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.ack(token, Err(PublishError::ShardUnavailable));
             return;
         }
-        if self.full {
-            self.ack(token, Err(PublishError::CapacityExhausted));
-            return;
-        }
         let shard = shard_of(&publish.queue, self.view.cluster.shard_count);
         let current = self.view.shard(shard).and_then(|shard| shard.current());
         let (now, wall_ms) = (self.now, self.wall_ms);
@@ -977,6 +984,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some(sequencer) = local {
             let mut out = Vec::new();
             let key = sequencer.key();
+            if self.full && sequencer.stores_here() && sequencer.is_active() {
+                // Others may have room. The registry has to know first that
+                // this node has none, or it could put the shard here again.
+                let known = self.view.nodes.get(&me).is_some_and(|node| node.full);
+                let why = if known && self.view.has_place() {
+                    sequencer.out_of_room(now, &mut out);
+                    PublishError::ShardUnavailable
+                } else {
+                    PublishError::CapacityExhausted
+                };
+                self.route_sequencer(key, out);
+                self.ack(token, Err(why));
+                return;
+            }
             sequencer.publish(now, wall_ms, token, publish, &mut out);
             self.stamped_ms = self.stamped_ms.max(sequencer.newest_ms());
             self.route_sequencer(key, out);
@@ -1510,6 +1531,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
+    /// Reports what the registry would make of one command of `caller`,
+    /// checked like [`admin`](Self::admin), and proposes nothing.
+    pub fn rehearse(&mut self, ask: AskId, caller: ClientKey, command: Command) {
+        self.tick();
+        let refused = if command.admin_key() != Some(caller) {
+            AdminError::NotAdmin
+        } else if self.is_over() || self.asks() >= MAX_ASKS {
+            AdminError::NotReady
+        } else {
+            let question = Question::Rehearsal(ask, Box::new(command));
+            self.fresh_next.push(question);
+            self.prove_fresh();
+            return;
+        };
+        self.answers.push((ask, Answer::Outcome(Err(refused))));
+    }
+
     /// Proposes one command of this node's own and reports what the
     /// registry made of it.
     pub fn propose(&mut self, ask: AskId, command: Command) {
@@ -1535,10 +1573,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .flat_map(|(_, asks)| asks)
                 .chain(std::mem::take(&mut self.fresh_next));
             for ask in waiting {
-                // A read that waited here has ended with the others.
-                if let Question::View(ask) = ask {
-                    self.answers.push((ask, Answer::View(Err(NotReady))));
+                match ask {
+                    Question::View(ask) => {
+                        self.answers.push((ask, Answer::View(Err(NotReady))));
+                    }
+                    Question::Rehearsal(ask, _) => self.not_rehearsed(ask),
+                    // The read has ended with the others.
+                    Question::Cursor(_) => {}
                 }
+            }
+            for (_, ask) in std::mem::take(&mut self.rehearsed) {
+                self.not_rehearsed(ask);
             }
             for (_, ask) in std::mem::take(&mut self.proposed) {
                 let unknown = Answer::Outcome(Err(AdminError::UnknownOutcome));
@@ -1598,7 +1643,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     fn asks(&self) -> usize {
         let covered = self.fresh.as_ref().map_or(0, |(_, asks)| asks.len());
-        covered + self.fresh_next.len() + self.proposed.len()
+        covered + self.fresh_next.len() + self.proposed.len() + self.rehearsed.len()
     }
 
     // Asks for the next barrier, if questions wait and none is in flight.
@@ -1620,6 +1665,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let view = proved.then(|| Arc::clone(&self.view)).ok_or(NotReady);
                     self.answers.push((ask, Answer::View(view)));
                 }
+                Question::Rehearsal(ask, command) if proved => {
+                    let request = self.registry.rehearse(*command);
+                    self.rehearsed.insert(request, ask);
+                }
+                Question::Rehearsal(ask, _) => self.not_rehearsed(ask),
                 Question::Cursor(id) => {
                     if let Some(opening) = self.doubted.remove(&id) {
                         match proved {
@@ -2221,7 +2271,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::Unknown { request, .. } if self.proposed.contains_key(&request) => {
                 self.answer_proposed(request, Err(AdminError::UnknownOutcome));
             }
-            RegistryEvent::Completed { .. }
+            RegistryEvent::Rehearsed {
+                request, outcome, ..
+            } => {
+                if let Some(ask) = self.rehearsed.remove(&request) {
+                    self.answers.push((ask, Answer::Outcome(Ok(outcome))));
+                }
+            }
+            RegistryEvent::Refused { request, .. } | RegistryEvent::Unknown { request, .. }
+                if self.rehearsed.contains_key(&request) =>
+            {
+                if let Some(ask) = self.rehearsed.remove(&request) {
+                    self.not_rehearsed(ask);
+                }
+            }
+            // The registry's own driver goes by it, and nothing here does.
+            RegistryEvent::VotersHoldAll(_)
+            | RegistryEvent::Completed { .. }
             | RegistryEvent::Barrier { .. }
             | RegistryEvent::Unknown { .. }
             | RegistryEvent::Refused { .. } => {}
@@ -2232,6 +2298,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.fresh
             .as_ref()
             .is_some_and(|(barrier, _)| *barrier == request)
+    }
+
+    // Nothing was proposed, so nothing is unknown.
+    fn not_rehearsed(&mut self, ask: AskId) {
+        let outcome = Err(AdminError::NotReady);
+        self.answers.push((ask, Answer::Outcome(outcome)));
     }
 
     fn answer_proposed(&mut self, request: RequestId, outcome: Result<Outcome, AdminError>) {
@@ -2310,6 +2382,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             boot,
             holdings: Holdings::new(boot, copied),
             reports: Reports::default(),
+            full_told: None,
             replica: Replica::new(boot, Arc::clone(&self.view)),
             sequencers: BTreeMap::new(),
             coordinator,
@@ -3014,6 +3087,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 let released = process.reports.due(now, latest_ms, &self.view, commits);
                 if let Some(released) = released {
                     self.work.push_back(Work::Propose(vec![released]));
+                }
+                // The view shows whether the last report arrived.
+                let node = self.view.nodes.get(&self.config.node);
+                let is_news = node.is_some_and(|node| node.full != self.full);
+                if is_news && process.full_told.is_none_or(|again| again <= now) {
+                    process.full_told = Some(now + TELL_AGAIN);
+                    self.work.push_back(Work::Propose(vec![Command::Capacity {
+                        incarnation: boot,
+                        full: self.full,
+                    }]));
                 }
             }
             self.each_sequencer(|sequencer, out| sequencer.on_timeout(now, out));

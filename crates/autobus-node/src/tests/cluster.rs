@@ -44,6 +44,7 @@ use crate::core::{Trace, Traced, pin_sets};
 use crate::{Answer, Clock, Config, Core, Outbound, Status};
 
 mod epochs;
+mod moves;
 mod trims;
 
 // How many of the nodes vote. They come first.
@@ -194,6 +195,10 @@ impl RegistryClient for Voice {
 
     fn submit(&mut self, commands: Vec<Command>) -> RequestId {
         self.client.submit(commands)
+    }
+
+    fn rehearse(&mut self, command: Command) -> RequestId {
+        self.client.rehearse(command)
     }
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
@@ -2424,6 +2429,8 @@ struct Covered {
     trims_told: u64,
     by_time: [u64; 2],
     behind: u64,
+    // What an operator changed.
+    orders: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2732,6 +2739,9 @@ struct Setting {
     apart: bool,
     // Records are retained for seconds, and time passes with every step.
     trims: bool,
+    // An operator drains nodes and takes that back, and changes settings.
+    // Now and then a disk is full.
+    moves: bool,
 }
 
 // Settings under which a schedule outlives what it published first.
@@ -2750,6 +2760,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         power,
         apart,
         trims,
+        moves,
     } = setting;
     let nodes = count as u64;
     let pairs: Vec<(u64, u64)> = (1..=nodes)
@@ -2759,6 +2770,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let bad = (damage).then_some(1 + seed % count as u64);
     let mut hits = Dice(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut operator = Dice(seed.wrapping_mul(0xa076_1d64_78bd_642f) | 1);
     let mut cluster = match trims {
         true => Cluster::with(count, short_retention()),
         false => Cluster::of(count),
@@ -2816,6 +2828,16 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             let tail = request(orders(), ReadStart::Tail, 100, step % 5 * 1_000);
             cluster.core(reader).read(800 + step, tail);
             cluster.pass(400);
+        }
+        if moves {
+            if operator.roll(4) == 0 {
+                covered.orders += u64::from(cluster.operate(&mut operator));
+            }
+            if operator.roll(20) == 0 {
+                let disk = &cluster.members[1 + step as usize % 2].disk;
+                disk.set_full(operator.roll(2) == 0);
+            }
+            cluster.pass(200);
         }
         match dice.roll(100) {
             0..=54 => {
@@ -2900,6 +2922,10 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         if !cluster.running(node) {
             cluster.start(node);
         }
+    }
+    if moves {
+        cluster.pass(1_000);
+        cluster.end_of_shift();
     }
     let mut held_up = None;
     if apart {
@@ -3000,6 +3026,9 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         !trims || matches!(&left[..], [one] if of_last(one)),
         "seed {seed}: not trimmed at rest: {left:?}"
     );
+    if moves {
+        cluster.check_moved(seed);
+    }
     check_served(seed, &history);
     if !damage {
         check_disks(seed, &cluster, &history);
@@ -4561,6 +4590,16 @@ fn random_schedules_with_a_short_retention_and_two_nodes_apart_trim_nothing_too_
     random_schedules(4, 20, setting);
 }
 
+#[test]
+fn random_schedules_with_an_operator_lose_nothing_they_acknowledged() {
+    let setting = Setting {
+        strict: true,
+        moves: true,
+        ..Setting::default()
+    };
+    random_schedules(5, 20, setting);
+}
+
 fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
@@ -4609,6 +4648,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.trimmed += covered.trimmed;
         total.trims_told += covered.trims_told;
         total.behind += covered.behind;
+        total.orders += covered.orders;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
         }
@@ -4638,6 +4678,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     assert!(!setting.trims || total.behind >= 5 * runs, "{total:?}");
     let by_time = total.by_time.iter().all(|reads| *reads >= runs);
     assert!(!setting.trims || by_time, "{total:?}");
+    assert!(!setting.moves || total.orders >= 3 * runs, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
 }
 
