@@ -7,11 +7,12 @@
 //! record early.
 
 use std::collections::BTreeMap;
+use std::iter;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Incarnation, Offset};
 use autobus_core::position::{Cursor, LogPoint};
-use autobus_core::registry::{Applied, CommitReport, Mark, Outcome, Phase, Rejected};
+use autobus_core::registry::{Applied, Mark, Outcome, Phase, Rejected, Release};
 
 use crate::apply::Changes;
 use crate::state::{EpochState, Shard, State};
@@ -21,29 +22,34 @@ impl State {
     pub(crate) fn released(
         &mut self,
         from: Incarnation,
-        commits: &[CommitReport],
+        commits: &[Release],
         changes: &mut Changes,
     ) -> Outcome {
         if commits.is_empty() {
             return Err(Rejected::Invalid);
         }
-        let mut committed: BTreeMap<EpochKey, Offset> = BTreeMap::new();
-        for report in commits {
+        let mut committed: BTreeMap<EpochKey, (Offset, u64)> = BTreeMap::new();
+        for release in commits {
+            let report = &release.commit;
             let known = self.locate(report.key).map(|at| self.epoch(at).sequencer);
             if report.sequencer != from || known.is_ok_and(|known| known != from) {
                 return Err(Rejected::NotPermitted);
             }
-            let most = committed.entry(report.key).or_insert(report.committed);
-            *most = report.committed.max(*most);
+            let (through, newest_ms) = committed.entry(report.key).or_default();
+            *through = report.committed.max(*through);
+            *newest_ms = release.newest_ms.max(*newest_ms);
         }
         let now_ms = self.clock.time_ms;
         let every_ms = self
             .cluster
             .settings
             .mark_every_ms(self.cluster.max_dedup_window_ms);
-        for (key, through) in committed {
-            let shard = self.shards.get_mut(key.shard.0 as usize);
-            if shard.is_some_and(|shard| shard.mark(key, through, now_ms, every_ms)) {
+        for (key, (through, newest_ms)) in committed {
+            let Some(shard) = self.shards.get_mut(key.shard.0 as usize) else {
+                continue;
+            };
+            if shard.may_mark(key, through, now_ms, every_ms) {
+                shard.mark(key, through, newest_ms);
                 changes.shards.insert(key.shard);
             }
         }
@@ -75,14 +81,13 @@ impl Shard {
         self.epochs.first().map(|epoch| epoch.point(epoch.floor))
     }
 
-    /// Notes that everything through `committed` of `key` is readable. That
-    /// is so only in the open epoch, and only while no epoch before it is
-    /// unresolved. Returns whether there is a new mark.
-    fn mark(&mut self, key: EpochKey, committed: Offset, now_ms: u64, every_ms: u64) -> bool {
+    /// Whether there is to be a new mark at `committed` of `key`. What is
+    /// committed is readable only in the open epoch, and only while no epoch
+    /// before it is unresolved.
+    fn may_mark(&self, key: EpochKey, committed: Offset, now_ms: u64, every_ms: u64) -> bool {
         let Some(open) = self.open().filter(|open| open.key == key) else {
             return false;
         };
-        let through = open.point(committed);
         let last = self.marks.last();
         let soon = last.is_some_and(|last| {
             last.since_ms
@@ -92,14 +97,24 @@ impl Shard {
         let known = last.map(|last| last.through).or(self.floor());
         let is_known = known
             .is_some_and(|known| known.offset >= committed && open.point(known.offset) == known);
-        if soon || is_known || self.has_unresolved() {
-            return false;
-        }
+        !(soon || is_known || self.has_unresolved())
+    }
+
+    /// Notes that everything through `committed` of `key` is readable, and
+    /// has no later timestamp than `newest_ms`.
+    fn mark(&mut self, key: EpochKey, committed: Offset, newest_ms: u64) {
+        // The clock of this sequencer can be behind that of an earlier one,
+        // whose records the mark covers as well.
+        let before = self.marks.last().map_or(self.trim_ms, |m| m.newest_ms);
         self.marks.push(Mark {
-            through,
+            through: LogPoint {
+                generation: key.generation,
+                epoch: key.epoch,
+                offset: committed,
+            },
             since_ms: None,
+            newest_ms: newest_ms.max(before),
         });
-        true
     }
 
     /// Starts the age of a new mark at `now_ms`, the time after a tick, and
@@ -122,15 +137,17 @@ impl Shard {
         let before = self.floor();
         // The latest covers the others. It stays for as long as a repair
         // keeps the floor below it.
-        let is_reached = self.trim_through(self.marks[latest].through);
+        let is_reached = self.trim_through(self.marks[latest]);
         let done = if is_reached { old } else { latest };
         self.marks.drain(..done);
         changed || done > 0 || self.floor() != before
     }
 
-    /// Trims through `point` as far as that is possible by now. Returns
+    /// Trims through `mark` as far as that is possible by now. Returns
     /// whether nothing is left to trim there.
-    fn trim_through(&mut self, point: LogPoint) -> bool {
+    fn trim_through(&mut self, mark: Mark) -> bool {
+        let point = mark.through;
+        let before = self.trim;
         let is_named = |epoch: &Arc<EpochState>| epoch.point(point.offset) == point;
         let Some(at) = self.epochs.iter().position(is_named) else {
             return true;
@@ -159,6 +176,11 @@ impl Shard {
                 epoch: key.epoch,
                 offset: most,
             });
+        }
+        // Epochs that held nothing, or nothing any more, take nothing with
+        // them. Whoever reads from a later time on has not missed them.
+        if self.trim != before {
+            self.trim_ms = mark.newest_ms;
         }
         is_reached
     }
@@ -192,6 +214,15 @@ impl Shard {
         ensure(
             first.map_or(self.trim.is_none(), trim),
             "a trim position that is not at the floor",
+        )?;
+        ensure(
+            self.trim.is_some() || self.trim_ms == 0,
+            "a timestamp of what is trimmed, and nothing is",
+        )?;
+        let newest = self.marks.iter().map(|mark| mark.newest_ms);
+        ensure(
+            iter::once(self.trim_ms).chain(newest).is_sorted(),
+            "a mark that covers less than the one before",
         )?;
 
         let place = |point: &LogPoint| {
