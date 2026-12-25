@@ -2,7 +2,7 @@
 //! longer make any.
 
 use autobus_core::id::{Permissions, TokenId};
-use autobus_core::registry::{KeyView, NodeChange, SettingsChange};
+use autobus_core::registry::{ExpectedState, KeyView, NodeChange, SettingsChange, StopEvidence};
 
 use super::leaving::{cancel, demote};
 use super::moves::{drain, set_config, undrain};
@@ -209,6 +209,11 @@ fn a_command_of_a_key_that_was_revoked_before_does_nothing() {
         max_planned_moves: Some(1),
         ..SettingsChange::default()
     };
+    let epoch = rig.epoch(rig.current());
+    let stop = StopEvidence::Operator {
+        key: SECOND,
+        reason: "gone".to_owned(),
+    };
     let mut commands = vec![
         token(SECOND, TOKEN, 5_000),
         Command::RevokeToken {
@@ -229,6 +234,36 @@ fn a_command_of_a_key_that_was_revoked_before_does_nothing() {
         promote(0, &[2]),
         demote(0, 1),
         cancel(Slot(0)),
+        Command::StopSequencer {
+            key: epoch.key,
+            sequencer: epoch.sequencer,
+            evidence: stop,
+        },
+        Command::AbandonEpoch {
+            request_id: [1; 16],
+            by: SECOND,
+            key: epoch.key,
+            sequencer: epoch.sequencer,
+            members: epoch.replicas.clone(),
+            waive_order: true,
+            accept_loss: true,
+            reason: "gone".to_owned(),
+        },
+        Command::ForceEnd {
+            request_id: [2; 16],
+            by: SECOND,
+            key: epoch.key,
+            expect: ExpectedState {
+                phase: epoch.phase,
+                version: None,
+            },
+            range: None,
+            reviewed: None,
+            gone: epoch.replicas.clone(),
+            answers: Vec::new(),
+            accept_loss: true,
+            reason: "gone".to_owned(),
+        },
     ];
     for command in &mut commands {
         *command = signed(SECOND, command.clone());
