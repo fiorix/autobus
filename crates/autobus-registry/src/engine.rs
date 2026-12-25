@@ -457,7 +457,7 @@ impl<F: Files> Engine<F> {
         check_limits(&seat.genesis)?;
         let garbled = |_| OpenError::Corrupt("the log does not decode");
         let (log, contents) = Log::open(files)?;
-        let checkpoint = Checkpoint::from_bytes(&contents.snapshot.into()).map_err(garbled)?;
+        let checkpoint = Checkpoint::from_bytes(&contents.snapshot).map_err(garbled)?;
         let mut records = checkpoint.records;
         for batch in &contents.records {
             records.extend(Vec::<Bytes>::from_slice(batch).map_err(garbled)?);

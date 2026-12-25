@@ -6,18 +6,45 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use autobus_core::disk::DiskCalls;
 
+/// Files of one directory, to be read.
+pub(crate) trait Reads {
+    /// The content of `name`, or `None` if there is no such file.
+    fn read(&mut self, name: &'static str) -> Option<Content>;
+}
+
+/// What a file holds, as far as it can be read.
+#[derive(Debug)]
+pub(crate) struct Content {
+    pub bytes: Vec<u8>,
+    /// Why there is no more, if the file goes on or nobody can tell.
+    pub error: Option<io::Error>,
+}
+
+impl Content {
+    fn of(path: &Path) -> Option<Self> {
+        let mut bytes = Vec::new();
+        // What came before an error stays in there.
+        let read = File::open(path).and_then(|mut file| file.read_to_end(&mut bytes));
+        match read {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            read => Some(Self {
+                bytes,
+                error: read.err(),
+            }),
+        }
+    }
+}
+
 /// Files of one directory. Nothing is durable before the sync that covers
 /// it: [`sync`](Self::sync) for content, [`sync_dir`](Self::sync_dir) for
 /// names.
-pub(crate) trait Files {
-    /// The content of `name`, or `None` if there is no such file.
-    fn read(&mut self, name: &'static str) -> io::Result<Option<Vec<u8>>>;
+pub(crate) trait Files: Reads {
     /// Creates or empties `name` and writes `parts` one after the other.
     fn create(&mut self, name: &'static str, parts: &[&[u8]]) -> io::Result<()>;
     /// Writes `bytes` at the end of `name`.
@@ -75,15 +102,13 @@ impl Directory {
     }
 }
 
-impl Files for Directory {
-    fn read(&mut self, name: &'static str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.path.join(name)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+impl Reads for Directory {
+    fn read(&mut self, name: &'static str) -> Option<Content> {
+        Content::of(&self.path.join(name))
     }
+}
 
+impl Files for Directory {
     fn create(&mut self, name: &'static str, parts: &[&[u8]]) -> io::Result<()> {
         let path = self.path.join(name);
         let mut file = OpenFile::new(&self.calls, || File::create(path))?;

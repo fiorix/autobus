@@ -375,7 +375,7 @@ fn a_log_never_applies_behind_the_snapshot_of_another_registry() {
 /// The last slot that the snapshot on `memory` covers.
 fn floor(memory: &Memory) -> u64 {
     let (_, contents) = Log::open(memory.clone()).expect("opens");
-    let checkpoint = Checkpoint::from_bytes(&contents.snapshot.into()).expect("decodes");
+    let checkpoint = Checkpoint::from_bytes(&contents.snapshot).expect("decodes");
     let registry = Registry::from_snapshot(&checkpoint.state).expect("decodes");
     registry.applied().expect("a slot").0
 }

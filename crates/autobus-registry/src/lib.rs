@@ -47,7 +47,7 @@ mod voters;
 pub use admission::{Admitted, token_hash};
 pub use client::LocalRegistry;
 pub use consensus::genesis;
-pub use log::OpenError;
+pub use log::{OpenError, Place, Refusal, Torn};
 pub use machine::{
     ApplyError, Entry, Registry, SlotEntries, SnapshotError, StateDigest, decode_proposal,
 };
