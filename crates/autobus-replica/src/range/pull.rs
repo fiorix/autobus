@@ -269,10 +269,13 @@ impl Replica {
         let (_, epoch) = self.check_call(&pull.work)?;
         let page = match result {
             // The deadline rules out an install. A matching report
-            // that the source lacks the bytes still matters.
-            Err(error @ (RangeError::Corrupt(_) | RangeError::Unavailable(_))) => {
-                return Err(error);
-            }
+            // that the source lacks the bytes still matters, and so does
+            // one that nobody needs them, before this view says it.
+            Err(
+                error @ (RangeError::Corrupt(_)
+                | RangeError::Unavailable(_)
+                | RangeError::Trimmed { .. }),
+            ) => return Err(error),
             _ if now >= pull.work.deadline => return Err(RangeError::OutOfTime),
             Ok(RangeDone::Page(page)) => page,
             // A refusal to serve the page says nothing about the

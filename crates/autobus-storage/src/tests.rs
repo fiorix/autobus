@@ -4,7 +4,7 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::{Record, RecordFields};
-use autobus_core::registry::{FenceReceipt, TailReport};
+use autobus_core::registry::{FenceReceipt, MemberEvidence, SealAnswer, TailReport, Trimmed};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
@@ -89,6 +89,19 @@ fn fence() -> StoreOp {
 }
 fn seal() -> StoreOp {
     StoreOp::Seal { member: member() }
+}
+fn floor(trimmed: Trimmed) -> StoreOp {
+    StoreOp::SetFloors {
+        applied: Slot(10_000),
+        floors: vec![Floor {
+            key: member().key,
+            trimmed,
+        }],
+    }
+}
+fn raise(s: &mut Store, through: u64) {
+    let told = call(s, floor(Trimmed::Through(off(through))));
+    assert_eq!(told, Ok(StoreReply::Done));
 }
 fn drive(s: &mut Store) -> Vec<StoreEvent> {
     let mut events = Vec::new();
@@ -2540,16 +2553,16 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
 
 mod crashes;
 mod damage;
+mod floors;
 mod install;
 mod pins;
 mod sizes;
 
-// Five boots of one store under random operations, faults and damage.
-// Returns how many reports they gave, and how many boots reported other
-// than the one before.
-fn answers_of_five_boots(seed: u64) -> (u32, u32) {
-    let mut reports = 0;
-    let mut changed = 0;
+// Five boots of one store under random operations, faults, damage and
+// floors. Returns how many reports they gave, how many boots reported other
+// than the one before, and how often one gave a second for a new floor.
+fn answers_of_five_boots(seed: u64) -> [u32; 3] {
+    let [mut reports, mut changed, mut again] = [0; 3];
     let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut pick = |n: u64| {
         random ^= random << 13;
@@ -2562,11 +2575,20 @@ fn answers_of_five_boots(seed: u64) -> (u32, u32) {
     let mut now = NOW;
     let mut synced = None;
     let mut before: Option<TailReport> = None;
+    let mut clean = true;
+    // What the registry has on record: what the member proved durable, how
+    // far that is trimmed, and the answers of the member.
+    let (mut durable, mut trimmed) = (0, 0);
+    let mut evidence = MemberEvidence::default();
     for turn in 0..5 {
         let me = boot(1 + 20 * turn);
-        let mut said: Option<TailReport> = None;
+        let mut said: BTreeMap<Offset, TailReport> = BTreeMap::new();
         for _ in 0..40 {
-            let first = 1 + pick(12);
+            // Half of them go on where the last ones ended.
+            let first = match pick(2) {
+                0 => 1 + durable,
+                _ => 1 + pick(12),
+            };
             let stretch = range(first, first + pick(3));
             let fault = match pick(6) {
                 0 => Fault::DataSync,
@@ -2574,7 +2596,11 @@ fn answers_of_five_boots(seed: u64) -> (u32, u32) {
                 2 => Fault::MetaSync,
                 _ => Fault::ReadError(4096 * pick(4)),
             };
-            let op = match pick(16) {
+            let op = match pick(17) {
+                16 => {
+                    trimmed = durable.min(trimmed + pick(3));
+                    floor(Trimmed::Through(off(trimmed)))
+                }
                 0..=4 => append(first, stretch.last().get()),
                 5 => StoreOp::Commit {
                     member: member(),
@@ -2620,8 +2646,10 @@ fn answers_of_five_boots(seed: u64) -> (u32, u32) {
             now = now + std::time::Duration::from_millis(pick(400));
             s.advance(now, 0);
             while let Some(event) = s.poll() {
-                if let StoreEvent::Complete { result: Ok(r), .. } = event {
-                    replies.push(r);
+                match event {
+                    StoreEvent::Complete { result: Ok(r), .. } => replies.push(r),
+                    StoreEvent::Durable { through, .. } => durable = through.get(),
+                    _ => {}
                 }
             }
             for reply in replies {
@@ -2639,14 +2667,28 @@ fn answers_of_five_boots(seed: u64) -> (u32, u32) {
                     StoreReply::Verified(receipt) => assert_eq!(receipt.holder, me),
                     StoreReply::Sealed(report) => {
                         reports += 1;
-                        let first = said.get_or_insert_with(|| report.clone());
-                        assert_eq!(*first, report, "seed {seed}");
+                        let known = said.entry(report.floor);
+                        assert_eq!(*known.or_insert(report.clone()), report, "seed {seed}");
+                        let answer = SealAnswer {
+                            fence: FenceReceipt {
+                                key: member().key,
+                                member: boot(1),
+                                answered_by: me,
+                                applied: synced.expect("a fence comes first"),
+                            },
+                            tail: Some(report),
+                        };
+                        let merged = evidence.merged(off(trimmed), off(durable), &answer);
+                        evidence = merged.unwrap_or_else(|e| {
+                            panic!("seed {seed}: {e:?} for {answer:?} after {evidence:?}")
+                        });
                     }
                     _ => {}
                 }
             }
         }
-        if let Some(said) = said {
+        again += u32::from(said.len() > 1);
+        for (_, said) in said {
             if let Some(before) = before {
                 assert!(before.committed <= said.committed, "seed {seed}");
                 changed += u32::from(before != said);
@@ -2659,25 +2701,30 @@ fn answers_of_five_boots(seed: u64) -> (u32, u32) {
             d.inject(Fault::ReadError(4096 * pick(4)));
         }
         s = d.open(config()).unwrap();
+        let found = s.startup().epochs.first().is_none_or(|of| of.clean);
+        assert!(clean || !found, "seed {seed}");
+        clean = found;
         now = NOW;
         call(&mut s, StoreOp::BeginBoot(boot(21 + 20 * turn))).unwrap();
+        raise(&mut s, trimmed);
     }
-    (reports, changed)
+    [reports, changed, again]
 }
 
 // Whoever collects the answers of a member puts them in order by the boot
 // they name, and refuses those of a banned one.
 #[test]
-fn a_boot_answers_in_its_own_name_and_reports_one_tail() {
-    let add = |a: (u32, u32), b: (u32, u32)| (a.0 + b.0, a.1 + b.1);
+fn a_boot_answers_in_its_own_name_and_reports_one_tail_for_each_floor() {
+    let add = |a: [u32; 3], b: [u32; 3]| std::array::from_fn(|i| a[i] + b[i]);
     let run = |first: u64| (first..=80).step_by(4).map(answers_of_five_boots);
-    let (reports, changed) = std::thread::scope(|scope| {
+    let [reports, changed, again] = std::thread::scope(|scope| {
         let parts: Vec<_> = (1..=4)
-            .map(|first| scope.spawn(move || run(first).fold((0, 0), add)))
+            .map(|first| scope.spawn(move || run(first).fold([0; 3], add)))
             .collect();
         let parts = parts.into_iter().map(|part| part.join().unwrap());
-        parts.fold((0, 0), add)
+        parts.fold([0; 3], add)
     });
     // The schedules do reach repeats, and boots that differ.
-    assert!(reports > 1_000 && changed > 5, "{reports} {changed}");
+    let enough = reports > 1_000 && changed > 5 && again > 5;
+    assert!(enough, "{reports} {changed} {again}");
 }

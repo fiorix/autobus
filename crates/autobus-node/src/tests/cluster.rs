@@ -34,7 +34,7 @@ use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RangeCall, RangeDone, RangeReply, Reply, Request, Seal};
 use autobus_registry::{ScriptedClient, ScriptedRegistry, TestNode};
-use autobus_shard::oracle::{Oracle, hold};
+use autobus_shard::oracle::{Began, Oracle, hold};
 use autobus_shard::sequencer::Limits;
 use autobus_storage::Memory;
 use bytes::Bytes;
@@ -261,6 +261,8 @@ struct Cluster {
     whole_reads: u64,
     // And how many ended because nobody in reach had more.
     short_reads: u64,
+    // Reads that nobody could serve then.
+    failed_reads: u64,
     // How often a read was told of what is trimmed.
     trims_told: u64,
     // How many reads by time had missed nothing of it, and how many had.
@@ -378,6 +380,7 @@ impl Cluster {
             reads: 0,
             whole_reads: 0,
             short_reads: 0,
+            failed_reads: 0,
             trims_told: 0,
             by_time: [0; 2],
             slow: None,
@@ -867,6 +870,7 @@ impl Cluster {
                 }
                 Traced::Read {
                     request,
+                    trim,
                     batch,
                     view,
                     sequences,
@@ -906,13 +910,17 @@ impl Cluster {
                     {
                         self.by_time[usize::from(told > 0)] += 1;
                     }
+                    let began = Began {
+                        start: request.start,
+                        trim,
+                    };
                     if request.max_items == SLOW_ITEMS {
                         self.slow = Some(batch.next_after);
                     }
                     hold(log.oracle.read(
                         shard,
                         &request.queue,
-                        request.start,
+                        began,
                         committed,
                         &batch,
                         complete,
@@ -960,13 +968,14 @@ impl Cluster {
             .and_then(|current| self.commits.get(&current))
             .copied()
             .unwrap_or(Offset::ZERO);
+        let began = Began::under(shard, ReadStart::Oldest);
         // A node other than the sequencer may know less than is
         // released, so a read is not held to delivering all of it.
-        let verdict =
-            self.log
-                .borrow()
-                .oracle
-                .read(shard, &name, ReadStart::Oldest, committed, batch, false);
+        let verdict = self
+            .log
+            .borrow()
+            .oracle
+            .read(shard, &name, began, committed, batch, false);
         hold(verdict);
     }
 
@@ -2177,8 +2186,14 @@ impl Cluster {
     fn collect(&mut self, seen: &mut BTreeMap<u64, Seen>) {
         let now = self.clock.0.0.get();
         for node in self.running_nodes() {
-            // The reads that ended are judged by now.
-            self.core(node).take_reads();
+            // The reads that ended with a batch are judged by now. The
+            // others can be sent again: nothing they asked for is wrong.
+            for (id, result) in self.core(node).take_reads() {
+                if let Err(error) = result {
+                    assert_eq!(error, ReadError::Unavailable, "read {id} at node {node}");
+                    self.failed_reads += 1;
+                }
+            }
             for (token, result) in self.acks(node) {
                 let outcome = match result {
                     Ok(ack) => Seen::Acked(ack, now),
@@ -2384,6 +2399,7 @@ struct Covered {
     reads: u64,
     whole: u64,
     short: u64,
+    failed: u64,
     // Records that a bad disk lost.
     damaged: u64,
     // Of these, the ones no other disk had, which an operator gave up.
@@ -2726,6 +2742,11 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
+    // A queue in the same shard that is used now and then.
+    let quiet = (0..)
+        .map(|number| queue(&format!("quiet-{number}")))
+        .find(|name| shard_of(name, SHARDS) == shard_of(&queue("orders"), SHARDS))
+        .expect("a queue in every shard");
     for step in 0..40 {
         let running = cluster.running_nodes();
         // Somebody reads all the while, from each node in turn. Every
@@ -2743,31 +2764,43 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             },
         );
         if trims {
-            let request = |start, max_items| ReadRequest {
-                queue: queue("orders"),
+            let request = |queue, start, max_items, wait_ms| ReadRequest {
+                queue,
                 start,
                 max_items,
                 max_bytes: 1 << 20,
-                wait_ms: 0,
+                wait_ms,
             };
-            // Another goes on from where it was, wherever it is served.
+            let orders = || queue("orders");
+            // Another goes on from where it was, wherever it is served, and
+            // one of the quiet queue goes on from there too.
             let start = cluster.slow.map_or(ReadStart::Oldest, ReadStart::After);
-            let slow = request(start, SLOW_ITEMS);
+            let slow = request(orders(), start, SLOW_ITEMS, step % 3 * 1_500);
             cluster.core(reader).read(500 + step, slow);
-            // One asks for the last seconds, or for more than is retained.
+            let other = request(quiet.clone(), start, 100, step % 4 * 1_000);
+            cluster.core(reader).read(600 + step, other);
+            // One asks for the last seconds, or for more than is retained,
+            // and one for what is still to come.
             let since = cluster.clock.wall_ms().saturating_sub(dice.roll(15_000));
-            let by_time = request(ReadStart::Time(since), 100);
-            cluster.core(reader).read(900 + step, by_time);
+            let by_time = request(orders(), ReadStart::Time(since), 100, 0);
+            cluster.core(reader).read(700 + step, by_time);
+            let tail = request(orders(), ReadStart::Tail, 100, step % 5 * 1_000);
+            cluster.core(reader).read(800 + step, tail);
             cluster.pass(400);
         }
         match dice.roll(100) {
             0..=54 => {
                 let node = running[dice.roll(running.len() as u64) as usize];
-                let id = (dice.roll(10) < 3).then(|| {
+                let is_quiet = trims && dice.roll(5) == 0;
+                // With time passing, an ID from some steps ago is near the
+                // end of its window.
+                let back = if trims { 6 } else { 2 };
+                let id = (!is_quiet && dice.roll(10) < 3).then(|| {
                     ids += 1;
-                    format!("id-{}", ids - dice.roll(2).min(ids - 1))
+                    format!("id-{}", ids - dice.roll(back).min(ids - 1))
                 });
-                let token = cluster.submit(node, "orders", id.as_deref());
+                let name = if is_quiet { quiet.as_str() } else { "orders" };
+                let token = cluster.submit(node, name, id.as_deref());
                 let at = cluster.clock.0.0.get();
                 sent.insert(token, Sent { id, at });
                 seen.insert(token, Seen::Waiting(node));
@@ -2965,6 +2998,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.reads = cluster.reads;
     covered.whole = cluster.whole_reads;
     covered.short = cluster.short_reads;
+    covered.failed = cluster.failed_reads;
     covered.taken_down = cluster.taken_down;
     covered.trims_told = cluster.trims_told;
     covered.by_time = cluster.by_time;
@@ -2975,6 +3009,14 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             if !ack.duplicate && trim.is_some_and(|trim| ack.position.cursor() <= trim))
     });
     covered.trimmed = trimmed.count() as u64;
+    // The rest was far longer than the retention, so only the last publish
+    // is left.
+    assert!(
+        !trims || covered.trimmed + 1 == covered.acked,
+        "seed {seed}: {} of {} are trimmed, to {trim:?}",
+        covered.trimmed,
+        covered.acked
+    );
     covered.gaps = batch
         .items
         .iter()
@@ -4149,6 +4191,7 @@ fn a_read_of_the_sequencer_that_leaves_something_out_is_refused() {
         &mut cluster,
         Traced::Read {
             request,
+            trim: None,
             batch,
             view,
             sequences: true,
@@ -4453,6 +4496,7 @@ fn random_schedules_with_two_nodes_apart_and_power_cuts_lose_only_what_no_disk_h
 #[test]
 fn random_schedules_with_a_short_retention_trim_nothing_too_early() {
     let setting = Setting {
+        strict: true,
         trims: true,
         ..Setting::default()
     };
@@ -4463,6 +4507,7 @@ fn random_schedules_with_a_short_retention_trim_nothing_too_early() {
 #[test]
 fn random_schedules_with_a_short_retention_and_a_bad_disk_trim_nothing_too_early() {
     let setting = Setting {
+        strict: true,
         trims: true,
         damage: true,
         ..Setting::default()
@@ -4473,8 +4518,20 @@ fn random_schedules_with_a_short_retention_and_a_bad_disk_trim_nothing_too_early
 #[test]
 fn random_schedules_with_a_short_retention_and_power_cuts_trim_nothing_too_early() {
     let setting = Setting {
+        strict: true,
         trims: true,
         power: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
+#[test]
+fn random_schedules_with_a_short_retention_and_two_nodes_apart_trim_nothing_too_early() {
+    let setting = Setting {
+        strict: true,
+        trims: true,
+        apart: true,
         ..Setting::default()
     };
     random_schedules(4, 20, setting);
@@ -4524,6 +4581,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.given_up += covered.given_up;
         total.apart += covered.apart;
         total.waited = total.waited.max(covered.waited);
+        total.failed += covered.failed;
         total.trimmed += covered.trimmed;
         total.trims_told += covered.trims_told;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {

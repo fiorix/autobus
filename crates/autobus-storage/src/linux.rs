@@ -387,17 +387,34 @@ impl Directories for Linux {
     }
 }
 
-// A file or directory, and the count of what it is for.
+// A file or directory, and the count of what it is for, unless it is part of
+// a call that is counted as a whole.
 struct Place<'a> {
     path: PathBuf,
-    calls: &'a DiskCalls,
+    calls: Option<&'a DiskCalls>,
 }
 
 impl Place<'_> {
+    fn count<T>(&self, call: impl FnOnce() -> T) -> T {
+        match self.calls {
+            Some(calls) => calls.count(call),
+            None => call(),
+        }
+    }
+    fn read(&self, offset: u64, buf: &mut AlignedBuf) -> io::Result<usize> {
+        let file = self.call("open for direct IO", |path| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
+                .open(path)
+        })?;
+        self.validate_io(&file, offset, buf)?;
+        retry_interrupted(|| self.count(|| file.read_at(buf, offset)))
+    }
     // One call into the kernel. Each is counted by itself, so that a disk
     // that is only slow is seen to answer.
     fn call<T>(&self, action: &str, call: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-        let result = self.calls.count(|| call(&self.path));
+        let result = self.count(|| call(&self.path));
         result.at(action, &self.path)
     }
     fn metadata(&self) -> io::Result<fs::Metadata> {
@@ -417,7 +434,7 @@ impl Place<'_> {
         ))
     }
     fn validate_io(&self, f: &File, offset: u64, buf: &AlignedBuf) -> io::Result<()> {
-        let align = self.calls.count(|| alignment(f))?;
+        let align = self.count(|| alignment(f))?;
         if !offset.is_multiple_of(align as u64)
             || !buf.len().is_multiple_of(align)
             || !(buf.as_ptr() as usize).is_multiple_of(align)
@@ -434,10 +451,11 @@ impl Linux {
             true => &self.files.reads,
             false => &self.files.writes,
         };
+        let calls = Some(calls);
         Place { path, calls }
     }
     fn meta(&self, path: PathBuf) -> Place<'_> {
-        let calls = &self.files.journal;
+        let calls = Some(&self.files.journal);
         Place { path, calls }
     }
     fn place(&self, name: &str) -> Place<'_> {
@@ -545,17 +563,15 @@ impl Backend for Linux {
         Ok(())
     }
     fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
-        let result = (|| {
-            let place = self.place(name);
-            let file = place.call("open for direct IO", |path| {
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
-                    .open(path)
-            })?;
-            place.validate_io(&file, offset, &buf)?;
-            retry_interrupted(|| place.calls.count(|| file.read_at(&mut buf, offset)))
-        })();
+        let place = self.place(name);
+        // Several threads share this count. Memory answers all but the last
+        // step, which must not look like a disk that goes on.
+        let result = if self.reader {
+            let path = place.path.clone();
+            place.count(|| Place { path, calls: None }.read(offset, &mut buf))
+        } else {
+            place.read(offset, &mut buf)
+        };
         (buf, result)
     }
     fn write_at(&self, name: &str, offset: u64, buf: AlignedBuf) -> Transfer {
@@ -563,7 +579,7 @@ impl Backend for Linux {
             let file = self.writer(name)?;
             let place = self.place(name);
             place.validate_io(&file, offset, &buf)?;
-            retry_interrupted(|| place.calls.count(|| file.write_at(&buf, offset)))
+            retry_interrupted(|| place.count(|| file.write_at(&buf, offset)))
         })();
         (buf, result)
     }
@@ -581,7 +597,7 @@ impl Backend for Linux {
             }
             Ok(())
         };
-        retry_interrupted(|| place.calls.count(preallocate)).at("preallocate", &place.path)
+        retry_interrupted(|| place.count(preallocate)).at("preallocate", &place.path)
     }
     fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
         let path = self.place(name).path;
@@ -798,8 +814,13 @@ mod tests {
         counts("open and read", writes(3), &|| {
             d.read_at(one, 0, page()).1.map(drop)
         });
-        counts("open and read for a reader", [0, 3, 0], &|| {
+        counts("read for a reader", [0, 1, 0], &|| {
             reader.read_at(one, 0, page()).1.map(drop)
+        });
+        counts("fail to read for a reader", [0, 1, 0], &|| {
+            let read = reader.read_at("log/none", 0, page()).1;
+            assert_eq!(read.unwrap_err().kind(), ErrorKind::NotFound);
+            Ok(())
         });
         counts("length", writes(1), &|| d.len(one).map(drop));
         counts("allocation", writes(1), &|| d.allocated(one).map(drop));
