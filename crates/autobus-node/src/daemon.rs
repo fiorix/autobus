@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use autobus_core::disk::Disk;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, JoinToken, NodeId, Permissions, ReplicaId, Roles, Slot,
+    ClientKey, ClusterId, GenerationId, Incarnation, JoinToken, NodeId, Permissions, ReplicaId,
+    Roles, Slot,
 };
 use autobus_core::ingress::{
     Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
@@ -1182,8 +1183,7 @@ pub async fn run(
     // if no marker of the store names a later slot.
     let registered = view.nodes.get(&node_id).and_then(|known| known.boot);
     if let Some(last) = store.startup().last_boot
-        && view.cluster.generations.last() == Some(&last.generation)
-        && registered.is_none_or(|slot| slot < last.boot_slot)
+        && !holds_boot(&view.cluster.generations, view.applied, registered, last)
     {
         return Err(failed(
             "open the registry in",
@@ -1243,6 +1243,7 @@ pub async fn run(
     }));
     let (dialer, peer, receivers, acceptor) = peer_transport(links);
     wire.bind(peer.clone());
+    handle.set_dial(Box::new(peer.clone()));
     let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
     let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
     let said = peers::Said {
@@ -1422,6 +1423,12 @@ pub async fn run(
              it never served, and its next start replaces a boot that may be on record"
                 .to_owned(),
         )),
+        (Status::Halted(HaltReason::Removed), _) => Err(Error::new(
+            "an operator removed this node from the cluster, so it stopped. \
+             It can join again only as a new node, with empty data directories \
+             and a join token"
+                .to_owned(),
+        )),
         (other, _) => Err(Error::new(
             hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
         )),
@@ -1443,6 +1450,21 @@ fn teardown(status: Status) -> (Duration, Status) {
         }
         failed => (TEARDOWN_WAIT, failed),
     }
+}
+
+// Whether a registry that has applied the slots through `applied`, and shows
+// `registered` as the boot of this node, can have the boot `last` in its
+// history. Slots go on from one generation to the next. Only the boot of the
+// newest generation is still shown.
+fn holds_boot(
+    generations: &[GenerationId],
+    applied: Slot,
+    registered: Option<Slot>,
+    last: Incarnation,
+) -> bool {
+    let is_shown = generations.last() != Some(&last.generation)
+        || registered.is_some_and(|slot| slot >= last.boot_slot);
+    generations.contains(&last.generation) && last.boot_slot <= applied && is_shown
 }
 
 // What an operator is told of a node that ended because a disk hangs.
@@ -1703,6 +1725,32 @@ mod tests {
     use autobus_core::registry::{ClusterView, VoterChange};
 
     use super::*;
+
+    #[test]
+    fn a_registry_has_to_have_the_last_boot_of_the_store_in_its_history() {
+        let [old, new, other] = [1, 2, 3].map(|id| GenerationId([id; 16]));
+        let boot = |generation, slot| Incarnation {
+            generation,
+            node: NodeId(1),
+            boot_slot: Slot(slot),
+        };
+        let holds = |registered: Option<u64>, last| {
+            holds_boot(&[old, new], Slot(40), registered.map(Slot), last)
+        };
+        // Of the newest generation the last boot of the node is shown. A
+        // later one can have been proposed by a start that did not get on.
+        assert!(holds(Some(30), boot(new, 30)));
+        assert!(holds(Some(35), boot(new, 30)));
+        assert!(!holds(Some(29), boot(new, 30)));
+        assert!(!holds(None, boot(new, 30)));
+        // Of the one before it nothing is shown any more, and the slot tells
+        // whether the registry can know of it.
+        assert!(holds(None, boot(old, 30)));
+        assert!(holds(Some(35), boot(old, 40)));
+        assert!(!holds(Some(35), boot(old, 41)));
+        // Nothing leads from a generation that the registry never had.
+        assert!(!holds(Some(35), boot(other, 30)));
+    }
 
     fn ready(gains: u64) -> Readiness {
         Readiness {

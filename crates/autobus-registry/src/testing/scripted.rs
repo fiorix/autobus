@@ -825,15 +825,17 @@ impl ScriptedRegistry {
     }
 
     /// The voters among `connected` that run and are heard. The others hear
-    /// nothing from a boot that was banned. A process that was not shown its
-    /// boot does not speak as that, and is heard.
+    /// nothing from a boot that was banned, nor from a node that is shut out.
+    /// A process that was not shown its boot does not speak as that, and is
+    /// heard.
     fn heard(&self, connected: &[NodeId]) -> Vec<NodeId> {
         let Some(state) = self.registry.state() else {
             return Vec::new();
         };
         let heard = |(voter, seat): (&NodeId, &Seat)| {
             let banned = || self.speaker(*voter).is_some_and(|b| state.is_banned(b));
-            let votes = state.is_voter(*voter) && connected.contains(voter);
+            let is_member = state.nodes.get(voter).is_some_and(|node| node.is_member());
+            let votes = is_member && state.is_voter(*voter) && connected.contains(voter);
             (seat.process.is_some() && votes && !banned()).then_some(*voter)
         };
         self.seats.iter().filter_map(heard).collect()
@@ -847,12 +849,12 @@ impl ScriptedRegistry {
     }
 
     /// The speakers that watch the current boot of `node`: they were shown it,
-    /// and it is not banned.
+    /// and it is not shut out.
     fn witnesses(&self, connected: &[NodeId], node: NodeId) -> Vec<NodeId> {
         let state = self.registry.state();
         let current = state.and_then(|state| {
             let boot = state.incarnation(node);
-            boot.filter(|boot| !state.is_banned(*boot))
+            boot.filter(|boot| !state.is_shut_out(*boot))
         });
         let Some(current) = current.map(|boot| boot.boot_slot) else {
             return Vec::new();

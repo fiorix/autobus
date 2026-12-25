@@ -580,6 +580,16 @@ fn only_a_voter_watches_and_only_others_that_run() {
     post.rig.boot(5);
     post.observe();
     assert_eq!(probed(&post), [2, 3, 4, 5]);
+    // One that is blocked does not answer, and that is no fault of its own.
+    let changed = |post: &Post| post.rig.view().nodes[&NodeId(3)].changed;
+    let command = super::shut_out::block(3, changed(&post), true);
+    post.rig.run(command).expect("two of three are left");
+    post.observe();
+    assert_eq!(probed(&post), [2, 4, 5]);
+    let command = super::shut_out::unblock(3, changed(&post));
+    post.rig.run(command).expect("let in");
+    post.observe();
+    assert_eq!(probed(&post), [2, 3, 4, 5]);
     // A node without a vote still sends to the voters.
     for registry in [&mut post.rig.registry, &mut post.rig.restored] {
         registry.edit(|state| state.cluster.voters = vec![ReplicaId(2)]);

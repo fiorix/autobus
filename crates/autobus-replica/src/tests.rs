@@ -94,7 +94,9 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
             max_payload: 512,
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
+            configured: Slot(1),
             voters: vec![ReplicaId(1)],
+            elected: Slot(1),
             change: None,
         }),
         nodes: Arc::new(
@@ -110,6 +112,8 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
                             roles: Roles::STORAGE,
                             weight: 1,
                             state: NodeState::Active,
+                            changed: Slot(n),
+                            full: false,
                             up: true,
                             boot: Some(Slot(4 + n)),
                             stopped: false,

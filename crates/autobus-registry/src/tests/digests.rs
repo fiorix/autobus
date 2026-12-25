@@ -258,6 +258,25 @@ fn what_a_banned_boot_said_stops_nobody() {
 }
 
 #[test]
+fn what_a_blocked_voter_says_stops_nobody() {
+    let own = [digest(1_023, 0)];
+    let other = [digest(1_023, 1)];
+    let mut seen = Seen::new(&[1, 2, 3]);
+    let changed = seen.rig.view().nodes[&NodeId(3)].changed;
+    let command = super::shut_out::block(3, changed, true);
+    seen.rig.run(command).expect("two are left");
+    for node in [2, 3] {
+        seen.report(node, &other);
+    }
+    let differ = vec![(2, 1_023), (3, 1_023)];
+    assert_eq!(seen.compare(&own), (differ, false), "one of three counts");
+    let changed = seen.rig.view().nodes[&NodeId(3)].changed;
+    let command = super::shut_out::unblock(3, changed);
+    seen.rig.run(command).expect("let in");
+    assert_eq!(seen.compare(&own), (vec![], true));
+}
+
+#[test]
 fn a_boot_that_this_node_has_yet_to_apply_counts_from_then_on() {
     let own = [digest(1_023, 0), digest(2_047, 0)];
     let mut seen = Seen::new(&[1, 2]);

@@ -15,7 +15,7 @@ use autobus_core::store::{Install, StoreError, Ticket};
 use crate::block;
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
-use crate::partition::{Batch, Block, Flush, Partitions, data_path};
+use crate::partition::{self, Batch, Block, Flush, Partitions, data_path};
 use crate::pins::{self, Update};
 use crate::read::{self, Broken, Scan};
 use autobus_core::time::MonoTime;
@@ -27,13 +27,20 @@ pub enum Worker {
     Flusher,
     /// One read slot, indexed from zero.
     Cold(usize),
+    /// Removes files whose records are all trimmed.
+    Remover,
 }
 
 pub(crate) enum Job {
     Journal(Vec<Entry>),
     Flush(Flush),
     Install(Box<Installation>),
-    Capacity(MonoTime),
+    Capacity {
+        now: MonoTime,
+        // Whether anything is left to keep in the file that is written to,
+        // or no reason to close it early.
+        needed: bool,
+    },
 }
 
 pub(crate) enum Output {
@@ -42,6 +49,7 @@ pub(crate) enum Output {
     Fatal(io::Error),
     Read(Ticket, read::Outcome),
     Capacity(io::Result<bool>, Update),
+    Removed(u64, io::Result<()>),
 }
 
 pub(crate) struct Installation {
@@ -163,8 +171,8 @@ impl Writer {
                 }
                 Ok(blocks) => Ok(blocks),
             },
-            Job::Capacity(now) => {
-                if let Err(e) = self.files.tick(d, now).await {
+            Job::Capacity { now, needed } => {
+                if let Err(e) = self.files.tick(d, now, needed).await {
                     if let Err(error) = self.files.abandon(d, now).await {
                         return Output::Fatal(error);
                     }
@@ -196,6 +204,8 @@ impl Writer {
 pub(crate) trait Driver: Send {
     fn write(&mut self, job: Job);
     fn read(&mut self, ticket: Ticket, scan: Scan) -> Result<(), StoreError>;
+    /// Removes a file, once the last removal has come back.
+    fn remove(&mut self, part: u64);
     fn next(&mut self) -> Option<Output>;
     fn step(&mut self, worker: Worker) -> bool;
 }
@@ -209,6 +219,7 @@ pub(crate) struct Manual {
     writing: Option<Task<(Writer, Output)>>,
     reading: Vec<Option<Task<(Output, ReadSlot)>>>,
     slots: Vec<ReadSlot>,
+    removing: Option<Task<Output>>,
     results: VecDeque<Output>,
 }
 
@@ -222,6 +233,7 @@ impl Manual {
             writing: None,
             reading: (0..slots).map(|_| None).collect(),
             slots: (0..slots).map(|_| ReadSlot::default()).collect(),
+            removing: None,
             results: VecDeque::new(),
         }
     }
@@ -249,6 +261,13 @@ impl Driver for Manual {
         }));
         Ok(())
     }
+    fn remove(&mut self, part: u64) {
+        assert!(self.removing.is_none(), "one removal at a time");
+        let d = self.device.clone();
+        self.removing = Some(Box::pin(async move {
+            Output::Removed(part, partition::remove(&d, part).await)
+        }));
+    }
     fn next(&mut self) -> Option<Output> {
         self.results.pop_front()
     }
@@ -271,6 +290,15 @@ impl Driver for Manual {
                 if let Poll::Ready((output, buf)) = poll(task.as_mut()) {
                     self.reading[n] = None;
                     self.slots[n] = buf;
+                    self.results.push_back(output);
+                }
+            }
+            Worker::Remover => {
+                let Some(task) = &mut self.removing else {
+                    return false;
+                };
+                if let Poll::Ready(output) = poll(task.as_mut()) {
+                    self.removing = None;
                     self.results.push_back(output);
                 }
             }

@@ -665,6 +665,13 @@ impl State {
         node.is_some_and(|node| node.banned.contains(&incarnation))
     }
 
+    /// Whether nothing that `incarnation` says counts any more, because it
+    /// is banned or its node is blocked or removed.
+    pub fn is_shut_out(&self, incarnation: Incarnation) -> bool {
+        let node = self.nodes.get(&incarnation.node);
+        node.is_some_and(|node| !node.is_member()) || self.is_banned(incarnation)
+    }
+
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
     }
@@ -704,10 +711,18 @@ impl State {
             let distinct: BTreeSet<_> = voters.iter().copied().collect();
             !voters.is_empty() && distinct.len() == voters.len() && distinct.is_subset(&known)
         };
-        ensure(are_nodes(&self.cluster.voters), "voters")?;
+        // A command that shuts a voter out leaves a majority of the others.
+        let can_decide = |voters: &[ReplicaId]| {
+            let voters = self.nodes.values().filter(|n| voters.contains(&n.replica));
+            let mut states = voters.clone().map(|node| node.state);
+            let members = voters.clone().filter(|node| node.is_member()).count();
+            states.all(|state| state != NodeState::Removed) && 2 * members > voters.count()
+        };
+        let are_voters = |voters: &[ReplicaId]| are_nodes(voters) && can_decide(voters);
+        ensure(are_voters(&self.cluster.voters), "voters")?;
         ensure(
             self.cluster.change.as_ref().is_none_or(|change| {
-                are_nodes(&change.voters)
+                are_voters(&change.voters)
                     && change.requested >= self.cluster.elected
                     && change.is_valid(&self.cluster.voters, applied)
             }),
@@ -749,9 +764,13 @@ impl State {
         ensure(
             self.nodes.iter().all(|(id, node)| {
                 node.reports.iter().all(|(reporter, report)| {
-                    let boot = self.nodes.get(reporter).and_then(Node::boot_slot);
-                    let counts = self.is_voter(*reporter) || !report.stands();
-                    reporter != id && boot >= Some(report.boot) && counts
+                    let reporter = (reporter != id).then(|| self.nodes.get_key_value(reporter));
+                    reporter.flatten().is_some_and(|(id, node)| {
+                        let counts = self.is_voter(*id) && node.is_member();
+                        node.state != NodeState::Removed
+                            && node.boot_slot() >= Some(report.boot)
+                            && (counts || !report.stands())
+                    })
                 })
             }),
             "a report that nobody can have made",
@@ -759,6 +778,14 @@ impl State {
         ensure(
             self.nodes.values().all(|node| node.up == self.is_up(node)),
             "a node is up or down for no reason",
+        )?;
+        let mut removed = self
+            .nodes
+            .values()
+            .filter(|n| n.state == NodeState::Removed);
+        ensure(
+            removed.all(Node::is_forgotten),
+            "a removed node that can come back",
         )?;
         let keys = self.nodes.values().map(|node| node.key);
         ensure(
@@ -852,6 +879,19 @@ impl State {
                     epoch.phase != Phase::Open
                         || !epoch.incarnations().any(|named| self.is_banned(named)),
                     "an open epoch of a banned boot",
+                )?;
+                let mut states = epoch
+                    .incarnations()
+                    .filter_map(|named| Some(self.nodes.get(&named.node)?.state));
+                ensure(
+                    states.all(|state| match epoch.phase {
+                        Phase::Open => {
+                            matches!(state, NodeState::Active | NodeState::Draining)
+                        }
+                        Phase::Recovered => true,
+                        _ => state != NodeState::Removed,
+                    }),
+                    "an epoch that waits for a node that is shut out",
                 )?;
                 ensure(
                     epoch.abandoned.as_ref().is_none_or(|abandoned| {

@@ -51,6 +51,7 @@ mod memory;
 mod partition;
 mod pins;
 mod read;
+mod trim;
 mod worker;
 
 pub use engine::Store;

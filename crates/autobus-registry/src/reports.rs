@@ -95,13 +95,14 @@ impl State {
         Ok(Applied::Unsuspect { up })
     }
 
-    /// Takes back what nodes have reported that do not vote any more. They
-    /// cannot do so themselves, and it would count again once they vote
-    /// again.
+    /// Takes back what nodes have reported that do not vote any more or are
+    /// shut out. They cannot do so themselves, and it would count again once
+    /// they are back.
     pub(crate) fn drop_reports_of_others(&mut self, changes: &mut Changes) {
         let voters = &self.cluster.voters;
         let nodes = self.nodes.iter();
-        let others = nodes.filter(|(_, node)| !voters.contains(&node.replica));
+        let counts = |node: &Node| node.is_member() && voters.contains(&node.replica);
+        let others = nodes.filter(|(_, node)| !counts(node));
         let others: Vec<NodeId> = others.map(|(id, _)| *id).collect();
         for (id, node) in &mut self.nodes {
             for reporter in &others {
@@ -141,7 +142,8 @@ impl State {
     }
 
     /// Whether `node` runs, by its own word and by that of the voters. A
-    /// banned boot does not, whoever still hears it.
+    /// banned boot does not, whoever still hears it, and neither does one of
+    /// a node that is shut out.
     pub(crate) fn is_up(&self, node: &Node) -> bool {
         let voters = &self.cluster.voters;
         let votes = |id: &NodeId| {
@@ -150,6 +152,7 @@ impl State {
         };
         let standing = node.reports.iter().filter(|(_, report)| report.stands());
         let against = standing.filter(|(reporter, _)| votes(reporter)).count();
-        node.boot.is_some() && !node.stopped && !node.is_banned() && 2 * against <= voters.len()
+        let may_run = node.is_member() && node.boot.is_some() && !node.is_banned();
+        may_run && !node.stopped && 2 * against <= voters.len()
     }
 }

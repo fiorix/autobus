@@ -20,7 +20,7 @@ use autobus_core::disk::{DiskCalls, StoreWork};
 use autobus_core::id::NodeId;
 use crc32c::crc32c;
 
-use crate::io::{AlignedBuf, Backend, Device, Directories, PAGE, Transfer, context, invalid};
+use crate::io::{AlignedBuf, Backend, Device, Directories, PAGE, Role, Transfer, context, invalid};
 use crate::journal::Journal;
 use crate::threaded::Threaded;
 use crate::{Config, Store};
@@ -237,9 +237,10 @@ impl StoreLock {
                 writing: Mutex::default(),
                 writes: DiskCalls::default(),
                 reads: DiskCalls::default(),
+                removals: DiskCalls::default(),
                 journal: DiskCalls::default(),
             }),
-            reader: false,
+            role: None,
         })))
     }
     /// Checks node.json identity, verifies history, then starts the
@@ -263,8 +264,8 @@ impl StoreLock {
 
 struct Linux {
     files: Arc<Files>,
-    // Whether this is what the threads have that only read.
-    reader: bool,
+    // What the thread that has this does, unless it is the one that writes.
+    role: Option<Role>,
 }
 
 struct Files {
@@ -278,6 +279,7 @@ struct Files {
     // By who asks and what for, also where one disk has it all.
     writes: DiskCalls,
     reads: DiskCalls,
+    removals: DiskCalls,
     journal: DiskCalls,
 }
 impl Drop for Files {
@@ -447,9 +449,10 @@ impl Place<'_> {
 
 impl Linux {
     fn data(&self, path: PathBuf) -> Place<'_> {
-        let calls = match self.reader {
-            true => &self.files.reads,
-            false => &self.files.writes,
+        let calls = match self.role {
+            None => &self.files.writes,
+            Some(Role::Read) => &self.files.reads,
+            Some(Role::Remove) => &self.files.removals,
         };
         let calls = Some(calls);
         Place { path, calls }
@@ -566,7 +569,7 @@ impl Backend for Linux {
         let place = self.place(name);
         // Several threads share this count. Memory answers all but the last
         // step, which must not look like a disk that goes on.
-        let result = if self.reader {
+        let result = if matches!(self.role, Some(Role::Read)) {
             let path = place.path.clone();
             place.count(|| Place { path, calls: None }.read(offset, &mut buf))
         } else {
@@ -647,6 +650,15 @@ impl Backend for Linux {
             }
         })
     }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        // The space of a file is free only once nobody has it open.
+        self.discard_index(name);
+        let place = self.place(name);
+        match place.call("remove", |path| fs::remove_file(path)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
     fn discard_index(&self, path: &str) {
         if let Ok(mut files) = self.files.writing.lock() {
             files.remove(path);
@@ -683,15 +695,14 @@ impl Backend for Linux {
         StoreWork {
             writes: self.files.writes.work(),
             reads: self.files.reads.work(),
+            removals: self.files.removals.work(),
             journal: self.files.journal.work(),
         }
     }
-    fn for_readers(&self) -> Option<Device> {
+    fn only(&self, role: Role) -> Option<Device> {
         let files = self.files.clone();
-        Some(Device(Arc::new(Self {
-            files,
-            reader: true,
-        })))
+        let role = Some(role);
+        Some(Device(Arc::new(Self { files, role })))
     }
 }
 
@@ -778,28 +789,27 @@ mod tests {
             writing: Mutex::default(),
             writes: DiskCalls::default(),
             reads: DiskCalls::default(),
+            removals: DiskCalls::default(),
             journal: DiskCalls::default(),
         });
-        let d = Linux {
-            files,
-            reader: false,
-        };
-        let reader = d.for_readers().unwrap();
+        let d = Linux { files, role: None };
+        let reader = d.only(Role::Read).unwrap();
+        let remover = d.only(Role::Remove).unwrap();
         let page = || AlignedBuf::new(PAGE, PAGE).unwrap();
         let (one, two) = ("log/p-00000001.data", "log/p-00000002.data");
-        let mut last = [0; 3];
-        let mut counts = |what: &str, expected: [u64; 3], call: &dyn Fn() -> io::Result<()>| {
+        let mut last = [0; 4];
+        let mut counts = |what: &str, expected: [u64; 4], call: &dyn Fn() -> io::Result<()>| {
             call().unwrap();
             let work = d.disks();
-            let work = [work.writes, work.reads, work.journal];
+            let work = [work.writes, work.reads, work.journal, work.removals];
             assert!(work.iter().all(|work| !work.owes()), "{what}");
             let now = work.map(|work| work.started);
             let made = std::array::from_fn(|at| now[at] - last[at]);
             assert_eq!(made, expected, "{what}");
             last = now;
         };
-        let writes = |calls| [calls, 0, 0];
-        let journal = |calls| [0, 0, calls];
+        let writes = |calls| [calls, 0, 0, 0];
+        let journal = |calls| [0, 0, calls, 0];
         // Direct IO also asks how it has to be aligned.
         counts("open and write", writes(3), &|| {
             d.write_at(one, 0, page()).1.map(drop)
@@ -814,10 +824,10 @@ mod tests {
         counts("open and read", writes(3), &|| {
             d.read_at(one, 0, page()).1.map(drop)
         });
-        counts("read for a reader", [0, 1, 0], &|| {
+        counts("read for a reader", [0, 1, 0, 0], &|| {
             reader.read_at(one, 0, page()).1.map(drop)
         });
-        counts("fail to read for a reader", [0, 1, 0], &|| {
+        counts("fail to read for a reader", [0, 1, 0, 0], &|| {
             let read = reader.read_at("log/none", 0, page()).1;
             assert_eq!(read.unwrap_err().kind(), ErrorKind::NotFound);
             Ok(())
@@ -830,8 +840,19 @@ mod tests {
         counts("open and sync", writes(2), &|| d.sync_data(one));
         counts("open and sync the files", writes(2), &|| d.sync_dir(true));
         counts("size", writes(2), &|| d.capacity().map(drop));
-        counts("space", [2, 0, 2], &|| d.full(0, false).map(drop));
-        counts("room", [2, 0, 2], &|| d.headroom().map(drop));
+        counts("space", [2, 0, 2, 0], &|| d.full(0, false).map(drop));
+        counts("room", [2, 0, 2, 0], &|| d.headroom().map(drop));
+        // Also one that is open for the writer, and one that is gone.
+        counts("write for the last time", writes(2), &|| {
+            d.write_at(two, 0, page()).1.map(drop)
+        });
+        for _ in 0..2 {
+            counts("remove", [0, 0, 0, 1], &|| remover.remove(two));
+            assert!(d.files.writing.lock().unwrap().get(two).is_none());
+        }
+        counts("open and sync for a remover", [0, 0, 0, 2], &|| {
+            remover.sync_dir(true)
+        });
         counts("open and append", journal(2), &|| {
             d.write_meta("meta.journal", b"", true)
         });
@@ -849,7 +870,7 @@ mod tests {
         counts("open and sync the metadata directory", journal(2), &|| {
             d.sync_dir(false)
         });
-        drop(reader);
+        drop((reader, remover));
         drop(d);
         drop(lock);
         fs::remove_dir_all(root).unwrap();

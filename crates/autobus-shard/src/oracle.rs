@@ -1234,6 +1234,12 @@ impl Oracle {
         self.issued.get(&(key, offset))
     }
 
+    /// Every record that a sequencer sent to be stored, with its place.
+    pub fn records(&self) -> impl Iterator<Item = (EpochKey, Offset, &Record)> {
+        let issued = self.issued.iter();
+        issued.map(|((key, offset), record)| (*key, *offset, record))
+    }
+
     /// How many items a read of `queue` from the oldest record owes by
     /// `shard` alone, where the commit of the current epoch is known to be
     /// `open_committed` at least. A node that knows of a state has no

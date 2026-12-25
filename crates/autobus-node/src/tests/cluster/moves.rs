@@ -1,11 +1,14 @@
 //! Shards leave a node that drains or whose disk is full, a few at a time,
 //! while everybody goes on to publish and to read.
 
-use autobus_core::id::{ClientKey, ShardId};
+use std::sync::Mutex;
+
+use autobus_core::id::{ClientKey, NodeKey, ShardId};
 use autobus_core::ingress::AdminError;
 use autobus_core::registry::{Concern, NodeState, Rejected, SettingsChange};
 
 use super::*;
+use crate::host::{Dial, Reached, reach_all_but};
 
 // A queue in each shard.
 fn one_queue_per_shard() -> Vec<String> {
@@ -41,8 +44,25 @@ impl Cluster {
         }
     }
 
+    fn block_of(&self, node: u64) -> Command {
+        Command::Block {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+            force: true,
+        }
+    }
+
     fn undrain_of(&self, node: u64) -> Command {
         Command::Undrain {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+        }
+    }
+
+    fn unblock_of(&self, node: u64) -> Command {
+        Command::Unblock {
             by: ADMIN,
             node: NodeId(node),
             expect: self.view().nodes[&NodeId(node)].changed,
@@ -67,13 +87,18 @@ impl Cluster {
         let through = running[dice.roll(running.len() as u64) as usize];
         let node = 1 + dice.roll(self.members.len() as u64);
         let view = self.view();
-        let command = match dice.roll(10) {
+        let blocked = self.blocked();
+        let command = match dice.roll(14) {
             0..=3 => self.drain_of(node, dice.roll(4) == 0),
             4..=6 => self.undrain_of(node),
+            10 | 11 => self.block_of(node),
+            12.. if !blocked.is_empty() => {
+                self.unblock_of(blocked[dice.roll(blocked.len() as u64) as usize])
+            }
             kind => {
                 let change = match kind {
                     7 => SettingsChange {
-                        replication: Some(2 + dice.roll(2) as u8),
+                        replication: Some(1 + 2 * dice.roll(2) as u8),
                         ..SettingsChange::default()
                     },
                     _ => SettingsChange {
@@ -97,21 +122,55 @@ impl Cluster {
         answers.iter().any(taken)
     }
 
-    // The operator goes home: moves may start, and there are nodes to go to.
+    fn blocked(&self) -> Vec<u64> {
+        let view = self.view();
+        let blocked = |node: &u64| view.nodes[&NodeId(*node)].state == NodeState::Blocked;
+        self.nodes().filter(blocked).collect()
+    }
+
+    // Has an operator ask for the same until it is done, through a node that
+    // is in.
+    fn insist(&mut self, command: impl Fn(&Self) -> Command) {
+        let blocked = self.blocked();
+        let through = self.nodes().find(|node| !blocked.contains(node));
+        let through = through.expect("a majority of the voters is in");
+        let mut told = Vec::new();
+        for _ in 0..10 {
+            self.core(through).take_answers();
+            let command = command(self);
+            self.core(through).admin(901, ADMIN, command);
+            self.pass(1_000);
+            let answers = self.core(through).take_answers();
+            if matches!(answers[..], [(901, Answer::Outcome(Ok(Ok(_))))]) {
+                return;
+            }
+            told.push(answers);
+        }
+        panic!("node {through} says {told:?}");
+    }
+
+    // The operator goes home: nobody is shut out, moves may start, and there
+    // are nodes to go to.
     pub(super) fn end_of_shift(&mut self) {
-        let configured = self.view().cluster.configured;
-        let change = SettingsChange {
-            max_planned_moves: Some(2),
-            max_stalled_moves: Some(2),
-            ..SettingsChange::default()
-        };
-        let command = Command::SetConfig {
-            by: ADMIN,
-            expect: configured,
-            change: Box::new(change),
-            force: true,
-        };
-        assert!(matches!(self.ask(1, command, false), Ok(Ok(_))));
+        // What was asked through a node that was shut out itself can still
+        // be done once that one is in again. So this looks more than once.
+        while let Some(node) = self.blocked().first().copied() {
+            self.insist(|cluster| cluster.unblock_of(node));
+            self.pass(1_000);
+        }
+        self.insist(|cluster| {
+            let change = SettingsChange {
+                max_planned_moves: Some(2),
+                max_stalled_moves: Some(2),
+                ..SettingsChange::default()
+            };
+            Command::SetConfig {
+                by: ADMIN,
+                expect: cluster.view().cluster.configured,
+                change: Box::new(change),
+                force: true,
+            }
+        });
         for node in self.nodes() {
             self.members[node as usize - 1].disk.set_full(false);
         }
@@ -120,8 +179,7 @@ impl Cluster {
             if self.view().has_place() {
                 break;
             }
-            let back = self.undrain_of(node);
-            assert!(matches!(self.ask(1, back, false), Ok(Ok(_))));
+            self.insist(|cluster| cluster.undrain_of(node));
         }
         assert!(self.view().has_place());
     }
@@ -197,6 +255,229 @@ fn a_node_drains_while_everybody_publishes() {
     let back = cluster.undrain_of(node);
     assert!(matches!(cluster.ask(through, back, false), Ok(Ok(_))));
     assert_eq!(cluster.view().nodes[&NodeId(node)].state, NodeState::Active);
+}
+
+// The places of a queue, whose three holders then drain. The shard is on the
+// three other nodes in the end, none of which has a copy of what came before.
+fn move_to_strangers(cluster: &mut Cluster) -> Vec<u64> {
+    for (id, offset) in [("a", 1), ("b", 2), ("c", 3)] {
+        assert_eq!(
+            cluster.publish(1, "orders", Some(id)),
+            Ok((1, offset, false))
+        );
+    }
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let view = cluster.view();
+    let epoch = view.shard(shard).and_then(|shard| shard.current());
+    let members = &epoch.expect("an epoch").replicas;
+    let holders: Vec<u64> = members.iter().map(|member| member.node.0).collect();
+    for holder in &holders {
+        let drain = cluster.drain_of(*holder, false);
+        assert!(matches!(
+            cluster.ask(1 + holder % 6, drain, false),
+            Ok(Ok(_))
+        ));
+        for _ in 0..50 {
+            cluster.pass(20);
+        }
+        assert_eq!(cluster.seats(*holder), 0);
+    }
+    holders
+}
+
+#[test]
+fn a_sequencer_without_a_copy_gets_the_message_ids_from_others() {
+    let mut cluster = Cluster::strict(6);
+    let holders = move_to_strangers(&mut cluster);
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    assert!(!holders.contains(&sequencer));
+    // Three seconds are over, and no window. An ID from before the move is
+    // known where the shard is now, and a new one is taken.
+    for (id, offset) in [("a", 1), ("b", 2), ("c", 3)] {
+        let again = cluster.publish(holders[0], "orders", Some(id));
+        assert_eq!(again, Ok((1, offset, true)));
+    }
+    let new = cluster.publish(holders[0], "orders", Some("d"));
+    assert!(matches!(new, Ok((2.., 1, false))), "{new:?}");
+}
+
+#[test]
+fn a_scan_for_message_ids_waits_for_holders_that_come_back() {
+    let mut cluster = Cluster::strict(7);
+    let holders = move_to_strangers(&mut cluster);
+    let first = cluster.sequencer("orders").expect("an epoch");
+    let others: Vec<u64> = cluster
+        .nodes()
+        .filter(|node| !holders.contains(node))
+        .collect();
+    for (holder, other) in holders
+        .iter()
+        .flat_map(|h| others.iter().map(move |o| (*h, *o)))
+    {
+        cluster.cut(holder, other);
+    }
+    // The next sequencer reaches no holder. It takes no IDs, and does not
+    // give the scan up either.
+    cluster.leave(first, &mut BTreeMap::new());
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    assert!(sequencer != first && !holders.contains(&sequencer));
+    let taken = cluster.publish(sequencer, "orders", Some("a"));
+    assert_eq!(taken, Err(PublishError::IdNotReady));
+    // One of them is enough, and it need not be the first in the order.
+    cluster.heal(holders[2], sequencer);
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    for (id, offset) in [("a", 1), ("b", 2), ("c", 3)] {
+        let again = cluster.publish(sequencer, "orders", Some(id));
+        assert_eq!(again, Ok((1, offset, true)));
+    }
+}
+
+#[test]
+fn a_blocked_node_takes_nobody_until_it_is_let_in_again() {
+    let mut cluster = Cluster::strict(5);
+    cluster.publish(1, "orders", Some("a")).expect("taken");
+    let old = cluster.sequencer("orders").expect("an epoch");
+    let publisher = 1 + old % 5;
+    assert!(cluster.core(old).is_ready());
+    let block = cluster.block_of(old);
+    assert!(matches!(
+        cluster.ask(publisher, block, false),
+        Ok(Ok(Applied::Block { .. }))
+    ));
+    // It has heard of it, and does not wait until its contact runs out.
+    assert!(!cluster.core(old).is_ready());
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    // The others go on without it, with all that it acknowledged.
+    assert_ne!(cluster.sequencer("orders"), Some(old));
+    assert_eq!(
+        cluster.publish(publisher, "orders", Some("a")),
+        Ok((1, 1, true))
+    );
+    assert_eq!(cluster.seats(old), 0);
+    let unblock = cluster.unblock_of(old);
+    assert!(matches!(
+        cluster.ask(publisher, unblock, false),
+        Ok(Ok(Applied::Unblock { .. }))
+    ));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.core(old).is_ready());
+    assert_eq!(cluster.publish(old, "orders", Some("a")), Ok((1, 1, true)));
+}
+
+#[test]
+fn a_blocked_node_that_starts_again_waits_until_it_is_let_in() {
+    let mut cluster = Cluster::strict(5);
+    let block = cluster.block_of(5);
+    assert!(matches!(cluster.ask(1, block, false), Ok(Ok(_))));
+    cluster.crash(5);
+    cluster.start(5);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    // It has no boot, takes nobody, and did not give up.
+    assert_eq!(cluster.core(5).boot(), None);
+    assert!(!cluster.core(5).status().is_over());
+    let unblock = cluster.unblock_of(5);
+    assert!(matches!(cluster.ask(1, unblock, false), Ok(Ok(_))));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.core(5).boot().is_some());
+    assert!(cluster.core(5).is_ready());
+}
+
+#[test]
+fn a_node_is_removed_only_once_the_voters_hold_everything_and_then_stops() {
+    let mut cluster = Cluster::strict(5);
+    // Nothing was published, so it has no copy of anything.
+    let drain = cluster.drain_of(5, false);
+    assert!(matches!(cluster.ask(1, drain, false), Ok(Ok(_))));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    let remove = Command::Remove {
+        by: ADMIN,
+        node: NodeId(5),
+        expect: cluster.view().nodes[&NodeId(5)].changed,
+        force: false,
+    };
+    // It could be a voter from before that is still needed.
+    assert_eq!(
+        cluster.ask(1, remove.clone(), false),
+        Err(AdminError::NotReady)
+    );
+    let log = Rc::clone(&cluster.log);
+    log.borrow_mut()
+        .registry
+        .set_voters_hold_all(NodeId(1), true);
+    cluster.settle();
+    let removed = cluster.ask(1, remove, false);
+    assert!(
+        matches!(removed, Ok(Ok(Applied::Remove { .. }))),
+        "{removed:?}"
+    );
+    assert_eq!(
+        cluster.core(5).status(),
+        Status::Halted(HaltReason::Removed)
+    );
+}
+
+// Reaches all but one node, and notes whom it was asked for.
+struct Dialer {
+    dead: String,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Dial for Dialer {
+    fn reach(&self, url: String, _: NodeKey) -> Reached {
+        let answers = url != self.dead;
+        self.asked.lock().expect("no panic").push(url);
+        Box::pin(async move { answers })
+    }
+}
+
+#[test]
+fn a_removal_by_force_counts_on_nobody_who_does_not_answer() {
+    let mut cluster = Cluster::strict(5);
+    cluster.crash(4);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    let view = cluster.view();
+    let url = |node: u64| view.nodes[&NodeId(node)].url.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    let reach = |dead: String| {
+        let asked = Mutex::new(Vec::new());
+        let dialer = Dialer { dead, asked };
+        let reached = runtime.block_on(reach_all_but(&view, NodeId(5), Some(&dialer)));
+        let mut asked = dialer.asked.into_inner().expect("no panic");
+        asked.sort();
+        (reached, asked)
+    };
+    // Neither the one that goes nor one that is known to be down is needed.
+    let needed = vec![url(1), url(2), url(3)];
+    assert_eq!(reach(url(5)), (Ok(()), needed.clone()));
+    assert_eq!(reach(url(4)), (Ok(()), needed.clone()));
+    // One has died, and the voters have not noticed yet.
+    let node = NodeId(3);
+    assert_eq!(
+        reach(url(3)),
+        (Err(AdminError::NotReached { node }), needed)
+    );
+    // Without a way to ask nobody is taken for alive.
+    let blind = runtime.block_on(reach_all_but(&view, NodeId(5), None));
+    assert!(matches!(blind, Err(AdminError::NotReached { .. })));
 }
 
 #[test]

@@ -363,12 +363,15 @@ impl Registry {
         }
     }
 
-    /// Whether `peer` is a banned boot, whose word counts for nothing. A
-    /// process of its node that has yet to boot is none.
-    pub(crate) fn is_banned(&self, peer: PeerId) -> bool {
+    /// Whether the word of `peer` counts for nothing: its node is blocked or
+    /// removed, or it is a banned boot. A process that has yet to boot is
+    /// none.
+    pub(crate) fn is_shut_out(&self, peer: PeerId) -> bool {
         self.state.as_ref().is_some_and(|state| {
+            let node = state.nodes.get(&peer.node);
             let boot = peer.incarnation(state.generation());
-            boot.is_some_and(|boot| state.is_banned(boot))
+            node.is_some_and(|node| !node.is_member())
+                || boot.is_some_and(|boot| state.is_banned(boot))
         })
     }
 
