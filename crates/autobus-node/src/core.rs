@@ -439,11 +439,11 @@ pub struct Core<S, R, C> {
     catch_up_to: Slot,
     catching_up: Option<RequestId>,
     catch_up_at: Option<MonoTime>,
-    // Until when this node is known to have been in contact with a
-    // majority of the registry's voters: the start of the last barrier
-    // that was proved, plus the node timeout. Past it the node admits no
-    // client: it may be cut off, and what it would tell them old.
-    fresh_until: Option<MonoTime>,
+    // When this node is known to have been in contact with a majority of the
+    // registry's voters: the start of the last barrier that was proved. A
+    // node timeout later the node admits no client any more: it may be cut
+    // off, and what it would tell them old.
+    fresh_from: Option<MonoTime>,
     // The barrier that is out for the next proof, and when the one after
     // is asked for.
     freshness: Option<RequestId>,
@@ -644,7 +644,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
-            fresh_until: None,
+            fresh_from: None,
             freshness: None,
             freshness_at: now,
             fresh: None,
@@ -790,21 +790,26 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// still does not keep the door open.
     pub fn ready_until(&self) -> Option<MonoTime> {
         (self.status == Status::Running && !self.full)
-            .then_some(self.fresh_until)
+            .then(|| self.fresh_until())
             .flatten()
     }
 
     // Notes a proof of contact that was asked for at `started`.
     fn in_contact_since(&mut self, started: MonoTime) {
+        self.fresh_from = self.fresh_from.max(Some(started));
+    }
+
+    // When the last proof of contact runs out, by the timeout in force: a
+    // shorter one counts for the proofs from before it as well.
+    fn fresh_until(&self) -> Option<MonoTime> {
         let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
-        let until = started + timeout;
-        self.fresh_until = Some(self.fresh_until.map_or(until, |known| known.max(until)));
+        self.fresh_from.map(|from| from + timeout)
     }
 
     // Whether the last proof of contact with a majority of the voters
     // still holds at `now`.
     fn in_contact(&self, now: MonoTime) -> bool {
-        self.fresh_until.is_some_and(|until| now < until)
+        self.fresh_until().is_some_and(|until| now < until)
     }
 
     /// The latest applied registry state.
@@ -933,7 +938,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // as long as the node is cut off.
                 (self.status == Status::Running && self.freshness.is_none())
                     .then_some(self.freshness_at),
-                self.fresh_until
+                self.fresh_until()
                     .filter(|until| self.status == Status::Running && self.now < *until),
             ])
             .flatten()

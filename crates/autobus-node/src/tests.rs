@@ -23,7 +23,7 @@ use autobus_core::ingress::{
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, HaltReason, Outcome, Phase, Proposal, ProposalId, RegistryClient,
-    RegistryEvent, RegistryView, RequestId, Settings, SubmitError,
+    RegistryEvent, RegistryView, RequestId, Settings, SettingsChange, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadPage, Select, Started, Startup, StoreError, StoreEvent,
@@ -1282,6 +1282,34 @@ fn a_node_that_cannot_prove_contact_turns_clients_away() {
         .expect("in contact again");
     let batch = machine.read("orders", 0).expect("a batch");
     assert_eq!(delivered(&batch).len(), 3);
+}
+
+#[test]
+fn a_shorter_timeout_holds_for_contact_that_was_proved_before() {
+    let mut machine = Machine::init();
+    machine.durable.borrow_mut().hold_barriers = true;
+    let view = Arc::clone(machine.core().view());
+    let timeout = view.cluster.settings.node_timeout_ms;
+    let change = SettingsChange {
+        node_timeout_ms: Some(timeout / 2),
+        store_timeout_ms: Some(timeout / 4),
+        liveness_interval_ms: Some(timeout / 10),
+        ..SettingsChange::default()
+    };
+    let command = Command::SetConfig {
+        by: ADMIN,
+        expect: view.cluster.configured,
+        change: Box::new(change),
+        force: false,
+    };
+    machine.core().admin(1, ADMIN, command);
+    machine.poll();
+    let settings = &machine.core().view().cluster.settings;
+    assert_eq!(settings.node_timeout_ms, timeout / 2);
+    machine.pass(timeout / 2 - 1);
+    assert!(machine.core().is_ready());
+    machine.pass(1);
+    assert!(!machine.core().is_ready());
 }
 
 #[test]
