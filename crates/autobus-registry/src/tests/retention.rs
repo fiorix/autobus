@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::canonical::{Random, hex};
 use super::*;
+use crate::state::{Shard, State};
 use crate::{SnapshotError, TickTimer};
 
 /// The age at which a mark is trimmed in these tests, and the least time
@@ -814,6 +815,39 @@ fn a_copy_of_what_is_trimmed_comes_on_no_record() {
     assert_eq!(copies(&rig), expected);
 }
 
+/// Restores the state of `rig` with an `edit`.
+fn restore_with(rig: &Rig, edit: impl Fn(&mut State)) -> Result<(), SnapshotError> {
+    let mut state = rig.registry.state().expect("a cluster").clone();
+    edit(&mut state);
+    let mut snapshot = 1_u32.to_bytes();
+    Some(rig.applied()).encode(&mut snapshot);
+    Some(state).encode(&mut snapshot);
+    Registry::from_snapshot(&snapshot).map(drop)
+}
+
+#[test]
+fn what_is_trimmed_is_of_a_generation_that_came_before() {
+    let mut rig = short_lived(3, 1, 3);
+    let first = hand_over(&mut rig, 5);
+    trim(&mut rig, 0);
+    let other = GenerationId([9; 16]);
+    let end = Cursor::EpochEnd {
+        generation: other,
+        epoch: first.epoch,
+    };
+    let restore = |generations: &[GenerationId]| {
+        restore_with(&rig, |state| {
+            state.cluster.generations = generations.to_vec();
+            state.shards[0].trim = Some(end);
+        })
+    };
+    assert_eq!(restore(&[other, GENERATION]), Ok(()));
+    let what = "a trim position that is not at the floor";
+    let refused = Err(SnapshotError::Inconsistent(what));
+    assert_eq!(restore(&[GENERATION]), refused);
+    assert_eq!(restore(&[GENERATION, other]), refused);
+}
+
 #[test]
 fn an_impossible_mark_or_floor_is_not_restored() {
     // The first epoch is trimmed in part, and the second has two marks.
@@ -826,16 +860,9 @@ fn an_impossible_mark_or_floor_is_not_restored() {
     rig.elapse(SPACE_MS);
     let second = rig.current();
     release(&mut rig, second, 4).expect("marked");
-    let applied = rig.applied();
-    let restore = |edit: &dyn Fn(&mut crate::state::Shard)| {
-        let mut state = rig.registry.state().expect("state").clone();
-        edit(&mut state.shards[0]);
-        let mut snapshot = 1_u32.to_bytes();
-        Some(applied).encode(&mut snapshot);
-        Some(state).encode(&mut snapshot);
-        Registry::from_snapshot(&snapshot).map(drop)
-    };
-    let raise = |shard: &mut crate::state::Shard, at: usize, floor: u64| {
+    let restore =
+        |edit: &dyn Fn(&mut Shard)| restore_with(&rig, |state| edit(&mut state.shards[0]));
+    let raise = |shard: &mut Shard, at: usize, floor: u64| {
         Arc::make_mut(&mut shard.epochs[at]).floor = offset(floor);
     };
     assert_eq!(restore(&|_| {}), Ok(()));
@@ -843,7 +870,7 @@ fn an_impossible_mark_or_floor_is_not_restored() {
         generation: GENERATION,
         epoch: first.epoch,
     };
-    let edits: &[&dyn Fn(&mut crate::state::Shard)] = &[
+    let edits: &[&dyn Fn(&mut Shard)] = &[
         // A floor in a later epoch, past the end, and in an open epoch
         // past what is committed.
         &|s| raise(s, 1, 1),
@@ -916,17 +943,10 @@ fn an_impossible_mark_or_floor_is_not_restored() {
     rig.elapse(61_000);
     rig.reseat(&[], 4).expect("reseat");
     let third = rig.current();
-    let applied = rig.applied();
-    let restore = |edit: &dyn Fn(&mut crate::state::Shard)| {
-        let mut state = rig.registry.state().expect("state").clone();
-        edit(&mut state.shards[0]);
-        let mut snapshot = 1_u32.to_bytes();
-        Some(applied).encode(&mut snapshot);
-        Some(state).encode(&mut snapshot);
-        Registry::from_snapshot(&snapshot).map(drop)
-    };
+    let restore =
+        |edit: &dyn Fn(&mut Shard)| restore_with(&rig, |state| edit(&mut state.shards[0]));
     assert_eq!(restore(&|_| {}), Ok(()));
-    let edits: &[&dyn Fn(&mut crate::state::Shard)] = &[
+    let edits: &[&dyn Fn(&mut Shard)] = &[
         &|s| {
             s.marks.push(Mark {
                 through: point(third, 1),

@@ -60,9 +60,13 @@ impl State {
         }
     }
 
+    /// Stores `epoch`. What was told before changes nothing, and nobody has
+    /// to look at the shard again.
     fn commit(&mut self, at: Place, epoch: EpochState, changes: &mut Changes) {
-        changes.shards.insert(epoch.key.shard);
-        self.shards[at.shard].epochs[at.epoch] = Arc::new(epoch);
+        if epoch != *self.epoch(at) {
+            changes.shards.insert(epoch.key.shard);
+            self.shards[at.shard].epochs[at.epoch] = Arc::new(epoch);
+        }
     }
 
     /// Moves `epoch` to `phase`, or refreshes it there, and stores it.
@@ -358,9 +362,7 @@ impl State {
         }
         let told = self.check_receipts(&epoch, decision, receipts)?;
         epoch.add_copies(told);
-        if epoch != *self.epoch(at) {
-            self.commit(at, epoch, changes);
-        }
+        self.commit(at, epoch, changes);
         Ok(Applied::Repaired)
     }
 
