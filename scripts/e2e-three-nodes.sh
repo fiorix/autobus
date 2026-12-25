@@ -370,6 +370,6 @@ for n in 1 2 3; do
         && [ "$(tail -1 "$DIR/run$n.old")" = "autobus: stopped" ] \
         || fail "node $n did not say how it ended: $(tail -3 "$DIR/run$n.old")"
 done
-tail -3 "$DIR/run1.old" | grep -q "without a majority of its voters" \
+tail -3 "$DIR/run1.old" | grep -q "has no majority of its voters" \
     || fail "the last voter to stop did not say what that means"
 echo "e2e: ok"

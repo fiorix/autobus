@@ -6,7 +6,7 @@ use autobus_core::disk::DiskWork;
 use autobus_core::time::MonoTime;
 
 /// How long a disk may leave its calls open without answering one.
-const SILENT: Duration = Duration::from_secs(60);
+pub(crate) const SILENT: Duration = Duration::from_secs(60);
 
 /// The most that counts between two looks. A process that was held up for
 /// long, or its whole machine, says nothing of the disk in that time: what
