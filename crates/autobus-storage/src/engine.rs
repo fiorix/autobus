@@ -1182,6 +1182,14 @@ impl Store {
     // including reads that may still be running on other threads.
     fn halt(&mut self, error: StoreError) {
         self.halted = true;
+        // How far an epoch is durable does not tell what is lost of it,
+        // since a floor raises that as well.
+        let owed = self
+            .buffer
+            .keys()
+            .chain(self.writing().into_iter().flat_map(Batch::keys));
+        let owed = owed.filter(|key| !self.epochs[key].dirty);
+        let mut affected: BTreeSet<_> = owed.collect();
         match self.active.take() {
             Some(Active::Journal(changes)) => self.changes.extend(changes),
             Some(Active::Flush(_, waiters)) => self.barriers.extend(waiters),
@@ -1191,7 +1199,6 @@ impl Store {
         if let Some((ticket, _)) = self.installing.take() {
             self.complete(ticket, Err(error));
         }
-        let mut affected = BTreeSet::new();
         for (entry, ticket) in std::mem::take(&mut self.changes) {
             if let Entry::Open(m, _) = entry {
                 affected.insert(m.key);
@@ -1207,11 +1214,6 @@ impl Store {
         for t in std::mem::take(&mut self.reads).into_keys() {
             self.complete(t, Err(error));
         }
-        affected.extend(
-            self.epochs
-                .iter()
-                .filter_map(|(&key, e)| (e.tail > e.durable && !e.dirty).then_some(key)),
-        );
         for key in affected {
             self.fault(key, error);
         }

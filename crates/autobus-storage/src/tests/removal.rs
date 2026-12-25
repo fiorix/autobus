@@ -841,6 +841,66 @@ fn an_epoch_does_not_rest_while_records_are_on_their_way() {
 }
 
 #[test]
+fn an_epoch_does_not_rest_while_a_flush_is_under_way() {
+    for fails in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 9)).unwrap();
+        let other = StoreOp::Append(append_to(second(), 1));
+        call(&mut s, other).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        // Nothing is in front of it.
+        call(&mut s, append(10, 11)).unwrap();
+        s.submit(StoreOp::Flush, NOW).unwrap();
+        raise(&mut s, 11);
+        s.advance(MonoTime::from_millis(60_000), 0);
+        if fails {
+            d.inject(Fault::Tear(0));
+        }
+        while s.step(Worker::Flusher) {
+            while s.poll().is_some() {}
+        }
+        let s = restart(s, &d);
+        let found = &s.startup().epochs[0];
+        let durable = if fails { 9 } else { 11 };
+        assert_eq!((found.floor, found.durable), (off(0), off(durable)));
+        assert!(!found.clean, "{found:?}");
+    }
+}
+
+// The floor is past them, and the journal fails before they are on record.
+#[test]
+fn a_halt_names_every_epoch_with_records_on_their_way() {
+    for flushing in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 9)).unwrap();
+        call(&mut s, StoreOp::Append(append_to(second(), 1))).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        call(&mut s, append(10, 11)).unwrap();
+        if flushing {
+            s.submit(StoreOp::Flush, NOW).unwrap();
+        } else {
+            let fence = StoreOp::Fence {
+                member: second(),
+                applied: Slot(100),
+            };
+            s.submit(fence, NOW).unwrap();
+        }
+        raise(&mut s, 11);
+        d.inject(Fault::MetaSync);
+        let events = drive(&mut s);
+        assert!(s.is_halted());
+        let faults = events.iter().filter_map(|event| match event {
+            StoreEvent::Fault { key, .. } => Some(*key),
+            _ => None,
+        });
+        assert_eq!(faults.collect::<Vec<_>>(), [member().key], "{flushing}");
+        assert_eq!(events.last(), Some(&StoreEvent::Halted));
+    }
+}
+
+#[test]
 fn an_epoch_does_not_come_back_by_going_to_rest() {
     let (d, mut s) = two_files();
     // The journal is told that it goes, while it has been idle for long.
