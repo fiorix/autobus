@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use autobus_core::disk::StoreWork;
 use autobus_core::hash::shard_of;
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
+use autobus_core::id::{
+    Epoch as EpochId, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, ShardId, Slot,
+};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::range::{OffsetRange, intersect, union, without};
-use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
+use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 
@@ -27,11 +29,16 @@ struct Epoch {
     tail: Offset,
     durable: Offset,
     committed: Offset,
+    // Everything through here is trimmed.
+    floor: Offset,
+    // The size of the records from the floor to `durable`. What is trimmed
+    // can still be in it, as nobody reads it to find out.
     durable_bytes: u64,
-    beyond: Vec<OffsetRange>,
+    // With the size of the records.
+    beyond: Vec<(OffsetRange, u64)>,
     unavailable: Vec<OffsetRange>,
     dirty: bool,
-    damage: Option<OffsetRange>,
+    damage: Vec<OffsetRange>,
     open: bool,
     opening: bool,
     fencing: bool,
@@ -48,11 +55,12 @@ impl Epoch {
             tail: Offset::ZERO,
             durable: Offset::ZERO,
             committed: Offset::ZERO,
+            floor: Offset::ZERO,
             durable_bytes: 0,
             beyond: vec![],
             unavailable: vec![],
             dirty: false,
-            damage: None,
+            damage: vec![],
             open: false,
             opening: false,
             fencing: false,
@@ -65,9 +73,9 @@ impl Epoch {
     fn report(&self) -> TailReport {
         TailReport {
             clean: !self.dirty && self.tail == self.durable,
-            floor: Offset::ZERO,
+            floor: self.floor,
             tail: self.durable,
-            beyond: self.beyond.clone(),
+            beyond: self.beyond.iter().map(|(range, _)| *range).collect(),
             unavailable: self.unavailable.clone(),
             committed: self.committed,
             retained_bytes: self.durable_bytes,
@@ -76,9 +84,50 @@ impl Epoch {
     // Whether the report says that anything of `range` is here. It speaks
     // of the blocks of the member, and never of copies.
     fn reports(&self, range: OffsetRange) -> bool {
-        let held = |held: &OffsetRange| intersect(*held, range).is_some();
+        let held = |(held, _): &(OffsetRange, u64)| intersect(*held, range).is_some();
         range.first() <= self.durable || self.beyond.iter().any(held)
     }
+
+    // Everything through `floor` is trimmed. It counts neither as held nor
+    // as damaged from now on, and what lies behind a hole in it follows on.
+    fn raise(&mut self, floor: Offset) {
+        if floor <= self.floor {
+            return;
+        }
+        // All that is trimmed was on the disk of every member. One that
+        // knows of less has lost something.
+        self.dirty |= self.tail < floor;
+        self.floor = floor;
+        self.committed = self.committed.max(floor);
+        self.damage = above(floor, &self.damage);
+        self.unavailable = above(floor, &self.unavailable);
+        let beyond = std::mem::take(&mut self.beyond).into_iter();
+        let kept = beyond.filter_map(|(range, size)| Some((part_above(floor, range)?, size)));
+        self.beyond = kept.collect();
+        if self.durable <= floor {
+            self.durable = floor;
+            self.durable_bytes = 0;
+        }
+        if let Some(&(range, size)) = self.beyond.first()
+            && self.durable.next() == Some(range.first())
+        {
+            self.beyond.remove(0);
+            self.durable = range.last();
+            self.durable_bytes += size;
+        }
+        self.sealed = None;
+    }
+}
+
+fn part_above(floor: Offset, range: OffsetRange) -> Option<OffsetRange> {
+    OffsetRange::new(range.first().max(floor.next()?), range.last())
+}
+
+fn above(floor: Offset, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+    let ranges = ranges.iter();
+    ranges
+        .filter_map(|range| part_above(floor, *range))
+        .collect()
 }
 
 // The first of what two stretches name, with both where they touch.
@@ -87,7 +136,7 @@ fn first_of(one: OffsetRange, other: OffsetRange) -> OffsetRange {
 }
 
 enum AfterRead {
-    Page(EpochKey, MonoTime),
+    Page(EpochKey, OffsetRange, MonoTime),
     Compare(Append, Offset),
     Verify(RepairReceipt),
 }
@@ -125,6 +174,9 @@ pub struct Store {
     ticket: u64,
     events: VecDeque<StoreEvent>,
     epochs: BTreeMap<EpochKey, Epoch>,
+    // Per shard and generation the oldest epoch of which something may be
+    // left, and through where it is trimmed.
+    floors: BTreeMap<(GenerationId, ShardId), (EpochId, Offset)>,
     changes: Vec<Change>,
     // Checks whose stretch was found damaged after they had read it. They
     // read on elsewhere, or their receipt waits for its sync.
@@ -190,12 +242,16 @@ impl Store {
         let mut epochs = BTreeMap::new();
         for s in &recovery.startup.epochs {
             let saved = &journal.state.epochs[&s.key];
+            let coverage = &recovery.coverage[&s.key];
             let mut e = Epoch::new(saved.member);
             e.tail = s.durable;
             e.durable = s.durable;
-            e.committed = saved.committed.max(recovery.coverage[&s.key].commit);
-            e.durable_bytes = recovery.coverage[&s.key].prefix_bytes;
-            e.beyond = s.beyond.clone();
+            e.committed = saved.committed.max(coverage.commit);
+            let spans = coverage.spans.iter().copied();
+            e.beyond = spans.zip(coverage.sizes.iter().copied()).collect();
+            if s.durable != Offset::ZERO {
+                e.durable_bytes = e.beyond.remove(0).1;
+            }
             e.unavailable = s.unavailable.clone();
             e.dirty = !s.clean;
             e.fence = saved.fence;
@@ -237,6 +293,7 @@ impl Store {
             ticket: 0,
             events: VecDeque::new(),
             epochs,
+            floors: BTreeMap::new(),
             refuted: BTreeMap::new(),
             changes: Vec::new(),
             active: None,
@@ -297,6 +354,74 @@ impl Store {
         Ok(())
     }
 
+    fn set_floors(&mut self, applied: Slot, floors: Vec<Floor>) -> Result<()> {
+        if self.boot.is_none_or(|boot| applied < boot.boot_slot) {
+            return Err(StoreError::Stale);
+        }
+        if floors.iter().any(|f| f.key.shard.0 >= self.cfg.shards) {
+            return Err(StoreError::Invalid);
+        }
+        for Floor { key, trimmed } in floors {
+            let floor = match trimmed {
+                Trimmed::Nothing => Offset::ZERO,
+                Trimmed::Through(offset) => offset,
+                Trimmed::Whole => Offset::MAX,
+            };
+            let shard = (key.generation, key.shard);
+            let told = (key.epoch, floor);
+            if self.floors.get(&shard).is_some_and(|known| told <= *known) {
+                continue;
+            }
+            self.floors.insert(shard, told);
+            // Nobody asks any more what is here of one that is trimmed whole.
+            if floor != Offset::MAX
+                && let Some(e) = self.epochs.get_mut(&key)
+            {
+                e.raise(floor);
+            }
+        }
+        Ok(())
+    }
+
+    // Through where `key` is trimmed. All of it is where that is the
+    // highest offset there can be.
+    fn floor(&self, key: EpochKey) -> Offset {
+        match self.floors.get(&(key.generation, key.shard)) {
+            Some((oldest, _)) if key.epoch < *oldest => Offset::MAX,
+            Some((oldest, floor)) if key.epoch == *oldest => *floor,
+            _ => Offset::ZERO,
+        }
+    }
+
+    fn untrimmed(&self, key: EpochKey, range: OffsetRange) -> Result<()> {
+        let floor = self.floor(key);
+        if range.first() <= floor {
+            return Err(StoreError::Trimmed { floor });
+        }
+        Ok(())
+    }
+
+    // Nothing brings an epoch back that is trimmed whole.
+    fn retained(&self, key: EpochKey) -> Result<()> {
+        match self.floor(key) {
+            Offset::MAX => Err(StoreError::Trimmed { floor: Offset::MAX }),
+            _ => Ok(()),
+        }
+    }
+
+    // What `error` says of what is trimmed by now is left out.
+    fn cut(&self, key: EpochKey, error: StoreError) -> StoreError {
+        let floor = self.floor(key);
+        let above = |range| part_above(floor, range).ok_or(StoreError::Trimmed { floor });
+        match error {
+            StoreError::Corrupt(range) => above(range).map_or_else(|e| e, StoreError::Corrupt),
+            StoreError::Unavailable(range) => {
+                above(range).map_or_else(|e| e, StoreError::Unavailable)
+            }
+            other => other,
+        }
+    }
+
     /// Gives one simulated worker a turn through at most one IO operation.
     /// Poll to consume the result and schedule dependent work. Returns
     /// false for an idle slot or a threaded store.
@@ -346,6 +471,7 @@ impl Store {
 
     fn writable(&self, m: Member) -> Result<(Offset, u64)> {
         let epoch = self.member(m)?;
+        self.retained(m.key)?;
         if epoch.is_some_and(|e| e.fence.is_some() || e.fencing) {
             return Err(StoreError::Fenced);
         }
@@ -363,6 +489,10 @@ impl Store {
                 return Err(StoreError::Busy);
             }
             return Ok((e.tail, e.timestamp));
+        }
+        // Something was written in this boot, and nothing here knows of it.
+        if self.floor(m.key) != Offset::ZERO {
+            return Err(StoreError::Dirty);
         }
         Ok((Offset::ZERO, 0))
     }
@@ -399,11 +529,20 @@ impl Store {
         if new_bytes > self.cfg.buffer_bytes {
             return Err(StoreError::Invalid);
         }
-        if first <= tail {
-            let n = a.records.partition_point(|r| r.position().offset() <= tail);
-            let overlap: Vec<_> = a.records.drain(..n).collect();
-            let last = overlap[n - 1].position().offset();
-            let range = OffsetRange::new(first, last).expect("ordered retry");
+        let floor = self.floor(a.member.key);
+        let n = a
+            .records
+            .partition_point(|r| r.position().offset() <= floor);
+        if n == a.records.len() {
+            return Err(StoreError::Trimmed { floor });
+        }
+        // There may be nothing left to compare these with.
+        a.records.drain(..n);
+        let n = a.records.partition_point(|r| r.position().offset() <= tail);
+        let overlap: Vec<_> = a.records.drain(..n).collect();
+        if let Some(last) = overlap.last() {
+            let (first, last) = (overlap[0].position(), last.position());
+            let range = OffsetRange::new(first.offset(), last.offset()).expect("ordered retry");
             let scan = self.scan(a.member.key, range, Purpose::Compare(overlap));
             if !scan.blocks.is_empty() {
                 return self.cold(ticket, scan, AfterRead::Compare(a, tail));
@@ -539,6 +678,7 @@ impl Store {
         let Some(range) = OffsetRange::after(op.after, op.through) else {
             return Ok(Started::Ready(StoreReply::Page(read::empty(&op))));
         };
+        self.untrimmed(op.key, range)?;
         let deadline = op.deadline;
         let key = op.key;
         // What was found damaged before is read again, as a check does. An
@@ -550,7 +690,7 @@ impl Store {
                 .expect("page requested");
             return Ok(Started::Ready(StoreReply::Page(page)));
         }
-        self.cold(ticket, scan, AfterRead::Page(key, deadline))
+        self.cold(ticket, scan, AfterRead::Page(key, range, deadline))
     }
 
     fn after_read(&mut self, ticket: Ticket, outcome: read::Outcome) {
@@ -561,7 +701,7 @@ impl Store {
             .expect("one completion per reader");
         let read::Outcome { result, broken } = outcome;
         let key = match &after {
-            AfterRead::Page(key, _) => *key,
+            AfterRead::Page(key, ..) => *key,
             AfterRead::Verify(r) => r.key,
             AfterRead::Compare(a, _) => a.member.key,
         };
@@ -581,9 +721,24 @@ impl Store {
             Some(bad) if result.is_ok() => Err(StoreError::Corrupt(bad)),
             _ => result,
         };
+        let result = result.map_err(|error| self.cut(key, error));
+        // The floor can have risen since. A page that was read may be served
+        // all the same, a check vouches for all of its stretch, and an append
+        // is compared again without what is trimmed.
+        let result = match &after {
+            AfterRead::Verify(receipt) => self.untrimmed(key, receipt.ranges[0]).and(result),
+            AfterRead::Page(_, range, _) if result.is_err() => {
+                self.untrimmed(key, *range).and(result)
+            }
+            AfterRead::Compare(..) => result.map_err(|error| match error {
+                StoreError::Trimmed { .. } => StoreError::Busy,
+                other => other,
+            }),
+            AfterRead::Page(..) => result,
+        };
         let reply = match (result, after) {
             (Err(error), _) => Err(error),
-            (Ok(Some(page)), AfterRead::Page(_, deadline)) => {
+            (Ok(Some(page)), AfterRead::Page(_, _, deadline)) => {
                 if self.now > deadline {
                     Err(StoreError::Busy)
                 } else {
@@ -636,7 +791,8 @@ impl Store {
                 } else {
                     vec![span]
                 };
-                lost.extend(of.lost(key, &held).into_iter().map(|bad| (key, bad)));
+                let bad = above(self.floor(key), &of.lost(key, &held));
+                lost.extend(bad.into_iter().map(|bad| (key, bad)));
             }
         }
         for &(key, bad) in &lost {
@@ -646,7 +802,8 @@ impl Store {
                 && e.reports(bad)
             {
                 e.dirty = true;
-                e.damage = Some(e.damage.map_or(bad, |known| first_of(known, bad)));
+                e.damage.push(bad);
+                e.damage = union(std::mem::take(&mut e.damage));
                 e.sealed = None;
             }
             self.refute(key, bad);
@@ -694,8 +851,8 @@ impl Store {
             match waiter {
                 Barrier::Flush(t) => self.complete(t, error.map_or(Ok(StoreReply::Done), Err)),
                 Barrier::Seal(t, m) => {
-                    if let Some(bad) = self.epochs[&m.key].damage {
-                        self.complete(t, Err(StoreError::Corrupt(bad)));
+                    if let Err(error) = self.sealable(m.key) {
+                        self.complete(t, Err(error));
                         continue;
                     }
                     let report = self.epochs[&m.key].report();
@@ -716,6 +873,14 @@ impl Store {
                     self.changes.push((Entry::Clean(boot, commits), Some(t)));
                 }
             }
+        }
+    }
+
+    fn sealable(&self, key: EpochKey) -> Result<()> {
+        self.retained(key)?;
+        match self.epochs[&key].damage.first() {
+            Some(bad) => Err(StoreError::Corrupt(*bad)),
+            None => Ok(()),
         }
     }
 
@@ -788,21 +953,31 @@ impl Store {
                     StoreReply::Fenced(r)
                 }
                 Entry::Sealed(m, report) => {
-                    if let Some(bad) = self.epochs[&m.key].damage {
+                    if let Err(error) = self.sealable(m.key) {
                         if let Some(t) = ticket {
-                            self.complete(t, Err(StoreError::Corrupt(bad)));
+                            self.complete(t, Err(error));
                         }
                         continue;
                     }
-                    self.epochs.get_mut(&m.key).expect("fenced epoch").sealed =
-                        Some(report.clone());
+                    let e = self.epochs.get_mut(&m.key).expect("fenced epoch");
+                    // With a floor from before it is still true, and the
+                    // next one tells of the new one.
+                    if report.floor == e.floor {
+                        e.sealed = Some(report.clone());
+                    }
                     StoreReply::Sealed(report)
                 }
                 Entry::Verified(receipt) | Entry::Installed { receipt, .. } => {
-                    if let Some(t) = ticket
-                        && let Some(bad) = self.refuted.remove(&t)
-                    {
-                        self.complete(t, Err(StoreError::Corrupt(bad)));
+                    let refuted = ticket.and_then(|t| self.refuted.remove(&t));
+                    let vouched = self.untrimmed(receipt.key, receipt.ranges[0]);
+                    let vouched = vouched.and(match refuted {
+                        Some(bad) => Err(self.cut(receipt.key, StoreError::Corrupt(bad))),
+                        None => Ok(()),
+                    });
+                    if let Err(error) = vouched {
+                        if let Some(t) = ticket {
+                            self.complete(t, Err(error));
+                        }
                         continue;
                     }
                     StoreReply::Verified(receipt)
@@ -902,8 +1077,9 @@ impl Store {
                 let mut changed = BTreeMap::new();
                 for (key, r) in &batch.records {
                     let e = self.epochs.get_mut(key).expect("flushed member");
-                    if err.is_none() && !e.dirty {
-                        e.durable = r.position().offset();
+                    let through = r.position().offset();
+                    if err.is_none() && !e.dirty && through > e.durable {
+                        e.durable = through;
                         e.durable_bytes += r.encoded_len() as u64;
                     }
                     changed.insert(*key, (e.member, e.durable));
@@ -976,10 +1152,12 @@ impl Store {
                         let mut ranges = receipt.ranges.iter();
                         ranges.any(|range| intersect(*range, *bad).is_some())
                     };
-                    let reply = match lost.into_iter().find(relied) {
-                        Some(bad) => Err(StoreError::Corrupt(bad)),
+                    let bad = lost.into_iter().find(relied);
+                    let vouched = self.untrimmed(receipt.key, receipt.ranges[0]);
+                    let reply = vouched.and(match bad {
+                        Some(bad) => Err(self.cut(receipt.key, StoreError::Corrupt(bad))),
                         None => Ok(StoreReply::Verified(receipt)),
-                    };
+                    });
                     self.complete(ticket, reply);
                 }
             }
@@ -1011,6 +1189,7 @@ impl Store {
         {
             return Err(StoreError::Invalid);
         }
+        self.untrimmed(key, request.range)?;
         if self
             .copies
             .get(&key)
@@ -1083,8 +1262,10 @@ impl Store {
             StoreOp::BeginBoot(_) => unreachable!("handled above"),
             StoreOp::Append(a) => return self.append(a, t),
             StoreOp::Commit { member, committed } => {
-                self.member(member)?.ok_or(StoreError::Invalid)?;
-                let e = self.epochs.get_mut(&member.key).expect("member checked");
+                self.member(member)?;
+                self.retained(member.key)?;
+                let e = self.epochs.get_mut(&member.key);
+                let e = e.ok_or(StoreError::Invalid)?;
                 if member.replica != boot {
                     return Err(StoreError::Stale);
                 }
@@ -1095,7 +1276,9 @@ impl Store {
                 return Ok(Started::Ready(StoreReply::Done));
             }
             StoreOp::Fence { member, applied } => {
-                if let Some(e) = self.member(member)? {
+                let known = self.member(member)?;
+                self.retained(member.key)?;
+                if let Some(e) = known {
                     if let Some(synced) = e.fence {
                         // The refusal belongs to the store and outlives the
                         // boot that synced it, whose word may count for
@@ -1116,20 +1299,21 @@ impl Store {
                     answered_by: boot,
                     applied,
                 };
-                self.epochs
-                    .entry(member.key)
-                    .or_insert_with(|| Epoch::new(member))
-                    .fencing = true;
+                let floor = self.floor(member.key);
+                let e = self.epochs.entry(member.key);
+                let e = e.or_insert_with(|| Epoch::new(member));
+                e.fencing = true;
+                e.raise(floor);
                 self.changes.push((Entry::Fence(member, r), Some(t)));
             }
             StoreOp::Seal { member } => {
-                let e = self.member(member)?.ok_or(StoreError::Invalid)?;
+                let known = self.member(member)?;
+                self.retained(member.key)?;
+                let e = known.ok_or(StoreError::Invalid)?;
                 if e.fence.is_none() {
                     return Err(StoreError::Invalid);
                 }
-                if let Some(bad) = e.damage {
-                    return Err(StoreError::Corrupt(bad));
-                }
+                self.sealable(member.key)?;
                 if let Some(report) = &e.sealed {
                     return Ok(Started::Ready(StoreReply::Sealed(report.clone())));
                 }
@@ -1144,6 +1328,7 @@ impl Store {
                 decided_at,
                 range,
             } => {
+                self.untrimmed(key, range)?;
                 if let Some(e) = self.epochs.get(&key) {
                     if e.fence.is_none() {
                         return Err(StoreError::Invalid);
@@ -1180,7 +1365,10 @@ impl Store {
                 self.set_pins(applied, unresolved, capped)?;
                 return Ok(Started::Ready(StoreReply::Done));
             }
-            StoreOp::SetFloors { .. } => return Ok(Started::Ready(StoreReply::Done)),
+            StoreOp::SetFloors { applied, floors } => {
+                self.set_floors(applied, floors)?;
+                return Ok(Started::Ready(StoreReply::Done));
+            }
             StoreOp::Drain => {
                 self.draining = true;
                 return Ok(Started::Ready(StoreReply::Done));
@@ -1236,11 +1424,12 @@ impl LocalStore for Store {
                     self.withdraw(&broken);
                 }
                 Output::Rejected(error, broken) => {
-                    let Some(Active::Install(ticket, ..)) = self.active.take() else {
+                    let Some(Active::Install(ticket, receipt, _)) = self.active.take() else {
                         unreachable!("only comparison of an install can reject a write");
                     };
                     self.pins.release(ticket);
-                    self.complete(ticket, Err(error));
+                    let wanted = self.untrimmed(receipt.key, receipt.ranges[0]);
+                    self.complete(ticket, wanted.and(Err(error)));
                     self.withdraw(&broken);
                 }
                 Output::Read(t, result) => self.after_read(t, result),

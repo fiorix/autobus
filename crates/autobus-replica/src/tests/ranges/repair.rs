@@ -836,6 +836,66 @@ fn a_source_refusal_leaves_the_copy_unfinished() {
     }
 }
 
+// The source can have applied more of the log than this view has seen.
+#[test]
+fn a_source_that_has_trimmed_the_records_says_so_and_is_not_to_blame() {
+    let (source, mut target) = pair(&Memory::default(), &Memory::default());
+    let repair = request(&source, &target);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    let (caller, alt) = offer(&mut target, 78, boot(3, 7));
+    let trimmed = Err(RangeError::Trimmed { floor: offset(2) });
+    let reply = Reply::Range(Box::new(RangeReply {
+        call: fetch.call,
+        result: trimmed.clone(),
+    }));
+    deliver(&mut target, link(repair.source, true), reply);
+    let first = origin(LinkClass::Control, 77);
+    assert_eq!(answer(&mut target, first, repair), trimmed);
+    // Whoever waited has its turn, and needs no source once this view has
+    // caught up.
+    let fetch = take_from(&mut target, NodeId(3));
+    let epoch = EpochView {
+        floor: offset(2),
+        ..decided()
+    };
+    let view = with_boot(view(epoch, 21), source.replica.boot);
+    let view = with_boot(view, target.replica.boot);
+    target.replica.on_view(view);
+    let reply = Reply::Range(Box::new(RangeReply {
+        call: fetch.call,
+        result: Err(RangeError::Busy),
+    }));
+    deliver(&mut target, link(alt.source, true), reply);
+    assert_eq!(answer(&mut target, caller, alt), trimmed);
+    assert!(target.out.is_empty(), "{:?}", target.out);
+    assert_eq!(target.replica.next_deadline(), None);
+}
+
+#[test]
+fn a_floor_that_only_the_store_knows_ends_a_copy_and_a_check_of_what_is_there() {
+    let (mut source, mut target) = pair(&Memory::default(), &Memory::default());
+    let mut repair = request(&source, &target);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, fetch);
+    target.trim(Trimmed::Through(offset(1)));
+    deliver(&mut target, link(repair.source, true), reply);
+    let trimmed = Err(RangeError::Trimmed { floor: offset(1) });
+    let caller = origin(LinkClass::Control, 77);
+    assert_eq!(answer(&mut target, caller, repair), trimmed);
+    assert_eq!(target.query(Request::Verify(repair.call)), trimmed);
+    // What is above it is copied from a source that knows of it too.
+    source.trim(Trimmed::Through(offset(1)));
+    repair.call.id += 1;
+    repair.call.range = span(2, 3);
+    start(&mut target, repair);
+    let fetch = take_fetch(&mut target);
+    let reply = serve(&mut source, &target, fetch);
+    deliver(&mut target, link(repair.source, true), reply);
+    done(&mut target, repair);
+}
+
 #[test]
 fn a_busy_installer_leaves_the_copy_unfinished() {
     let (mut source, mut target) = pair(&Memory::default(), &Memory::default());

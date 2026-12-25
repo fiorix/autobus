@@ -6,7 +6,10 @@ use autobus_core::peer::{LinkClass, PeerId};
 use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::record::{Record, RecordFields};
-use autobus_core::registry::{ClusterView, EpochView, NodeState, NodeView, Settings, ShardView};
+use autobus_core::registry::{
+    ClusterView, EpochView, NodeState, NodeView, Settings, ShardView, Trimmed,
+};
+use autobus_core::store::Floor;
 use autobus_storage::{Config, Memory, Store as Engine, Worker};
 
 const NOW: MonoTime = MonoTime::ZERO;
@@ -124,6 +127,7 @@ fn view(epoch: EpochView, applied: u64) -> Arc<RegistryView> {
             current: epoch.superseded.is_none().then_some(epoch.key),
             high_water: Some(Epoch::FIRST),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(epoch.created),
             write_cap: None,
@@ -218,6 +222,18 @@ impl Host {
         panic!("store failed to settle");
     }
 
+    // The store is told by its node, and can know more than the view here.
+    fn trim(&mut self, trimmed: Trimmed) {
+        let floors = vec![Floor {
+            key: member().key,
+            trimmed,
+        }];
+        let applied = Slot(30);
+        let told = StoreOp::SetFloors { applied, floors };
+        let told = self.store.submit(told, self.now);
+        assert_eq!(told, Ok(Started::Ready(StoreReply::Done)));
+    }
+
     fn seal(&mut self, origin: Origin) {
         let mut closing = epoch();
         closing.phase = Phase::Closing;
@@ -309,6 +325,37 @@ fn replies_follow_incoming_links_across_async_work_and_reports_go_to_the_sequenc
             through: offset(1)
         }
     }));
+}
+
+#[test]
+fn a_late_retry_learns_of_the_trim_and_a_trimmed_epoch_gives_no_tail() {
+    let mut host = Host::new();
+    let link = origin(LinkClass::Data, 10);
+    let ask = |host: &mut Host, n| {
+        host.out.clear();
+        host.send(link, append(n));
+        host.drive();
+        let answers = host.out.iter().find_map(|output| match output {
+            Output::Reply {
+                reply: Reply::Store { answer, .. },
+                ..
+            } => Some(*answer),
+            _ => None,
+        });
+        answers.expect("an answer to each store")
+    };
+    let stored = |n| StoreAnswer::Stored { tail: offset(n) };
+    let trimmed = |floor| StoreAnswer::Refused(Refusal::Trimmed { floor });
+    assert_eq!(ask(&mut host, 1), stored(1));
+    host.trim(Trimmed::Through(offset(1)));
+    assert_eq!(ask(&mut host, 1), trimmed(offset(1)));
+    assert_eq!(ask(&mut host, 2), stored(2));
+    host.trim(Trimmed::Whole);
+    assert_eq!(ask(&mut host, 2), trimmed(Offset::MAX));
+    // Its epoch is recovered, and nobody waits for a tail of it.
+    host.out.clear();
+    host.seal(origin(LinkClass::Control, 12));
+    assert!(host.out.is_empty(), "{:?}", host.out);
 }
 
 #[test]
