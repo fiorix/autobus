@@ -282,9 +282,10 @@ impl ReadLock {
     /// meanwhile. It takes `config` for nothing but the limits that say when
     /// the disk is full.
     pub fn inspect(&self, config: Config, look: Look) -> io::Result<Report> {
-        let report = inspect(&self.reads(config)?, Some(self.node), look)?;
+        let report = inspect(&self.reads(config)?, Some(self.node), look);
+        // Such a node is also why something can have been missing.
         self.check()?;
-        Ok(report)
+        report
     }
 
     fn reads(&self, config: Config) -> io::Result<impl Reads + use<>> {

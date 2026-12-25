@@ -1385,7 +1385,11 @@ mod ext4 {
             let owner = fs::File::create(&lock).unwrap();
             owner.try_lock().unwrap();
             let owner = (!ended).then_some(owner);
+            // It can have taken away what the look was about to read.
+            let journal = meta.join("meta.journal");
+            fs::rename(&journal, meta.join("away")).unwrap();
             let looked = look.inspect(config(), Look::Records).map(drop);
+            fs::rename(meta.join("away"), &journal).unwrap();
             for result in [looked, look.check()] {
                 let error = result.unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
