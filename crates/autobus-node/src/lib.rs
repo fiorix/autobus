@@ -8,6 +8,7 @@
 mod core;
 pub mod daemon;
 mod disk;
+mod grants;
 mod holdings;
 pub mod host;
 pub mod local;

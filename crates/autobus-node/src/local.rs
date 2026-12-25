@@ -1,12 +1,12 @@
-//! What can be done with a node that does not run. Nothing in its directories
-//! changes by a look or by an export.
+//! What can be done with a node that does not run. A look or an export changes
+//! nothing in its directories.
 
 use std::path::{Path, PathBuf};
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::codec_struct;
-use autobus_core::id::{NodeId, ReplicaId};
-use autobus_core::registry::Genesis;
+use autobus_core::id::{ClientKey, NodeId, Permissions, ReplicaId};
+use autobus_core::registry::{Genesis, NodeState, RegistryView};
 use autobus_core::wire::Digest;
 pub use autobus_registry::Inspection as Registry;
 use autobus_registry::Refusal;
@@ -17,8 +17,10 @@ use sha2::{Digest as _, Sha256};
 
 use self::inspect::{Look, Report};
 use crate::daemon::{
-    Error, NodeFile, REGISTRY_DIR, failed, hex, is_initialised, read_node_file, write_private,
+    Error, NodeFile, REGISTRY_DIR, failed, hex, is_initialised, read_node_file, read_signer,
+    write_private,
 };
+use crate::grants::Voucher;
 
 /// Who a node is by its own record. For all else the registry counts.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,4 +237,75 @@ pub fn export(data: &Path, out: &Path, force: bool) -> Result<Export, Error> {
     };
     write_private(out, &export.to_file())?;
     Ok(export)
+}
+
+/// An admin key that waits for the next start of a node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Granted {
+    /// The node that lets it in.
+    pub node: NodeId,
+    /// The ID of the grant, in hex.
+    pub grant_id: String,
+    /// The file that has it until then.
+    pub file: PathBuf,
+}
+
+/// Has the node below `data` let `key` in as an admin on its next start. For
+/// a cluster of which every admin key is lost.
+///
+/// Only a voter is believed. Whether this node is one goes by the registry it
+/// has, which can be behind the cluster.
+pub fn add_admin_key(data: &Path, key: ClientKey) -> Result<Granted, Error> {
+    let stopped = Stopped::open(data)?;
+    let refused = |why: String| failed("add an admin key to", data, why);
+    let file = stopped.file.as_ref();
+    let file = file.map_err(|error| refused(error.to_string()))?;
+    let genesis = file.genesis();
+    let genesis = genesis.ok_or_else(|| refused("the generation of the node is not one".into()))?;
+    let (found, is_strange) = stopped.registry(file, &genesis);
+    if is_strange {
+        return Err(refused(STRANGE.to_owned()));
+    }
+    if let Some(refusal) = &found.refusal {
+        return Err(refused(refusal_text(refusal)));
+    }
+    let node = stopped.lock.node_id();
+    let view = found.view.as_deref();
+    let view = view.ok_or_else(|| refused("its registry holds nothing".into()))?;
+    let meta = stopped.lock.meta_dir();
+    let signer = read_signer(meta)?;
+    if let Some(why) = no_voucher(view, node) {
+        return Err(refused(why.to_owned()));
+    }
+    if view.nodes.get(&node).map(|known| known.key) != Some(signer.node_key()) {
+        return Err(refused(
+            "its registry has the node under another key".into(),
+        ));
+    }
+    if view.permissions(&key).contains(Permissions::ADMIN) {
+        return Err(refused("the key is that of an admin already".into()));
+    }
+    let voucher = Voucher {
+        cluster: view.cluster.cluster_id,
+        node,
+        signer: &signer,
+    };
+    let grant = voucher.write(meta, key)?;
+    Ok(Granted {
+        node,
+        grant_id: hex(&grant.id),
+        file: grant.path,
+    })
+}
+
+// Why the others would not take the word of `node` for an admin key.
+fn no_voucher(view: &RegistryView, node: NodeId) -> Option<&'static str> {
+    let Some(known) = view.nodes.get(&node) else {
+        return Some("its registry does not know the node");
+    };
+    if known.state != NodeState::Active {
+        return Some("the node is not active in the cluster");
+    }
+    let voters = &view.cluster.voters;
+    (!voters.contains(&known.replica)).then_some("the node is not a voter; ask one that is")
 }

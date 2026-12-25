@@ -318,7 +318,15 @@ pub(crate) fn read_node_file(meta: &Path, node: NodeId, store_id: &str) -> Resul
     Ok(file)
 }
 
-fn random<const N: usize>() -> Result<[u8; N], Error> {
+/// Reads the key of the node.
+pub(crate) fn read_signer(meta: &Path) -> Result<NodeSigner, Error> {
+    let path = meta.join(NODE_KEY_FILE);
+    let seed = fs::read_to_string(&path).map_err(|error| failed("read", &path, error))?;
+    let seed = seed_line(&seed).ok_or_else(|| failed("parse", &path, "it holds no key"))?;
+    NodeSigner::from_seed(seed).map_err(|error| failed("parse", &path, error))
+}
+
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|error| Error::new(format!("no random bytes: {error}")))?;
     Ok(bytes)
@@ -380,7 +388,7 @@ fn resolved(path: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<(), Error> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), Error> {
     File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(|error| failed("sync directory", dir, error))
@@ -1175,13 +1183,7 @@ pub async fn run(
             "it belongs to another cluster than this node",
         ));
     }
-    let key_path = meta.join(NODE_KEY_FILE);
-    let seed = fs::read_to_string(&key_path).map_err(|error| failed("read", &key_path, error))?;
-    let signer = seed_line(&seed)
-        .ok_or_else(|| failed("parse", &key_path, "it holds no key"))
-        .and_then(|seed| {
-            NodeSigner::from_seed(seed).map_err(|error| failed("parse", &key_path, error))
-        })?;
+    let signer = read_signer(&meta)?;
     if view.nodes.get(&node_id).map(|known| known.key) != Some(signer.node_key()) {
         return Err(failed(
             "open the registry in",
