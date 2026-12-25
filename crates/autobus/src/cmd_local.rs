@@ -1,10 +1,12 @@
-//! The commands for a node that does not run: `local inspect`.
+//! The commands for a node that does not run: `local inspect` and
+//! `local snapshot-export`.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use autobus_core::id::ReplicaId;
 use autobus_core::range::OffsetRange;
-use autobus_core::registry::Trimmed;
+use autobus_core::registry::{NodeState, RegistryView, Trimmed};
 use autobus_core::store::{Marker, Survivor};
 use autobus_node::local::inspect::{Checked, DataFile, EpochOnRecord, Look, Repair, Trouble};
 use autobus_node::local::{self, Inspection};
@@ -22,9 +24,12 @@ pub struct LocalArgs {
 
 #[derive(Subcommand, Debug)]
 enum LocalCommand {
-    /// Show what is in the store of a node that does not run. Nothing in it
-    /// changes, and no node can start on it meanwhile.
+    /// Show what is in the store and the registry of a node that does not
+    /// run. Nothing in them changes, and no node can start on them meanwhile.
     Inspect(InspectArgs),
+    /// Write the registry of a node that does not run to a file, to rebuild a
+    /// cluster from that has lost its voters.
+    SnapshotExport(ExportArgs),
 }
 
 #[derive(Args, Debug)]
@@ -38,9 +43,69 @@ struct InspectArgs {
     verify_crc: bool,
 }
 
+#[derive(Args, Debug)]
+struct ExportArgs {
+    /// The data directory of the node.
+    #[arg(long, value_name = "DIR")]
+    data: PathBuf,
+    /// The file to write. It must not exist yet.
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    /// Export what is left of a damaged registry too. More can have been
+    /// decided than what the file then holds.
+    #[arg(long)]
+    force: bool,
+}
+
 /// Runs one of the commands.
 pub fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
-    let LocalCommand::Inspect(args) = args.command;
+    match args.command {
+        LocalCommand::Inspect(args) => run_inspect(global, args),
+        LocalCommand::SnapshotExport(args) => run_export(global, args),
+    }
+}
+
+fn run_export(global: &GlobalOpts, args: ExportArgs) -> u8 {
+    let export = match local::export(&args.data, &args.out, args.force) {
+        Ok(export) => export,
+        Err(error) => {
+            eprintln!("autobus: local snapshot-export: {error}");
+            return EXIT_ERR;
+        }
+    };
+    let digest = hex(&export.state.sha256);
+    let mut out = io::stdout().lock();
+    let written = match global.json {
+        true => writeln!(
+            out,
+            "{}",
+            json!({
+                "file": args.out.display().to_string(),
+                "node": export.node.0,
+                "generation": export.genesis.generation.to_string(),
+                "slot": export.state.through.0,
+                "state_sha256": digest,
+                "whole": export.is_whole,
+            })
+        ),
+        false => writeln!(
+            out,
+            "file: {}\nnode: {}\ngeneration: {}\nslot: {}\nstate_sha256: {digest}\nwhole: {}",
+            args.out.display(),
+            export.node,
+            export.genesis.generation,
+            export.state.through,
+            export.is_whole,
+        ),
+    };
+    if let Err(error) = written.and_then(|()| out.flush()) {
+        eprintln!("autobus: local snapshot-export: cannot write: {error}");
+        return EXIT_ERR;
+    }
+    EXIT_OK
+}
+
+fn run_inspect(global: &GlobalOpts, args: InspectArgs) -> u8 {
     let look = match args.verify_crc {
         true => Look::Records,
         false => Look::Headers,
@@ -61,12 +126,17 @@ pub fn run(global: &GlobalOpts, args: LocalArgs) -> u8 {
         eprintln!("autobus: local inspect: cannot write: {error}");
         return EXIT_ERR;
     }
-    // Damage that was looked at is an answer. What nobody could look at is
-    // none.
-    match found.identity.is_ok() && found.store.is_ok() {
+    // Damaged records that were looked at are an answer. What nobody could
+    // look at is none, and neither is a registry that ends too early.
+    let registry = found.registry.is_some() && found.registry_refusal().is_none();
+    match found.identity.is_ok() && registry && found.store.is_ok() {
         true => EXIT_OK,
         false => EXIT_ERR,
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn join<T: ToString>(items: &[T]) -> String {
@@ -146,6 +216,7 @@ fn write_text(out: &mut impl Write, found: &Inspection) -> io::Result<()> {
         }
         Err(error) => writeln!(out, "node_file: not readable: {error}")?,
     }
+    write_registry(out, found)?;
     let report = match &found.store {
         Ok(report) => report,
         Err(error) => return writeln!(out, "journal: not readable: {error}"),
@@ -179,6 +250,82 @@ fn write_text(out: &mut impl Write, found: &Inspection) -> io::Result<()> {
              --verify-crc reads the records too"
         ),
     }
+}
+
+// The voters by node, and by replica where the registry has no node for one.
+fn voters(view: &RegistryView, voters: &[ReplicaId]) -> Vec<String> {
+    let name = |voter: &ReplicaId| {
+        let mut nodes = view.nodes.iter();
+        let node = nodes.find(|(_, node)| node.replica == *voter);
+        node.map_or_else(|| format!("replica {voter}"), |(id, _)| id.to_string())
+    };
+    voters.iter().map(name).collect()
+}
+
+fn state_name(state: NodeState) -> &'static str {
+    match state {
+        NodeState::Active => "active",
+        NodeState::Draining => "draining",
+        NodeState::Blocked => "blocked",
+        NodeState::Removed => "removed",
+    }
+}
+
+fn write_registry(out: &mut impl Write, found: &Inspection) -> io::Result<()> {
+    let Some(registry) = &found.registry else {
+        return writeln!(
+            out,
+            "registry: not read, because the node's own file is needed for it"
+        );
+    };
+    if let Some(why) = found.registry_refusal() {
+        writeln!(out, "registry_refused: {why}")?;
+    }
+    if let Some(torn) = &registry.torn {
+        writeln!(
+            out,
+            "registry_torn: {} bytes at {}",
+            torn.bytes, torn.offset
+        )?;
+    }
+    writeln!(
+        out,
+        "registry_format: {} schema={} checkpoint={}",
+        or_none(registry.format),
+        or_none(registry.schema),
+        or_none(registry.checkpoint),
+    )?;
+    let Some(view) = registry.view.as_deref() else {
+        return Ok(());
+    };
+    writeln!(out, "registry_applied: {}", view.applied)?;
+    writeln!(out, "registry_cluster: {}", view.cluster.cluster_id)?;
+    writeln!(
+        out,
+        "registry_generations: {}",
+        join(&view.cluster.generations)
+    )?;
+    writeln!(out, "voters: {}", join(&voters(view, &view.cluster.voters)))?;
+    if let Some(change) = &view.cluster.change {
+        let next = join(&voters(view, &change.voters));
+        writeln!(out, "voters_asked_for: {next}")?;
+    }
+    if let Some(digest) = registry.digests.last() {
+        let sum = hex(&digest.sha256);
+        writeln!(out, "registry_digest: slot={} sha256={sum}", digest.through)?;
+    }
+    for (id, node) in view.nodes.iter() {
+        writeln!(
+            out,
+            "node {id}: replica={} state={} up={} boot={} url={}",
+            node.replica,
+            state_name(node.state),
+            node.up,
+            or_none(node.boot),
+            node.url,
+        )?;
+    }
+    Ok(())
 }
 
 fn write_file(out: &mut impl Write, file: &DataFile) -> io::Result<()> {
@@ -261,8 +408,52 @@ fn to_json(found: &Inspection) -> Value {
         "store_id": found.store_id,
         "metadata": found.meta.display().to_string(),
         "identity": identity,
+        "registry": registry_json(found),
         "store": store_json(found),
     })
+}
+
+fn registry_json(found: &Inspection) -> Value {
+    let Some(registry) = &found.registry else {
+        return Value::Null;
+    };
+    let digests = registry.digests.iter().map(|digest| {
+        json!({
+            "slot": digest.through.0,
+            "schema": digest.schema,
+            "sha256": hex(&digest.sha256),
+        })
+    });
+    let torn = registry.torn.as_ref();
+    let mut json = json!({
+        "refused": found.registry_refusal(),
+        "torn": torn.map(|torn| json!({ "offset": torn.offset, "bytes": torn.bytes })),
+        "format": registry.format,
+        "schema": registry.schema,
+        "checkpoint_slot": registry.checkpoint.map(|slot| slot.0),
+        "digests": digests.collect::<Vec<_>>(),
+    });
+    let Some(view) = registry.view.as_deref() else {
+        return json;
+    };
+    let nodes = view.nodes.iter().map(|(id, node)| {
+        json!({
+            "node": id.0,
+            "replica": node.replica.0,
+            "state": state_name(node.state),
+            "up": node.up,
+            "boot_slot": node.boot.map(|slot| slot.0),
+            "url": node.url,
+        })
+    });
+    let change = view.cluster.change.as_ref();
+    json["applied_slot"] = json!(view.applied.0);
+    json["cluster_id"] = json!(view.cluster.cluster_id.to_string());
+    json["generations"] = json!(texts(&view.cluster.generations));
+    json["voters"] = json!(voters(view, &view.cluster.voters));
+    json["voters_asked_for"] = json!(change.map(|change| voters(view, &change.voters)));
+    json["nodes"] = json!(nodes.collect::<Vec<_>>());
+    json
 }
 
 fn store_json(found: &Inspection) -> Value {

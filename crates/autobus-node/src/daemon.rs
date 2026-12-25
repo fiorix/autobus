@@ -57,7 +57,7 @@ const KEY_FOR_JOIN: &str = "# autobus node key, made to join cluster ";
 // The node file while it is being written. The store knows this name as
 // one a provisioning run may leave behind.
 const NODE_FILE_TMP: &str = "node.json.tmp";
-const REGISTRY_DIR: &str = "registry";
+pub(crate) const REGISTRY_DIR: &str = "registry";
 // The registry's own bounds on what a node says of itself. A request that
 // breaks them would be refused only after files were written.
 const MAX_URL: usize = 2_048;
@@ -238,6 +238,25 @@ pub(crate) struct NodeFile {
     consensus: ConsensusFile,
 }
 
+impl NodeFile {
+    /// What consensus started from in the generation that the node ran in
+    /// last. `None` if the file names none.
+    pub(crate) fn genesis(&self) -> Option<Genesis> {
+        let generation = self.generation.parse().ok()?;
+        Some(self.consensus.genesis(generation))
+    }
+
+    /// Whether `view` is of the cluster that this node belongs to. The
+    /// registry sits beside the store and can be swapped for another one, in
+    /// which the same node ID exists too.
+    pub(crate) fn is_of(&self, view: &RegistryView) -> bool {
+        let cluster = &view.cluster;
+        let mut generations = cluster.generations.iter();
+        cluster.cluster_id.to_string() == self.cluster_id
+            && generations.any(|generation| generation.to_string() == self.generation)
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ConsensusFile {
     voters: Vec<u32>,
@@ -369,7 +388,7 @@ fn sync_dir(dir: &Path) -> Result<(), Error> {
 
 // Writes a file that must not exist yet, readable by its owner only, and
 // syncs it and its directory.
-fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1130,11 +1149,9 @@ pub async fn run(
     let wakeup = Wakeup::default();
     let clock = SystemClock::start();
     let registry_dir = meta.join(REGISTRY_DIR);
-    let generation: GenerationId = node
-        .generation
-        .parse()
-        .map_err(|_| failed("read", &node_path, "its generation is not one"))?;
-    let consensus = node.consensus.genesis(generation);
+    let consensus = node
+        .genesis()
+        .ok_or_else(|| failed("read", &node_path, "its generation is not one"))?;
     // The registry opens before the links exist, which start from its
     // view. Until they are bound to it, it reaches nobody.
     let wire = Wire::default();
@@ -1148,17 +1165,10 @@ pub async fn run(
     .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
     let inbox = registry.inbox();
     let view = registry.view();
-    // The registry directory sits beside the store and can be swapped for
-    // another cluster's, where this node id exists too. Before the store
-    // is started or anything is proposed, the registry must be the one
-    // this node was made for and must know this node by its own key.
-    if view.cluster.cluster_id.to_string() != node.cluster_id
-        || !view
-            .cluster
-            .generations
-            .iter()
-            .any(|generation| generation.to_string() == node.generation)
-    {
+    // Before the store is started or anything is proposed, the registry must
+    // be the one this node was made for and must know this node by its own
+    // key.
+    if !node.is_of(&view) {
         return Err(failed(
             "open the registry in",
             &registry_dir,
