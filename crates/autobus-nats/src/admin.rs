@@ -3170,6 +3170,11 @@ pub struct ShardInfoResponse {
     /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<String>,
+    /// Newest timestamp in milliseconds among trimmed records, absent while
+    /// nothing is trimmed. A read by time starting strictly after this time
+    /// has missed nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_ms: Option<u64>,
     /// Why old records on this shard have not been trimmed yet (oldest mark,
     /// age, when it can go, and what holds it up).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3221,6 +3226,7 @@ pub fn build_shard_info(
         current_epoch: shard_view.current.map(|k| k.epoch.get()),
         high_water: shard_view.high_water.map(|e| e.get()),
         trim: shard_view.trim.map(|p| p.to_string()),
+        trim_ms: shard_view.trim.map(|_| shard_view.trim_ms),
         trim_hold: Some(build_trim_hold(view, shard_view)),
         store_gate: shard_view.store_gate.map(|s| s.0),
         write_cap: shard_view.write_cap.map(WriteCapInfo::from),
@@ -3900,6 +3906,7 @@ mod tests {
                 epoch: Epoch::FIRST,
                 offset: off(5),
             }),
+            trim_ms: 8_000,
             marks: Vec::new(),
             store_gate: Some(Slot(10)),
             write_cap: None,
@@ -3972,6 +3979,7 @@ mod tests {
             epochs: vec![s1_ep1, s1_ep2],
             high_water: Epoch::new(2),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(Slot(22)),
             write_cap: Some(WriteCap {
@@ -3992,6 +4000,7 @@ mod tests {
             epochs: Vec::new(),
             high_water: None,
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -5730,6 +5739,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -5773,6 +5783,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -5817,6 +5828,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -5864,6 +5876,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -5936,6 +5949,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -6015,6 +6029,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -6390,6 +6405,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -6453,6 +6469,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -6516,6 +6533,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -6548,6 +6566,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -6815,6 +6834,7 @@ mod tests {
                 epochs: vec![ep1, ep2],
                 high_water: Epoch::new(2),
                 trim: None,
+                trim_ms: 0,
                 marks: Vec::new(),
                 store_gate: None,
                 write_cap: None,
@@ -7190,6 +7210,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -7274,6 +7295,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -7358,6 +7380,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -7433,6 +7456,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: None,
             write_cap: None,
@@ -7681,9 +7705,12 @@ mod tests {
         let retention = view.cluster.settings.retention_ms;
         let off = |v: u64| Offset::new(v).expect("offset");
 
-        // 1. Healthy shard 0 with no marks -> "no_mark", and epoch floor surfaces.
+        // 1. Healthy shard 0 with no marks -> "no_mark", and epoch floor + trim_ms surface.
         let s0_no_mark = build_shard_info(&view, ShardId(0), true).expect("shard 0");
         assert_eq!(s0_no_mark.epochs[0].floor, 5);
+        assert_eq!(s0_no_mark.trim_ms, Some(8_000));
+        let s0_json = serde_json::to_string(&s0_no_mark).expect("s0 json");
+        assert!(s0_json.contains(r#""trim_ms":8000"#), "json={s0_json}");
         assert_eq!(
             s0_no_mark.trim_hold,
             Some(TrimHoldInfo {
@@ -7695,8 +7722,12 @@ mod tests {
             })
         );
 
-        // Unassigned shard 2 also reports "no_mark".
+        // Unassigned shard 2 also reports "no_mark", and omits trim_ms while nothing is trimmed.
         let s2 = build_shard_info(&view, ShardId(2), true).expect("shard 2");
+        assert_eq!(s2.trim, None);
+        assert_eq!(s2.trim_ms, None);
+        let s2_json = serde_json::to_string(&s2).expect("s2 json");
+        assert!(!s2_json.contains("trim_ms"), "json={s2_json}");
         assert_eq!(
             s2.trim_hold,
             Some(TrimHoldInfo {
@@ -7735,6 +7766,7 @@ mod tests {
         Arc::make_mut(&mut view.shards[0]).marks = vec![Mark {
             through: pt0,
             since_ms: None,
+            newest_ms: 0,
         }];
         let s0_unticked = build_shard_info(&view, ShardId(0), true).expect("shard 0 unticked");
         assert_eq!(
@@ -7765,10 +7797,12 @@ mod tests {
             Mark {
                 through: pt0,
                 since_ms: Some(12_000),
+                newest_ms: 0,
             },
             Mark {
                 through: pt0_newer,
                 since_ms: Some(40_000),
+                newest_ms: 0,
             },
         ];
         let s0_young = build_shard_info(&view, ShardId(0), true).expect("shard 0 young");
@@ -7800,6 +7834,7 @@ mod tests {
         Arc::make_mut(&mut view.shards[1]).marks = vec![Mark {
             through: pt1_100,
             since_ms: Some(10_000),
+            newest_ms: 0,
         }];
         let s1_young = build_shard_info(&view, ShardId(1), true).expect("shard 1 young");
         assert_eq!(
@@ -7845,6 +7880,7 @@ mod tests {
         Arc::make_mut(&mut view.shards[1]).marks = vec![Mark {
             through: pt1_40,
             since_ms: Some(10_000),
+            newest_ms: 0,
         }];
         let s1_ready = build_shard_info(&view, ShardId(1), true).expect("shard 1 ready");
         assert_eq!(
@@ -7872,6 +7908,7 @@ mod tests {
         shard1.marks = vec![Mark {
             through: pt2_5,
             since_ms: Some(view.time_ms.saturating_sub(1_000)),
+            newest_ms: 0,
         }];
         let s1_cross_gen = build_shard_info(&view, ShardId(1), true).expect("cross gen");
         assert_eq!(
@@ -7906,6 +7943,7 @@ mod tests {
         shard1.marks = vec![Mark {
             through: pt_gen1,
             since_ms: Some(view.time_ms - 5_000),
+            newest_ms: 0,
         }];
         let s1_later_unres = build_shard_info(&view, ShardId(1), true).expect("later unresolved");
         assert_eq!(

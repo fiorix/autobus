@@ -133,6 +133,7 @@ fn build_rich_view() -> Arc<RegistryView> {
             epoch: Epoch::FIRST,
             offset: off(10),
         }),
+        trim_ms: 8_000,
         marks: vec![Mark {
             through: LogPoint {
                 generation: GEN2,
@@ -140,6 +141,7 @@ fn build_rich_view() -> Arc<RegistryView> {
                 offset: off(50),
             },
             since_ms: Some(12_000),
+            newest_ms: 25_000,
         }],
         store_gate: Some(Slot(20)),
         write_cap: None,
@@ -214,6 +216,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         ],
         high_water: Epoch::new(2),
         trim: None,
+        trim_ms: 0,
         marks: Vec::new(),
         store_gate: Some(Slot(32)),
         write_cap: Some(WriteCap {
@@ -257,6 +260,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
+        trim_ms: 0,
         marks: Vec::new(),
         store_gate: Some(Slot(20)),
         write_cap: None,
@@ -270,6 +274,7 @@ fn build_rich_view() -> Arc<RegistryView> {
         epochs: Vec::new(),
         high_water: None,
         trim: None,
+        trim_ms: 0,
         marks: Vec::new(),
         store_gate: None,
         write_cap: None,
@@ -531,6 +536,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     //    loss ranges, trim diagnostics, and 404 for unknown shard.
     let s0 = read_client.shard_info(ShardId(0)).await.expect("shard 0");
     assert_eq!(s0.epochs[0].floor, 10);
+    assert_eq!(s0.trim_ms, Some(8_000));
     let s0_hold = s0.trim_hold.as_ref().expect("shard 0 trim_hold");
     assert_eq!(s0_hold.reason, "not_old_enough");
     assert_eq!(s0_hold.retention_ms, Settings::default().retention_ms);
@@ -546,6 +552,7 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
 
     let s1 = read_client.shard_info(ShardId(1)).await.expect("shard 1");
     assert_eq!(s1.shard, 1);
+    assert_eq!(s1.trim_ms, None);
     assert_eq!(s1.epochs.len(), 2);
     let s1_hold = s1.trim_hold.as_ref().expect("shard 1 trim_hold");
     assert_eq!(s1_hold.reason, "unrecovered_epoch");
