@@ -750,7 +750,8 @@ impl State {
             self.nodes.iter().all(|(id, node)| {
                 node.reports.iter().all(|(reporter, report)| {
                     let boot = self.nodes.get(reporter).and_then(Node::boot_slot);
-                    reporter != id && boot >= Some(report.boot)
+                    let counts = self.is_voter(*reporter) || !report.stands();
+                    reporter != id && boot >= Some(report.boot) && counts
                 })
             }),
             "a report that nobody can have made",

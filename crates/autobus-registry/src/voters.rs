@@ -6,7 +6,7 @@
 
 use autobus_core::codec_struct;
 use autobus_core::id::{ClientKey, NodeId, ReplicaId, Slot};
-use autobus_core::registry::{Applied, Outcome, Rejected};
+use autobus_core::registry::{Applied, Concern, Outcome, Rejected};
 
 use crate::apply::Changes;
 use crate::machine::ApplyError;
@@ -22,16 +22,21 @@ pub(crate) const LEAD_TIME: u64 = 64;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Change {
     pub requested: Slot,
-    /// All voters afterwards, in ascending order.
+    /// All voters afterwards, in ascending order. If consensus has decided
+    /// that nothing changes, these are the ones that vote already.
     pub voters: Vec<ReplicaId>,
     /// The first slot that they decide, once consensus has fixed it.
     pub effective: Option<Slot>,
+    /// Whether it was called off. Consensus may have decided it all the
+    /// same, or still do so.
+    pub cancelled: bool,
 }
 
 codec_struct!(Change {
     requested,
     voters,
-    effective
+    effective,
+    cancelled
 });
 
 /// What consensus made of a change, told with the slot that decided it.
@@ -49,12 +54,23 @@ impl Change {
         let is_timely = self.effective.is_none_or(|from| {
             from > applied && decided(from).is_some_and(|at| self.requested < at && at <= applied)
         });
+        let is_off = self.cancelled && self.effective.is_some() && self.voters == voters;
         self.requested <= applied
             && is_timely
-            && self.voters.len() == voters.len() + width(voters)
-            && self.voters.len() <= MAX_VOTERS
             && self.voters.is_sorted_by(|a, b| a < b)
+            && (is_off || self.adds_to(voters) || self.takes_from(voters))
+    }
+
+    fn adds_to(&self, voters: &[ReplicaId]) -> bool {
+        self.voters.len() == voters.len() + width(voters)
+            && self.voters.len() <= MAX_VOTERS
             && voters.iter().all(|voter| self.voters.contains(voter))
+    }
+
+    fn takes_from(&self, voters: &[ReplicaId]) -> bool {
+        !self.voters.is_empty()
+            && self.voters.len() + 1 == voters.len()
+            && self.voters.iter().all(|voter| voters.contains(voter))
     }
 }
 
@@ -74,14 +90,7 @@ impl State {
         changes: &mut Changes,
     ) -> Outcome {
         self.require_admin(by)?;
-        if self.cluster.change.is_some() {
-            return Err(Rejected::ChangePending);
-        }
-        let current = self.cluster.elected;
-        if expect != current {
-            return Err(Rejected::Changed { current });
-        }
-        let mut voters = self.cluster.voters.clone();
+        let mut voters = self.cluster.require_elected(expect)?.to_vec();
         // Consensus would never accept more, and a recorded change blocks
         // all others.
         let is_possible = voters.len() + nodes.len() <= MAX_VOTERS;
@@ -100,13 +109,59 @@ impl State {
             voters.push(node.replica);
         }
         voters.sort_unstable();
-        self.cluster.change = Some(Change {
-            requested: slot,
-            voters: voters.clone(),
-            effective: None,
-        });
-        changes.cluster = true;
+        self.cluster.ask_for(slot, voters.clone(), changes);
         Ok(Applied::Promote { voters })
+    }
+
+    pub(crate) fn demote(
+        &mut self,
+        slot: Slot,
+        by: &ClientKey,
+        expect: Slot,
+        id: NodeId,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(by)?;
+        let mut voters = self.cluster.require_elected(expect)?.to_vec();
+        let leaves = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?.replica;
+        if !voters.contains(&leaves) || voters.len() == 1 {
+            return Err(Rejected::Invalid);
+        }
+        voters.retain(|voter| *voter != leaves);
+        let nodes = self.nodes.values();
+        let up = nodes.filter(|node| node.up && voters.contains(&node.replica));
+        let (left, need) = (up.count(), voters.len() / 2 + 1);
+        if left < need {
+            let count = |of| u32::try_from(of).unwrap_or(u32::MAX);
+            let (left, need) = (count(left), count(need));
+            let concerns = vec![Concern::NoMajority { left, need }];
+            return Err(Rejected::Unsafe { concerns });
+        }
+        self.cluster.ask_for(slot, voters.clone(), changes);
+        Ok(Applied::Demote { voters })
+    }
+
+    /// Calls off the change that slot `requested` recorded. What becomes of
+    /// it is for consensus to say, because it can be decided by now.
+    pub(crate) fn cancel_voters(
+        &mut self,
+        by: &ClientKey,
+        requested: Slot,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(by)?;
+        let current = self.cluster.elected;
+        let change = self.cluster.change.as_mut();
+        let change = change.filter(|change| change.requested == requested);
+        let change = change.ok_or(Rejected::Changed { current })?;
+        if !change.cancelled {
+            if change.effective.is_some() {
+                return Err(Rejected::ChangePending);
+            }
+            change.cancelled = true;
+            changes.cluster = true;
+        }
+        Ok(Applied::CancelVoters)
     }
 
     /// Begins `slot`, before any of its commands. Whether a node is up
@@ -118,6 +173,7 @@ impl State {
         changes: &mut Changes,
     ) -> Result<(), ApplyError> {
         if self.cluster.enter(slot, decided, changes)? {
+            self.drop_reports_of_others(changes);
             let all: Vec<_> = self.nodes.keys().copied().collect();
             self.count_reports(slot, &all, changes);
         }
@@ -126,10 +182,35 @@ impl State {
 }
 
 impl Cluster {
+    /// The voters, if nothing is about to change them and they are the ones
+    /// that decide since `expect`.
+    fn require_elected(&self, expect: Slot) -> Result<&[ReplicaId], Rejected> {
+        if self.change.is_some() {
+            return Err(Rejected::ChangePending);
+        }
+        if expect != self.elected {
+            let current = self.elected;
+            return Err(Rejected::Changed { current });
+        }
+        Ok(&self.voters)
+    }
+
+    fn ask_for(&mut self, slot: Slot, voters: Vec<ReplicaId>, changes: &mut Changes) {
+        self.change = Some(Change {
+            requested: slot,
+            voters,
+            effective: None,
+            cancelled: false,
+        });
+        changes.cluster = true;
+    }
+
     /// Begins `slot`: the voters that decide it are the ones that count in
     /// it. `decided` is the change that was decided with it. If nobody asked
     /// for that one, consensus and the registry no longer agree on who
-    /// votes, and this fails. Returns whether other voters begin.
+    /// votes, and this fails. One that was called off can be decided as it
+    /// was asked for, or as one to the voters that there are. Returns
+    /// whether voters begin.
     fn enter(
         &mut self,
         slot: Slot,
@@ -141,11 +222,13 @@ impl Cluster {
             voters.sort_unstable();
             let asked = |change: &&mut Change| {
                 change.effective.is_none()
-                    && change.voters == voters
+                    && (change.voters == voters || change.cancelled && self.voters == voters)
                     && slot.0.checked_add(LEAD_TIME) == Some(from.0)
             };
             let change = self.change.as_mut().filter(asked);
-            change.ok_or(ApplyError::UnknownVoters)?.effective = Some(*from);
+            let change = change.ok_or(ApplyError::UnknownVoters)?;
+            change.voters = voters;
+            change.effective = Some(*from);
             changes.cluster = true;
         }
         let due = |change: &mut Change| change.effective.is_some_and(|from| from <= slot);

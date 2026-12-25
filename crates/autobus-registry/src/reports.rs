@@ -95,6 +95,25 @@ impl State {
         Ok(Applied::Unsuspect { up })
     }
 
+    /// Takes back what nodes have reported that do not vote any more. They
+    /// cannot do so themselves, and it would count again once they vote
+    /// again.
+    pub(crate) fn drop_reports_of_others(&mut self, changes: &mut Changes) {
+        let voters = &self.cluster.voters;
+        let nodes = self.nodes.iter();
+        let others = nodes.filter(|(_, node)| !voters.contains(&node.replica));
+        let others: Vec<NodeId> = others.map(|(id, _)| *id).collect();
+        for (id, node) in &mut self.nodes {
+            for reporter in &others {
+                let report = node.reports.get_mut(reporter);
+                if let Some(report) = report.filter(|report| report.stands()) {
+                    report.failed = Paths::NONE;
+                    changes.nodes.insert(*id);
+                }
+            }
+        }
+    }
+
     /// Decides again which of `ids` are up and moves assignments to match.
     pub(crate) fn count_reports(&mut self, slot: Slot, ids: &[NodeId], changes: &mut Changes) {
         let (mut fell, mut rose) = (Vec::new(), false);

@@ -10,6 +10,7 @@ mod digests;
 mod durable;
 mod files;
 mod health;
+mod leaving;
 mod liveness;
 mod log;
 mod model;

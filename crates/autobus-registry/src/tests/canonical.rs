@@ -9,6 +9,7 @@ use autobus_core::registry::{
 
 use sha2::{Digest, Sha256};
 
+use super::leaving::{cancel, demote};
 use super::*;
 use crate::record::Record;
 use crate::reports::Report;
@@ -263,6 +264,13 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     let commits = commits.to_vec();
     run(&mut rig, sequencer.node.0, Command::Released { commits }).expect("told");
 
+    // The change of the voters is called off, and one of them is to leave.
+    let change = rig.view().cluster.change.clone().expect("recorded");
+    let command = cancel(change.requested);
+    run(&mut rig, 1, command).expect("called off");
+    let elected = rig.decide(&[1, 2, 3, 4]);
+    run(&mut rig, 1, demote(elected.0, 2)).expect("recorded");
+
     // Two nodes are full and one drains, for a while and in spite of what
     // speaks against it.
     for node in [3, 5] {
@@ -315,7 +323,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=23).filter(|kind| *kind != 2).collect();
+    let all: Vec<u8> = (1..=25).filter(|kind| *kind != 2).collect();
     assert_eq!(kinds, all);
 }
 
@@ -518,9 +526,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "ca3722fb7fdff18e7df4db3c9b26a7b2c6fb94000958708d3b5ce416cf371d1d",
-    "1bac52b9cee22b83b26cea896aefcf12377a968b37385600e4b969595c7c5f6b",
-    "1db1bf05afcfbfd808e65b364440b8ecaffa5a8f41dd7f764af4705070362c65",
+    "d22b8e9610e4f867d765d6ae429a439078adc7ef69acfaf37480c5d94284a4d2",
+    "3167de74295f6a82320617723e6fdb9f8ba0cbbdac226ccfa5fdbda8ce0c2ec2",
+    "9e82b9b1acda61416bcd5f77e02b27564e2742c0b9ad20fa2c726dde0f91f236",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -834,7 +842,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 55] = [
+    let edits: [Edit; 56] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -851,7 +859,10 @@ fn impossible_states_are_refused() {
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).recovered = Some(Slot(1_000)),
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).forced[0].slot = Slot(1_000),
         |s| s.cluster.configured = Slot(1_000),
-        |s| s.cluster.elected = Slot(1_000),
+        |s| {
+            s.cluster.change = None;
+            s.cluster.elected = Slot(1_000);
+        },
         |s| node_of(s).changed = Slot(1_000),
         // The change that waits was asked of these voters.
         |s| s.cluster.elected = Slot(change_of(s).requested.0 + 1),
@@ -878,15 +889,13 @@ fn impossible_states_are_refused() {
         |s| report_in(s, 1, 0),
         |s| report_in(s, 2, 1_000),
         |s| report_in(s, 9, 0),
+        // It has booted and does not vote.
+        |s| report_in(s, 5, 0),
+        |s| change_of(s).cancelled = change_of(s).voters.pop().is_some(),
         |s| {
             node_of(s).boot = None;
             node_of(s).record = Record::default();
             (node_of(s).up, node_of(s).stopped) = (false, true);
-        },
-        |s| {
-            node_of(s).boot = None;
-            node_of(s).record = Record::default();
-            (node_of(s).up, node_of(s).full) = (false, true);
         },
         |s| {
             let mut never = s.incarnation(NodeId(1)).expect("booted");

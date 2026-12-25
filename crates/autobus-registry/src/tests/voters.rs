@@ -21,15 +21,15 @@ use crate::testing::disk::{Memory, aftermaths};
 use crate::voters::{Change, Decided, LEAD_TIME};
 use crate::{Admitted, OpenError, Weather};
 
-const SECOND: Duration = Duration::from_secs(1);
-const FIRST: NodeId = NodeId(1);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
+pub(super) const FIRST: NodeId = NodeId(1);
 
-fn ids(ids: &[u32]) -> Vec<ReplicaId> {
+pub(super) fn ids(ids: &[u32]) -> Vec<ReplicaId> {
     ids.iter().copied().map(ReplicaId).collect()
 }
 
 /// Asks for `nodes` to vote beside those that do since slot `expect`.
-fn promote(expect: u64, nodes: &[u64]) -> Command {
+pub(super) fn promote(expect: u64, nodes: &[u64]) -> Command {
     Command::Promote {
         by: ADMIN,
         expect: Slot(expect),
@@ -38,7 +38,7 @@ fn promote(expect: u64, nodes: &[u64]) -> Command {
 }
 
 /// `nodes` nodes that have booted, of which the first `voters` vote.
-fn rig(voters: usize, nodes: u64) -> Rig {
+pub(super) fn rig(voters: usize, nodes: u64) -> Rig {
     let mut rig = Rig::new(1, 1, nodes);
     for registry in [&mut rig.registry, &mut rig.restored] {
         registry.edit(|state| state.cluster.voters.truncate(voters));
@@ -269,7 +269,7 @@ fn no_more_voters_are_asked_for_than_consensus_can_count() {
 
 /// Lets the voters advance the time as they do anyway, until the change is
 /// in effect at `node`: the slot that it begins with has to hold something.
-fn settle(network: &mut Cluster, node: NodeId) {
+pub(super) fn settle(network: &mut Cluster, node: NodeId) {
     for _ in 0..30 {
         network.pass(SECOND);
         if network.view(node).cluster.change.is_none() {
@@ -284,7 +284,7 @@ fn settle(network: &mut Cluster, node: NodeId) {
 }
 
 /// Has `node` ask for a change, waits until it holds and returns the voters.
-fn change(network: &mut Cluster, node: NodeId, nodes: &[u64]) -> Vec<ReplicaId> {
+pub(super) fn change(network: &mut Cluster, node: NodeId, nodes: &[u64]) -> Vec<ReplicaId> {
     network.catch_up(node);
     let command = Command::Promote {
         by: ADMIN,
@@ -437,7 +437,7 @@ fn the_next_leader_makes_the_change_that_the_first_one_left() {
 const MARK: &str = "kept from somebody ";
 
 /// A command that apply refuses and a message can be told by.
-fn marked(times: usize) -> Command {
+pub(super) fn marked(times: usize) -> Command {
     let mut command = admit(9, Roles::ALL);
     if let Command::Admit { url, .. } = &mut command {
         *url = MARK.repeat(times);
@@ -445,7 +445,7 @@ fn marked(times: usize) -> Command {
     command
 }
 
-fn has_mark(bytes: &[u8]) -> bool {
+pub(super) fn has_mark(bytes: &[u8]) -> bool {
     let mut parts = bytes.windows(MARK.len());
     parts.any(|part| part == MARK.as_bytes())
 }
@@ -493,7 +493,7 @@ fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     (network, requested, missing)
 }
 
-fn hold_change(network: &mut Cluster, voters: &[u64], time: Duration) {
+pub(super) fn hold_change(network: &mut Cluster, voters: &[u64], time: Duration) {
     let until = network.now() + time;
     for voter in voters.iter().copied().map(NodeId) {
         network.hold_change(voter, until);
@@ -601,7 +601,7 @@ fn a_change_waits_for_a_node_that_is_up_and_behind() {
 }
 
 /// The change that `node` shows as decided, once it does.
-fn decided_change(network: &mut Cluster, node: NodeId) -> VoterChange {
+pub(super) fn decided_change(network: &mut Cluster, node: NodeId) -> VoterChange {
     let change = |network: &mut Cluster| {
         let change = network.view(node).cluster.change.clone();
         change.filter(|change| change.effective.is_some())
@@ -1097,6 +1097,7 @@ fn a_change_that_consensus_can_never_make_is_not_tried_again() {
                 requested,
                 voters: ids(voters),
                 effective: None,
+                cancelled: false,
             });
         });
         engine.go_on().expect("goes on");
@@ -1267,10 +1268,39 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
             requested: Slot(0),
             voters: full[..voters].to_vec(),
             effective: None,
+            cancelled: false,
         };
         assert_eq!(change.is_valid(&full[..voters - 1], Slot(0)), valid);
     }
-    for case in cases {
+    // One can leave as well, and a change that was called off can end with
+    // the voters that there were.
+    let leaves: [(Case, bool); 14] = [
+        ((0, &[1, 2, 3], &[1, 3], None, true), false),
+        ((0, &[1, 2, 3], &[1, 3], None, true), true),
+        ((0, &[1, 2], &[2], None, true), false),
+        ((0, &[1, 2, 3], &[3], None, false), false),
+        ((0, &[1, 2, 3], &[1, 4], None, false), false),
+        ((0, &[1], &[], None, false), false),
+        ((0, &[1, 2, 3], &[3, 1], None, false), false),
+        ((10, &[1, 2, 3], &[1, 3], Some(LEAD_TIME + 1), true), false),
+        ((10, &[1, 2, 3], &[1, 3], Some(LEAD_TIME + 1), true), true),
+        (
+            (10, &[1, 2, 3], &[1, 2, 3], Some(LEAD_TIME + 1), true),
+            true,
+        ),
+        (
+            (10, &[1, 2, 3], &[1, 2, 3], Some(LEAD_TIME + 1), false),
+            false,
+        ),
+        ((10, &[1, 2, 3], &[1, 2, 3], Some(LEAD_TIME), false), true),
+        ((10, &[1, 2, 3], &[1, 2, 3], None, false), true),
+        (
+            (10, &[1, 2, 3], &[1, 2, 3, 4], Some(LEAD_TIME + 1), true),
+            true,
+        ),
+    ];
+    let cases = cases.into_iter().map(|case| (case, false)).chain(leaves);
+    for (case, cancelled) in cases {
         let (later, before, after, from, valid) = case;
         let mut registry = rig.registry.clone();
         for _ in 0..later {
@@ -1283,9 +1313,10 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
             let change = state.cluster.change.as_mut().expect("recorded");
             change.voters = ids(after);
             change.effective = from.map(|from| Slot(requested + from));
+            change.cancelled = cancelled;
         });
         let restored = Registry::from_snapshot(&registry.snapshot());
-        assert_eq!(restored.is_ok(), valid, "{case:?}");
+        assert_eq!(restored.is_ok(), valid, "{case:?} {cancelled}");
     }
 }
 

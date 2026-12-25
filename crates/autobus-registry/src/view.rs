@@ -111,7 +111,7 @@ fn cluster_view(state: &State) -> ClusterView {
             requested: change.requested,
             voters: change.voters.clone(),
             effective: change.effective,
-            cancelled: false,
+            cancelled: change.cancelled,
         }),
     }
 }

@@ -196,6 +196,9 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                         assert!(registry.pass_barrier(barrier));
                     }
                     registry.advance(N1, u64::MAX);
+                    // Nobody votes but the node itself, and it says so when
+                    // it first runs.
+                    registry.set_voters_hold_all(N1, true);
                 }
                 _ => {
                     for _ in 0..random.below(4) {
@@ -243,7 +246,14 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
             format!("{:?}", real.view())
         );
     }
-    let kinds = ["applied", "barrier", "completed", "refused", "rehearsed"];
+    let kinds = [
+        "applied",
+        "barrier",
+        "completed",
+        "held",
+        "refused",
+        "rehearsed",
+    ];
     assert_eq!(met.into_iter().collect::<Vec<_>>(), kinds);
 }
 
@@ -824,6 +834,30 @@ fn registry_time_stands_still_until_a_tick_lands() {
     // It names a time that has passed.
     registry.land(&[withheld]);
     assert_eq!(registry.view().time_ms, now);
+}
+
+#[test]
+fn rehearsals_that_nobody_reads_take_up_room() {
+    let (mut registry, [mut one, ..]) = running(1);
+    drain(&mut one);
+    let command = tick(&one.view());
+    for _ in 0..MAX_OPEN {
+        one.rehearse(command.clone());
+    }
+    // All of them are answered by now.
+    assert!(registry.flights().is_empty());
+    let refused = one.rehearse(command.clone());
+    let told = drain(&mut one);
+    let kinds: Vec<_> = told.iter().map(|event| brief(event).0).collect();
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == "rehearsed").count(),
+        MAX_OPEN
+    );
+    let last = told.last().map(|event| (brief(event).0, brief(event).1));
+    assert_eq!(last, Some(("refused", Some(refused))));
+    one.rehearse(command);
+    registry.flights();
+    assert_eq!(brief(&one.poll().expect("there is room")).0, "rehearsed");
 }
 
 #[test]

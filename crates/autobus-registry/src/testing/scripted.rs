@@ -69,6 +69,7 @@ type Name = (u64, RequestId);
 struct Seat {
     position: Slot,
     leads: bool,
+    holds_all: bool,
     process: Option<Process>,
 }
 
@@ -78,6 +79,7 @@ impl Default for Seat {
         Self {
             position: Slot(0),
             leads: false,
+            holds_all: false,
             process: None,
         }
     }
@@ -237,6 +239,10 @@ impl ScriptedRegistry {
         if !seat.leads {
             let follows = RegistryEvent::Leads(false);
             process.shared.publish(None, vec![follows]);
+        }
+        if seat.holds_all {
+            let holds_all = RegistryEvent::VotersHoldAll(true);
+            process.shared.publish(None, vec![holds_all]);
         }
         seat.process = Some(process);
         ScriptedClient {
@@ -447,6 +453,22 @@ impl ScriptedRegistry {
             if let Some(process) = &seat.process {
                 let leads = RegistryEvent::Leads(leads);
                 process.shared.publish(None, vec![leads]);
+            }
+        }
+    }
+
+    /// Has `node` believe that the voters hold everything that was decided
+    /// before them, or that they may not, now and in every process to come.
+    /// At first none does, and nothing else here changes that: a test that
+    /// has other voters begin takes it back itself.
+    pub fn set_voters_hold_all(&mut self, node: NodeId, holds_all: bool) {
+        self.take_in();
+        let seat = self.seats.entry(node).or_default();
+        if seat.holds_all != holds_all {
+            seat.holds_all = holds_all;
+            if let Some(process) = &seat.process {
+                let holds_all = RegistryEvent::VotersHoldAll(holds_all);
+                process.shared.publish(None, vec![holds_all]);
             }
         }
     }

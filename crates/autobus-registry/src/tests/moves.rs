@@ -7,6 +7,7 @@ use autobus_core::registry::{Concern, Moves, NodeView, Phase, STALLED_AFTER_MS, 
 
 use super::canonical::Random;
 use super::*;
+use crate::SnapshotError;
 
 const SECOND_MS: u64 = 1_000;
 
@@ -430,6 +431,16 @@ fn only_the_boot_that_runs_says_whether_its_node_is_full() {
     let before = rig.view();
     rig.by(2, full(new, false)).expect("nothing new");
     assert!(Arc::ptr_eq(&before.nodes, &rig.view().nodes));
+
+    // So nothing of the kind is on record of a node that never ran.
+    let mut cold = Rig::cold(bootstrap(1, 1), vec![plain_node()]);
+    cold.boot(1);
+    Registry::from_snapshot(&cold.registry.snapshot()).expect("restores");
+    cold.registry.edit(|state| {
+        state.nodes.get_mut(&NodeId(2)).expect("a node").full = true;
+    });
+    let restored = Registry::from_snapshot(&cold.registry.snapshot());
+    assert!(matches!(restored, Err(SnapshotError::Inconsistent(_))));
 }
 
 #[test]
@@ -686,9 +697,10 @@ fn an_operator_reads_what_a_change_of_settings_leads_to() {
     ];
     assert_eq!(rig.configure(shorter.clone(), false), refused(&all));
     rig.configure(shorter, true).expect("the operator insists");
-    // Fewer members need no more nodes than there are, and records that
-    // stay for longer are no loss.
+    // Fewer members need no more nodes than there are, even if none has room
+    // any more, and records that stay for longer are no loss.
     rig.down(2).expect("down");
+    rig.capacity(1, true).expect("noted");
     let back = SettingsChange {
         retention_ms: Some(now_ms),
         ..replicas(1)

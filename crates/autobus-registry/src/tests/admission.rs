@@ -648,6 +648,7 @@ fn a_node_joins_only_from_a_registry_whose_parts_agree() {
                 requested: Slot(3),
                 voters: [1, 2, 3].map(ReplicaId).to_vec(),
                 effective: None,
+                cancelled: false,
             });
         }),
         ("may not take part", |s| {
