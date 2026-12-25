@@ -3167,18 +3167,22 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                 writeln!(out, "trim_hold: no mark yet")?;
             }
             "not_old_enough" => {
+                let extra_after = hold
+                    .trim_after_ms
+                    .filter(|&after| after != hold.retention_ms)
+                    .map_or_else(String::new, |after| format!(", trim_after_ms={after}"));
                 if let Some(eligible_at) = hold.oldest_mark.as_ref().and_then(|m| m.eligible_at_ms)
                 {
                     let remaining_ms = eligible_at.saturating_sub(info.registry_time_ms);
                     writeln!(
                         out,
-                        "trim_hold: not old enough (remaining_ms={remaining_ms}, retention_ms={})",
+                        "trim_hold: not old enough (remaining_ms={remaining_ms}, retention_ms={}{extra_after})",
                         hold.retention_ms
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "trim_hold: not old enough (awaiting first tick after mark, retention_ms={})",
+                        "trim_hold: not old enough (awaiting first tick after mark, retention_ms={}{extra_after})",
                         hold.retention_ms
                     )?;
                 }
@@ -4445,6 +4449,7 @@ mod tests {
             trim_hold: Some(TrimHoldInfo {
                 reason: "no_mark".to_owned(),
                 retention_ms: 259_200_000,
+                trim_after_ms: None,
                 oldest_mark: None,
                 blocking_epoch: None,
             }),
@@ -4506,6 +4511,7 @@ mod tests {
         info.trim_hold = Some(TrimHoldInfo {
             reason: "not_old_enough".to_owned(),
             retention_ms: 259_200_000,
+            trim_after_ms: None,
             oldest_mark: Some(OldestMarkInfo {
                 through: format!("{gen_id}:1:40"),
                 since_ms: None,
@@ -4531,6 +4537,7 @@ mod tests {
         info.trim_hold = Some(TrimHoldInfo {
             reason: "not_old_enough".to_owned(),
             retention_ms: 259_200_000,
+            trim_after_ms: None,
             oldest_mark: Some(OldestMarkInfo {
                 through: format!("{gen_id}:1:40"),
                 since_ms: Some(12_000),
@@ -4556,6 +4563,7 @@ mod tests {
         info.trim_hold = Some(TrimHoldInfo {
             reason: "unrecovered_epoch".to_owned(),
             retention_ms: 259_200_000,
+            trim_after_ms: None,
             oldest_mark: Some(OldestMarkInfo {
                 through: format!("{gen_id}:2:10"),
                 since_ms: Some(12_000),
@@ -4579,6 +4587,7 @@ mod tests {
         info.trim_hold = Some(TrimHoldInfo {
             reason: "ready".to_owned(),
             retention_ms: 259_200_000,
+            trim_after_ms: None,
             oldest_mark: Some(OldestMarkInfo {
                 through: format!("{gen_id}:1:40"),
                 since_ms: Some(12_000),
@@ -4591,6 +4600,48 @@ mod tests {
         assert!(
             ready.contains("trim_hold: ready (eligible at registry time 259212000 ms)\n"),
             "text={ready}"
+        );
+
+        // When trim_after_ms differs from retention_ms, show it beside retention_ms.
+        info.registry_time_ms = 72_000;
+        info.trim_hold = Some(TrimHoldInfo {
+            reason: "not_old_enough".to_owned(),
+            retention_ms: 60_000,
+            trim_after_ms: Some(121_875),
+            oldest_mark: Some(OldestMarkInfo {
+                through: format!("{gen_id}:1:40"),
+                since_ms: Some(12_000),
+                age_ms: Some(60_000),
+                eligible_at_ms: Some(133_875),
+            }),
+            blocking_epoch: None,
+        });
+        let dedup_held = render(&info);
+        assert!(
+            dedup_held.contains(
+                "trim_hold: not old enough (remaining_ms=61875, retention_ms=60000, trim_after_ms=121875)\n"
+            ),
+            "text={dedup_held}"
+        );
+
+        info.trim_hold = Some(TrimHoldInfo {
+            reason: "not_old_enough".to_owned(),
+            retention_ms: 60_000,
+            trim_after_ms: Some(121_875),
+            oldest_mark: Some(OldestMarkInfo {
+                through: format!("{gen_id}:1:40"),
+                since_ms: None,
+                age_ms: None,
+                eligible_at_ms: None,
+            }),
+            blocking_epoch: None,
+        });
+        let dedup_unticked = render(&info);
+        assert!(
+            dedup_unticked.contains(
+                "trim_hold: not old enough (awaiting first tick after mark, retention_ms=60000, trim_after_ms=121875)\n"
+            ),
+            "text={dedup_unticked}"
         );
     }
 }
