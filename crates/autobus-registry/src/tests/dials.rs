@@ -121,7 +121,7 @@ impl Caller {
     }
 
     fn works(&self, node: u64) -> Option<bool> {
-        self.dials.works(NodeId(node))
+        self.dials.works(NodeId(node), self.now)
     }
 
     fn suspect(&mut self, node: u64, is_suspected: bool) {
@@ -187,141 +187,141 @@ fn dials_are_spread_over_the_interval() {
     }
 }
 
+/// The question to node 2 that is asked next.
+fn next_question(caller: &mut Caller) -> u64 {
+    loop {
+        if let [(2, question)] = caller.dial()[..] {
+            return question;
+        }
+        caller.now = caller.dials.deadline().expect("a place");
+    }
+}
+
+fn boot_1_of(node: u64) -> PeerId {
+    PeerId {
+        node: NodeId(node),
+        boot: Some(Slot(1)),
+    }
+}
+
 #[test]
 fn two_that_fail_in_a_row_are_a_failed_path_and_one_is_not() {
-    let mut caller = Caller::new(1, &[2, 3]);
-    caller.pass(MINUTE);
-    caller.ends(&[2], End::Nobody);
-    let next = loop {
-        let asked = caller.dial();
-        if let Some((_, question)) = asked.iter().find(|(node, _)| *node == 2) {
-            break *question;
-        }
-        for (node, question) in asked {
-            let boot = Some(Slot(1));
-            let peer = PeerId {
-                node: NodeId(node),
-                boot,
-            };
-            caller.dials.answered(question, Some(peer));
-        }
-        caller.now = caller.dials.deadline().expect("more to do");
-    };
+    let mut caller = Caller::new(1, &[2]);
+    let first = next_question(&mut caller);
+    caller.dials.answered(first, Some(boot_1_of(2)));
+    assert_eq!(caller.works(2), Some(true));
+    let next = next_question(&mut caller);
+    caller.now = caller.now + SECOND;
     caller.dials.answered(next, None);
     assert_eq!(caller.works(2), None, "one is not enough");
     // The next one follows at once.
-    assert_eq!(caller.dials.deadline(), Some(caller.now));
+    assert!(caller.dials.deadline() <= Some(caller.now));
+    let [(2, question)] = caller.dial()[..] else {
+        panic!("it is dialed again");
+    };
+    assert_eq!(caller.works(2), None, "it is not over");
+    caller.dials.answered(question, None);
+    assert_eq!(caller.works(2), Some(false));
+    // After that it does not hurry any more.
+    caller.ends(&[2], End::Nobody);
+    let calls = caller.pass(MINUTE * 5);
+    assert_eq!(calls.len(), 5);
+    assert_eq!(caller.works(2), Some(false));
+}
+
+#[test]
+fn one_that_works_in_between_starts_the_count_over() {
+    let mut caller = Caller::new(1, &[2]);
+    for _ in 0..5 {
+        let question = next_question(&mut caller);
+        caller.dials.answered(question, None);
+        assert_eq!(caller.works(2), None);
+        let question = next_question(&mut caller);
+        caller.dials.answered(question, Some(boot_1_of(2)));
+        assert_eq!(caller.works(2), Some(true));
+    }
+}
+
+/// The voter could have been cut off when the second one failed. The next
+/// round that a majority answers shows that it was not.
+#[test]
+fn the_second_one_counts_with_a_round_that_left_after_it() {
+    let mut caller = Caller::new(1, &[2]);
+    let mut began = Vec::new();
+    for _ in 0..2 {
+        let question = next_question(&mut caller);
+        began.push(caller.now);
+        caller.now = caller.now + SECOND * 2;
+        caller.dials.answered(question, None);
+    }
+    let node = NodeId(2);
+    let before = MonoTime::from_nanos(began[1].as_nanos() - 1);
+    assert_eq!(caller.dials.works(node, began[0]), None);
+    assert_eq!(caller.dials.works(node, before), None);
+    assert_eq!(caller.dials.works(node, began[1]), Some(false));
+    // More that fail do not put that off.
+    caller.suspect(2, true);
+    caller.ends(&[2], End::Nobody);
+    assert!(caller.pass(SECOND * 30).len() > 20);
+    assert_eq!(caller.dials.works(node, began[1]), Some(false));
+}
+
+#[test]
+fn what_failed_before_a_cut_was_over_is_forgotten() {
+    let mut caller = Caller::new(1, &[2]);
+    let node = NodeId(2);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, Some(boot_1_of(2)));
+    let question = next_question(&mut caller);
+    let first = caller.now;
+    caller.dials.answered(question, None);
+    // It fell into the time in which this voter was in contact.
+    caller.dials.forget(node, first);
     let [(2, question)] = caller.dial()[..] else {
         panic!("it is dialed again");
     };
     caller.dials.answered(question, None);
-    assert_eq!(caller.works(2), None, "it could be this voter");
-    // It finds out at once whether that is so.
-    assert!(caller.dials.deadline() <= Some(caller.now));
-    let [(3, question)] = caller.dial()[..] else {
-        panic!("somebody else is dialed");
-    };
-    let peer = PeerId {
-        node: NodeId(3),
-        boot: Some(Slot(1)),
-    };
-    caller.dials.answered(question, Some(peer));
-    // Both could have been before this voter could reach anybody.
-    assert_eq!(caller.works(2), None);
-    assert_eq!(caller.dials.deadline(), Some(caller.now + SECOND));
+    assert_eq!(caller.works(2), Some(false));
+    // It did not, so nothing is known, and nothing is urgent.
     caller.now = caller.now + SECOND;
-    let [(2, question)] = caller.dial()[..] else {
-        panic!("it is dialed once more");
-    };
+    caller.dials.forget(node, caller.now);
+    assert_eq!(caller.works(2), None);
+    assert!(caller.dials.deadline() > Some(caller.now + SECOND * 10));
+    // From there on two are needed again.
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, None);
+    assert_eq!(caller.works(2), None);
+    let question = next_question(&mut caller);
     caller.dials.answered(question, None);
     assert_eq!(caller.works(2), Some(false));
-    assert_eq!(caller.works(3), Some(true));
 
-    // One that works in between makes it start over.
-    let mut caller = Caller::new(1, &[2, 3]);
-    caller.ends(&[2], End::Nobody);
-    let first = |caller: &mut Caller| {
-        let before = caller.questions;
-        while caller.calls.iter().all(|(_, node)| *node != 2) {
-            caller.pass(SECOND / 100);
-        }
-        caller.questions - before
-    };
-    assert!(first(&mut caller) > 0);
-    caller.ends(&[2], End::Boot(1));
-    caller.pass(SECOND);
-    assert_eq!(caller.works(2), Some(true));
-}
-
-#[test]
-fn a_voter_that_reaches_nobody_blames_nobody() {
-    let others: Vec<u64> = (2..=12).collect();
-    let mut caller = Caller::new(1, &others);
-    caller.pass(MINUTE * 3);
-    caller.ends(&others, End::Nobody);
-    let calls = caller.pass(MINUTE * 20);
-    assert!(others.iter().all(|node| caller.works(*node).is_none()));
-    // It does not try all of them all the time.
-    assert!(calls.len() < 11 * 23, "{} calls", calls.len());
-    // As soon as one can be reached, the others are what failed.
-    caller.ends(&[5], End::Boot(1));
-    caller.pass(MINUTE * 2);
-    for node in others {
-        assert_eq!(caller.works(node), Some(node == 5), "{node}");
-    }
-}
-
-/// What failed while it was cut off is not held against anybody once it
-/// reaches the first of them again.
-#[test]
-fn a_voter_that_was_cut_off_comes_back_to_one_after_the_other() {
-    let others: Vec<u64> = (2..=12).collect();
-    for cut in [1, 5, 30, 60, 600] {
-        let mut caller = Caller::new(1, &others);
-        caller.pass(MINUTE * 3);
-        caller.ends(&others, End::Nobody);
-        caller.pass(SECOND * cut);
-        caller.ends(&others, End::Boot(1));
-        for _ in 0..1_200 {
-            let calls = caller.pass(SECOND / 10);
-            assert!(calls.len() < 4, "not all at once: {calls:?}");
-            for node in &others {
-                assert_ne!(caller.works(*node), Some(false), "{cut} s: {node}");
-            }
-        }
-        for node in &others {
-            assert_eq!(caller.works(*node), Some(true), "{cut} s: {node}");
-        }
-    }
-}
-
-#[test]
-fn whom_a_voter_tries_to_see_whether_it_reaches_anybody() {
-    let others: Vec<u64> = (2..=6).collect();
-    let mut caller = Caller::new(1, &others);
-    caller.pass(MINUTE * 2);
-    // All but one fail together.
-    caller.ends(&[2, 3, 4, 5], End::Nobody);
-    let calls = caller.pass(MINUTE);
-    let failed = calls.iter().position(|(_, node)| *node != 6);
-    let failed = calls[failed.expect("one fails first")].0;
-    let reached = calls.iter().find(|(at, node)| *at > failed && *node == 6);
-    let took = reached.expect("found").0.saturating_since(failed);
-    assert!(took < SECOND * 5, "one per second: {took:?}");
-    assert!((2..=5).all(|node| caller.works(node) == Some(false)));
-    let looks = calls.iter().filter(|(at, _)| *at >= failed);
-    let looks: Vec<_> = looks.filter(|(at, _)| *at < failed + SECOND * 5).collect();
-    assert!(looks.len() <= 2 * 4 + 1, "{looks:?}");
-}
-
-#[test]
-fn with_one_other_node_a_dial_that_fails_shows_nothing() {
+    // Nor does what worked before that take a suspicion back.
     let mut caller = Caller::new(1, &[2]);
-    caller.pass(MINUTE * 2);
-    caller.ends(&[2], End::Nobody);
-    let calls = caller.pass(MINUTE * 10);
+    caller.suspect(2, true);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, Some(boot_1_of(2)));
+    assert_eq!(caller.works(2), Some(true));
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, None);
+    caller.now = caller.now + SECOND;
+    caller.dials.forget(node, caller.now);
     assert_eq!(caller.works(2), None);
-    assert_eq!(calls.len(), 11, "ten places, and one again at once");
+    assert!(caller.dials.deadline() <= Some(caller.now + SECOND), "soon");
+}
+
+/// One dial that began before the cut was over can still fail after it.
+#[test]
+fn a_dial_from_before_the_end_of_a_cut_does_not_count_when_it_fails_later() {
+    let mut caller = Caller::new(1, &[2]);
+    let question = next_question(&mut caller);
+    let start = caller.now + SECOND;
+    caller.now = start + SECOND;
+    caller.dials.forget(NodeId(2), start);
+    caller.dials.answered(question, None);
+    caller.dials.forget(NodeId(2), start);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, None);
+    assert_eq!(caller.works(2), None);
 }
 
 #[test]
@@ -372,15 +372,28 @@ fn another_boot_says_nothing_of_the_one_that_was_looked_for() {
     let calls = caller.pass(MINUTE * 5);
     assert_eq!(caller.works(2), None);
     assert_eq!(calls.len(), 10, "it is no reason to try again");
-    // But it was reached, so it is not this voter that fails.
-    caller.ends(&[2], End::Nobody);
-    caller.pass(MINUTE * 2);
-    assert_eq!(caller.works(2), Some(false));
-    assert_eq!(caller.works(3), None);
-    // Nor does it take back what two failures showed.
-    caller.ends(&[2], End::Boot(7));
-    caller.pass(MINUTE * 2);
-    assert_eq!(caller.works(2), Some(false));
+    // Nor does it come between two that fail, or take back what they showed.
+    for ends in [
+        [End::Nobody, End::Boot(7), End::Nobody],
+        [End::Nobody, End::Nobody, End::Boot(7)],
+    ] {
+        let mut caller = Caller::new(1, &[2]);
+        for end in ends {
+            let question = next_question(&mut caller);
+            let other = PeerId {
+                boot: Some(Slot(7)),
+                ..boot_1_of(2)
+            };
+            let is_other = end == End::Boot(7);
+            caller.dials.answered(question, is_other.then_some(other));
+        }
+        assert_eq!(caller.works(2), Some(false), "{ends:?}");
+    }
+    // And another node is not this one, whatever it says of itself.
+    let mut caller = Caller::new(1, &[2]);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, Some(boot_1_of(3)));
+    assert_eq!(caller.works(2), None);
 }
 
 #[test]
@@ -404,23 +417,14 @@ fn an_answer_that_takes_too_long_is_none() {
 
     // Whoever answers a question that is given up is not heard.
     let mut caller = Caller::new(1, &[2]);
-    let question = loop {
-        if let [(2, question)] = caller.dial()[..] {
-            break question;
-        }
-        caller.now = caller.dials.deadline().expect("a place");
-    };
+    let question = next_question(&mut caller);
     caller.now = caller.now + TIMEOUT;
     let [(2, again)] = caller.dial()[..] else {
         panic!("dialed again");
     };
-    let peer = PeerId {
-        node: NodeId(2),
-        boot: Some(Slot(1)),
-    };
-    caller.dials.answered(question, Some(peer));
+    caller.dials.answered(question, Some(boot_1_of(2)));
     assert_eq!(caller.works(2), None);
-    caller.dials.answered(again, Some(peer));
+    caller.dials.answered(again, Some(boot_1_of(2)));
     assert_eq!(caller.works(2), Some(true));
 }
 

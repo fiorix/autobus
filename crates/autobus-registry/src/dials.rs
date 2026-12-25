@@ -5,16 +5,10 @@
 //! So a voter has a new connection opened to every other node that runs,
 //! once per interval, and learns which boot is at the other end.
 //!
-//! Two that fail in a row are a failed path, but only if somebody was reached
-//! on a new connection between the two. Otherwise what fails can be this
-//! voter, or something that all nodes share. Then every voter would report
-//! every node, and a cluster that goes on over the links it has would stop.
-//! What failed before anybody was reached shows nothing: a voter that was cut
-//! off comes back to one node after the other.
-//!
-//! A voter that waits for this proof looks for it, with one more dial per
-//! second. First it tries others that nothing speaks against until one
-//! answers, and then again the ones that failed before that.
+//! Two that fail in a row are a failed path. What failed while this voter
+//! was cut off from the majority shows nothing of the others, so it counts
+//! only if there was no cut since the first of the two began and a round that
+//! a majority answered has left since the second did.
 //!
 //! Every node has its place in the interval, which follows from its number
 //! and that of the voter. The first dial comes at the first such place. One
@@ -43,10 +37,6 @@ pub(crate) struct Dials {
     timeout: Duration,
     me: NodeId,
     nodes: BTreeMap<NodeId, Dialed>,
-    /// When the last dial began that somebody answered.
-    reached: Option<MonoTime>,
-    /// When somebody was last dialed for a proof.
-    looked: Option<MonoTime>,
 }
 
 #[derive(Debug)]
@@ -72,12 +62,8 @@ struct Dialed {
 struct Failed {
     /// When the first of them began.
     first: MonoTime,
-    /// Whether there are more.
-    is_repeated: bool,
-    /// Whether anybody was reached after that and before the last one began.
-    is_vouched: bool,
-    /// Whether anybody was reached between two of them.
-    is_proven: bool,
+    /// When the one after it did, if that is over.
+    second: Option<MonoTime>,
 }
 
 impl Dialed {
@@ -99,41 +85,33 @@ impl Dialed {
         self.failed.is_none() && self.worked.is_some() && self.worked >= self.suspected
     }
 
-    /// Begins the next dial. The last one that somebody answered began when
-    /// `reached` says.
-    fn begin(&mut self, now: MonoTime, question: u64, reached: Option<MonoTime>) {
+    fn begin(&mut self, now: MonoTime, question: u64) {
         self.open = Some(question);
         self.last = Some(now);
         self.again = false;
-        if let Some(failed) = &mut self.failed {
-            failed.is_vouched = reached >= Some(failed.first);
-        }
     }
 
     fn fail(&mut self) {
+        let began = self.last.unwrap_or(self.since);
         self.open = None;
         self.again = self.failed.is_none();
         self.failed = Some(match self.failed {
             None => Failed {
-                first: self.last.unwrap_or(self.since),
-                is_repeated: false,
-                is_vouched: false,
-                is_proven: false,
+                first: began,
+                second: None,
             },
             Some(failed) => Failed {
-                is_repeated: true,
-                is_proven: failed.is_proven || failed.is_vouched,
+                second: failed.second.or(Some(began)),
                 ..failed
             },
         });
     }
 
-    /// Since when it fails, if nothing shows whose fault that is and no
-    /// answer is on its way that could.
-    fn unproven(&self) -> Option<MonoTime> {
-        let failed = self.failed.filter(|f| f.is_repeated && !f.is_proven);
-        let failed = failed.filter(|_| self.open.is_none());
-        failed.map(|failed| failed.first)
+    /// Whether the dials that failed are a failed path, as far as the rounds
+    /// up to `end` show that they could have worked.
+    fn is_failed(&self, end: MonoTime) -> bool {
+        let second = self.failed.and_then(|failed| failed.second);
+        second.is_some_and(|second| second <= end)
     }
 }
 
@@ -167,10 +145,22 @@ impl Dials {
         }
     }
 
+    /// Forgets what failed of the dials to `id` if that began before `start`.
+    /// This voter was cut off until then, and what it reached before that
+    /// says no more either.
+    pub fn forget(&mut self, id: NodeId, start: MonoTime) {
+        if let Some(node) = self.nodes.get_mut(&id)
+            && node.failed.is_some_and(|failed| failed.first < start)
+        {
+            (node.failed, node.worked, node.again) = (None, None, false);
+        }
+    }
+
     /// Whether new connections to `id` work, or `None` if they show nothing.
-    pub fn works(&self, id: NodeId) -> Option<bool> {
+    /// The last round that a majority answered left at `end`.
+    pub fn works(&self, id: NodeId, end: MonoTime) -> Option<bool> {
         let node = self.nodes.get(&id)?;
-        if node.failed.is_some_and(|failed| failed.is_proven) {
+        if node.is_failed(end) {
             Some(false)
         } else {
             node.is_reached().then_some(true)
@@ -191,25 +181,15 @@ impl Dials {
         let due = nodes.filter(|(id, node)| self.next(**id, node) <= now);
         let due: Vec<NodeId> = due.map(|(id, _)| *id).collect();
         for id in due {
-            self.begin(now, id, &mut ask);
-        }
-        if let Some((id, at)) = self.proof()
-            && at <= now
-        {
-            self.looked = Some(now);
-            self.begin(now, id, &mut ask);
-        }
-    }
-
-    fn begin(&mut self, now: MonoTime, id: NodeId, ask: &mut impl FnMut(NodeId) -> u64) {
-        if let Some(node) = self.nodes.get_mut(&id) {
-            node.begin(now, ask(id), self.reached);
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.begin(now, ask(id));
+            }
         }
     }
 
     /// Takes the answer to `question`: the process that answered, or `None`
     /// if nobody did. Another boot than the one looked for says nothing of
-    /// that one, but it was reached.
+    /// that one.
     pub fn answered(&mut self, question: u64, answer: Option<PeerId>) {
         let mut nodes = self.nodes.iter_mut();
         let asked = nodes.find(|(_, node)| node.open == Some(question));
@@ -220,7 +200,6 @@ impl Dials {
             return node.fail();
         };
         node.open = None;
-        self.reached = self.reached.max(node.last);
         if peer.node == *id && peer.boot == Some(node.boot) {
             node.failed = None;
             node.worked = node.last;
@@ -230,7 +209,7 @@ impl Dials {
     /// When the next dial is due, or an answer overdue.
     pub fn deadline(&self) -> Option<MonoTime> {
         let nodes = self.nodes.iter().map(|(id, node)| self.next(*id, node));
-        nodes.chain(self.proof().map(|(_, at)| at)).min()
+        nodes.min()
     }
 
     fn next(&self, id: NodeId, node: &Dialed) -> MonoTime {
@@ -250,22 +229,6 @@ impl Dials {
         }
         // Of another interval none has missed its place.
         self.place_after(last.max(self.since), id)
-    }
-
-    /// Whom to dial for a proof of whose fault it is that others fail, and
-    /// when, if that is open. If anybody was reached since, it is the one
-    /// that failed and was not dialed for the longest time. Otherwise it is
-    /// the one that was reached last of those that nothing speaks against.
-    fn proof(&self) -> Option<(NodeId, MonoTime)> {
-        let nodes = self.nodes.iter();
-        let open = nodes.clone().filter(|(_, node)| node.unproven().is_some());
-        open.clone().next()?;
-        let failed = open.filter(|(_, node)| node.unproven() <= self.reached);
-        let failed = failed.min_by_key(|(_, node)| node.last);
-        let others = nodes.filter(|(_, node)| node.open.is_none() && node.failed.is_none());
-        let (id, _) = failed.or_else(|| others.max_by_key(|(_, node)| node.worked))?;
-        let at = self.looked.map_or(MonoTime::ZERO, |looked| looked + RETRY);
-        Some((*id, at))
     }
 
     /// The first place of `id` in the interval that comes after `time`.

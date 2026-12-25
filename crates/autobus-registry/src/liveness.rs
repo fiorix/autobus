@@ -4,8 +4,8 @@
 //! heartbeats come, the link that the voter dialed, over which it answers
 //! probes, and a new connection now and then. Each can fail alone. A voter
 //! reports the links that have been silent for too long and the connections
-//! that cannot be made, and the registry counts the reports. When a new
-//! connection counts as failed is a matter of its own, see
+//! that cannot be made, and the registry counts the reports. When it opens a
+//! new connection, and what one that fails shows, is said in
 //! [`dials`](crate::dials). What follows is about the two links.
 //!
 //! A voter that is cut off hears nobody either, so its clock says nothing
@@ -19,10 +19,10 @@
 //! Nor does that take anything back. A path that was reported stays so until
 //! something came over it, and the report stands until something came over
 //! both, during the same rounds that a majority answered with no cut between
-//! them, and the node was reached on a connection that was begun after it was
-//! suspected. What came after the last of those rounds has to wait for the next
+//! them. What came after the last of those rounds has to wait for the next
 //! ones to count: they may show that there was a cut, and that what came over
-//! the other path was before it.
+//! the other path was before it. And a new connection has to have worked that
+//! was begun after the node was suspected.
 //!
 //! All times in here are of a clock that stops when a round is due and goes
 //! on once it leaves. A process that stands still hears nobody and lets no
@@ -140,6 +140,8 @@ struct Watched {
     boot: Slot,
     /// From when on its silence counts. What came before that shows nothing.
     since: MonoTime,
+    /// Since when a majority answers this voter with no cut.
+    contact: MonoTime,
     /// The number of the latest heartbeat.
     beat: Option<u64>,
     /// When heartbeats arrived.
@@ -199,6 +201,7 @@ impl Watched {
         Self {
             boot,
             since: now,
+            contact: now,
             beat: None,
             heartbeats: Heard::default(),
             probes: Heard::default(),
@@ -207,6 +210,16 @@ impl Watched {
             judged: None,
             proposed: None,
         }
+    }
+
+    /// Takes the next rounds to judge by, and returns since when there was no
+    /// cut.
+    fn in_contact(&mut self, window: Window) -> MonoTime {
+        let is_cut = self.judged.is_none_or(|last| last.end < window.start);
+        if is_cut {
+            self.contact = window.start;
+        }
+        self.contact
     }
 
     /// The paths that count as failed and the ones that work, by the rounds
@@ -501,7 +514,9 @@ impl Liveness {
             let node = view.nodes.get(id);
             let standing = node.and_then(|node| node.suspected_by.get(&me.node));
             let reported = standing.map_or(Paths::NONE, |report| report.failed);
-            let (failed, works) = watched.judge(window, self.dials.works(*id), reported);
+            self.dials.forget(*id, watched.in_contact(window));
+            let dials = self.dials.works(*id, window.end);
+            let (failed, works) = watched.judge(window, dials, reported);
             let is_suspected = failed.union(reported) != Paths::NONE;
             self.dials.suspect(now, *id, is_suspected);
             if failed == reported || failed == Paths::NONE && works != ALL {

@@ -1210,23 +1210,25 @@ fn a_node_that_takes_no_new_connections_goes_down_and_comes_back() {
 }
 
 #[test]
-fn a_voter_that_can_dial_nobody_takes_nobody_down() {
-    // The links that it has go on, so its reports would count.
-    for (voters, others) in [(3, 2), (1, 3), (1, 1), (3, 0)] {
-        let mut network = cluster(voters, others, 4, 5);
+fn one_voter_of_three_that_can_dial_nobody_takes_nobody_down() {
+    // The links that it has go on, so its reports count.
+    for others in [2, 0] {
+        let mut network = cluster(3, others, 4, 5);
         network.boot_all();
         network.pass(INTERVAL);
         let nodes: Vec<NodeId> = network.up();
         refuse(&mut network, &[1], &nodes);
-        for _ in 0..300 {
+        for _ in 0..200 {
             network.pass(SECOND);
-            assert_well(&mut network);
+            let view = network.view(FIRST);
+            assert!(view.nodes.values().all(|node| node.up));
+        }
+        for node in nodes.into_iter().filter(|node| *node != FIRST) {
+            assert_eq!(reports(&mut network, node), [(1, Paths::FRESH_DIAL)]);
         }
         network.refused.clear();
-        for _ in 0..90 {
-            network.pass(SECOND);
-            assert_well(&mut network);
-        }
+        network.pass(4 * SECOND);
+        assert_well(&mut network);
     }
 }
 
@@ -1241,28 +1243,6 @@ fn one_voter_that_cannot_dial_a_node_takes_it_down_only_if_it_is_alone() {
     refuse(&mut network, &[2], &[OTHER]);
     network.pass(2 * INTERVAL);
     assert!(!network.view(FIRST).nodes[&OTHER].up);
-}
-
-/// As when the authority that signed all certificates has expired.
-#[test]
-fn a_cluster_that_can_open_no_new_connections_goes_on_with_those_it_has() {
-    for (voters, others) in [(3, 2), (1, 3)] {
-        let mut network = cluster(voters, others, 4, 7);
-        network.boot_all();
-        network.pass(INTERVAL);
-        let nodes: Vec<NodeId> = network.up();
-        let all: Vec<u64> = (1..=voters as u64).collect();
-        refuse(&mut network, &all, &nodes);
-        for _ in 0..200 {
-            network.pass(SECOND);
-            assert_well(&mut network);
-        }
-        // A node that dies is found by its links.
-        network.crash(OTHER);
-        until(&mut network, OTHER, false);
-        let view = network.view(FIRST);
-        assert_eq!(view.nodes.values().filter(|node| !node.up).count(), 1);
-    }
 }
 
 #[test]

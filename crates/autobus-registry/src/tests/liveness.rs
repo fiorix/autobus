@@ -77,7 +77,8 @@ impl Post {
         }
     }
 
-    /// Opens every new connection that is due, unless that path is dead.
+    /// Opens every new connection that is due, unless that path is dead. In a
+    /// cut nobody says that it cannot be done.
     fn dial(&mut self) {
         let mut asked = Vec::new();
         let dials = &mut self.dials;
@@ -86,9 +87,9 @@ impl Post {
             asked.push((id, *dials));
             *dials
         });
-        for (id, question) in asked {
+        for (id, question) in asked.into_iter().filter(|_| self.connected) {
             let dead = self.dead.get(&id.0).copied().unwrap_or(Paths::NONE);
-            let works = self.connected && !dead.contains(Paths::FRESH_DIAL);
+            let works = !dead.contains(Paths::FRESH_DIAL);
             let boot = Some(self.rig.incarnation(id.0).boot_slot);
             let answer = works.then_some(PeerId { node: id, boot });
             self.liveness.dialed(question, answer);
@@ -299,10 +300,12 @@ fn a_report_stands_until_something_was_heard_over_each_path() {
                 let taken_back = [post.unsuspect(4, 2)];
                 assert_eq!(post.applied_second(), taken_back, "{failed:?}, {cut}");
 
-                // The same if it came back during the cut.
+                // The same if it came back during the cut, once the dial from
+                // then is given up.
                 let mut post = reported();
                 post.dead.clear();
-                let found = (0..2).find_map(|_| post.applied_second().pop());
+                let most = spans + 3;
+                let found = (0..most).find_map(|_| post.applied_second().pop());
                 assert_eq!(found, taken_back.first().cloned(), "{failed:?}, {cut}");
                 post.quiet_seconds(30);
             }
