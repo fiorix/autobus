@@ -97,6 +97,13 @@ impl Stopped {
         })
     }
 
+    // Whether nobody has changed what was read so far. A copy of a node can
+    // lack the lock files, and then nothing keeps one from starting on it.
+    fn check(&self, data: &Path) -> Result<(), Error> {
+        let whole = self.lock.check();
+        whole.map_err(|error| failed("read", data, error))
+    }
+
     // What the registry of the node holds, and whether it is that of another.
     fn registry(&self, file: &NodeFile, genesis: &Genesis) -> (Registry, bool) {
         let dir = self.lock.meta_dir().join(REGISTRY_DIR);
@@ -122,6 +129,7 @@ pub fn inspect(data: &Path, look: Look) -> Result<Inspection, Error> {
     let registry = genesis.map(|(file, genesis)| stopped.registry(file, &genesis));
     let (registry, is_strange) = registry.unzip();
     let store = stopped.lock.inspect(Config::default(), look);
+    stopped.check(data)?;
     Ok(Inspection {
         node: stopped.lock.node_id(),
         meta: stopped.lock.meta_dir().to_path_buf(),
@@ -216,6 +224,7 @@ pub fn export(data: &Path, out: &Path, force: bool) -> Result<Export, Error> {
         )));
     }
     let taken = found.export().map_err(|error| refused(error.to_string()))?;
+    stopped.check(data)?;
     let export = Export {
         node: stopped.lock.node_id(),
         genesis,
