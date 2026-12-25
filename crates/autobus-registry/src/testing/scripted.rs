@@ -704,7 +704,7 @@ impl ScriptedRegistry {
                         let place = order.get(&(process.number, id)).copied();
                         submitted.push((place.unwrap_or(u64::MAX), *node, payload));
                     }
-                    Ok(Input::Request(Request::Rehearse { id, proposal })) => {
+                    Ok(Input::Rehearse(id, proposal)) => {
                         let rehearsed = self.registry.rehearse(&proposal);
                         let (slot, outcome) = rehearsed.expect("a cluster");
                         let event = if halts == Some(*node) {
