@@ -1433,9 +1433,14 @@ impl Coordinator {
         };
         // Who says that it has a stretch may serve it to nobody, for as long
         // as its link for that is down. Then it is worth a look elsewhere.
+        // A copy that is only slow is given twice as long after each attempt,
+        // and all of them together do not take three times what it is given.
         let fails = |recovery: &Recovery, stretch: &OffsetRange| {
-            let mut failing = recovery.failing.iter();
-            failing.any(|((_, of), time)| of == stretch && *time >= STUCK)
+            let mut failing = recovery.failing.iter().filter(|((_, of), _)| of == stretch);
+            failing.any(|(held, time)| {
+                let given = recovery.copy_patience.get(held);
+                *time >= *given.unwrap_or(&COPY_TIMEOUT) * 3
+            })
         };
         // A stretch that nobody has whole can still be there in pieces:
         // each holder lacks another part of it. It is cut where their
@@ -6904,6 +6909,49 @@ mod tests {
         });
         let took = made.expect("a copy") - failed[1];
         assert!(took <= 1_000, "after {took} ms");
+    }
+
+    #[test]
+    fn a_copy_that_is_only_slow_is_no_reason_to_look_elsewhere() {
+        // Node 1 has all of it, and node 2 the second record. A copy takes
+        // ten minutes, and says when it was not given enough. Node 4 is
+        // given nothing new and is not known to have any of it. There are
+        // enough others that can stand in for whoever takes so long.
+        let view = || {
+            among(23, 11, &[], |node, view| {
+                if node == 4 {
+                    view.weight = 0;
+                }
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let mut done = BTreeSet::from([1]);
+        let proposed = run_late(&mut coordinator, out, 3_600_000, |_, call, source| {
+            let node = call.to.node.0;
+            assert!(node != 4, "node 4 is asked");
+            assert_eq!(call.range.first(), offset(39), "it was cut");
+            let fails = |reason| {
+                let result = Err(reason);
+                Reply::Range(Box::new(RangeReply { call, result }))
+            };
+            if source.is_some() {
+                if call.timeout_ms < 600_000 {
+                    return Some((call.timeout_ms + 1_000, fails(RangeError::OutOfTime)));
+                }
+                done.insert(node);
+                return Some((600_000, verified(call, 23)));
+            }
+            let first = OffsetRange::new(offset(39), offset(39)).expect("range");
+            Some(match (done.contains(&node), node) {
+                (true, _) => (1, verified(call, 23)),
+                (false, 2) => (1, fails(RangeError::Unavailable(first))),
+                _ => (1, lacks(call)),
+            })
+        });
+        let recovered = |command: &Command| matches!(command, Command::Recovered { .. });
+        assert!(proposed.iter().any(|(_, command)| recovered(command)));
     }
 
     #[test]
