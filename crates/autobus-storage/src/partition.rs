@@ -819,12 +819,15 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
         let mut offset = 0;
         let mut seq = 0;
         let mut resync = false;
+        // Where the first block is that nobody can make out.
+        let mut unknown = None;
         let mut valid_end = 0;
         let mut unreadable = false;
         while len - offset >= alignment as u64 {
             let Some(first) = d.probe(&path, offset, alignment)? else {
                 unreadable = true;
                 resync = true;
+                unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
@@ -832,6 +835,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                 .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
             else {
                 resync = true;
+                unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
@@ -843,6 +847,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                 let Some(page) = d.probe(&path, offset, n)? else {
                     unreadable = true;
                     resync = true;
+                    unknown.get_or_insert(offset);
                     offset += alignment as u64;
                     continue;
                 };
@@ -858,10 +863,10 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             });
             let Some(head) = head else {
                 resync = true;
+                unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
-            file.unknown |= resync;
             file.holds(
                 head.ranges
                     .iter()
@@ -957,7 +962,8 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
         if valid_end > confirmed {
             ends.push((part, valid_end));
         }
-        file.unknown |= resync && end > valid_end;
+        // What is cut off was nothing that anybody was told of.
+        file.unknown = unknown.is_some_and(|at| at < end);
         finish(file.measure(d, part));
     }
     let copies = merge_copies(copies);
