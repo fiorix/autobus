@@ -46,6 +46,7 @@ use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::remote::{answers, holders};
+use crate::trim::{self, Floors, Reports};
 
 /// The clocks of the machine a node runs on.
 pub trait Clock {
@@ -289,6 +290,7 @@ struct Process {
     sequencers: BTreeMap<EpochKey, Sequencer>,
     coordinator: Coordinator,
     holdings: Holdings,
+    reports: Reports,
 }
 
 // Messages and proposals waiting to be carried out.
@@ -455,6 +457,8 @@ pub struct Core<S, R, C> {
     pulls: BTreeMap<u64, Pull>,
     // What the store of this process was last told to keep.
     pinned: Option<(Vec<EpochKey>, Vec<EpochKey>)>,
+    // How far it was told that each shard is trimmed.
+    floors: Floors,
     // Reads whose cursor may only be too new for this node.
     doubted: BTreeMap<ReadId, Opening>,
     // Numbers this process's questions and page requests for its reads.
@@ -636,6 +640,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             doubted: BTreeMap::new(),
             pulls: BTreeMap::new(),
             pinned: None,
+            floors: Floors::default(),
             read_seq: 0,
             acks: Vec::new(),
             finished: Vec::new(),
@@ -862,6 +867,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     process.replica.next_deadline(),
                     process
                         .holdings
+                        .next_deadline()
+                        .filter(|_| self.status == Status::Running),
+                    process
+                        .reports
                         .next_deadline()
                         .filter(|_| self.status == Status::Running),
                 ])
@@ -2286,6 +2295,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.process = Some(Process {
             boot,
             holdings: Holdings::new(boot, copied),
+            reports: Reports::default(),
             replica: Replica::new(boot, Arc::clone(&self.view)),
             sequencers: BTreeMap::new(),
             coordinator,
@@ -2489,6 +2499,23 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.pinned = told.is_ok().then_some(sets);
     }
 
+    // Tells the store what is trimmed. It refuses to read any of that from
+    // then on, and deletes it in its own time.
+    fn tell_floors(&mut self, view: &RegistryView) {
+        let floors = self.floors.news(view);
+        if floors.is_empty() {
+            return;
+        }
+        let op = StoreOp::SetFloors {
+            applied: view.applied,
+            floors: floors.clone(),
+        };
+        // What a store refused it is told again with the next state.
+        if self.store.submit(op, self.now).is_ok() {
+            self.floors.told(floors);
+        }
+    }
+
     // Shows the latest view to every machine, starts a sequencer for each
     // current epoch this boot sequences, and lets go of those that have
     // nothing left to do.
@@ -2500,6 +2527,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let stopping = self.status != Status::Running;
         if self.process.is_some() {
             self.tell_pins(&view);
+            self.tell_floors(&view);
         }
         let Some(process) = &mut self.process else {
             return;
@@ -2559,7 +2587,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             if let Some(plan) = view
                 .shard(key.shard)
-                .and_then(|shard| id_history(shard, *key))
+                .and_then(|shard| id_history(&view, shard, *key))
             {
                 wanted.insert(*key, plan);
             }
@@ -2705,6 +2733,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     }
                     return;
                 }
+                Err(StoreError::Trimmed { floor }) => {
+                    if !self.skip_trimmed(key, &op, window_ms, floor) {
+                        return;
+                    }
+                }
                 // This store does not hold the stretch, or cannot read
                 // it. The sequencer waits out its window instead.
                 _ => {
@@ -2713,6 +2746,22 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 }
             }
         }
+    }
+
+    // Has a scan go on behind the floor that rose above its stretch. Of
+    // what is trimmed every window is over. Returns whether it goes on.
+    fn skip_trimmed(&mut self, key: EpochKey, op: &ReadOp, window_ms: u64, floor: Offset) -> bool {
+        if floor <= op.after {
+            self.give_up_scan(key);
+            return false;
+        }
+        let Some(scan) = self.id_scans.get_mut(&key) else {
+            return false;
+        };
+        if floor < op.through {
+            scan.todo.push_front((op.key, window_ms, floor, op.through));
+        }
+        true
     }
 
     // Takes one page of a scan. Returns whether the scan goes on.
@@ -2778,6 +2827,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     scan.todo
                         .push_front((op.key, window_ms, op.after, op.through));
                     scan.retry_at = Some(self.now + ID_SCAN_RETRY);
+                }
+            }
+            Err(StoreError::Trimmed { floor }) => {
+                if self.skip_trimmed(key, &op, window_ms, floor) {
+                    self.scan_on(key);
                 }
             }
             _ => self.give_up_scan(key),
@@ -2933,6 +2987,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let mut held = Vec::new();
             if self.status == Status::Running {
                 process.holdings.on_timeout(now, &self.view, &mut held);
+                let boot = process.boot;
+                let commits = process.sequencers.values().map(|run| CommitReport {
+                    key: run.key(),
+                    sequencer: boot,
+                    committed: run.committed(),
+                });
+                if let Some(released) = process.reports.due(now, &self.view, commits) {
+                    self.work.push_back(Work::Propose(vec![released]));
+                }
             }
             self.each_sequencer(|sequencer, out| sequencer.on_timeout(now, out));
             self.route_coordinator(recovery);
@@ -3544,22 +3607,18 @@ fn fetch_of(id: u64, shard: &ShardView, op: &ReadOp, holder: Incarnation) -> Opt
 
 // What a scan for the message IDs of earlier epochs has to read, for the
 // sequencer of `current`: every stretch an earlier epoch of the shard
-// retains, in history order. `None` while one of them is not recovered:
-// its end, and what it lost, can still change.
+// retains, in history order, but for what is known to be older than its
+// window. `None` while one of them is not recovered: its end, and what it
+// lost, can still change.
 #[allow(clippy::type_complexity)]
 fn id_history(
+    view: &RegistryView,
     shard: &ShardView,
     current: EpochKey,
 ) -> Option<(
     Vec<(EpochKey, Slot, u32)>,
     VecDeque<(EpochKey, u64, Offset, Offset)>,
 )> {
-    // A trim floor names a position in one generation's history. Until a
-    // scan can place every epoch against it, a shard that has one is not
-    // scanned, and its sequencer waits out its window.
-    if shard.trim.is_some() {
-        return None;
-    }
     let mut plan = Vec::new();
     let mut todo = VecDeque::new();
     for epoch in shard.epochs.iter().filter(|epoch| epoch.key != current) {
@@ -3567,9 +3626,13 @@ fn id_history(
             return None;
         };
         plan.push((epoch.key, recovered, decision.version));
-        for stretch in retained(Offset::ZERO, decision.end, &decision.losses) {
+        let window_ms = epoch.dedup_window_ms;
+        let Some(from) = trim::ids_after(view, shard, epoch.key, window_ms) else {
+            continue;
+        };
+        for stretch in retained(from, decision.end, &decision.losses) {
             let after = Offset::new(stretch.first().get() - 1).unwrap_or(Offset::ZERO);
-            todo.push_back((epoch.key, epoch.dedup_window_ms, after, stretch.last()));
+            todo.push_back((epoch.key, window_ms, after, stretch.last()));
         }
     }
     Some((plan, todo))

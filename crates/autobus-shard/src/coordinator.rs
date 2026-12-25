@@ -597,7 +597,13 @@ impl Coordinator {
                     result,
                     Err(RangeError::RepairBusy | RangeError::Behind { .. } | RangeError::Busy)
                 );
-                let well = matches!(&result, Ok(RangeDone::Verified(receipt)) if proves(receipt));
+                // Where a part of the stretch was trimmed meanwhile, nobody
+                // is to blame that it could not be copied.
+                let well = match &result {
+                    Ok(RangeDone::Verified(receipt)) => proves(receipt),
+                    Err(RangeError::Trimmed { .. }) => true,
+                    _ => false,
+                };
                 match kind {
                     Kind::Copy(source) if ran => {
                         copy_over(recovery, call.to, call.range, (!well).then_some(source));
@@ -1869,7 +1875,7 @@ impl Coordinator {
             return Vec::new();
         }
         let copies = epoch.copies();
-        let kept = retained(Offset::ZERO, decision.end, &decision.losses);
+        let kept = retained(epoch.floor, decision.end, &decision.losses);
         recovery.untold.retain(|(_, receipt)| {
             let holder = receipt.holder;
             let speaks = self.view.nodes.get(&holder.node).is_some_and(|node| {
@@ -4970,7 +4976,7 @@ mod tests {
                     .position(|member| *member == answer.fence.member)
                     .expect("a member");
                 members[at] = members[at]
-                    .merged(epoch.durable[at], &answer)
+                    .merged(epoch.floor, epoch.durable[at], &answer)
                     .expect("no contradiction");
                 if let Some(tail) = &answer.tail {
                     epoch.durable[at] = epoch.durable[at].max(tail.tail);

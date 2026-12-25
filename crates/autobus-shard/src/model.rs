@@ -187,6 +187,7 @@ impl ModelStore {
                 marker: epoch.marker,
                 clean: !epoch.dirty,
                 fenced: epoch.fence.is_some(),
+                floor: Offset::ZERO,
                 durable: epoch.tail(),
                 beyond: Vec::new(),
                 unavailable: Vec::new(),
@@ -579,8 +580,10 @@ impl LocalStore for ModelStore {
             StoreOp::Read(op) => self.read(&op),
             // The model holds originals only.
             StoreOp::Install(_) => Err(StoreError::Invalid),
-            // The model has no files to keep or to grow.
-            StoreOp::SetPins { .. } => Ok(Started::Ready(StoreReply::Done)),
+            // The model has no files to keep, to grow or to delete.
+            StoreOp::SetPins { .. } | StoreOp::SetFloors { .. } => {
+                Ok(Started::Ready(StoreReply::Done))
+            }
             StoreOp::Drain => {
                 self.draining = true;
                 Ok(Started::Ready(StoreReply::Done))
@@ -659,6 +662,7 @@ pub(crate) fn epoch_view(
         replicas: replicas.to_vec(),
         dedup_window_ms: 120_000,
         created: Slot(created),
+        floor: Offset::ZERO,
         superseded: (phase != Phase::Open).then_some(Slot(created + 1)),
         phase,
         last_transition_ms: 0,
@@ -726,6 +730,7 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
         high_water: epochs.last().map(|e| e.key.epoch),
         epochs: epochs.into_iter().map(Arc::new).collect(),
         trim: None,
+        marks: Vec::new(),
         store_gate,
         write_cap: None,
         id_hold: None,

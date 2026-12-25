@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobus_core::id::{EpochKey, Incarnation, Offset, Roles};
-use autobus_core::range::{OffsetRange, intersect, retained, union, without};
+use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{
     Command, EpochView, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
 };
@@ -315,7 +315,7 @@ impl Holdings {
         let member = epoch
             .replica(node)
             .is_some_and(|member| member.generation == self.boot.generation);
-        let Some(decision) = &epoch.decision else {
+        let Some(retained) = epoch.retained() else {
             return Vec::new();
         };
         let copied = self.stores && self.copied.contains(&epoch.key);
@@ -323,10 +323,7 @@ impl Holdings {
             return Vec::new();
         }
         let listed = epoch.locations.iter().filter(|copy| copy.node == node);
-        without(
-            &retained(Offset::ZERO, decision.end, &decision.losses),
-            &union(listed.map(|copy| copy.range).collect()),
-        )
+        without(&retained, &union(listed.map(|copy| copy.range).collect()))
     }
 
     // The part of `missing` that the store was not asked about yet.
@@ -471,6 +468,7 @@ mod tests {
             replicas: (1..=3).map(|node| boot(node, node)).collect(),
             dedup_window_ms: 0,
             created: Slot(8),
+            floor: Offset::ZERO,
             superseded: Some(Slot(9)),
             phase: Phase::Recovered,
             last_transition_ms: 0,
@@ -538,6 +536,7 @@ mod tests {
                 epochs: epochs.into_iter().map(Arc::new).collect(),
                 high_water: None,
                 trim: None,
+                marks: Vec::new(),
                 store_gate: None,
                 write_cap: None,
                 id_hold: None,

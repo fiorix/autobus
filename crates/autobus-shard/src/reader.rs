@@ -6,7 +6,8 @@
 //! end, with its declared losses reported as gaps. A superseded epoch that
 //! is not recovered yet is readable through its proven commit and nothing
 //! after it is, however far later epochs have advanced. The current epoch
-//! is readable through the commit this node knows.
+//! is readable through the commit this node knows. What is trimmed is told
+//! of as one gap, whatever was in it.
 
 use std::collections::BTreeMap;
 
@@ -125,14 +126,13 @@ impl Reader {
         shard: &ShardView,
         open_committed: Offset,
     ) -> Result<Self, ReadError> {
-        let oldest = match shard.epochs.first() {
-            Some(first) => Cursor::At {
-                generation: first.key.generation,
-                epoch: first.key.epoch,
-                offset: Offset::ZERO,
-            },
+        let oldest = match (shard.trim, shard.epochs.first()) {
+            // Right after what is trimmed, which is no gap for a reader
+            // that asks for what there is.
+            (Some(trim), _) => trim,
+            (None, Some(first)) => start_of(first),
             // Nothing was ever assigned: the entry of the active generation.
-            None => {
+            (None, None) => {
                 Cursor::GenerationStart(view.active_generation().ok_or(ReadError::Unavailable)?)
             }
         };
@@ -203,6 +203,20 @@ impl Reader {
         loop {
             if self.items.len() >= self.request.max_items as usize {
                 return Step::Done(Ok(self.batch()));
+            }
+            // The floor can pass a read that is under way. What it has by
+            // then was released and stays in the batch.
+            if let Some(trim) = shard.trim
+                && is_before(shard, self.at, trim)
+            {
+                self.at = trim;
+                self.stalled = false;
+                self.items.push(ReadItem::Gap(Gap {
+                    kind: GapKind::Trimmed,
+                    next_after: trim,
+                    reason: None,
+                }));
+                continue;
             }
             // Bring the cursor into the form "after an offset of an epoch".
             let Some((index, offset, cursor)) = locate(shard, self.at) else {
@@ -321,8 +335,13 @@ impl Reader {
                 .as_ref()
                 .map_or_else(Vec::new, |d| d.losses.clone());
         }
-        // An epoch the batch drew on is no longer held at all.
-        found == self.seen.len()
+        // An epoch that is trimmed by now contradicts nothing. Any other
+        // that is no longer held does.
+        let floor = shard.floor();
+        let gone = |key: &EpochKey| {
+            floor.is_some_and(|floor| floor.generation == key.generation && key.epoch < floor.epoch)
+        };
+        found + self.seen.keys().filter(|key| gone(key)).count() == self.seen.len()
     }
 
     fn restart(&mut self) {
@@ -530,10 +549,35 @@ fn place(shard: &ShardView, cursor: Cursor) -> Option<(usize, u64)> {
     }
 }
 
+// Whether a reader at `cursor` has yet to hear of what is trimmed, which
+// ends at `trim`. Everything after that is retained, so a generation of
+// which nothing is lies before it.
+fn is_before(shard: &ShardView, cursor: Cursor, trim: Cursor) -> bool {
+    match cursor.partial_cmp(&trim) {
+        Some(order) => order.is_lt(),
+        None => {
+            let generation = cursor.generation();
+            !shard.epochs.iter().any(|e| e.key.generation == generation)
+        }
+    }
+}
+
 // The epoch a cursor stands in, the offset it stands after, and the same
 // place as a cursor of that epoch. `None` when the cursor points past
 // everything the shard holds.
+//
+// The cursor of a trimmed epoch stands in front of the oldest that is
+// left: had it missed anything it would have been told so.
 fn locate(shard: &ShardView, cursor: Cursor) -> Option<(usize, Offset, Cursor)> {
+    let floor = shard.floor()?;
+    let entry = Cursor::At {
+        generation: floor.generation,
+        epoch: floor.epoch,
+        offset: floor.offset,
+    };
+    if cursor < entry {
+        return Some((0, floor.offset, entry));
+    }
     match cursor {
         Cursor::At {
             generation,
@@ -650,7 +694,8 @@ fn check_cursor(view: &RegistryView, shard: &ShardView, cursor: &Cursor) -> Resu
         return Err(ReadError::InvalidCursor);
     }
     let Some(index) = position(shard, generation, epoch) else {
-        // Below what is retained: the read starts at the oldest epoch.
+        // Below what is retained: the read begins with a gap, if it missed
+        // anything at all.
         return Ok(());
     };
     let found = &shard.epochs[index];
@@ -1217,6 +1262,149 @@ mod tests {
             }
         };
         shape(&batch)
+    }
+
+    // `view` once everything through `trim` is trimmed, which is the end of
+    // what the epochs before `epoch` had or the record at `floor` of it.
+    fn trimmed(view: &RegistryView, epoch: usize, floor: u64, trim: &str) -> Arc<RegistryView> {
+        let mut view = view.clone();
+        let mut shard = (*view.shards[0]).clone();
+        shard.epochs.drain(..epoch - 1);
+        let mut first = (*shard.epochs[0]).clone();
+        first.floor = offset(floor);
+        shard.epochs[0] = Arc::new(first);
+        shard.trim = Some(cursor(trim));
+        view.shards[0] = Arc::new(shard);
+        Arc::new(view)
+    }
+
+    // What a read of `view` from `start` delivers.
+    fn delivered(view: &RegistryView, start: ReadStart, max_items: u32) -> (Vec<String>, String) {
+        let batch = run(&mut two_filled(), view, 4, request(start, max_items));
+        shape(&batch.expect("batch"))
+    }
+
+    fn after(text: &str) -> ReadStart {
+        ReadStart::After(cursor(text))
+    }
+
+    #[test]
+    fn a_reader_below_what_is_trimmed_is_told_of_it_once() {
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let view = trimmed(&whole, 1, 3, "1:3");
+        let rest = ["1:5", "2:1", "2:3"].map(String::from).to_vec();
+        for below in ["1:0", "1:1", "1:2"] {
+            let (items, next) = delivered(&view, after(below), 100);
+            assert_eq!(items[0], "gap>1:3", "{below}");
+            assert_eq!((&items[1..], next.as_str()), (&rest[..], "2:4"), "{below}");
+        }
+        // Whoever read all of it has missed nothing, and whoever asks for
+        // what there is did not ask for that.
+        for start in [after("1:3"), ReadStart::Oldest] {
+            assert_eq!(delivered(&view, start, 100), (rest.clone(), "2:4".into()));
+        }
+        // The gap is an item like any other and is not told again.
+        let gap = delivered(&view, after("1:1"), 1);
+        assert_eq!(gap, (vec!["gap>1:3".into()], "1:3".into()));
+        let batch = run(&mut two_filled(), &view, 4, request(after("1:1"), 1));
+        let gap = Gap {
+            kind: GapKind::Trimmed,
+            next_after: cursor("1:3"),
+            reason: None,
+        };
+        assert_eq!(batch.expect("batch").items, [ReadItem::Gap(gap)]);
+    }
+
+    #[test]
+    fn an_epoch_that_is_gone_is_a_gap_only_for_who_had_not_read_all_of_it() {
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let view = trimmed(&whole, 2, 0, "1:6");
+        let rest = ["2:1", "2:3"].map(String::from).to_vec();
+        for start in [after("1:6"), after("2:0"), ReadStart::Oldest] {
+            assert_eq!(delivered(&view, start, 100), (rest.clone(), "2:4".into()));
+        }
+        assert_eq!(delivered(&view, after("1:5"), 100).0[0], "gap>1:6");
+        assert_eq!(delivered(&view, after("1:5"), 100).0[1..], rest);
+
+        // Of an unknown tail nobody has read all before being told so.
+        let tail = LossRange::unknown_tail(offset(3)).expect("tail");
+        let whole = two_epochs(Phase::Recovered, 2, Some((2, vec![tail])));
+        let view = trimmed(&whole, 2, 0, "1:end");
+        assert_eq!(delivered(&view, after("1:end"), 100).0, rest);
+        for below in ["1:2", "1:6"] {
+            assert_eq!(delivered(&view, after(below), 100).0[0], "gap>1:end");
+        }
+    }
+
+    #[test]
+    fn a_shard_of_which_everything_is_trimmed_has_a_place_to_go_on_from() {
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let view = trimmed(&whole, 2, 4, "2:4");
+        let nothing = (Vec::new(), "2:4".to_owned());
+        for start in [ReadStart::Oldest, ReadStart::Tail, after("2:4")] {
+            assert_eq!(delivered(&view, start, 100), nothing);
+        }
+        for below in ["1:1", "1:6", "2:0", "2:3"] {
+            let told = (vec!["gap>2:4".to_owned()], "2:4".to_owned());
+            assert_eq!(delivered(&view, after(below), 100), told, "{below}");
+        }
+    }
+
+    #[test]
+    fn a_floor_inside_a_loss_leaves_the_rest_of_the_loss_to_be_told() {
+        let hole = LossRange::bounded(OffsetRange::new(offset(3), offset(4)).expect("range"));
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, vec![hole])));
+        let view = trimmed(&whole, 1, 3, "1:3");
+        let (items, _) = delivered(&view, after("1:1"), 100);
+        assert_eq!(items, ["gap>1:3", "gap>1:4", "1:5", "2:1", "2:3"]);
+        let (items, _) = delivered(&view, ReadStart::Oldest, 100);
+        assert_eq!(items, ["gap>1:4", "1:5", "2:1", "2:3"]);
+    }
+
+    #[test]
+    fn a_floor_that_passes_a_read_leaves_it_what_it_has() {
+        // The first page brings 1:1 and 1:3, each a full page. Then the
+        // floor rises, in the epoch or beyond it.
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        for (epoch, floor, trim, rest) in [
+            (1, 2, "1:2", vec!["1:3", "1:5", "2:1", "2:3"]),
+            (1, 4, "1:4", vec!["gap>1:4", "1:5", "2:1", "2:3"]),
+            (2, 0, "1:6", vec!["gap>1:6", "2:1", "2:3"]),
+            (2, 3, "2:3", vec!["gap>2:3"]),
+        ] {
+            let later = trimmed(&whole, epoch, floor, trim);
+            let mut store = two_filled();
+            let shard = |view: &RegistryView| Arc::clone(&view.shards[0]);
+            let (old, new) = (shard(&whole), shard(&later));
+            let mut reader = Reader::new(request(ReadStart::Oldest, 100), &whole, &old, offset(4))
+                .expect("a read");
+            let Step::Read(mut op) = reader.step(&old, offset(4), MonoTime::ZERO) else {
+                panic!("nothing to read");
+            };
+            op.through = offset(2);
+            let page = |store: &mut ModelStore, op: &ReadOp| match store
+                .submit(StoreOp::Read(op.clone()), MonoTime::ZERO)
+            {
+                Ok(Started::Ready(StoreReply::Page(page))) => page,
+                other => panic!("unexpected {other:?}"),
+            };
+            let first = page(&mut store, &op);
+            reader.on_page(&old, offset(4), &op, first);
+            let batch = loop {
+                match reader.step(&new, offset(4), MonoTime::ZERO) {
+                    Step::Read(op) => {
+                        let next = page(&mut store, &op);
+                        reader.on_page(&new, offset(4), &op, next);
+                    }
+                    Step::Idle => break reader.finish(),
+                    Step::Done(result) => break result,
+                }
+            };
+            let (items, next) = shape(&batch.expect("batch"));
+            assert_eq!(items[0], "1:1", "{trim}");
+            assert_eq!(items[1..], rest, "{trim}");
+            assert_eq!(next, "2:4", "{trim}");
+        }
     }
 
     #[test]

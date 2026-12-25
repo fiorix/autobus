@@ -791,6 +791,7 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
             Command::AdvanceProven { .. } => "AdvanceProven",
             Command::StopSequencer { .. } => "StopSequencer",
             Command::Recovered { .. } => "Recovered",
+            Command::Released { .. } => "Released",
             Command::ForceEnd { .. } => "ForceEnd",
             Command::TokenCreate { .. } => "TokenCreate",
             Command::Admit { .. } => "Admit",
