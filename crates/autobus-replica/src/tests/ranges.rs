@@ -468,4 +468,5 @@ fn a_page_reserves_the_largest_envelope_and_bounds_empty_scans() {
 }
 
 mod checks;
+mod generations;
 mod repair;
