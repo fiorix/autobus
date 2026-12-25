@@ -751,7 +751,11 @@ pub(crate) fn walk(
         if hlen > alignment {
             let n = hlen.next_multiple_of(alignment);
             if n as u64 > left {
-                return ends(Trouble::CutShort);
+                // What is confirmed was there to its end.
+                return ends(match len < confirmed {
+                    true => Trouble::CutShort,
+                    false => Trouble::BrokenHeader,
+                });
             }
             page = match d.probe(&path, offset, n)? {
                 Some(page) => page,
@@ -775,6 +779,14 @@ pub(crate) fn walk(
         seq += 1;
     }
     Ok((offset, None))
+}
+
+/// Whether a file or its index is there, or may be.
+pub(crate) fn is_left(d: &dyn Reads, part: u64) -> bool {
+    [data_path(part), index::path(part)].iter().any(|path| {
+        let len = d.len(path);
+        !len.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// What a file and its index take, unless the disk does not tell.

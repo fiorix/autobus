@@ -1,5 +1,6 @@
 use super::schedules::{SHARDS, record_of, small};
 use super::*;
+use crate::inspect::{Look, Repair};
 use crate::io::{Device, Reads};
 use crate::journal::Journal;
 use crate::trace::{JournalKind, Operation, Trace};
@@ -222,12 +223,17 @@ fn an_index_without_its_file_goes_as_well() {
     d.crash();
     let index = crate::index::path(1);
     assert!(d.bytes(FILE).is_none() && d.bytes(&index).is_some());
+    let look = || d.inspect(Look::Records).unwrap().checked.unwrap();
+    let removes = Repair::RemoveFile { part: 1 };
+    assert!(look().repairs.contains(&removes));
     d.inject(Fault::Remove(0));
     let mut s = d.open(config()).unwrap();
     assert!(d.bytes(&index).is_some());
     call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
     remove(&mut s);
     assert!(d.bytes(&index).is_none());
+    drop(s);
+    assert!(!look().repairs.contains(&removes));
 }
 
 #[test]
