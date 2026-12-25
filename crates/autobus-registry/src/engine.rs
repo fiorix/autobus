@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{NodeId, ReplicaId, Slot};
@@ -205,15 +206,24 @@ struct Proposed {
 /// A proposal of this node that was not found in the log yet.
 struct Open {
     request: RequestId,
-    /// When its fate counts as unknown.
-    until: MonoTime,
+    since: MonoTime,
+    boots: bool,
+}
+
+impl Open {
+    /// When its fate counts as unknown, if `patience` is how long another
+    /// node may be silent. The voter that a boot goes through may wait as
+    /// long for the process that it replaces.
+    fn until(&self, patience: Duration) -> MonoTime {
+        self.since + patience * if self.boots { 2 } else { 1 }
+    }
 }
 
 struct Barrier {
     request: RequestId,
     /// By the clock of the client.
     started: MonoTime,
-    until: MonoTime,
+    since: MonoTime,
 }
 
 /// What was applied and written since the last snapshot.
@@ -606,15 +616,16 @@ impl<F: Files> Engine<F> {
 
     /// When [`run`](Self::run) has to be called again if nothing arrives.
     pub fn deadline(&self) -> Option<MonoTime> {
-        let open = self.open.values().map(|open| open.until).min();
-        let barriers = self.barriers.values().map(|barrier| barrier.until).min();
+        let patience = self.patience();
+        let open = self.open.values().map(|open| open.until(patience)).min();
+        let barriers = self.barriers.values().map(|barrier| barrier.since).min();
         let pull = self.pull.as_ref().map(|(_, pull)| pull.deadline());
         let all = [
             self.timer(),
             open,
-            barriers,
+            barriers.map(|since| since + patience),
             self.errands.deadline(),
-            self.carried.deadline(),
+            self.carried.deadline(patience),
             self.offer.deadline(),
             pull,
             self.leads_from().filter(|at| *at > self.now),
@@ -644,15 +655,13 @@ impl<F: Files> Engine<F> {
                 payload,
                 boots,
             } => {
-                // The voter that a boot goes through may wait as long for
-                // the process that it replaces.
-                let patience = self.patience() * if boots { 2 } else { 1 };
                 if boots {
                     self.contact.process = Some(proposal.process);
                 }
                 let open = Open {
                     request: id,
-                    until: self.now + patience,
+                    since: self.now,
+                    boots,
                 };
                 self.open.insert(proposal, open);
                 self.submitted.push(Submission {
@@ -663,13 +672,13 @@ impl<F: Files> Engine<F> {
                 });
             }
             Request::Barrier { id, started } => {
-                let until = self.now + self.patience();
+                let since = self.now;
                 match self.call(|replica, now| replica.read_barrier(now)) {
                     Ok(barrier) => {
                         let open = Barrier {
                             request: id,
                             started,
-                            until,
+                            since,
                         };
                         self.barriers.insert(barrier, open);
                     }
@@ -751,7 +760,7 @@ impl<F: Files> Engine<F> {
         self.observe();
         self.read_letters(events)?;
         self.compare_digests(events)?;
-        for name in self.carried.overdue(self.now) {
+        for name in self.carried.overdue(self.now, self.patience()) {
             self.release(&name);
         }
         self.look_after_others(events);
@@ -825,15 +834,18 @@ impl<F: Files> Engine<F> {
         }
     }
 
-    /// Gives up on whatever took too long. It may still be decided.
+    /// Gives up on whatever took too long. It may still be decided. What
+    /// counts is `node_timeout` as it is now: if it got shorter, nobody waits
+    /// for as long as it was before.
     fn expire(&mut self, events: &mut Vec<RegistryEvent>) {
-        let now = self.now;
-        let late = self.open.iter().filter(|(_, open)| open.until <= now);
+        let (now, patience) = (self.now, self.patience());
+        let open = self.open.iter();
+        let late = open.filter(|(_, open)| open.until(patience) <= now);
         for id in late.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.conclude(&id, None, events);
         }
         self.barriers.retain(|_, barrier| {
-            let waits = barrier.until > now;
+            let waits = barrier.since + patience > now;
             if !waits {
                 events.push(RegistryEvent::Unknown {
                     request: barrier.request,
@@ -841,7 +853,7 @@ impl<F: Files> Engine<F> {
             }
             waits
         });
-        self.carried.expire(now);
+        self.carried.expire(now, patience);
     }
 
     fn refusal(&self, request: RequestId, error: Error) -> RegistryEvent {
@@ -911,7 +923,7 @@ impl<F: Files> Engine<F> {
         let nobody = Barrier {
             request: RequestId(0),
             started: self.now,
-            until: self.now,
+            since: self.now,
         };
         self.barriers.insert(barrier, nobody);
         loop {
