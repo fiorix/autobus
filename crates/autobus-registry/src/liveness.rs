@@ -25,11 +25,11 @@
 //! answer come too late.
 //!
 //! Below, `n` is how many intervals span the timeout, rounded up. The bounds
-//! hold while the settings stay the same, and no command changes them. Before
-//! one may shorten the timeout, this has to drop the times that answers took
-//! until then, or cut them to the new timeout. They can be longer than all
-//! the rounds that are kept, and then a node that falls silent right after
-//! the change is never reported.
+//! hold while the settings stay the same. When they change, the rounds that
+//! left before still count, and as many are needed as span the new timeout by
+//! the times at which they left. What answers took until then counts as no
+//! more than the new timeout. Without that a node that falls silent right
+//! after the change could stay unreported for good.
 //!
 //! # How long it takes to report a node that stopped
 //!
@@ -58,11 +58,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, Slot};
-use autobus_core::registry::{Command, NodeState, NodeView, RegistryView};
+use autobus_core::registry::{Command, NodeView, RegistryView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
-use crate::view::is_banned;
+use crate::view::{is_banned, is_shut_out};
 use crate::voters::LEAD_TIME;
 
 /// The paths that have to work before a report is taken back.
@@ -251,9 +251,11 @@ impl Liveness {
         self.observed = Some((me, view.applied));
         let settings = &view.cluster.settings;
         self.interval = Duration::from_millis(settings.liveness_interval_ms);
-        self.timeout = Duration::from_millis(settings.node_timeout_ms);
+        self.set_timeout(Duration::from_millis(settings.node_timeout_ms));
         self.has_company = me.is_some() && view.nodes.len() > 1;
         let now = self.clock(now);
+        // The next round does not wait for the end of a longer interval.
+        self.round_from = self.round_from.min(now + self.interval);
         let mut known = std::mem::take(&mut self.watched);
         let all = view.nodes.keys().copied();
         self.voters = all.filter(|id| votes(view, *id)).collect();
@@ -268,6 +270,19 @@ impl Liveness {
                 Some((*id, same.unwrap_or_else(|| Watched::new(boot, now))))
             })
             .collect();
+    }
+
+    /// No answer that counts from now on takes longer than `timeout`, so
+    /// none that came before may make anybody wait longer.
+    fn set_timeout(&mut self, timeout: Duration) {
+        if timeout < self.timeout {
+            let answers = self.watched.values_mut().flat_map(|w| &mut w.took);
+            let took = answers.map(|(_, took)| took);
+            for took in took.chain(self.proofs.iter_mut().map(|proof| &mut proof.took)) {
+                *took = timeout.min(*took);
+            }
+        }
+        self.timeout = timeout;
     }
 
     /// When it has something to do although nothing arrives. Silence is
@@ -380,7 +395,7 @@ impl Liveness {
         usize::try_from(self.timeout.as_nanos().div_ceil(interval)).unwrap_or(usize::MAX)
     }
 
-    /// The last of the first `due` proofs, as many as show silence, or fewer
+    /// The last of the first `due` proofs, as many as span the timeout, or fewer
     /// if this voter was cut off before.
     fn window(&self, due: usize) -> Option<Window> {
         let enough = self.enough();
@@ -391,13 +406,18 @@ impl Liveness {
         let mut latest = self.proofs.range(..due).rev().map(|proof| proof.left);
         let end = latest.next()?;
         let mut start = end;
-        let mut spans = due > enough;
-        for left in latest.take(enough) {
+        let mut spans = false;
+        for (left, count) in latest.zip(1..) {
             if left + most < start {
-                spans = false;
                 break;
             }
             start = left;
+            // Rounds from before a change of the interval can be closer
+            // together than the ones that come now.
+            spans = count >= enough && start + self.timeout <= end;
+            if spans {
+                break;
+            }
         }
         Some(Window { start, end, spans })
     }
@@ -494,7 +514,6 @@ fn votes(view: &RegistryView, node: NodeId) -> bool {
 
 /// The boot of `node`, if that has reason to answer.
 fn running(node: &NodeView) -> Option<Slot> {
-    let takes_part = matches!(node.state, NodeState::Active | NodeState::Draining);
     node.boot
-        .filter(|boot| takes_part && !node.stopped && !is_banned(node, *boot))
+        .filter(|boot| !is_shut_out(node) && !node.stopped && !is_banned(node, *boot))
 }

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss, IdHold,
-    Location, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView, VoterChange,
-    WriteCap,
+    Location, NodeState, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView,
+    VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
@@ -104,11 +104,14 @@ fn cluster_view(state: &State) -> ClusterView {
         max_payload: cluster.max_payload,
         max_dedup_window_ms: cluster.max_dedup_window_ms,
         settings: cluster.settings.clone(),
+        configured: cluster.configured,
         voters: cluster.voters.clone(),
+        elected: cluster.elected,
         change: cluster.change.as_ref().map(|change| VoterChange {
             requested: change.requested,
             voters: change.voters.clone(),
             effective: change.effective,
+            cancelled: change.cancelled,
         }),
     }
 }
@@ -130,6 +133,11 @@ fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {
     nodes
         .map(|(id, node)| (*id, node_view(generation, node)))
         .collect()
+}
+
+/// Whether `node` is blocked or removed, so that nobody talks to it.
+pub(crate) fn is_shut_out(node: &NodeView) -> bool {
+    matches!(node.state, NodeState::Blocked | NodeState::Removed)
 }
 
 /// Whether the boot of `node` at `slot` is banned.
@@ -159,6 +167,8 @@ fn node_view(generation: GenerationId, node: &Node) -> NodeView {
         roles: node.roles,
         weight: node.weight,
         state: node.state,
+        changed: node.changed,
+        full: node.full,
         up: node.up,
         boot: node.boot_slot(),
         stopped: node.stopped,

@@ -69,6 +69,7 @@ type Name = (u64, RequestId);
 struct Seat {
     position: Slot,
     leads: bool,
+    holds_all: bool,
     process: Option<Process>,
 }
 
@@ -78,6 +79,7 @@ impl Default for Seat {
         Self {
             position: Slot(0),
             leads: false,
+            holds_all: false,
             process: None,
         }
     }
@@ -237,6 +239,10 @@ impl ScriptedRegistry {
         if !seat.leads {
             let follows = RegistryEvent::Leads(false);
             process.shared.publish(None, vec![follows]);
+        }
+        if seat.holds_all {
+            let holds_all = RegistryEvent::VotersHoldAll(true);
+            process.shared.publish(None, vec![holds_all]);
         }
         seat.process = Some(process);
         ScriptedClient {
@@ -451,13 +457,30 @@ impl ScriptedRegistry {
         }
     }
 
+    /// Has `node` believe that the voters hold everything that was decided
+    /// before them, or that they may not, now and in every process to come.
+    /// At first none does, and nothing else here changes that: a test that
+    /// has other voters begin takes it back itself.
+    pub fn set_voters_hold_all(&mut self, node: NodeId, holds_all: bool) {
+        self.take_in();
+        let seat = self.seats.entry(node).or_default();
+        if seat.holds_all != holds_all {
+            seat.holds_all = holds_all;
+            if let Some(process) = &seat.process {
+                let holds_all = RegistryEvent::VotersHoldAll(holds_all);
+                process.shared.publish(None, vec![holds_all]);
+            }
+        }
+    }
+
     /// Halts the registry of `node`, as a failed disk or a majority of voters
     /// with another state does, and returns whether one ran. Its client is
     /// told that the fate of everything it waits for is unknown, then the
-    /// `reason`. From then on it is refused whatever it asks for, and it
-    /// keeps the last state it was shown. What it submitted stays in flight.
+    /// `reason`. From then on it is refused whatever it asks for, as is what
+    /// it wants to rehearse right before that, and it keeps the last state it
+    /// was shown. What it submitted stays in flight.
     pub fn halt(&mut self, node: NodeId, reason: HaltReason) -> bool {
-        self.take_in();
+        self.take_in_before(Some(node));
         let seat = self.seats.get_mut(&node);
         let Some(process) = seat.and_then(|seat| seat.process.take()) else {
             return false;
@@ -584,8 +607,10 @@ impl ScriptedRegistry {
             return Err(Rejected::Invalid);
         }
         let slot = self.land(&[]);
-        self.registry
-            .edit(|state| state.cluster.settings = settings);
+        self.registry.edit(|state| {
+            state.cluster.settings = settings;
+            state.cluster.configured = slot;
+        });
         self.steps.pop();
         let changed = Changed {
             cluster: true,
@@ -651,6 +676,11 @@ impl ScriptedRegistry {
     /// changes something does this first, so a barrier needs exactly what was
     /// decided when it was asked for.
     fn take_in(&mut self) {
+        self.take_in_before(None);
+    }
+
+    /// The same if the registry at `halts` answers nothing of that any more.
+    fn take_in_before(&mut self, halts: Option<NodeId>) {
         let needs = self.steps[self.steps.len() - 1].slot;
         let order = self.asked.1.try_iter().zip(0_u64..);
         let order = order.collect::<BTreeMap<Name, u64>>();
@@ -673,6 +703,23 @@ impl ScriptedRegistry {
                         process.open.insert(proposal, id);
                         let place = order.get(&(process.number, id)).copied();
                         submitted.push((place.unwrap_or(u64::MAX), *node, payload));
+                    }
+                    Ok(Input::Request(Request::Rehearse { id, proposal })) => {
+                        let rehearsed = self.registry.rehearse(&proposal);
+                        let (slot, outcome) = rehearsed.expect("a cluster");
+                        let event = if halts == Some(*node) {
+                            RegistryEvent::Refused {
+                                request: id,
+                                reason: SubmitError::Halted,
+                            }
+                        } else {
+                            RegistryEvent::Rehearsed {
+                                request: id,
+                                slot,
+                                outcome,
+                            }
+                        };
+                        process.shared.publish(None, vec![event]);
                     }
                     Ok(Input::Request(Request::Barrier { id, started })) => {
                         let asked = Asked {
@@ -778,15 +825,17 @@ impl ScriptedRegistry {
     }
 
     /// The voters among `connected` that run and are heard. The others hear
-    /// nothing from a boot that was banned. A process that was not shown its
-    /// boot does not speak as that, and is heard.
+    /// nothing from a boot that was banned, nor from a node that is shut out.
+    /// A process that was not shown its boot does not speak as that, and is
+    /// heard.
     fn heard(&self, connected: &[NodeId]) -> Vec<NodeId> {
         let Some(state) = self.registry.state() else {
             return Vec::new();
         };
         let heard = |(voter, seat): (&NodeId, &Seat)| {
             let banned = || self.speaker(*voter).is_some_and(|b| state.is_banned(b));
-            let votes = state.is_voter(*voter) && connected.contains(voter);
+            let is_member = state.nodes.get(voter).is_some_and(|node| node.is_member());
+            let votes = is_member && state.is_voter(*voter) && connected.contains(voter);
             (seat.process.is_some() && votes && !banned()).then_some(*voter)
         };
         self.seats.iter().filter_map(heard).collect()
@@ -800,12 +849,12 @@ impl ScriptedRegistry {
     }
 
     /// The speakers that watch the current boot of `node`: they were shown it,
-    /// and it is not banned.
+    /// and it is not shut out.
     fn witnesses(&self, connected: &[NodeId], node: NodeId) -> Vec<NodeId> {
         let state = self.registry.state();
         let current = state.and_then(|state| {
             let boot = state.incarnation(node);
-            boot.filter(|boot| !state.is_banned(*boot))
+            boot.filter(|boot| !state.is_shut_out(*boot))
         });
         let Some(current) = current.map(|boot| boot.boot_slot) else {
             return Vec::new();
@@ -911,6 +960,12 @@ impl RegistryClient for ScriptedClient {
         // The registry can be gone before its clients.
         let _ = self.asked.send((self.process, request));
         request
+    }
+
+    /// Tries `command` on the state behind the last slot, also if this node
+    /// was not shown that yet.
+    fn rehearse(&mut self, command: Command) -> RequestId {
+        self.handle.rehearse(command)
     }
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {

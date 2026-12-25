@@ -1243,6 +1243,7 @@ pub async fn run(
     }));
     let (dialer, peer, receivers, acceptor) = peer_transport(links);
     wire.bind(peer.clone());
+    handle.set_dial(Box::new(peer.clone()));
     let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
     let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
     let said = peers::Said {
@@ -1420,6 +1421,12 @@ pub async fn run(
         (Status::BootUnresolved, _) => Err(Error::new(
             "the node was stopped before the registry said what became of its boot: \
              it never served, and its next start replaces a boot that may be on record"
+                .to_owned(),
+        )),
+        (Status::Halted(HaltReason::Removed), _) => Err(Error::new(
+            "an operator removed this node from the cluster, so it stopped. \
+             It can join again only as a new node, with empty data directories \
+             and a join token"
                 .to_owned(),
         )),
         (other, _) => Err(Error::new(
@@ -1831,6 +1838,7 @@ mod tests {
                     requested: applied,
                     voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
                     effective,
+                    cancelled: false,
                 }),
             )
         };

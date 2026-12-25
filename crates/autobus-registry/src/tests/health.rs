@@ -235,7 +235,7 @@ fn a_node_that_one_voter_cannot_reach_is_up_once_there_are_three() {
     until(&mut network, OTHER, false);
     let command = Command::Promote {
         by: ADMIN,
-        expect: vec![ReplicaId(1)],
+        expect: Slot(0),
         nodes: vec![NodeId(2), NodeId(3)],
     };
     network.submit(FIRST, command).expect("recorded");
@@ -477,7 +477,7 @@ fn a_change_waits_for_a_node_that_fell_behind_since_it_spoke() {
     }
     let command = Command::Promote {
         by: ADMIN,
-        expect: [1, 2, 3].map(ReplicaId).to_vec(),
+        expect: Slot(0),
         nodes: vec![OTHER],
     };
     network.submit(FIRST, command).expect("recorded");
@@ -723,7 +723,7 @@ fn nobody_votes_who_is_down_although_the_leader_hears_it() {
     }
     let command = Command::Promote {
         by: ADMIN,
-        expect: [1, 2, 3].map(ReplicaId).to_vec(),
+        expect: Slot(0),
         nodes: vec![OTHER],
     };
     network.submit(FIRST, command).expect("recorded");
@@ -1063,7 +1063,7 @@ fn a_change_that_several_voters_make_is_made_once() {
         delay: (delay, delay),
         ..Weather::default()
     });
-    for (new, count) in [(OTHER, 3), (NodeId(5), 4)] {
+    for (new, count) in [(OTHER, 3_u32), (NodeId(5), 4)] {
         let voters: Vec<_> = (1..=u64::from(count)).map(NodeId).collect();
         for voter in voters.iter().copied() {
             let later = network.now() + 10 * LONG;
@@ -1071,7 +1071,7 @@ fn a_change_that_several_voters_make_is_made_once() {
         }
         let command = Command::Promote {
             by: ADMIN,
-            expect: (1..=count).map(ReplicaId).collect(),
+            expect: network.view(FIRST).cluster.elected,
             nodes: vec![new],
         };
         network.submit(FIRST, command).expect("recorded");
@@ -1102,7 +1102,7 @@ fn a_change_that_several_voters_make_is_made_once() {
 fn promoted_after(network: &mut Cluster, new: NodeId, voters: usize) -> Duration {
     let command = Command::Promote {
         by: ADMIN,
-        expect: (1..=voters as u32).map(ReplicaId).collect(),
+        expect: network.view(FIRST).cluster.elected,
         nodes: vec![new],
     };
     network.submit(FIRST, command).expect("recorded");

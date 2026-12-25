@@ -28,6 +28,14 @@ pub(super) struct Cluster {
     network: Network,
     /// What each running node reported and no test has looked at.
     heard: BTreeMap<NodeId, Vec<RegistryEvent>>,
+    /// Which running nodes said that they lead or do not.
+    leads: BTreeMap<NodeId, bool>,
+    /// Which running nodes said that the voters hold everything from before
+    /// them, or that they may not.
+    holds_all: BTreeMap<NodeId, bool>,
+    /// The last slot that each node had applied, the ones that are away
+    /// included.
+    applied: BTreeMap<NodeId, Slot>,
     /// Nodes of which an older process seems to run elsewhere.
     pub twins: BTreeSet<NodeId>,
     /// Nodes that nobody listens to.
@@ -64,6 +72,9 @@ pub(super) fn cluster_of(bootstrap: Bootstrap, voters: usize, others: usize, see
     Cluster {
         network: network.expect("valid"),
         heard: BTreeMap::new(),
+        leads: BTreeMap::new(),
+        holds_all: BTreeMap::new(),
+        applied: BTreeMap::new(),
         twins: BTreeSet::new(),
         deaf: BTreeSet::new(),
         mute: false,
@@ -75,6 +86,7 @@ fn request_of(event: &RegistryEvent) -> Option<RequestId> {
     match event {
         RegistryEvent::Completed { request, .. }
         | RegistryEvent::Barrier { request, .. }
+        | RegistryEvent::Rehearsed { request, .. }
         | RegistryEvent::Unknown { request }
         | RegistryEvent::Refused { request, .. } => Some(*request),
         _ => None,
@@ -113,11 +125,52 @@ impl Cluster {
                     let answer = there.then_some(PeerId { node: whom, boot });
                     let registry = self.network.registry(node).expect("it asked");
                     registry.probed(probe, answer);
+                } else if let RegistryEvent::VotersHoldAll(holds_all) = event {
+                    let before = self.holds_all.insert(node, holds_all);
+                    assert_ne!(before.unwrap_or(false), holds_all, "nothing new");
                 } else {
+                    if let RegistryEvent::Leads(leads) = event {
+                        self.leads.insert(node, leads);
+                    }
                     self.heard.entry(node).or_default().push(event);
                 }
             }
         }
+        self.check_who_holds_all();
+    }
+
+    /// Holds what every node says of the voters against what those have.
+    fn check_who_holds_all(&mut self) {
+        for node in self.up() {
+            let applied = self.network.state(node).applied();
+            self.applied.insert(node, applied.unwrap_or(Slot(0)));
+        }
+        for node in self.up() {
+            if !self.holds_all(node) || self.deaf.contains(&node) {
+                continue;
+            }
+            let cluster = self.view(node).cluster.clone();
+            let holds = |voter: &&ReplicaId| {
+                let applied = self.applied.get(&NodeId(voter.0.into()));
+                applied.is_some_and(|applied| applied.0 + 1 >= cluster.elected.0)
+            };
+            let count = cluster.voters.iter().filter(holds).count();
+            assert!(
+                2 * count > cluster.voters.len(),
+                "{node} says that enough of {cluster:?} hold all, and {:?}",
+                self.applied
+            );
+        }
+    }
+
+    /// Whether `node` takes itself for the leader.
+    pub fn leads(&mut self, node: NodeId) -> bool {
+        self.network.is_up(node) && self.leads.get(&node).copied().unwrap_or(true)
+    }
+
+    /// Whether `node` says that the voters hold everything from before them.
+    pub fn holds_all(&self, node: NodeId) -> bool {
+        self.holds_all.get(&node).copied().unwrap_or(false)
     }
 
     /// What `node` reported since the last time.
@@ -154,6 +207,8 @@ impl Cluster {
         self.network.crash(node);
         // The next process counts its requests from the start again.
         self.heard.remove(&node);
+        self.leads.remove(&node);
+        self.holds_all.remove(&node);
     }
 
     pub fn send(&mut self, node: NodeId, command: Command) -> RequestId {

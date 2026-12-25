@@ -13,7 +13,9 @@ use autobus_core::id::{
 };
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
-use autobus_core::registry::{Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport};
+use autobus_core::registry::{
+    Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport, keeps_seat,
+};
 
 use crate::apply::settings_are_valid;
 use crate::record::Record;
@@ -111,8 +113,13 @@ pub(crate) struct Cluster {
     pub max_payload: u32,
     pub max_dedup_window_ms: u64,
     pub settings: Settings,
+    /// The slot that changed them last.
+    pub configured: Slot,
     /// The ones that decide the slots as of now.
     pub voters: Vec<ReplicaId>,
+    /// The first slot that they decided. The same ones can begin again, and
+    /// then from another slot.
+    pub elected: Slot,
     pub change: Option<Change>,
 }
 
@@ -124,7 +131,9 @@ codec_struct!(Cluster {
     max_payload,
     max_dedup_window_ms,
     settings,
+    configured,
     voters,
+    elected,
     change
 });
 
@@ -145,6 +154,11 @@ pub(crate) struct Node {
     pub roles: Roles,
     pub weight: u32,
     pub state: NodeState,
+    /// The slot that changed the state, the roles, the URL, the zone or the
+    /// weight last.
+    pub changed: Slot,
+    /// Whether the store of the current boot has no room for new epochs.
+    pub full: bool,
     /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
@@ -173,6 +187,8 @@ codec_struct!(Node {
     roles,
     weight,
     state,
+    changed,
+    full,
     up,
     boot,
     stopped,
@@ -183,7 +199,7 @@ codec_struct!(Node {
 });
 
 impl Node {
-    /// A node that was entered and never ran.
+    /// A node that was entered in `slot` and never ran.
     pub fn new(
         replica: ReplicaId,
         key: NodeKey,
@@ -191,6 +207,7 @@ impl Node {
         zone: Option<String>,
         roles: Roles,
         weight: u32,
+        slot: Slot,
     ) -> Self {
         Self {
             replica,
@@ -200,6 +217,8 @@ impl Node {
             roles,
             weight,
             state: NodeState::Active,
+            changed: slot,
+            full: false,
             up: false,
             boot: None,
             stopped: false,
@@ -208,6 +227,11 @@ impl Node {
             banned: BTreeSet::new(),
             record: Record::default(),
         }
+    }
+
+    /// Whether nothing is on record of what a boot said or was accused of.
+    fn has_said_nothing(&self) -> bool {
+        !self.stopped && !self.full && self.reports.is_empty()
     }
 
     pub fn boot_slot(&self) -> Option<Slot> {
@@ -232,14 +256,16 @@ impl Node {
         matches!(self.state, NodeState::Active | NodeState::Draining)
     }
 
-    /// Whether the node may be given a role at all: it is active, counted
-    /// as up and holds between 1 and 64 placement tickets.
+    /// Whether the node may be given a seat for `role` in a new epoch, as
+    /// [`NodeView::takes_seat`] says it. That goes for a shard that it held
+    /// until now as well.
+    ///
+    /// [`NodeView::takes_seat`]: autobus_core::registry::NodeView::takes_seat
     pub fn is_eligible(&self, role: Roles) -> bool {
-        self.state == NodeState::Active
+        keeps_seat(self.state, self.roles, self.weight, role)
             && self.up
             && self.boot.is_some()
-            && self.roles.contains(role)
-            && (1..=MAX_WEIGHT).contains(&self.weight)
+            && !self.full
     }
 }
 
@@ -639,6 +665,13 @@ impl State {
         node.is_some_and(|node| node.banned.contains(&incarnation))
     }
 
+    /// Whether nothing that `incarnation` says counts any more, because it
+    /// is banned or its node is blocked or removed.
+    pub fn is_shut_out(&self, incarnation: Incarnation) -> bool {
+        let node = self.nodes.get(&incarnation.node);
+        node.is_some_and(|node| !node.is_member()) || self.is_banned(incarnation)
+    }
+
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
     }
@@ -678,12 +711,27 @@ impl State {
             let distinct: BTreeSet<_> = voters.iter().copied().collect();
             !voters.is_empty() && distinct.len() == voters.len() && distinct.is_subset(&known)
         };
-        ensure(are_nodes(&self.cluster.voters), "voters")?;
+        // A command that shuts a voter out leaves a majority of the others.
+        let can_decide = |voters: &[ReplicaId]| {
+            let voters = self.nodes.values().filter(|n| voters.contains(&n.replica));
+            let mut states = voters.clone().map(|node| node.state);
+            let members = voters.clone().filter(|node| node.is_member()).count();
+            states.all(|state| state != NodeState::Removed) && 2 * members > voters.count()
+        };
+        let are_voters = |voters: &[ReplicaId]| are_nodes(voters) && can_decide(voters);
+        ensure(are_voters(&self.cluster.voters), "voters")?;
         ensure(
             self.cluster.change.as_ref().is_none_or(|change| {
-                are_nodes(&change.voters) && change.is_valid(&self.cluster.voters, applied)
+                are_voters(&change.voters)
+                    && change.requested >= self.cluster.elected
+                    && change.is_valid(&self.cluster.voters, applied)
             }),
             "change of the voters",
+        )?;
+        ensure(
+            cluster.configured.max(cluster.elected) <= applied
+                && self.nodes.values().all(|n| n.changed <= applied),
+            "a change from a later slot",
         )?;
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
@@ -698,8 +746,8 @@ impl State {
         ensure(
             self.nodes
                 .values()
-                .all(|node| node.boot.is_some() || !node.stopped && node.reports.is_empty()),
-            "a node that never ran and ended",
+                .all(|node| node.boot.is_some() || node.has_said_nothing()),
+            "a word of a node that never ran, or about it",
         )?;
         ensure(
             self.nodes.iter().all(|(id, node)| {
@@ -716,8 +764,13 @@ impl State {
         ensure(
             self.nodes.iter().all(|(id, node)| {
                 node.reports.iter().all(|(reporter, report)| {
-                    let boot = self.nodes.get(reporter).and_then(Node::boot_slot);
-                    reporter != id && boot >= Some(report.boot)
+                    let reporter = (reporter != id).then(|| self.nodes.get_key_value(reporter));
+                    reporter.flatten().is_some_and(|(id, node)| {
+                        let counts = self.is_voter(*id) && node.is_member();
+                        node.state != NodeState::Removed
+                            && node.boot_slot() >= Some(report.boot)
+                            && (counts || !report.stands())
+                    })
                 })
             }),
             "a report that nobody can have made",
@@ -725,6 +778,14 @@ impl State {
         ensure(
             self.nodes.values().all(|node| node.up == self.is_up(node)),
             "a node is up or down for no reason",
+        )?;
+        let mut removed = self
+            .nodes
+            .values()
+            .filter(|n| n.state == NodeState::Removed);
+        ensure(
+            removed.all(Node::is_forgotten),
+            "a removed node that can come back",
         )?;
         let keys = self.nodes.values().map(|node| node.key);
         ensure(
@@ -818,6 +879,19 @@ impl State {
                     epoch.phase != Phase::Open
                         || !epoch.incarnations().any(|named| self.is_banned(named)),
                     "an open epoch of a banned boot",
+                )?;
+                let mut states = epoch
+                    .incarnations()
+                    .filter_map(|named| Some(self.nodes.get(&named.node)?.state));
+                ensure(
+                    states.all(|state| match epoch.phase {
+                        Phase::Open => {
+                            matches!(state, NodeState::Active | NodeState::Draining)
+                        }
+                        Phase::Recovered => true,
+                        _ => state != NodeState::Removed,
+                    }),
+                    "an epoch that waits for a node that is shut out",
                 )?;
                 ensure(
                     epoch.abandoned.as_ref().is_none_or(|abandoned| {

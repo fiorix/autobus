@@ -7,7 +7,7 @@ use autobus_core::id::{NodeId, ReplicaId, Slot};
 use autobus_core::peer::{LinkClass, Origin, PeerId};
 use autobus_core::registry::{
     Changed, Command, HaltReason, NodeView, Proposal, ProposalId, RegistryEvent, RegistryView,
-    SubmitError, VoterChange,
+    SubmitError,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
@@ -20,9 +20,17 @@ use crate::machine::{Registry, SnapshotError, decode_proposal};
 use crate::record::{Fate, Settled};
 use crate::relay::{Known, Name, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
+use crate::view::is_shut_out;
 
 /// How long a change of the voters that could not be proposed waits.
 const DRIVE_AGAIN: Duration = Duration::from_secs(1);
+
+/// What a voter can put to consensus about who votes.
+struct Drive {
+    /// The slot that recorded the change.
+    of: Slot,
+    voters: Vec<ReplicaId>,
+}
 
 impl<F: Files> Engine<F> {
     /// Answers what other nodes sent. Every slot handed out so far has to be
@@ -32,8 +40,8 @@ impl<F: Files> Engine<F> {
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         for (origin, message) in std::mem::take(&mut self.letters) {
-            // It can have been banned after it sent this, or in this turn.
-            if !belongs(&origin, &message) || self.registry.is_banned(origin.peer) {
+            // It can have been shut out after it sent this, or in this turn.
+            if !belongs(&origin, &message) || self.registry.is_shut_out(origin.peer) {
                 continue;
             }
             match message {
@@ -210,13 +218,21 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    /// The recorded change of the voters, if this voter could put it to
-    /// consensus now. It waits until every new one is up, was heard here and
-    /// has caught up: without them it could not be undone.
-    fn ready_change(&self) -> Option<VoterChange> {
+    /// What this voter could put to consensus now for the recorded change of
+    /// the voters. If that was called off, it is a change to the voters that
+    /// there are, after which consensus ignores all that were proposed
+    /// before.
+    ///
+    /// A change waits until every new voter is up, was heard here and has
+    /// caught up: without them it could not be undone. If one leaves, that
+    /// goes for more than half of the others, and what was decided before
+    /// the present voters has to be safe without it.
+    fn ready_change(&self) -> Option<Drive> {
         let view = self.registry.view()?;
         let change = view.cluster.change.as_ref()?;
-        let is_open = change.effective.is_none() && self.impossible != Some(change.requested);
+        let present = &view.cluster.voters;
+        let is_possible = change.cancelled || self.impossible != Some(change.requested);
+        let is_open = change.effective.is_none() && is_possible;
         // Consensus takes a change for one of the voters that it knows by
         // then, so one that only an old state shows as open could undo what
         // came after it.
@@ -225,16 +241,30 @@ impl<F: Files> Engine<F> {
         }
         let liveness = &self.contact.liveness;
         let next = self.registry.next_slot();
-        let is_ready = |voter: &ReplicaId| {
-            view.cluster.voters.contains(voter)
+        let has_caught_up = |voter: &&ReplicaId| {
+            member(**voter) == self.replica.id()
                 || view.nodes.iter().any(|(id, node)| {
-                    node.replica == *voter
+                    node.replica == **voter
                         && node.up
                         && liveness.has_caught_up(self.now, *id, change.requested, next)
                 })
         };
-        let ready = change.voters.iter().all(is_ready);
-        ready.then(|| change.clone())
+        let voters = if change.cancelled {
+            present
+        } else {
+            &change.voters
+        };
+        let mut new = voters.iter().filter(|voter| !present.contains(voter));
+        let may_leave = || {
+            let ready = voters.iter().filter(has_caught_up).count();
+            self.voters_hold_all() && 2 * ready > voters.len()
+        };
+        let is_ready = new.all(|voter| has_caught_up(&voter))
+            && (present.iter().all(|voter| voters.contains(voter)) || may_leave());
+        is_ready.then(|| Drive {
+            of: change.requested,
+            voters: voters.clone(),
+        })
     }
 
     /// When this voter puts the change to consensus that waits, if it could.
@@ -243,7 +273,7 @@ impl<F: Files> Engine<F> {
     /// do, consensus ignores the second.
     pub(super) fn drives_from(&self) -> Option<MonoTime> {
         let change = self.ready_change()?;
-        let since = self.ready.filter(|(of, _)| *of == change.requested);
+        let since = self.ready.filter(|(of, _)| *of == change.of);
         let since = since.map_or(self.now, |(_, since)| since);
         let rank = u32::try_from(self.voters_before()?.len()).unwrap_or(u32::MAX);
         let turn = since + self.patience().saturating_mul(rank);
@@ -257,8 +287,8 @@ impl<F: Files> Engine<F> {
         let Some(change) = self.ready_change() else {
             return;
         };
-        if self.ready.is_none_or(|(of, _)| of != change.requested) {
-            self.ready = Some((change.requested, self.now));
+        if self.ready.is_none_or(|(of, _)| of != change.of) {
+            self.ready = Some((change.of, self.now));
         }
         if self.drives_from().is_none_or(|at| at > self.now) {
             return;
@@ -268,7 +298,7 @@ impl<F: Files> Engine<F> {
         match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
             Ok(id) => self.driving = Some(id),
             // Apply records nothing of the kind.
-            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.requested),
+            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.of),
             Err(_) => self.drive_from = self.now + DRIVE_AGAIN,
         }
     }
@@ -453,7 +483,8 @@ impl<F: Files> Engine<F> {
 
     /// The voters that lead rather than this one. One that is not up comes
     /// after all that are: most voters cannot reach it, so whatever it led
-    /// would wait. `None` if this node is no voter.
+    /// would wait, and one that is shut out counts as down for good. `None`
+    /// if this node is no voter, or shut out itself.
     fn voters_before(&self) -> Option<Vec<quepaxa::MemberView>> {
         if !self.replica.is_member() {
             return None;
@@ -463,6 +494,10 @@ impl<F: Files> Engine<F> {
             let mut nodes = view.nodes.values();
             !nodes.any(|node| node.up && member(node.replica) == id)
         };
+        let own = |node: &&NodeView| member(node.replica) == self.replica.id();
+        if view.nodes.values().find(own).is_some_and(is_shut_out) {
+            return None;
+        }
         let members = self.replica.members();
         let own = members.iter().position(|m| m.id == self.replica.id());
         let own = (is_down(self.replica.id()), own);

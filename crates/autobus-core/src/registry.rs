@@ -210,6 +210,14 @@ pub enum NodeState {
     Removed,
 }
 
+impl NodeState {
+    /// Whether the node takes part in the cluster. A draining node still
+    /// serves and answers for what it holds.
+    pub fn is_member(self) -> bool {
+        matches!(self, Self::Active | Self::Draining)
+    }
+}
+
 codec_enum!(NodeState {
     0 => Active,
     1 => Draining,
@@ -1679,6 +1687,14 @@ impl RegistryView {
             .get(&boot.node)
             .is_some_and(|node| node.banned.contains(&boot))
     }
+
+    /// Whether nothing that `boot` says now is taken: it is banned, or its
+    /// node is blocked or removed. A blocked node can be let in again, and
+    /// the same boot is heard again then.
+    pub fn is_shut_out(&self, boot: Incarnation) -> bool {
+        let node = self.nodes.get(&boot.node);
+        self.is_banned(boot) || node.is_some_and(|node| !node.state.is_member())
+    }
 }
 
 /// Cluster-wide registry state.
@@ -2243,6 +2259,8 @@ pub enum HaltReason {
     },
     /// The local registry log failed.
     Storage,
+    /// An operator removed the node of this process from the cluster.
+    Removed,
     /// A disk was asked and answered nothing for too long. It has not
     /// failed: calls on it do not return.
     DiskStuck {

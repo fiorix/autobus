@@ -784,25 +784,13 @@ fn proposed(rig: &Rig) -> Vec<&'static str> {
         .iter()
         .map(|(command, _)| match command {
             Command::Bootstrap(_) => "Bootstrap",
-            Command::Tick { .. } => "Tick",
             Command::Boot { .. } => "Boot",
             Command::Down { .. } => "Down",
-            Command::Reseat { .. } => "Reseat",
-            Command::Fenced { .. } => "Fenced",
             Command::SealClean { .. } => "SealClean",
             Command::Decided { .. } => "Decided",
-            Command::AdvanceProven { .. } => "AdvanceProven",
             Command::StopSequencer { .. } => "StopSequencer",
             Command::Recovered { .. } => "Recovered",
-            Command::Released { .. } => "Released",
-            Command::ForceEnd { .. } => "ForceEnd",
-            Command::TokenCreate { .. } => "TokenCreate",
-            Command::Admit { .. } => "Admit",
-            Command::Suspect { .. } => "Suspect",
-            Command::Unsuspect { .. } => "Unsuspect",
-            Command::Promote { .. } => "Promote",
-            Command::AbandonEpoch { .. } => "AbandonEpoch",
-            Command::Repaired { .. } => "Repaired",
+            _ => "other",
         })
         .collect()
 }

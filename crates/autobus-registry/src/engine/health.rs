@@ -1,11 +1,12 @@
 //! What this node and others tell each other of themselves, and what a voter
 //! makes of the silence of a node.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use autobus_core::codec::Encode;
-use autobus_core::id::{Incarnation, NodeId};
+use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::peer::{LinkClass, Origin};
 use autobus_core::registry::{
     Command, HaltReason, Proposal, ProposalId, RegistryEvent, RegistryView,
@@ -17,6 +18,7 @@ use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
 use crate::state::SCHEMA_VERSION;
+use crate::voters::most_hold_all;
 
 /// How many nodes are reported in one proposal. That is far below what a slot
 /// takes.
@@ -32,6 +34,9 @@ pub(super) struct Contact {
     /// Numbers the proposals of this process, its client's and its own.
     pub next_proposal: Arc<AtomicU64>,
     owed: Vec<Owed>,
+    /// The latest slot that each other node said to have applied. What it
+    /// said once holds for good, because it was durable there.
+    applied: BTreeMap<NodeId, Slot>,
     /// The round to send with this turn.
     round: Option<u64>,
     digests: Digests,
@@ -74,6 +79,9 @@ impl<F: Files> Engine<F> {
         if speaker != Some(health.from) {
             return;
         }
+        let applied = &mut self.contact.applied;
+        let applied = applied.entry(origin.peer.node).or_default();
+        *applied = health.applied.max(*applied);
         let Contact { liveness, owed, .. } = &mut self.contact;
         let answer = |kind| Owed {
             origin,
@@ -127,6 +135,22 @@ impl<F: Files> Engine<F> {
                 schema: SCHEMA_VERSION,
                 sha256: digest.sha256,
             })
+        })
+    }
+
+    /// Whether more than half of the voters hold every slot before the one
+    /// that they began with, as far as this node was told.
+    pub(super) fn voters_hold_all(&self) -> bool {
+        let Some(view) = self.registry.view() else {
+            return false;
+        };
+        let own = self.node();
+        most_hold_all(&view, |id| {
+            if own == Some(id) {
+                Some(view.applied)
+            } else {
+                self.contact.applied.get(&id).copied()
+            }
         })
     }
 

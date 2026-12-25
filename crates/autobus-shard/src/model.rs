@@ -696,6 +696,8 @@ pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<Regist
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
+            changed: Slot(0),
+            full: false,
         },
     );
     edited.nodes = Arc::new(nodes);
@@ -750,6 +752,8 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
             settings: Settings::default(),
             voters: vec![ReplicaId(1)],
             change: None,
+            configured: Slot(0),
+            elected: Slot(0),
         }),
         nodes: Arc::new(BTreeMap::new()),
         keys: Arc::new(BTreeMap::new()),

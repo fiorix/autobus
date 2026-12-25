@@ -66,7 +66,7 @@ fn bootstrap_creates_the_cluster_once() {
 #[test]
 fn bootstrap_refuses_values_outside_their_bounds() {
     type Edit = fn(&mut Bootstrap);
-    let edits: [Edit; 20] = [
+    let edits: [Edit; 21] = [
         |b| b.cluster_version = 0,
         |b| b.cluster_version = 2,
         |b| b.shard_count = 0,
@@ -81,6 +81,8 @@ fn bootstrap_refuses_values_outside_their_bounds() {
         |b| b.settings.replication = 2,
         |b| b.settings.tick_interval_ms = 0,
         |b| b.settings.max_tick_delta_ms = 0,
+        // One day is the longest that anybody waits for anything.
+        |b| b.settings.reseat_cooldown_ms = 86_400_001,
         |b| b.settings.store_timeout_ms = b.settings.node_timeout_ms,
         |b| b.settings.liveness_interval_ms = b.settings.node_timeout_ms / 3 + 1,
         |b| b.settings.dedup_window_ms = 3,
@@ -306,11 +308,7 @@ fn only_a_current_incarnation_may_propose() {
 #[test]
 fn a_blocked_node_can_neither_boot_nor_propose() {
     let mut rig = Rig::new(3, 1, 4);
-    rig.registry.edit(|state| {
-        let node = state.nodes.get_mut(&NodeId(4)).expect("node");
-        node.state = autobus_core::registry::NodeState::Blocked;
-    });
-    rig.restored = rig.registry.clone();
+    rig.set_state(4, NodeState::Blocked);
     let boot = rig.boot_command(4);
     assert_eq!(rig.apply(None, boot), Err(Rejected::NotPermitted));
     let tick = Command::Tick {
@@ -974,10 +972,12 @@ fn one_slot_advances_time_once() {
 
 #[test]
 fn deadlines_beyond_the_end_of_the_clock_do_not_expire() {
-    let mut request = bootstrap(1, 1);
-    request.settings.max_tick_delta_ms = u64::MAX;
-    let mut rig = Rig::cold(request, Vec::new());
-    rig.boot(1);
+    // No tick is long enough to get there.
+    let pass = |rig: &mut Rig, time_ms| {
+        rig.registry.edit(|state| state.clock.time_ms = time_ms);
+        rig.restored = rig.registry.clone();
+    };
+    let mut rig = Rig::new(1, 1, 1);
     let key = rig.current();
     rig.reseat(&[1], 0).expect("reseat");
     let command = rig.decided(key, &[(1, tail(false, 0, 0))]);
@@ -986,7 +986,8 @@ fn deadlines_beyond_the_end_of_the_clock_do_not_expire() {
     rig.run(command).expect("stopped");
     let command = rig.recovered(key, &[]);
     rig.run(command).expect("recovered");
-    rig.tick(u64::MAX).expect("the last tick");
+    pass(&mut rig, u64::MAX - 10);
+    rig.tick(10).expect("the last tick");
     let hold = rig.shard().id_hold.expect("the wait has only begun");
     assert_eq!(hold.base_ms, Some(u64::MAX));
     // Two reseats at the end of time fill the cooldown for good.
@@ -997,11 +998,10 @@ fn deadlines_beyond_the_end_of_the_clock_do_not_expire() {
 
     for cooldown_ms in [0, 30_000] {
         let mut request = bootstrap(1, 1);
-        request.settings.max_tick_delta_ms = u64::MAX;
         request.settings.reseat_cooldown_ms = cooldown_ms;
         let mut rig = Rig::cold(request, Vec::new());
         rig.boot(1);
-        rig.tick(u64::MAX - 10).expect("tick");
+        pass(&mut rig, u64::MAX - 10);
         rig.reseat(&[], 0).expect("reseat");
         rig.tick(10).expect("the last tick");
         // Ten milliseconds end a cooldown of none and no other.

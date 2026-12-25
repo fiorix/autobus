@@ -27,8 +27,8 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, Command, CommitReport, HaltReason, Outcome, Phase, RegistryClient, RegistryEvent,
-    RegistryView, Release, RequestId, ShardView, SubmitError,
+    Applied, Command, CommitReport, HaltReason, NodeState, Outcome, Phase, RegistryClient,
+    RegistryEvent, RegistryView, Release, RequestId, ShardView, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadOp, ReadPage, Select, Started, StoreError, StoreEvent,
@@ -93,6 +93,10 @@ const ID_PAGE_BYTES: u64 = 1 << 20;
 /// How long a scan waits before it asks a busy store again.
 const ID_SCAN_RETRY: Duration = Duration::from_millis(50);
 
+/// How long it waits once no holder could answer. After a failure that is
+/// so for many shards at once, and each asks all of its holders again.
+const ID_HOLDERS_RETRY: Duration = Duration::from_millis(250);
+
 /// The most offsets one read of a scan covers, so that a stretch without
 /// a single message ID still comes back in bounded pieces.
 const ID_SCAN_SPAN: u64 = 65_536;
@@ -109,11 +113,12 @@ fn charged_ms(waited: Duration) -> u64 {
     u64::try_from(waited.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
-// The message IDs of earlier epochs, being read from this node's own
-// store for a sequencer that started without them. With them it knows
-// every ID still inside its window and takes publishes with IDs at once.
-// Without them it waits out a whole window, which is always safe, so
-// whatever goes wrong with a scan simply ends it.
+// The message IDs of earlier epochs, being read for a sequencer that started
+// without them: from this node's own store, or from another holder where a
+// shard moved to a node that has no copy of it. With them it knows every ID
+// still inside its window and takes publishes with IDs at once. Without them
+// it waits out a whole window, which is always safe, so a scan that nobody
+// can serve simply ends.
 struct IdScan {
     // The history the scan was planned from: each earlier epoch with the
     // slot that recovered it and the version of its decision. A scan of a
@@ -122,7 +127,12 @@ struct IdScan {
     // What is left to read, in history order: the epoch, its window, and
     // the offsets after one and through another.
     todo: VecDeque<(EpochKey, u64, Offset, Offset)>,
-    reading: Option<(Ticket, ReadOp, u64)>,
+    reading: Option<(Fetching, ReadOp, u64)>,
+    // The holders that cannot serve the stretch that comes next.
+    failed: BTreeSet<NodeId>,
+    // Those that did not answer or could not serve anything then. They are
+    // asked again once nobody else is left.
+    silent: BTreeSet<NodeId>,
     // The latest place of each ID found, with its epoch and that epoch's
     // window. An ID that history holds twice counts once.
     found: BTreeMap<(QueueName, IdKey), (IdHit, EpochKey, u64)>,
@@ -182,6 +192,10 @@ const MAX_FORWARDS: usize = 4_096;
 /// How long the node waits before it asks the registry again for a slot a
 /// peer named and a first attempt did not reach.
 const CATCH_UP_PACE: Duration = Duration::from_millis(100);
+
+/// How long the node waits for the registry to show whether its disk is full
+/// before it says so again. The reports of commits wake it as often as that.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
 
 // A publish handed to the node that sequences its shard.
 struct Forwarding {
@@ -293,6 +307,8 @@ struct Process {
     coordinator: Coordinator,
     holdings: Holdings,
     reports: Reports,
+    // Before when the registry is not told again whether the disk is full.
+    full_told: Option<MonoTime>,
 }
 
 // Messages and proposals waiting to be carried out.
@@ -345,10 +361,12 @@ struct Pull {
 }
 
 // What waits for a state with everything in it that was decided before.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum Question {
     // Somebody who asked for that state.
     View(AskId),
+    // Somebody who asked what a command would do to it.
+    Rehearsal(AskId, Box<Command>),
     // A read from a cursor that this node knows nothing of.
     Cursor(ReadId),
 }
@@ -431,11 +449,11 @@ pub struct Core<S, R, C> {
     catch_up_to: Slot,
     catching_up: Option<RequestId>,
     catch_up_at: Option<MonoTime>,
-    // Until when this node is known to have been in contact with a
-    // majority of the registry's voters: the start of the last barrier
-    // that was proved, plus the node timeout. Past it the node admits no
-    // client: it may be cut off, and what it would tell them old.
-    fresh_until: Option<MonoTime>,
+    // When this node is known to have been in contact with a majority of the
+    // registry's voters: the start of the last barrier that was proved. A
+    // node timeout later the node admits no client any more: it may be cut
+    // off, and what it would tell them old.
+    fresh_from: Option<MonoTime>,
     // The barrier that is out for the next proof, and when the one after
     // is asked for.
     freshness: Option<RequestId>,
@@ -448,6 +466,8 @@ pub struct Core<S, R, C> {
     fresh_next: Vec<Question>,
     // Commands proposed for a caller, by their submission.
     proposed: BTreeMap<RequestId, AskId>,
+    // Commands that are tried for a caller, and never proposed.
+    rehearsed: BTreeMap<RequestId, AskId>,
     answers: Vec<(AskId, Answer)>,
     // What the registry wants to know of other nodes' addresses.
     probes: Vec<Probe>,
@@ -482,6 +502,9 @@ pub struct Core<S, R, C> {
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
+    // Whether the voters in force hold everything from before them, as far
+    // as this node was told.
+    voters_hold_all: bool,
     full: bool,
     // Whether this start is the first the store has seen.
     first_boot: bool,
@@ -634,12 +657,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             catch_up_to: Slot(0),
             catching_up: None,
             catch_up_at: None,
-            fresh_until: None,
+            fresh_from: None,
             freshness: None,
             freshness_at: now,
             fresh: None,
             fresh_next: Vec::new(),
             proposed: BTreeMap::new(),
+            rehearsed: BTreeMap::new(),
             answers: Vec::new(),
             probes: Vec::new(),
             alerts: Vec::new(),
@@ -659,6 +683,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             failing: None,
             disks: Default::default(),
             leads: true,
+            voters_hold_all: false,
             full,
             first_boot,
             saved_commits,
@@ -778,22 +803,35 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// this with the clock at each admission, so that a loop that stands
     /// still does not keep the door open.
     pub fn ready_until(&self) -> Option<MonoTime> {
-        (self.status == Status::Running && !self.full)
-            .then_some(self.fresh_until)
+        // Nobody takes a word from a node that is blocked, so it can serve
+        // nobody. It hears of it at times before its contact has run out.
+        let is_member = self.own_state().is_some_and(NodeState::is_member);
+        (self.status == Status::Running && !self.full && is_member)
+            .then(|| self.fresh_until())
             .flatten()
+    }
+
+    fn own_state(&self) -> Option<NodeState> {
+        let own = self.view.nodes.get(&self.config.node)?;
+        Some(own.state)
     }
 
     // Notes a proof of contact that was asked for at `started`.
     fn in_contact_since(&mut self, started: MonoTime) {
+        self.fresh_from = self.fresh_from.max(Some(started));
+    }
+
+    // When the last proof of contact runs out, by the timeout in force: a
+    // shorter one counts for the proofs from before it as well.
+    fn fresh_until(&self) -> Option<MonoTime> {
         let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
-        let until = started + timeout;
-        self.fresh_until = Some(self.fresh_until.map_or(until, |known| known.max(until)));
+        self.fresh_from.map(|from| from + timeout)
     }
 
     // Whether the last proof of contact with a majority of the voters
     // still holds at `now`.
     fn in_contact(&self, now: MonoTime) -> bool {
-        self.fresh_until.is_some_and(|until| now < until)
+        self.fresh_until().is_some_and(|until| now < until)
     }
 
     /// The latest applied registry state.
@@ -900,7 +938,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             .map(|asking| Some(asking.again.min(asking.until)));
         let grace = self.down.as_ref().and_then(|down| down.until);
         let forwards = self.forwards.values().map(|forward| Some(forward.until));
-        let scans = self.id_scans.values().map(|scan| scan.retry_at);
+        let scans = self.id_scans.values().map(|scan| match scan.reading {
+            Some((Fetching::Peer { until, .. }, ..)) => Some(until),
+            _ => scan.retry_at,
+        });
         let disks = self.disks.iter().map(Watch::next_look);
         machines
             .chain(disks)
@@ -922,7 +963,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // as long as the node is cut off.
                 (self.status == Status::Running && self.freshness.is_none())
                     .then_some(self.freshness_at),
-                self.fresh_until
+                self.fresh_until()
                     .filter(|until| self.status == Status::Running && self.now < *until),
             ])
             .flatten()
@@ -961,10 +1002,6 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.ack(token, Err(PublishError::ShardUnavailable));
             return;
         }
-        if self.full {
-            self.ack(token, Err(PublishError::CapacityExhausted));
-            return;
-        }
         let shard = shard_of(&publish.queue, self.view.cluster.shard_count);
         let current = self.view.shard(shard).and_then(|shard| shard.current());
         let (now, wall_ms) = (self.now, self.wall_ms);
@@ -977,6 +1014,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         if let Some(sequencer) = local {
             let mut out = Vec::new();
             let key = sequencer.key();
+            if self.full && sequencer.stores_here() && sequencer.is_active() {
+                // Others may have room. The registry has to know first that
+                // this node has none, or it could put the shard here again.
+                let known = self.view.nodes.get(&me).is_some_and(|node| node.full);
+                let why = if known && self.view.has_place() {
+                    sequencer.out_of_room(now, &mut out);
+                    PublishError::ShardUnavailable
+                } else {
+                    PublishError::CapacityExhausted
+                };
+                self.route_sequencer(key, out);
+                self.ack(token, Err(why));
+                return;
+            }
             sequencer.publish(now, wall_ms, token, publish, &mut out);
             self.stamped_ms = self.stamped_ms.max(sequencer.newest_ms());
             self.route_sequencer(key, out);
@@ -1069,11 +1120,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        // A boot that was banned with an epoch it held may still run.
-        // Nothing it says is evidence of anything and it is owed no
-        // answer. The transport closes its links when it learns of the
-        // ban, and what was on its way before that arrives here.
-        if self.view.is_banned(sender) {
+        // A boot that was banned with an epoch it held may still run, and
+        // so may a node that was blocked or removed. Nothing it says is
+        // evidence of anything and it is owed no answer. The transport
+        // closes its links when it learns of that, and what was on its way
+        // before arrives here.
+        if self.view.is_shut_out(sender) {
             return;
         }
         match message {
@@ -1272,10 +1324,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             if let Some(pull) = self.pulls.get_mut(&fetch.call.id) {
                 pull.link = Some(origin.link);
             }
-            for read in self.reads.values_mut() {
-                if let Some((Fetching::Peer { id, link, .. }, _)) = &mut read.waiting
-                    && *id == fetch.call.id
-                {
+            for (id, link, _) in self.calls() {
+                if id == fetch.call.id {
                     *link = Some(origin.link);
                 }
             }
@@ -1328,14 +1378,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.coordinator.on_link_down(self.now, origin.link);
         }
         // A page asked for over it does not come any more either.
-        let cut: Vec<u64> = self
-            .reads
-            .values()
-            .filter_map(|read| match read.waiting {
-                Some((Fetching::Peer { id, link, .. }, _)) if link == Some(origin.link) => Some(id),
-                _ => None,
-            })
-            .collect();
+        let on_it = self
+            .calls()
+            .filter(|(_, link, _)| **link == Some(origin.link));
+        let cut: Vec<u64> = on_it.map(|(id, ..)| id).collect();
         for id in cut {
             self.on_fetched(id, Err(RangeError::Unfinished));
         }
@@ -1348,6 +1394,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         for id in cut {
             self.pull_lost(id);
         }
+    }
+
+    // The calls to other nodes that a read or a scan waits for: the number,
+    // the connection it left on, and until when an answer counts.
+    fn calls(&mut self) -> impl Iterator<Item = (u64, &mut Option<u64>, MonoTime)> {
+        let reads = self.reads.values_mut();
+        let reads = reads.filter_map(|read| read.waiting.as_mut().map(|(from, _)| from));
+        let scans = self.id_scans.values_mut();
+        let scans = scans.filter_map(|scan| scan.reading.as_mut().map(|(from, ..)| from));
+        reads.chain(scans).filter_map(|from| match from {
+            Fetching::Store(_) => None,
+            Fetching::Peer {
+                id, link, until, ..
+            } => Some((*id, link, *until)),
+        })
     }
 
     // A page that the replica asked for does not come. It hears so as if
@@ -1501,13 +1562,37 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// Proposes one command an admin issued as `caller` and reports what
     /// the registry made of it. A command that names no author, or
     /// another one, is not proposed.
+    ///
+    /// Nor is a removal while a voter from before the ones in force can
+    /// still be needed: the node may be such a voter, and it would be gone
+    /// for good. The registry cannot tell when it applies the command, and
+    /// every node is told.
     pub fn admin(&mut self, ask: AskId, caller: ClientKey, command: Command) {
-        if command.admin_key() == Some(caller) {
-            self.propose(ask, command);
+        let refused = if command.admin_key() != Some(caller) {
+            AdminError::NotAdmin
+        } else if matches!(command, Command::Remove { .. }) && !self.voters_hold_all {
+            AdminError::NotReady
         } else {
-            let refused = Answer::Outcome(Err(AdminError::NotAdmin));
-            self.answers.push((ask, refused));
-        }
+            return self.propose(ask, command);
+        };
+        self.answers.push((ask, Answer::Outcome(Err(refused))));
+    }
+
+    /// Reports what the registry would make of one command of `caller`,
+    /// checked like [`admin`](Self::admin), and proposes nothing.
+    pub fn rehearse(&mut self, ask: AskId, caller: ClientKey, command: Command) {
+        self.tick();
+        let refused = if command.admin_key() != Some(caller) {
+            AdminError::NotAdmin
+        } else if self.is_over() || self.asks() >= MAX_ASKS {
+            AdminError::NotReady
+        } else {
+            let question = Question::Rehearsal(ask, Box::new(command));
+            self.fresh_next.push(question);
+            self.prove_fresh();
+            return;
+        };
+        self.answers.push((ask, Answer::Outcome(Err(refused))));
     }
 
     /// Proposes one command of this node's own and reports what the
@@ -1535,10 +1620,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 .flat_map(|(_, asks)| asks)
                 .chain(std::mem::take(&mut self.fresh_next));
             for ask in waiting {
-                // A read that waited here has ended with the others.
-                if let Question::View(ask) = ask {
-                    self.answers.push((ask, Answer::View(Err(NotReady))));
+                match ask {
+                    Question::View(ask) => {
+                        self.answers.push((ask, Answer::View(Err(NotReady))));
+                    }
+                    Question::Rehearsal(ask, _) => self.not_rehearsed(ask),
+                    // The read has ended with the others.
+                    Question::Cursor(_) => {}
                 }
+            }
+            for (_, ask) in std::mem::take(&mut self.rehearsed) {
+                self.not_rehearsed(ask);
             }
             for (_, ask) in std::mem::take(&mut self.proposed) {
                 let unknown = Answer::Outcome(Err(AdminError::UnknownOutcome));
@@ -1598,7 +1690,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
     fn asks(&self) -> usize {
         let covered = self.fresh.as_ref().map_or(0, |(_, asks)| asks.len());
-        covered + self.fresh_next.len() + self.proposed.len()
+        covered + self.fresh_next.len() + self.proposed.len() + self.rehearsed.len()
     }
 
     // Asks for the next barrier, if questions wait and none is in flight.
@@ -1620,6 +1712,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let view = proved.then(|| Arc::clone(&self.view)).ok_or(NotReady);
                     self.answers.push((ask, Answer::View(view)));
                 }
+                Question::Rehearsal(ask, command) if proved => {
+                    let request = self.registry.rehearse(*command);
+                    self.rehearsed.insert(request, ask);
+                }
+                Question::Rehearsal(ask, _) => self.not_rehearsed(ask),
                 Question::Cursor(id) => {
                     if let Some(opening) = self.doubted.remove(&id) {
                         match proved {
@@ -2025,6 +2122,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::Applied { view, .. } => {
                 self.ticks.observe(self.now, &view);
                 self.view = view;
+                // It cannot come back under this identity.
+                if self.own_state() == Some(NodeState::Removed) {
+                    self.halt(HaltReason::Removed);
+                    return;
+                }
                 // A boot of this node that this process did not make has
                 // taken its place: another process owns the identity now.
                 let mine = self
@@ -2085,6 +2187,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         });
                     }
                     Some(Ok(Applied::Boot { incarnation })) => self.open(*incarnation),
+                    // The node was blocked before the boot was decided.
+                    _ if self.own_state() == Some(NodeState::Blocked) => {
+                        self.boot_retry_at = Some(self.now + BOOT_RETRY);
+                    }
                     // The registry holds a boot this process did not make,
                     // or refuses this binary: there is nothing to run as.
                     _ => self.halt(HaltReason::Superseded {
@@ -2221,6 +2327,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::Unknown { request, .. } if self.proposed.contains_key(&request) => {
                 self.answer_proposed(request, Err(AdminError::UnknownOutcome));
             }
+            RegistryEvent::Rehearsed {
+                request, outcome, ..
+            } => {
+                if let Some(ask) = self.rehearsed.remove(&request) {
+                    self.answers.push((ask, Answer::Outcome(Ok(outcome))));
+                }
+            }
+            RegistryEvent::Refused { request, .. } | RegistryEvent::Unknown { request, .. }
+                if self.rehearsed.contains_key(&request) =>
+            {
+                if let Some(ask) = self.rehearsed.remove(&request) {
+                    self.not_rehearsed(ask);
+                }
+            }
+            RegistryEvent::VotersHoldAll(hold_all) => self.voters_hold_all = hold_all,
             RegistryEvent::Completed { .. }
             | RegistryEvent::Barrier { .. }
             | RegistryEvent::Unknown { .. }
@@ -2232,6 +2353,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.fresh
             .as_ref()
             .is_some_and(|(barrier, _)| *barrier == request)
+    }
+
+    // Nothing was proposed, so nothing is unknown.
+    fn not_rehearsed(&mut self, ask: AskId) {
+        let outcome = Err(AdminError::NotReady);
+        self.answers.push((ask, Answer::Outcome(outcome)));
     }
 
     fn answer_proposed(&mut self, request: RequestId, outcome: Result<Outcome, AdminError>) {
@@ -2249,6 +2376,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         };
+        if self.own_state() == Some(NodeState::Blocked) {
+            // Nobody takes a word from this node. It waits until an operator
+            // lets it in again.
+            self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            return;
+        }
         let expected_prev = self
             .view
             .nodes
@@ -2310,6 +2443,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             boot,
             holdings: Holdings::new(boot, copied),
             reports: Reports::default(),
+            full_told: None,
             replica: Replica::new(boot, Arc::clone(&self.view)),
             sequencers: BTreeMap::new(),
             coordinator,
@@ -2347,7 +2481,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 } else if let Some(key) = self
                     .id_scans
                     .iter()
-                    .find(|(_, scan)| scan.reading.as_ref().is_some_and(|(t, ..)| *t == ticket))
+                    .find(|(_, scan)| {
+                        let from = scan.reading.as_ref().map(|(from, ..)| from);
+                        matches!(from, Some(Fetching::Store(own)) if *own == ticket)
+                    })
                     .map(|(key, _)| *key)
                 {
                     self.on_id_page(key, result);
@@ -2398,8 +2535,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             Work::Request(request) => self.request(request),
             Work::ToSequencer(reply) => {
                 // The answer waited here while the registry's events were
-                // taken, and its member may have been banned since it
-                // came in. The word of a banned boot commits nothing,
+                // taken, and its member may have been shut out since it
+                // came in. The word of such a boot commits nothing,
                 // whenever it was given: a publish is acknowledged on the
                 // answers of members that may still take part.
                 let from = match &reply {
@@ -2407,7 +2544,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Reply::Durable { member, .. } => Some(member.replica),
                     _ => None,
                 };
-                if from.is_some_and(|boot| self.view.is_banned(boot)) {
+                if from.is_some_and(|boot| self.view.is_shut_out(boot)) {
                     return;
                 }
                 #[cfg(test)]
@@ -2590,7 +2727,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             process.holdings.on_view(now, &view, &mut held);
         }
         // A sequencer that lacks the message IDs of earlier epochs gets
-        // them from this node's store, once every one of those epochs is
+        // them from where they are stored, once every one of those epochs is
         // recovered. A history that changed under a scan starts it anew.
         // A sequencer that has waited out its window in the meantime takes
         // no history any more, and its scan ends with that.
@@ -2618,6 +2755,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 plan,
                 todo,
                 reading: None,
+                failed: BTreeSet::new(),
+                silent: BTreeSet::new(),
                 found: BTreeMap::new(),
                 retry_at: None,
             });
@@ -2653,7 +2792,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
     }
 
-    // Reads on for one scan until the store keeps it waiting, the scan is
+    // Reads on for one scan until a store keeps it waiting, the scan is
     // through, or something ends it.
     fn scan_on(&mut self, key: EpochKey) {
         loop {
@@ -2708,7 +2847,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             };
             // One read covers a bounded stretch, whatever it holds.
             let reach = Offset::new(after.get().saturating_add(ID_SCAN_SPAN)).unwrap_or(through);
-            let op = ReadOp {
+            let mut op = ReadOp {
                 key: epoch,
                 after,
                 through: reach.min(through),
@@ -2718,9 +2857,50 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 max_bytes: ID_PAGE_BYTES,
                 deadline: now + STORE_READ_BUDGET,
             };
+            let me = self.config.node;
+            let view = Arc::clone(&self.view);
+            let shard = view.shard(epoch.shard);
+            let from = shard.and_then(|shard| {
+                let mut found = holders(&view, shard.epoch(epoch)?, &op, me, None).into_iter();
+                let holder = found.find(|holder| {
+                    let node = &holder.boot.node;
+                    !scan.failed.contains(node) && !scan.silent.contains(node)
+                });
+                Some((shard, holder?))
+            });
+            let Some((shard, holder)) = from else {
+                scan.todo.push_front((epoch, window_ms, after, through));
+                if scan.silent.is_empty() {
+                    // Nobody has it. The sequencer waits out its window.
+                    self.give_up_scan(key);
+                } else {
+                    scan.silent.clear();
+                    scan.retry_at = Some(now + ID_HOLDERS_RETRY);
+                }
+                return;
+            };
+            op.through = holder.through;
             if op.through < through {
                 scan.todo
                     .push_front((epoch, window_ms, op.through, through));
+            }
+            if holder.boot.node != me {
+                self.read_seq += 1;
+                let call = READ_CALLS | self.read_seq;
+                let from = Fetching::Peer {
+                    id: call,
+                    holder: holder.boot.node,
+                    link: None,
+                    until: now + FETCH_TIMEOUT,
+                };
+                let fetch = fetch_of(call, shard, &op, holder.boot);
+                scan.reading = Some((from, op, window_ms));
+                self.outbound.extend(fetch.map(|fetch| Outbound::To {
+                    to: holder.boot.node,
+                    class: LinkClass::Bulk,
+                    message: PeerMessage::Request(Request::Fetch(fetch)),
+                }));
+                return;
             }
             match self.store.submit(StoreOp::Read(op.clone()), now) {
                 Ok(Started::Ready(StoreReply::Page(page))) => {
@@ -2728,13 +2908,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     // store reads from disk gives everything else its
                     // turn by itself.
                     self.id_pages_left -= 1;
-                    if !self.take_ids(key, &op, window_ms, page) {
+                    if !self.take_ids(key, me, &op, window_ms, page) {
                         return;
                     }
                 }
                 Ok(Started::Pending(ticket)) => {
                     if let Some(scan) = self.id_scans.get_mut(&key) {
-                        scan.reading = Some((ticket, op, window_ms));
+                        scan.reading = Some((Fetching::Store(ticket), op, window_ms));
                     }
                     return;
                 }
@@ -2752,14 +2932,30 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         return;
                     }
                 }
-                // This store does not hold the stretch, or cannot read
-                // it. The sequencer waits out its window instead.
-                _ => {
-                    self.give_up_scan(key);
-                    return;
-                }
+                _ => self.scan_elsewhere(key, me, &op, window_ms, true),
             }
         }
+    }
+
+    // `holder` did not serve a stretch of a scan, which is still to be read.
+    // `for_good` is whether asking it again would end the same way.
+    fn scan_elsewhere(
+        &mut self,
+        key: EpochKey,
+        holder: NodeId,
+        op: &ReadOp,
+        window_ms: u64,
+        for_good: bool,
+    ) {
+        let Some(scan) = self.id_scans.get_mut(&key) else {
+            return;
+        };
+        scan.todo
+            .push_front((op.key, window_ms, op.after, op.through));
+        match for_good {
+            true => scan.failed.insert(holder),
+            false => scan.silent.insert(holder),
+        };
     }
 
     // Has a scan go on behind the floor that rose above its stretch. Of
@@ -2778,29 +2974,43 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         true
     }
 
-    // Takes one page of a scan. Returns whether the scan goes on.
-    fn take_ids(&mut self, key: EpochKey, op: &ReadOp, window_ms: u64, page: ReadPage) -> bool {
+    // Takes one page of a scan from `holder`. Returns whether the scan goes
+    // on.
+    fn take_ids(
+        &mut self,
+        key: EpochKey,
+        holder: NodeId,
+        op: &ReadOp,
+        window_ms: u64,
+        page: ReadPage,
+    ) -> bool {
         let limit = self.config.limits.max_ids;
         if !self.id_scans.contains_key(&key) {
             return false;
         }
-        // The page has to be what was asked: IDs, in order, inside the
-        // stretch, with a scan mark that moved and did not pass its end.
+        // The page has to be what was asked: IDs of the shard, in order,
+        // inside the stretch, with a scan mark that moved and did not pass
+        // its end.
         let mark = page.scanned_through;
-        let ReadItems::Ids(hits) = page.items else {
-            self.give_up_scan(key);
-            return false;
-        };
+        let shards = self.view.cluster.shard_count;
         let mut last = op.after;
-        let in_order = hits.iter().all(|hit| {
-            let ok = hit.offset > last && hit.offset <= mark;
-            last = hit.offset;
-            ok
+        let hits = match page.items {
+            ReadItems::Ids(hits) if mark > op.after && mark <= op.through => Some(hits),
+            _ => None,
+        };
+        let hits = hits.filter(|hits| {
+            hits.iter().all(|hit| {
+                let ok = hit.offset > last
+                    && hit.offset <= mark
+                    && shard_of(&hit.queue, shards) == op.key.shard;
+                last = hit.offset;
+                ok
+            })
         });
-        if !in_order || mark <= op.after || mark > op.through {
-            self.give_up_scan(key);
-            return false;
-        }
+        let Some(hits) = hits else {
+            self.scan_elsewhere(key, holder, op, window_ms, true);
+            return true;
+        };
         for hit in hits {
             let id = (hit.queue.clone(), hit.msg_id.to_vec());
             let Some(scan) = self.id_scans.get_mut(&key) else {
@@ -2814,10 +3024,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
             scan.found.insert(id, (hit, op.key, window_ms));
         }
-        if mark < op.through
-            && let Some(scan) = self.id_scans.get_mut(&key)
-        {
-            scan.todo.push_front((op.key, window_ms, mark, op.through));
+        if let Some(scan) = self.id_scans.get_mut(&key) {
+            scan.failed.clear();
+            if mark < op.through {
+                scan.todo.push_front((op.key, window_ms, mark, op.through));
+            }
         }
         true
     }
@@ -2832,7 +3043,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         };
         match result {
             Ok(StoreReply::Page(page)) => {
-                if self.take_ids(key, &op, window_ms, page) {
+                if self.take_ids(key, self.config.node, &op, window_ms, page) {
                     self.scan_on(key);
                 }
             }
@@ -2848,7 +3059,43 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.scan_on(key);
                 }
             }
-            _ => self.give_up_scan(key),
+            _ => {
+                self.scan_elsewhere(key, self.config.node, &op, window_ms, true);
+                self.scan_on(key);
+            }
+        }
+    }
+
+    // A holder answered call `call` of a scan, or will not any more.
+    fn on_ids_fetched(&mut self, call: u64, result: Result<RangeDone, RangeError>) {
+        let asked = |scan: &IdScan| matches!(scan.reading, Some((Fetching::Peer { id, .. }, ..)) if id == call);
+        let found = self.id_scans.iter_mut().find(|(_, scan)| asked(scan));
+        let Some((&key, scan)) = found else {
+            return;
+        };
+        let Some((Fetching::Peer { holder, .. }, op, window_ms)) = scan.reading.take() else {
+            return;
+        };
+        let goes_on = match result {
+            Ok(RangeDone::Page(page)) => self.take_ids(key, holder, &op, window_ms, page),
+            Err(RangeError::Trimmed { floor }) => self.skip_trimmed(key, &op, window_ms, floor),
+            failed => {
+                // It may only be behind this node, or ahead of it, or out of
+                // reach for a moment.
+                let passes = matches!(
+                    failed,
+                    Err(RangeError::Behind { .. }
+                        | RangeError::Stale
+                        | RangeError::Busy
+                        | RangeError::Unfinished
+                        | RangeError::OutOfTime)
+                );
+                self.scan_elsewhere(key, holder, &op, window_ms, !passes);
+                true
+            }
+        };
+        if goes_on {
+            self.scan_on(key);
         }
     }
 
@@ -3015,6 +3262,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 if let Some(released) = released {
                     self.work.push_back(Work::Propose(vec![released]));
                 }
+                // The view shows whether the last report arrived.
+                let node = self.view.nodes.get(&self.config.node);
+                let is_news = node.is_some_and(|node| node.full != self.full);
+                if !is_news {
+                    process.full_told = None;
+                } else if process.full_told.is_none_or(|again| again <= now) {
+                    process.full_told = Some(now + TELL_AGAIN);
+                    self.work.push_back(Work::Propose(vec![Command::Capacity {
+                        incarnation: boot,
+                        full: self.full,
+                    }]));
+                }
             }
             self.each_sequencer(|sequencer, out| sequencer.on_timeout(now, out));
             self.route_coordinator(recovery);
@@ -3139,14 +3398,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         self.pulls.retain(|_, pull| now < pull.until);
         // Holders that did not answer in time.
-        let late: Vec<u64> = self
-            .reads
-            .values()
-            .filter_map(|read| match read.waiting {
-                Some((Fetching::Peer { id, until, .. }, _)) if now >= until => Some(id),
-                _ => None,
-            })
-            .collect();
+        let late = self.calls().filter(|(.., until)| now >= *until);
+        let late: Vec<u64> = late.map(|(id, ..)| id).collect();
         for call in late {
             self.on_fetched(call, Err(RangeError::OutOfTime));
         }
@@ -3371,9 +3624,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let found = self.reads.iter().find(
             |(_, read)| matches!(read.waiting, Some((Fetching::Peer { id, .. }, _)) if id == call),
         );
-        // A call that was given up on is nobody's any more.
         let Some((&id, read)) = found else {
-            return;
+            return self.on_ids_fetched(call, result);
         };
         let (shard_id, reported) = (read.shard, read.reported);
         // Judged against the state as it is now, like a page of the own

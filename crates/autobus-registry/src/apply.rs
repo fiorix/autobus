@@ -18,6 +18,7 @@ use autobus_core::registry::{
 };
 
 use crate::admission::{Candidate, Checked, TokenRequest};
+use crate::operator::Order;
 use crate::placement::{Vacancy, can_place, place};
 use crate::record::{Fate, Record, Settled};
 use crate::state::{
@@ -38,6 +39,9 @@ const MAX_RESEATS: usize = 2;
 /// Shortest deduplication window. Release is sampled four times per window,
 /// and one millisecond is the finest interval.
 const MIN_DEDUP_WINDOW_MS: u64 = 4;
+/// The longest interval or timeout, one day. A longer one is a slip that
+/// would hit all nodes at once.
+const MAX_TIMER_MS: u64 = 24 * 60 * 60 * 1_000;
 
 const FIRST_NODE: NodeId = NodeId(1);
 const FIRST_REPLICA: ReplicaId = ReplicaId(1);
@@ -87,8 +91,9 @@ pub(crate) fn settle(
     Some(settled)
 }
 
-/// Applies one command of `proposal`.
-fn apply(
+/// Applies one command of `proposal`, whether that has happened before or
+/// not.
+pub(crate) fn apply(
     state: &mut Option<State>,
     slot: Slot,
     proposal: &Proposal,
@@ -99,7 +104,7 @@ fn apply(
     let state = match (state, command) {
         (Some(_), Command::Bootstrap(_)) => return Err(Rejected::AlreadyBootstrapped),
         (empty @ None, Command::Bootstrap(request)) => {
-            let created = bootstrap(proposal.version, request)?;
+            let created = bootstrap(slot, proposal.version, request)?;
             changes.cluster = true;
             changes.keys = true;
             changes.nodes.extend(created.nodes.keys());
@@ -153,6 +158,9 @@ fn apply(
             state.tick(slot, from, *base_seq, *delta_ms, changes)
         }
         Command::Down { incarnation } => state.down(slot, from, *incarnation, changes),
+        Command::Capacity { incarnation, full } => {
+            state.capacity(from, *incarnation, *full, changes)
+        }
         Command::Reseat {
             key,
             sequencer,
@@ -250,7 +258,7 @@ fn apply(
                 secret_sha256: *secret_sha256,
                 expires_ms: *expires_ms,
             };
-            state.admit(checked, candidate, changes)
+            state.admit(slot, checked, candidate, changes)
         }
         Command::Suspect {
             target,
@@ -258,7 +266,77 @@ fn apply(
             failed,
         } => state.suspect(slot, from, (*target, *seq), *failed, changes),
         Command::Unsuspect { target, seq } => state.unsuspect(slot, from, (*target, *seq), changes),
-        Command::Promote { by, expect, nodes } => state.promote(slot, by, expect, nodes, changes),
+        Command::Promote { by, expect, nodes } => state.promote(slot, by, *expect, nodes, changes),
+        Command::Drain {
+            by,
+            node,
+            expect,
+            force,
+        } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: *force,
+            };
+            state.drain(slot, order, *node, changes)
+        }
+        Command::Undrain { by, node, expect } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: false,
+            };
+            state.undrain(slot, order, *node, changes)
+        }
+        Command::Block {
+            by,
+            node,
+            expect,
+            force,
+        } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: *force,
+            };
+            state.block(slot, order, *node, changes)
+        }
+        Command::Unblock { by, node, expect } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: false,
+            };
+            state.unblock(slot, order, *node, changes)
+        }
+        Command::Remove {
+            by,
+            node,
+            expect,
+            force,
+        } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: *force,
+            };
+            state.remove(slot, order, *node, changes)
+        }
+        Command::SetConfig {
+            by,
+            expect,
+            change,
+            force,
+        } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: *force,
+            };
+            state.set_config(slot, order, change, changes)
+        }
+        Command::Demote { by, expect, node } => state.demote(slot, by, *expect, *node, changes),
+        Command::CancelVoters { by, requested } => state.cancel_voters(by, *requested, changes),
     }
 }
 
@@ -293,8 +371,16 @@ pub(crate) fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) 
         settings.recovery_takeover_timeout_ms,
         settings.fresh_dial_interval_ms,
     ];
+    let waits = [
+        settings.node_timeout_ms,
+        settings.reseat_cooldown_ms,
+        settings.placement_holddown_ms,
+        settings.lag_reply_budget_ms,
+        settings.seal_clean_wait_ms,
+    ];
     matches!(settings.replication, 1 | 3)
         && intervals.iter().all(|interval| *interval > 0)
+        && intervals.iter().chain(&waits).all(|ms| *ms <= MAX_TIMER_MS)
         && settings.store_timeout_ms < settings.node_timeout_ms
         // After one that is lost the next one still comes in time, with a
         // whole interval to spare.
@@ -303,7 +389,7 @@ pub(crate) fn settings_are_valid(settings: &Settings, max_dedup_window_ms: u64) 
         && settings.retention_ms > max_dedup_window_ms
 }
 
-fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
+fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rejected> {
     let valid = request.cluster_version > 0
         && request.cluster_version == version
         && (1..=MAX_SHARDS).contains(&request.shard_count)
@@ -320,6 +406,7 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
         request.zone.clone(),
         request.roles,
         request.weight,
+        slot,
     );
     Ok(State {
         cluster: Cluster {
@@ -330,7 +417,9 @@ fn bootstrap(version: u32, request: &Bootstrap) -> Result<State, Rejected> {
             max_payload: request.max_payload,
             max_dedup_window_ms: request.max_dedup_window_ms,
             settings: request.settings.clone(),
+            configured: slot,
             voters: vec![FIRST_REPLICA],
+            elected: slot,
             change: None,
         },
         clock: Clock::default(),
@@ -359,10 +448,11 @@ impl State {
         }
     }
 
-    /// Requires that `speaker`, whose word somebody else passes on, is not
-    /// banned. What it said before that and is on record stays.
-    pub(crate) fn require_unbanned(&self, speaker: Incarnation) -> Result<(), Rejected> {
-        if self.is_banned(speaker) {
+    /// Requires that the word of `speaker`, which somebody else passes on,
+    /// counts: it is not banned, and its node not shut out. What it said
+    /// before that and is on record stays.
+    pub(crate) fn require_heard(&self, speaker: Incarnation) -> Result<(), Rejected> {
+        if self.is_shut_out(speaker) {
             Err(Rejected::NotPermitted)
         } else {
             Ok(())
@@ -441,6 +531,7 @@ impl State {
             }
         }
         self.fill_unassigned(slot, changes);
+        self.start_moves(slot, changes);
         Ok(Applied::Tick { time_ms, seq })
     }
 
@@ -494,6 +585,7 @@ impl State {
         node.used_nonces.extend(replaced.map(|boot| boot.nonce));
         node.record = Record::default();
         node.stopped = false;
+        node.full = false;
         node.reports.clear();
         node.up = true;
         changes.nodes.insert(id);
@@ -525,6 +617,27 @@ impl State {
         }
         let superseded = self.supersede_node(slot, incarnation.node, changes);
         Ok(Applied::Down { superseded })
+    }
+
+    /// Notes whether the store of a node has room. A full one loses nothing
+    /// by that, and the next tick fills one that has room again.
+    fn capacity(
+        &mut self,
+        from: Incarnation,
+        incarnation: Incarnation,
+        full: bool,
+        changes: &mut Changes,
+    ) -> Outcome {
+        if from != incarnation {
+            return Err(Rejected::NotPermitted);
+        }
+        let node = self.nodes.get_mut(&incarnation.node);
+        let node = node.ok_or(Rejected::UnknownNode)?;
+        if node.full != full {
+            node.full = full;
+            changes.nodes.insert(incarnation.node);
+        }
+        Ok(Applied::Capacity)
     }
 
     fn reseat(&mut self, slot: Slot, request: &Reseat<'_>, changes: &mut Changes) -> Outcome {
@@ -600,7 +713,7 @@ impl State {
 
     /// Closes the open epoch of `shard`. It says nothing about what the old
     /// sequencer and replicas still do.
-    fn supersede(&mut self, slot: Slot, shard: ShardId) {
+    pub(crate) fn supersede(&mut self, slot: Slot, shard: ShardId) {
         let now = self.clock.time_ms;
         let shard = &mut self.shards[shard.0 as usize];
         let Some(epoch) = shard.epochs.last_mut().filter(|e| e.phase == Phase::Open) else {
@@ -620,6 +733,28 @@ impl State {
     /// Creates the next epoch of a shard that has no open one, if placement
     /// and the epoch space allow.
     fn assign(&mut self, slot: Slot, id: ShardId, leave: Option<NodeId>) -> Option<EpochKey> {
+        let epoch = self.successor(slot, id, leave)?;
+        let key = epoch.key;
+        self.install(epoch);
+        Some(key)
+    }
+
+    /// Opens `epoch`, which was made for its shard as that is now.
+    pub(crate) fn install(&mut self, epoch: EpochState) {
+        let shard = &mut self.shards[epoch.key.shard.0 as usize];
+        shard.high_water = Some(epoch.key.epoch);
+        shard.epochs.push(Arc::new(epoch));
+        self.cold_since_ms = None;
+    }
+
+    /// The epoch that would follow the last one of a shard now, if placement
+    /// and the epoch space allow one.
+    pub(crate) fn successor(
+        &self,
+        slot: Slot,
+        id: ShardId,
+        leave: Option<NodeId>,
+    ) -> Option<EpochState> {
         let shard = &self.shards[id.0 as usize];
         let number = shard.high_water.map_or(Some(Epoch::FIRST), Epoch::next)?;
         let seats = place(
@@ -651,7 +786,7 @@ impl State {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        let epoch = EpochState {
+        Some(EpochState {
             key,
             sequencer,
             members,
@@ -671,12 +806,7 @@ impl State {
             locations: Vec::new(),
             forced: Vec::new(),
             abandoned: None,
-        };
-        let shard = &mut self.shards[id.0 as usize];
-        shard.high_water = Some(number);
-        shard.epochs.push(Arc::new(epoch));
-        self.cold_since_ms = None;
-        Some(key)
+        })
     }
 
     /// Places every shard without an assignment, unless a cold start still

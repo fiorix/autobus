@@ -162,11 +162,20 @@ fn no_clean_handoff_after(spoil: impl Fn(&mut Shard, u64) -> Rejected) {
         let refused = spoil(&mut s, node);
         assert_eq!(s.by(by, seal), Err(refused), "member {at}");
         // What it said is evidence all the same where the copies are
-        // verified before the epoch is recovered.
+        // verified before the epoch is recovered, unless nobody talks to it
+        // any more. Then the others are enough, as they are clean.
         let phase = Phase::Fenced;
         let fenced = s.by(by, Command::Fenced { key, answers });
-        assert_eq!(fenced, Ok(Applied::Fenced { phase }));
-        s.by(by, decide).expect("an end");
+        if s.view().nodes[&NodeId(node)].state == NodeState::Blocked {
+            assert_eq!(fenced, Err(Rejected::NotPermitted));
+            assert_eq!(s.by(by, decide), Err(Rejected::NotPermitted));
+            let others: Vec<_> = tails.into_iter().filter(|(id, _)| *id != node).collect();
+            let decide = s.decided(key, &others);
+            s.by(by, decide).expect("an end");
+        } else {
+            assert_eq!(fenced, Ok(Applied::Fenced { phase }));
+            s.by(by, decide).expect("an end");
+        }
         let epoch = s.epoch(key);
         assert_eq!(epoch.decision.expect("decided").end, offset(5));
         assert_eq!(epoch.phase, Phase::Decided);
@@ -185,14 +194,6 @@ fn a_clean_handoff_does_not_take_the_word_of_a_boot_that_is_over() {
 fn a_clean_handoff_does_not_take_the_word_of_a_blocked_node() {
     no_clean_handoff_after(|s, node| {
         s.set_state(node, NodeState::Blocked);
-        Rejected::NotPermitted
-    });
-}
-
-#[test]
-fn a_clean_handoff_does_not_take_the_word_of_a_removed_node() {
-    no_clean_handoff_after(|s, node| {
-        s.set_state(node, NodeState::Removed);
         Rejected::NotPermitted
     });
 }
@@ -2463,11 +2464,12 @@ fn a_copy_is_told_of_under_the_same_terms_before_the_recovery_and_after_it() {
         // Nor is anything taken from a node that takes no part any more.
         let by = if spare == 1 { a } else { 1 };
         for state in [NodeState::Blocked, NodeState::Removed] {
-            s.set_state(spare, state);
+            let mut aside = s.clone();
+            aside.set_state(spare, state);
+            let outcome = aside.by(by, two_now.clone());
             let refused = Err(Rejected::NotPermitted);
-            assert_eq!(s.by(by, two_now.clone()), refused, "{phase:?}: {state:?}");
+            assert_eq!(outcome, refused, "{phase:?}: {state:?}");
         }
-        s.set_state(spare, NodeState::Active);
         assert_eq!(s.state_bytes(), before);
         // It is once it does. What is refused beside it stops nothing.
         let from = s.incarnation(by);
@@ -2563,12 +2565,7 @@ fn every_epoch_keeps_the_settings_it_was_assigned_with() {
 
 #[test]
 fn a_member_that_was_blocked_can_be_declared_gone() {
-    for (state, decided) in [
-        (NodeState::Blocked, false),
-        (NodeState::Blocked, true),
-        (NodeState::Removed, false),
-        (NodeState::Removed, true),
-    ] {
+    for decided in [false, true] {
         let mut s = closing(0);
         // Node 1 speaks for the operator, so it is not the one that goes.
         s.members.sort_unstable();
@@ -2580,7 +2577,7 @@ fn a_member_that_was_blocked_can_be_declared_gone() {
             let command = s.decided(key, &[(c, tail(true, 40, 0))]);
             s.run(command).expect("decided");
         }
-        s.set_state(c, state);
+        s.set_state(c, NodeState::Blocked);
 
         // The boot has to be the last one all the same. A later one could
         // still answer.
@@ -2592,7 +2589,7 @@ fn a_member_that_was_blocked_can_be_declared_gone() {
         assert_eq!(s.run(stale), Err(Rejected::StaleIncarnation { current }));
         let command = force(&s, lost, &[c], 1);
         let Ok(Applied::ForceEnd { losses, .. }) = s.run(command) else {
-            panic!("{state:?}, decided: {decided}");
+            panic!("decided: {decided}");
         };
         let expected = lost.map_or_else(|| unknown_tail(31), LossRange::bounded);
         assert_eq!(losses, [expected]);

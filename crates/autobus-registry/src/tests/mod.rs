@@ -10,9 +10,11 @@ mod digests;
 mod durable;
 mod files;
 mod health;
+mod leaving;
 mod liveness;
 mod log;
 mod model;
+mod moves;
 mod network;
 mod peers;
 mod placement;
@@ -20,6 +22,7 @@ mod recovery;
 mod reports;
 mod retention;
 mod scripted;
+mod shut_out;
 mod tick;
 mod transfer;
 mod voters;
@@ -38,7 +41,10 @@ use autobus_core::registry::{
     SealAnswer, Settings, ShardView, StopEvidence, TailReport,
 };
 
+use crate::apply::Changes;
+use crate::placement::can_place;
 use crate::record::Record;
+use crate::state::State;
 use crate::{Entry, Registry, TestNode, decode_proposal};
 
 pub(crate) const GENERATION: GenerationId = GenerationId([0x11; 16]);
@@ -167,6 +173,7 @@ impl Rig {
         }
         if let Some(state) = self.registry.state() {
             state.check(slot).expect("invariants hold");
+            self.compare_moves(state);
         }
 
         let again = self.restored.apply(slot, &proposal).expect("next slot");
@@ -182,6 +189,24 @@ impl Rig {
             format!("{:?}", self.restored.view()),
         );
         entry
+    }
+
+    /// Whoever reads the view finds the same moves in it as the tick, and
+    /// the same place for them.
+    fn compare_moves(&self, state: &State) {
+        let view = self.view();
+        let mut moves = state.handoffs();
+        let waiting = state.shards.iter().filter(|shard| state.has_to_move(shard));
+        moves.waiting = waiting.count() as u32;
+        assert_eq!(view.moves(), moves);
+        let has_place = can_place(&state.nodes, state.cluster.settings.replication);
+        assert_eq!(view.has_place(), has_place);
+        for (id, node) in &state.nodes {
+            for role in [Roles::STORAGE, Roles::SEQUENCER] {
+                let takes = view.nodes[id].takes_seat(role);
+                assert_eq!(takes, node.is_eligible(role), "{node:?}");
+            }
+        }
     }
 
     pub fn apply(&mut self, from: Option<Incarnation>, command: Command) -> Outcome {
@@ -229,10 +254,28 @@ impl Rig {
         self.by(node, Command::Down { incarnation })
     }
 
-    /// Lets `node` take part or not. No command does this yet.
+    /// Lets `node` take part or not, whatever speaks against it. One that is
+    /// shut out has no vote either, and another node has it if nobody else
+    /// does.
     pub fn set_state(&mut self, node: u64, state: NodeState) {
+        let slot = self.applied();
         self.registry.edit(|all| {
-            all.nodes.get_mut(&NodeId(node)).expect("a node").state = state;
+            let changes = &mut Changes::default();
+            let changed = all.nodes.get_mut(&NodeId(node)).expect("a node");
+            changed.state = state;
+            if state == NodeState::Removed {
+                changed.forget();
+            }
+            let mut members = all.nodes.values().filter(|node| node.is_member());
+            let known: Vec<_> = members.clone().map(|node| node.replica).collect();
+            all.cluster.voters.retain(|voter| known.contains(voter));
+            if all.cluster.voters.is_empty() {
+                let another = members.next().expect("another node");
+                all.cluster.voters.push(another.replica);
+            }
+            all.drop_reports_of_others(changes);
+            let ids: Vec<_> = all.nodes.keys().copied().collect();
+            all.count_reports(slot, &ids, changes);
         });
         self.restored = self.registry.clone();
     }

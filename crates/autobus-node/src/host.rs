@@ -18,8 +18,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,7 @@ use autobus_core::registry::{Command, Outcome, RegistryClient, RegistryView};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use autobus_core::wire::{JoinRequest, RegistryMessage};
 
@@ -47,6 +49,14 @@ const IDLE_TICK: Duration = Duration::from_millis(50);
 /// everything else that waits. Control goes first, and never alone for
 /// long: a flood of it must not keep clients, data and timers waiting.
 const CONTROL_BURST: usize = 32;
+
+/// How the handle opens a connection to another node of its own accord.
+pub(crate) trait Dial: Send + Sync {
+    /// Whether a new connection to `url` finds whoever holds `key`.
+    fn reach(&self, url: String, key: NodeKey) -> Reached;
+}
+
+pub(crate) type Reached = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 type PublishReply = oneshot::Sender<Result<PublishAck, PublishError>>;
 // Derives the client addresses of the cluster from an applied view.
@@ -66,6 +76,7 @@ enum Call {
     // A command for the registry: an admin's, with the key the admin
     // authenticated as, or this node's own.
     Propose(Option<ClientKey>, Command, OutcomeReply),
+    Rehearse(ClientKey, Command, OutcomeReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -79,6 +90,7 @@ enum Asker {
 
 // What the edge reads without asking the loop.
 struct Shared {
+    dial: OnceLock<Box<dyn Dial>>,
     // Until when clients are admitted, in nanoseconds of the node's
     // clock, or zero for not at all. A time and not a flag: the loop that
     // writes it may stand still while the edge goes on admitting.
@@ -256,6 +268,41 @@ impl Handle {
     }
 }
 
+impl Handle {
+    /// Has this node reach others through `dial` from now on.
+    pub(crate) fn set_dial(&self, dial: Box<dyn Dial>) {
+        // Set once, by the one place that builds the transport.
+        let _ = self.shared.dial.set(dial);
+    }
+}
+
+/// Opens a new connection to every node that counts as up in `view`, other
+/// than `gone`. The error names one that does not answer.
+pub(crate) async fn reach_all_but(
+    view: &RegistryView,
+    gone: NodeId,
+    dial: Option<&dyn Dial>,
+) -> Result<(), AdminError> {
+    let mut calls = JoinSet::new();
+    for (node, known) in view.nodes.iter() {
+        if !known.up || !known.state.is_member() || *node == gone {
+            continue;
+        }
+        let node = *node;
+        let dial = dial.ok_or(AdminError::NotReached { node })?;
+        let reached = dial.reach(known.url.clone(), known.key);
+        calls.spawn(async move { (node, reached.await) });
+    }
+    while let Some(call) = calls.join_next().await {
+        match call {
+            Ok((_, true)) => {}
+            Ok((node, false)) => return Err(AdminError::NotReached { node }),
+            Err(_) => return Err(AdminError::NotReady),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 impl Handle {
     // Sets the stop without waking the loop, as a stop does that lands
@@ -376,7 +423,38 @@ impl Backend for Handle {
         caller: ClientKey,
         command: Command,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
-        self.ask(Some(caller), command)
+        let handle = self.clone();
+        async move {
+            // By force a node goes although it has copies. That none of them
+            // is the last one goes by who is up, and a node that has just
+            // died counts as up until the voters notice.
+            if let Command::Remove {
+                node, force: true, ..
+            } = &command
+            {
+                let view = handle.registry().await;
+                let view = view.map_err(|_| AdminError::NotReady)?;
+                let dial = handle.shared.dial.get().map(|dial| &**dial);
+                reach_all_but(&view, *node, dial).await?;
+            }
+            handle.ask(Some(caller), command).await
+        }
+    }
+
+    fn rehearse(
+        &self,
+        caller: ClientKey,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
+        let calls = self.calls.clone();
+        async move {
+            let (reply, outcome) = oneshot::channel();
+            let call = Call::Rehearse(caller, command, reply);
+            if calls.send(call).await.is_err() {
+                return Err(AdminError::NotReady);
+            }
+            outcome.await.unwrap_or(Err(AdminError::NotReady))
+        }
     }
 }
 
@@ -522,6 +600,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     ) -> (Self, Handle) {
         let (sender, calls) = mpsc::channel(1024);
         let shared = Arc::new(Shared {
+            dial: OnceLock::new(),
             ready_until: AtomicU64::new(0),
             gains: Mutex::new(0),
             stopping: AtomicBool::new(false),
@@ -679,7 +758,9 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(Call::Fresh(reply)) if stopping => {
                             let _ = reply.send(Err(NotReady));
                         }
-                        Some(Call::Propose(_, _, reply)) if stopping => {
+                        Some(Call::Propose(_, _, reply) | Call::Rehearse(_, _, reply))
+                            if stopping =>
+                        {
                             let _ = reply.send(Err(AdminError::NotReady));
                         }
                         Some(Call::Publish(publish, arrived, reply)) => {
@@ -722,6 +803,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                                 Some(caller) => self.core.admin(next_id, caller, command),
                                 None => self.core.propose(next_id, command),
                             }
+                        }
+                        Some(Call::Rehearse(caller, command, reply)) => {
+                            next_id += 1;
+                            asks.insert(next_id, Asker::Outcome(reply));
+                            self.core.rehearse(next_id, caller, command);
                         }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not
