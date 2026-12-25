@@ -138,7 +138,12 @@ impl Reader {
         };
         let (at, since_ms) = match request.start {
             ReadStart::Oldest => (oldest, None),
-            ReadStart::Time(ms) => (oldest, Some(ms)),
+            // In front of what is trimmed. The first step looks whether
+            // anything the read asks for can have been there.
+            ReadStart::Time(ms) => {
+                let trimmed = shard.trim.map(|trim| trim.generation());
+                (trimmed.map_or(oldest, Cursor::GenerationStart), Some(ms))
+            }
             ReadStart::Tail => (release_tip(shard, open_committed).unwrap_or(oldest), None),
             ReadStart::After(cursor) => {
                 check_cursor(view, shard, &cursor)?;
@@ -211,11 +216,15 @@ impl Reader {
             {
                 self.at = trim;
                 self.stalled = false;
-                self.items.push(ReadItem::Gap(Gap {
-                    kind: GapKind::Trimmed,
-                    next_after: trim,
-                    reason: None,
-                }));
+                // A read that still looks for its starting time has missed
+                // only what is not older than that.
+                if self.since_ms.is_none_or(|ms| ms <= shard.trim_ms) {
+                    self.items.push(ReadItem::Gap(Gap {
+                        kind: GapKind::Trimmed,
+                        next_after: trim,
+                        reason: None,
+                    }));
+                }
                 continue;
             }
             // Bring the cursor into the form "after an offset of an epoch".
@@ -640,11 +649,14 @@ fn unrecovered_limit(epoch: &EpochView) -> Offset {
     let before_loss = decision
         .losses
         .iter()
+        // One that is trimmed is behind every reader.
+        .filter(|loss| loss.last().is_none_or(|last| last > epoch.floor))
         .map(|loss| loss.first().get() - 1)
         .min()
         .and_then(Offset::new);
     let limit = decision.end.min(epoch.committed_prefix);
-    before_loss.map_or(limit, |before| before.min(limit))
+    let limit = before_loss.map_or(limit, |before| before.min(limit));
+    limit.max(epoch.floor)
 }
 
 // The cursor after everything released: where a read of the tail starts.
@@ -665,7 +677,9 @@ fn release_tip(shard: &ShardView, open_committed: Offset) -> Option<Cursor> {
                 });
             }
             Phase::Open if shard.current == Some(epoch.key) => {
-                return Some(at(epoch, open_committed));
+                // This node can know of the floor and not yet of the commit
+                // above it.
+                return Some(at(epoch, open_committed.max(epoch.floor)));
             }
             _ => return Some(at(epoch, unrecovered_limit(epoch))),
         }

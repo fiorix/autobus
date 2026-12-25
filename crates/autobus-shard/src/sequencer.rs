@@ -294,6 +294,12 @@ impl Sequencer {
         self.committed
     }
 
+    /// The timestamp of the last record it assigned, or zero before the
+    /// first. None in its epoch is later.
+    pub fn newest_ms(&self) -> u64 {
+        self.last_timestamp_ms
+    }
+
     /// Whether the sequencer still issues positions.
     pub fn is_active(&self) -> bool {
         self.state == State::Active

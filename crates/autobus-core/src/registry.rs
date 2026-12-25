@@ -99,7 +99,7 @@ impl Settings {
 /// is over for certain. Windows run on the clocks of sequencers, which may
 /// be slower than the registry's by the small margin that is added.
 pub fn window_over_ms(window_ms: u64) -> u64 {
-    window_ms.saturating_add(window_ms / 64)
+    window_ms.saturating_add(window_ms.div_ceil(64))
 }
 
 impl Default for Settings {
@@ -292,6 +292,22 @@ codec_struct!(CommitReport {
     sequencer,
     committed
 });
+
+/// What a sequencer tells of its open epoch, so that the age of what is
+/// readable by now can be measured.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Release {
+    /// How far the epoch is committed.
+    pub commit: CommitReport,
+    /// No record through there has a later timestamp, in this epoch or, if
+    /// they are not marked yet, in those before it. It can be more than the
+    /// newest there is. For the earlier epochs it is the clock of this
+    /// sequencer after all of them were recovered, so it is as good as the
+    /// clocks of two nodes agree.
+    pub newest_ms: u64,
+}
+
+codec_struct!(Release { commit, newest_ms });
 
 /// A member's statement that a completed sync covers its contiguous prefix
 /// through `through`.
@@ -761,7 +777,7 @@ pub enum Command {
     /// each member is proven to hold.
     Released {
         /// The commits, all of one sequencer: the proposer.
-        commits: Vec<CommitReport>,
+        commits: Vec<Release>,
     },
 }
 
@@ -1348,6 +1364,10 @@ pub struct ShardView {
     /// Where the floor is the start of an epoch, this is the end of what the
     /// epochs before it had, which nobody else knows by then.
     pub trim: Option<Cursor>,
+    /// No record that is trimmed has a later timestamp. A read that starts
+    /// at a later time has missed nothing. Zero while nothing is trimmed.
+    /// It never goes back.
+    pub trim_ms: u64,
     /// What was readable at a time and is not trimmed yet, oldest first.
     pub marks: Vec<Mark>,
     /// Whether the current epoch may store. `None`: a predecessor has no
@@ -1410,9 +1430,16 @@ pub struct Mark {
     /// every later one measures from when this one applied. So the age that
     /// counts from here is never more than the time that has passed.
     pub since_ms: Option<u64>,
+    /// No record through here has a later timestamp: the latest of what was
+    /// reported with this mark or with any before it.
+    pub newest_ms: u64,
 }
 
-codec_struct!(Mark { through, since_ms });
+codec_struct!(Mark {
+    through,
+    since_ms,
+    newest_ms
+});
 
 /// How much of an epoch the stores are done with. It is not what a reader is
 /// told: see [`ShardView::trim`].
@@ -2090,10 +2117,13 @@ mod tests {
                 }],
             },
             Command::Released {
-                commits: vec![CommitReport {
-                    key: key(),
-                    sequencer: incarnation(1, 5),
-                    committed: Offset::ZERO,
+                commits: vec![Release {
+                    commit: CommitReport {
+                        key: key(),
+                        sequencer: incarnation(1, 5),
+                        committed: Offset::ZERO,
+                    },
+                    newest_ms: 1_900_000_000_000,
                 }],
             },
         ]
@@ -2408,7 +2438,7 @@ mod tests {
             ..settings.clone()
         };
         assert_eq!(short.mark_every_ms(12_000), 1_000);
-        assert_eq!(short.trim_after_ms(12_000), 12_187);
+        assert_eq!(short.trim_after_ms(12_000), 12_188);
         // The marks stay few where the window is what keeps the records.
         assert_eq!(short.trim_after_ms(3_600_000), 3_656_250);
         assert_eq!(short.mark_every_ms(3_600_000), 228_515);
@@ -2533,6 +2563,7 @@ mod tests {
             epochs: vec![Arc::new(older), Arc::new(current)],
             high_water: Epoch::new(7),
             trim: None,
+            trim_ms: 0,
             marks: Vec::new(),
             store_gate: Some(Slot(8)),
             write_cap: None,

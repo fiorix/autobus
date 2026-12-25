@@ -26,7 +26,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
     Applied, Command, CommitReport, HaltReason, Outcome, Phase, RegistryClient, RegistryEvent,
-    RegistryView, RequestId, ShardView, SubmitError,
+    RegistryView, Release, RequestId, ShardView, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadOp, ReadPage, Select, Started, StoreError, StoreEvent,
@@ -2988,12 +2988,16 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             if self.status == Status::Running {
                 process.holdings.on_timeout(now, &self.view, &mut held);
                 let boot = process.boot;
-                let commits = process.sequencers.values().map(|run| CommitReport {
-                    key: run.key(),
-                    sequencer: boot,
-                    committed: run.committed(),
+                let commits = process.sequencers.values().map(|run| Release {
+                    commit: CommitReport {
+                        key: run.key(),
+                        sequencer: boot,
+                        committed: run.committed(),
+                    },
+                    newest_ms: run.newest_ms(),
                 });
-                if let Some(released) = process.reports.due(now, &self.view, commits) {
+                let released = process.reports.due(now, self.wall_ms, &self.view, commits);
+                if let Some(released) = released {
                     self.work.push_back(Work::Propose(vec![released]));
                 }
             }

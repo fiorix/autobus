@@ -730,6 +730,7 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
         high_water: epochs.last().map(|e| e.key.epoch),
         epochs: epochs.into_iter().map(Arc::new).collect(),
         trim: None,
+        trim_ms: 0,
         marks: Vec::new(),
         store_gate,
         write_cap: None,

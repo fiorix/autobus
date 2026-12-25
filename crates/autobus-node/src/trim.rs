@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use autobus_core::id::{Epoch, EpochKey, Offset, ShardId};
 use autobus_core::position::LogPoint;
-use autobus_core::registry::{
-    Command, CommitReport, RegistryView, ShardView, Trimmed, window_over_ms,
-};
+use autobus_core::registry::{Command, RegistryView, Release, ShardView, Trimmed, window_over_ms};
 use autobus_core::store::Floor;
 use autobus_core::time::MonoTime;
 
@@ -37,12 +35,15 @@ impl Reports {
     }
 
     /// What to propose at `now`, if anything: the commits of those epochs
-    /// for which the registry would take a new mark.
+    /// for which the registry would take a new mark. Each comes with the
+    /// newest timestamp in its own epoch. `wall_ms` is the clock that
+    /// stamps the records.
     pub fn due(
         &mut self,
         now: MonoTime,
+        wall_ms: u64,
         view: &RegistryView,
-        commits: impl IntoIterator<Item = CommitReport>,
+        commits: impl IntoIterator<Item = Release>,
     ) -> Option<Command> {
         if self.at.is_some_and(|at| now < at) {
             return None;
@@ -50,11 +51,11 @@ impl Reports {
         let cluster = &view.cluster;
         let every = cluster.settings.mark_every_ms(cluster.max_dedup_window_ms);
         self.at = Some(now + PAUSE.min(Duration::from_millis(every)));
-        let commits: Vec<CommitReport> = commits
+        let commits: Vec<Release> = commits
             .into_iter()
-            .filter(|commit| {
-                view.shard(commit.key.shard)
-                    .is_some_and(|shard| wants(shard, view.time_ms, every, commit))
+            .filter_map(|release| {
+                let shard = view.shard(release.commit.key.shard)?;
+                marked(shard, view.time_ms, every, wall_ms, release)
             })
             .take(MAX_COMMITS)
             .collect();
@@ -62,15 +63,21 @@ impl Reports {
     }
 }
 
-// Whether the registry would mark `commit`: its epoch is the current one,
-// everything before it can be read, it says something new, and the last mark
-// is old enough. The registry looks at all of that again.
-fn wants(shard: &ShardView, time_ms: u64, every_ms: u64, commit: &CommitReport) -> bool {
+// What to tell of `release` if the registry would mark it: its epoch is the
+// current one, everything before it can be read, it says something new, and
+// the last mark is old enough. The registry looks at all of that again.
+fn marked(
+    shard: &ShardView,
+    time_ms: u64,
+    every_ms: u64,
+    wall_ms: u64,
+    release: Release,
+) -> Option<Release> {
+    let commit = release.commit;
     if shard.current != Some(commit.key) || shard.unresolved().next().is_some() {
-        return false;
+        return None;
     }
-    let place = |point: LogPoint| (point.epoch, point.offset);
-    let (last, rested) = match shard.marks.last() {
+    let (last, is_due) = match shard.marks.last() {
         Some(mark) => (
             Some(mark.through),
             mark.since_ms
@@ -78,7 +85,19 @@ fn wants(shard: &ShardView, time_ms: u64, every_ms: u64, commit: &CommitReport) 
         ),
         None => (shard.floor(), true),
     };
-    rested && last.is_none_or(|last| place(last) < (commit.key.epoch, commit.committed))
+    // Whatever is marked and not in this epoch is before it.
+    let is_own = |point: &LogPoint| {
+        (point.generation, point.epoch) == (commit.key.generation, commit.key.epoch)
+    };
+    let own = last.filter(is_own);
+    let is_news = own.is_none_or(|last| last.offset < commit.committed);
+    // The mark is also the first for the end of the epoch before. Its
+    // records were stamped by another node, and all of them before now.
+    let newest_ms = match own {
+        Some(_) => release.newest_ms,
+        None => release.newest_ms.max(wall_ms),
+    };
+    (is_due && is_news).then_some(Release { commit, newest_ms })
 }
 
 /// What the store was last told of each shard.
@@ -142,7 +161,9 @@ mod tests {
     use std::sync::Arc;
 
     use autobus_core::id::{ClusterId, GenerationId, Incarnation, NodeId, ReplicaId, Slot};
-    use autobus_core::registry::{ClusterView, Decision, EpochView, Mark, Phase, Settings};
+    use autobus_core::registry::{
+        ClusterView, CommitReport, Decision, EpochView, Mark, Phase, Settings,
+    };
 
     use super::*;
 
@@ -210,6 +231,7 @@ mod tests {
                 offset: offset(at),
             },
             since_ms,
+            newest_ms: 0,
         }
     }
 
@@ -238,6 +260,7 @@ mod tests {
                 epochs: epochs.into_iter().map(Arc::new).collect(),
                 high_water: None,
                 trim: None,
+                trim_ms: 0,
                 marks,
                 store_gate: None,
                 write_cap: None,
@@ -246,24 +269,67 @@ mod tests {
         }
     }
 
-    fn commit(epoch: u32, at: u64) -> CommitReport {
-        CommitReport {
-            key: key(epoch),
-            sequencer: me(),
-            committed: offset(at),
+    // The clock of this node, and the timestamp of the last record it gave.
+    const WALL: u64 = 1_900_000_000_000;
+    const NEWEST: u64 = WALL - 700;
+
+    fn commit(epoch: u32, at: u64) -> Release {
+        Release {
+            commit: CommitReport {
+                key: key(epoch),
+                sequencer: me(),
+                committed: offset(at),
+            },
+            newest_ms: NEWEST,
         }
     }
 
-    // Whether `commit` is told to the registry of `view`.
-    fn told(view: &RegistryView, commit: CommitReport) -> bool {
-        let due = Reports::default().due(MonoTime::ZERO, view, [commit]);
-        assert!(due.is_none_or(|due| due
-            == Command::Released {
-                commits: vec![commit]
-            }));
-        Reports::default()
-            .due(MonoTime::ZERO, view, [commit])
-            .is_some()
+    // The timestamp that the registry of `view` is told with `release`, if
+    // it is told.
+    fn newest(view: &RegistryView, release: Release) -> Option<u64> {
+        let due = Reports::default().due(MonoTime::ZERO, WALL, view, [release])?;
+        let Command::Released { commits } = due else {
+            panic!("{due:?}");
+        };
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].commit, release.commit);
+        Some(commits[0].newest_ms)
+    }
+
+    fn told(view: &RegistryView, release: Release) -> bool {
+        newest(view, release).is_some()
+    }
+
+    #[test]
+    fn a_mark_covers_the_timestamps_of_what_came_before_its_epoch() {
+        let epochs = || vec![epoch(1, Phase::Recovered, 0), epoch(2, Phase::Open, 0)];
+        // The last of the first epoch was given by another node.
+        let first = view(EVERY, epochs(), vec![mark(1, 5, Some(0))]);
+        assert_eq!(newest(&first, commit(2, 3)), Some(WALL));
+        let second = view(EVERY, epochs(), vec![mark(2, 1, Some(0))]);
+        assert_eq!(newest(&second, commit(2, 3)), Some(NEWEST));
+        // A clock that was set back does not hide its own records.
+        let ahead = Release {
+            newest_ms: WALL + 9,
+            ..commit(2, 3)
+        };
+        assert_eq!(newest(&first, ahead), Some(WALL + 9));
+        // Nothing came before the first epoch.
+        let only = view(0, vec![epoch(1, Phase::Open, 0)], vec![]);
+        assert_eq!(newest(&only, commit(1, 1)), Some(NEWEST));
+    }
+
+    #[test]
+    fn a_new_generation_is_told_from_its_first_epoch_on() {
+        let later = GenerationId([0x77; 16]);
+        assert_ne!(later, GENERATION);
+        let mut open = epoch(1, Phase::Open, 0);
+        open.key.generation = later;
+        let epochs = vec![epoch(5, Phase::Recovered, 0), open];
+        let view = view(EVERY, epochs, vec![mark(5, 100, Some(0))]);
+        let mut release = commit(1, 2);
+        release.commit.key.generation = later;
+        assert_eq!(newest(&view, release), Some(WALL));
     }
 
     #[test]
@@ -302,14 +368,22 @@ mod tests {
         let view = view(0, vec![epoch(1, Phase::Open, 0)], vec![]);
         let mut reports = Reports::default();
         assert_eq!(reports.next_deadline(), None);
-        assert!(reports.due(MonoTime::ZERO, &view, []).is_none());
+        assert!(reports.due(MonoTime::ZERO, WALL, &view, []).is_none());
         let at = |ms| MonoTime::from_millis(ms);
         assert_eq!(reports.next_deadline(), Some(at(5_000)));
-        assert!(reports.due(at(4_999), &view, [commit(1, 1)]).is_none());
-        assert!(reports.due(at(5_000), &view, [commit(1, 1)]).is_some());
+        assert!(
+            reports
+                .due(at(4_999), WALL, &view, [commit(1, 1)])
+                .is_none()
+        );
+        assert!(
+            reports
+                .due(at(5_000), WALL, &view, [commit(1, 1)])
+                .is_some()
+        );
         // One command does not grow without bounds.
         let many = std::iter::repeat_n(commit(1, 1), MAX_COMMITS + 1);
-        let Some(Command::Released { commits }) = reports.due(at(10_000), &view, many) else {
+        let Some(Command::Released { commits }) = reports.due(at(10_000), WALL, &view, many) else {
             panic!("nothing is due");
         };
         assert_eq!(commits.len(), MAX_COMMITS);
