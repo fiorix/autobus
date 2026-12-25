@@ -71,6 +71,11 @@ pub(crate) struct Holdings {
     // What the store said it does not have. It is not asked for that again
     // in this process, unless a copy was made since.
     absent: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    // The number of the first call after the store last said that it lacks
+    // something, and after a copy was last made. What an earlier one brings
+    // can be older than that.
+    denied: BTreeMap<EpochKey, u64>,
+    filled: BTreeMap<EpochKey, u64>,
     // What the store has and the registry does not list yet, and which of
     // it was told.
     found: BTreeMap<EpochKey, RepairReceipt>,
@@ -98,6 +103,8 @@ impl Holdings {
             seen: Vec::new(),
             todo: BTreeSet::new(),
             absent: BTreeMap::new(),
+            denied: BTreeMap::new(),
+            filled: BTreeMap::new(),
             found: BTreeMap::new(),
             told: BTreeSet::new(),
             tell_at: None,
@@ -155,6 +162,8 @@ impl Holdings {
             self.copied.retain(known);
             self.todo.retain(known);
             self.absent.retain(|key, _| known(key));
+            self.denied.retain(|key, _| known(key));
+            self.filled.retain(|key, _| known(key));
             self.found.retain(|key, _| known(key));
         }
         self.step(now, view, out);
@@ -176,13 +185,22 @@ impl Holdings {
             // As long as the store was at it, others have it to themselves.
             self.ask_at = Some(now + took);
         }
+        let after = |news: &BTreeMap<EpochKey, u64>| {
+            let first = news.get(&call.key);
+            first.is_none_or(|first| call.id >= *first)
+        };
+        let records = call.range.last().get() - call.range.first().get() + 1;
         match result {
             // It proves itself, also when it was not waited for any more.
-            Ok(RangeDone::Verified(receipt)) if self.proves(&call, &receipt) => {
+            Ok(RangeDone::Verified(receipt))
+                if self.proves(&call, &receipt) && after(&self.denied) =>
+            {
                 if took.is_some_and(|took| took < QUICK) {
-                    self.piece = self.piece.saturating_mul(2);
+                    // One that was shorter than it could be says nothing of
+                    // a longer one.
+                    self.piece = self.piece.max(records.saturating_mul(2));
                 } else if took.is_some_and(|took| took > SLOW) {
-                    self.piece = (self.piece / 2).max(1);
+                    self.piece = (records / 2).max(1);
                 }
                 let found = self.found.entry(call.key).or_insert(RepairReceipt {
                     ranges: Vec::new(),
@@ -191,15 +209,21 @@ impl Holdings {
                 found.ranges.push(call.range);
                 found.ranges = union(std::mem::take(&mut found.ranges));
             }
-            _ if took.is_none() => return,
-            Err(RangeError::Unavailable(gap) | RangeError::Corrupt(gap)) => {
+            // This counts whenever it comes. What was found in the stretch
+            // before is looked at again.
+            Err(RangeError::Unavailable(gap) | RangeError::Corrupt(gap)) if after(&self.filled) => {
+                self.denied.insert(call.key, FIRST_CALL + self.calls);
                 let absent = self.absent.entry(call.key).or_default();
                 // A gap elsewhere says nothing of the stretch, and asking
                 // the same again would bring the same.
                 absent.push(intersect(gap, call.range).unwrap_or(call.range));
                 *absent = union(std::mem::take(absent));
+                if let Some(found) = self.found.get_mut(&call.key) {
+                    found.ranges = without(&found.ranges, &[call.range]);
+                }
             }
-            Err(RangeError::OutOfTime) => self.out_of_time(now),
+            _ if took.is_none() => return,
+            Err(RangeError::OutOfTime) => self.out_of_time(now, records),
             _ => self.ask_at = Some(now + ASK_AGAIN),
         }
         // What was found may be on record by now, lie in a declared loss or
@@ -212,12 +236,11 @@ impl Holdings {
 
     /// Does what is due.
     pub(crate) fn on_timeout(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
-        if self
-            .asked
-            .is_some_and(|(_, since)| now >= since + VERIFY_TIMEOUT)
+        if let Some((call, since)) = self.asked
+            && now >= since + VERIFY_TIMEOUT
         {
             self.asked = None;
-            self.out_of_time(now);
+            self.out_of_time(now, call.range.last().get() - call.range.first().get() + 1);
         }
         self.step(now, view, out);
     }
@@ -232,14 +255,16 @@ impl Holdings {
     ) {
         self.copied.insert(key);
         self.absent.remove(&key);
+        self.filled.insert(key, FIRST_CALL + self.calls);
         if let Some(epoch) = view.epoch(key) {
             self.look(epoch);
         }
         self.step(now, view, out);
     }
 
-    fn out_of_time(&mut self, now: MonoTime) {
-        self.piece = (self.piece / 2).max(1);
+    // It was asked about so many records.
+    fn out_of_time(&mut self, now: MonoTime, records: u64) {
+        self.piece = (records / 2).max(1);
         self.ask_at = Some(now + VERIFY_TIMEOUT);
     }
 
@@ -768,18 +793,79 @@ mod tests {
         rig.wait(60_000);
         let fourth = rig.call().expect("a call");
         assert_eq!(fourth.range, range(1, 256));
-        // What it says of the first now is as good as in time. Anything
-        // else that comes late settles nothing.
-        rig.reply(third, Err(RangeError::Unavailable(range(1, 512))));
+        // What it says of the first now is as good as in time.
         rig.verified(second);
         assert_eq!(rig.told(), [(1, vec![range(1, 1_024)])]);
-        // The gap was seen after that.
+        // The gap was seen after that. What else was found in that stretch
+        // is checked again, and the first answer counts no more.
         rig.reply(fourth, Err(RangeError::Unavailable(range(200, 200))));
-        assert_eq!(rig.call().map(|call| call.range), Some(range(1_025, 1_280)));
+        assert_eq!(rig.call().map(|call| call.range), Some(range(1, 199)));
         rig.verified(second);
         rig.wait(30_000);
-        let held = vec![range(1, 199), range(201, 1_024)];
-        assert_eq!(rig.told(), [(1, held)]);
+        assert_eq!(rig.told(), [(1, vec![range(257, 1_024)])]);
+    }
+
+    #[test]
+    fn what_the_store_lacks_counts_also_when_it_says_so_late() {
+        let mut rig = Rig::new(&[], view(vec![long(1, 1_024)]));
+        let first = rig.call().expect("a call");
+        rig.wait(60_000);
+        rig.wait(60_000);
+        let lower = rig.call().expect("a call");
+        assert_eq!(lower.range, range(1, 512));
+        rig.verified(lower);
+        let next = rig.out.iter().find_map(|output| match output {
+            Output::Verify(call) => Some(*call),
+            Output::Tell(_) => None,
+        });
+        let upper = next.expect("a call");
+        rig.told();
+        rig.reply(first, Err(RangeError::Corrupt(range(100, 100))));
+        rig.verified(upper);
+        rig.wait(30_000);
+        for (_, ranges) in rig.told() {
+            assert!(!ranges.iter().any(|range| range.contains(offset(100))));
+        }
+        // A copy fills the gap. That it was there is no news then.
+        rig.holdings
+            .copied(at(rig.now), &rig.view, key(1), &mut rig.out);
+        let mut held = Vec::new();
+        for _ in 0..200 {
+            for output in std::mem::take(&mut rig.out) {
+                match output {
+                    Output::Verify(call) => {
+                        rig.verified(call);
+                        rig.reply(first, Err(RangeError::Corrupt(range(100, 100))));
+                    }
+                    Output::Tell(_) => {
+                        rig.out = vec![output];
+                        held = rig.told();
+                    }
+                }
+            }
+            rig.wait(1_000);
+        }
+        assert_eq!(held, [(1, vec![range(1, 1_024)])]);
+    }
+
+    #[test]
+    fn short_epochs_are_no_measure_for_a_long_one() {
+        let long = long(101, 10_000_000);
+        let epochs = (1..=100).map(recovered).chain([long]).collect();
+        let mut rig = Rig::new(&[], view(epochs));
+        for _ in 0..1_000 {
+            for output in std::mem::take(&mut rig.out) {
+                if let Output::Verify(call) = output {
+                    if call.key == key(101) {
+                        assert_eq!(call.range, range(1, FIRST_PIECE));
+                        return;
+                    }
+                    rig.verified(call);
+                }
+            }
+            rig.wait(1);
+        }
+        panic!("the long one was not reached");
     }
 
     #[test]

@@ -1425,6 +1425,9 @@ pub struct MemberEvidence {
     pub fence: Option<FenceReceipt>,
     /// Its report of the tail it holds.
     pub tail: Option<TailReport>,
+    /// The boot that gave this report, if there is one. A store gives one
+    /// report in each boot, so the latest boot knows best what is held.
+    pub reported_by: Option<Slot>,
 }
 
 /// One loss that an operator declared.
@@ -2255,10 +2258,7 @@ mod tests {
         let mut epoch = epoch_view(Phase::Fenced, 10, &[10, 10, 10]);
         // A view that was built by hand has none, and says so.
         assert_eq!(epoch.evidence_of(NodeId(2)), None);
-        let tail = MemberEvidence {
-            fence: None,
-            tail: None,
-        };
+        let tail = MemberEvidence::default();
         let fenced = MemberEvidence {
             fence: Some(FenceReceipt {
                 key: key(),
@@ -2266,7 +2266,7 @@ mod tests {
                 answered_by: incarnation(2, 6),
                 applied: Slot(9),
             }),
-            tail: None,
+            ..MemberEvidence::default()
         };
         epoch.evidence = Arc::new(EpochEvidence {
             members: vec![tail.clone(), fenced.clone(), tail],

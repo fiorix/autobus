@@ -105,6 +105,7 @@ impl State {
                 applied: fence.applied,
             });
             member.tail = merged.tail;
+            member.reported_by = merged.reported_by;
             if let Some(tail) = &answer.tail {
                 member.durable = member.durable.max(tail.tail);
                 epoch.committed = epoch.committed.max(tail.committed);
@@ -195,7 +196,16 @@ impl State {
             .filter(|a| a.tail.as_ref().is_some_and(|tail| tail.clean))
             .map(|a| a.fence.member.node)
             .collect();
-        let missing: Vec<NodeId> = epoch.nodes().filter(|node| !clean.contains(node)).collect();
+        // A boot has one report, and the first one it gave is on record.
+        // Another in its name does not count, here as little as there.
+        let not_clean =
+            |m: &&MemberState| !clean.contains(&m.replica.node) || m.clean_tail().is_none();
+        let missing: Vec<NodeId> = epoch
+            .members
+            .iter()
+            .filter(not_clean)
+            .map(|m| m.replica.node)
+            .collect();
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
@@ -1005,6 +1015,7 @@ impl MemberState {
                 applied: fence.applied,
             }),
             tail: self.tail.clone(),
+            reported_by: self.reported_by,
         }
     }
 
