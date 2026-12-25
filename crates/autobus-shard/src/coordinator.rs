@@ -610,6 +610,11 @@ impl Coordinator {
                             doubt_all(recovery, holder);
                         }
                     }
+                    // A damaged block can have more than what is named of it,
+                    // on the other side of a copy.
+                    Kind::Verification if matches!(result, Err(RangeError::Corrupt(_))) => {
+                        doubt_all(recovery, call.to);
+                    }
                     _ => {}
                 }
                 match result {
@@ -6637,6 +6642,32 @@ mod tests {
         });
         assert!(copied && gone);
         assert_eq!(denied, 1);
+    }
+
+    #[test]
+    fn a_holder_that_finds_damage_is_asked_anew_about_everything() {
+        // Node 1 has both stretches, until it cannot read a block that has
+        // some of each. It names what lies in the one it was asked about.
+        let view = || two_stretches(0, |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let calls = verifications(&std::mem::take(&mut out));
+        let calls = calls.into_iter().filter(|call| call.to.node == NodeId(1));
+        let [lower, upper] = calls.collect::<Vec<_>>()[..] else {
+            panic!("one call for each stretch");
+        };
+        coordinator.on_reply(at(1), verified(lower, 23), &mut out);
+        assert!(verifications(&out).is_empty());
+        let result = Err(RangeError::Corrupt(upper.range));
+        let damage = RangeReply {
+            call: upper,
+            result,
+        };
+        coordinator.on_reply(at(2), Reply::Range(Box::new(damage)), &mut out);
+        let again = verifications(&out).into_iter();
+        let again: Vec<_> = again.map(|call| (call.to, call.range)).collect();
+        assert_eq!(again, [(lower.to, lower.range)]);
     }
 
     #[test]

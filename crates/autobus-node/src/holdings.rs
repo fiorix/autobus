@@ -221,7 +221,11 @@ impl Holdings {
                 absent.push(if there { gap } else { call.range });
                 *absent = union(std::mem::take(absent));
                 // What was found in the stretch before is looked at again.
-                if let Some(found) = self.found.get_mut(&call.key) {
+                // So is all else where a block is damaged: it can have more
+                // on the other side of a copy, and only one side is named.
+                if matches!(result, Err(RangeError::Corrupt(_))) {
+                    self.found.remove(&call.key);
+                } else if let Some(found) = self.found.get_mut(&call.key) {
                     found.ranges = without(&found.ranges, &[call.range]);
                 }
             }
@@ -739,7 +743,12 @@ mod tests {
         assert_eq!(upper.range, range(7, 10));
         rig.out.clear();
         // The damage can reach out of what was asked for, or lie elsewhere.
+        // What was found before is looked at again.
         rig.reply(upper, Err(RangeError::Corrupt(range(1, 2))));
+        let left = rig.call().expect("a call");
+        assert_eq!(left.range, range(1, 3));
+        rig.verified(left);
+        rig.out.clear();
         rig.show(view(vec![listed(recovered(1), &[range(1, 3)])]));
         rig.wait(60_000);
         assert_eq!(rig.out, []);
@@ -876,6 +885,39 @@ mod tests {
             rig.wait(1_000);
         }
         assert_eq!(told, [(1, vec![range(1, 999), range(1_031, 4_096)])]);
+    }
+
+    #[test]
+    fn a_damaged_block_takes_back_what_it_has_on_the_other_side_of_a_copy() {
+        // It has 1,000 to 1,030, and a copy has taken over 1,010 to 1,024.
+        // What the store names ends at the copy.
+        let mut rig = Rig::new(&[], view(vec![long(1, 4_096)]));
+        let mut told = Vec::new();
+        let mut broken = false;
+        for _ in 0..200 {
+            for output in std::mem::take(&mut rig.out) {
+                match output {
+                    Output::Verify(call) => {
+                        broken |= call.range.first() == offset(1_025);
+                        let gone = [range(1_000, 1_009), range(1_025, 1_030)];
+                        let gone = gone
+                            .iter()
+                            .find(|gone| intersect(**gone, call.range).is_some());
+                        match gone.filter(|_| broken) {
+                            Some(gone) => rig.reply(call, Err(RangeError::Corrupt(*gone))),
+                            None => rig.verified(call),
+                        }
+                    }
+                    Output::Tell(_) => {
+                        rig.out = vec![output];
+                        told = rig.told();
+                    }
+                }
+            }
+            rig.wait(1_000);
+        }
+        let left = vec![range(1, 999), range(1_010, 1_024), range(1_031, 4_096)];
+        assert_eq!(told, [(1, left)]);
     }
 
     #[test]
