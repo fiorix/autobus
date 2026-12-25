@@ -4600,6 +4600,20 @@ fn random_schedules_with_an_operator_lose_nothing_they_acknowledged() {
     random_schedules(5, 20, setting);
 }
 
+// Epochs end all the time, by moves as well as by failures, and what is left
+// of them is trimmed.
+#[test]
+fn random_schedules_with_an_operator_and_a_short_retention_trim_nothing_too_early() {
+    let setting = Setting {
+        strict: true,
+        moves: true,
+        trims: true,
+        power: true,
+        ..Setting::default()
+    };
+    random_schedules(5, 20, setting);
+}
+
 fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
