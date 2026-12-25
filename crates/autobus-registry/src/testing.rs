@@ -74,6 +74,7 @@ impl Registry {
                         node.zone,
                         node.roles,
                         node.weight,
+                        Slot(0),
                     ),
                 );
                 state.next_node = NodeId(u64::from(id) + 1);

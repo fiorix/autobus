@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use autobus_core::id::{Paths, ShardId, TokenId};
-use autobus_core::registry::{Applied, Changed, Command, ExpectedState, Phase, StopEvidence};
+use autobus_core::registry::{
+    Applied, Changed, Command, ExpectedState, Phase, SettingsChange, StopEvidence,
+};
 
 use sha2::{Digest, Sha256};
 
+use super::leaving::{cancel, demote};
 use super::*;
 use crate::record::Record;
 use crate::reports::Report;
@@ -204,7 +207,7 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     rig.boot(5);
     let command = Command::Promote {
         by: ADMIN,
-        expect: rig.view().cluster.voters.clone(),
+        expect: rig.view().cluster.elected,
         nodes: vec![NodeId(5)],
     };
     run(&mut rig, 3, command).expect("recorded");
@@ -260,6 +263,53 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
     });
     let commits = commits.to_vec();
     run(&mut rig, sequencer.node.0, Command::Released { commits }).expect("told");
+
+    // The change of the voters is called off, and one of them is to leave.
+    let change = rig.view().cluster.change.clone().expect("recorded");
+    let command = cancel(change.requested);
+    run(&mut rig, 1, command).expect("called off");
+    let elected = rig.decide(&[1, 2, 3, 4]);
+    run(&mut rig, 1, demote(elected.0, 2)).expect("recorded");
+
+    // Two nodes are full and one drains, for a while and in spite of what
+    // speaks against it.
+    for node in [3, 5] {
+        let command = Command::Capacity {
+            incarnation: rig.incarnation(node),
+            full: true,
+        };
+        run(&mut rig, node, command).expect("noted");
+    }
+    let node = NodeId(4);
+    let drain = |rig: &Rig, force| Command::Drain {
+        by: ADMIN,
+        node,
+        expect: rig.view().nodes[&node].changed,
+        force,
+    };
+    let command = drain(&rig, false);
+    run(&mut rig, 1, command).expect_err("two are left");
+    let command = drain(&rig, true);
+    run(&mut rig, 1, command).expect("drains");
+    let expect = rig.view().nodes[&node].changed;
+    let command = Command::Undrain {
+        by: ADMIN,
+        node,
+        expect,
+    };
+    run(&mut rig, 1, command).expect("is active again");
+    let change = SettingsChange {
+        max_planned_moves: Some(5),
+        seal_clean_wait_ms: Some(400),
+        ..SettingsChange::default()
+    };
+    let command = Command::SetConfig {
+        by: ADMIN,
+        expect: rig.view().cluster.configured,
+        change: Box::new(change),
+        force: false,
+    };
+    run(&mut rig, 1, command).expect("configured");
     (rig, outcomes)
 }
 
@@ -273,7 +323,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=19).filter(|kind| *kind != 2).collect();
+    let all: Vec<u8> = (1..=25).filter(|kind| *kind != 2).collect();
     assert_eq!(kinds, all);
 }
 
@@ -421,17 +471,18 @@ const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1
     000000e803000000000000e8030000000000008813000000000000b80b00000000000030750000000000\
     00c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea000000\
     0000001027000000000000f40100000000000008000000080000000000000400000000c0270900000000\
-    000100000001000000000000000000000000000000000000000001000000010000000000000001000000\
-    01010101010101010101010101010101010101010101010101010101010101011300000068747470733a\
-    2f2f6e6f64652d312e746573740003010000000001010100000000000000000100000000000000010000\
-    000000000005000000302e312e3001000000000000000000000000000000000000000002000000000000\
-    000200000001000000adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad07\
-    000000000000000000010000000101000000010000001111111111111111111111111111111100000000\
-    010000001111111111111111111111111111111101000000000000000100000000000000010000001111\
-    1111111111111111111111111111010000000000000001000000000000000000000000000000000000c0\
-    d40100000000000100000000000000000000000000000000000000000000000000000000000000000000\
-    000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "7cb71e3133015887e4dbc56280ca1c1ccdeab5ffbeba939eb25f78b8c9aaa2e9";
+    000000000000000000010000000100000000000000000000000000000000000000000000000000000000\
+    010000000100000000000000010000000101010101010101010101010101010101010101010101010101\
+    0101010101011300000068747470733a2f2f6e6f64652d312e7465737400030100000000000000000000\
+    00000001010100000000000000000100000000000000010000000000000005000000302e312e30010000\
+    00000000000000000000000000000000000002000000000000000200000001000000adadadadadadadad\
+    adadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000100000001010000\
+    000100000011111111111111111111111111111111000000000100000011111111111111111111111111\
+    111111010000000000000001000000000000000100000011111111111111111111111111111111010000\
+    000000000001000000000000000000000000000000000000c0d401000000000001000000000000000000\
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    00000000000000000000000000000000000000000000000000";
+const SNAPSHOT_DIGEST: &str = "011744e8f29683ff3e80dcdf11ebf4e3f50d142330c459ba5faa8cd22c9cc819";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -475,9 +526,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "e084af87d395c3a343a4915bfcf2f832c45a0138e82fc06f5b67db7f44ca5add",
-    "2326bc5a40f0d48d226a7db8cdf7f9365ea939502c514b35532cea38d25f985c",
-    "ffe6d4dcd7c8b91c76860ceff28ca4c2d249c616b9fcc88a804d9e4b0eee4181",
+    "d22b8e9610e4f867d765d6ae429a439078adc7ef69acfaf37480c5d94284a4d2",
+    "3167de74295f6a82320617723e6fdb9f8ba0cbbdac226ccfa5fdbda8ce0c2ec2",
+    "9e82b9b1acda61416bcd5f77e02b27564e2742c0b9ad20fa2c726dde0f91f236",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -576,7 +627,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "348afa905d86edf507d333d021b5edef112b90982b532f7ea98b3fc528dca829";
+const TOLD_DIGEST: &str = "93c8e6c48df3e50c05eeb4c27f25df887ff85d74c8031266a37959cced880000";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -791,7 +842,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 50] = [
+    let edits: [Edit; 56] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -807,6 +858,14 @@ fn impossible_states_are_refused() {
         |s| Arc::make_mut(&mut s.shards[0].epochs[1]).superseded = Some(Slot(1_000)),
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).recovered = Some(Slot(1_000)),
         |s| Arc::make_mut(&mut s.shards[0].epochs[0]).forced[0].slot = Slot(1_000),
+        |s| s.cluster.configured = Slot(1_000),
+        |s| {
+            s.cluster.change = None;
+            s.cluster.elected = Slot(1_000);
+        },
+        |s| node_of(s).changed = Slot(1_000),
+        // The change that waits was asked of these voters.
+        |s| s.cluster.elected = Slot(change_of(s).requested.0 + 1),
         |s| s.cluster.version = 0,
         |s| s.next_node = NodeId(5),
         |s| s.next_replica = ReplicaId(5),
@@ -830,6 +889,9 @@ fn impossible_states_are_refused() {
         |s| report_in(s, 1, 0),
         |s| report_in(s, 2, 1_000),
         |s| report_in(s, 9, 0),
+        // It has booted and does not vote.
+        |s| report_in(s, 5, 0),
+        |s| change_of(s).cancelled = change_of(s).voters.pop().is_some(),
         |s| {
             node_of(s).boot = None;
             node_of(s).record = Record::default();

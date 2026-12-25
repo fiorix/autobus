@@ -100,7 +100,11 @@ enum Commands {
     Read(cmd_read::ReadArgs),
     /// Show cluster overview, settings, voters, and applied registry slot.
     Info(cmd_admin::InfoArgs),
-    /// Inspect cluster nodes.
+    /// Inspect or change mutable cluster settings.
+    Config(cmd_admin::ConfigArgs),
+    /// Cluster-wide administrative operations.
+    Cluster(cmd_admin::ClusterArgs),
+    /// Inspect and manage cluster nodes.
     Node(cmd_admin::NodeArgs),
     /// Inspect cluster shards and epoch recovery state.
     Shard(cmd_admin::ShardArgs),
@@ -196,6 +200,8 @@ fn main() -> ExitCode {
             Commands::Pub(args) => cmd_pub::run(&cli.global, args).await,
             Commands::Read(args) => cmd_read::run(&cli.global, args).await,
             Commands::Info(args) => cmd_admin::run_info(&cli.global, args).await,
+            Commands::Config(args) => cmd_admin::run_config(&cli.global, args).await,
+            Commands::Cluster(args) => cmd_admin::run_cluster(&cli.global, args).await,
             Commands::Node(args) => cmd_admin::run_node(&cli.global, args).await,
             Commands::Shard(args) => cmd_admin::run_shard(&cli.global, args).await,
             Commands::Token(args) => cmd_admin::run_token(&cli.global, args).await,

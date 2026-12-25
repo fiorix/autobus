@@ -1,4 +1,4 @@
-//! Admin CLI subcommands (`info`, `node`, `shard`, `token`, `key`).
+//! Admin CLI subcommands (`info`, `config`, `cluster`, `node`, `shard`, `token`, `key`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -10,22 +10,25 @@ use autobus_core::id::{
     ClusterId, Epoch, GenerationId, Incarnation, JoinToken, NodeId, Offset, ShardId, TokenId,
 };
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained};
-use autobus_core::registry::ReviewedEnd;
+use autobus_core::registry::{ReviewedEnd, SettingsChange};
 use autobus_nats::{
-    Client, ClientError, ClusterInfoResponse, ForceEndPlanEntry, ForceEndPlanExcluded, KeyInfo,
-    KeyListRequest, KeyListResponse, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NodeInfo,
-    NodeListRequest, NodeListResponse, NodePromoteRequest, OffsetRangeInfo, ReviewedEndInfo,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndRequest,
-    ShardForceEndResponse, ShardInfoResponse, ShardListRequest, ShardListResponse, ShardSummary,
-    TokenCreateRequest, TokenInfo, TokenListRequest, TokenListResponse, decode_user_public_key,
-    encode_lower_hex, format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64,
-    parse_lower_hex, parse_roles, roles_to_strings,
+    Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
+    ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
+    ForceEndPlanEntry, ForceEndPlanExcluded, KeyInfo, KeyListRequest, KeyListResponse,
+    LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NodeDemoteRequest, NodeDemoteResponse,
+    NodeDrainRequest, NodeDrainResponse, NodeInfo, NodeListRequest, NodeListResponse,
+    NodePromoteRequest, NodePromoteResponse, NodeUndrainRequest, NodeUndrainResponse,
+    OffsetRangeInfo, ReviewedEndInfo, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
+    ShardForceEndRequest, ShardForceEndResponse, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, ShardSummary, TokenCreateRequest, TokenInfo, TokenListRequest,
+    TokenListResponse, decode_user_public_key, encode_lower_hex, format_unheld_down_nodes_warning,
+    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
-use crate::duration::parse_duration;
+use crate::duration::{parse_byte_size, parse_duration};
 use crate::{
     EXIT_AUTH, EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, EXIT_RETRYABLE, GlobalOpts, build_client_config,
 };
@@ -33,6 +36,138 @@ use crate::{
 /// Arguments for `autobus info`.
 #[derive(Args, Debug)]
 pub struct InfoArgs {}
+
+/// Arguments for `autobus config`.
+#[derive(Args, Debug)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    command: ConfigCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCommand {
+    /// Show all mutable cluster settings and the slot that configured them.
+    Get(ConfigGetArgs),
+    /// Change one or more mutable cluster settings.
+    Set(Box<ConfigSetArgs>),
+}
+
+/// Arguments for `autobus config get`.
+#[derive(Args, Debug)]
+pub struct ConfigGetArgs {}
+
+/// Arguments for `autobus config set`.
+#[derive(Args, Debug, Default)]
+pub struct ConfigSetArgs {
+    /// Replicas per new epoch (`1` or `3`).
+    #[arg(long, value_name = "R")]
+    pub replication: Option<u8>,
+
+    /// Age after which released records can be trimmed (e.g. `72h`).
+    #[arg(long, value_name = "DUR")]
+    pub retention: Option<String>,
+
+    /// Deduplication window of new epochs (e.g. `2m`).
+    #[arg(long, value_name = "DUR")]
+    pub dedup_window: Option<String>,
+
+    /// Interval of node heartbeats, reverse probes and ingress barriers (e.g. `1s`).
+    #[arg(long, value_name = "DUR")]
+    pub liveness_interval: Option<String>,
+
+    /// Local time a proposer waits after a base tick applies (e.g. `1s`).
+    #[arg(long, value_name = "DUR")]
+    pub tick_interval: Option<String>,
+
+    /// Silence after which a node is suspected (e.g. `5s`).
+    #[arg(long, value_name = "DUR")]
+    pub node_timeout: Option<String>,
+
+    /// Silence from a replica after which its sequencer asks for a reseat (e.g. `3s`).
+    #[arg(long, value_name = "DUR")]
+    pub store_timeout: Option<String>,
+
+    /// Window in which repeated reseats of a shard move its sequencer (e.g. `30s`).
+    #[arg(long, value_name = "DUR")]
+    pub reseat_cooldown: Option<String>,
+
+    /// Polling interval of nodes that follow decided slots (takes effect on next start).
+    #[arg(long, value_name = "DUR")]
+    pub follow_interval: Option<String>,
+
+    /// Largest registry time advance one tick can carry (e.g. `60s`).
+    #[arg(long, value_name = "DUR")]
+    pub max_tick_delta: Option<String>,
+
+    /// Delay before placing unassigned shards on a cold start (e.g. `30s`).
+    #[arg(long, value_name = "DUR")]
+    pub placement_holddown: Option<String>,
+
+    /// Background rebalance pace in shards per minute (`0` disables it).
+    #[arg(long, value_name = "N")]
+    pub trickle_rebalance_rate: Option<u32>,
+
+    /// Registry time without a transition before the next recovery candidate takes over.
+    #[arg(long, value_name = "DUR")]
+    pub recovery_takeover_timeout: Option<String>,
+
+    /// Interval between fresh TLS dials of each node (e.g. `60s`).
+    #[arg(long, value_name = "DUR")]
+    pub fresh_dial_interval: Option<String>,
+
+    /// Total time a sequencer accepts `behind` and `busy` replies before asking for a reseat.
+    #[arg(long, value_name = "DUR")]
+    pub lag_reply_budget: Option<String>,
+
+    /// Wait after the first fence receipt for remaining clean answers (e.g. `500ms`).
+    #[arg(long, value_name = "DUR")]
+    pub seal_clean_wait: Option<String>,
+
+    /// Planned handoffs in progress at once (`0` pauses new ones).
+    #[arg(long, value_name = "N")]
+    pub max_planned_moves: Option<u32>,
+
+    /// Handoffs that may sit in the stalled set.
+    #[arg(long, value_name = "N")]
+    pub max_stalled_moves: Option<u32>,
+
+    /// Encoded bytes a shard may accept while a predecessor is unrecovered (e.g. `64MiB`).
+    #[arg(long, value_name = "SIZE")]
+    pub unrecovered_write_cap_bytes: Option<String>,
+
+    /// Registry time a shard may accept writes while a predecessor is unrecovered (e.g. `10m`).
+    #[arg(long, value_name = "DUR")]
+    pub unrecovered_write_cap_age: Option<String>,
+
+    /// Rehearse the change against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Pass over forceable safety concerns.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `autobus cluster`.
+#[derive(Args, Debug)]
+pub struct ClusterArgs {
+    #[command(subcommand)]
+    command: ClusterCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ClusterCommand {
+    /// Call off a recorded voter change that has not yet been decided.
+    CancelVoters(ClusterCancelVotersArgs),
+}
+
+/// Arguments for `autobus cluster cancel-voters`.
+#[derive(Args, Debug)]
+pub struct ClusterCancelVotersArgs {
+    /// Rehearse the cancellation against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+}
 
 /// Arguments for `autobus node`.
 #[derive(Args, Debug)]
@@ -45,8 +180,42 @@ pub struct NodeArgs {
 enum NodeCommand {
     /// List registered cluster nodes and their liveness state.
     List(NodeListArgs),
+    /// Drain a node so it stops receiving new seats and moves its shards away.
+    Drain(NodeDrainArgs),
+    /// Return a draining node to active seat-taking.
+    Undrain(NodeUndrainArgs),
     /// Promote one or more nodes into the consensus voter set.
     Promote(NodePromoteArgs),
+    /// Remove a node from the consensus voter set.
+    Demote(NodeDemoteArgs),
+}
+
+/// Arguments for `autobus node drain`.
+#[derive(Args, Debug)]
+pub struct NodeDrainArgs {
+    /// Numeric node ID to drain.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// Rehearse the drain against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Pass over forceable safety concerns.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `autobus node undrain`.
+#[derive(Args, Debug)]
+pub struct NodeUndrainArgs {
+    /// Numeric node ID to undrain.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// Rehearse the undrain against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `autobus node promote`.
@@ -55,6 +224,22 @@ pub struct NodePromoteArgs {
     /// One or more numeric node IDs to add to the voter set.
     #[arg(required = true, num_args = 1.., value_name = "NODE")]
     pub nodes: Vec<u64>,
+
+    /// Rehearse the promotion against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `autobus node demote`.
+#[derive(Args, Debug)]
+pub struct NodeDemoteArgs {
+    /// Numeric node ID of the voter to demote.
+    #[arg(value_name = "NODE")]
+    pub node: u64,
+
+    /// Rehearse the demotion against the registry without proposing anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `autobus node list`.
@@ -330,6 +515,20 @@ struct TokenCreateJsonOutput {
     roles: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct ConfigGetJsonOutput {
+    configured_slot: u64,
+    settings: ClusterSettingsInfo,
+}
+
+#[derive(Serialize)]
+struct NodeDrainJsonOutput {
+    #[serde(flatten)]
+    response: NodeDrainResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shards_to_give_up: Option<u32>,
+}
+
 /// Runs `autobus info` and returns the process exit code.
 pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
     let (mut client, op_timeout) = match connect_admin_client(global, "info").await {
@@ -337,15 +536,179 @@ pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
         Err(code) => return code,
     };
 
+    let info = match fetch_cluster_info(&mut client, global, "info", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("info", |out| {
+        if global.json {
+            write_json_line(out, &info)
+        } else {
+            write_cluster_info_text(out, &info)
+        }
+    })
+}
+
+/// Runs `autobus config ...` and returns the process exit code.
+pub async fn run_config(global: &GlobalOpts, args: ConfigArgs) -> u8 {
+    match args.command {
+        ConfigCommand::Get(get) => run_config_get(global, get).await,
+        ConfigCommand::Set(set) => run_config_set(global, *set).await,
+    }
+}
+
+async fn run_config_get(global: &GlobalOpts, _args: ConfigGetArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "config get").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    let info = match fetch_cluster_info(&mut client, global, "config get", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    client.close().await;
+
+    write_stdout("config get", |out| {
+        if global.json {
+            write_json_line(
+                out,
+                &ConfigGetJsonOutput {
+                    configured_slot: info.configured_slot,
+                    settings: info.settings,
+                },
+            )
+        } else {
+            write_config_get_text(out, info.configured_slot, &info.settings)
+        }
+    })
+}
+
+fn parse_opt_duration_ms(flag: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let dur = parse_duration(s).map_err(|err| format!("invalid {flag}: {err}"))?;
+    let ms =
+        u64::try_from(dur.as_millis()).map_err(|_| format!("invalid {flag}: duration overflow"))?;
+    Ok(Some(ms))
+}
+
+fn parse_opt_byte_size(flag: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    parse_byte_size(s)
+        .map(Some)
+        .map_err(|err| format!("invalid {flag}: {err}"))
+}
+
+fn build_config_set_request(args: &ConfigSetArgs) -> Result<ConfigSetRequest, String> {
+    let req = ConfigSetRequest {
+        expect: None,
+        force: args.force,
+        dry_run: args.dry_run,
+        replication: args.replication,
+        retention_ms: parse_opt_duration_ms("--retention", args.retention.as_deref())?,
+        dedup_window_ms: parse_opt_duration_ms("--dedup-window", args.dedup_window.as_deref())?,
+        liveness_interval_ms: parse_opt_duration_ms(
+            "--liveness-interval",
+            args.liveness_interval.as_deref(),
+        )?,
+        tick_interval_ms: parse_opt_duration_ms("--tick-interval", args.tick_interval.as_deref())?,
+        node_timeout_ms: parse_opt_duration_ms("--node-timeout", args.node_timeout.as_deref())?,
+        store_timeout_ms: parse_opt_duration_ms("--store-timeout", args.store_timeout.as_deref())?,
+        reseat_cooldown_ms: parse_opt_duration_ms(
+            "--reseat-cooldown",
+            args.reseat_cooldown.as_deref(),
+        )?,
+        follow_interval_ms: parse_opt_duration_ms(
+            "--follow-interval",
+            args.follow_interval.as_deref(),
+        )?,
+        max_tick_delta_ms: parse_opt_duration_ms(
+            "--max-tick-delta",
+            args.max_tick_delta.as_deref(),
+        )?,
+        placement_holddown_ms: parse_opt_duration_ms(
+            "--placement-holddown",
+            args.placement_holddown.as_deref(),
+        )?,
+        trickle_rebalance_rate: args.trickle_rebalance_rate,
+        recovery_takeover_timeout_ms: parse_opt_duration_ms(
+            "--recovery-takeover-timeout",
+            args.recovery_takeover_timeout.as_deref(),
+        )?,
+        fresh_dial_interval_ms: parse_opt_duration_ms(
+            "--fresh-dial-interval",
+            args.fresh_dial_interval.as_deref(),
+        )?,
+        lag_reply_budget_ms: parse_opt_duration_ms(
+            "--lag-reply-budget",
+            args.lag_reply_budget.as_deref(),
+        )?,
+        seal_clean_wait_ms: parse_opt_duration_ms(
+            "--seal-clean-wait",
+            args.seal_clean_wait.as_deref(),
+        )?,
+        max_planned_moves: args.max_planned_moves,
+        max_stalled_moves: args.max_stalled_moves,
+        unrecovered_write_cap_bytes: parse_opt_byte_size(
+            "--unrecovered-write-cap-bytes",
+            args.unrecovered_write_cap_bytes.as_deref(),
+        )?,
+        unrecovered_write_cap_age_ms: parse_opt_duration_ms(
+            "--unrecovered-write-cap-age",
+            args.unrecovered_write_cap_age.as_deref(),
+        )?,
+    };
+    if req.to_settings_change() == SettingsChange::default() {
+        return Err("at least one setting must be specified".into());
+    }
+    Ok(req)
+}
+
+async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
+    let mut req = match build_config_set_request(&args) {
+        Ok(req) => req,
+        Err(msg) => {
+            eprintln!("autobus config set: {msg}");
+            return EXIT_INVALID_ARG;
+        }
+    };
+
+    let (mut client, op_timeout) = match connect_admin_client(global, "config set").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read configured_slot once and pin it as `expect` across all retries.
+    let info = match fetch_cluster_info(&mut client, global, "config set", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    req.expect = Some(info.configured_slot);
+
     let start = Instant::now();
     let mut attempt: u32 = 0;
-    let info = loop {
-        match client.cluster_info().await {
-            Ok(info) => break info,
+    let resp = loop {
+        match client.config_set(&req).await {
+            Ok(resp) => break resp,
             Err(err) => {
-                if let Err(code) = maybe_retry_admin(
+                if let Err(code) = maybe_retry_ops_admin(
                     global,
-                    "info",
+                    "config set",
                     start,
                     op_timeout,
                     &mut attempt,
@@ -362,11 +725,73 @@ pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
     };
     client.close().await;
 
-    write_stdout("info", |out| {
+    write_stdout("config set", |out| {
         if global.json {
-            write_json_line(out, &info)
+            write_json_line(out, &resp)
         } else {
-            write_cluster_info_text(out, &info)
+            write_config_set_text(out, &resp)
+        }
+    })
+}
+
+/// Runs `autobus cluster ...` and returns the process exit code.
+pub async fn run_cluster(global: &GlobalOpts, args: ClusterArgs) -> u8 {
+    match args.command {
+        ClusterCommand::CancelVoters(cancel) => run_cluster_cancel_voters(global, cancel).await,
+    }
+}
+
+async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVotersArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "cluster cancel-voters").await
+    {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read pending voter change slot once and pin it as `requested` across all retries.
+    let info =
+        match fetch_cluster_info(&mut client, global, "cluster cancel-voters", op_timeout).await {
+            Ok(info) => info,
+            Err(code) => {
+                client.close().await;
+                return code;
+            }
+        };
+    let req = ClusterCancelVotersRequest {
+        requested: Some(info.voter_change.map_or(0, |c| c.requested_slot)),
+        dry_run: args.dry_run,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.cancel_voters(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_ops_admin(
+                    global,
+                    "cluster cancel-voters",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("cluster cancel-voters", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_cluster_cancel_voters_text(out, &resp)
         }
     })
 }
@@ -375,14 +800,155 @@ pub async fn run_info(global: &GlobalOpts, _args: InfoArgs) -> u8 {
 pub async fn run_node(global: &GlobalOpts, args: NodeArgs) -> u8 {
     match args.command {
         NodeCommand::List(list) => run_node_list(global, list).await,
+        NodeCommand::Drain(drain) => run_node_drain(global, drain).await,
+        NodeCommand::Undrain(undrain) => run_node_undrain(global, undrain).await,
         NodeCommand::Promote(promote) => run_node_promote(global, promote).await,
+        NodeCommand::Demote(demote) => run_node_demote(global, demote).await,
     }
 }
 
+async fn run_node_drain(global: &GlobalOpts, args: NodeDrainArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node drain").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot once from NODE.LIST and pin it across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node drain", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = nodes
+        .iter()
+        .find(|n| n.node_id == args.node)
+        .map_or(0, |n| n.changed_slot);
+    let req = NodeDrainRequest {
+        node: args.node,
+        expect: Some(expect),
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.drain_node(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_ops_admin(
+                    global,
+                    "node drain",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+
+    let shards_to_give_up = if !resp.dry_run {
+        fetch_all_nodes(&mut client, global, "node drain", op_timeout)
+            .await
+            .ok()
+            .and_then(|after| {
+                after
+                    .into_iter()
+                    .find(|n| n.node_id == resp.node)
+                    .map(|n| n.shards_to_give_up)
+            })
+    } else {
+        None
+    };
+    client.close().await;
+
+    write_stdout("node drain", |out| {
+        if global.json {
+            write_json_line(
+                out,
+                &NodeDrainJsonOutput {
+                    response: resp,
+                    shards_to_give_up,
+                },
+            )
+        } else {
+            write_node_drain_text(out, &resp, shards_to_give_up)
+        }
+    })
+}
+
+async fn run_node_undrain(global: &GlobalOpts, args: NodeUndrainArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node undrain").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read node.changed_slot once from NODE.LIST and pin it across all retries.
+    let nodes = match fetch_all_nodes(&mut client, global, "node undrain", op_timeout).await {
+        Ok(nodes) => nodes,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let expect = nodes
+        .iter()
+        .find(|n| n.node_id == args.node)
+        .map_or(0, |n| n.changed_slot);
+    let req = NodeUndrainRequest {
+        node: args.node,
+        expect: Some(expect),
+        dry_run: args.dry_run,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.undrain_node(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_ops_admin(
+                    global,
+                    "node undrain",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("node undrain", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_node_undrain_text(out, &resp)
+        }
+    })
+}
+
 async fn run_node_promote(global: &GlobalOpts, args: NodePromoteArgs) -> u8 {
-    let req = NodePromoteRequest {
+    let mut req = NodePromoteRequest {
         nodes: args.nodes,
         expect: None,
+        dry_run: args.dry_run,
     };
     if let Err(msg) = req.parse_and_validate() {
         eprintln!("autobus node promote: {msg}");
@@ -394,13 +960,23 @@ async fn run_node_promote(global: &GlobalOpts, args: NodePromoteArgs) -> u8 {
         Err(code) => return code,
     };
 
+    // Read elected_slot once from INFO and pin it as `expect` across all retries.
+    let info = match fetch_cluster_info(&mut client, global, "node promote", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    req.expect = Some(info.elected_slot);
+
     let start = Instant::now();
     let mut attempt: u32 = 0;
     let resp = loop {
         match client.promote_nodes(&req).await {
             Ok(resp) => break resp,
             Err(err) => {
-                if let Err(code) = maybe_retry_admin(
+                if let Err(code) = maybe_retry_ops_admin(
                     global,
                     "node promote",
                     start,
@@ -423,7 +999,61 @@ async fn run_node_promote(global: &GlobalOpts, args: NodePromoteArgs) -> u8 {
         if global.json {
             write_json_line(out, &resp)
         } else {
-            writeln!(out, "voters: {}", join_u32(&resp.voters))
+            write_node_promote_text(out, &resp)
+        }
+    })
+}
+
+async fn run_node_demote(global: &GlobalOpts, args: NodeDemoteArgs) -> u8 {
+    let (mut client, op_timeout) = match connect_admin_client(global, "node demote").await {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+
+    // Read elected_slot once from INFO and pin it as `expect` across all retries.
+    let info = match fetch_cluster_info(&mut client, global, "node demote", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
+        }
+    };
+    let req = NodeDemoteRequest {
+        node: args.node,
+        expect: Some(info.elected_slot),
+        dry_run: args.dry_run,
+    };
+
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    let resp = loop {
+        match client.demote_node(&req).await {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if let Err(code) = maybe_retry_ops_admin(
+                    global,
+                    "node demote",
+                    start,
+                    op_timeout,
+                    &mut attempt,
+                    &mut client,
+                    err,
+                )
+                .await
+                {
+                    client.close().await;
+                    return code;
+                }
+            }
+        }
+    };
+    client.close().await;
+
+    write_stdout("node demote", |out| {
+        if global.json {
+            write_json_line(out, &resp)
+        } else {
+            write_node_demote_text(out, &resp)
         }
     })
 }
@@ -2883,6 +3513,25 @@ async fn connect_admin_client(global: &GlobalOpts, cmd: &str) -> Result<(Client,
     }
 }
 
+async fn fetch_cluster_info(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+) -> Result<ClusterInfoResponse, u8> {
+    let start = Instant::now();
+    let mut attempt: u32 = 0;
+    loop {
+        match client.cluster_info().await {
+            Ok(info) => return Ok(info),
+            Err(err) => {
+                maybe_retry_admin(global, cmd, start, op_timeout, &mut attempt, client, err)
+                    .await?;
+            }
+        }
+    }
+}
+
 async fn maybe_retry_admin(
     global: &GlobalOpts,
     cmd: &str,
@@ -2923,6 +3572,304 @@ async fn maybe_retry_admin(
     }
 }
 
+/// Retry helper for pinned-slot operator commands where repeating the exact
+/// same command (with the same `expect`/`requested` slot) after a lost answer
+/// (`unknown_outcome`, disconnect, or timeout) is safe.
+async fn maybe_retry_ops_admin(
+    global: &GlobalOpts,
+    cmd: &str,
+    start: Instant,
+    op_timeout: Duration,
+    attempt: &mut u32,
+    client: &mut Client,
+    err: ClientError,
+) -> Result<(), u8> {
+    if let ClientError::Server(ref env) = err
+        && env.error.reason == "unknown_outcome"
+        && start.elapsed() < op_timeout
+    {
+        *attempt = attempt.saturating_add(1);
+        if global.verbose {
+            eprintln!(
+                "autobus {cmd}: retrying with same slot after {} ({})",
+                env.error.code, env.error.description
+            );
+        }
+        if *attempt >= 2 {
+            let _ = client.reconnect().await;
+        }
+        tokio::time::sleep(Duration::from_millis(
+            (50u64 << (*attempt).min(5)).min(1_000),
+        ))
+        .await;
+        return Ok(());
+    }
+    maybe_retry_admin(global, cmd, start, op_timeout, attempt, client, err).await
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "0ms".to_owned();
+    }
+    let mut rem = ms;
+    let mut out = String::new();
+    for (unit, scale) in [
+        ("d", 86_400_000u64),
+        ("h", 3_600_000),
+        ("m", 60_000),
+        ("s", 1_000),
+        ("ms", 1),
+    ] {
+        let count = rem / scale;
+        if count > 0 {
+            out.push_str(&format!("{count}{unit}"));
+            rem %= scale;
+        }
+    }
+    out
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes == 0 {
+        "0B".to_owned()
+    } else if bytes.is_multiple_of(GIB) {
+        format!("{}GiB", bytes / GIB)
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{}MiB", bytes / MIB)
+    } else if bytes.is_multiple_of(KIB) {
+        format!("{}KiB", bytes / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn write_config_get_text(
+    out: &mut impl Write,
+    configured_slot: u64,
+    s: &ClusterSettingsInfo,
+) -> io::Result<()> {
+    writeln!(out, "configured_slot: {configured_slot}")?;
+    writeln!(out, "replication: {}", s.replication)?;
+    writeln!(out, "retention: {}", format_duration_ms(s.retention_ms))?;
+    writeln!(
+        out,
+        "dedup-window: {}",
+        format_duration_ms(s.dedup_window_ms)
+    )?;
+    writeln!(
+        out,
+        "liveness-interval: {}",
+        format_duration_ms(s.liveness_interval_ms)
+    )?;
+    writeln!(
+        out,
+        "tick-interval: {}",
+        format_duration_ms(s.tick_interval_ms)
+    )?;
+    writeln!(
+        out,
+        "node-timeout: {}",
+        format_duration_ms(s.node_timeout_ms)
+    )?;
+    writeln!(
+        out,
+        "store-timeout: {}",
+        format_duration_ms(s.store_timeout_ms)
+    )?;
+    writeln!(
+        out,
+        "reseat-cooldown: {}",
+        format_duration_ms(s.reseat_cooldown_ms)
+    )?;
+    writeln!(
+        out,
+        "follow-interval: {}",
+        format_duration_ms(s.follow_interval_ms)
+    )?;
+    writeln!(
+        out,
+        "max-tick-delta: {}",
+        format_duration_ms(s.max_tick_delta_ms)
+    )?;
+    writeln!(
+        out,
+        "placement-holddown: {}",
+        format_duration_ms(s.placement_holddown_ms)
+    )?;
+    writeln!(out, "trickle-rebalance-rate: {}", s.trickle_rebalance_rate)?;
+    writeln!(
+        out,
+        "recovery-takeover-timeout: {}",
+        format_duration_ms(s.recovery_takeover_timeout_ms)
+    )?;
+    writeln!(
+        out,
+        "fresh-dial-interval: {}",
+        format_duration_ms(s.fresh_dial_interval_ms)
+    )?;
+    writeln!(
+        out,
+        "lag-reply-budget: {}",
+        format_duration_ms(s.lag_reply_budget_ms)
+    )?;
+    writeln!(
+        out,
+        "seal-clean-wait: {}",
+        format_duration_ms(s.seal_clean_wait_ms)
+    )?;
+    writeln!(out, "max-planned-moves: {}", s.max_planned_moves)?;
+    writeln!(out, "max-stalled-moves: {}", s.max_stalled_moves)?;
+    writeln!(
+        out,
+        "unrecovered-write-cap-bytes: {}",
+        format_byte_size(s.unrecovered_write_cap_bytes)
+    )?;
+    writeln!(
+        out,
+        "unrecovered-write-cap-age: {}",
+        format_duration_ms(s.unrecovered_write_cap_age_ms)
+    )?;
+    Ok(())
+}
+
+fn write_config_set_text(out: &mut impl Write, resp: &ConfigSetResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(out, "config would update (expect_slot={})", resp.expect)?;
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "config updated (changed_slot={slot}, expect_slot={})",
+            resp.expect
+        )?;
+    } else {
+        writeln!(out, "config updated (expect_slot={})", resp.expect)?;
+    }
+    if let Some(note) = &resp.note {
+        writeln!(out, "note: {note}")?;
+    }
+    Ok(())
+}
+
+fn write_node_drain_text(
+    out: &mut impl Write,
+    resp: &NodeDrainResponse,
+    shards_to_give_up: Option<u32>,
+) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} would drain (expect_slot={})",
+            resp.node, resp.expect
+        )?;
+    } else {
+        match resp.changed_slot {
+            Some(slot) => writeln!(
+                out,
+                "node {} draining (changed_slot={slot}, expect_slot={})",
+                resp.node, resp.expect
+            )?,
+            None => writeln!(
+                out,
+                "node {} draining (expect_slot={})",
+                resp.node, resp.expect
+            )?,
+        }
+        match shards_to_give_up {
+            Some(1) => writeln!(
+                out,
+                "1 shard still has to leave node {}; check progress with: autobus node list",
+                resp.node
+            )?,
+            Some(n) => writeln!(
+                out,
+                "{n} shards still have to leave node {}; check progress with: autobus node list",
+                resp.node
+            )?,
+            None => writeln!(out, "check drain progress with: autobus node list")?,
+        }
+    }
+    Ok(())
+}
+
+fn write_node_undrain_text(out: &mut impl Write, resp: &NodeUndrainResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} would undrain (expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else if let Some(slot) = resp.changed_slot {
+        writeln!(
+            out,
+            "node {} active (changed_slot={slot}, expect_slot={})",
+            resp.node, resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "node {} active (expect_slot={})",
+            resp.node, resp.expect
+        )
+    }
+}
+
+fn write_node_promote_text(out: &mut impl Write, resp: &NodePromoteResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "voters would become: {} (expect_slot={})",
+            join_u32(&resp.voters),
+            resp.expect
+        )
+    } else {
+        writeln!(out, "voters: {}", join_u32(&resp.voters))
+    }
+}
+
+fn write_node_demote_text(out: &mut impl Write, resp: &NodeDemoteResponse) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "node {} would be demoted; voters would become: {} (expect_slot={})",
+            resp.node,
+            join_u32(&resp.voters),
+            resp.expect
+        )
+    } else {
+        writeln!(
+            out,
+            "node {} demotion recorded; voters: {} (expect_slot={})",
+            resp.node,
+            join_u32(&resp.voters),
+            resp.expect
+        )
+    }
+}
+
+fn write_cluster_cancel_voters_text(
+    out: &mut impl Write,
+    resp: &ClusterCancelVotersResponse,
+) -> io::Result<()> {
+    if resp.dry_run {
+        writeln!(out, "dry run: nothing was changed")?;
+        writeln!(
+            out,
+            "pending voter change at slot {} would be cancelled",
+            resp.requested
+        )
+    } else {
+        writeln!(out, "voter change at slot {} cancelled", resp.requested)
+    }
+}
+
 fn write_stdout(cmd: &str, f: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -> u8 {
     let mut stdout = io::stdout().lock();
     if let Err(err) = f(&mut stdout).and_then(|()| stdout.flush()) {
@@ -2953,12 +3900,14 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
     writeln!(out, "active_tokens: {}", info.active_tokens)?;
     writeln!(out, "max_payload: {}", info.max_payload)?;
     writeln!(out, "max_dedup_window_ms: {}", info.max_dedup_window_ms)?;
+    writeln!(out, "configured_slot: {}", info.configured_slot)?;
+    writeln!(out, "elected_slot: {}", info.elected_slot)?;
     writeln!(out, "voters: {}", join_u32(&info.voters))?;
     if !info.voter_nodes.is_empty() {
         writeln!(out, "voter_nodes: {}", join_u64(&info.voter_nodes))?;
     }
     if let Some(change) = &info.voter_change {
-        writeln!(
+        write!(
             out,
             "voter_change: requested={} effective={} target=[{}]",
             change.requested_slot,
@@ -2967,7 +3916,20 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
             join_u32(&change.voters)
         )?;
+        if change.cancelled {
+            write!(out, " cancelled=true")?;
+        }
+        writeln!(out)?;
     }
+    write!(
+        out,
+        "moves: waiting={} running={} stalled={}",
+        info.moves.waiting, info.moves.running, info.moves.stalled
+    )?;
+    if !info.moves.has_place {
+        write!(out, " (no place for new epochs)")?;
+    }
+    writeln!(out)?;
     writeln!(out, "replication: {}", info.settings.replication)?;
     writeln!(out, "retention_ms: {}", info.settings.retention_ms)?;
     writeln!(out, "dedup_window_ms: {}", info.settings.dedup_window_ms)?;
@@ -2979,15 +3941,17 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
 fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
     writeln!(
         out,
-        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL"
+        "NODE\tREPLICA\tSTATE\tFULL\tTO_LEAVE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL"
     )?;
     for n in &resp.nodes {
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             n.node_id,
             n.replica_id,
             n.state,
+            if n.full { "yes" } else { "no" },
+            n.shards_to_give_up,
             if n.up { "yes" } else { "no" },
             if n.voter { "yes" } else { "no" },
             if n.roles.is_empty() {
@@ -3215,6 +4179,17 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
     )?;
     writeln!(out, "id_ready: {}", info.id_ready)?;
     writeln!(out, "stalled: {}", info.stalled)?;
+    if info.has_to_move {
+        let wait_desc = match info.move_waiting_for.as_deref() {
+            Some("node") => "waiting for an eligible node",
+            Some("slot") => "waiting for a free slot",
+            Some(other) => other,
+            None => "waiting",
+        };
+        writeln!(out, "has_to_move: true ({wait_desc})")?;
+    } else {
+        writeln!(out, "has_to_move: false")?;
+    }
     if let Some(cap) = &info.write_cap {
         writeln!(
             out,
@@ -3463,6 +4438,40 @@ fn join_u64(values: &[u64]) -> String {
         .join(",")
 }
 
+fn write_unsafe_refusal(
+    out: &mut impl Write,
+    cmd: &str,
+    concerns: &[ConcernInfo],
+) -> io::Result<()> {
+    writeln!(out, "autobus {cmd}: refused as unsafe:")?;
+    let mut forceable_count = 0usize;
+    let mut blocking_count = 0usize;
+    for concern in concerns {
+        let base = concern
+            .description
+            .trim_end_matches("; retry with force to override")
+            .trim_end_matches("; cannot be overridden with force");
+        if concern.forceable {
+            forceable_count += 1;
+            writeln!(out, "  - {base} (--force passes over this)")?;
+        } else {
+            blocking_count += 1;
+            writeln!(out, "  - {base} (cannot be overridden)")?;
+        }
+    }
+    if forceable_count > 0 && blocking_count == 0 {
+        let noun = if forceable_count == 1 {
+            "this concern"
+        } else {
+            "these concerns"
+        };
+        writeln!(out, "re-run with --force to pass over {noun}")?;
+    } else if forceable_count > 0 && blocking_count > 0 {
+        writeln!(out, "cannot proceed while non-overridable concerns remain")?;
+    }
+    Ok(())
+}
+
 fn report_client_error(cmd: &str, err: ClientError) -> u8 {
     match err {
         ClientError::Auth(msg) => {
@@ -3474,6 +4483,25 @@ fn report_client_error(cmd: &str, err: ClientError) -> u8 {
             EXIT_INVALID_ARG
         }
         ClientError::Server(env) => {
+            if env.error.reason == "unsafe"
+                && let Some(concerns) = env.error.concerns.as_deref()
+                && !concerns.is_empty()
+            {
+                let mut stderr = io::stderr().lock();
+                let _ = write_unsafe_refusal(&mut stderr, cmd, concerns);
+                return EXIT_ERR;
+            }
+            if env.error.reason == "changed" {
+                match env.error.current_slot {
+                    Some(slot) => eprintln!(
+                        "autobus {cmd}: state was changed by someone else in the meantime (current slot is {slot}); inspect the current state and try again"
+                    ),
+                    None => eprintln!(
+                        "autobus {cmd}: state was changed by someone else in the meantime; inspect the current state and try again"
+                    ),
+                }
+                return EXIT_ERR;
+            }
             eprintln!("autobus {cmd}: {}", env.error.description);
             if env.error.code == 403 {
                 EXIT_AUTH
@@ -3514,6 +4542,10 @@ mod tests {
             roles: vec!["storage".into(), "sequencer".into()],
             weight: 10,
             state: "active".into(),
+            changed_slot: 1,
+            full: false,
+            draining: false,
+            shards_to_give_up: 0,
             up,
             boot_slot,
             stopped: false,
@@ -4287,6 +5319,8 @@ mod tests {
             id_hold: None,
             id_ready: false,
             stalled: true,
+            has_to_move: false,
+            move_waiting_for: None,
             epochs: vec![EpochInfo {
                 generation: gen_id.to_string(),
                 shard: 1,
@@ -4412,6 +5446,8 @@ mod tests {
                 id_hold: None,
                 id_ready: false,
                 stalled: true,
+                has_to_move: false,
+                move_waiting_for: None,
                 oldest_unresolved_age_ms: Some(10_000),
                 blocked_on: vec!["epoch-2:repair:1:7".into()],
                 loss_ranges_count: 0,
@@ -4464,6 +5500,8 @@ mod tests {
             id_hold: None,
             id_ready: true,
             stalled: false,
+            has_to_move: false,
+            move_waiting_for: None,
             epochs: vec![EpochInfo {
                 generation: gen_id.clone(),
                 shard: 0,
@@ -4665,6 +5703,207 @@ mod tests {
                 "trim_hold: not old enough (awaiting first tick after mark, retention_ms=60000, trim_after_ms=121875)\n"
             ),
             "text={dedup_unticked}"
+        );
+    }
+
+    #[test]
+    fn duration_and_byte_size_formatters_round_trip_and_config_get_names_all_20_flags() {
+        use autobus_core::registry::Settings;
+
+        for ms in [
+            0u64,
+            1,
+            200,
+            500,
+            1_000,
+            1_500,
+            5_000,
+            60_000,
+            90_000,
+            120_000,
+            600_000,
+            3_600_000,
+            259_200_000,
+            90_061_005,
+        ] {
+            let formatted = format_duration_ms(ms);
+            let parsed = parse_duration(&formatted).expect("duration parses back");
+            assert_eq!(parsed, Duration::from_millis(ms), "ms={ms} fmt={formatted}");
+        }
+        assert_eq!(format_duration_ms(259_200_000), "3d");
+        assert_eq!(format_duration_ms(120_000), "2m");
+        assert_eq!(format_duration_ms(200), "200ms");
+
+        for bytes in [
+            0u64,
+            1,
+            1023,
+            1024,
+            64 * 1024,
+            1024 * 1024,
+            64 << 20,
+            2 << 30,
+            (1 << 20) + 7,
+        ] {
+            let formatted = format_byte_size(bytes);
+            let parsed = parse_byte_size(&formatted).expect("size parses back");
+            assert_eq!(parsed, bytes, "bytes={bytes} fmt={formatted}");
+        }
+        assert_eq!(format_byte_size(64 << 20), "64MiB");
+        assert_eq!(format_byte_size(2 << 30), "2GiB");
+
+        let settings = ClusterSettingsInfo::from(&Settings::default());
+        let mut buf = Vec::new();
+        write_config_get_text(&mut buf, 42, &settings).expect("config get text");
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("configured_slot: 42\n"), "text={text}");
+        for expected in [
+            "replication: 3\n",
+            "retention: 3d\n",
+            "dedup-window: 2m\n",
+            "liveness-interval: 1s\n",
+            "tick-interval: 1s\n",
+            "node-timeout: 5s\n",
+            "store-timeout: 3s\n",
+            "reseat-cooldown: 30s\n",
+            "follow-interval: 200ms\n",
+            "max-tick-delta: 1m\n",
+            "placement-holddown: 30s\n",
+            "trickle-rebalance-rate: 1\n",
+            "recovery-takeover-timeout: 15s\n",
+            "fresh-dial-interval: 1m\n",
+            "lag-reply-budget: 10s\n",
+            "seal-clean-wait: 500ms\n",
+            "max-planned-moves: 8\n",
+            "max-stalled-moves: 8\n",
+            "unrecovered-write-cap-bytes: 64MiB\n",
+            "unrecovered-write-cap-age: 10m\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn unsafe_refusal_and_ops_listings_render_forceability_moves_draining_and_move_wait() {
+        use autobus_core::registry::{Concern, Settings};
+        use autobus_nats::{MovesInfo, VoterChangeInfo};
+
+        // Single forceable concern suggests --force.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node drain",
+            &[ConcernInfo::from(Concern::TooFewStores {
+                left: 2,
+                need: 3,
+            })],
+        )
+        .expect("render");
+        let one = String::from_utf8(buf).expect("utf8");
+        assert!(one.contains("(--force passes over this)"), "text={one}");
+        assert!(one.contains("re-run with --force"), "text={one}");
+
+        // Non-forceable concern alone NEVER suggests --force.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node demote",
+            &[ConcernInfo::from(Concern::NoMajority { left: 1, need: 2 })],
+        )
+        .expect("render");
+        let non_force = String::from_utf8(buf).expect("utf8");
+        assert!(
+            non_force.contains("(cannot be overridden)"),
+            "text={non_force}"
+        );
+        assert!(!non_force.contains("--force"), "text={non_force}");
+
+        // Mixed concerns label each line and do not suggest --force alone.
+        let mut buf = Vec::new();
+        write_unsafe_refusal(
+            &mut buf,
+            "node drain",
+            &[
+                ConcernInfo::from(Concern::NoSequencer),
+                ConcernInfo::from(Concern::NoMajority { left: 1, need: 2 }),
+            ],
+        )
+        .expect("render");
+        let mixed = String::from_utf8(buf).expect("utf8");
+        assert!(mixed.contains("(--force passes over this)"), "text={mixed}");
+        assert!(mixed.contains("(cannot be overridden)"), "text={mixed}");
+        assert!(!mixed.contains("re-run with --force"), "text={mixed}");
+
+        // INFO shows moves (including no place) and cancelled voter change.
+        let info = ClusterInfoResponse {
+            cluster_id: "11".repeat(16),
+            cluster_version: 1,
+            active_generation: Some("22".repeat(16)),
+            generations: vec!["22".repeat(16)],
+            applied_slot: 50,
+            registry_time_ms: 100_000,
+            tick_seq: 9,
+            shard_count: 4,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            configured_slot: 40,
+            elected_slot: 30,
+            voters: vec![1, 2, 3],
+            voter_nodes: vec![1, 2, 3],
+            voter_change: Some(VoterChangeInfo {
+                requested_slot: 48,
+                voters: vec![1, 2, 3, 4],
+                effective_slot: None,
+                cancelled: true,
+            }),
+            settings: ClusterSettingsInfo::from(&Settings::default()),
+            moves: MovesInfo {
+                waiting: 2,
+                running: 1,
+                stalled: 1,
+                unresolved: 2,
+                blocked: 1,
+                may_start: 7,
+                has_place: false,
+            },
+            node_count: 4,
+            active_tokens: 0,
+        };
+        let mut buf = Vec::new();
+        write_cluster_info_text(&mut buf, &info).expect("info text");
+        let info_text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            info_text.contains(
+                "voter_change: requested=48 effective=- target=[1,2,3,4] cancelled=true\n"
+            ),
+            "text={info_text}"
+        );
+        assert!(
+            info_text.contains("moves: waiting=2 running=1 stalled=1 (no place for new epochs)\n"),
+            "text={info_text}"
+        );
+
+        // NODE.LIST shows draining, full, and shards still to leave.
+        let mut n = mk_node(3, true, Some(13), true);
+        n.state = "draining".into();
+        n.draining = true;
+        n.full = true;
+        n.shards_to_give_up = 5;
+        let nl = NodeListResponse {
+            applied_slot: 50,
+            nodes: vec![n],
+            next_cursor: None,
+        };
+        let mut buf = Vec::new();
+        write_node_list_text(&mut buf, &nl).expect("node list text");
+        let nl_text = String::from_utf8(buf).expect("utf8");
+        assert!(
+            nl_text.contains("NODE\tREPLICA\tSTATE\tFULL\tTO_LEAVE\tUP"),
+            "text={nl_text}"
+        );
+        assert!(
+            nl_text.contains("3\t3\tdraining\tyes\t5\tyes"),
+            "text={nl_text}"
         );
     }
 }

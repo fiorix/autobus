@@ -104,11 +104,14 @@ fn cluster_view(state: &State) -> ClusterView {
         max_payload: cluster.max_payload,
         max_dedup_window_ms: cluster.max_dedup_window_ms,
         settings: cluster.settings.clone(),
+        configured: cluster.configured,
         voters: cluster.voters.clone(),
+        elected: cluster.elected,
         change: cluster.change.as_ref().map(|change| VoterChange {
             requested: change.requested,
             voters: change.voters.clone(),
             effective: change.effective,
+            cancelled: change.cancelled,
         }),
     }
 }
@@ -159,6 +162,8 @@ fn node_view(generation: GenerationId, node: &Node) -> NodeView {
         roles: node.roles,
         weight: node.weight,
         state: node.state,
+        changed: node.changed,
+        full: node.full,
         up: node.up,
         boot: node.boot_slot(),
         stopped: node.stopped,

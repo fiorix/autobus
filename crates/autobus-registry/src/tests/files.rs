@@ -128,6 +128,10 @@ fn a_disk_that_does_not_answer_shows_and_holds_up_nobody() {
     let mut registry = LocalRegistry::open(&dir.0, genesis(), ReplicaId(1), Box::new(()), waker())
         .expect("opened");
     assert!(!registry.disk().owes());
+    // The first thing it says, and nothing follows by itself.
+    until("no word of the voters", || {
+        matches!(registry.poll(), Some(RegistryEvent::VotersHoldAll(true)))
+    });
 
     let pipe = Pipe::replace(dir.0.join("log"));
     let before = registry.disk();

@@ -21,23 +21,24 @@ use crate::testing::disk::{Memory, aftermaths};
 use crate::voters::{Change, Decided, LEAD_TIME};
 use crate::{Admitted, OpenError, Weather};
 
-const SECOND: Duration = Duration::from_secs(1);
-const FIRST: NodeId = NodeId(1);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
+pub(super) const FIRST: NodeId = NodeId(1);
 
-fn ids(ids: &[u32]) -> Vec<ReplicaId> {
+pub(super) fn ids(ids: &[u32]) -> Vec<ReplicaId> {
     ids.iter().copied().map(ReplicaId).collect()
 }
 
-fn promote(expect: &[u32], nodes: &[u64]) -> Command {
+/// Asks for `nodes` to vote beside those that do since slot `expect`.
+pub(super) fn promote(expect: u64, nodes: &[u64]) -> Command {
     Command::Promote {
         by: ADMIN,
-        expect: ids(expect),
+        expect: Slot(expect),
         nodes: nodes.iter().copied().map(NodeId).collect(),
     }
 }
 
 /// `nodes` nodes that have booted, of which the first `voters` vote.
-fn rig(voters: usize, nodes: u64) -> Rig {
+pub(super) fn rig(voters: usize, nodes: u64) -> Rig {
     let mut rig = Rig::new(1, 1, nodes);
     for registry in [&mut rig.registry, &mut rig.restored] {
         registry.edit(|state| state.cluster.voters.truncate(voters));
@@ -72,7 +73,7 @@ fn one_voter_gets_two_more_and_then_one_at_a_time() {
         let mut rig = rig(voters.len(), 5);
         let slot = rig.registry.next_slot();
         assert_eq!(
-            rig.run(promote(voters, nodes)),
+            rig.run(promote(0, nodes)),
             outcome,
             "{voters:?} and {nodes:?}"
         );
@@ -81,6 +82,7 @@ fn one_voter_gets_two_more_and_then_one_at_a_time() {
                 requested: slot,
                 voters,
                 effective: None,
+                cancelled: false,
             },
             other => panic!("{other:?}"),
         });
@@ -93,19 +95,17 @@ fn one_voter_gets_two_more_and_then_one_at_a_time() {
 #[test]
 fn a_change_needs_an_admin_who_knows_the_voters_and_nodes_that_run() {
     let mut rig = rig(1, 4);
-    let mut stranger = promote(&[1], &[2, 3]);
+    let mut stranger = promote(0, &[2, 3]);
     if let Command::Promote { by, .. } = &mut stranger {
         *by = ClientKey([0; 32]);
     }
     assert_eq!(rig.run(stranger), Err(Rejected::NotPermitted));
-    for expect in [&[][..], &[2], &[1, 2], &[1, 1]] {
-        let voters = ids(&[1]);
-        let outcome = rig.run(promote(expect, &[2, 3]));
-        assert_eq!(outcome, Err(Rejected::VotersChanged { voters }));
-    }
+    let current = Slot(0);
+    let outcome = rig.run(promote(1, &[2, 3]));
+    assert_eq!(outcome, Err(Rejected::Changed { current }));
     rig.down(3).expect("down");
     let not_ready = |node| Err(Rejected::NotReady { node: NodeId(node) });
-    assert_eq!(rig.run(promote(&[1], &[2, 3])), not_ready(3));
+    assert_eq!(rig.run(promote(0, &[2, 3])), not_ready(3));
     let drains = |state: &mut crate::state::State| {
         let node = state.nodes.get_mut(&NodeId(2)).expect("node");
         node.state = autobus_core::registry::NodeState::Draining;
@@ -116,14 +116,14 @@ fn a_change_needs_an_admin_who_knows_the_voters_and_nodes_that_run() {
         version: 1,
         id: ID,
         from: Some(rig.incarnation(1)),
-        commands: vec![promote(&[1], &[2, 4])],
+        commands: vec![promote(0, &[2, 4])],
     };
     let entry = other.apply(other.next_slot(), &proposal).expect("next");
     assert_eq!(entry.outcomes, [not_ready(2)]);
 
-    rig.run(promote(&[1], &[2, 4])).expect("recorded");
+    rig.run(promote(0, &[2, 4])).expect("recorded");
     rig.boot(3);
-    for again in [promote(&[1], &[2, 4]), promote(&[1], &[2, 3])] {
+    for again in [promote(0, &[2, 4]), promote(0, &[2, 3])] {
         assert_eq!(rig.run(again), Err(Rejected::ChangePending));
     }
 }
@@ -131,7 +131,7 @@ fn a_change_needs_an_admin_who_knows_the_voters_and_nodes_that_run() {
 #[test]
 fn new_voters_count_from_the_slot_that_consensus_names() {
     let mut rig = rig(1, 3);
-    rig.run(promote(&[1], &[2, 3])).expect("recorded");
+    rig.run(promote(0, &[2, 3])).expect("recorded");
     let recorded = rig.registry.applied().expect("a slot");
     let mut registry = rig.registry.clone();
     let decided_in = registry.next_slot();
@@ -167,10 +167,13 @@ fn new_voters_count_from_the_slot_that_consensus_names() {
             requested: recorded,
             voters: ids(&[1, 2, 3]),
             effective: Some(from),
+            cancelled: false,
         });
         assert_eq!(view.cluster.change, change, "{slot}");
         let voters = if votes { &[1, 2, 3][..] } else { &[1] };
         assert_eq!(view.cluster.voters, ids(voters), "{slot}");
+        let elected = if votes { from } else { Slot(0) };
+        assert_eq!(view.cluster.elected, elected, "{slot}");
         // Whoever reads this much of it goes on like everybody else.
         let snapshot = registry.snapshot();
         registry = Registry::from_snapshot(&snapshot).expect("own snapshot");
@@ -178,12 +181,21 @@ fn new_voters_count_from_the_slot_that_consensus_names() {
     let mut replayed = rig.registry.clone();
     replayed.replay(slots.into_iter()).expect("replays");
     assert_eq!(replayed.snapshot(), registry.snapshot());
+
+    // A copy of the promotion was asked of other voters than there are now.
+    let again = Proposal {
+        commands: vec![promote(0, &[2, 3])],
+        ..tick(registry.next_slot())
+    };
+    let entry = registry.apply(registry.next_slot(), &again).expect("next");
+    let changed = Rejected::Changed { current: from };
+    assert_eq!(entry.outcomes, [Err(changed)]);
 }
 
 #[test]
 fn consensus_changes_only_what_somebody_asked_for() {
     let mut asked = rig(1, 4);
-    asked.run(promote(&[1], &[2, 3])).expect("recorded");
+    asked.run(promote(0, &[2, 3])).expect("recorded");
     let asked = asked.registry;
     let slot = asked.next_slot();
     let from = Slot(slot.0 + LEAD_TIME);
@@ -240,7 +252,7 @@ fn no_more_voters_are_asked_for_than_consensus_can_count() {
             version: 1,
             id: ID,
             from: Some(rig.incarnation(1)),
-            commands: vec![promote(&all, &[2])],
+            commands: vec![promote(0, &[2])],
         };
         let entry = registry
             .apply(registry.next_slot(), &proposal)
@@ -257,7 +269,7 @@ fn no_more_voters_are_asked_for_than_consensus_can_count() {
 
 /// Lets the voters advance the time as they do anyway, until the change is
 /// in effect at `node`: the slot that it begins with has to hold something.
-fn settle(network: &mut Cluster, node: NodeId) {
+pub(super) fn settle(network: &mut Cluster, node: NodeId) {
     for _ in 0..30 {
         network.pass(SECOND);
         if network.view(node).cluster.change.is_none() {
@@ -272,11 +284,11 @@ fn settle(network: &mut Cluster, node: NodeId) {
 }
 
 /// Has `node` ask for a change, waits until it holds and returns the voters.
-fn change(network: &mut Cluster, node: NodeId, nodes: &[u64]) -> Vec<ReplicaId> {
+pub(super) fn change(network: &mut Cluster, node: NodeId, nodes: &[u64]) -> Vec<ReplicaId> {
     network.catch_up(node);
     let command = Command::Promote {
         by: ADMIN,
-        expect: network.view(node).cluster.voters.clone(),
+        expect: network.view(node).cluster.elected,
         nodes: nodes.iter().copied().map(NodeId).collect(),
     };
     let voters = loop {
@@ -341,7 +353,7 @@ fn a_voter_opens_while_the_ones_to_come_are_away() {
     for pause in [0, 1, 2, 5, 50, 20_000] {
         let mut network = cluster(1, 2, 4, pause);
         network.boot_all();
-        let outcome = network.submit(FIRST, promote(&[1], &[2, 3]));
+        let outcome = network.submit(FIRST, promote(0, &[2, 3]));
         assert!(outcome.is_ok(), "{outcome:?}");
         let fixed = |network: &mut Cluster| {
             let change = network.view(FIRST).cluster.change.clone();
@@ -425,7 +437,7 @@ fn the_next_leader_makes_the_change_that_the_first_one_left() {
 const MARK: &str = "kept from somebody ";
 
 /// A command that apply refuses and a message can be told by.
-fn marked(times: usize) -> Command {
+pub(super) fn marked(times: usize) -> Command {
     let mut command = admit(9, Roles::ALL);
     if let Command::Admit { url, .. } = &mut command {
         *url = MARK.repeat(times);
@@ -433,7 +445,7 @@ fn marked(times: usize) -> Command {
     command
 }
 
-fn has_mark(bytes: &[u8]) -> bool {
+pub(super) fn has_mark(bytes: &[u8]) -> bool {
     let mut parts = bytes.windows(MARK.len());
     parts.any(|part| part == MARK.as_bytes())
 }
@@ -470,7 +482,7 @@ fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     // is decided and never what it is.
     network.lose_if(|to, _, _, bytes| to == FIRST && has_mark(bytes));
     let large = marked(10_000);
-    let request = network.send(second, promote(&[1, 2, 3], &[4]));
+    let request = network.send(second, promote(0, &[4]));
     let large = network.send(third, large);
     let slot_of = |answer| match answer {
         Some(RegistryEvent::Completed { slot, .. }) => slot,
@@ -481,7 +493,7 @@ fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     (network, requested, missing)
 }
 
-fn hold_change(network: &mut Cluster, voters: &[u64], time: Duration) {
+pub(super) fn hold_change(network: &mut Cluster, voters: &[u64], time: Duration) {
     let until = network.now() + time;
     for voter in voters.iter().copied().map(NodeId) {
         network.hold_change(voter, until);
@@ -504,6 +516,7 @@ fn first_returns(
         requested,
         voters: ids(&[1, 2, 3, 4]),
         effective: None,
+        cancelled: false,
     };
     assert_eq!(network.state(FIRST).applied(), Some(Slot(missing.0 - 1)));
     let view = network.view(FIRST);
@@ -576,7 +589,7 @@ fn a_change_waits_for_a_node_that_is_up_and_behind() {
     // It takes a slot, whatever comes of it.
     let large = network.submit(FIRST, marked(10_000));
     large.expect_err("nothing takes this much");
-    let requested = network.submit(FIRST, promote(&[1, 2, 3], &[4]));
+    let requested = network.submit(FIRST, promote(0, &[4]));
     requested.expect("recorded");
     network.pass(LONG);
     let view = network.view(FIRST);
@@ -588,7 +601,7 @@ fn a_change_waits_for_a_node_that_is_up_and_behind() {
 }
 
 /// The change that `node` shows as decided, once it does.
-fn decided_change(network: &mut Cluster, node: NodeId) -> VoterChange {
+pub(super) fn decided_change(network: &mut Cluster, node: NodeId) -> VoterChange {
     let change = |network: &mut Cluster| {
         let change = network.view(node).cluster.change.clone();
         change.filter(|change| change.effective.is_some())
@@ -607,7 +620,7 @@ fn at_rest(network: &mut Cluster, node: NodeId) -> Slot {
 fn one_tick_begins_the_new_voters_when_nothing_else_happens() {
     let mut network = cluster(1, 2, 4, 6);
     network.boot_all();
-    let outcome = network.submit(NodeId(2), promote(&[1], &[2, 3]));
+    let outcome = network.submit(NodeId(2), promote(0, &[2, 3]));
     assert!(outcome.is_ok(), "{outcome:?}");
     let change = decided_change(&mut network, FIRST);
     let from = change.effective.expect("decided");
@@ -631,7 +644,7 @@ fn two_of_three_voters_come_as_far_as_the_last_slot_that_is_theirs() {
     let mut network = cluster(3, 1, 4, 7);
     network.boot_all();
     let (second, fourth) = (NodeId(2), NodeId(4));
-    let outcome = network.submit(second, promote(&[1, 2, 3], &[4]));
+    let outcome = network.submit(second, promote(0, &[4]));
     assert!(outcome.is_ok(), "{outcome:?}");
     let change = decided_change(&mut network, second);
     let from = change.effective.expect("decided");
@@ -660,7 +673,7 @@ fn new_voters_that_miss_an_old_slot_wait_for_the_one_that_has_it() {
     let mut network = cluster(1, 2, 4, 8);
     network.boot_all();
     let (second, third) = (NodeId(2), NodeId(3));
-    let outcome = network.submit(FIRST, promote(&[1], &[2, 3]));
+    let outcome = network.submit(FIRST, promote(0, &[2, 3]));
     assert!(outcome.is_ok(), "{outcome:?}");
     let from = decided_change(&mut network, FIRST).effective;
     let from = from.expect("decided");
@@ -742,7 +755,7 @@ fn refused_and_late(behind: bool, restored: bool) {
         }
         true
     });
-    let request = network.send(asks, promote(&[1, 2, 3], &[4]));
+    let request = network.send(asks, promote(0, &[4]));
     let refused = match network.answer(asks, request) {
         Some(RegistryEvent::Completed { slot, outcomes, .. }) => {
             let not_ready = Err(Rejected::NotReady { node: fourth });
@@ -814,7 +827,7 @@ fn fail_new_voter(operation: usize) -> Option<bool> {
     let run = || {
         let mut network = cluster(1, 2, 4, 10);
         network.boot_all();
-        let outcome = network.submit(FIRST, promote(&[1], &[2, 3]));
+        let outcome = network.submit(FIRST, promote(0, &[2, 3]));
         assert!(outcome.is_ok(), "{outcome:?}");
         let from = decided_change(&mut network, FIRST).effective;
         let from = from.expect("decided");
@@ -1039,7 +1052,7 @@ fn a_change_waits_for_a_node_that_went_down() {
     let third = rig.incarnation(3);
     let down = Command::Down { incarnation: third };
     let both = [
-        proposal(20, Some(rig.incarnation(1)), promote(&[1], &[2, 3])),
+        proposal(20, Some(rig.incarnation(1)), promote(0, &[2, 3])),
         proposal(21, Some(third), down),
     ];
     let now = engine.now();
@@ -1084,6 +1097,7 @@ fn a_change_that_consensus_can_never_make_is_not_tried_again() {
                 requested,
                 voters: ids(voters),
                 effective: None,
+                cancelled: false,
             });
         });
         engine.go_on().expect("goes on");
@@ -1130,7 +1144,7 @@ fn joins_from_two_captures(late: bool, edit: fn(&mut Change)) -> (Option<HaltRea
     let admitted = network.submit(FIRST, admit_until(3_600_000, 6, Roles::ALL));
     admitted.expect("admitted");
     let through = network.state(FIRST).applied().expect("a slot");
-    let outcome = network.submit(FIRST, promote(&[1, 2, 3], &[4]));
+    let outcome = network.submit(FIRST, promote(0, &[4]));
     outcome.expect("recorded");
     let from = decided_change(&mut network, FIRST).effective;
     let from = from.expect("decided");
@@ -1219,7 +1233,7 @@ fn parts_of_two_captures_go_no_further_than_the_new_voters() {
 #[test]
 fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
     let mut rig = rig(3, 6);
-    rig.run(promote(&[1, 2, 3], &[4])).expect("recorded");
+    rig.run(promote(0, &[4])).expect("recorded");
     let requested = rig.registry.applied().expect("a slot").0;
     let long = LEAD_TIME + 10;
     // How many slots came after the request, the voters before and after,
@@ -1254,10 +1268,39 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
             requested: Slot(0),
             voters: full[..voters].to_vec(),
             effective: None,
+            cancelled: false,
         };
         assert_eq!(change.is_valid(&full[..voters - 1], Slot(0)), valid);
     }
-    for case in cases {
+    // One can leave as well, and a change that was called off can end with
+    // the voters that there were.
+    let leaves: [(Case, bool); 14] = [
+        ((0, &[1, 2, 3], &[1, 3], None, true), false),
+        ((0, &[1, 2, 3], &[1, 3], None, true), true),
+        ((0, &[1, 2], &[2], None, true), false),
+        ((0, &[1, 2, 3], &[3], None, false), false),
+        ((0, &[1, 2, 3], &[1, 4], None, false), false),
+        ((0, &[1], &[], None, false), false),
+        ((0, &[1, 2, 3], &[3, 1], None, false), false),
+        ((10, &[1, 2, 3], &[1, 3], Some(LEAD_TIME + 1), true), false),
+        ((10, &[1, 2, 3], &[1, 3], Some(LEAD_TIME + 1), true), true),
+        (
+            (10, &[1, 2, 3], &[1, 2, 3], Some(LEAD_TIME + 1), true),
+            true,
+        ),
+        (
+            (10, &[1, 2, 3], &[1, 2, 3], Some(LEAD_TIME + 1), false),
+            false,
+        ),
+        ((10, &[1, 2, 3], &[1, 2, 3], Some(LEAD_TIME), false), true),
+        ((10, &[1, 2, 3], &[1, 2, 3], None, false), true),
+        (
+            (10, &[1, 2, 3], &[1, 2, 3, 4], Some(LEAD_TIME + 1), true),
+            true,
+        ),
+    ];
+    let cases = cases.into_iter().map(|case| (case, false)).chain(leaves);
+    for (case, cancelled) in cases {
         let (later, before, after, from, valid) = case;
         let mut registry = rig.registry.clone();
         for _ in 0..later {
@@ -1270,9 +1313,10 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
             let change = state.cluster.change.as_mut().expect("recorded");
             change.voters = ids(after);
             change.effective = from.map(|from| Slot(requested + from));
+            change.cancelled = cancelled;
         });
         let restored = Registry::from_snapshot(&registry.snapshot());
-        assert_eq!(restored.is_ok(), valid, "{case:?}");
+        assert_eq!(restored.is_ok(), valid, "{case:?} {cancelled}");
     }
 }
 
@@ -1280,7 +1324,7 @@ fn a_snapshot_holds_only_a_change_that_a_command_can_make() {
 fn a_node_can_join_right_before_new_voters_count() {
     let (memory, rig) = lone_voter();
     let mut engine = Lone::open(memory, 2).expect("opens");
-    let commands = [admit_until(60_000, 4, Roles::ALL), promote(&[1], &[2, 3])];
+    let commands = [admit_until(60_000, 4, Roles::ALL), promote(0, &[2, 3])];
     for (seq, command) in (20..).zip(commands) {
         let proposal = Proposal {
             version: 1,
@@ -1323,7 +1367,7 @@ fn a_change_survives_a_power_cut_at_every_moment() {
         version: 1,
         id: ProposalId { seq: 30, ..ID },
         from: Some(rig.incarnation(1)),
-        commands: vec![promote(&[1], &[2, 3])],
+        commands: vec![promote(0, &[2, 3])],
     };
     let run = |memory: &Memory| -> bool {
         let Ok(mut engine) = Lone::open(memory.clone(), 2) else {

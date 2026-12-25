@@ -196,6 +196,10 @@ impl RegistryClient for LocalRegistry {
         self.handle.submit(commands)
     }
 
+    fn rehearse(&mut self, command: Command) -> RequestId {
+        self.handle.rehearse(command)
+    }
+
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         self.handle.read_barrier(now)
     }
@@ -390,9 +394,9 @@ impl Handle {
         let _ = self.inputs.send(Input::Request(request));
     }
 
-    /// Hands over `commands` within the limits, so that nothing oversized
-    /// waits in memory for its refusal.
-    fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
+    /// The proposal of `commands` within the limits, so that nothing
+    /// oversized waits in memory for its refusal. It has no number yet.
+    fn proposal(&self, commands: Vec<Command>) -> Result<Proposal, SubmitError> {
         self.shared.check()?;
         // Without a boot nothing in a proposal says who it is from. A boot
         // says it itself, so it stands alone and is the node's own.
@@ -402,7 +406,7 @@ impl Handle {
         if !boots_alone && (self.incarnation.is_none() || commands.iter().any(boots)) {
             return Err(SubmitError::NotBooted);
         }
-        let mut proposal = Proposal {
+        let proposal = Proposal {
             version: self.view().cluster.cluster_version,
             id: ProposalId {
                 process: self.process,
@@ -418,14 +422,29 @@ impl Handle {
             let limit = self.max_payload;
             return Err(SubmitError::TooLarge { limit });
         }
+        Ok(proposal)
+    }
+
+    /// Hands over `commands` to be put to consensus.
+    fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
+        let mut proposal = self.proposal(commands)?;
         self.shared.admit(id)?;
         proposal.id.seq = self.next_proposal.fetch_add(1, Ordering::Relaxed);
         self.send(Request::Submit {
             id,
             proposal: proposal.id,
             payload: Bytes::from(proposal.to_bytes()),
-            boots: boots_alone,
+            // Only a boot speaks for nobody.
+            boots: proposal.from.is_none(),
         });
+        Ok(())
+    }
+
+    /// Hands over `command` to be tried out.
+    fn try_rehearse(&self, id: RequestId, command: Command) -> Result<(), SubmitError> {
+        let proposal = self.proposal(vec![command])?;
+        self.shared.admit(id)?;
+        self.send(Request::Rehearse { id, proposal });
         Ok(())
     }
 
@@ -452,6 +471,13 @@ impl RegistryClient for Handle {
             }
         }
         let admitted = self.try_submit(id, commands);
+        self.report(id, admitted);
+        id
+    }
+
+    fn rehearse(&mut self, command: Command) -> RequestId {
+        let id = self.next_id();
+        let admitted = self.try_rehearse(id, command);
         self.report(id, admitted);
         id
     }
@@ -575,6 +601,7 @@ impl Published {
                 event => event,
             };
             if let RegistryEvent::Completed { request, .. }
+            | RegistryEvent::Rehearsed { request, .. }
             | RegistryEvent::Barrier { request, .. }
             | RegistryEvent::Unknown { request }
             | RegistryEvent::Refused { request, .. } = &event
@@ -594,6 +621,7 @@ fn is_answer(event: &RegistryEvent) -> bool {
     matches!(
         event,
         RegistryEvent::Completed { .. }
+            | RegistryEvent::Rehearsed { .. }
             | RegistryEvent::Barrier { .. }
             | RegistryEvent::Unknown { .. }
     )

@@ -13,7 +13,9 @@ use autobus_core::id::{
 };
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
-use autobus_core::registry::{Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport};
+use autobus_core::registry::{
+    Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport, keeps_seat,
+};
 
 use crate::apply::settings_are_valid;
 use crate::record::Record;
@@ -111,8 +113,13 @@ pub(crate) struct Cluster {
     pub max_payload: u32,
     pub max_dedup_window_ms: u64,
     pub settings: Settings,
+    /// The slot that changed them last.
+    pub configured: Slot,
     /// The ones that decide the slots as of now.
     pub voters: Vec<ReplicaId>,
+    /// The first slot that they decided. The same ones can begin again, and
+    /// then from another slot.
+    pub elected: Slot,
     pub change: Option<Change>,
 }
 
@@ -124,7 +131,9 @@ codec_struct!(Cluster {
     max_payload,
     max_dedup_window_ms,
     settings,
+    configured,
     voters,
+    elected,
     change
 });
 
@@ -145,6 +154,11 @@ pub(crate) struct Node {
     pub roles: Roles,
     pub weight: u32,
     pub state: NodeState,
+    /// The slot that changed the state, the roles, the URL, the zone or the
+    /// weight last.
+    pub changed: Slot,
+    /// Whether the store of the current boot has no room for new epochs.
+    pub full: bool,
     /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
@@ -173,6 +187,8 @@ codec_struct!(Node {
     roles,
     weight,
     state,
+    changed,
+    full,
     up,
     boot,
     stopped,
@@ -183,7 +199,7 @@ codec_struct!(Node {
 });
 
 impl Node {
-    /// A node that was entered and never ran.
+    /// A node that was entered in `slot` and never ran.
     pub fn new(
         replica: ReplicaId,
         key: NodeKey,
@@ -191,6 +207,7 @@ impl Node {
         zone: Option<String>,
         roles: Roles,
         weight: u32,
+        slot: Slot,
     ) -> Self {
         Self {
             replica,
@@ -200,6 +217,8 @@ impl Node {
             roles,
             weight,
             state: NodeState::Active,
+            changed: slot,
+            full: false,
             up: false,
             boot: None,
             stopped: false,
@@ -208,6 +227,11 @@ impl Node {
             banned: BTreeSet::new(),
             record: Record::default(),
         }
+    }
+
+    /// Whether nothing is on record of what a boot said or was accused of.
+    fn has_said_nothing(&self) -> bool {
+        !self.stopped && !self.full && self.reports.is_empty()
     }
 
     pub fn boot_slot(&self) -> Option<Slot> {
@@ -232,14 +256,16 @@ impl Node {
         matches!(self.state, NodeState::Active | NodeState::Draining)
     }
 
-    /// Whether the node may be given a role at all: it is active, counted
-    /// as up and holds between 1 and 64 placement tickets.
+    /// Whether the node may be given a seat for `role` in a new epoch, as
+    /// [`NodeView::takes_seat`] says it. That goes for a shard that it held
+    /// until now as well.
+    ///
+    /// [`NodeView::takes_seat`]: autobus_core::registry::NodeView::takes_seat
     pub fn is_eligible(&self, role: Roles) -> bool {
-        self.state == NodeState::Active
+        keeps_seat(self.state, self.roles, self.weight, role)
             && self.up
             && self.boot.is_some()
-            && self.roles.contains(role)
-            && (1..=MAX_WEIGHT).contains(&self.weight)
+            && !self.full
     }
 }
 
@@ -681,9 +707,16 @@ impl State {
         ensure(are_nodes(&self.cluster.voters), "voters")?;
         ensure(
             self.cluster.change.as_ref().is_none_or(|change| {
-                are_nodes(&change.voters) && change.is_valid(&self.cluster.voters, applied)
+                are_nodes(&change.voters)
+                    && change.requested >= self.cluster.elected
+                    && change.is_valid(&self.cluster.voters, applied)
             }),
             "change of the voters",
+        )?;
+        ensure(
+            cluster.configured.max(cluster.elected) <= applied
+                && self.nodes.values().all(|n| n.changed <= applied),
+            "a change from a later slot",
         )?;
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
@@ -698,8 +731,8 @@ impl State {
         ensure(
             self.nodes
                 .values()
-                .all(|node| node.boot.is_some() || !node.stopped && node.reports.is_empty()),
-            "a node that never ran and ended",
+                .all(|node| node.boot.is_some() || node.has_said_nothing()),
+            "a word of a node that never ran, or about it",
         )?;
         ensure(
             self.nodes.iter().all(|(id, node)| {
@@ -717,7 +750,8 @@ impl State {
             self.nodes.iter().all(|(id, node)| {
                 node.reports.iter().all(|(reporter, report)| {
                     let boot = self.nodes.get(reporter).and_then(Node::boot_slot);
-                    reporter != id && boot >= Some(report.boot)
+                    let counts = self.is_voter(*reporter) || !report.stands();
+                    reporter != id && boot >= Some(report.boot) && counts
                 })
             }),
             "a report that nobody can have made",

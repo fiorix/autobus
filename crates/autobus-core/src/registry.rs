@@ -31,53 +31,85 @@ pub const MAX_PAYLOAD: u32 =
 /// per shard, so the count is bounded where it is fixed.
 pub const MAX_SHARDS: u32 = 65_536;
 
-/// Mutable cluster settings. The defaults are the starting values of the
-/// design and are meant to be measured, not trusted.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Settings {
+macro_rules! settings {
+    ($($(#[$doc:meta])* $name:ident: $type:ty = $default:expr,)+) => {
+        /// Mutable cluster settings. The defaults are the starting values of
+        /// the design and are meant to be measured, not trusted.
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct Settings {
+            $($(#[$doc])* pub $name: $type,)+
+        }
+
+        impl Default for Settings {
+            fn default() -> Self {
+                Self { $($name: $default,)+ }
+            }
+        }
+
+        codec_struct!(Settings { $($name,)+ });
+
+        /// What of the settings is to change. Two admins who change
+        /// different ones do not undo each other that way.
+        #[derive(Clone, Debug, Default, Eq, PartialEq)]
+        pub struct SettingsChange {
+            $($(#[$doc])* pub $name: Option<$type>,)+
+        }
+
+        codec_struct!(SettingsChange { $($name,)+ });
+
+        impl Settings {
+            /// These settings with `change` made.
+            pub fn with(&self, change: &SettingsChange) -> Self {
+                Self { $($name: change.$name.unwrap_or(self.$name),)+ }
+            }
+        }
+    };
+}
+
+settings! {
     /// Replicas per new epoch: 1 or 3.
-    pub replication: u8,
+    replication: u8 = 3,
     /// Age, in registry time, after which a released record can be trimmed.
-    pub retention_ms: u64,
+    retention_ms: u64 = 72 * 60 * 60 * 1_000,
     /// Deduplication window of new epochs.
-    pub dedup_window_ms: u64,
+    dedup_window_ms: u64 = 120_000,
     /// Interval of node heartbeats, reverse probes and ingress barriers.
-    pub liveness_interval_ms: u64,
+    liveness_interval_ms: u64 = 1_000,
     /// Local time a proposer waits after a base tick applies.
-    pub tick_interval_ms: u64,
+    tick_interval_ms: u64 = 1_000,
     /// Silence after which a node is suspected.
-    pub node_timeout_ms: u64,
+    node_timeout_ms: u64 = 5_000,
     /// Silence from a replica after which its sequencer asks for a reseat.
-    pub store_timeout_ms: u64,
+    store_timeout_ms: u64 = 3_000,
     /// Window in which repeated reseats of a shard move its sequencer.
-    pub reseat_cooldown_ms: u64,
+    reseat_cooldown_ms: u64 = 30_000,
     /// Polling interval of nodes that follow decided slots.
-    pub follow_interval_ms: u64,
+    follow_interval_ms: u64 = 200,
     /// Largest registry time advance one tick can carry.
-    pub max_tick_delta_ms: u64,
+    max_tick_delta_ms: u64 = 60_000,
     /// Delay before placing unassigned shards on a cold start.
-    pub placement_holddown_ms: u64,
+    placement_holddown_ms: u64 = 30_000,
     /// Background rebalance pace, in shards per minute. Zero disables it.
-    pub trickle_rebalance_rate: u32,
+    trickle_rebalance_rate: u32 = 1,
     /// Registry time without a transition before the next ranked candidate
     /// may take over a recovery.
-    pub recovery_takeover_timeout_ms: u64,
+    recovery_takeover_timeout_ms: u64 = 15_000,
     /// Interval between fresh TLS dials of each node.
-    pub fresh_dial_interval_ms: u64,
+    fresh_dial_interval_ms: u64 = 60_000,
     /// Total time a sequencer accepts `behind` and `busy` replies before it
     /// asks for a reseat.
-    pub lag_reply_budget_ms: u64,
+    lag_reply_budget_ms: u64 = 10_000,
     /// Wait after the first fence receipt for the remaining clean answers.
-    pub seal_clean_wait_ms: u64,
+    seal_clean_wait_ms: u64 = 500,
     /// Planned handoffs in progress at once. Zero pauses new ones.
-    pub max_planned_moves: u32,
+    max_planned_moves: u32 = 8,
     /// Handoffs that may sit in the stalled set.
-    pub max_stalled_moves: u32,
+    max_stalled_moves: u32 = 8,
     /// Encoded bytes a shard may accept while a predecessor is unrecovered.
-    pub unrecovered_write_cap_bytes: u64,
+    unrecovered_write_cap_bytes: u64 = 64 << 20,
     /// Registry time a shard may accept writes while a predecessor is
     /// unrecovered.
-    pub unrecovered_write_cap_age_ms: u64,
+    unrecovered_write_cap_age_ms: u64 = 600_000,
 }
 
 impl Settings {
@@ -95,62 +127,52 @@ impl Settings {
     }
 }
 
+/// Registry time without a transition after which a handoff counts as
+/// stalled.
+pub const STALLED_AFTER_MS: u64 = 60_000;
+
+/// The planned moves of a cluster. None is on record: which shards have to
+/// move follows from the nodes, the settings and the epochs, and a move that
+/// runs is a handoff like any other. So a recovery that is owed for another
+/// reason counts here as well, and goes first.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Moves {
+    /// Shards whose open epoch has a seat that has to move, or another number
+    /// of members than new epochs have.
+    pub waiting: u32,
+    /// Shards with an epoch that is superseded and not recovered.
+    pub unresolved: u32,
+    /// Those of them without a transition for [`STALLED_AFTER_MS`].
+    pub blocked: u32,
+}
+
+impl Moves {
+    /// The handoffs in the stalled set.
+    pub fn stalled(&self, settings: &Settings) -> u32 {
+        self.blocked.min(settings.max_stalled_moves)
+    }
+
+    /// How many may start now. A limit that is lowered stops starts and
+    /// nothing else.
+    pub fn may_start(&self, settings: &Settings) -> u32 {
+        let active = self.unresolved.saturating_sub(self.stalled(settings));
+        settings.max_planned_moves.saturating_sub(active)
+    }
+}
+
+/// Whether a node keeps the seats it has for `role`. That it is down or full
+/// plays no part: the one is a failure and handled at once, and the other
+/// only keeps new seats away.
+pub fn keeps_seat(state: NodeState, roles: Roles, weight: u32, role: Roles) -> bool {
+    state == NodeState::Active && weight > 0 && roles.contains(role)
+}
+
 /// The age, in registry time, at which a deduplication window of `window_ms`
 /// is over for certain. Windows run on the clocks of sequencers, which may
 /// be slower than the registry's by the small margin that is added.
 pub fn window_over_ms(window_ms: u64) -> u64 {
     window_ms.saturating_add(window_ms.div_ceil(64))
 }
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            replication: 3,
-            retention_ms: 72 * 60 * 60 * 1_000,
-            dedup_window_ms: 120_000,
-            liveness_interval_ms: 1_000,
-            tick_interval_ms: 1_000,
-            node_timeout_ms: 5_000,
-            store_timeout_ms: 3_000,
-            reseat_cooldown_ms: 30_000,
-            follow_interval_ms: 200,
-            max_tick_delta_ms: 60_000,
-            placement_holddown_ms: 30_000,
-            trickle_rebalance_rate: 1,
-            recovery_takeover_timeout_ms: 15_000,
-            fresh_dial_interval_ms: 60_000,
-            lag_reply_budget_ms: 10_000,
-            seal_clean_wait_ms: 500,
-            max_planned_moves: 8,
-            max_stalled_moves: 8,
-            unrecovered_write_cap_bytes: 64 << 20,
-            unrecovered_write_cap_age_ms: 600_000,
-        }
-    }
-}
-
-codec_struct!(Settings {
-    replication,
-    retention_ms,
-    dedup_window_ms,
-    liveness_interval_ms,
-    tick_interval_ms,
-    node_timeout_ms,
-    store_timeout_ms,
-    reseat_cooldown_ms,
-    follow_interval_ms,
-    max_tick_delta_ms,
-    placement_holddown_ms,
-    trickle_rebalance_rate,
-    recovery_takeover_timeout_ms,
-    fresh_dial_interval_ms,
-    lag_reply_budget_ms,
-    seal_clean_wait_ms,
-    max_planned_moves,
-    max_stalled_moves,
-    unrecovered_write_cap_bytes,
-    unrecovered_write_cap_age_ms,
-});
 
 /// Where a shard epoch stands on the way from writing to released.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -717,9 +739,9 @@ pub enum Command {
     Promote {
         /// The admin who asks.
         by: ClientKey,
-        /// The voters the admin saw. Apply rejects the command when they
-        /// have changed.
-        expect: Vec<ReplicaId>,
+        /// Since when the voters that the admin saw decide
+        /// ([`ClusterView::elected`]).
+        expect: Slot,
         /// The nodes to add, in ascending order, at least one.
         nodes: Vec<NodeId>,
     },
@@ -779,6 +801,75 @@ pub enum Command {
         /// The commits, all of one sequencer: the proposer.
         commits: Vec<Release>,
     },
+    /// A node is to give up its seats. It gets no new ones from here on, and
+    /// its shards move away at the pace the settings allow. It serves what it
+    /// has until then, and what it holds for as long as that is retained.
+    ///
+    /// A node that drains already is left as it is.
+    Drain {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The node, which has to be active.
+        node: NodeId,
+        /// The last change of the node that the admin saw
+        /// ([`NodeView::changed`]).
+        expect: Slot,
+        /// Whether to pass over the concerns that an operator may pass over.
+        force: bool,
+    },
+    /// A node that drains takes seats again. What has moved stays where it
+    /// is, and what is under way goes on. An active node is left as it is.
+    Undrain {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The node.
+        node: NodeId,
+        /// The last change of the node that the admin saw.
+        expect: Slot,
+    },
+    /// Changes settings. All that is asked for is checked together with what
+    /// stays, and either all of it holds afterwards or none.
+    SetConfig {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The last change of the settings that the admin saw
+        /// ([`ClusterView::configured`]).
+        expect: Slot,
+        /// What to change.
+        change: Box<SettingsChange>,
+        /// Whether to pass over the concerns that an operator may pass over.
+        force: bool,
+    },
+    /// A node reports whether its store has room for new epochs. A full one
+    /// gets no new seats.
+    Capacity {
+        /// The incarnation that reports: the proposer.
+        incarnation: Incarnation,
+        /// Whether it is full.
+        full: bool,
+    },
+    /// Records that this node is to vote no longer. As with `Promote` the
+    /// leading voter then drives it through consensus, and only once more
+    /// than half of the voters hold what was decided before them.
+    Demote {
+        /// The admin who asks.
+        by: ClientKey,
+        /// Since when the voters that the admin saw decide
+        /// ([`ClusterView::elected`]).
+        expect: Slot,
+        /// The voter to take away, which need not be up. The last one stays.
+        node: NodeId,
+    },
+    /// Calls off a change of the voters that is recorded and not decided.
+    /// The leading voter then puts the voters in force to consensus instead
+    /// of the change. Whichever of the two consensus decides holds, so this
+    /// can come too late.
+    CancelVoters {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The change: the slot that recorded it.
+        requested: Slot,
+    },
 }
 
 impl Command {
@@ -791,6 +882,11 @@ impl Command {
             Self::ForceEnd { by, .. }
             | Self::TokenCreate { by, .. }
             | Self::Promote { by, .. }
+            | Self::Demote { by, .. }
+            | Self::CancelVoters { by, .. }
+            | Self::Drain { by, .. }
+            | Self::Undrain { by, .. }
+            | Self::SetConfig { by, .. }
             | Self::AbandonEpoch { by, .. } => Some(*by),
             // A stop that an operator confirms is the operator's command,
             // and the key that confirmed it is its author. A stop that the
@@ -845,6 +941,12 @@ codec_enum!(Command {
     },
     18 => Repaired { key, receipts },
     19 => Released { commits },
+    20 => Drain { by, node, expect, force },
+    21 => Undrain { by, node, expect },
+    22 => SetConfig { by, expect, change, force },
+    23 => Capacity { incarnation, full },
+    24 => Demote { by, expect, node },
+    25 => CancelVoters { by, requested },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1002,6 +1104,31 @@ pub enum Applied {
     Repaired,
     /// The commits that could be marked are.
     Released,
+    /// The node drains.
+    Drain {
+        /// The slot of the last change of the node, to be expected next.
+        changed: Slot,
+    },
+    /// The node is active.
+    Undrain {
+        /// The slot of the last change of the node, to be expected next.
+        changed: Slot,
+    },
+    /// The settings are as asked.
+    SetConfig {
+        /// The slot of their last change, to be expected next.
+        changed: Slot,
+    },
+    /// The report is recorded.
+    Capacity,
+    /// The change is recorded.
+    Demote {
+        /// The voters once it is in effect.
+        voters: Vec<ReplicaId>,
+    },
+    /// It is on record that the change is not wanted any more. The view tells
+    /// how it ends.
+    CancelVoters,
 }
 
 codec_enum!(Applied {
@@ -1025,6 +1152,12 @@ codec_enum!(Applied {
     17 => AbandonEpoch { banned },
     18 => Repaired,
     19 => Released,
+    20 => Drain { changed },
+    21 => Undrain { changed },
+    22 => SetConfig { changed },
+    23 => Capacity,
+    24 => Demote { voters },
+    25 => CancelVoters,
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1122,11 +1255,6 @@ pub enum Rejected {
     /// A change of the voters is recorded and not yet in effect. Changes
     /// never overlap.
     ChangePending,
-    /// The voters are not the ones the command expected.
-    VotersChanged {
-        /// The voters now.
-        voters: Vec<ReplicaId>,
-    },
     /// A node the command depends on is not up: one to promote, or the
     /// node that proposes an admission, which has to be active and up
     /// itself.
@@ -1144,6 +1272,67 @@ pub enum Rejected {
         /// How far the shard is trimmed.
         floor: LogPoint,
     },
+    /// What the command would change was changed since the admin looked, and
+    /// is not as the command asks.
+    Changed {
+        /// The slot to expect now.
+        current: Slot,
+    },
+    /// The command would do harm. Repeated with `force` it is accepted if
+    /// every concern [yields](Concern::yields_to_force).
+    Unsafe {
+        /// All that speaks against it, at least one.
+        concerns: Vec<Concern>,
+    },
+}
+
+/// What speaks against a command of an operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Concern {
+    /// Fewer nodes could hold new records than an epoch has members, so a
+    /// shard whose epoch ends would take no more.
+    TooFewStores {
+        /// The nodes left that [take seats](NodeView::takes_seat).
+        left: u32,
+        /// The members of an epoch.
+        need: u32,
+    },
+    /// No node that is active and up could sequence a shard.
+    NoSequencer,
+    /// Fewer voters would be up than a majority. The registry could decide
+    /// nothing any more, not even the way back.
+    NoMajority {
+        /// The voters left that are up.
+        left: u32,
+        /// A majority of those there would be.
+        need: u32,
+    },
+    /// Every shard moves to epochs with another number of members. What is on
+    /// record already stays on as many nodes as it is.
+    Replication {
+        /// The members of an epoch now.
+        now: u8,
+    },
+    /// Records that are retained now are deleted at once, and that is final.
+    ShorterRetention {
+        /// The retention now.
+        now_ms: u64,
+    },
+}
+
+codec_enum!(Concern {
+    0 => TooFewStores { left, need },
+    1 => NoSequencer,
+    2 => NoMajority { left, need },
+    3 => Replication { now },
+    4 => ShorterRetention { now_ms },
+});
+
+impl Concern {
+    /// Whether an operator can pass over it with `--force`.
+    pub fn yields_to_force(&self) -> bool {
+        !matches!(self, Self::NoMajority { .. })
+    }
 }
 
 codec_enum!(Rejected {
@@ -1169,10 +1358,11 @@ codec_enum!(Rejected {
     19 => ReviewChanged { now },
     20 => TokenRefused,
     21 => ChangePending,
-    22 => VotersChanged { voters },
-    23 => NotReady { node },
-    24 => StaleReport { seq },
-    25 => Trimmed { floor },
+    22 => NotReady { node },
+    23 => StaleReport { seq },
+    24 => Trimmed { floor },
+    25 => Changed { current },
+    26 => Unsafe { concerns },
 });
 
 /// The result of applying one command.
@@ -1232,6 +1422,46 @@ impl RegistryView {
         gone.then_some(Trimmed::Whole)
     }
 
+    /// Whether `shard` has to move: its open epoch has a seat on a node that
+    /// does not keep it, or another number of members than new epochs have.
+    pub fn has_to_move(&self, shard: &ShardView) -> bool {
+        let keeps = |id: NodeId, role| {
+            let node = self.nodes.get(&id);
+            node.is_some_and(|node| keeps_seat(node.state, node.roles, node.weight, role))
+        };
+        shard.current().is_some_and(|epoch| {
+            let mut members = epoch.replicas.iter();
+            epoch.replicas.len() != usize::from(self.cluster.settings.replication)
+                || !keeps(epoch.sequencer.node, Roles::SEQUENCER)
+                || !members.all(|member| keeps(member.node, Roles::STORAGE))
+        })
+    }
+
+    /// Whether new epochs can be placed. If not, a shard that has to move
+    /// waits for a node, and otherwise for a free slot. It is the same for
+    /// every shard.
+    pub fn has_place(&self) -> bool {
+        let taking = |role| self.nodes.values().filter(move |n| n.takes_seat(role));
+        let need = usize::from(self.cluster.settings.replication);
+        taking(Roles::STORAGE).count() >= need && taking(Roles::SEQUENCER).next().is_some()
+    }
+
+    /// The planned moves at this state.
+    pub fn moves(&self) -> Moves {
+        let mut moves = Moves::default();
+        for shard in &self.shards {
+            let last = shard.unresolved().map(|epoch| epoch.last_transition_ms);
+            if let Some(last_ms) = last.max() {
+                moves.unresolved += 1;
+                let waited_ms = self.time_ms.saturating_sub(last_ms);
+                moves.blocked += u32::from(waited_ms >= STALLED_AFTER_MS);
+            } else {
+                moves.waiting += u32::from(self.has_to_move(shard));
+            }
+        }
+        moves
+    }
+
     /// What `key` may do. A key the registry does not hold may do nothing.
     pub fn permissions(&self, key: &ClientKey) -> Permissions {
         self.keys.get(key).copied().unwrap_or(Permissions::NONE)
@@ -1268,8 +1498,14 @@ pub struct ClusterView {
     pub max_dedup_window_ms: u64,
     /// The mutable settings.
     pub settings: Settings,
+    /// The slot that changed them last.
+    pub configured: Slot,
     /// The consensus members that currently vote.
     pub voters: Vec<ReplicaId>,
+    /// The first slot that they decide. Where a change of the voters was
+    /// called off, the same ones begin again. So no two sets of voters share
+    /// one, also when a set comes back.
+    pub elected: Slot,
     /// A change of the voters that is recorded and not yet in effect.
     pub change: Option<VoterChange>,
 }
@@ -1283,6 +1519,9 @@ pub struct VoterChange {
     pub voters: Vec<ReplicaId>,
     /// The slot at which it takes effect, once consensus has fixed one.
     pub effective: Option<Slot>,
+    /// Whether an admin has called it off. Until consensus decides, it can
+    /// still take effect.
+    pub cancelled: bool,
 }
 
 /// A join token as the registry holds it.
@@ -1326,6 +1565,12 @@ pub struct NodeView {
     pub weight: u32,
     /// Its administrative state.
     pub state: NodeState,
+    /// The slot that changed its administrative state, its roles, its URL,
+    /// its zone or its weight last.
+    pub changed: Slot,
+    /// Whether its current boot reported that its store has no room for new
+    /// epochs.
+    pub full: bool,
     /// Whether the registry currently counts it as up.
     pub up: bool,
     /// The slot of its current boot, or `None` before its first.
@@ -1340,6 +1585,16 @@ pub struct NodeView {
     /// no link, no proposal, no receipt. A later boot of the node is
     /// another incarnation and is not among them.
     pub banned: Vec<Incarnation>,
+}
+
+impl NodeView {
+    /// Whether the node can be given a seat for `role` in a new epoch.
+    pub fn takes_seat(&self, role: Roles) -> bool {
+        keeps_seat(self.state, self.roles, self.weight, role)
+            && self.up
+            && self.boot.is_some()
+            && !self.full
+    }
 }
 
 /// One shard as the registry sees it.
@@ -1792,6 +2047,16 @@ pub enum RegistryEvent {
         /// One outcome per command, in order.
         outcomes: Vec<Outcome>,
     },
+    /// What a command would have done, as [`RegistryClient::rehearse`]
+    /// asked.
+    Rehearsed {
+        /// The question.
+        request: RequestId,
+        /// The slot it was tried on.
+        slot: Slot,
+        /// The outcome there.
+        outcome: Outcome,
+    },
     /// A read barrier completed and the local state is applied through
     /// `slot`. Freshness counts from `started`, not from completion.
     Barrier {
@@ -1819,6 +2084,12 @@ pub enum RegistryEvent {
     /// one voter proposes for all: ticks and the work of a coordinator
     /// that leads. A node that is no voter never leads.
     Leads(bool),
+    /// Whether more than half of the voters hold everything that was decided
+    /// before they began to vote. Until then a voter from before them can
+    /// still be needed, and must not be taken away. False when other voters
+    /// begin, and after a start until enough voters have been heard. It is
+    /// what this node knows, so no command is accepted or refused by it.
+    VotersHoldAll(bool),
     /// The handle needs to know who answers at `url` before it lets a
     /// boot of `node` through: a live original refuses the boot. The
     /// consumer opens a new connection there and answers with
@@ -1873,6 +2144,10 @@ pub trait RegistryClient {
     /// boot in the view, so a superseded process cannot speak as its
     /// successor.
     fn submit(&mut self, commands: Vec<Command>) -> RequestId;
+
+    /// Asks what `command` would do to the state this node has applied. That
+    /// state is left as it is, and nothing is proposed.
+    fn rehearse(&mut self, command: Command) -> RequestId;
 
     /// Requests proof that the local state includes everything decided
     /// before `now`.
@@ -2094,7 +2369,7 @@ mod tests {
             },
             Command::Promote {
                 by: ClientKey([0x44; 32]),
-                expect: vec![ReplicaId(1)],
+                expect: Slot(1),
                 nodes: vec![NodeId(2), NodeId(3)],
             },
             Command::AbandonEpoch {
@@ -2126,6 +2401,39 @@ mod tests {
                     newest_ms: 1_900_000_000_000,
                 }],
             },
+            Command::Drain {
+                by: ClientKey([0x44; 32]),
+                node: NodeId(2),
+                expect: Slot(3),
+                force: true,
+            },
+            Command::Undrain {
+                by: ClientKey([0x44; 32]),
+                node: NodeId(2),
+                expect: Slot(12),
+            },
+            Command::SetConfig {
+                by: ClientKey([0x44; 32]),
+                expect: Slot(1),
+                change: Box::new(SettingsChange {
+                    replication: Some(1),
+                    ..SettingsChange::default()
+                }),
+                force: false,
+            },
+            Command::Capacity {
+                incarnation: incarnation(2, 6),
+                full: true,
+            },
+            Command::Demote {
+                by: ClientKey([0x44; 32]),
+                expect: Slot(90),
+                node: NodeId(2),
+            },
+            Command::CancelVoters {
+                by: ClientKey([0x44; 32]),
+                requested: Slot(14),
+            },
         ]
     }
 
@@ -2135,8 +2443,8 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..20)
-            .map(|tag| matches!(tag, 11 | 12 | 16 | 17))
+        let expected: Vec<bool> = (0..26)
+            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24 | 25))
             .collect();
         assert_eq!(authors, expected);
     }
@@ -2232,10 +2540,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[20]),
+            Command::from_slice(&[26]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 20
+                tag: 26
             })
         );
     }
@@ -2352,6 +2660,14 @@ mod tests {
             },
             Applied::Repaired,
             Applied::Released,
+            Applied::Drain { changed: Slot(12) },
+            Applied::Undrain { changed: Slot(13) },
+            Applied::SetConfig { changed: Slot(14) },
+            Applied::Capacity,
+            Applied::Demote {
+                voters: vec![ReplicaId(1), ReplicaId(3)],
+            },
+            Applied::CancelVoters,
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -2402,9 +2718,6 @@ mod tests {
             },
             Rejected::TokenRefused,
             Rejected::ChangePending,
-            Rejected::VotersChanged {
-                voters: vec![ReplicaId(1)],
-            },
             Rejected::NotReady { node: NodeId(3) },
             Rejected::StaleReport { seq: 9 },
             Rejected::Trimmed {
@@ -2413,6 +2726,18 @@ mod tests {
                     epoch: Epoch::new(7).expect("epoch"),
                     offset: Offset::ZERO,
                 },
+            },
+            Rejected::Changed { current: Slot(12) },
+            Rejected::Unsafe {
+                concerns: vec![
+                    Concern::TooFewStores { left: 2, need: 3 },
+                    Concern::NoSequencer,
+                    Concern::NoMajority { left: 1, need: 2 },
+                    Concern::Replication { now: 3 },
+                    Concern::ShorterRetention {
+                        now_ms: 259_200_000,
+                    },
+                ],
             },
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
@@ -2443,6 +2768,184 @@ mod tests {
         assert_eq!(short.trim_after_ms(3_600_000), 3_656_250);
         assert_eq!(short.mark_every_ms(3_600_000), 228_515);
         assert_eq!(Settings::from_slice(&settings.to_bytes()), Ok(settings));
+    }
+
+    #[test]
+    fn a_change_of_settings_leaves_the_others_alone() {
+        let now = Settings {
+            max_planned_moves: 2,
+            ..Settings::default()
+        };
+        assert_eq!(now.with(&SettingsChange::default()), now);
+        let change = SettingsChange {
+            retention_ms: Some(300_000),
+            max_planned_moves: Some(0),
+            ..SettingsChange::default()
+        };
+        let then = Settings {
+            retention_ms: 300_000,
+            max_planned_moves: 0,
+            ..Settings::default()
+        };
+        assert_eq!(now.with(&change), then);
+        assert_eq!(SettingsChange::from_slice(&change.to_bytes()), Ok(change));
+    }
+
+    #[test]
+    fn a_handoff_that_is_stalled_makes_room_for_another() {
+        let settings = |max_planned_moves, max_stalled_moves| Settings {
+            max_planned_moves,
+            max_stalled_moves,
+            ..Settings::default()
+        };
+        let may_start = |unresolved, blocked, settings: &Settings| {
+            let waiting = 100;
+            let moves = Moves {
+                waiting,
+                unresolved,
+                blocked,
+            };
+            moves.may_start(settings)
+        };
+        let some = settings(8, 2);
+        assert_eq!(may_start(0, 0, &some), 8);
+        assert_eq!(may_start(5, 0, &some), 3);
+        assert_eq!(may_start(5, 1, &some), 4);
+        // Only so many count as stalled, and the rest stay in the way.
+        assert_eq!(may_start(9, 9, &some), 1);
+        assert_eq!(may_start(10, 10, &some), 0);
+        // Failures and a limit that was lowered can exceed both.
+        assert_eq!(may_start(500, 3, &some), 0);
+        assert_eq!(may_start(0, 0, &settings(0, 8)), 0);
+        assert_eq!(may_start(5, 5, &settings(0, 8)), 0);
+    }
+
+    fn node_view(node: u8, state: NodeState) -> NodeView {
+        NodeView {
+            replica: ReplicaId(node.into()),
+            key: NodeKey([node; 32]),
+            url: format!("ws://10.0.0.{node}:7001"),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            state,
+            changed: Slot(3),
+            full: false,
+            up: true,
+            boot: Some(Slot(5)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_shard_has_to_move_off_a_node_that_does_not_keep_its_seat() {
+        let shard = |last_ms: &[u64]| {
+            let mut epochs = Vec::new();
+            for (number, last_ms) in (1..).zip(last_ms) {
+                let mut epoch = epoch_view(Phase::Closing, 0, &[0, 0, 0]);
+                epoch.key.epoch = Epoch::new(number).expect("epoch");
+                epoch.last_transition_ms = *last_ms;
+                epochs.push(Arc::new(epoch));
+            }
+            let mut open = epoch_view(Phase::Open, 0, &[0, 0, 0]);
+            open.last_transition_ms = 1;
+            epochs.push(Arc::new(open));
+            Arc::new(ShardView {
+                shard: key().shard,
+                current: Some(key()),
+                epochs,
+                high_water: Epoch::new(7),
+                trim: None,
+                trim_ms: 0,
+                marks: Vec::new(),
+                store_gate: None,
+                write_cap: None,
+                id_hold: None,
+            })
+        };
+        // The epoch has its three members on the nodes 1 to 3.
+        let view = |replication, nodes: &[NodeView], shards: Vec<Arc<ShardView>>| RegistryView {
+            applied: Slot(9),
+            time_ms: 100_000,
+            tick_seq: 0,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x22; 16]),
+                cluster_version: 1,
+                generations: vec![generation()],
+                shard_count: 1,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings {
+                    replication,
+                    ..Settings::default()
+                },
+                configured: Slot(1),
+                voters: vec![ReplicaId(1)],
+                elected: Slot(1),
+                change: None,
+            }),
+            nodes: Arc::new((1..).map(NodeId).zip(nodes.iter().cloned()).collect()),
+            keys: Arc::default(),
+            tokens: Arc::default(),
+            shards,
+        };
+        let active = [1, 2, 3].map(|node| node_view(node, NodeState::Active));
+        let moves = |nodes: &[NodeView]| view(3, nodes, vec![shard(&[])]).moves().waiting;
+        assert_eq!(moves(&active), 0);
+        assert_eq!(view(1, &active, vec![shard(&[])]).moves().waiting, 1);
+        assert_eq!(moves(&active[..2]), 1);
+        let changed = |node: usize, change: fn(&mut NodeView)| {
+            let mut nodes = active.clone();
+            change(&mut nodes[node - 1]);
+            moves(&nodes)
+        };
+        // A failure is not for a planned move, and nor is a full disk.
+        assert_eq!(changed(2, |node| node.up = false), 0);
+        assert_eq!(changed(2, |node| node.full = true), 0);
+        assert_eq!(changed(2, |node| node.state = NodeState::Draining), 1);
+        assert_eq!(changed(2, |node| node.weight = 0), 1);
+        assert_eq!(changed(2, |node| node.roles = Roles::SEQUENCER), 1);
+        assert_eq!(changed(1, |node| node.roles = Roles::STORAGE), 1);
+        assert_eq!(changed(2, |node| node.roles = Roles::STORAGE), 0);
+
+        // Where it could go is another question.
+        let has_place = |change: fn(&mut NodeView)| {
+            let mut nodes = active.clone();
+            nodes
+                .iter_mut()
+                .for_each(|node| node.roles = Roles::STORAGE);
+            nodes[0].roles = Roles::ALL;
+            change(&mut nodes[0]);
+            (
+                view(3, &nodes, Vec::new()).has_place(),
+                view(1, &nodes, Vec::new()).has_place(),
+            )
+        };
+        assert_eq!(has_place(|_| {}), (true, true));
+        assert_eq!(has_place(|node| node.up = false), (false, false));
+        assert_eq!(has_place(|node| node.full = true), (false, false));
+        assert_eq!(has_place(|node| node.boot = None), (false, false));
+        assert_eq!(
+            has_place(|node| node.roles = Roles::SEQUENCER),
+            (false, true)
+        );
+        assert_eq!(
+            has_place(|node| node.roles = Roles::STORAGE),
+            (false, false)
+        );
+
+        // A shard that is handed off already does not wait for a move, and
+        // it is stalled once nothing of it went on for a minute.
+        let shards = [&[40_001][..], &[40_000], &[1, 90_000], &[1, 2]].map(shard);
+        let moves = view(1, &active, shards.to_vec()).moves();
+        let expected = Moves {
+            waiting: 0,
+            unresolved: 4,
+            blocked: 2,
+        };
+        assert_eq!(moves, expected);
     }
 
     fn epoch_view(phase: Phase, committed: u64, durable: &[u64]) -> EpochView {
@@ -2586,7 +3089,9 @@ mod tests {
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,
                 settings: Settings::default(),
+                configured: Slot(1),
                 voters: vec![ReplicaId(1)],
+                elected: Slot(1),
                 change: None,
             }),
             nodes: Arc::new(BTreeMap::new()),

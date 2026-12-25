@@ -87,6 +87,11 @@ pub(crate) enum Request {
         /// Whether it asks for the boot of this node.
         boots: bool,
     },
+    /// Asks what the only command of `proposal` would do.
+    Rehearse {
+        id: RequestId,
+        proposal: Proposal,
+    },
     Barrier {
         id: RequestId,
         started: MonoTime,
@@ -273,15 +278,19 @@ pub(crate) struct Engine<F> {
     arrived: Option<Snapshot>,
     /// Whether the client believes that this voter leads.
     leads: bool,
+    /// Whether the client believes that the voters hold all that was decided
+    /// before them.
+    holds_all: bool,
     /// New voters, until the slot that decided them arrives right behind.
     elected: Option<Decided>,
     /// The change of the voters that this replica has put to consensus.
     driving: Option<quepaxa::ProposalId>,
     /// When it may try again, if it could not.
     drive_from: MonoTime,
-    /// The slot that recorded the change that waits, and since when this
-    /// voter could have put it to consensus.
-    ready: Option<(Slot, MonoTime)>,
+    /// The slot that recorded the change that waits and whether it was
+    /// called off, and since when this voter could have put that to
+    /// consensus.
+    ready: Option<((Slot, bool), MonoTime)>,
     /// The slot that recorded a change which consensus can never accept.
     impossible: Option<Slot>,
     contact: Contact,
@@ -529,6 +538,7 @@ impl<F: Files> Engine<F> {
             next_read: first_read(&seat.seed),
             arrived: None,
             leads: true,
+            holds_all: false,
             elected: None,
             driving: None,
             drive_from: MonoTime::ZERO,
@@ -652,6 +662,16 @@ impl<F: Files> Engine<F> {
                     sender: None,
                 });
             }
+            Request::Rehearse { id, proposal } => {
+                events.push(match self.registry.rehearse(&proposal) {
+                    Some((slot, outcome)) => RegistryEvent::Rehearsed {
+                        request: id,
+                        slot,
+                        outcome,
+                    },
+                    None => RegistryEvent::Unknown { request: id },
+                });
+            }
             Request::Barrier { id, started } => {
                 let until = self.now + self.patience();
                 match self.call(|replica, now| replica.read_barrier(now)) {
@@ -760,6 +780,11 @@ impl<F: Files> Engine<F> {
         if leads != self.leads {
             self.leads = leads;
             events.push(RegistryEvent::Leads(leads));
+        }
+        let holds_all = self.voters_hold_all();
+        if holds_all != self.holds_all {
+            self.holds_all = holds_all;
+            events.push(RegistryEvent::VotersHoldAll(holds_all));
         }
         Ok(())
     }

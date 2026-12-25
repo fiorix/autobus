@@ -1453,6 +1453,8 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: true,
                 boot: Some(Slot(5 + id)),
                 stopped: false,
@@ -1555,7 +1557,9 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
+            configured: Slot(1),
             voters: vec![ReplicaId(1)],
+            elected: Slot(1),
             change: None,
         }),
         nodes: Arc::new(nodes),
@@ -2352,6 +2356,8 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: true,
                 boot: Some(Slot(10 + id)),
                 stopped: false,
@@ -2437,7 +2443,9 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
+            configured: Slot(1),
             voters: vec![ReplicaId(1)],
+            elected: Slot(1),
             change: None,
         }),
         nodes: Arc::new(nodes),
@@ -2995,6 +3003,8 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: true,
                 boot: Some(Slot(10 + id)),
                 stopped: false,
@@ -3195,7 +3205,9 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
+            configured: Slot(1),
             voters: vec![ReplicaId(1)],
+            elected: Slot(1),
             change: None,
         }),
         nodes: Arc::new(nodes),
@@ -4092,6 +4104,8 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
                 stopped: false,
@@ -4282,7 +4296,9 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             settings: Settings::default(),
+            configured: Slot(1),
             voters: vec![ReplicaId(1)],
+            elected: Slot(1),
             change: None,
         }),
         nodes: Arc::new(nodes),
@@ -4851,6 +4867,8 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: true,
                 boot: Some(Slot(10 + id)),
                 stopped: false,
@@ -4869,6 +4887,8 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             roles: Roles::STORAGE,
             weight: 10,
             state: NodeState::Active,
+            changed: Slot(1),
+            full: false,
             up: true,
             boot: Some(Slot(14)),
             stopped: false,
@@ -4886,6 +4906,8 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             roles: Roles::STORAGE,
             weight: 0,
             state: NodeState::Draining,
+            changed: Slot(1),
+            full: false,
             up: true,
             boot: Some(Slot(15)),
             stopped: false,
@@ -4903,6 +4925,8 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             roles: Roles::SEQUENCER,
             weight: 0,
             state: NodeState::Active,
+            changed: Slot(1),
+            full: false,
             up: true,
             boot: Some(Slot(16)),
             stopped: false,
@@ -5041,8 +5065,10 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(1),
             change: None,
             settings: Settings::default(),
+            configured: Slot(1),
         }),
         nodes: Arc::new(nodes),
         shards: vec![Arc::new(ShardView {
@@ -5452,6 +5478,8 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 roles: Roles::ALL,
                 weight: 10,
                 state: NodeState::Active,
+                changed: Slot(1),
+                full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
                 stopped: false,
@@ -5771,8 +5799,10 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
             max_payload: 1 << 20,
             max_dedup_window_ms: 120_000,
             voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(1),
             change: None,
             settings: Settings::default(),
+            configured: Slot(1),
         }),
         nodes: Arc::new(nodes),
         shards: vec![s0, s1, s2, s3, s4],
@@ -7869,6 +7899,1219 @@ async fn publish_only_key_uses_scoped_pub_info_rejects_stale_conditions_and_exit
         String::from_utf8_lossy(&unc_dedup.stderr)
     );
     assert!(String::from_utf8_lossy(&unc_dedup.stderr).contains("po-unc-dedup"));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+fn build_cli_ops_view(
+    cluster: ClusterId,
+    gen_id: GenerationId,
+) -> autobus_core::registry::RegistryView {
+    use std::collections::BTreeMap;
+
+    use autobus_core::id::{
+        EpochKey, Incarnation, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::registry::{
+        ClusterView, EpochView, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
+    };
+
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let off = |v: u64| Offset::new(v).expect("offset");
+
+    let mut nodes = BTreeMap::new();
+    // Nodes 1, 2, 3 are active voters (ALL roles); node 4 is active non-voter (ALL roles, full).
+    for id in 1u64..=4 {
+        nodes.insert(
+            NodeId(id),
+            NodeView {
+                replica: ReplicaId(id as u32),
+                key: NodeKey([id as u8; 32]),
+                url: format!("wss://node-{id}.example:7422"),
+                zone: Some(format!("az-{id}")),
+                roles: Roles::ALL,
+                weight: 10,
+                state: NodeState::Active,
+                changed: Slot(10 + id),
+                full: id == 4,
+                up: true,
+                boot: Some(Slot(5 + id)),
+                stopped: false,
+                suspected_by: BTreeMap::new(),
+                banned: Vec::new(),
+            },
+        );
+    }
+
+    let k0 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: Some(k0),
+        epochs: vec![Arc::new(EpochView {
+            key: k0,
+            sequencer: inc(1, 6),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            floor: Offset::ZERO,
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(10),
+            durable: vec![off(10); 3],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::default(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(20)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    let k1 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(1),
+        epoch: Epoch::FIRST,
+    };
+    let s1 = Arc::new(ShardView {
+        shard: ShardId(1),
+        current: Some(k1),
+        epochs: vec![Arc::new(EpochView {
+            key: k1,
+            sequencer: inc(3, 8),
+            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
+            dedup_window_ms: 120_000,
+            created: Slot(21),
+            floor: Offset::ZERO,
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 10_000,
+            fenced: Vec::new(),
+            committed_prefix: off(5),
+            durable: vec![off(5); 3],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::default(),
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: Some(Slot(21)),
+        write_cap: None,
+        id_hold: None,
+    });
+
+    RegistryView {
+        applied: Slot(50),
+        time_ms: 100_000,
+        tick_seq: 10,
+        cluster: Arc::new(ClusterView {
+            cluster_id: cluster,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            shard_count: 2,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(40),
+            voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+            elected: Slot(30),
+            change: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards: vec![s0, s1],
+    }
+}
+
+#[tokio::test]
+async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_codes() {
+    use autobus_core::id::{NodeId, Roles, Slot};
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::{Concern, Rejected};
+    use autobus_nats::{
+        ClusterCancelVotersResponse, ConfigSetResponse, NodeDemoteResponse, NodePromoteResponse,
+        NodeUndrainResponse,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x71; 16]);
+    let gen_id: GenerationId = "71717171717171717171717171717171".parse().expect("gen");
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
+
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let pub_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let read_path = write_seed_file(dir.path(), "read.nk", &read_seed);
+    let pub_path = write_seed_file(dir.path(), "pub.nk", &pub_seed);
+    let admin = admin_path.to_str().expect("utf8");
+    let reader = read_path.to_str().expect("utf8");
+    let publisher = pub_path.to_str().expect("utf8");
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. config get (text & --json) and permission checks (READ ok, PUBLISH exit 4).
+    let cg_text = run_cli(&["--server", &url, "--key", reader, "config", "get"], None).await;
+    assert_eq!(
+        cg_text.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cg_text.stderr)
+    );
+    let cg_stdout = String::from_utf8(cg_text.stdout).expect("utf8");
+    assert!(
+        cg_stdout.contains("configured_slot: 40\n"),
+        "out={cg_stdout}"
+    );
+    assert!(cg_stdout.contains("retention: 3d\n"), "out={cg_stdout}");
+    assert!(cg_stdout.contains("dedup-window: 2m\n"), "out={cg_stdout}");
+    assert!(
+        cg_stdout.contains("follow-interval: 200ms\n"),
+        "out={cg_stdout}"
+    );
+    assert!(
+        cg_stdout.contains("unrecovered-write-cap-bytes: 64MiB\n"),
+        "out={cg_stdout}"
+    );
+    assert!(
+        cg_stdout.contains("unrecovered-write-cap-age: 10m\n"),
+        "out={cg_stdout}"
+    );
+
+    let cg_json = run_cli(
+        &["--server", &url, "--key", reader, "--json", "config", "get"],
+        None,
+    )
+    .await;
+    assert_eq!(cg_json.status.code(), Some(0));
+    let cg_val: serde_json::Value = serde_json::from_slice(&cg_json.stdout).expect("json");
+    assert_eq!(cg_val["configured_slot"], 40);
+    assert_eq!(cg_val["settings"]["replication"], 3);
+    assert_eq!(cg_val["settings"]["follow_interval_ms"], 200);
+    assert_eq!(cg_val["settings"].as_object().expect("obj").len(), 20);
+
+    let cg_pub = run_cli(
+        &["--server", &url, "--key", publisher, "config", "get"],
+        None,
+    )
+    .await;
+    assert_eq!(cg_pub.status.code(), Some(4));
+
+    // 2. Exit 4 (permission denied) for READ and PUBLISH on all 6 mutating commands.
+    for key in [reader, publisher] {
+        for sub in [
+            &["config", "set", "--trickle-rebalance-rate", "2"][..],
+            &["node", "drain", "3"][..],
+            &["node", "undrain", "3"][..],
+            &["node", "promote", "4"][..],
+            &["node", "demote", "3"][..],
+            &["cluster", "cancel-voters"][..],
+        ] {
+            let mut argv = vec!["--server", &url, "--key", key];
+            argv.extend_from_slice(sub);
+            let out = run_cli(&argv, None).await;
+            assert_eq!(
+                out.status.code(),
+                Some(4),
+                "cmd={sub:?} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // 3. Exit 2 (invalid CLI args, empty config set, bad dur/size, bad value at registry,
+    //    duplicate promote, unknown --force on demote).
+    for bad in [
+        &["config", "set"][..],
+        &["config", "set", "--retention", "not-a-dur"][..],
+        &["config", "set", "--unrecovered-write-cap-bytes", "bogus"][..],
+        &["config", "set", "--replication", "2"][..],
+        &["node", "promote", "4", "4"][..],
+        &["node", "demote", "3", "--force"][..],
+    ] {
+        let mut argv = vec!["--server", &url, "--key", admin];
+        argv.extend_from_slice(bad);
+        let out = run_cli(&argv, None).await;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "cmd={bad:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    backend.clear_admin_commands();
+
+    // 4. Single concern + multi-concern refusal on `node drain`, dry-run, force, listings,
+    //    and `node undrain`.
+    //    Node 4 is full, so draining node 3 leaves 2 < 3 storage nodes (TooFewStores).
+    let drain_refused = run_cli(
+        &["--server", &url, "--key", admin, "node", "drain", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(drain_refused.status.code(), Some(1));
+    let dr_err = String::from_utf8_lossy(&drain_refused.stderr);
+    assert!(dr_err.contains("refused as unsafe"), "stderr={dr_err}");
+    assert!(
+        dr_err.contains("2") && dr_err.contains("3"),
+        "stderr={dr_err}"
+    );
+    assert!(
+        dr_err.contains("--force passes over this"),
+        "stderr={dr_err}"
+    );
+    assert!(dr_err.contains("re-run with --force"), "stderr={dr_err}");
+
+    // Multi-concern: take sequencer off nodes 1 & 2 -> TooFewStores + NoSequencer.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        let nm = Arc::make_mut(&mut v.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").roles = Roles::STORAGE;
+        nm.get_mut(&NodeId(2)).expect("n2").roles = Roles::STORAGE;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let drain_multi = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "drain",
+            "3",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(drain_multi.status.code(), Some(1));
+    let dm_err = String::from_utf8_lossy(&drain_multi.stderr);
+    let concern_lines: Vec<&str> = dm_err.lines().filter(|l| l.starts_with("  - ")).collect();
+    assert_eq!(concern_lines.len(), 2, "stderr={dm_err}");
+    assert!(concern_lines[0].contains("--force passes over this"));
+    assert!(concern_lines[1].contains("sequencer"));
+    assert!(concern_lines[1].contains("--force passes over this"));
+    assert!(dm_err.contains("re-run with --force"));
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        let nm = Arc::make_mut(&mut v.nodes);
+        nm.get_mut(&NodeId(1)).expect("n1").roles = Roles::ALL;
+        nm.get_mut(&NodeId(2)).expect("n2").roles = Roles::ALL;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    backend.clear_admin_commands();
+    backend.clear_rehearse_commands();
+
+    // Mixed forceable + non-forceable refusal (scripted): marks each line accurately
+    // and does NOT suggest re-running with --force.
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![
+            Concern::NoSequencer,
+            Concern::NoMajority { left: 1, need: 2 },
+        ],
+    })));
+    let mixed = run_cli(
+        &["--server", &url, "--key", admin, "node", "drain", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(mixed.status.code(), Some(1));
+    let mixed_err = String::from_utf8_lossy(&mixed.stderr);
+    assert!(
+        mixed_err.contains("(--force passes over this)"),
+        "stderr={mixed_err}"
+    );
+    assert!(
+        mixed_err.contains("(cannot be overridden)"),
+        "stderr={mixed_err}"
+    );
+    assert!(
+        !mixed_err.contains("re-run with --force"),
+        "stderr={mixed_err}"
+    );
+    backend.clear_admin_commands();
+
+    // node drain --dry-run --force (text & --json): first line says nothing was changed,
+    // proposes nothing.
+    let drain_dry_text = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "drain",
+            "3",
+            "--dry-run",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        drain_dry_text.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&drain_dry_text.stderr)
+    );
+    let ddt = String::from_utf8(drain_dry_text.stdout).expect("utf8");
+    assert_eq!(ddt.lines().next(), Some("dry run: nothing was changed"));
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let drain_dry_json = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "node",
+            "drain",
+            "3",
+            "--dry-run",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(drain_dry_json.status.code(), Some(0));
+    let ddj: serde_json::Value = serde_json::from_slice(&drain_dry_json.stdout).expect("json");
+    assert_eq!(ddj["dry_run"], true);
+    assert_eq!(ddj["expect"], 13);
+    assert!(ddj.get("changed_slot").is_none());
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    // Real `node drain 3 --force` (text): prints 2 shards to leave and `autobus node list`.
+    let drain_real = run_cli(
+        &[
+            "--server", &url, "--key", admin, "node", "drain", "3", "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        drain_real.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&drain_real.stderr)
+    );
+    let dr_out = String::from_utf8(drain_real.stdout).expect("utf8");
+    assert!(
+        dr_out.contains("2 shards still have to leave"),
+        "out={dr_out}"
+    );
+    assert!(dr_out.contains("autobus node list"), "out={dr_out}");
+
+    // Listings after drain: node list, info (no place), shard info (waiting for node vs slot).
+    let nl_text = run_cli(&["--server", &url, "--key", reader, "node", "list"], None).await;
+    assert_eq!(nl_text.status.code(), Some(0));
+    let nl_out = String::from_utf8(nl_text.stdout).expect("utf8");
+    assert!(nl_out.contains("STATE\tFULL\tTO_LEAVE"), "out={nl_out}");
+    assert!(nl_out.contains("3\t3\tdraining\tno\t2\t"), "out={nl_out}");
+    assert!(nl_out.contains("4\t4\tactive\tyes\t0\t"), "out={nl_out}");
+
+    let info_no_place = run_cli(&["--server", &url, "--key", reader, "info"], None).await;
+    assert_eq!(info_no_place.status.code(), Some(0));
+    let inp_out = String::from_utf8(info_no_place.stdout).expect("utf8");
+    assert!(
+        inp_out.contains("moves: waiting=2 running=0 stalled=0 (no place for new epochs)"),
+        "out={inp_out}"
+    );
+
+    let si_node = run_cli(
+        &["--server", &url, "--key", reader, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(si_node.status.code(), Some(0));
+    let sin_out = String::from_utf8(si_node.stdout).expect("utf8");
+    assert!(
+        sin_out.contains("has_to_move: true (waiting for an eligible node)"),
+        "out={sin_out}"
+    );
+
+    // Clear full flag on node 4 -> shard info flips to waiting for a free slot.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.nodes)
+            .get_mut(&NodeId(4))
+            .expect("n4")
+            .full = false;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let si_slot = run_cli(
+        &["--server", &url, "--key", reader, "shard", "info", "0"],
+        None,
+    )
+    .await;
+    assert_eq!(si_slot.status.code(), Some(0));
+    let sis_out = String::from_utf8(si_slot.stdout).expect("utf8");
+    assert!(
+        sis_out.contains("has_to_move: true (waiting for a free slot)"),
+        "out={sis_out}"
+    );
+
+    // Idempotent `node drain 3 --json` on already-draining node returns JSON with shards_to_give_up.
+    let drain_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "drain", "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(drain_json.status.code(), Some(0));
+    let dj: serde_json::Value = serde_json::from_slice(&drain_json.stdout).expect("json");
+    assert_eq!(dj["dry_run"], false);
+    assert_eq!(dj["node"], 3);
+    assert_eq!(dj["shards_to_give_up"], 2);
+
+    // `node undrain 3` (--dry-run text, real --json, real text on active idempotent).
+    backend.clear_admin_commands();
+    let undrain_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "undrain",
+            "3",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(undrain_dry.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(undrain_dry.stdout)
+            .expect("utf8")
+            .lines()
+            .next(),
+        Some("dry run: nothing was changed")
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let undrain_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "undrain", "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(undrain_json.status.code(), Some(0));
+    let uj: NodeUndrainResponse = serde_json::from_slice(&undrain_json.stdout).expect("json");
+    assert!(!uj.dry_run);
+    assert_eq!(uj.node, 3);
+    assert!(uj.changed_slot.is_some());
+
+    let undrain_text = run_cli(
+        &["--server", &url, "--key", admin, "node", "undrain", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(undrain_text.status.code(), Some(0));
+    assert!(
+        String::from_utf8(undrain_text.stdout)
+            .expect("utf8")
+            .contains("node 3 active")
+    );
+
+    // 5. Voters: `node promote --dry-run` (text & json), real promote, `cluster cancel-voters`
+    //    (--dry-run text, real text & json, `info` shows cancelled=true), `node demote`
+    //    (NoMajority refusal without `--force`, --dry-run, real text & json).
+    backend.clear_admin_commands();
+    let prom_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "promote",
+            "4",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(prom_dry.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(prom_dry.stdout)
+            .expect("utf8")
+            .lines()
+            .next(),
+        Some("dry run: nothing was changed")
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let prom_real = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "promote", "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(prom_real.status.code(), Some(0));
+    let pr: NodePromoteResponse = serde_json::from_slice(&prom_real.stdout).expect("json");
+    assert!(!pr.dry_run);
+    assert_eq!(pr.expect, 30);
+    assert_eq!(pr.voters, vec![1, 2, 3, 4]);
+
+    let cancel_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "cluster",
+            "cancel-voters",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cancel_dry.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(cancel_dry.stdout)
+            .expect("utf8")
+            .lines()
+            .next(),
+        Some("dry run: nothing was changed")
+    );
+
+    let cancel_real = run_cli(
+        &["--server", &url, "--key", admin, "cluster", "cancel-voters"],
+        None,
+    )
+    .await;
+    assert_eq!(cancel_real.status.code(), Some(0));
+    assert!(
+        String::from_utf8(cancel_real.stdout)
+            .expect("utf8")
+            .contains("cancelled")
+    );
+
+    let cancel_json = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "cluster",
+            "cancel-voters",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cancel_json.status.code(), Some(0));
+    let cj: ClusterCancelVotersResponse =
+        serde_json::from_slice(&cancel_json.stdout).expect("json");
+    assert!(!cj.dry_run);
+
+    let info_cancelled = run_cli(&["--server", &url, "--key", reader, "info"], None).await;
+    assert_eq!(info_cancelled.status.code(), Some(0));
+    assert!(
+        String::from_utf8(info_cancelled.stdout)
+            .expect("utf8")
+            .contains("cancelled=true")
+    );
+
+    // Clear pending change and mark voter 3 down -> demote 2 fails with NoMajority
+    // and MUST NOT suggest `--force`.
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.cluster).change = None;
+        Arc::make_mut(&mut v.nodes)
+            .get_mut(&NodeId(3))
+            .expect("n3")
+            .up = false;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    let demote_unsafe = run_cli(
+        &["--server", &url, "--key", admin, "node", "demote", "2"],
+        None,
+    )
+    .await;
+    assert_eq!(demote_unsafe.status.code(), Some(1));
+    let du_err = String::from_utf8_lossy(&demote_unsafe.stderr);
+    assert!(
+        du_err.contains("1") && du_err.contains("2"),
+        "stderr={du_err}"
+    );
+    assert!(du_err.contains("cannot be overridden"), "stderr={du_err}");
+    assert!(
+        !du_err.contains("--force"),
+        "non-forceable refusal must not suggest --force: {du_err}"
+    );
+
+    // Demote down voter 3 (--dry-run text, real --json, real text).
+    backend.clear_admin_commands();
+    let demote_dry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "node",
+            "demote",
+            "3",
+            "--dry-run",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(demote_dry.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(demote_dry.stdout)
+            .expect("utf8")
+            .lines()
+            .next(),
+        Some("dry run: nothing was changed")
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let demote_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "demote", "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(demote_json.status.code(), Some(0));
+    let demj: NodeDemoteResponse = serde_json::from_slice(&demote_json.stdout).expect("json");
+    assert!(!demj.dry_run);
+    assert_eq!(demj.node, 3);
+    assert_eq!(demj.expect, 30);
+    assert_eq!(demj.voters, vec![1, 2]);
+
+    let demote_text = run_cli(
+        &["--server", &url, "--key", admin, "node", "demote", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(demote_text.status.code(), Some(0));
+    assert!(
+        String::from_utf8(demote_text.stdout)
+            .expect("utf8")
+            .contains("voters: 1,2")
+    );
+
+    // 6. `config set`: all 20 flags -> multi-concern refusal (Replication + ShorterRetention),
+    //    --dry-run --force (first line nothing changed + follow_interval restart note),
+    //    real --force (text + --json) verified via `config get`, and partial update without
+    //    --follow-interval omitting restart note.
+    let all_20_flags = [
+        "--replication",
+        "1",
+        "--retention",
+        "1h",
+        "--dedup-window",
+        "1m",
+        "--liveness-interval",
+        "1500ms",
+        "--tick-interval",
+        "1200ms",
+        "--node-timeout",
+        "8s",
+        "--store-timeout",
+        "4s",
+        "--reseat-cooldown",
+        "45s",
+        "--follow-interval",
+        "250ms",
+        "--max-tick-delta",
+        "30s",
+        "--placement-holddown",
+        "20s",
+        "--trickle-rebalance-rate",
+        "4",
+        "--recovery-takeover-timeout",
+        "25s",
+        "--fresh-dial-interval",
+        "90s",
+        "--lag-reply-budget",
+        "12s",
+        "--seal-clean-wait",
+        "750ms",
+        "--max-planned-moves",
+        "12",
+        "--max-stalled-moves",
+        "6",
+        "--unrecovered-write-cap-bytes",
+        "32MiB",
+        "--unrecovered-write-cap-age",
+        "5m",
+    ];
+    let mut cfg_unsafe_args = vec!["--server", &url, "--key", admin, "config", "set"];
+    cfg_unsafe_args.extend_from_slice(&all_20_flags);
+    let cfg_unsafe = run_cli(&cfg_unsafe_args, None).await;
+    assert_eq!(cfg_unsafe.status.code(), Some(1));
+    let cu_err = String::from_utf8_lossy(&cfg_unsafe.stderr);
+    let cu_lines: Vec<&str> = cu_err.lines().filter(|l| l.starts_with("  - ")).collect();
+    assert_eq!(cu_lines.len(), 2, "stderr={cu_err}");
+    assert!(cu_err.contains("re-run with --force"), "stderr={cu_err}");
+
+    backend.clear_admin_commands();
+    let mut cfg_dry_args = vec![
+        "--server",
+        &url,
+        "--key",
+        admin,
+        "config",
+        "set",
+        "--dry-run",
+        "--force",
+    ];
+    cfg_dry_args.extend_from_slice(&all_20_flags);
+    let cfg_dry = run_cli(&cfg_dry_args, None).await;
+    assert_eq!(cfg_dry.status.code(), Some(0));
+    let cd_out = String::from_utf8(cfg_dry.stdout).expect("utf8");
+    assert_eq!(cd_out.lines().next(), Some("dry run: nothing was changed"));
+    assert!(cd_out.contains("next start"), "out={cd_out}");
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let mut cfg_real_args = vec!["--server", &url, "--key", admin, "config", "set", "--force"];
+    cfg_real_args.extend_from_slice(&all_20_flags);
+    let cfg_real = run_cli(&cfg_real_args, None).await;
+    assert_eq!(
+        cfg_real.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cfg_real.stderr)
+    );
+    let cr_out = String::from_utf8(cfg_real.stdout).expect("utf8");
+    assert!(cr_out.contains("config updated"), "out={cr_out}");
+    assert!(cr_out.contains("next start"), "out={cr_out}");
+
+    let cg_after = run_cli(
+        &["--server", &url, "--key", reader, "--json", "config", "get"],
+        None,
+    )
+    .await;
+    assert_eq!(cg_after.status.code(), Some(0));
+    let ca: serde_json::Value = serde_json::from_slice(&cg_after.stdout).expect("json");
+    assert_eq!(ca["settings"]["replication"], 1);
+    assert_eq!(ca["settings"]["retention_ms"], 3_600_000);
+    assert_eq!(ca["settings"]["dedup_window_ms"], 60_000);
+    assert_eq!(ca["settings"]["liveness_interval_ms"], 1_500);
+    assert_eq!(ca["settings"]["tick_interval_ms"], 1_200);
+    assert_eq!(ca["settings"]["node_timeout_ms"], 8_000);
+    assert_eq!(ca["settings"]["store_timeout_ms"], 4_000);
+    assert_eq!(ca["settings"]["reseat_cooldown_ms"], 45_000);
+    assert_eq!(ca["settings"]["follow_interval_ms"], 250);
+    assert_eq!(ca["settings"]["max_tick_delta_ms"], 30_000);
+    assert_eq!(ca["settings"]["placement_holddown_ms"], 20_000);
+    assert_eq!(ca["settings"]["trickle_rebalance_rate"], 4);
+    assert_eq!(ca["settings"]["recovery_takeover_timeout_ms"], 25_000);
+    assert_eq!(ca["settings"]["fresh_dial_interval_ms"], 90_000);
+    assert_eq!(ca["settings"]["lag_reply_budget_ms"], 12_000);
+    assert_eq!(ca["settings"]["seal_clean_wait_ms"], 750);
+    assert_eq!(ca["settings"]["max_planned_moves"], 12);
+    assert_eq!(ca["settings"]["max_stalled_moves"], 6);
+    assert_eq!(ca["settings"]["unrecovered_write_cap_bytes"], 32 << 20);
+    assert_eq!(ca["settings"]["unrecovered_write_cap_age_ms"], 300_000);
+
+    // Partial update (--json) without --follow-interval omits restart notice.
+    let cfg_partial = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--json",
+            "config",
+            "set",
+            "--trickle-rebalance-rate",
+            "9",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(cfg_partial.status.code(), Some(0));
+    let cp: ConfigSetResponse = serde_json::from_slice(&cfg_partial.stdout).expect("json");
+    assert!(!cp.dry_run);
+    assert!(!cp.restart_required);
+    assert_eq!(cp.note, None);
+
+    // 7. `409 changed` message says somebody else changed it in the meantime and to look again.
+    backend.script_admin(Ok(Err(Rejected::Changed { current: Slot(99) })));
+    let changed_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "config",
+            "set",
+            "--trickle-rebalance-rate",
+            "5",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(changed_out.status.code(), Some(1));
+    let ch_err = String::from_utf8_lossy(&changed_out.stderr);
+    assert!(
+        ch_err.contains("changed by someone else"),
+        "stderr={ch_err}"
+    );
+    assert!(ch_err.contains("99"), "stderr={ch_err}");
+    assert!(ch_err.contains("inspect"), "stderr={ch_err}");
+
+    // 8. Exit 3 (retryable cluster error) when NotReady persists past --timeout.
+    for _ in 0..8 {
+        backend.script_admin(Err(AdminError::NotReady));
+    }
+    let retry_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "150ms",
+            "node",
+            "drain",
+            "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(retry_out.status.code(), Some(3));
+    backend.clear_scripts();
+
+    // Exit 1 on UnknownNode (404).
+    let unknown_node = run_cli(
+        &["--server", &url, "--key", admin, "node", "drain", "999"],
+        None,
+    )
+    .await;
+    assert_eq!(unknown_node.status.code(), Some(1));
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}
+
+#[tokio::test]
+async fn ops_cli_lost_answer_retries_with_same_pinned_slot_for_every_command() {
+    use autobus_core::id::{NodeId, Slot};
+    use autobus_core::ingress::AdminError;
+    use autobus_core::registry::Command as RegCommand;
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x72; 16]);
+    let gen_id: GenerationId = "72727272727272727272727272727272".parse().expect("gen");
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.set_registry_view(Some(Arc::new(build_cli_ops_view(cluster, gen_id))));
+
+    let admin_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1a. `config set`: first answer lost via UnknownOutcome after apply -> retry names same
+    //     initial configured_slot (40) even though slot moved to 51.
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let cfg_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "config",
+            "set",
+            "--trickle-rebalance-rate",
+            "7",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        cfg_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cfg_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::SetConfig {
+            expect: Slot(40),
+            ..
+        }
+    ));
+
+    // 1b. `config set`: first answer lost via real WebSocket disconnect after apply -> client
+    //     reconnects and retries with the exact same pinned slot (51).
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_close(handle.clone());
+    let cfg_disc = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "4s",
+            "config",
+            "set",
+            "--trickle-rebalance-rate",
+            "8",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        cfg_disc.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cfg_disc.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::SetConfig {
+            expect: Slot(51),
+            ..
+        }
+    ));
+
+    // 2. `node drain`: first answer lost after apply -> retry names same node.changed (13).
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let drain_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "drain",
+            "3",
+            "--force",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        drain_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&drain_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::Drain {
+            node: NodeId(3),
+            expect: Slot(13),
+            force: true,
+            ..
+        }
+    ));
+
+    // 3. `node undrain`: first answer lost after apply -> retry names same node.changed (53).
+    let drained_slot = backend
+        .registry_view_snapshot()
+        .expect("view")
+        .nodes
+        .get(&NodeId(3))
+        .expect("n3")
+        .changed;
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let undrain_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "undrain",
+            "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        undrain_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&undrain_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::Undrain {
+            node: NodeId(3),
+            expect,
+            ..
+        } if expect == drained_slot
+    ));
+
+    // 4. `node promote`: first answer lost after apply -> retry names same elected_slot (30).
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let promote_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "promote",
+            "4",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        promote_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&promote_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        &cmds[0].1,
+        RegCommand::Promote {
+            expect: Slot(30),
+            nodes,
+            ..
+        } if nodes == &[NodeId(4)]
+    ));
+
+    // 5. `cluster cancel-voters`: first answer lost after apply -> retry names same requested slot.
+    let pending_slot = backend
+        .registry_view_snapshot()
+        .expect("view")
+        .cluster
+        .change
+        .as_ref()
+        .expect("pending change")
+        .requested;
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let cancel_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "cluster",
+            "cancel-voters",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        cancel_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cancel_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::CancelVoters { requested, .. } if requested == pending_slot
+    ));
+
+    // 6. `node demote`: clear pending change, then first answer lost after apply -> retry
+    //    names same elected_slot (30).
+    {
+        let mut v = (*backend.registry_view_snapshot().expect("view")).clone();
+        Arc::make_mut(&mut v.cluster).change = None;
+        backend.set_registry_view(Some(Arc::new(v)));
+    }
+    backend.clear_admin_commands();
+    backend.script_admin_apply_then_err(AdminError::UnknownOutcome);
+    let demote_retry = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            admin,
+            "--timeout",
+            "3s",
+            "node",
+            "demote",
+            "3",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        demote_retry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&demote_retry.stderr)
+    );
+    let cmds = backend.recorded_admin_commands();
+    assert_eq!(cmds.len(), 2, "cmds={cmds:?}");
+    assert_eq!(cmds[0], cmds[1]);
+    assert!(matches!(
+        cmds[0].1,
+        RegCommand::Demote {
+            expect: Slot(30),
+            node: NodeId(3),
+            ..
+        }
+    ));
 
     handle.shutdown();
     task.await.expect("stopped");

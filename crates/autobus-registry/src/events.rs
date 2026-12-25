@@ -27,6 +27,8 @@ pub(crate) fn join_applied<'a>(
             RegistryEvent::Leads(_)
             | RegistryEvent::ProbeNode { .. }
             | RegistryEvent::Refused { .. } => {}
+            // And whether voters hold all depends on who votes, so it stays
+            // where it was told.
             _ => break,
         }
     }

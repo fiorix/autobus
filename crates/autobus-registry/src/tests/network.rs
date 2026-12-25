@@ -760,7 +760,7 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
                 let width = if cluster.voters.len() == 1 { 2 } else { 1 };
                 let command = Command::Promote {
                     by: ADMIN,
-                    expect: cluster.voters.clone(),
+                    expect: cluster.elected,
                     nodes: nodes
                         .iter()
                         .copied()
@@ -1633,4 +1633,45 @@ fn an_answer_goes_only_to_the_process_that_asked() {
         let waits = network.inbox(voter).waiting_bytes();
         assert_eq!(waits > 0, !restarts, "{waits} bytes");
     }
+}
+
+#[test]
+fn a_node_without_a_vote_rehearses_on_what_it_has_applied() {
+    let mut network = cluster(3, 1, 2, 5);
+    network.boot_all();
+    network.level();
+    let (voter, other) = (NodeId(1), NodeId(4));
+    let drain = |network: &mut Cluster| Command::Drain {
+        by: ADMIN,
+        node: NodeId(2),
+        expect: network.view(voter).nodes[&NodeId(2)].changed,
+        force: false,
+    };
+    let rehearse = |network: &mut Cluster, node, command| {
+        let registry = network.registry(node).expect("running");
+        let request = registry.rehearse(command);
+        match network.answer(node, request) {
+            Some(RegistryEvent::Rehearsed { slot, outcome, .. }) => (slot, outcome),
+            answer => panic!("{node}: {answer:?}"),
+        }
+    };
+    // It needs nobody else for that, and says of when its answer is.
+    for node in [1, 2, 3].map(NodeId) {
+        network.cut(node, other);
+    }
+    let command = drain(&mut network);
+    let seen = network.view(other).applied;
+    let (slot, outcome) = rehearse(&mut network, other, command.clone());
+    assert_eq!(slot, seen);
+    let changed = Slot(seen.0 + 1);
+    assert_eq!(outcome, Ok(Applied::Drain { changed }));
+    network.submit(voter, command.clone()).expect("drains");
+    let (slot, outcome) = rehearse(&mut network, other, command.clone());
+    assert_eq!((slot, outcome.is_ok()), (seen, true), "it lags");
+    network.heal();
+    network.catch_up(other);
+    let current = network.view(other).nodes[&NodeId(2)].changed;
+    let (slot, outcome) = rehearse(&mut network, other, command);
+    assert!(slot >= current);
+    assert_eq!(outcome, Ok(Applied::Drain { changed: current }));
 }

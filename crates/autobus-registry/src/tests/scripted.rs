@@ -81,10 +81,15 @@ fn brief(event: &RegistryEvent) -> (&'static str, Option<RequestId>, Option<Slot
             ("completed", Some(*request), Some(*slot))
         }
         RegistryEvent::Barrier { request, slot, .. } => ("barrier", Some(*request), Some(*slot)),
+        RegistryEvent::Rehearsed { request, slot, .. } => {
+            ("rehearsed", Some(*request), Some(*slot))
+        }
         RegistryEvent::Unknown { request } => ("unknown", Some(*request), None),
         RegistryEvent::Refused { request, .. } => ("refused", Some(*request), None),
         RegistryEvent::Leads(true) => ("leads", None, None),
         RegistryEvent::Leads(false) => ("follows", None, None),
+        RegistryEvent::VotersHoldAll(true) => ("held", None, None),
+        RegistryEvent::VotersHoldAll(false) => ("not held", None, None),
         RegistryEvent::ProbeNode { .. } => ("probe", None, None),
         RegistryEvent::DigestDiffers { .. } => ("differs", None, None),
         RegistryEvent::Halted(_) => ("halted", None, None),
@@ -151,7 +156,12 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
         let mut scripted = registry.start(N1, noop());
         let mut now = MonoTime::ZERO;
         for step in 0..150 {
-            match random.below(12) {
+            match random.below(13) {
+                12 => {
+                    let command = tick(&real.view());
+                    let request = real.rehearse(command.clone());
+                    assert_eq!(scripted.rehearse(command), request);
+                }
                 0..=4 => {
                     let mut commands = vec![tick(&real.view()); 1 + random.below(2) as usize];
                     if random.below(4) == 0 {
@@ -186,6 +196,9 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                         assert!(registry.pass_barrier(barrier));
                     }
                     registry.advance(N1, u64::MAX);
+                    // Nobody votes but the node itself, and it says so when
+                    // it first runs.
+                    registry.set_voters_hold_all(N1, true);
                 }
                 _ => {
                     for _ in 0..random.below(4) {
@@ -208,6 +221,9 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                 assert_eq!(scripted.submit(commands.clone()), real.submit(commands));
                 let started = MonoTime::from_millis(random.below(100));
                 assert_eq!(scripted.read_barrier(started), real.read_barrier(started));
+                let command = tick(&real.view());
+                let request = scripted.rehearse(command.clone());
+                assert_eq!(request, real.rehearse(command));
             }
         };
         ask(&mut real, &mut scripted);
@@ -230,7 +246,14 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
             format!("{:?}", real.view())
         );
     }
-    let kinds = ["applied", "barrier", "completed", "refused"];
+    let kinds = [
+        "applied",
+        "barrier",
+        "completed",
+        "held",
+        "refused",
+        "rehearsed",
+    ];
     assert_eq!(met.into_iter().collect::<Vec<_>>(), kinds);
 }
 
@@ -811,6 +834,30 @@ fn registry_time_stands_still_until_a_tick_lands() {
     // It names a time that has passed.
     registry.land(&[withheld]);
     assert_eq!(registry.view().time_ms, now);
+}
+
+#[test]
+fn rehearsals_that_nobody_reads_take_up_room() {
+    let (mut registry, [mut one, ..]) = running(1);
+    drain(&mut one);
+    let command = tick(&one.view());
+    for _ in 0..MAX_OPEN {
+        one.rehearse(command.clone());
+    }
+    // All of them are answered by now.
+    assert!(registry.flights().is_empty());
+    let refused = one.rehearse(command.clone());
+    let told = drain(&mut one);
+    let kinds: Vec<_> = told.iter().map(|event| brief(event).0).collect();
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == "rehearsed").count(),
+        MAX_OPEN
+    );
+    let last = told.last().map(|event| (brief(event).0, brief(event).1));
+    assert_eq!(last, Some(("refused", Some(refused))));
+    one.rehearse(command);
+    registry.flights();
+    assert_eq!(brief(&one.poll().expect("there is room")).0, "rehearsed");
 }
 
 #[test]

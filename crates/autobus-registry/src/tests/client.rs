@@ -40,12 +40,23 @@ fn waker() -> Waker {
     Arc::new(Unpark(thread::current())).into()
 }
 
+/// What is there to poll, but for what is said of the voters, which nobody
+/// asks here.
+fn poll(registry: &mut LocalRegistry) -> Option<RegistryEvent> {
+    loop {
+        match registry.poll()? {
+            RegistryEvent::VotersHoldAll(_) => {}
+            event => return Some(event),
+        }
+    }
+}
+
 /// The next event. It relies on the waker alone, so a missing wake-up shows
 /// as a timeout.
 fn next(registry: &mut LocalRegistry) -> RegistryEvent {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(event) = registry.poll() {
+        if let Some(event) = poll(registry) {
             return event;
         }
         thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -60,6 +71,7 @@ fn answer(registry: &mut LocalRegistry, request: RequestId) -> RegistryEvent {
         match &event {
             RegistryEvent::Completed { request: id, .. }
             | RegistryEvent::Barrier { request: id, .. }
+            | RegistryEvent::Rehearsed { request: id, .. }
             | RegistryEvent::Unknown { request: id }
             | RegistryEvent::Refused { request: id, .. }
                 if *id == request =>
@@ -165,7 +177,7 @@ fn a_registry_survives_restarts_on_a_real_directory() {
         panic!("a barrier");
     };
     assert_eq!((done, from, slot), (request, started, view.applied));
-    assert!(registry.poll().is_none());
+    assert!(poll(&mut registry).is_none());
 
     // Submitted and never polled: dropping finishes it.
     registry.submit(vec![tick(&registry)]);
@@ -292,11 +304,94 @@ fn a_proposal_is_named_by_the_boot_that_submits_it() {
         answer(&mut registry, barrier);
         let nothing = registry.submit(vec![tick(&registry); MAX_PAYLOAD as usize / 17 + 1]);
         answer(&mut registry, nothing);
+        let rehearsal = registry.rehearse(tick(&registry));
+        answer(&mut registry, rehearsal);
     }
     let tick = registry.submit(vec![tick(&registry)]);
     answer(&mut registry, tick);
     assert!(named(7, 0) && named(7, 1));
     assert!(!named(7, 2) && tick.0 > 2);
+}
+
+#[test]
+fn a_rehearsal_tells_what_a_command_would_do_and_does_nothing() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    let drain = |registry: &LocalRegistry, force| Command::Drain {
+        by: ADMIN,
+        node: NodeId(1),
+        expect: registry.view().nodes[&NodeId(1)].changed,
+        force,
+    };
+    let rehearsed = |registry: &mut LocalRegistry, command| {
+        let (written, before) = (memory.content("log"), registry.view());
+        let request = registry.rehearse(command);
+        let RegistryEvent::Rehearsed { slot, outcome, .. } = answer(registry, request) else {
+            panic!("rehearsed");
+        };
+        assert_eq!(slot, before.applied);
+        assert!(Arc::ptr_eq(&registry.view(), &before));
+        assert_eq!(memory.content("log"), written);
+        outcome
+    };
+    let submitted = |registry: &mut LocalRegistry, command| {
+        let request = registry.submit(vec![command]);
+        let RegistryEvent::Completed { outcomes, .. } = answer(registry, request) else {
+            panic!("completed");
+        };
+        outcomes[0].clone()
+    };
+
+    // Before its boot a node submits nothing, so there is nothing to tell.
+    let request = registry.rehearse(drain(&registry, true));
+    assert!(matches!(
+        answer(&mut registry, request),
+        RegistryEvent::Refused {
+            reason: SubmitError::NotBooted,
+            ..
+        }
+    ));
+    booted(&mut registry, 1);
+
+    let command = drain(&registry, false);
+    let outcome = rehearsed(&mut registry, command.clone());
+    let Err(Rejected::Unsafe { concerns }) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(concerns.len(), 2);
+    assert_eq!(outcome, submitted(&mut registry, command));
+
+    let command = drain(&registry, true);
+    let next = Slot(registry.view().applied.0 + 1);
+    let outcome = rehearsed(&mut registry, command.clone());
+    assert_eq!(outcome, Ok(Applied::Drain { changed: next }));
+    let state = registry.view().nodes[&NodeId(1)].state;
+    assert_eq!(state, NodeState::Active);
+    assert_eq!(outcome, submitted(&mut registry, command));
+    let state = registry.view().nodes[&NodeId(1)].state;
+    assert_eq!(state, NodeState::Draining);
+
+    // One that comes at the end or after it is refused, and nobody waits
+    // for its answer.
+    let last = tick(&registry);
+    hang(&memory, &mut registry, last);
+    let request = registry.rehearse(tick(&registry));
+    memory.fail_next();
+    memory.pause(false);
+    let events = until_halted(&mut registry);
+    let refused = RegistryEvent::Refused {
+        request,
+        reason: SubmitError::Halted,
+    };
+    assert!(events.contains(&format!("{refused:?}")), "{events:?}");
+    let request = registry.rehearse(tick(&registry));
+    assert!(matches!(
+        answer(&mut registry, request),
+        RegistryEvent::Refused {
+            reason: SubmitError::Halted,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -357,7 +452,7 @@ fn a_failed_disk_halts_the_registry_and_answers_everyone() {
                 RegistryEvent::Refused { request: id, reason: SubmitError::Halted } if id == request
             ));
         }
-        assert!(registry.poll().is_none());
+        assert!(poll(&mut registry).is_none());
     }
 }
 
@@ -373,7 +468,7 @@ fn until_halted(registry: &mut LocalRegistry) -> Vec<String> {
         let event = next(registry);
         events.push(format!("{event:?}"));
         if matches!(event, RegistryEvent::Halted(_)) {
-            assert!(registry.poll().is_none(), "something follows the halt");
+            assert!(poll(registry).is_none(), "something follows the halt");
             return events;
         }
     }
@@ -408,7 +503,7 @@ fn every_open_request_is_answered_before_the_halt() {
         registry.submit(vec![tick(&registry)]);
         registry.read_barrier(MonoTime::ZERO);
     }
-    while let Some(event) = registry.poll() {
+    while let Some(event) = poll(&mut registry) {
         assert!(
             matches!(
                 event,
@@ -449,7 +544,7 @@ fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
         let request = registry.submit(vec![tick(&registry)]);
         answer(&mut registry, request);
     }
-    while registry.poll().is_some() {}
+    while poll(&mut registry).is_some() {}
 
     // Another node tells of another state while the thread hangs, so nothing
     // comes of that before the handle is closed.
@@ -483,7 +578,7 @@ fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
         inbox.deliver(origin, RegistryMessage::Heartbeat(health));
     };
     tell([1; 32]);
-    assert!(registry.poll().is_none());
+    assert!(poll(&mut registry).is_none());
     let disk = memory.clone();
     let resumed = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
@@ -492,7 +587,7 @@ fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
     registry.close();
     resumed.join().expect("no panic");
 
-    let rest: Vec<_> = std::iter::from_fn(|| registry.poll()).collect();
+    let rest: Vec<_> = std::iter::from_fn(|| poll(&mut registry)).collect();
     let completed = |event: &RegistryEvent| matches!(event, RegistryEvent::Completed { request, .. } if *request == written);
     assert!(rest.iter().any(completed), "{rest:?}");
     let told = rest.iter().filter_map(|event| match event {
@@ -504,7 +599,7 @@ fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
     // Nothing works behind it any more, and it can be closed only once.
     tell([2; 32]);
     registry.close();
-    assert!(registry.poll().is_none());
+    assert!(poll(&mut registry).is_none());
     drop(registry);
     let engine = Engine::open(memory, seat(3)).expect("opens");
     assert!(engine.registry().applied() >= Some(Slot(1_024)));
@@ -522,7 +617,7 @@ fn oversized_submissions_never_wait_for_the_disk() {
         let request = registry.submit(oversized.clone());
         // The disk still hangs, and no room is used up.
         assert!(matches!(
-            registry.poll(),
+            poll(&mut registry),
             Some(RegistryEvent::Refused {
                 request: id,
                 reason: SubmitError::TooLarge { .. },
@@ -558,7 +653,7 @@ fn a_host_that_does_not_poll_is_refused_more() {
     let refused = registry.submit(vec![tick(&registry)]);
     let mut events = 0;
     loop {
-        match registry.poll().expect("the refusal is there") {
+        match poll(&mut registry).expect("the refusal is there") {
             RegistryEvent::Refused { request, reason } => {
                 assert_eq!((request, reason), (refused, SubmitError::Busy));
                 break;
@@ -588,11 +683,11 @@ fn a_refusal_wakes_the_host_like_any_other_event() {
     let engine = create(&Memory::default(), bootstrap(1, 1)).expect("created");
     let wakes = Arc::new(Count(AtomicUsize::new(0)));
     let mut registry = LocalRegistry::start(engine, wakes.clone().into()).expect("started");
-    assert!(registry.poll().is_none());
+    assert!(poll(&mut registry).is_none());
     registry.submit(vec![tick(&registry)]);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        registry.poll(),
+        poll(&mut registry),
         Some(RegistryEvent::Refused { .. })
     ));
 }
