@@ -202,32 +202,46 @@ fn a_copy_that_goes_bad_can_have_its_like_in_a_file_that_nobody_can_make_out() {
     assert_eq!(left_above(&d, &mut s, 3), [2]);
 }
 
-// The first file has a copy of the second shard, which a start cannot make
-// out, and one of the third, which is trimmed. The next file has one of the
+// The first file has something of the second shard, which a start cannot make
+// out, and of the third, which is trimmed. The next file has something of the
 // first shard, and that goes bad after the store has looked.
 #[test]
 fn what_goes_missing_later_can_be_of_any_epoch() {
-    let key_of = |shard| EpochKey {
-        shard: ShardId(shard),
-        ..member().key
+    for copied in [true, false] {
+        goes_missing_later(copied);
+    }
+}
+
+fn goes_missing_later(copied: bool) {
+    let member_of = |shard| Member {
+        key: EpochKey {
+            shard: ShardId(shard),
+            ..member().key
+        },
+        ..member()
     };
-    let copy_of = |shard, last| Install {
-        key: key_of(shard),
-        range: range(1, last),
-        records: append_to(
-            Member {
-                key: key_of(shard),
-                ..member()
-            },
-            last,
-        )
-        .records,
-        ..install::page(1, last, None)
+    let write = |s: &mut Store, shard| {
+        let append = append_to(member_of(shard), 3);
+        let op = if copied {
+            StoreOp::Install(Install {
+                key: member_of(shard).key,
+                records: append.records,
+                ..install::page(1, 3, None)
+            })
+        } else {
+            StoreOp::Append(append)
+        };
+        call(s, op).unwrap();
+        call(s, StoreOp::Flush).unwrap();
     };
-    let trimmed = |s: &mut Store, shard| {
+    let trim = |s: &mut Store, shard| {
         let floors = vec![Floor {
-            key: key_of(shard),
-            trimmed: Trimmed::Through(off(3)),
+            key: member_of(shard).key,
+            // More of an epoch that is not clean could be in there.
+            trimmed: match copied {
+                true => Trimmed::Through(off(3)),
+                false => Trimmed::Whole,
+            },
         }];
         let applied = Slot(10_000);
         call(s, StoreOp::SetFloors { applied, floors }).unwrap();
@@ -237,28 +251,29 @@ fn what_goes_missing_later_can_be_of_any_epoch() {
     let mut s = d.open(small()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
     for shard in [1, 2, 0] {
-        call(&mut s, StoreOp::Install(copy_of(shard, 3))).unwrap();
+        write(&mut s, shard);
     }
     assert_eq!(parts(&d), [1, 2]);
+    call(&mut s, StoreOp::Shutdown).unwrap();
     drop(s);
     d.crash();
     d.corrupt(FILE, 0, 0x80).unwrap();
     let mut s = d.open(small()).unwrap();
     call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
-    trimmed(&mut s, 2);
+    trim(&mut s, 2);
     assert_eq!(parts(&d), [1, 2]);
 
     let last = damage::written(&d).pop().unwrap();
     d.corrupt(&last.path, last.chunks[0].0 + 6, 0x80).unwrap();
-    let check = StoreOp::Verify {
-        key: key_of(0),
-        decided_at: Slot(35),
-        range: range(1, 3),
-    };
-    assert!(call(&mut s, check).is_err());
-    trimmed(&mut s, 1);
+    let page = StoreOp::Read(ReadOp {
+        key: member_of(0).key,
+        select: Select::Copy,
+        ..read(3)
+    });
+    assert!(call(&mut s, page).is_err());
+    trim(&mut s, 1);
     assert_eq!(parts(&d), [1, 2]);
-    trimmed(&mut s, 0);
+    trim(&mut s, 0);
     assert_eq!(parts(&d), []);
 }
 
@@ -317,7 +332,7 @@ fn what_no_journal_tells_of_can_be_in_a_file_that_nobody_can_make_out() {
 }
 
 // What the journal says once nobody writes to it.
-fn on_record(d: &Memory) -> State {
+pub(super) fn on_record(d: &Memory) -> State {
     let journal = Journal::recover(&Device(Arc::new(d.clone())), 1 << 20);
     journal.unwrap().state
 }
