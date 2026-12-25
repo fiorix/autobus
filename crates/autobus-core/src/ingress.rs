@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::id::{ClientKey, ClusterId, Epoch, GenerationId, Permissions, ShardId};
+use crate::id::{ClientKey, ClusterId, Epoch, GenerationId, NodeId, Permissions, ShardId};
 use crate::position::{Cursor, Position, stream_name};
 use crate::queue::QueueName;
 use crate::record::Record;
@@ -508,7 +508,8 @@ pub trait Backend: Send + Sync + 'static {
 /// Why an admin command has no outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminError {
-    /// The node cannot reach the registry now. Nothing was proposed.
+    /// The node cannot reach the registry now, or cannot say yet whether
+    /// the command would do harm. Nothing was proposed.
     NotReady,
     /// The command is not one a client may issue, or it names another
     /// author than the caller. Nothing was proposed.
@@ -516,6 +517,13 @@ pub enum AdminError {
     /// The command is larger than one registry entry. Nothing was
     /// proposed.
     TooLarge,
+    /// The command counts on this node, and it does not answer: not where it
+    /// is known to be, or not at the URL that the command gives it. Nothing
+    /// was proposed.
+    NotReached {
+        /// The node.
+        node: NodeId,
+    },
     /// The command was proposed and its outcome never arrived. It may
     /// have applied. Every admin command is safe to repeat: the registry
     /// rejects what no longer holds.
@@ -528,6 +536,7 @@ impl fmt::Display for AdminError {
             Self::NotReady => "node is not ready",
             Self::NotAdmin => "not an admin command of this client",
             Self::TooLarge => "command exceeds one registry entry",
+            Self::NotReached { node } => return write!(f, "node {node} does not answer"),
             Self::UnknownOutcome => "outcome unknown",
         })
     }

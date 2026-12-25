@@ -27,8 +27,8 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, Command, CommitReport, HaltReason, Outcome, Phase, RegistryClient, RegistryEvent,
-    RegistryView, Release, RequestId, ShardView, SubmitError,
+    Applied, Command, CommitReport, HaltReason, NodeState, Outcome, Phase, RegistryClient,
+    RegistryEvent, RegistryView, Release, RequestId, ShardView, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadOp, ReadPage, Select, Started, StoreError, StoreEvent,
@@ -502,6 +502,9 @@ pub struct Core<S, R, C> {
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
+    // Whether the voters in force hold everything from before them, as far
+    // as this node was told.
+    voters_hold_all: bool,
     full: bool,
     // Whether this start is the first the store has seen.
     first_boot: bool,
@@ -680,6 +683,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             failing: None,
             disks: Default::default(),
             leads: true,
+            voters_hold_all: false,
             full,
             first_boot,
             saved_commits,
@@ -799,9 +803,17 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// this with the clock at each admission, so that a loop that stands
     /// still does not keep the door open.
     pub fn ready_until(&self) -> Option<MonoTime> {
-        (self.status == Status::Running && !self.full)
+        // Nobody takes a word from a node that is blocked, so it can serve
+        // nobody. It hears of it at times before its contact has run out.
+        let is_member = self.own_state().is_some_and(NodeState::is_member);
+        (self.status == Status::Running && !self.full && is_member)
             .then(|| self.fresh_until())
             .flatten()
+    }
+
+    fn own_state(&self) -> Option<NodeState> {
+        let own = self.view.nodes.get(&self.config.node)?;
+        Some(own.state)
     }
 
     // Notes a proof of contact that was asked for at `started`.
@@ -1108,11 +1120,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         else {
             return;
         };
-        // A boot that was banned with an epoch it held may still run.
-        // Nothing it says is evidence of anything and it is owed no
-        // answer. The transport closes its links when it learns of the
-        // ban, and what was on its way before that arrives here.
-        if self.view.is_banned(sender) {
+        // A boot that was banned with an epoch it held may still run, and
+        // so may a node that was blocked or removed. Nothing it says is
+        // evidence of anything and it is owed no answer. The transport
+        // closes its links when it learns of that, and what was on its way
+        // before arrives here.
+        if self.view.is_shut_out(sender) {
             return;
         }
         match message {
@@ -1549,13 +1562,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// Proposes one command an admin issued as `caller` and reports what
     /// the registry made of it. A command that names no author, or
     /// another one, is not proposed.
+    ///
+    /// Nor is a removal while a voter from before the ones in force can
+    /// still be needed: the node may be such a voter, and it would be gone
+    /// for good. The registry cannot tell when it applies the command, and
+    /// every node is told.
     pub fn admin(&mut self, ask: AskId, caller: ClientKey, command: Command) {
-        if command.admin_key() == Some(caller) {
-            self.propose(ask, command);
+        let refused = if command.admin_key() != Some(caller) {
+            AdminError::NotAdmin
+        } else if matches!(command, Command::Remove { .. }) && !self.voters_hold_all {
+            AdminError::NotReady
         } else {
-            let refused = Answer::Outcome(Err(AdminError::NotAdmin));
-            self.answers.push((ask, refused));
-        }
+            return self.propose(ask, command);
+        };
+        self.answers.push((ask, Answer::Outcome(Err(refused))));
     }
 
     /// Reports what the registry would make of one command of `caller`,
@@ -2102,6 +2122,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             RegistryEvent::Applied { view, .. } => {
                 self.ticks.observe(self.now, &view);
                 self.view = view;
+                // It cannot come back under this identity.
+                if self.own_state() == Some(NodeState::Removed) {
+                    self.halt(HaltReason::Removed);
+                    return;
+                }
                 // A boot of this node that this process did not make has
                 // taken its place: another process owns the identity now.
                 let mine = self
@@ -2162,6 +2187,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                         });
                     }
                     Some(Ok(Applied::Boot { incarnation })) => self.open(*incarnation),
+                    // The node was blocked before the boot was decided.
+                    _ if self.own_state() == Some(NodeState::Blocked) => {
+                        self.boot_retry_at = Some(self.now + BOOT_RETRY);
+                    }
                     // The registry holds a boot this process did not make,
                     // or refuses this binary: there is nothing to run as.
                     _ => self.halt(HaltReason::Superseded {
@@ -2312,9 +2341,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     self.not_rehearsed(ask);
                 }
             }
-            // The registry's own driver goes by it, and nothing here does.
-            RegistryEvent::VotersHoldAll(_)
-            | RegistryEvent::Completed { .. }
+            RegistryEvent::VotersHoldAll(hold_all) => self.voters_hold_all = hold_all,
+            RegistryEvent::Completed { .. }
             | RegistryEvent::Barrier { .. }
             | RegistryEvent::Unknown { .. }
             | RegistryEvent::Refused { .. } => {}
@@ -2348,6 +2376,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             self.boot_retry_at = Some(self.now + BOOT_RETRY);
             return;
         };
+        if self.own_state() == Some(NodeState::Blocked) {
+            // Nobody takes a word from this node. It waits until an operator
+            // lets it in again.
+            self.boot_retry_at = Some(self.now + BOOT_RETRY);
+            return;
+        }
         let expected_prev = self
             .view
             .nodes
@@ -2501,8 +2535,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             Work::Request(request) => self.request(request),
             Work::ToSequencer(reply) => {
                 // The answer waited here while the registry's events were
-                // taken, and its member may have been banned since it
-                // came in. The word of a banned boot commits nothing,
+                // taken, and its member may have been shut out since it
+                // came in. The word of such a boot commits nothing,
                 // whenever it was given: a publish is acknowledged on the
                 // answers of members that may still take part.
                 let from = match &reply {
@@ -2510,7 +2544,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Reply::Durable { member, .. } => Some(member.replica),
                     _ => None,
                 };
-                if from.is_some_and(|boot| self.view.is_banned(boot)) {
+                if from.is_some_and(|boot| self.view.is_shut_out(boot)) {
                     return;
                 }
                 #[cfg(test)]

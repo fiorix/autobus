@@ -27,7 +27,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::core::Probe;
 use crate::daemon::Notice;
-use crate::host::{Handle, LinkEvent, LinkEvents, Links, SystemClock};
+use crate::host::{Dial, Handle, LinkEvent, LinkEvents, Links, Reached, SystemClock};
 
 /// How long a probe of another node's address may take. A voter holds a
 /// boot back for the answer, so it is short.
@@ -81,6 +81,13 @@ impl Outbox for Wire {
         self.0
             .get()
             .is_some_and(|peer| peer.reply(origin, PeerMessage::Registry(message)).is_ok())
+    }
+}
+
+impl Dial for PeerHandle {
+    fn reach(&self, url: String, key: NodeKey) -> Reached {
+        let peer = self.clone();
+        Box::pin(async move { peer.probe(&url, Some(key), PROBE_WAIT).await.is_ok() })
     }
 }
 
