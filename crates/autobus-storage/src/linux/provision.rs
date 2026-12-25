@@ -11,7 +11,7 @@ use std::sync::Arc;
 use autobus_core::id::NodeId;
 
 use super::{At, Pair, StoreLock, canonical, create_file, store_id_prefix, sync_dir};
-use crate::journal::Journal;
+use crate::journal::{Journal, check_format};
 
 /// Holds both store locks while an init or join obtains its identity.
 /// Keep the key, registry and snapshot under this guard. Publish
@@ -202,10 +202,11 @@ fn validate(pair: &Pair) -> io::Result<()> {
         return Err(occupied(&id));
     }
     let journal = meta.join("meta.journal");
-    if let Some(bytes) = small_file(&journal)?
-        && !Journal::initial_prefix(&bytes)
-    {
-        return Err(occupied(&journal));
+    if let Some(bytes) = small_file(&journal)? {
+        check_format(&bytes).at("read", &journal)?;
+        if !Journal::initial_prefix(&bytes) {
+            return Err(occupied(&journal));
+        }
     }
     Ok(())
 }

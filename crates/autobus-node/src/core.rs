@@ -28,7 +28,7 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{OffsetRange, retained};
 use autobus_core::registry::{
     Applied, Command, CommitReport, HaltReason, NodeState, Outcome, Phase, RegistryClient,
-    RegistryEvent, RegistryView, Release, RequestId, ShardView, SubmitError,
+    RegistryEvent, RegistryView, Rejected, Release, RequestId, ShardView, SubmitError,
 };
 use autobus_core::store::{
     IdHit, LocalStore, ReadItems, ReadOp, ReadPage, Select, Started, StoreError, StoreEvent,
@@ -1757,6 +1757,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let request = self.registry.rehearse(*command);
                     self.rehearsed.insert(request, ask);
                 }
+                // The command can land in the very slot from which on it is
+                // no voter any more, and the registry then has nothing
+                // against it. But who holds all is known of the voters before
+                // that slot, and those after it can still need this one.
+                Question::Removal(ask, command) if proved && self.still_votes(&command) => {
+                    let refused = Answer::Outcome(Ok(Err(Rejected::StillVotes)));
+                    self.answers.push((ask, refused));
+                }
                 Question::Removal(ask, command) if proved && self.voters_hold_all => {
                     self.propose(ask, *command);
                 }
@@ -1775,6 +1783,18 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
         }
         self.prove_fresh();
+    }
+
+    // Whether `command` removes a node that is a voter, or is to be one.
+    fn still_votes(&self, command: &Command) -> bool {
+        let Command::Remove { node, .. } = command else {
+            return false;
+        };
+        let cluster = &self.view.cluster;
+        let next = cluster.change.iter().flat_map(|change| &change.voters);
+        let mut voters = cluster.voters.iter().chain(next);
+        let known = self.view.nodes.get(node);
+        known.is_some_and(|known| voters.any(|voter| *voter == known.replica))
     }
 
     /// What a publisher to `queue` may learn before it publishes.

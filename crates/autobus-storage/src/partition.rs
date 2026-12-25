@@ -751,7 +751,11 @@ pub(crate) fn walk(
         if hlen > alignment {
             let n = hlen.next_multiple_of(alignment);
             if n as u64 > left {
-                return ends(Trouble::CutShort);
+                // What is confirmed was there to its end.
+                return ends(match len < confirmed {
+                    true => Trouble::CutShort,
+                    false => Trouble::BrokenHeader,
+                });
             }
             page = match d.probe(&path, offset, n)? {
                 Some(page) => page,
@@ -775,6 +779,14 @@ pub(crate) fn walk(
         seq += 1;
     }
     Ok((offset, None))
+}
+
+/// Whether a file or its index is there, or may be.
+pub(crate) fn is_left(d: &dyn Reads, part: u64) -> bool {
+    [data_path(part), index::path(part)].iter().any(|path| {
+        let len = d.len(path);
+        !len.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// What a file and its index take, unless the disk does not tell.
@@ -831,19 +843,18 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                 offset += alignment as u64;
                 continue;
             };
-            let Some(hlen) = block::header_len(&first)
-                .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
+            // The pages that its header takes.
+            let Some(n) = block::header_len(&first)
+                .filter(|&n| n <= crate::MAX_BLOCK)
+                .map(|n| n.next_multiple_of(alignment))
+                .filter(|&n| n as u64 <= len - offset)
             else {
                 resync = true;
                 unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
-            let page = if hlen > alignment {
-                let n = hlen.next_multiple_of(alignment);
-                if n as u64 > len - offset {
-                    break;
-                }
+            let page = if n > alignment {
                 let Some(page) = d.probe(&path, offset, n)? else {
                     unreadable = true;
                     resync = true;
@@ -1090,8 +1101,11 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             changes.push(Entry::CopyScan(high));
         }
     }
+    let mut startup = found.startup;
     if !changes.is_empty() {
         finish(journal.append(d, changes))?;
+        // That took room, or made some.
+        startup.full = d.full(0, false)?;
     }
     let files = Partitions {
         config,
@@ -1110,7 +1124,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         files,
         allocations: found.allocations,
         headroom: d.headroom()?,
-        startup: found.startup,
+        startup,
         blocks: found.blocks,
         coverage: found.coverage,
         lost: found.lost,

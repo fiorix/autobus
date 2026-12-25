@@ -36,8 +36,11 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
         };
         let mut at = 0;
         while at < bytes.len() {
-            // Blocks begin at sectors. One can be damaged, or not used yet.
-            let Some(header) = block::header(&bytes[at..]) else {
+            // Blocks begin at sectors. One can be damaged, cut off, or not used
+            // yet.
+            let header = block::header(&bytes[at..]);
+            let whole = |of: &block::Header| of.address.len as usize <= bytes.len() - at;
+            let Some(header) = header.filter(whole) else {
                 at += 4096;
                 continue;
             };
@@ -336,6 +339,14 @@ impl Rig {
         }
         if first > last {
             return;
+        }
+        // It looks at what is there, and the member has lost that for good.
+        for n in first..=last {
+            if self.live.contains(&n) && self.owner[&n] < self.originals {
+                let block = self.beside(n);
+                self.told
+                    .extend(block.iter().filter(|n| !self.holes.contains(n)));
+            }
         }
         let page = self.install(first, last);
         call(&mut self.s, page).unwrap();
@@ -1295,4 +1306,51 @@ fn a_broken_copy_past_the_tail_is_nothing_that_the_member_reported() {
     assert_eq!(report(&mut s), sealed);
     let mut s = restart(s, &d);
     assert_eq!(report(&mut s), sealed);
+}
+
+// Whoever comes upon it first, what the member had itself is damaged, and what
+// a copy puts in its place is no part of what it was asked to seal.
+#[test]
+fn a_copy_over_damage_withdraws_the_seal_as_a_read_does() {
+    for reads_first in [true, false] {
+        for whole_block in [true, false] {
+            let d = Memory::default();
+            let mut s = running(&d);
+            for first in [1, 4] {
+                call(&mut s, append(first, first + 2)).unwrap();
+                call(&mut s, StoreOp::Flush).unwrap();
+            }
+            call(&mut s, fence()).unwrap();
+            let Ok(StoreReply::Sealed(report)) = call(&mut s, seal()) else {
+                panic!()
+            };
+            assert_eq!((report.clean, report.tail), (true, off(6)));
+            let block = &written(&d)[1];
+            let at = if whole_block {
+                block.at
+            } else {
+                block.chunks[0].0 + 6
+            };
+            d.corrupt(&block.path, at, 0x80).unwrap();
+            if reads_first {
+                assert!(call(&mut s, verify(4, 6)).is_err());
+            }
+            let copy = StoreOp::Install(install::page(4, 6, Some(member())));
+            let Ok(StoreReply::Verified(receipt)) = call(&mut s, copy) else {
+                panic!()
+            };
+            assert_eq!(receipt.ranges, [range(4, 6)]);
+            let Err(StoreError::Corrupt(bad)) = call(&mut s, seal()) else {
+                panic!("sealed over damage")
+            };
+            assert!(bad.first() >= off(4) && bad.last() <= off(6));
+            // The copy is good for all else.
+            call(&mut s, verify(1, 6)).unwrap();
+
+            let s = restart(s, &d);
+            let found = &s.startup().epochs[0];
+            assert!(!found.clean && found.durable < off(6), "{found:?}");
+            assert_eq!(s.startup().copies.len(), 1);
+        }
+    }
 }

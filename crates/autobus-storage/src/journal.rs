@@ -17,7 +17,10 @@ use crate::trim::{Floors, above};
 
 const LOG: &str = "meta.journal";
 const SNAP: &str = "meta.checkpoint";
-const MAGIC: [u8; 8] = *b"ABMETA01";
+// Ends in the number of the format. It counts up with every change of `State`
+// or of an `Entry` that was there before, down to the types in them: their
+// bytes do not say which fields they have, and can be read as others.
+pub(crate) const MAGIC: [u8; 8] = *b"ABMETA02";
 const HEADER: usize = 28;
 
 #[derive(Clone, Debug)]
@@ -339,8 +342,28 @@ pub(crate) fn appended(mut bytes: &[u8]) -> Vec<Entry> {
     Vec::<Entry>::from_slice(&body).expect("the writer encoded these entries")
 }
 
+/// Refuses what a build with another format wrote.
+pub(crate) fn check_format(bytes: &[u8]) -> io::Result<()> {
+    let (name, number) = MAGIC.split_at(6);
+    match bytes.first_chunk::<8>() {
+        Some(other)
+            if other.starts_with(name)
+                && other[6..].iter().all(u8::is_ascii_digit)
+                && other[6..] != *number =>
+        {
+            Err(invalid(format!(
+                "another build wrote this in format {}, and this one only reads {}",
+                String::from_utf8_lossy(other),
+                String::from_utf8_lossy(&MAGIC)
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse(input: &mut &[u8]) -> io::Result<Option<(u64, Vec<u8>)>> {
     let data = *input;
+    check_format(data)?;
     if data.len() < HEADER {
         return Ok(None);
     }

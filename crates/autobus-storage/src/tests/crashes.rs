@@ -367,3 +367,29 @@ fn the_trace_records_a_worker_panic_and_restores_the_pending_fault() {
     assert_eq!(event.io.operation, Operation::Sync);
     assert_eq!(event.fault, Some(Fault::MetaSync));
 }
+
+// What the start itself writes can take the last room there is.
+#[test]
+fn a_start_says_how_full_the_disk_is_once_the_journal_is_written() {
+    for fills in [false, true] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        call(&mut s, append(1, 3)).unwrap();
+        s.submit(StoreOp::Flush, NOW).unwrap();
+        while damage::written(&d).is_empty() {
+            assert!(s.step(Worker::Flusher));
+        }
+        drop(s);
+        let d = d.after_process_loss();
+        let (trace, disk) = (Trace::default(), d.clone());
+        trace.before(move |io| {
+            if io.entries.contains(&Kind::Rescanned) {
+                disk.set_full(fills);
+            }
+            None
+        });
+        let s = d.open_traced(config(), &trace).unwrap();
+        assert_eq!(s.startup().epochs[0].durable, off(3));
+        assert_eq!(s.startup().full, fills);
+    }
+}
