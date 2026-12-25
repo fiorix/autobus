@@ -328,8 +328,9 @@ fn set_timeout(network: &mut Cluster, node_timeout_ms: u64) {
 
 #[test]
 fn what_waits_already_goes_by_the_timeout_as_it_is_now() {
-    // Five seconds are the timeout when it begins to wait.
-    for (timeout, boots) in [(1_500, false), (1_500, true), (9_000, false), (9_000, true)] {
+    // Five seconds are the timeout when it begins to wait. Consensus asks
+    // again after round times, and that must not be what ends the wait.
+    for (timeout, boots) in [(1_537, false), (1_537, true), (9_013, false), (9_013, true)] {
         let mut network = cluster(3, 0, 4, 5);
         network.boot_all();
         let node = NodeId(3);
@@ -342,31 +343,33 @@ fn what_waits_already_goes_by_the_timeout_as_it_is_now() {
         for other in [1, 2].map(NodeId) {
             network.cut(node, other);
         }
-        let asked = network.now();
+        // Each at a time of its own, at which nothing else is due.
+        network.pass(Duration::from_micros(7_001));
         let command = if boots {
             network.boot_command(node, 9)
         } else {
             network.tick(node)
         };
-        let request = network.send(node, command);
+        let proposed = (network.now(), network.send(node, command));
+        network.pass(Duration::from_micros(7_001));
+        let now = network.now();
         let registry = network.registry(node).expect("running");
-        let barrier = registry.read_barrier(asked);
+        let barrier = (now, registry.read_barrier(now));
         network.pass(SECOND / 2);
         set_timeout(&mut network, timeout);
         let timeout = Duration::from_millis(timeout);
         // The voter that takes a boot may have to wait itself.
         let times = if boots { 2 } else { 1 };
-        for (request, expected) in [(barrier, timeout), (request, timeout * times)] {
+        let mut waits = [(proposed, timeout * times), (barrier, timeout)];
+        waits.sort_by_key(|((asked, _), wait)| *asked + *wait);
+        for ((asked, request), expected) in waits {
             let answer = network.answer(node, request);
             assert!(
                 matches!(answer, Some(RegistryEvent::Unknown { .. })),
                 "{answer:?}"
             );
-            let took = network.now().saturating_since(asked);
-            assert!(
-                took >= expected && took < expected + SECOND / 10,
-                "{took:?}"
-            );
+            // To the moment, whatever else wakes it.
+            assert_eq!(network.now().saturating_since(asked), expected);
         }
     }
 }
@@ -390,7 +393,12 @@ fn a_boot_waits_no_longer_for_an_answer_than_the_timeout_is_now() {
         "{answer:?}"
     );
     let took = network.now().saturating_since(asked);
-    assert!(took >= 3 * SECOND / 2 && took < 5 * SECOND / 2, "{took:?}");
+    // Messages take a few milliseconds, and nothing else may.
+    let expected = 3 * SECOND / 2;
+    assert!(
+        took >= expected && took < expected + SECOND / 50,
+        "{took:?}"
+    );
 }
 
 /// A cluster in which a new process of [`OTHER`] is about to replace the one
