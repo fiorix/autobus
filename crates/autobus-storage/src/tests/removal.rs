@@ -897,3 +897,23 @@ fn the_last_file_goes_when_it_is_old_though_nobody_writes() {
     remove(&mut s);
     assert_eq!(parts(&d), []);
 }
+
+#[test]
+fn no_file_goes_if_the_journal_cannot_say_so() {
+    for fault in [Fault::MetaSync, Fault::MetaTear(5)] {
+        let (d, mut s) = two_files();
+        d.inject(fault);
+        raise(&mut s, 6);
+        remove(&mut s);
+        assert!(s.is_halted());
+        assert_eq!(parts(&d), [1, 2]);
+
+        let mut s = restart(s, &d);
+        let found = &s.startup().epochs[0];
+        assert_eq!((found.floor, found.durable), (off(0), off(9)));
+        assert!(found.unavailable.is_empty());
+        raise(&mut s, 6);
+        remove(&mut s);
+        assert_eq!(parts(&d), [2]);
+    }
+}
