@@ -14,8 +14,8 @@ use crate::id::{
     Offset, Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
 use crate::peer::PeerId;
-use crate::position::Position;
-use crate::range::{LossRange, OffsetRange};
+use crate::position::{Cursor, LogPoint};
+use crate::range::{LossRange, OffsetRange, retained};
 use crate::time::MonoTime;
 use crate::wire::Digest;
 use crate::{codec_enum, codec_struct};
@@ -78,6 +78,28 @@ pub struct Settings {
     /// Registry time a shard may accept writes while a predecessor is
     /// unrecovered.
     pub unrecovered_write_cap_age_ms: u64,
+}
+
+impl Settings {
+    /// The age, in registry time, at which a mark is trimmed: the retention,
+    /// and never before the longest window of message IDs is over.
+    pub fn trim_after_ms(&self, max_dedup_window_ms: u64) -> u64 {
+        self.retention_ms.max(window_over_ms(max_dedup_window_ms))
+    }
+
+    /// The least time, in registry time, between two marks of a shard. What
+    /// is trimmed goes by so much later than it could, and a shard has no
+    /// more than seventeen marks.
+    pub fn mark_every_ms(&self, max_dedup_window_ms: u64) -> u64 {
+        (self.trim_after_ms(max_dedup_window_ms) / 16).max(self.tick_interval_ms)
+    }
+}
+
+/// The age, in registry time, at which a deduplication window of `window_ms`
+/// is over for certain. Windows run on the clocks of sequencers, which may
+/// be slower than the registry's by the small margin that is added.
+pub fn window_over_ms(window_ms: u64) -> u64 {
+    window_ms.saturating_add(window_ms / 64)
 }
 
 impl Default for Settings {
@@ -206,10 +228,11 @@ pub struct TailReport {
     /// that may have lost accepted records reports dirty and offers only
     /// its verified prefix.
     pub clean: bool,
-    /// The trim floor the report starts from.
+    /// The floor the member's store was told: everything through it is
+    /// trimmed. It can be behind the floor of the registry, never ahead.
     pub floor: Offset,
     /// The verified durable prefix: every offset in `(floor, tail]` is on
-    /// disk and checked.
+    /// disk and checked. Never below the floor.
     pub tail: Offset,
     /// Verified durable ranges above `tail`, beyond a hole. They never
     /// extend the contiguous prefix.
@@ -220,7 +243,9 @@ pub struct TailReport {
     pub unavailable: Vec<OffsetRange>,
     /// The highest commit the member learned from its sequencer.
     pub committed: Offset,
-    /// Encoded size of the records in `(floor, tail]`.
+    /// Encoded size of the records in `(floor, tail]`. After a trim it can
+    /// be more than that, as nobody reads what goes. It is zero exactly
+    /// when there is none.
     pub retained_bytes: u64,
 }
 
@@ -725,6 +750,18 @@ pub enum Command {
         /// What the stores that hold them say.
         receipts: Vec<RepairReceipt>,
     },
+    /// Sequencers tell how far their epochs are committed, so that the age
+    /// of what is readable by now can be measured. It is, wherever no
+    /// earlier epoch of the shard is unresolved.
+    ///
+    /// Apply notes each as a [`Mark`]. It passes over an epoch that is not
+    /// open, one behind an unresolved epoch, a commit that is on record
+    /// already and one that comes too soon after the last mark; the others
+    /// count all the same.
+    Released {
+        /// The commits, all of one sequencer: the proposer.
+        commits: Vec<CommitReport>,
+    },
 }
 
 impl Command {
@@ -790,6 +827,7 @@ codec_enum!(Command {
         reason
     },
     18 => Repaired { key, receipts },
+    19 => Released { commits },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -945,6 +983,8 @@ pub enum Applied {
     },
     /// The copies are on record.
     Repaired,
+    /// The commits that could be marked are.
+    Released,
 }
 
 codec_enum!(Applied {
@@ -967,6 +1007,7 @@ codec_enum!(Applied {
     16 => Promote { voters },
     17 => AbandonEpoch { banned },
     18 => Repaired,
+    19 => Released,
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1081,6 +1122,11 @@ pub enum Rejected {
         /// The sequence of that report.
         seq: u64,
     },
+    /// What the command is about is trimmed. That is final.
+    Trimmed {
+        /// How far the shard is trimmed.
+        floor: LogPoint,
+    },
 }
 
 codec_enum!(Rejected {
@@ -1109,6 +1155,7 @@ codec_enum!(Rejected {
     22 => VotersChanged { voters },
     23 => NotReady { node },
     24 => StaleReport { seq },
+    25 => Trimmed { floor },
 });
 
 /// The result of applying one command.
@@ -1149,6 +1196,23 @@ impl RegistryView {
     /// The retained epoch `key`.
     pub fn epoch(&self, key: EpochKey) -> Option<&EpochView> {
         self.shard(key.shard)?.epoch(key)
+    }
+
+    /// What of the epoch `key` is trimmed, or `None` where this state does
+    /// not know: the epoch may have come after it.
+    pub fn trimmed(&self, key: EpochKey) -> Option<Trimmed> {
+        let shard = self.shard(key.shard)?;
+        if let Some(epoch) = shard.epoch(key) {
+            return Some(epoch.trimmed());
+        }
+        // Generations have an order only in the registry's history.
+        let place = |generation| {
+            let known = &self.cluster.generations;
+            known.iter().position(|known| *known == generation)
+        };
+        let floor = shard.floor()?;
+        let gone = (place(key.generation)?, key.epoch) < (place(floor.generation)?, floor.epoch);
+        gone.then_some(Trimmed::Whole)
     }
 
     /// What `key` may do. A key the registry does not hold may do nothing.
@@ -1269,13 +1333,22 @@ pub struct ShardView {
     /// The current assignment, or `None` when the shard has no writable
     /// epoch.
     pub current: Option<EpochKey>,
-    /// Every retained epoch in history order.
+    /// Every retained epoch in history order. What came before the first
+    /// is trimmed. The last epoch of a shard is always retained, whatever
+    /// is left of its records.
     pub epochs: Vec<Arc<EpochView>>,
     /// The highest epoch allocated in the active generation, or `None`
     /// before the first.
     pub high_water: Option<Epoch>,
-    /// Everything through this position is trimmed.
-    pub trim: Option<Position>,
+    /// The cursor right after the last record or gap that is trimmed, or
+    /// `None` while nothing is. Whoever has read this far missed nothing.
+    ///
+    /// It agrees with [`floor`](Self::floor) wherever that names a record.
+    /// Where the floor is the start of an epoch, this is the end of what the
+    /// epochs before it had, which nobody else knows by then.
+    pub trim: Option<Cursor>,
+    /// What was readable at a time and is not trimmed yet, oldest first.
+    pub marks: Vec<Mark>,
     /// Whether the current epoch may store. `None`: a predecessor has no
     /// fixed end yet, or the shard has no current epoch. `Some(slot)`:
     /// open, and a store must require at least `slot`, the later of the
@@ -1305,6 +1378,17 @@ impl ShardView {
         self.epoch(self.current?)
     }
 
+    /// How far the shard is trimmed, or `None` before its first epoch. The
+    /// start of the first epoch means that nothing is.
+    pub fn floor(&self) -> Option<LogPoint> {
+        let first = self.epochs.first()?;
+        Some(LogPoint {
+            generation: first.key.generation,
+            epoch: first.key.epoch,
+            offset: first.floor,
+        })
+    }
+
     /// Superseded epochs that are not yet recovered, oldest first.
     pub fn unresolved(&self) -> impl Iterator<Item = &EpochView> {
         self.epochs
@@ -1312,6 +1396,34 @@ impl ShardView {
             .map(Arc::as_ref)
             .filter(|epoch| !matches!(epoch.phase, Phase::Open | Phase::Recovered))
     }
+}
+
+/// A stretch of a shard's history that was readable at a time. Once that is
+/// long enough ago the stretch is trimmed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mark {
+    /// Everything through here was readable.
+    pub through: LogPoint,
+    /// Registry time after the first tick that followed the mark, or `None`
+    /// before one did. That tick can include time from before the mark, and
+    /// every later one measures from when this one applied. So the age that
+    /// counts from here is never more than the time that has passed.
+    pub since_ms: Option<u64>,
+}
+
+codec_struct!(Mark { through, since_ms });
+
+/// What is left of an epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trimmed {
+    /// Nothing of it is trimmed.
+    Nothing,
+    /// Everything through this offset is trimmed. More may follow it, also
+    /// where all that is committed so far is trimmed.
+    Through(Offset),
+    /// All of it is trimmed, and nothing more can follow. What a store has
+    /// of it past its end was never part of it.
+    Whole,
 }
 
 /// The budget of writes a shard may accept while a predecessor is decided
@@ -1360,6 +1472,10 @@ pub struct EpochView {
     pub dedup_window_ms: u64,
     /// The slot that created it.
     pub created: Slot,
+    /// Everything through this offset is trimmed. It is above zero only in
+    /// the oldest epoch that is retained, stands still while a repair may
+    /// need what lies above it, and never passes the end.
+    pub floor: Offset,
     /// The slot that superseded it.
     pub superseded: Option<Slot>,
     /// Where it stands.
@@ -1483,9 +1599,33 @@ impl EpochView {
 
     /// The offset after which verified copies are required before the
     /// epoch can be recovered: the lower of the commit and durable
-    /// prefixes.
+    /// prefixes, and nothing that is trimmed.
     pub fn repair_from(&self) -> Offset {
-        self.committed_prefix.min(self.durable_prefix())
+        self.committed_prefix
+            .min(self.durable_prefix())
+            .max(self.floor)
+    }
+
+    /// What of it is trimmed.
+    pub fn trimmed(&self) -> Trimmed {
+        let end = match self.phase {
+            Phase::Recovered => self.decision.as_ref().map(|decision| decision.end),
+            _ => None,
+        };
+        if end.is_some_and(|end| end <= self.floor) {
+            Trimmed::Whole
+        } else if self.floor == Offset::ZERO {
+            Trimmed::Nothing
+        } else {
+            Trimmed::Through(self.floor)
+        }
+    }
+
+    /// The stretches that are retained: what is neither trimmed nor lost, up
+    /// to the end. `None` while no end is fixed.
+    pub fn retained(&self) -> Option<Vec<OffsetRange>> {
+        let decision = self.decision.as_ref()?;
+        Some(retained(self.floor, decision.end, &decision.losses))
     }
 }
 
@@ -1946,6 +2086,13 @@ mod tests {
                     ranges: vec![range],
                 }],
             },
+            Command::Released {
+                commits: vec![CommitReport {
+                    key: key(),
+                    sequencer: incarnation(1, 5),
+                    committed: Offset::ZERO,
+                }],
+            },
         ]
     }
 
@@ -1955,7 +2102,7 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..19)
+        let expected: Vec<bool> = (0..20)
             .map(|tag| matches!(tag, 11 | 12 | 16 | 17))
             .collect();
         assert_eq!(authors, expected);
@@ -2052,10 +2199,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[19]),
+            Command::from_slice(&[20]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 19
+                tag: 20
             })
         );
     }
@@ -2171,6 +2318,7 @@ mod tests {
                 banned: vec![incarnation(1, 5), incarnation(2, 6)],
             },
             Applied::Repaired,
+            Applied::Released,
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -2226,6 +2374,13 @@ mod tests {
             },
             Rejected::NotReady { node: NodeId(3) },
             Rejected::StaleReport { seq: 9 },
+            Rejected::Trimmed {
+                floor: LogPoint {
+                    generation: GenerationId([0x11; 16]),
+                    epoch: Epoch::new(7).expect("epoch"),
+                    offset: Offset::ZERO,
+                },
+            },
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -2242,6 +2397,18 @@ mod tests {
         assert!(settings.store_timeout_ms < settings.node_timeout_ms);
         assert!(settings.retention_ms > settings.dedup_window_ms);
         assert_eq!(settings.unrecovered_write_cap_bytes, 67_108_864);
+        // A mark every four and a half hours, and short times are bounded.
+        assert_eq!(settings.mark_every_ms(120_000), 16_200_000);
+        assert_eq!(settings.trim_after_ms(120_000), 259_200_000);
+        let short = Settings {
+            retention_ms: 12_001,
+            ..settings.clone()
+        };
+        assert_eq!(short.mark_every_ms(12_000), 1_000);
+        assert_eq!(short.trim_after_ms(12_000), 12_187);
+        // The marks stay few where the window is what keeps the records.
+        assert_eq!(short.trim_after_ms(3_600_000), 3_656_250);
+        assert_eq!(short.mark_every_ms(3_600_000), 228_515);
         assert_eq!(Settings::from_slice(&settings.to_bytes()), Ok(settings));
     }
 
@@ -2252,6 +2419,7 @@ mod tests {
             replicas: vec![incarnation(1, 5), incarnation(2, 6), incarnation(3, 7)],
             dedup_window_ms: 120_000,
             created: Slot(8),
+            floor: Offset::ZERO,
             superseded: None,
             phase,
             last_transition_ms: 0,
@@ -2306,6 +2474,50 @@ mod tests {
     }
 
     #[test]
+    fn what_is_left_of_an_epoch_follows_from_its_floor_and_its_end() {
+        let mut epoch = epoch_view(Phase::Open, 100, &[100, 100, 100]);
+        assert_eq!(epoch.trimmed(), Trimmed::Nothing);
+        assert_eq!(epoch.retained(), None);
+        // More can follow, also where all that is there is trimmed.
+        epoch.floor = offset(100);
+        assert_eq!(epoch.trimmed(), Trimmed::Through(offset(100)));
+        epoch.decision = Some(Decision {
+            decided_at: Slot(50),
+            version: 0,
+            end: offset(100),
+            losses: vec![LossRange::bounded(
+                OffsetRange::new(offset(60), offset(69)).expect("range"),
+            )],
+            sources: Vec::new(),
+            retained_bytes: None,
+        });
+        // The end can still be fixed and not yet be recovered.
+        epoch.phase = Phase::Decided;
+        assert_eq!(epoch.trimmed(), Trimmed::Through(offset(100)));
+        epoch.phase = Phase::Recovered;
+        assert_eq!(epoch.trimmed(), Trimmed::Whole);
+        assert_eq!(epoch.retained(), Some(Vec::new()));
+        epoch.floor = offset(65);
+        assert_eq!(epoch.trimmed(), Trimmed::Through(offset(65)));
+        let kept = OffsetRange::new(offset(70), offset(100)).expect("range");
+        assert_eq!(epoch.retained(), Some(vec![kept]));
+        // An epoch that ended without a record leaves nothing.
+        epoch.floor = Offset::ZERO;
+        epoch.decision.as_mut().expect("decided").end = Offset::ZERO;
+        assert_eq!(epoch.trimmed(), Trimmed::Whole);
+    }
+
+    #[test]
+    fn no_repair_begins_below_the_floor() {
+        // A member that never answered proves nothing, and what it would
+        // have to be given is gone by now.
+        let mut epoch = epoch_view(Phase::Closing, 90, &[100, 100, 0]);
+        assert_eq!(epoch.repair_from(), Offset::ZERO);
+        epoch.floor = offset(80);
+        assert_eq!(epoch.repair_from(), offset(80));
+    }
+
+    #[test]
     fn view_lookups_follow_shard_and_epoch_keys() {
         let mut older = epoch_view(Phase::Decided, 0, &[0, 0, 0]);
         older.key.shard = ShardId(0);
@@ -2318,6 +2530,7 @@ mod tests {
             epochs: vec![Arc::new(older), Arc::new(current)],
             high_water: Epoch::new(7),
             trim: None,
+            marks: Vec::new(),
             store_gate: Some(Slot(8)),
             write_cap: None,
             id_hold: None,
@@ -2351,6 +2564,25 @@ mod tests {
         assert_eq!(view.permissions(&admin), Permissions::ALL);
         assert_eq!(view.permissions(&ClientKey([0; 32])), Permissions::NONE);
         assert!(view.shard(ShardId(1)).is_none());
+        // Epoch 6 is the oldest that is left. What an epoch is of which this
+        // state has not heard it does not say.
+        let at = |generation, epoch, shard| EpochKey {
+            generation,
+            shard: ShardId(shard),
+            epoch: Epoch::new(epoch).expect("epoch"),
+        };
+        let floor = view.shards[0].floor().expect("it has an epoch");
+        assert_eq!((floor.epoch.get(), floor.offset), (6, Offset::ZERO));
+        for (key, trimmed) in [
+            (at(generation(), 5, 0), Some(Trimmed::Whole)),
+            (at(generation(), 6, 0), Some(Trimmed::Nothing)),
+            (at(generation(), 8, 0), None),
+            (at(GenerationId([0; 16]), 9, 0), Some(Trimmed::Whole)),
+            (at(GenerationId([9; 16]), 1, 0), None),
+            (at(generation(), 6, 1), None),
+        ] {
+            assert_eq!(view.trimmed(key), trimmed, "{key:?}");
+        }
         let mut wanted = key();
         wanted.shard = ShardId(0);
         assert!(view.epoch(wanted).is_some());

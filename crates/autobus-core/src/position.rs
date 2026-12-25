@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader};
+use crate::codec_struct;
 use crate::id::{Epoch, EpochKey, GenerationId, Offset, ShardId, parse_canonical_u64};
 
 /// The position of one record in a shard: generation, epoch and offset.
@@ -68,6 +69,34 @@ impl Position {
             epoch: self.epoch,
             offset: self.offset,
         }
+    }
+}
+
+/// A place in the history of a shard: after every epoch before `epoch`,
+/// with the gaps among them, and after `offset` in it.
+///
+/// Unlike a [`Position`] it need not name a record. An epoch can end
+/// without one or be lost whole, and what lies before it can be gone all
+/// the same.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LogPoint {
+    /// The generation.
+    pub generation: GenerationId,
+    /// The epoch.
+    pub epoch: Epoch,
+    /// The offset in it, or zero for its start.
+    pub offset: Offset,
+}
+
+codec_struct!(LogPoint {
+    generation,
+    epoch,
+    offset
+});
+
+impl fmt::Display for LogPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.generation, self.epoch, self.offset)
     }
 }
 
@@ -138,6 +167,20 @@ pub enum Cursor {
         /// The lossy epoch.
         epoch: Epoch,
     },
+}
+
+/// Cursors of one generation compare by where they stand. Those of
+/// different generations are ordered only by registry history.
+impl PartialOrd for Cursor {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let place = |cursor: &Self| match *cursor {
+            Self::GenerationStart(_) => (0, 0),
+            Self::At { epoch, offset, .. } => (epoch.get(), offset.get()),
+            // Past every offset an epoch can have.
+            Self::EpochEnd { epoch, .. } => (epoch.get(), u64::MAX),
+        };
+        (self.generation() == other.generation()).then(|| place(self).cmp(&place(other)))
+    }
 }
 
 impl Cursor {
@@ -239,6 +282,28 @@ mod tests {
             Offset::new(offset).expect("offset"),
         )
         .expect("record position")
+    }
+
+    #[test]
+    fn cursors_of_one_generation_compare_by_where_they_stand() {
+        let generation = |byte| GenerationId([byte; 16]);
+        let at = |epoch, offset| Cursor::At {
+            generation: generation(1),
+            epoch: Epoch::new(epoch).expect("epoch"),
+            offset: Offset::new(offset).expect("offset"),
+        };
+        let end = |epoch| Cursor::EpochEnd {
+            generation: generation(1),
+            epoch: Epoch::new(epoch).expect("epoch"),
+        };
+        let start = Cursor::GenerationStart(generation(1));
+        let order = [start, at(1, 0), at(1, 7), end(1), at(2, 0), at(2, 1)];
+        assert!(order.is_sorted_by(|a, b| a < b));
+        let other = Cursor::GenerationStart(generation(2));
+        assert_eq!(start.partial_cmp(&other), None);
+        for cursor in order {
+            assert_eq!(Cursor::from_slice(&cursor.to_bytes()), Ok(cursor));
+        }
     }
 
     #[test]
