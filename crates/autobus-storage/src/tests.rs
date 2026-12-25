@@ -732,6 +732,128 @@ mod ext4 {
         }));
     }
 
+    // A pipe nobody has open at the other end keeps the call that opens it
+    // in the kernel, as a disk does that has stopped answering.
+    fn hang(path: &std::path::Path) {
+        let pipe = path.with_extension("pipe");
+        if !pipe.exists() {
+            crate::linux::mkfifo(&pipe).unwrap();
+        }
+        fs::rename(path, path.with_extension("aside")).unwrap();
+        fs::hard_link(pipe, path).unwrap();
+    }
+
+    #[test]
+    fn a_read_that_never_returns_shows_and_holds_up_nobody() {
+        hanging(|_, journal, s| {
+            hang(journal);
+            s.submit(append(2, 2), NOW).unwrap();
+            (StoreOp::Flush, [false, true, true])
+        });
+    }
+
+    #[test]
+    fn what_the_flusher_reads_counts_apart_from_the_readers() {
+        hanging(|records, _, s| {
+            wait(s, fence());
+            wait(s, seal());
+            hang(records);
+            // It compares the copy with what is there.
+            let copy = StoreOp::Install(install::page(1, 2, Some(member())));
+            (copy, [true, true, false])
+        });
+    }
+
+    // A read hangs, and then the flusher does with what `then` asks for.
+    // The three are writes, reads and the journal.
+    fn hanging(
+        then: impl FnOnce(&std::path::Path, &std::path::Path, &mut Store) -> (StoreOp, [bool; 3]),
+    ) {
+        let dir = Scratch::new();
+        let (records, journal) = (dir.0.join(FILE), dir.0.join("meta.journal"));
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let mut s = lock
+            .start(NodeId(1), lock.store_id(), config(), waker())
+            .unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        wait(&mut s, append(1, 1));
+        wait(&mut s, StoreOp::Flush);
+
+        // All are let go when the test is through, or when it is stuck
+        // itself.
+        let (through, waited) = std::sync::mpsc::channel::<()>();
+        let pipes = [&records, &journal].map(|path| path.with_extension("pipe"));
+        thread::spawn(move || {
+            let _ = waited.recv_timeout(Duration::from_secs(10));
+            for pipe in pipes {
+                let end = fs::OpenOptions::new().read(true).write(true).open(pipe);
+                std::mem::forget(end);
+            }
+        });
+        let begun = Instant::now();
+        let owed = |s: &Store| {
+            let work = s.disks();
+            [work.writes, work.reads, work.journal].map(|work| work.owes())
+        };
+        let owes = |s: &mut Store, expected| {
+            while owed(s) != expected {
+                assert!(begun.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            // Longer than any call takes that does return.
+            thread::sleep(Duration::from_millis(50));
+            for ms in 1..100 {
+                assert_eq!(owed(s), expected);
+                s.advance(MonoTime::from_millis(ms), 0);
+                assert_eq!(s.poll(), None);
+            }
+            assert!(begun.elapsed() < Duration::from_secs(5));
+        };
+        assert_eq!(owed(&s), [false; 3]);
+        hang(&records);
+        let Ok(Started::Pending(reading)) = s.submit(StoreOp::Read(read(1)), NOW) else {
+            panic!()
+        };
+        owes(&mut s, [false, true, false]);
+        // The flusher still looks at the space that is left. That is no
+        // answer to the read.
+        let before = s.disks();
+        for sec in 1..=3 {
+            let looked = s.disks().writes;
+            s.advance(MonoTime::from_millis(sec * 1_000), 0);
+            while s.disks().writes.finished == looked.finished || s.disks().writes.owes() {
+                assert!(begun.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(s.poll(), None);
+        }
+        assert_eq!(s.disks().reads, before.reads);
+        // The flusher finds the file as it was.
+        fs::rename(records.with_extension("aside"), &records).unwrap();
+        let (op, expected) = then(&records, &journal, &mut s);
+        let Ok(Started::Pending(writing)) = s.submit(op, NOW) else {
+            panic!()
+        };
+        owes(&mut s, expected);
+        // Taken or refused, but at once.
+        let asked = Instant::now();
+        let _ = s.submit(append(3, 3), NOW);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+
+        drop(through);
+        let mut failed = Vec::new();
+        while failed.len() < 2 {
+            if let Some(StoreEvent::Complete { ticket, result }) = s.poll() {
+                assert_eq!(result, Err(StoreError::Io));
+                failed.push(ticket);
+            }
+            assert!(begun.elapsed() < Duration::from_secs(8));
+        }
+        assert!(failed.contains(&reading) && failed.contains(&writing));
+        drop(s);
+    }
+
     // Others write to this disk while the test runs, so leave them a
     // margin.
     #[test]
@@ -761,14 +883,8 @@ mod ext4 {
     #[test]
     fn a_partition_follows_the_real_disk_when_no_size_is_given() {
         let dir = Scratch::new();
-        let out = std::process::Command::new("stat")
-            .args(["-f", "-c", "%b %S"])
-            .arg(&dir.0)
-            .output()
-            .unwrap();
-        let out = String::from_utf8(out.stdout).unwrap();
-        let (blocks, size) = out.trim().split_once(' ').unwrap();
-        let disk = blocks.parse::<u64>().unwrap() * size.parse::<u64>().unwrap();
+        let stats = crate::linux::fstatfs(&fs::File::open(&dir.0).unwrap()).unwrap();
+        let disk = stats.f_blocks * stats.f_frsize as u64;
         let partition = (disk / 64).clamp(4096, 8 << 30);
         let index = (partition / 8).clamp(256 << 20, 1 << 30);
 
