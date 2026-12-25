@@ -13,7 +13,7 @@ use autobus_core::wire::{Health, RegistryMessage};
 use super::admission::{admit, admit_until, decide, second, token};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
-use super::leaving::demote;
+use super::leaving::{cancel, demote};
 use super::moves::{drain, limits, set_config};
 use super::network::Sent;
 use super::*;
@@ -268,6 +268,50 @@ fn no_more_voters_are_asked_for_than_consensus_can_count() {
         let change = &registry.view().expect("a cluster").cluster.change;
         assert_eq!(change.is_some(), outcome.is_ok());
     }
+}
+
+/// Everything that depends on who votes, in every slot from the decision to
+/// the second one of the new voters.
+#[test]
+fn a_rehearsal_is_about_the_voters_of_the_slot_that_it_tries() {
+    let mut rig = rig(3, 5);
+    let requested = rig.registry.next_slot();
+    rig.run(promote(0, &[4])).expect("recorded");
+    let slot = rig.registry.next_slot();
+    let from = Slot(slot.0 + LEAD_TIME);
+    let decided = Decided {
+        voters: ids(&[1, 2, 3, 4]),
+        from,
+    };
+    let entry = rig.registry.apply_decided(slot, Some(&decided), &[]);
+    entry.expect("somebody asked for it");
+    let mut accepted = Vec::new();
+    while rig.registry.next_slot().0 <= from.0 + 1 {
+        let slot = rig.registry.next_slot();
+        for command in [
+            promote(0, &[5]),
+            promote(from.0, &[5]),
+            demote(0, 4),
+            demote(from.0, 4),
+            cancel(requested),
+        ] {
+            let proposal = Proposal {
+                version: 1,
+                id: ID,
+                from: Some(rig.incarnation(1)),
+                commands: vec![command.clone()],
+            };
+            let (_, outcome) = rig.registry.rehearse(&proposal).expect("a cluster");
+            let entry = rig.registry.clone().apply(slot, &proposal).expect("next");
+            assert_eq!([outcome.clone()], *entry.outcomes, "{slot}: {command:?}");
+            if outcome.is_ok() {
+                accepted.push(slot);
+            }
+        }
+        rig.registry.apply_slot(slot, &[]).expect("next");
+    }
+    let next = Slot(from.0 + 1);
+    assert_eq!(accepted, [from, from, next, next]);
 }
 
 /// A copy of the state costs little as long as nothing in it touches a shard,
