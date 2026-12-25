@@ -42,6 +42,7 @@ use autobus_shard::reader::{Reader, Step};
 use autobus_shard::replica::{self, Replica};
 use autobus_shard::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
+use crate::disk::Watch;
 use crate::holdings::{self, Holdings};
 use crate::remote::{answers, holders};
 
@@ -468,6 +469,9 @@ pub struct Core<S, R, C> {
     // The store failed a flush. The node is closing its store to save what
     // it still holds, until this time at the latest, and then halts.
     failing: Option<MonoTime>,
+    // The disk with the records, the one with the store's journal and the
+    // one with the registry's log.
+    disks: [Watch; 3],
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
@@ -639,6 +643,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             down: None,
             shutdown: None,
             failing: None,
+            disks: Default::default(),
             leads: true,
             full,
             first_boot,
@@ -810,10 +815,25 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// what is due.
     pub fn poll(&mut self) {
         self.tick();
+        self.watch_disks();
         self.id_pages_left = ID_SCAN_PAGES;
         self.settle();
         self.timers();
         self.settle();
+    }
+
+    // A disk that hangs gives no error to act on. The node would count as a
+    // member that is up, be asked again and again and be chosen as the
+    // next sequencer. It ends instead, so that the others go on without it.
+    fn watch_disks(&mut self) {
+        let [records, journal] = self.store.disks();
+        let disks = [records, journal, self.registry.disk()];
+        for (at, (watch, work)) in self.disks.iter_mut().zip(disks).enumerate() {
+            if watch.stuck(self.now, work) {
+                self.halt(HaltReason::DiskStuck { log: at > 0 });
+                return;
+            }
+        }
     }
 
     /// When [`poll`](Self::poll) next has something to do without news from

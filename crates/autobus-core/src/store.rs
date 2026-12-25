@@ -9,6 +9,7 @@
 
 use bytes::Bytes;
 
+use crate::disk::DiskWork;
 use crate::id::{EpochKey, Incarnation, Member, Offset, Slot};
 use crate::queue::QueueName;
 use crate::range::OffsetRange;
@@ -52,6 +53,13 @@ pub trait LocalStore {
     /// stamps. `registry_ms` is the latest applied registry time; the store
     /// uses it for diagnostics only and never to expire data.
     fn advance(&mut self, now: MonoTime, registry_ms: u64);
+
+    /// What the disk with the records and the one with the journal were
+    /// asked and have answered, in this order, also when both are the same
+    /// disk. An engine that does not count shows disks that owe nothing.
+    fn disks(&self) -> [DiskWork; 2] {
+        Default::default()
+    }
 }
 
 /// One request to the store.

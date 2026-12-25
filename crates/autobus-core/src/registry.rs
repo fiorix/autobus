@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::disk::DiskWork;
 use crate::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey,
     Offset, Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
@@ -1560,6 +1561,13 @@ pub enum HaltReason {
     },
     /// The local registry log failed.
     Storage,
+    /// A disk was asked and answered nothing for too long. It has not
+    /// failed: calls on it do not return.
+    DiskStuck {
+        /// Whether it is the one with the journal and the registry's log,
+        /// and not the one with the records.
+        log: bool,
+    },
     /// A payload of a supported version does not decode.
     Corrupt {
         /// The slot that holds it.
@@ -1716,6 +1724,12 @@ pub trait RegistryClient {
     /// returns. Only [`poll`](Self::poll) is called after it. A handle
     /// with nothing working behind it has nothing to do here.
     fn close(&mut self) {}
+
+    /// What the disk with the registry's log was asked and has answered. A
+    /// handle that does not count shows a disk that owes nothing.
+    fn disk(&self) -> DiskWork {
+        DiskWork::default()
+    }
 }
 
 #[cfg(test)]

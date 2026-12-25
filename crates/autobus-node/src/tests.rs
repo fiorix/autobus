@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use autobus_core::disk::DiskWork;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
     ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles,
@@ -101,6 +102,8 @@ struct Durable {
     foreign: VecDeque<Vec<Command>>,
     // How many barriers were asked for.
     barriers: u32,
+    // What the disk with the registry's log has done.
+    disk: DiskWork,
 }
 
 // A registry handle that applies each submission when it is next polled,
@@ -272,6 +275,10 @@ impl RegistryClient for Handle {
             durable.differs = Some(late);
         }
     }
+
+    fn disk(&self) -> DiskWork {
+        self.durable.borrow().disk
+    }
 }
 
 // The engine with its workers run whenever it has nothing to report, so
@@ -303,6 +310,8 @@ struct Stepped {
     instant_ids: bool,
     // How many such pages were handed out.
     instant_pages: u32,
+    // What the disks have done.
+    disks: [DiskWork; 2],
 }
 
 impl Stepped {
@@ -321,6 +330,7 @@ impl Stepped {
             reads: 0,
             instant_ids: false,
             instant_pages: 0,
+            disks: Default::default(),
         }
     }
 }
@@ -410,6 +420,10 @@ impl LocalStore for Stepped {
 
     fn advance(&mut self, now: MonoTime, registry_ms: u64) {
         self.store.advance(now, registry_ms);
+    }
+
+    fn disks(&self) -> [DiskWork; 2] {
+        self.disks
     }
 }
 
@@ -1686,6 +1700,51 @@ fn nothing_is_committed_or_acknowledged_after_a_halt() {
     // What arrives later is refused.
     machine.submit(3, "orders", None);
     assert_eq!(machine.acks(), [(3, Err(PublishError::ShardUnavailable))]);
+}
+
+// A disk that was asked once and does not answer.
+const HANGS: DiskWork = DiskWork {
+    started: 8,
+    finished: 7,
+};
+
+#[test]
+fn a_node_ends_when_one_of_its_disks_hangs() {
+    for hanging in 0..3 {
+        let mut machine = Machine::init();
+        machine.publish(1, "orders", None).expect("acknowledged");
+        match hanging {
+            2 => machine.durable.borrow_mut().disk = HANGS,
+            at => machine.store().disks[at] = HANGS,
+        }
+        let mut seconds = 0;
+        while machine.core().status() == Status::Running && seconds < 100 {
+            machine.pass(1_000);
+            seconds += 1;
+        }
+        let reason = HaltReason::DiskStuck { log: hanging > 0 };
+        assert_eq!(machine.core().status(), Status::Halted(reason));
+        assert!((60..=61).contains(&seconds), "after {seconds} s");
+        assert!(!machine.core().is_ready());
+        machine.submit(2, "orders", None);
+        assert_eq!(machine.acks(), [(2, Err(PublishError::ShardUnavailable))]);
+    }
+}
+
+#[test]
+fn a_stop_does_not_wait_for_ever_for_a_disk_that_hangs() {
+    let mut machine = Machine::init();
+    machine.publish(1, "orders", None).expect("acknowledged");
+    machine.store().hold_at_shutdown = true;
+    machine.core().stop();
+    machine.poll();
+    assert_eq!(machine.store().shutdowns, 1);
+    machine.store().disks[0] = HANGS;
+    (0..59).for_each(|_| machine.pass(1_000));
+    assert_eq!(machine.core().status(), Status::Stopping);
+    (0..3).for_each(|_| machine.pass(1_000));
+    let reason = HaltReason::DiskStuck { log: false };
+    assert_eq!(machine.core().status(), Status::Halted(reason));
 }
 
 #[test]

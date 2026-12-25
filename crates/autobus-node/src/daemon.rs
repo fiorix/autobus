@@ -22,7 +22,7 @@ use autobus_core::ingress::{
 use autobus_core::peer::{LinkClass, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
 use autobus_core::registry::{
-    Bootstrap, Genesis, MAX_SHARDS, RegistryClient, RegistryView, Settings,
+    Bootstrap, Genesis, HaltReason, MAX_SHARDS, RegistryClient, RegistryView, Settings,
 };
 use autobus_core::store::LocalStore;
 use autobus_core::wire::{JoinRefusal, JoinRequest};
@@ -1395,9 +1395,10 @@ pub async fn run(
         // The locks stay with the teardown that is still running. They
         // go when it ends or when the process does, never before the
         // store is through.
-        return Err(Error::new(format!(
-            "the node ended as {status:?} and its store did not close"
-        )));
+        return Err(Error::new(match hung(status, data, &meta) {
+            Some(hung) => hung,
+            None => format!("the node ended as {status:?} and its store did not close"),
+        }));
     }
     match (status, edge_failure) {
         (Status::Stopped, None) => Ok(()),
@@ -1407,8 +1408,30 @@ pub async fn run(
              it never served, and its next start replaces a boot that may be on record"
                 .to_owned(),
         )),
-        (other, _) => Err(Error::new(format!("the node ended as {other:?}"))),
+        (other, _) => Err(Error::new(
+            hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
+        )),
     }
+}
+
+// What an operator is told of a node that ended because a disk hangs. A
+// thread that waits for that disk keeps the locks of both directories for
+// as long as it does, also when the process is gone otherwise.
+fn hung(status: Status, data: &Path, meta: &Path) -> Option<String> {
+    let Status::Halted(HaltReason::DiskStuck { log }) = status else {
+        return None;
+    };
+    let (what, place) = if log {
+        ("logs", meta)
+    } else {
+        ("records", data)
+    };
+    Some(format!(
+        "the disk with the {what} in {} has answered nothing for a minute: the node stopped, \
+         so that the others go on without it. Look at the disk first. Until it answers again, \
+         a new start can find the directory in use",
+        place.display()
+    ))
 }
 
 // Runs `close` on a thread of its own and waits for it at most `wait`, or
@@ -1862,6 +1885,20 @@ mod tests {
         };
         assert!(!torn_down(Some(TEARDOWN_WAIT), stuck, &|_| {}).await);
         drop(release);
+    }
+
+    #[test]
+    fn an_operator_is_told_which_disk_hangs() {
+        let (data, meta) = (Path::new("/srv/data"), Path::new("/ssd/meta"));
+        let said = |log| {
+            let status = Status::Halted(HaltReason::DiskStuck { log });
+            hung(status, data, meta).expect("a disk that hangs")
+        };
+        assert!(said(false).starts_with("the disk with the records in /srv/data has answered"));
+        assert!(said(true).starts_with("the disk with the logs in /ssd/meta has answered"));
+        for other in [Status::Stopped, Status::Halted(HaltReason::Storage)] {
+            assert_eq!(hung(other, data, meta), None);
+        }
     }
 
     #[test]
