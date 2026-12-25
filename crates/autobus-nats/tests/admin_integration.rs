@@ -18,7 +18,7 @@ use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
     Abandoned, ClusterView, Command, Decision, EpochEvidence, EpochView, FenceReceipt, ForcedLoss,
-    IdHold, Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Rejected,
+    IdHold, Location, Mark, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Rejected,
     RepairReceipt, Settings, ShardView, StopEvidence, Suspicion, TailReport, TokenView,
     VoterChange, WriteCap,
 };
@@ -133,7 +133,14 @@ fn build_rich_view() -> Arc<RegistryView> {
             epoch: Epoch::FIRST,
             offset: off(10),
         }),
-        marks: Vec::new(),
+        marks: vec![Mark {
+            through: LogPoint {
+                generation: GEN2,
+                epoch: Epoch::FIRST,
+                offset: off(50),
+            },
+            since_ms: Some(12_000),
+        }],
         store_gate: Some(Slot(20)),
         write_cap: None,
         id_hold: None,
@@ -521,10 +528,38 @@ async fn admin_read_apis_serve_info_paginated_lists_shard_info_and_enforce_permi
     assert_eq!(st_p2.next_cursor, None);
 
     // 6. $AB.API.SHARD.INFO returns full epoch evidence, repair stretches around
-    //    loss ranges, and 404 for unknown shard.
+    //    loss ranges, trim diagnostics, and 404 for unknown shard.
+    let s0 = read_client.shard_info(ShardId(0)).await.expect("shard 0");
+    assert_eq!(s0.epochs[0].floor, 10);
+    let s0_hold = s0.trim_hold.as_ref().expect("shard 0 trim_hold");
+    assert_eq!(s0_hold.reason, "not_old_enough");
+    assert_eq!(s0_hold.retention_ms, Settings::default().retention_ms);
+    let s0_mark = s0_hold.oldest_mark.as_ref().expect("oldest mark");
+    assert_eq!(s0_mark.through, format!("{GEN2}:1:50"));
+    assert_eq!(s0_mark.since_ms, Some(12_000));
+    assert_eq!(s0_mark.age_ms, Some(s0.registry_time_ms - 12_000));
+    assert_eq!(
+        s0_mark.eligible_at_ms,
+        Some(12_000 + Settings::default().retention_ms)
+    );
+    assert!(s0_hold.blocking_epoch.is_none());
+
     let s1 = read_client.shard_info(ShardId(1)).await.expect("shard 1");
     assert_eq!(s1.shard, 1);
     assert_eq!(s1.epochs.len(), 2);
+    let s1_hold = s1.trim_hold.as_ref().expect("shard 1 trim_hold");
+    assert_eq!(s1_hold.reason, "unrecovered_epoch");
+    assert!(s1_hold.oldest_mark.is_none());
+    let s1_blocker = s1_hold.blocking_epoch.as_ref().expect("blocking epoch");
+    assert_eq!(s1_blocker.generation, GEN2.to_string());
+    assert_eq!(s1_blocker.epoch, 1);
+    assert_eq!(s1_blocker.phase, "decided");
+
+    let s2 = read_client.shard_info(ShardId(2)).await.expect("shard 2");
+    let s2_hold = s2.trim_hold.as_ref().expect("shard 2 trim_hold");
+    assert_eq!(s2_hold.reason, "no_mark");
+    assert!(s2_hold.oldest_mark.is_none());
+    assert!(s2_hold.blocking_epoch.is_none());
     let ep1 = &s1.epochs[0];
     assert_eq!(ep1.phase, "decided");
     assert_eq!(ep1.repair_from, 120);
