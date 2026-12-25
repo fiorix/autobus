@@ -879,10 +879,6 @@ impl Store {
                 .iter()
                 .filter_map(|key| self.pins.floors.beside(*key)),
         );
-        if parts.iter().any(|part| self.pins.is_unknown(*part)) {
-            // Anything can have been in there that is trimmed by now.
-            floors.extend(self.pins.floors.all());
-        }
         if !self.gone.is_empty() {
             let gone = std::mem::take(&mut self.gone);
             self.changes.push((Entry::Removed(gone), None));
@@ -918,7 +914,7 @@ impl Store {
                 self.pins.removed(part);
                 self.gone.push(part);
             }
-            // The next start tries again.
+            // The next start tries it again.
             Err(e) => eprintln!("remove {}: {e}", partition::data_path(part)),
         }
         if let Some(&part) = self.leaving.front() {

@@ -257,6 +257,7 @@ impl Driver for Manual {
         Ok(())
     }
     fn remove(&mut self, part: u64) {
+        assert!(self.removing.is_none(), "one removal at a time");
         let d = self.device.clone();
         self.removing = Some(Box::pin(async move {
             Output::Removed(part, partition::remove(&d, part).await)

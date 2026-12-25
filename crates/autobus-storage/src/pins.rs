@@ -285,10 +285,6 @@ impl Pins {
         keys.filter_map(|key| self.floors.beside(*key)).collect()
     }
 
-    pub fn is_unknown(&self, part: u64) -> bool {
-        self.files[&part].unknown
-    }
-
     /// Nothing of `parts` counts any more except the space they take.
     pub fn drop_files(&mut self, parts: &[u64]) {
         for part in parts {

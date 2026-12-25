@@ -71,7 +71,7 @@ pub(crate) struct State {
     // Of those shards of which files went.
     pub floors: Floors,
     // Files that are given up and can still be there, or come back with a
-    // crash. A start removes them and never reads them.
+    // crash. A start removes them first.
     pub dropped: BTreeSet<u64>,
     // The highest number of a file that is given up. None is used twice, or
     // a block of the one could be taken for one of the other.

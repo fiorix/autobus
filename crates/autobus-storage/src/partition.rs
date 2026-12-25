@@ -2,7 +2,7 @@
 
 use crate::index::{self, Index, Pointer};
 use crate::io::finish;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
@@ -553,16 +553,15 @@ pub(crate) struct Recovery {
 
 pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
     let state = &journal.state;
-    // What is given up is not looked at. One of these files can still be
-    // there, or be back after a crash.
-    let mut kept = BTreeSet::new();
+    // One of these can still be there, or be back after a crash. If it cannot
+    // be removed, it is one more file with nothing in it that is needed.
+    let mut removed = Vec::new();
     for &part in &state.dropped {
-        if let Err(e) = finish(unlink(d, part)) {
-            eprintln!("remove {}: {e}", data_path(part));
-            kept.insert(part);
+        match finish(unlink(d, part)) {
+            Ok(()) => removed.push(part),
+            Err(e) => eprintln!("remove {}: {e}", data_path(part)),
         }
     }
-    let removed: Vec<_> = state.dropped.difference(&kept).copied().collect();
     if !removed.is_empty() {
         d.sync_dir(true)?;
     }
@@ -584,9 +583,6 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     let alignment = d.alignment();
     let mut allocations = Files::new();
     for part in d.partitions()? {
-        if kept.contains(&part) {
-            continue;
-        }
         let file = allocations.entry(part).or_default();
         last = last.max(part);
         let path = data_path(part);

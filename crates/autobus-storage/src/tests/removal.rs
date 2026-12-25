@@ -634,17 +634,27 @@ fn a_file_that_cannot_be_removed_goes_with_the_next_start_that_can() {
     raise(&mut s, 9);
     remove(&mut s);
     assert_eq!(parts(&d), [1]);
+
+    // Nothing depends on what it has. If a start cannot remove it either,
+    // that store tries again as soon as it runs.
+    let mut s = restart(s, &d);
+    assert_eq!(parts(&d), []);
+    remove(&mut s);
+    let (d, mut s) = two_files();
+    d.inject(Fault::Remove);
+    raise(&mut s, 6);
+    remove(&mut s);
     drop(s);
-    // It is not read any more, whatever became of it.
     d.corrupt(FILE, 0, 0x80).unwrap();
     d.inject(Fault::Remove);
-    for left in [vec![1], vec![]] {
-        let s = d.open(config()).unwrap();
-        assert_eq!(parts(&d), left);
-        let found = &s.startup().epochs[0];
-        assert_eq!((found.floor, found.durable), (off(9), off(9)));
-        assert!(found.beyond.is_empty() && found.unavailable.is_empty());
-    }
+    let mut s = d.open(config()).unwrap();
+    assert_eq!(parts(&d), [1, 2]);
+    let found = &s.startup().epochs[0];
+    assert_eq!((found.floor, found.durable), (off(6), off(9)));
+    assert!(found.beyond.is_empty() && found.unavailable.is_empty());
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    remove(&mut s);
+    assert_eq!(parts(&d), [2]);
 }
 
 #[test]
@@ -807,4 +817,15 @@ fn an_epoch_can_be_forgotten_while_a_file_still_has_its_blocks() {
             [JournalKind::Removed, JournalKind::Dropped]
         );
     }
+}
+
+#[test]
+fn a_hole_in_what_is_trimmed_whole_holds_no_file() {
+    let (d, s) = two_files();
+    d.corrupt(FILE, 0, 0x80).unwrap();
+    let mut s = restart(s, &d);
+    assert_eq!(s.startup().epochs[0].unavailable, [range(1, 3)]);
+    call(&mut s, floor(Trimmed::Whole)).unwrap();
+    remove(&mut s);
+    assert_eq!(parts(&d), []);
 }
