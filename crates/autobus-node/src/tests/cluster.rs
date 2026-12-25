@@ -76,10 +76,11 @@ struct Log {
     on_probed: VecDeque<Vec<Command>>,
     // What every node is told about leading, once a test says so.
     leads: Option<bool>,
-    // The nodes that reach a majority of the voters. The registry decides
-    // for them and shows them what was decided. The others get nothing of
-    // it, and what they propose waits. While unset, everybody is served at
-    // once, whoever is cut off.
+    // The nodes that reach a majority of the voters. A banned boot is not
+    // among them and counts for none. The registry decides for them and
+    // shows them what was decided. The others get nothing of it, and what
+    // they propose waits. While unset, everybody is served at once, whoever
+    // is cut off.
     served: Option<BTreeSet<NodeId>>,
     // When a proposal of a node that is not served was first seen. Its
     // registry gives up on it after a while, and it can land all the same.
@@ -541,6 +542,15 @@ impl Cluster {
         self.running(a) && self.running(b) && (a == b || !self.cut.contains(&(a, b)))
     }
 
+    // Whether the boot that `node` runs as was banned. The voters hear
+    // nothing of it, and it proves nothing to itself. A process that has not
+    // booted yet is not the one that was banned.
+    fn banned(&self, node: u64) -> bool {
+        let core = self.members[node as usize - 1].core.as_ref();
+        core.and_then(Core::boot)
+            .is_some_and(|boot| self.view().is_banned(boot))
+    }
+
     // Says whom the registry serves now, and has the voters report the
     // nodes they have not heard from for too long, and take back what
     // they reported of one they hear from again.
@@ -550,8 +560,8 @@ impl Cluster {
         }
         let voters = 1..=VOTERS as u64;
         let majority = |cluster: &Self, node: u64| {
-            let heard = voters.clone().filter(|voter| cluster.reaches(node, *voter));
-            2 * heard.count() > VOTERS
+            let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.banned(*voter);
+            !cluster.banned(node) && 2 * voters.clone().filter(hears).count() > VOTERS
         };
         let served: BTreeSet<NodeId> = self
             .nodes()
@@ -2871,6 +2881,67 @@ fn nothing_is_taken_from_a_boot_that_was_banned_with_its_epoch() {
         .filter(|outbound| matches!(outbound, Outbound::Reply { .. }))
         .collect();
     assert_eq!(answers, []);
+}
+
+#[test]
+fn banned_voters_that_still_run_decide_nothing() {
+    let mut cluster = Cluster::strict(4);
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let epoch = cluster
+        .view()
+        .shard(shard)
+        .and_then(|shard| shard.current())
+        .expect("an epoch")
+        .clone();
+    let owners: Vec<u64> = epoch.replicas.iter().map(|member| member.node.0).collect();
+    let outsider = cluster
+        .nodes()
+        .find(|node| !owners.contains(node))
+        .expect("a node without a copy");
+    // An operator gives up an epoch whose owners all run. At least two of
+    // them are voters, of three.
+    let abandon = Command::AbandonEpoch {
+        request_id: [3; 16],
+        by: ADMIN,
+        key: epoch.key,
+        sequencer: epoch.sequencer,
+        members: epoch.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: String::new(),
+    };
+    let all: Vec<NodeId> = cluster.nodes().map(NodeId).collect();
+    {
+        let mut log = cluster.log.borrow_mut();
+        assert!(log.registry.suspect(&all, epoch.sequencer.node));
+        log.registry
+            .propose(NodeId(outsider), vec![abandon])
+            .expect("a process that may propose");
+        log.serve(NodeId(outsider));
+    }
+    assert!(cluster.view().is_banned(epoch.sequencer));
+    // What is under way comes to rest, and from then on nobody decides
+    // anything, however long the owners run.
+    cluster.settle();
+    let applied = cluster.view().applied;
+    for _ in 0..60 {
+        cluster.pass(1_000);
+    }
+    assert_eq!(cluster.view().applied, applied);
+    // Their next processes have not booted yet, so they are not the ones
+    // that were banned. They vote, boot, and the shard has an owner again.
+    for node in &owners {
+        cluster.crash(*node);
+    }
+    for node in &owners {
+        cluster.start(*node);
+    }
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    let owner = cluster.sequencer("orders").expect("an epoch");
+    let acked = cluster.publish(owner, "orders", None);
+    assert!(acked.is_ok(), "{acked:?}");
 }
 
 #[test]
