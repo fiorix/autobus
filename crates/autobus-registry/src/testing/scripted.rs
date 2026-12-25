@@ -393,6 +393,10 @@ impl ScriptedRegistry {
     /// Lets `barrier` pass, and returns whether it was open. It proves what
     /// was decided when it was asked for and nothing beyond, and its client
     /// is told once it was shown all of that.
+    ///
+    /// Nothing asks whether a majority hears the node. That is for the test
+    /// to say, also of a boot that was banned: a real one gets no proof from
+    /// voters that know of the ban, but it can have had its proof before.
     pub fn pass_barrier(&mut self, barrier: OpenBarrier) -> bool {
         self.take_in();
         let Some((position, process)) = self.asker(barrier) else {
@@ -520,7 +524,8 @@ impl ScriptedRegistry {
     ///
     /// Each voter among the `connected` nodes takes back its own report, once
     /// it was shown that this stands. Unless more than half of all voters are
-    /// connected and run, nothing lands.
+    /// connected and run, nothing lands. One whose own boot was banned is not
+    /// among those.
     pub fn unsuspect(&mut self, connected: &[NodeId], node: NodeId) -> bool {
         self.take_in();
         let now = self.view();
@@ -546,9 +551,10 @@ impl ScriptedRegistry {
     /// did.
     ///
     /// `connected` are the nodes that reach each other. It takes more than
-    /// half of all voters among them, all running, and one that was shown its
-    /// boot and the tick before this one: time is measured from there. Ticks
-    /// that the nodes submit are in flight like everything else.
+    /// half of all voters among them, all running and none as a boot that was
+    /// banned, and one that was shown its boot and the tick before this one:
+    /// time is measured from there. Ticks that the nodes submit are in flight
+    /// like everything else.
     pub fn tick(&mut self, connected: &[NodeId], delta_ms: u64) -> bool {
         self.take_in();
         let base_seq = self.view().tick_seq;
@@ -622,9 +628,9 @@ impl ScriptedRegistry {
     /// in a slot of its own, every node is shown all of it and every barrier
     /// passes. Returns whether there was anything to do.
     ///
-    /// It does not ask who is cut off or whether a majority runs. So it
-    /// belongs at the end of a run, after everything has healed. Before that
-    /// it would decide what nobody could and prove what nobody was told.
+    /// It does not ask who is cut off or banned, or whether a majority runs.
+    /// So it belongs at the end of a run, after everything has healed. Before
+    /// that it would decide what nobody could and prove what nobody was told.
     pub fn settle(&mut self) -> bool {
         self.take_in();
         let flying = self.flying.values().copied().collect::<Vec<_>>();
@@ -771,21 +777,30 @@ impl ScriptedRegistry {
         &self.steps[self.position(node).0 as usize].view
     }
 
-    /// The voters among `connected` that run and were shown their boot. The
-    /// word of a banned one counts for nothing.
-    fn speakers(&self, connected: &[NodeId]) -> Vec<NodeId> {
-        let speaks = |voter: &NodeId| {
-            let state = self.registry.state();
-            let boot = self.speaker(*voter);
-            state.zip(boot).is_some_and(|(state, boot)| {
-                state.is_voter(*voter) && !state.is_banned(boot) && connected.contains(voter)
-            })
+    /// The voters among `connected` that run and are heard. The others hear
+    /// nothing from a boot that was banned. A process that was not shown its
+    /// boot does not speak as that, and is heard.
+    fn heard(&self, connected: &[NodeId]) -> Vec<NodeId> {
+        let Some(state) = self.registry.state() else {
+            return Vec::new();
         };
-        self.seats.keys().copied().filter(speaks).collect()
+        let heard = |(voter, seat): (&NodeId, &Seat)| {
+            let banned = || self.speaker(*voter).is_some_and(|b| state.is_banned(b));
+            let votes = state.is_voter(*voter) && connected.contains(voter);
+            (seat.process.is_some() && votes && !banned()).then_some(*voter)
+        };
+        self.seats.iter().filter_map(heard).collect()
     }
 
-    /// Those of them that watch the current boot of `node`: they were shown
-    /// it, and it is not banned.
+    /// Those of them that were shown their boot, and so can propose.
+    fn speakers(&self, connected: &[NodeId]) -> Vec<NodeId> {
+        let mut speakers = self.heard(connected);
+        speakers.retain(|voter| self.speaker(*voter).is_some());
+        speakers
+    }
+
+    /// The speakers that watch the current boot of `node`: they were shown it,
+    /// and it is not banned.
     fn witnesses(&self, connected: &[NodeId], node: NodeId) -> Vec<NodeId> {
         let state = self.registry.state();
         let current = state.and_then(|state| {
@@ -804,13 +819,9 @@ impl ScriptedRegistry {
         speakers
     }
 
-    /// Whether more than half of all voters are among `connected` and run.
+    /// Whether more than half of all voters are heard.
     fn can_decide(&self, connected: &[NodeId]) -> bool {
-        let votes = |node: &NodeId| self.registry.state().is_some_and(|s| s.is_voter(*node));
-        let running = self.seats.iter().filter(|(node, seat)| {
-            seat.process.is_some() && connected.contains(node) && votes(node)
-        });
-        2 * running.count() > self.view().cluster.voters.len()
+        2 * self.heard(connected).len() > self.view().cluster.voters.len()
     }
 
     fn is_up(&self, node: NodeId) -> bool {

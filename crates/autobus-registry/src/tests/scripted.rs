@@ -445,6 +445,19 @@ fn a_barrier_waits_for_the_test_and_for_the_slots_it_proves() {
 }
 
 #[test]
+fn a_test_says_whether_a_banned_boot_had_its_proof_before_the_ban() {
+    let (mut registry, mut clients) = running(1);
+    let (banned, _) = ban_the_sequencer(&mut registry);
+    let client = &mut clients[banned.0 as usize - 1];
+    client.read_barrier(MonoTime::ZERO);
+    let [barrier] = registry.barriers()[..] else {
+        panic!("one barrier");
+    };
+    assert_eq!(barrier.node, banned);
+    assert!(registry.pass_barrier(barrier));
+}
+
+#[test]
 fn an_answer_to_a_barrier_is_for_the_process_that_asked() {
     let mut registry = four(1);
     let mut old = boot(&mut registry, N1);
@@ -688,13 +701,14 @@ fn half_of_the_voters_are_no_majority() {
     assert!(registry.suspect(&[N1, N2, N3], N4));
 }
 
-#[test]
-fn a_banned_voter_says_nothing_about_anybody() {
-    let (mut registry, _clients) = running(1);
+/// Gives up the epoch of the only shard, which has no copy but that of its
+/// sequencer. Returns the node of that boot, which is banned with it and
+/// still runs, and the other two voters.
+fn ban_the_sequencer(registry: &mut ScriptedRegistry) -> (NodeId, [NodeId; 2]) {
     let view = registry.view();
     let epoch = view.shards[0].current().expect("assigned").clone();
     let banned = epoch.sequencer.node;
-    registry.suspect(&ALL, banned);
+    assert!(registry.suspect(&ALL, banned));
     let command = Command::AbandonEpoch {
         request_id: [7; 16],
         by: ADMIN,
@@ -707,16 +721,71 @@ fn a_banned_voter_says_nothing_about_anybody() {
     };
     let id = registry.propose(N4, vec![command]).expect("it runs");
     registry.land(&[id]);
-    while registry.settle() {}
     assert_eq!(registry.view().nodes[&banned].banned, [epoch.sequencer]);
-    let slots = registry.steps().len();
     let voters = [N1, N2, N3].into_iter().filter(|voter| *voter != banned);
     let others = voters.collect::<Vec<_>>();
+    (banned, others.try_into().expect("it is a voter"))
+}
+
+#[test]
+fn a_banned_voter_says_nothing_about_anybody() {
+    let (mut registry, _clients) = running(1);
+    let (banned, others) = ban_the_sequencer(&mut registry);
+    while registry.settle() {}
+    let slots = registry.steps().len();
     // Of the two that are left each is reported by one.
     assert!(!registry.suspect(&ALL, others[0]));
     assert!(!registry.unsuspect(&ALL, banned));
     assert_eq!(registry.steps().len(), slots);
     assert!(registry.tick(&ALL, 10), "another voter does that");
+}
+
+#[test]
+fn a_banned_voter_that_still_runs_is_no_part_of_a_majority() {
+    let (mut registry, _clients) = running(1);
+    let (banned, [one, other]) = ban_the_sequencer(&mut registry);
+    assert!(registry.suspect(&ALL, N4));
+    while registry.settle() {}
+    let slots = registry.steps().len();
+    assert!(!registry.tick(&[one, banned], 10));
+    assert!(!registry.unsuspect(&[one, banned], N4));
+    assert_eq!(registry.steps().len(), slots);
+    // The two others are one.
+    assert!(registry.tick(&[one, other], 10));
+    assert!(registry.unsuspect(&[one, other], N4));
+
+    // Once one of them has ended, nobody decides anything, until the banned
+    // node starts again. Its next process votes before it has a boot.
+    while registry.settle() {}
+    registry.halt(other, HaltReason::Storage);
+    assert!(!registry.tick(&ALL, 10));
+    let _unbooted = registry.start(banned, noop());
+    assert!(registry.tick(&ALL, 10));
+    let _booted = boot(&mut registry, banned);
+    while registry.settle() {}
+    assert!(registry.tick(&ALL, 10));
+}
+
+#[test]
+fn a_voter_that_does_not_know_its_boot_is_not_taken_for_a_banned_one() {
+    // The third boot gets the shard, and its process is not shown it.
+    let mut registry = four(1);
+    let _others = [N1, N2].map(|node| boot(&mut registry, node));
+    let mut third = registry.start(N3, noop());
+    third.submit(vec![boot_command(&third.view(), N3)]);
+    let id = registry.flights()[0].id;
+    registry.land(&[id]);
+    let _fourth = boot(&mut registry, N4);
+    for node in [N1, N2] {
+        registry.advance(node, u64::MAX);
+    }
+    let (banned, [one, _]) = ban_the_sequencer(&mut registry);
+    assert_eq!(banned, N3);
+    // It says of itself that it has not booted, and nobody knows better.
+    assert!(registry.tick(&[one, N3], 10));
+    registry.advance(one, u64::MAX);
+    registry.advance(N3, u64::MAX);
+    assert!(!registry.tick(&[one, N3], 10));
 }
 
 #[test]
