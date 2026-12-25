@@ -5,6 +5,7 @@
 //! is here once, over the types of the seam, so that the three cannot
 //! disagree. Nothing here changes any state.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::id::{NodeId, Offset};
@@ -88,14 +89,19 @@ impl MemberEvidence {
         let refused = Rejected::Contradiction { node };
         let said = sound(durable, said).ok_or(refused.clone())?;
         let boot = Some(answer.fence.answered_by.boot_slot);
+        // Both have to be true, each in its boot, whichever comes first.
+        let agree = self
+            .tail
+            .as_ref()
+            .is_none_or(|known| match boot.cmp(&self.reported_by) {
+                Ordering::Greater => can_follow(known, &said),
+                Ordering::Less => can_follow(&said, known),
+                Ordering::Equal => true,
+            });
+        if !agree {
+            return Err(refused);
+        }
         if boot > self.reported_by {
-            if self
-                .tail
-                .as_ref()
-                .is_some_and(|known| !can_follow(known, &said))
-            {
-                return Err(refused);
-            }
             merged.tail = Some(said);
             merged.reported_by = boot;
         }
@@ -517,14 +523,20 @@ mod tests {
             assert_eq!(tail(after(report(true, 8), 6, said.clone())), said);
         }
         // What an earlier boot said was true then: that it was clean, or
-        // held more, is no contradiction.
+        // held more, is no contradiction to a dirty tail.
         for said in [report(true, 8), report(false, 9)] {
-            assert_eq!(
-                tail(after(report(false, 6), 4, said.clone())),
-                report(false, 6)
-            );
-            assert_eq!(tail(after(report(true, 6), 4, said)), report(true, 6));
+            assert_eq!(tail(after(report(false, 6), 4, said)), report(false, 6));
         }
+        // But a clean tail follows nothing else than the same, also where
+        // the earlier report comes late.
+        for said in [report(true, 8), report(true, 5), report(false, 9)] {
+            assert_eq!(after(report(true, 6), 4, said), refused);
+        }
+        assert_eq!(
+            tail(after(report(true, 6), 4, report(true, 6))),
+            report(true, 6)
+        );
+        assert_eq!(after(report(false, 9), 4, report(true, 8)), refused);
         // A clean tail below what the member proved durable is none.
         let short = answer(1, Some(report(true, 3)));
         assert_eq!(MemberEvidence::default().merged(offset(4), &short), refused);

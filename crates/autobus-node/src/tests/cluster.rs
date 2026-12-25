@@ -2359,6 +2359,10 @@ struct Covered {
     given_up: u64,
     // Nodes that the voters took down for their silence.
     taken_down: u64,
+    // Cuts between two nodes that both reached everybody else.
+    apart: u64,
+    // The longest that a recovery took with two nodes apart, in seconds.
+    waited: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2621,6 +2625,11 @@ fn run_schedule(seed: u64) -> (Covered, History) {
     run_schedule_of(3, seed, Setting::default())
 }
 
+// How long a recovery may take while two nodes do not reach each other. One
+// of them can be the node that acts first and the other the one that steps
+// in after 15 seconds. Whoever is next, after 30, reaches everybody.
+const APART_SECONDS: u64 = 45;
+
 // What a schedule does beside its publishes, stops, crashes and cuts.
 #[derive(Clone, Copy, Debug, Default)]
 struct Setting {
@@ -2631,6 +2640,9 @@ struct Setting {
     damage: bool,
     // A crash takes all nodes at once, and all but one are back at once.
     power: bool,
+    // Two nodes lose sight of each other while both reach everybody else.
+    // Nobody is taken down for it.
+    apart: bool,
 }
 
 fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, History) {
@@ -2638,6 +2650,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         strict,
         damage,
         power,
+        apart,
     } = setting;
     let nodes = count as u64;
     let pairs: Vec<(u64, u64)> = (1..=nodes)
@@ -2715,7 +2728,12 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
             94..=97 => {
                 let a = 1 + dice.roll(nodes);
                 let b = 1 + (a + dice.roll(nodes - 1)) % nodes;
-                if strict {
+                if apart && dice.roll(2) == 0 {
+                    if cluster.running(a) && cluster.running(b) {
+                        cluster.cut(a, b);
+                        covered.apart += 1;
+                    }
+                } else if strict {
                     // The whole node, from everybody.
                     for b in (1..=nodes).filter(|b| *b != a) {
                         cluster.cut(a, b);
@@ -2743,6 +2761,33 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         if !cluster.running(node) {
             cluster.start(node);
         }
+    }
+    if apart {
+        // Two stay apart for now. The shard loses its sequencer, if it has
+        // one, and what recovery is owed is done all the same: each of the
+        // two reaches everybody else.
+        let (a, b) = pairs[seed as usize % pairs.len()];
+        cluster.cut(a, b);
+        if let Some(old) = cluster.sequencer("orders") {
+            cluster.drop_node(old, true, &mut seen);
+            cluster.start(old);
+        }
+        let waited = (1..=APART_SECONDS).find(|_| {
+            cluster.pass(1_000);
+            cluster.collect(&mut seen);
+            let view = cluster.view();
+            let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+            shard.is_some_and(|shard| shard.unresolved().next().is_none())
+        });
+        // What a bad disk had alone waits for an operator, below.
+        let waited = waited.or(bad.and(Some(0))).unwrap_or_else(|| {
+            let view = cluster.view();
+            let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+            let owed: Vec<_> = shard.expect("the shard").unresolved().collect();
+            panic!("seed {seed}: with {a} and {b} apart {owed:?} are not recovered")
+        });
+        covered.waited = waited;
+        cluster.heal(a, b);
     }
     for _ in 0..60 {
         cluster.pass(1_000);
@@ -4177,6 +4222,18 @@ fn random_schedules_with_power_cuts_lose_only_what_no_disk_has() {
     random_schedules(4, 20, setting);
 }
 
+// Copies and checks fail between two nodes that both count as up. Somebody
+// who reaches the one and the other has to see to it.
+#[test]
+fn random_schedules_with_two_nodes_apart_lose_nothing_they_acknowledged() {
+    let setting = Setting {
+        strict: true,
+        apart: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
 fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
@@ -4219,6 +4276,8 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.taken_down += covered.taken_down;
         total.damaged += covered.damaged;
         total.given_up += covered.given_up;
+        total.apart += covered.apart;
+        total.waited = total.waited.max(covered.waited);
     }
     println!("{runs} schedules: {total:?}, {count} nodes, {setting:?}");
     if only.is_some() {
@@ -4234,9 +4293,12 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     assert!(total.reads >= 20 * runs, "{total:?}");
     assert!(total.whole >= runs, "{total:?}");
     assert!(total.short * 20 <= total.reads, "{total:?}");
-    assert!(!setting.strict || total.taken_down >= runs / 2, "{total:?}");
+    // Half of the cuts take no node from everybody where pairs are cut.
+    let cut_off = if setting.apart { runs / 4 } else { runs / 2 };
+    assert!(!setting.strict || total.taken_down >= cut_off, "{total:?}");
     assert!(!setting.damage || total.damaged >= runs / 10, "{total:?}");
     assert!(!setting.power || total.gaps >= runs / 10, "{total:?}");
+    assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
 }
 
 // Names the seed of a schedule that panics, so that it can be run alone.

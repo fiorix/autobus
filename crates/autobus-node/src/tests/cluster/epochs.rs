@@ -2750,3 +2750,94 @@ fn many_epochs_are_told_of_once_each_and_not_again_after_a_restart() {
         assert!(once, "{node}: {now:?}");
     }
 }
+
+// Whose disk completes nothing any more, while the node runs and answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stuck {
+    Sequencer,
+    Member,
+    // The node that makes a copy in place of a member that is down.
+    StandIn,
+}
+
+// Publishes a message every five seconds for a quarter of an hour, with
+// the disk of one node stuck from the start, and the first sequencer down
+// if `one_down`. The shard has to take writes again, and to go on doing so.
+fn writes_go_on_with_a_stuck_disk(stuck: Stuck, one_down: bool) {
+    for ids in [false, true] {
+        let (mut cluster, [old, first, _]) = Cluster::with_records(2);
+        let held = match stuck {
+            Stuck::Sequencer => old,
+            Stuck::Member => first,
+            Stuck::StandIn => {
+                // The same cluster without a stuck disk shows who it is.
+                let (mut same, members) = Cluster::with_records(2);
+                same.crash(members[0]);
+                let made = listed(&same.recovered_epoch(), 2);
+                let mut made = made.into_iter().filter(|node| !members.contains(node));
+                made.next().expect("a stand-in")
+            }
+        };
+        assert!(!one_down || held != old, "it is down or stuck");
+        if one_down {
+            cluster.crash(old);
+        }
+        cluster.core(held).store_mut().hold = true;
+        let members = cluster.copies("orders");
+        let ingress = cluster
+            .nodes()
+            .find(|node| *node != held && !members.contains(node))
+            .expect("a node that is none of them");
+        let waits = |cluster: &Cluster| {
+            let epochs = cluster.epochs("orders");
+            epochs.iter().any(|epoch| epoch.phase == Phase::Decided)
+        };
+        let mut refused = Vec::new();
+        let (mut acked, mut waited) = (0, 0);
+        for second in 0..900 {
+            if second % 5 == 0 {
+                let id = format!("stuck-{second}");
+                cluster.submit(ingress, "orders", ids.then_some(id.as_str()));
+                // It leaves the node before the time it may wait there is up.
+                cluster.settle();
+            }
+            cluster.pass(1_000);
+            waited += u32::from(waits(&cluster));
+            for (_, outcome) in cluster.acks(ingress) {
+                match outcome {
+                    Ok(_) => acked += 1,
+                    Err(error) => refused.push((second, error)),
+                }
+            }
+        }
+        // Without a stuck disk the copies are made within seconds.
+        assert!(waited >= 30, "with IDs: {ids}, only {waited} s");
+        assert!(!waits(&cluster), "with IDs: {ids}");
+        // An ID waits for the copies to be made. If the next sequencer is
+        // the one that is stuck, it cannot read the IDs of before either,
+        // and waits out the window of two minutes on top.
+        let late = refused.iter().find(|(second, _)| *second >= 300);
+        assert_eq!(late, None, "with IDs: {ids}");
+        assert!(acked >= 120, "with IDs: {ids}, {acked} acknowledged");
+    }
+}
+
+#[test]
+fn a_shard_takes_writes_though_the_disk_of_its_sequencer_is_stuck() {
+    writes_go_on_with_a_stuck_disk(Stuck::Sequencer, false);
+}
+
+#[test]
+fn a_shard_takes_writes_though_the_disk_of_a_member_is_stuck() {
+    writes_go_on_with_a_stuck_disk(Stuck::Member, false);
+}
+
+#[test]
+fn a_shard_takes_writes_with_one_member_down_and_the_disk_of_another_stuck() {
+    writes_go_on_with_a_stuck_disk(Stuck::Member, true);
+}
+
+#[test]
+fn a_shard_takes_writes_with_one_member_down_and_the_disk_of_its_stand_in_stuck() {
+    writes_go_on_with_a_stuck_disk(Stuck::StandIn, true);
+}
