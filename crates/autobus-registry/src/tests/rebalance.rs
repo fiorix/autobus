@@ -333,6 +333,17 @@ fn a_cluster_at_rest_moves_as_many_shards_a_minute_as_it_may() {
             assert_eq!(elsewhere(&rig, &target).len(), away - moved.len());
         }
     }
+
+    // A minute is never cut into more than that many parts.
+    let mut rig = first;
+    rig.trickle(7);
+    rig.tick(SECOND_MS).expect("tick");
+    assert_eq!(rig.unresolved().len(), 1, "one is due");
+    rig.finish_all();
+    rig.tick(8_571).expect("tick");
+    assert_eq!(rig.unresolved(), []);
+    rig.tick(1).expect("tick");
+    assert_eq!(rig.unresolved().len(), 1);
 }
 
 #[test]
@@ -481,8 +492,9 @@ fn after_a_cold_start_the_shards_spread_to_the_nodes_that_come_later() {
     assert_eq!(rig.unresolved(), []);
 }
 
-#[test]
-fn a_shard_is_found_wherever_it_is_among_many() {
+/// Six hundred shards of one copy each, and the last is the only one that
+/// lies elsewhere than in the seats that come with them.
+fn last_is_away() -> (Rig, Seats) {
     let mut rig = Rig::new(1, 600, 3);
     rig.trickle(1);
     let target = rig.all_seats();
@@ -492,10 +504,37 @@ fn a_shard_is_found_wherever_it_is_among_many() {
         .expect("reseat");
     rig.finish_all();
     assert_eq!(elsewhere(&rig, &target), [shard]);
+    (rig, target)
+}
+
+#[test]
+fn a_shard_is_found_wherever_it_is_among_many() {
+    let (mut rig, target) = last_is_away();
     rig.elapse(MINUTE_MS);
     for _ in 0..3 {
         rig.tick(SECOND_MS).expect("tick");
     }
     assert_eq!(elsewhere(&rig, &target), []);
-    assert_eq!(rig.unresolved(), [shard]);
+    assert_eq!(rig.unresolved(), [ShardId(599)]);
+}
+
+#[test]
+fn nothing_else_moves_shards_while_a_rebalance_runs() {
+    let (mut rig, target) = last_is_away();
+    rig.trickle(0);
+    rig.elapse(MINUTE_MS);
+    // Whichever part of the shards the tick would look at.
+    for _ in 0..3 {
+        rig.tick(SECOND_MS).expect("tick");
+        let mut rig = rig.clone();
+        rig.trickle(1);
+        rig.rebalance().expect("begins");
+        for next in [256, 512] {
+            rig.tick(SECOND_MS).expect("tick");
+            assert_eq!(rig.last_rebalance().next, Some(ShardId(next)));
+            assert_eq!(rig.unresolved(), []);
+        }
+        rig.tick(SECOND_MS).expect("tick");
+        assert_eq!(elsewhere(&rig, &target), []);
+    }
 }

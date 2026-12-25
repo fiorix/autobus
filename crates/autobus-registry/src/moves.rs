@@ -40,7 +40,6 @@ impl State {
         if free == 0 || !can_place(&self.nodes, settings.replication) {
             return;
         }
-        let mut waits = false;
         for id in (0..self.cluster.shard_count).map(ShardId) {
             if free == 0 {
                 return;
@@ -51,13 +50,11 @@ impl State {
             let seats = self.seats(id, self.last_epoch(id), None);
             if seats.is_some_and(|seats| self.hand_off(slot, id, &seats, changes)) {
                 free -= 1;
-            } else {
-                waits = true;
             }
         }
         if let Some(next) = self.cluster.rebalance.and_then(|last| last.next) {
             self.rebalance_from(slot, next, free, changes);
-        } else if !waits {
+        } else {
             self.trickle(slot, changes);
         }
     }
