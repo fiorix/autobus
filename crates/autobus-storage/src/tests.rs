@@ -1112,6 +1112,23 @@ mod ext4 {
         }
     }
 
+    // Not even one that was never used, as this build cannot tell.
+    #[test]
+    fn an_unfinished_store_of_another_format_is_not_replaced() {
+        let dir = Scratch::new();
+        drop(StoreLock::create(&dir.0, None, NodeId(1), false).unwrap());
+        let journal = dir.0.join("meta.journal");
+        let mut bytes = fs::read(&journal).unwrap();
+        bytes[..8].copy_from_slice(b"ABMETA01");
+        fs::write(&journal, &bytes).unwrap();
+        let error = ProvisionLock::acquire(&dir.0, None, false).map(drop);
+        let said = error.unwrap_err().to_string();
+        for part in ["meta.journal", "ABMETA01", "ABMETA02"] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(fs::read(&journal).unwrap(), bytes);
+    }
+
     #[test]
     fn refuses_publication_after_acquire_and_occupied_or_ambiguous_layouts() {
         use std::os::unix::fs::symlink;
@@ -1285,7 +1302,7 @@ mod ext4 {
         // As if the last write of each had not got to its end.
         let journal = meta.join("meta.journal");
         let mut bytes = fs::read(&journal).unwrap();
-        bytes.extend_from_slice(b"ABMETA01");
+        bytes.extend_from_slice(&crate::journal::MAGIC);
         fs::write(&journal, bytes).unwrap();
         let file = data.join("log/p-00000002.data");
         let mut bytes = fs::read(&file).unwrap();
@@ -2753,6 +2770,7 @@ mod blocks;
 mod crashes;
 mod damage;
 mod floors;
+mod format;
 mod generations;
 mod inspect;
 mod install;
