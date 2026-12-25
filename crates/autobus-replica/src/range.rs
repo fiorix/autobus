@@ -320,16 +320,21 @@ impl Replica {
             if decision.is_none() {
                 return Err(RangeError::Invalid);
             }
-            let spare = epoch.replica(self.boot.node).is_none();
-            if spare
-                && !self.view.nodes.get(&self.boot.node).is_some_and(|node| {
-                    node.roles.contains(Roles::STORAGE)
-                        && (work.source.is_none() || (node.up && node.state == NodeState::Active))
-                })
-            {
-                return Err(RangeError::Unavailable(call.range));
-            }
             if let Some(source) = work.source {
+                // Only a node that stores is given a copy it was not
+                // assigned. What a node has it is asked for and copied from
+                // whatever its role is now: the role can have been taken
+                // since, and the copy can be the last one.
+                let spare = epoch.replica(self.boot.node).is_none();
+                if spare
+                    && !self.view.nodes.get(&self.boot.node).is_some_and(|node| {
+                        node.roles.contains(Roles::STORAGE)
+                            && node.up
+                            && node.state == NodeState::Active
+                    })
+                {
+                    return Err(RangeError::Unavailable(call.range));
+                }
                 if source.node == self.boot.node {
                     return Err(RangeError::Invalid);
                 }
@@ -337,8 +342,6 @@ impl Replica {
                     || !self.view.nodes.get(&source.node).is_some_and(|node| {
                         node.boot == Some(source.boot_slot)
                             && !matches!(node.state, NodeState::Blocked | NodeState::Removed)
-                            && (node.roles.contains(Roles::STORAGE)
-                                || epoch.replica(source.node).is_some())
                     })
                 {
                     return Err(RangeError::Stale);
