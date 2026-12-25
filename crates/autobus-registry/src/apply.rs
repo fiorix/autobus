@@ -203,6 +203,7 @@ fn apply(
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
         Command::Repaired { key, receipts } => state.repaired(*key, receipts, changes),
+        Command::Released { .. } => Err(Rejected::Invalid),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
         Command::AbandonEpoch { .. } => state.abandon_epoch(slot, command, changes),
         Command::TokenCreate {

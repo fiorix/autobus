@@ -99,7 +99,9 @@ impl State {
             self.check_fence(epoch, slot, &answer.fence)?;
             let key = epoch.key;
             let member = epoch.member_mut(answer.fence.member)?;
-            let merged = member.evidence(key).merged(member.durable, answer)?;
+            let merged = member
+                .evidence(key)
+                .merged(Offset::ZERO, member.durable, answer)?;
             member.fence = merged.fence.map(|fence| Fence {
                 answered_by: fence.answered_by,
                 applied: fence.applied,
@@ -845,7 +847,7 @@ impl EpochState {
             .iter()
             .filter(|m| !gone.contains(&m.replica.node));
         let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
-        end_of(&tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+        end_of(Offset::ZERO, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// Fixes the end. Returns the stretches that need verified copies.
