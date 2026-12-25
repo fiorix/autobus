@@ -560,11 +560,19 @@ pub(crate) fn fit(
     (links, events)
 }
 
-// Whether a link failed because this node was removed. What this node says
-// when it turns another one away looks much the same.
-fn is_removed(dialed: bool, error: &HandshakeError) -> bool {
-    let removed = |reject: &HandshakeReject| matches!(reject, HandshakeReject::NodeRemoved { .. });
-    dialed && matches!(error, HandshakeError::Rejected(reject) if removed(reject))
+// What a link that failed says about this node. What this node says when it
+// turns another one away looks much the same.
+fn refusal(dialed: bool, error: &HandshakeError) -> Option<LinkEvent> {
+    match error {
+        // The transport has checked who says so.
+        HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. }) if dialed => {
+            Some(LinkEvent::Removed)
+        }
+        HandshakeError::Rejected(HandshakeReject::NodeBlocked) if dialed => {
+            Some(LinkEvent::Blocked)
+        }
+        _ => None,
+    }
 }
 
 // Carries the events of one class to the host loop until either end is
@@ -614,16 +622,14 @@ async fn pump(
                 desk.take(link, key, request);
                 continue;
             }
-            // The transport has checked who says so, and says it again if
-            // this queue is full.
-            PeerEvent::HandshakeFailed { dialed, error, .. } if is_removed(dialed, &error) => {
-                LinkEvent::Removed
-            }
             // A link that did not come up is dialed again by the
-            // transport. The loop has nothing to do about it, and what
-            // the transport last ran into is read from it where the
-            // node's log is written.
-            PeerEvent::HandshakeFailed { .. } => continue,
+            // transport. The loop has nothing to do about it unless it says
+            // something about this node, and what the transport last ran into
+            // is read from it where the node's log is written.
+            PeerEvent::HandshakeFailed { dialed, error, .. } => match refusal(dialed, &error) {
+                Some(event) => event,
+                None => continue,
+            },
         };
         if to.send(event).await.is_err() {
             return;
@@ -644,20 +650,23 @@ mod tests {
     use LinkClass::{Bulk, Control, Data};
 
     #[test]
-    fn a_node_is_removed_only_on_the_proved_word_of_one_that_it_dialed() {
+    fn a_node_goes_only_by_the_refusal_of_one_that_it_dialed() {
         let removed = || HandshakeReject::NodeRemoved {
             slot: Slot(412),
             signature: [0; 64],
         };
-        assert!(is_removed(true, &HandshakeError::Rejected(removed())));
+        let blocked = || HandshakeReject::NodeBlocked;
+        let said = |reject| refusal(true, &HandshakeError::Rejected(reject));
+        assert!(matches!(said(removed()), Some(LinkEvent::Removed)));
+        assert!(matches!(said(blocked()), Some(LinkEvent::Blocked)));
+        assert!(said(HandshakeReject::BootBanned).is_none());
+        assert!(refusal(true, &refused()).is_none());
         // What this node says itself about another one.
-        assert!(!is_removed(false, &HandshakeError::Rejected(removed())));
-        assert!(!is_removed(false, &HandshakeError::LocalReject(removed())));
-        assert!(!is_removed(true, &HandshakeError::LocalReject(removed())));
-        // It can be let in again.
-        let blocked = HandshakeError::Rejected(HandshakeReject::NodeBlocked);
-        assert!(!is_removed(true, &blocked));
-        assert!(!is_removed(true, &refused()));
+        for reject in [removed, blocked] {
+            assert!(refusal(false, &HandshakeError::Rejected(reject())).is_none());
+            assert!(refusal(false, &HandshakeError::LocalReject(reject())).is_none());
+            assert!(refusal(true, &HandshakeError::LocalReject(reject())).is_none());
+        }
     }
 
     fn refused() -> HandshakeError {

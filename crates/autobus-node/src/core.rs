@@ -193,6 +193,11 @@ const MAX_FORWARDS: usize = 4_096;
 /// peer named and a first attempt did not reach.
 const CATCH_UP_PACE: Duration = Duration::from_millis(100);
 
+/// How long a node goes on to admit clients after another one turned it away
+/// as blocked. That is time enough for a proof of contact if the other one is
+/// only behind.
+const DOUBT: Duration = Duration::from_millis(500);
+
 /// How long the node waits for the registry to show whether its disk is full
 /// before it says so again. The reports of commits wake it as often as that.
 const TELL_AGAIN: Duration = Duration::from_secs(5);
@@ -460,6 +465,8 @@ pub struct Core<S, R, C> {
     // node timeout later the node admits no client any more: it may be cut
     // off, and what it would tell them old.
     fresh_from: Option<MonoTime>,
+    // When this node was first turned away as blocked since that proof.
+    turned_away: Option<MonoTime>,
     // The barrier that is out for the next proof, and when the one after
     // is asked for.
     freshness: Option<RequestId>,
@@ -664,6 +671,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             catching_up: None,
             catch_up_at: None,
             fresh_from: None,
+            turned_away: None,
             freshness: None,
             freshness_at: now,
             fresh: None,
@@ -831,7 +839,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // shorter one counts for the proofs from before it as well.
     fn fresh_until(&self) -> Option<MonoTime> {
         let timeout = Duration::from_millis(self.view.cluster.settings.node_timeout_ms);
-        self.fresh_from.map(|from| from + timeout)
+        let from = self.fresh_from?;
+        let doubt = self.turned_away.filter(|at| *at > from);
+        Some(doubt.map_or(from + timeout, |at| (from + timeout).min(at + DOUBT)))
     }
 
     // Whether the last proof of contact with a majority of the voters
@@ -1575,6 +1585,20 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     pub fn removed(&mut self) {
         self.tick();
         self.halt(HaltReason::Removed);
+    }
+
+    /// Another node turned this one away as blocked. The voters close the
+    /// links of a blocked node before it hears of it from the registry, and its
+    /// clients would wait for as long as it still counts on them. The other one
+    /// may just as well be behind, so all that this does is to ask for a new
+    /// proof of contact.
+    pub fn turned_away(&mut self) {
+        self.tick();
+        if self.turned_away <= self.fresh_from {
+            self.turned_away = Some(self.now);
+        }
+        self.freshness_at = self.now;
+        self.tick();
     }
 
     /// Proposes one command an admin issued as `caller` and reports what

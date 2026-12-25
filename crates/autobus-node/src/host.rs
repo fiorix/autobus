@@ -542,6 +542,8 @@ pub enum LinkEvent {
     /// A member of the cluster refused a link and has proved that it was the
     /// one to say so: this node was removed.
     Removed,
+    /// Somebody refused a link because this node is blocked.
+    Blocked,
 }
 
 /// The events of the links, one queue per class, so that a flood on one
@@ -871,6 +873,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             Some(LinkEvent::Up(origin)) => self.core.peer_up(origin),
             Some(LinkEvent::Probed(probe, answer)) => self.core.probed(probe, answer),
             Some(LinkEvent::Removed) => self.core.removed(),
+            Some(LinkEvent::Blocked) => self.core.turned_away(),
             // That queue is closed for good: the links are gone. The
             // node goes on without them.
             None => match class {

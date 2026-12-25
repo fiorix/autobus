@@ -526,6 +526,44 @@ fn a_node_that_nobody_talks_to_any_more_stops_when_it_is_told_that_it_was_remove
     }
 }
 
+#[test]
+fn a_node_that_is_turned_away_as_blocked_takes_nobody_unless_it_has_contact() {
+    let mut cluster = Cluster::strict(4);
+    cluster.pass(1_000);
+    // Whoever says so is behind: nobody notices.
+    for _ in 0..30 {
+        cluster.pass(100);
+        cluster.core(4).turned_away();
+        cluster.settle();
+        assert!(cluster.core(4).is_ready());
+    }
+    for other in 1..=3 {
+        cluster.cut(4, other);
+    }
+    cluster.pass(100);
+    let told = cluster.clock.0.0.get();
+    cluster.core(4).turned_away();
+    // Every link that it dials is refused, and that does not give it more time.
+    for _ in 0..4 {
+        cluster.pass(100);
+        cluster.core(4).turned_away();
+        assert!(cluster.core(4).is_ready());
+    }
+    let ends = Some(MonoTime::from_millis(told + 500));
+    assert_eq!(cluster.core(4).ready_until(), ends);
+    assert!(cluster.core(4).next_deadline() <= ends);
+    cluster.pass(100);
+    assert!(!cluster.core(4).is_ready());
+
+    for other in 1..=3 {
+        cluster.heal(4, other);
+    }
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.core(4).is_ready());
+}
+
 // Reaches all but one node, and notes whom it was asked for.
 struct Dialer {
     dead: String,
