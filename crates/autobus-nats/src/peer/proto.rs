@@ -34,6 +34,8 @@ const LINK_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-peer-v1\0";
 const PROBE_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-probe-v1\0";
 /// Domain separation tag for pre-admission join transcripts.
 const JOIN_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-join-v1\0";
+/// Domain separation tag for signed `NodeRemoved` handshake refusals.
+const NODE_REMOVED_TRANSCRIPT_DOMAIN: &[u8] = b"autobus-peer-removed-v1\0";
 
 /// Maximum body bytes placed inside one `ChunkStart` or `ChunkData` frame.
 /// Leaves `ENVELOPE_RESERVE` bytes for the frame envelope so every WebSocket
@@ -332,8 +334,22 @@ pub enum HandshakeReject {
     },
     /// Node is absent from the registry even after catch-up.
     UnknownNode,
-    /// Node is blocked or removed, or the presented incarnation is banned.
-    NodeNotAllowed,
+    /// Node is blocked by an operator.
+    NodeBlocked,
+    /// Node was permanently removed from the cluster.
+    ///
+    /// Signed by the acceptor over [`build_node_removed_transcript`] so the
+    /// dialer verifies the refusal against the acceptor's pinned key before
+    /// acting on it.
+    NodeRemoved {
+        /// Registry slot at which the node changed to `Removed`
+        /// (`NodeView::changed`).
+        slot: Slot,
+        /// Acceptor's Ed25519 signature over [`build_node_removed_transcript`].
+        signature: [u8; 64],
+    },
+    /// Peer's or local node's boot incarnation is permanently banned.
+    BootBanned,
     /// Peer presented a boot slot older than the registry's current boot.
     StaleBoot {
         /// The node's current boot slot in the registry.
@@ -352,11 +368,13 @@ codec_enum!(HandshakeReject {
     1 => GenerationMismatch { local, remote },
     2 => IncompatibleVersion { local_min, local_max },
     3 => UnknownNode,
-    4 => NodeNotAllowed,
+    4 => NodeBlocked,
     5 => StaleBoot { current },
     6 => ClassNotAllowedBeforeBoot,
     7 => BadSignature,
     8 => Protocol(detail),
+    9 => NodeRemoved { slot, signature },
+    10 => BootBanned,
 });
 
 impl fmt::Display for HandshakeReject {
@@ -375,7 +393,12 @@ impl fmt::Display for HandshakeReject {
                 "incompatible wire protocol version (supported {local_min}..={local_max})"
             ),
             Self::UnknownNode => f.write_str("unknown node id"),
-            Self::NodeNotAllowed => f.write_str("node is blocked or removed"),
+            Self::NodeBlocked => f.write_str("an operator blocked this node"),
+            Self::NodeRemoved { slot, .. } => write!(
+                f,
+                "an operator removed this node from the cluster (slot {slot})"
+            ),
+            Self::BootBanned => f.write_str("this boot incarnation is banned"),
             Self::StaleBoot { current } => {
                 write!(f, "stale boot slot (current boot slot is {current})")
             }
@@ -484,6 +507,39 @@ pub fn build_link_transcript(input: &TranscriptInput<'_>) -> Vec<u8> {
     input.dialer_slot.encode(&mut out);
     input.acceptor_slot.encode(&mut out);
     (input.role as u8).encode(&mut out);
+    out
+}
+
+/// Parameters signed by the acceptor when refusing a removed peer with
+/// [`HandshakeReject::NodeRemoved`].
+pub struct NodeRemovedTranscriptInput<'a> {
+    /// Logical cluster ID.
+    pub cluster_id: ClusterId,
+    /// Shared active recovery generation.
+    pub recovery_generation: GenerationId,
+    /// Removed dialer's permanent node ID.
+    pub dialer_node: NodeId,
+    /// Signing acceptor's permanent node ID.
+    pub acceptor_node: NodeId,
+    /// Fresh 32-byte nonce sent by the dialer in `ClientHello`.
+    pub dialer_nonce: &'a [u8; 32],
+    /// Registry slot at which the dialer changed to `Removed`
+    /// (`NodeView::changed`).
+    pub removed_slot: Slot,
+}
+
+/// Builds the domain-separated canonical transcript signed by an acceptor's
+/// Ed25519 node key when refusing a removed dialer with
+/// [`HandshakeReject::NodeRemoved`].
+pub fn build_node_removed_transcript(input: &NodeRemovedTranscriptInput<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(NODE_REMOVED_TRANSCRIPT_DOMAIN);
+    input.cluster_id.encode(&mut out);
+    input.recovery_generation.encode(&mut out);
+    input.dialer_node.encode(&mut out);
+    input.acceptor_node.encode(&mut out);
+    input.dialer_nonce.encode(&mut out);
+    input.removed_slot.encode(&mut out);
     out
 }
 
@@ -1061,6 +1117,86 @@ mod tests {
                 "mutating {field} must change the link transcript"
             );
         }
+    }
+
+    #[test]
+    fn node_removed_transcript_and_split_reject_variants_round_trip() {
+        let nonce = [0xaa; 32];
+        let nonce_alt = [0xab; 32];
+        let base_input = || NodeRemovedTranscriptInput {
+            cluster_id: ClusterId([0x11; 16]),
+            recovery_generation: GenerationId([0x22; 16]),
+            dialer_node: NodeId(4),
+            acceptor_node: NodeId(1),
+            dialer_nonce: &nonce,
+            removed_slot: Slot(412),
+        };
+        let baseline = build_node_removed_transcript(&base_input());
+        assert!(baseline.starts_with(NODE_REMOVED_TRANSCRIPT_DOMAIN));
+        assert!(!baseline.starts_with(LINK_TRANSCRIPT_DOMAIN));
+        assert!(!baseline.starts_with(PROBE_TRANSCRIPT_DOMAIN));
+        assert!(!baseline.starts_with(JOIN_TRANSCRIPT_DOMAIN));
+
+        let variants: [(&str, Vec<u8>); 6] = [
+            ("cluster_id", {
+                let mut t = base_input();
+                t.cluster_id = ClusterId([0x99; 16]);
+                build_node_removed_transcript(&t)
+            }),
+            ("recovery_generation", {
+                let mut t = base_input();
+                t.recovery_generation = GenerationId([0x99; 16]);
+                build_node_removed_transcript(&t)
+            }),
+            ("dialer_node", {
+                let mut t = base_input();
+                t.dialer_node = NodeId(5);
+                build_node_removed_transcript(&t)
+            }),
+            ("acceptor_node", {
+                let mut t = base_input();
+                t.acceptor_node = NodeId(2);
+                build_node_removed_transcript(&t)
+            }),
+            ("dialer_nonce", {
+                let mut t = base_input();
+                t.dialer_nonce = &nonce_alt;
+                build_node_removed_transcript(&t)
+            }),
+            ("removed_slot", {
+                let mut t = base_input();
+                t.removed_slot = Slot(413);
+                build_node_removed_transcript(&t)
+            }),
+        ];
+        for (field, bytes) in variants {
+            assert_ne!(
+                bytes, baseline,
+                "mutating {field} must change the node-removed transcript"
+            );
+        }
+
+        let blocked = HandshakeReject::NodeBlocked;
+        let removed = HandshakeReject::NodeRemoved {
+            slot: Slot(412),
+            signature: [0x5a; 64],
+        };
+        let banned = HandshakeReject::BootBanned;
+        for reject in [&blocked, &removed, &banned] {
+            let encoded = ServerHandshakeMsg::Reject(reject.clone()).to_bytes();
+            assert_eq!(
+                ServerHandshakeMsg::from_slice(&encoded),
+                Ok(ServerHandshakeMsg::Reject(reject.clone()))
+            );
+        }
+        assert_eq!(blocked.to_string(), "an operator blocked this node");
+        assert!(
+            removed
+                .to_string()
+                .contains("an operator removed this node from the cluster")
+        );
+        assert!(removed.to_string().contains("412"));
+        assert_eq!(banned.to_string(), "this boot incarnation is banned");
     }
 
     #[test]

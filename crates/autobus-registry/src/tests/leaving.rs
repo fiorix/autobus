@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use autobus_core::id::{NodeId, Paths, ReplicaId, Slot};
-use autobus_core::registry::{Applied, Command, Concern, RegistryEvent, Rejected};
+use autobus_core::registry::{Applied, Command, Concern, RegistryClient, RegistryEvent, Rejected};
 use autobus_core::wire::RegistryMessage;
 
 use super::cluster::{Cluster, LONG, cluster};
@@ -14,7 +14,7 @@ use super::voters::{
 use super::*;
 use crate::machine::ApplyError;
 use crate::testing::network::Weather;
-use crate::voters::{Decided, LEAD_TIME};
+use crate::voters::{Decided, LEAD_TIME, most_hold_all};
 
 pub(super) fn demote(expect: u64, node: u64) -> Command {
     Command::Demote {
@@ -216,7 +216,7 @@ fn what_a_former_voter_reported_counts_no_more() {
 
 /// Lets `seconds` pass, in which whoever leads advances the time, as a node
 /// has it.
-fn go_on(network: &mut Cluster, seconds: u32) {
+pub(super) fn go_on(network: &mut Cluster, seconds: u32) {
     for _ in 0..seconds {
         for node in network.up() {
             if network.leads(node) {
@@ -410,6 +410,42 @@ fn young_voters_that_miss_a_slot(seed: u64) -> Cluster {
 }
 
 #[test]
+fn more_than_half_of_the_voters_have_to_hold_all_that_came_before_them() {
+    let mut four = rig(3, 5);
+    four.by(1, promote(0, &[4])).expect("recorded");
+    let first = four.decide(&[1, 2, 3, 4]).0;
+    let mut three = four.clone();
+    three.by(1, demote(first, 4)).expect("recorded");
+    let next = three.decide(&[1, 2, 3]).0;
+    let mut blocked = four.clone();
+    let expect = blocked.view().nodes[&NodeId(1)].changed;
+    let block = super::shut_out::block(1, expect, true);
+    blocked.by(2, block).expect("three are left");
+
+    // What each of the first nodes has applied, as far as anybody knows.
+    let all = Some(first - 1);
+    let less = Some(first - 2);
+    let cases: [(&Rig, &[Option<u64>], bool); 11] = [
+        (&four, &[all, all, all], true),
+        (&four, &[Some(first), Some(first + 9), all, None], true),
+        (&four, &[all, all, less], false),
+        (&four, &[all, all, less, less], false),
+        (&four, &[all, all], false),
+        (&four, &[], false),
+        // The fifth node has no vote.
+        (&four, &[all, all, None, None, all], false),
+        (&blocked, &[all, all, all], false),
+        (&blocked, &[None, all, all, all], true),
+        (&three, &[Some(next - 1), Some(next - 1)], true),
+        (&three, &[Some(next - 1), Some(next - 2), None, all], false),
+    ];
+    for (at, (rig, applied, expected)) in cases.into_iter().enumerate() {
+        let said = |id: NodeId| applied.get(id.0 as usize - 1).copied().flatten().map(Slot);
+        assert_eq!(most_hold_all(&rig.view(), said), expected, "case {at}");
+    }
+}
+
+#[test]
 fn nobody_says_that_voters_hold_all_while_one_slot_is_missing() {
     let mut network = young_voters_that_miss_a_slot(8);
     let nodes = (1..=4).map(NodeId);
@@ -478,6 +514,47 @@ fn it_is_asked_again_who_holds_all_when_voters_begin() {
     }
 }
 
+/// Whoever waits for a barrier goes by what was said last before it.
+#[test]
+fn no_barrier_comes_before_the_word_on_the_voters_that_it_proves() {
+    for (seed, behind) in [(34, 3), (35, 5)] {
+        let mut network = cluster(3, 2, 4, seed);
+        network.boot_all();
+        network.pass(5 * SECOND);
+        let behind = NodeId(behind);
+        network.lose_if(move |to, _, _, _| to == behind);
+        let expect = network.view(FIRST).cluster.elected;
+        network
+            .submit(FIRST, promote(expect.0, &[4]))
+            .expect("recorded");
+        decided_change(&mut network, FIRST);
+        settle(&mut network, FIRST);
+        assert_eq!(network.view(FIRST).cluster.voters.len(), 4);
+        assert_eq!(network.view(behind).cluster.voters.len(), 3);
+        assert!(network.holds_all(behind), "of the voters that it knows");
+
+        // It hears what was decided, and not what the others have.
+        network.lose_if(move |to, _, message, _| {
+            to == behind && !matches!(message, RegistryMessage::Consensus(_))
+        });
+        network.deaf.insert(behind);
+        let now = network.now();
+        let registry = network.registry(behind).expect("running");
+        let barrier = registry.read_barrier(now);
+        network.pass(3 * SECOND);
+        let registry = network.registry(behind).expect("running");
+        let events: Vec<_> = std::iter::from_fn(|| registry.poll()).collect();
+        let is_barrier = |event: &RegistryEvent| matches!(event, RegistryEvent::Barrier { request, .. } if *request == barrier);
+        let at = events.iter().position(is_barrier).expect("answered");
+        let word = events[..at].iter().rev().find_map(|event| match event {
+            RegistryEvent::VotersHoldAll(holds_all) => Some(*holds_all),
+            _ => None,
+        });
+        assert_eq!(network.view(behind).cluster.voters.len(), 4);
+        assert_eq!(word, Some(false), "{behind}: {events:?}");
+    }
+}
+
 #[test]
 fn a_voter_leaves_only_once_the_others_hold_what_it_has() {
     let mut network = young_voters_that_miss_a_slot(33);
@@ -503,6 +580,47 @@ fn a_voter_leaves_only_once_the_others_hold_what_it_has() {
     network.catch_up(second);
     let tick = network.tick(second);
     network.submit(second, tick).expect("they hold it all");
+}
+
+/// One of four voters is to leave. Two of the others can be heard, which is
+/// enough to go on without it, but not to know that what came before the four
+/// is safe with them.
+#[test]
+fn a_voter_stays_while_too_few_of_all_are_known_to_hold_everything() {
+    let mut network = cluster(3, 1, 4, 35);
+    network.boot_all();
+    network.pass(5 * SECOND);
+    let expect = network.view(FIRST).cluster.elected;
+    network
+        .submit(FIRST, promote(expect.0, &[4]))
+        .expect("recorded");
+    decided_change(&mut network, FIRST);
+    network.lose_if(|to, origin, message, _| {
+        let is_health = matches!(
+            message,
+            RegistryMessage::Heartbeat(_)
+                | RegistryMessage::HeartbeatSeen(_)
+                | RegistryMessage::Probe(_)
+                | RegistryMessage::ProbeSeen(_)
+        );
+        is_health && (to.0 > 2 || origin.peer.node.0 > 2)
+    });
+    settle(&mut network, FIRST);
+    assert_eq!(network.view(FIRST).cluster.voters, ids(&[1, 2, 3, 4]));
+    let asked = ask_to_leave(&mut network, FIRST, NodeId(4));
+    go_on(&mut network, 30);
+    let change = network.view(FIRST).cluster.change.clone();
+    let change = change.expect("recorded");
+    assert_eq!((change.requested, change.effective), (asked, None));
+    // Nobody is taken for down by that: two of four hear them.
+    let nodes = network.view(FIRST).nodes.clone();
+    assert!(nodes.values().all(|node| node.up));
+
+    network.lose_if(|_, _, _, _| false);
+    for node in (1..=4).map(NodeId) {
+        go_on_until(&mut network, node, &[1, 2, 3]);
+    }
+    network.level();
 }
 
 #[test]
@@ -653,4 +771,174 @@ fn a_change_and_its_cancellation_end_as_one_of_the_two() {
     let off = all.iter().filter(|is_off| **is_off).count();
     println!("{off} of {} were called off", all.len());
     assert!((5..=all.len() - 5).contains(&off), "{off} of {}", all.len());
+}
+
+/// Each step undoes something of an earlier one, so that a copy of that would
+/// have something to do again.
+#[test]
+fn a_late_copy_of_any_request_leaves_the_voters_as_they_are() {
+    type Ask = fn(u64) -> Command;
+    let mut rig = rig(3, 5);
+    let steps: [(Ask, bool, &[u32]); 7] = [
+        (|expect| promote(expect, &[4]), false, &[1, 2, 3, 4]),
+        (|expect| demote(expect, 4), false, &[1, 2, 3]),
+        // Called off in time, and too late.
+        (|expect| promote(expect, &[4]), true, &[1, 2, 3]),
+        (|expect| demote(expect, 3), true, &[1, 2]),
+        (|expect| promote(expect, &[3]), false, &[1, 2, 3]),
+        (|expect| promote(expect, &[5]), false, &[1, 2, 3, 5]),
+        (|expect| demote(expect, 5), false, &[1, 2, 3]),
+    ];
+    let mut late = Vec::new();
+    let try_all = |rig: &mut Rig, late: &[Command]| {
+        let before = rig.state_bytes();
+        for command in late {
+            let outcome = rig.run(command.clone());
+            let is_late = matches!(
+                outcome,
+                Err(Rejected::Changed { .. } | Rejected::ChangePending)
+            );
+            assert!(is_late, "{command:?}: {outcome:?}");
+            assert_eq!(rig.state_bytes(), before);
+        }
+    };
+    for (ask, is_off, voters) in steps {
+        let command = ask(rig.view().cluster.elected.0);
+        let requested = rig.registry.next_slot();
+        rig.run(command.clone()).expect("recorded");
+        try_all(&mut rig, &late);
+        late.push(command);
+        if is_off {
+            rig.run(cancel(requested)).expect("noted");
+            try_all(&mut rig, &late);
+        }
+        rig.decide(voters);
+        late.push(cancel(requested));
+        try_all(&mut rig, &late);
+        assert_eq!(rig.voters(), ids(voters));
+    }
+}
+
+/// How far the change is when the leader fails.
+#[derive(Clone, Copy, Debug)]
+enum Moment {
+    Recorded,
+    Proposed,
+    Decided,
+}
+
+/// The leader fails while a voter is about to leave, and that can be the
+/// leader itself. The others end the change by themselves.
+#[test]
+fn a_voter_leaves_although_the_leader_fails_on_the_way() {
+    let moments = [Moment::Recorded, Moment::Proposed, Moment::Decided];
+    let cases = moments.into_iter().flat_map(|at| [(at, 1), (at, 4)]);
+    for (seed, (moment, leaves)) in (60..).zip(cases) {
+        let mut network = cluster(4, 1, 4, seed);
+        network.boot_all();
+        go_on(&mut network, 5);
+        assert_eq!(leaders(&mut network), [FIRST]);
+        let (second, leaves) = (NodeId(2), NodeId(leaves));
+        hold_change(&mut network, &[1, 2, 3, 4], 1_000 * LONG);
+        let requested = ask_to_leave(&mut network, second, leaves);
+        match moment {
+            Moment::Recorded => {}
+            Moment::Proposed => {
+                network.catch_up(FIRST);
+                // What it sends does not get there.
+                for other in (2..=5).map(NodeId) {
+                    network.cut(FIRST, other);
+                }
+                hold_change(&mut network, &[1], Duration::ZERO);
+                assert!(network.wait(LONG, |network| network.drives(FIRST)));
+            }
+            Moment::Decided => {
+                hold_change(&mut network, &[1], Duration::ZERO);
+                decided_change(&mut network, second);
+            }
+        }
+        network.crash(FIRST);
+        network.heal();
+        let change = network.view(second).cluster.change.clone();
+        let change = change.expect("still on its way");
+        assert_eq!(change.requested, requested);
+        let is_decided = matches!(moment, Moment::Decided);
+        assert_eq!(change.effective.is_some(), is_decided, "{moment:?}");
+
+        hold_change(&mut network, &[2, 3, 4], Duration::ZERO);
+        let rest: Vec<u32> = (1..=4).filter(|id| u64::from(*id) != leaves.0).collect();
+        for node in [2, 3, 4, 5].map(NodeId) {
+            go_on_until(&mut network, node, &rest);
+        }
+        go_on(&mut network, 5);
+        assert_eq!(leaders(&mut network), [second]);
+
+        network.restart(FIRST).expect("opens");
+        network.catch_up(FIRST);
+        network.boot(FIRST, 90);
+        go_on(&mut network, 10);
+        network.level();
+        assert_eq!(network.view(FIRST).cluster.voters, ids(&rest));
+        let leads = if leaves == FIRST { second } else { FIRST };
+        assert_eq!(leaders(&mut network), [leads], "{moment:?}, {leaves}");
+    }
+}
+
+/// Three of four are enough to decide that, and two of the three that are
+/// left are enough to go on, without the one that has left.
+#[test]
+fn one_of_four_voters_leaves_while_another_is_down() {
+    let mut network = cluster(4, 0, 4, 70);
+    network.boot_all();
+    go_on(&mut network, 5);
+    let (second, third, fourth) = (NodeId(2), NodeId(3), NodeId(4));
+    network.crash(third);
+    go_on(&mut network, 10);
+    assert!(!network.view(second).nodes[&third].up);
+    ask_to_leave(&mut network, second, fourth);
+    for node in [FIRST, second, fourth] {
+        go_on_until(&mut network, node, &[1, 2, 3]);
+    }
+    network.crash(fourth);
+    go_on(&mut network, 10);
+    let tick = network.tick(FIRST);
+    network.submit(FIRST, tick).expect("they are two of three");
+    // Of two voters neither may fail, and one is down already.
+    let elected = network.view(second).cluster.elected;
+    let outcome = network.submit(second, demote(elected.0, 1));
+    assert!(
+        matches!(outcome, Err(Rejected::Unsafe { .. })),
+        "{outcome:?}"
+    );
+    for node in [third, fourth] {
+        network.restart(node).expect("opens");
+        network.catch_up(node);
+    }
+    network.level();
+    assert_eq!(network.view(third).cluster.voters, ids(&[1, 2, 3]));
+}
+
+/// Only who hears of a new voter can tell that it is ready, and that need
+/// not be the leader.
+#[test]
+fn a_change_does_not_wait_for_a_leader_that_cannot_reach_the_new_voter() {
+    let mut network = cluster(3, 1, 4, 71);
+    network.boot_all();
+    go_on(&mut network, 5);
+    let (second, fourth) = (NodeId(2), NodeId(4));
+    network.cut(FIRST, fourth);
+    network.cut(fourth, FIRST);
+    go_on(&mut network, 10);
+    assert!(network.view(second).nodes[&fourth].up);
+    let expect = network.view(second).cluster.elected;
+    let outcome = network.submit(second, promote(expect.0, &[4]));
+    assert!(
+        matches!(outcome, Ok(Applied::Promote { .. })),
+        "{outcome:?}"
+    );
+    go_on_until(&mut network, second, &[1, 2, 3, 4]);
+    assert_eq!(leaders(&mut network), [FIRST]);
+    network.heal();
+    network.level();
+    assert_eq!(network.view(fourth).cluster.voters.len(), 4);
 }

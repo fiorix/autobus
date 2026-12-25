@@ -1,14 +1,19 @@
 //! Deterministic apply: what an operator asks of nodes and settings.
 //!
-//! These commands change what is wanted and nothing else. The next tick
-//! makes the assignments follow. Each names the last change that the
-//! operator saw, so a copy that arrives after a later command does nothing.
+//! These commands change what is wanted, and the next tick makes the
+//! assignments follow. Only a node that is shut out loses its seats at once.
+//! Each command names the last change that the operator saw, so a copy that
+//! arrives after a later one does nothing.
 
-use autobus_core::id::{ClientKey, NodeId, Roles, Slot};
-use autobus_core::registry::{Applied, Concern, NodeState, Outcome, Rejected, SettingsChange};
+use std::collections::BTreeSet;
 
-use crate::apply::{Changes, settings_are_valid};
-use crate::state::{Node, State};
+use autobus_core::id::{ClientKey, NodeId, ReplicaId, Roles, ShardId, Slot};
+use autobus_core::registry::{
+    Applied, Concern, NodeChange, NodeState, Outcome, Rejected, SettingsChange,
+};
+
+use crate::apply::{Changes, is_url, is_zone, settings_are_valid};
+use crate::state::{MAX_WEIGHT, Node, Rebalance, Shard, State};
 
 /// Who asks for a change, and on what grounds.
 #[derive(Clone, Copy)]
@@ -19,9 +24,13 @@ pub(crate) struct Order<'a> {
     pub force: bool,
 }
 
-impl Order<'_> {
+impl<'a> Order<'a> {
+    pub fn new(by: &'a ClientKey, expect: Slot, force: bool) -> Self {
+        Self { by, expect, force }
+    }
+
     /// Requires that nothing changed since the operator looked.
-    fn require_seen(&self, changed: Slot) -> Result<(), Rejected> {
+    pub fn require_seen(&self, changed: Slot) -> Result<(), Rejected> {
         if self.expect == changed {
             Ok(())
         } else {
@@ -53,10 +62,8 @@ impl State {
         let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
         if node.state != NodeState::Draining {
             order.require_seen(node.changed)?;
-            if node.state != NodeState::Active {
-                return Err(Rejected::Invalid);
-            }
-            order.weigh(self.concerns_without(id, node))?;
+            node.require_state(&[NodeState::Active])?;
+            order.weigh(self.concerns_without(id, node.roles))?;
         }
         let changed = self.set_state(slot, id, NodeState::Draining, changes)?;
         Ok(Applied::Drain { changed })
@@ -73,12 +80,211 @@ impl State {
         let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
         if node.state != NodeState::Active {
             order.require_seen(node.changed)?;
-            if node.state != NodeState::Draining {
-                return Err(Rejected::Invalid);
-            }
+            node.require_state(&[NodeState::Draining])?;
         }
         let changed = self.set_state(slot, id, NodeState::Active, changes)?;
         Ok(Applied::Undrain { changed })
+    }
+
+    pub(crate) fn block(
+        &mut self,
+        slot: Slot,
+        order: Order<'_>,
+        id: NodeId,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(order.by)?;
+        let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
+        if node.state == NodeState::Blocked {
+            let changed = node.changed;
+            return Ok(Applied::Block { changed });
+        }
+        order.require_seen(node.changed)?;
+        node.require_state(&[NodeState::Active, NodeState::Draining])?;
+        // Who votes next was weighed with this node in its place.
+        if self.cluster.change.is_some() {
+            return Err(Rejected::ChangePending);
+        }
+        let mut concerns = self.concerns_without(id, node.roles);
+        let holdings = self.holdings(id);
+        if holdings.unfinished > 0 {
+            let shards = holdings.unfinished;
+            concerns.push(Concern::Unfinished { shards });
+        }
+        if holdings.last > 0 {
+            let shards = holdings.last;
+            concerns.push(Concern::HidesLastCopy { shards });
+        }
+        let voters = &self.cluster.voters;
+        if voters.contains(&node.replica) {
+            concerns.extend(self.no_majority(voters, id));
+        }
+        order.weigh(concerns)?;
+
+        let changed = self.set_state(slot, id, NodeState::Blocked, changes)?;
+        self.drop_reports_of_others(changes);
+        // Without its reports another node can be up again.
+        let all: Vec<_> = self.nodes.keys().copied().collect();
+        self.count_reports(slot, &all, changes);
+        Ok(Applied::Block { changed })
+    }
+
+    /// Lets a node in again, with the process that it had. All epochs that
+    /// this one had a seat in were superseded, as if it had been cut off.
+    pub(crate) fn unblock(
+        &mut self,
+        slot: Slot,
+        order: Order<'_>,
+        id: NodeId,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(order.by)?;
+        let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
+        if node.state != NodeState::Active {
+            order.require_seen(node.changed)?;
+            node.require_state(&[NodeState::Blocked])?;
+        }
+        let changed = self.set_state(slot, id, NodeState::Active, changes)?;
+        self.count_reports(slot, &[id], changes);
+        Ok(Applied::Unblock { changed })
+    }
+
+    /// Takes a node out for good. Its entry stays: epochs name it until they
+    /// are trimmed, and nobody else may come with its key.
+    pub(crate) fn remove(
+        &mut self,
+        slot: Slot,
+        order: Order<'_>,
+        id: NodeId,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(order.by)?;
+        let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
+        if node.state == NodeState::Removed {
+            let changed = node.changed;
+            return Ok(Applied::Remove { changed });
+        }
+        order.require_seen(node.changed)?;
+        node.require_state(&[NodeState::Draining, NodeState::Blocked])?;
+        let change = self.cluster.change.iter();
+        let mut voters = change
+            .flat_map(|change| &change.voters)
+            .chain(&self.cluster.voters);
+        if voters.any(|voter| *voter == node.replica) {
+            return Err(Rejected::StillVotes);
+        }
+        let is_assigned = |shard: &&Shard| {
+            let mut epochs = shard.epochs.iter();
+            epochs.any(|epoch| epoch.recovered.is_none() && epoch.names(id))
+        };
+        let assigned = self.shards.iter().filter(is_assigned).count();
+        if assigned > 0 {
+            let shards = count(assigned);
+            return Err(Rejected::StillAssigned { shards });
+        }
+        let holdings = self.holdings(id);
+        let mut concerns = Vec::new();
+        if holdings.last > 0 {
+            let shards = holdings.last;
+            concerns.push(Concern::TakesLastCopy { shards });
+        }
+        if holdings.shards > 0 {
+            concerns.push(Concern::HasCopies {
+                shards: holdings.shards,
+                for_ms: holdings.for_ms,
+            });
+        }
+        order.weigh(concerns)?;
+
+        let changed = self.set_state(slot, id, NodeState::Removed, changes)?;
+        for (other, node) in &mut self.nodes {
+            node.reports.remove(&id);
+            if *other == id {
+                node.forget();
+            }
+        }
+        self.count_reports(slot, &[id], changes);
+        Ok(Applied::Remove { changed })
+    }
+
+    /// Changes what the operator says of a node. The next tick moves the
+    /// seats that it does not keep, and everything else counts from the next
+    /// epoch on.
+    pub(crate) fn update_node(
+        &mut self,
+        slot: Slot,
+        order: Order<'_>,
+        id: NodeId,
+        change: &NodeChange,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(order.by)?;
+        let node = self.nodes.get(&id).ok_or(Rejected::UnknownNode)?;
+        if node.state == NodeState::Removed {
+            return Err(Rejected::NodeIs { state: node.state });
+        }
+        if !is_valid(change) {
+            return Err(Rejected::Invalid);
+        }
+        let mut changed = node.clone();
+        changed.adopt(change);
+        if changed != *node {
+            order.require_seen(node.changed)?;
+            let loses = |role: &Roles| node.keeps_seat(*role) && !changed.keeps_seat(*role);
+            let lost = [Roles::STORAGE, Roles::SEQUENCER].into_iter().filter(loses);
+            let mut concerns = self.concerns_without(id, lost.fold(Roles::NONE, Roles::union));
+            concerns.extend(self.fewer_zones(id, node, &changed));
+            order.weigh(concerns)?;
+            changed.changed = slot;
+            self.nodes.insert(id, changed);
+            changes.nodes.insert(id);
+        }
+        let changed = self.nodes[&id].changed;
+        Ok(Applied::UpdateNode { changed })
+    }
+
+    /// The concern that copies lie in fewer zones if the node `id` is `then`
+    /// in place of `now`, if that is so. Whether that node is up plays no
+    /// part, as with the other concerns about it.
+    fn fewer_zones(&self, id: NodeId, now: &Node, then: &Node) -> Option<Concern> {
+        let others = self.nodes.iter().filter(|(other, _)| **other != id);
+        let stores = others.filter(|(_, node)| node.is_eligible(Roles::STORAGE));
+        let others: BTreeSet<_> = stores.map(|(_, node)| node.zone.as_ref()).collect();
+        let zones = |node: &Node| {
+            let own = node.keeps_seat(Roles::STORAGE);
+            others.len() + usize::from(own && !others.contains(&node.zone.as_ref()))
+        };
+        let (now, left) = (zones(now), zones(then));
+        let need = now.min(self.cluster.settings.replication.into());
+        (left < need).then(|| Concern::FewerZones {
+            left: count(left),
+            need: count(need),
+        })
+    }
+
+    /// Begins to look at every shard, from the first one on. The ticks do
+    /// that, see [`start_moves`](Self::start_moves).
+    pub(crate) fn begin_rebalance(
+        &mut self,
+        slot: Slot,
+        order: Order<'_>,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(order.by)?;
+        let last = self.cluster.rebalance;
+        let is_same = |last: &Rebalance| last.by == *order.by && last.expected == order.expect;
+        if let Some(Rebalance { started, .. }) = last.filter(is_same) {
+            return Ok(Applied::Rebalance { started });
+        }
+        order.require_seen(last.map_or(Slot(0), |last| last.started))?;
+        self.cluster.rebalance = Some(Rebalance {
+            by: *order.by,
+            expected: order.expect,
+            started: slot,
+            next: Some(ShardId(0)),
+        });
+        changes.cluster = true;
+        Ok(Applied::Rebalance { started: slot })
     }
 
     /// Gives a node another administrative state, unless it has that one.
@@ -99,22 +305,33 @@ impl State {
         Ok(node.changed)
     }
 
-    /// What speaks against taking `node`, whose id is `id`, out of
-    /// placement.
-    fn concerns_without(&self, id: NodeId, node: &Node) -> Vec<Concern> {
+    /// What speaks against giving no more seats for `roles` to the node `id`.
+    fn concerns_without(&self, id: NodeId, roles: Roles) -> Vec<Concern> {
         let left = |role| {
             let others = self.nodes.iter().filter(|(other, _)| **other != id);
             others.filter(|(_, node)| node.is_eligible(role)).count()
         };
         let mut concerns = Vec::new();
-        if node.roles.contains(Roles::STORAGE) {
+        if roles.contains(Roles::STORAGE) {
             let need = self.cluster.settings.replication;
             concerns.extend(too_few(left(Roles::STORAGE), need));
         }
-        if node.roles.contains(Roles::SEQUENCER) && left(Roles::SEQUENCER) == 0 {
+        if roles.contains(Roles::SEQUENCER) && left(Roles::SEQUENCER) == 0 {
             concerns.push(Concern::NoSequencer);
         }
         concerns
+    }
+
+    /// The concern that fewer than a majority of `voters` are up if `without`
+    /// does not count, if that is so.
+    pub(crate) fn no_majority(&self, voters: &[ReplicaId], without: NodeId) -> Option<Concern> {
+        let others = self.nodes.iter().filter(|(id, _)| **id != without);
+        let up = others.filter(|(_, node)| node.up && voters.contains(&node.replica));
+        let (left, need) = (up.count(), voters.len() / 2 + 1);
+        (left < need).then(|| Concern::NoMajority {
+            left: count(left),
+            need: count(need),
+        })
     }
 
     pub(crate) fn set_config(
@@ -158,11 +375,65 @@ impl State {
     }
 }
 
+/// Whether `change` names anything, and only what a node can have.
+fn is_valid(change: &NodeChange) -> bool {
+    let NodeChange {
+        url,
+        zone,
+        weight,
+        roles,
+    } = change;
+    *change != NodeChange::default()
+        && url.as_ref().is_none_or(|url| is_url(url))
+        && zone.as_ref().is_none_or(|zone| is_zone(zone.as_ref()))
+        && weight.is_none_or(|weight| weight <= MAX_WEIGHT)
+        && *roles != Some(Roles::NONE)
+}
+
+impl Node {
+    fn adopt(&mut self, change: &NodeChange) {
+        self.url = change.url.as_ref().unwrap_or(&self.url).clone();
+        self.zone = change.zone.as_ref().unwrap_or(&self.zone).clone();
+        self.weight = change.weight.unwrap_or(self.weight);
+        self.roles = change.roles.unwrap_or(self.roles);
+    }
+
+    /// Whether what an operator says of it is within the limits.
+    pub(crate) fn is_described(&self) -> bool {
+        is_url(&self.url) && is_zone(self.zone.as_ref()) && self.weight <= MAX_WEIGHT
+    }
+
+    /// Requires the node to be in one of `states`.
+    fn require_state(&self, states: &[NodeState]) -> Result<(), Rejected> {
+        if states.contains(&self.state) {
+            Ok(())
+        } else {
+            Err(Rejected::NodeIs { state: self.state })
+        }
+    }
+
+    /// Drops what only matters for a node that can boot or be given a seat.
+    pub(crate) fn forget(&mut self) {
+        self.used_nonces = BTreeSet::new();
+        self.reports.clear();
+        self.full = false;
+    }
+
+    /// Whether nothing is left that [`forget`](Self::forget) drops.
+    pub(crate) fn is_forgotten(&self) -> bool {
+        self.reports.is_empty() && self.used_nonces.is_empty() && !self.full
+    }
+}
+
+fn count(of: usize) -> u32 {
+    u32::try_from(of).unwrap_or(u32::MAX)
+}
+
 /// The concern that `left` nodes cannot hold an epoch of `need` members, if
 /// that is so.
 fn too_few(left: usize, need: u8) -> Option<Concern> {
     (left < usize::from(need)).then(|| Concern::TooFewStores {
-        left: u32::try_from(left).unwrap_or(u32::MAX),
+        left: count(left),
         need: need.into(),
     })
 }

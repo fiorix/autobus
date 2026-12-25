@@ -4,8 +4,10 @@
 //! struct lists its fields for the codec is the snapshot schema.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
@@ -35,17 +37,22 @@ pub(crate) struct State {
     /// whatever becomes of the node.
     pub next_node: NodeId,
     pub next_replica: ReplicaId,
-    pub keys: BTreeMap<ClientKey, Permissions>,
+    /// Every one that was ever set, revoked or not, so that a late copy of a
+    /// command brings none back.
+    pub keys: BTreeMap<ClientKey, Key>,
     /// None of them has expired. One that is used up stays until it does,
     /// so that creating it again changes nothing.
     pub tokens: BTreeMap<TokenId, Token>,
     /// Registry time of the first boot applied while no shard had an
     /// assignment. Set until a shard is placed.
     pub cold_since_ms: Option<u64>,
+    /// Registry time of the last move that brought a shard closer to an even
+    /// spread without anybody asking.
+    pub trickled_ms: u64,
     /// Results of the latest accepted admin requests, oldest first, so that
     /// a relay retry returns the first result instead of acting twice.
     pub admin_results: Vec<AdminResult>,
-    pub shards: Vec<Shard>,
+    pub shards: Shards,
 }
 
 codec_struct!(State {
@@ -57,8 +64,26 @@ codec_struct!(State {
     keys,
     tokens,
     cold_since_ms,
+    trickled_ms,
     admin_results,
     shards
+});
+
+/// A client key and what it may do. One without permissions is revoked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Key {
+    pub permissions: Permissions,
+    pub name: Option<String>,
+    /// Who set it last. Nobody set the first one.
+    pub by: Option<ClientKey>,
+    pub changed: Slot,
+}
+
+codec_struct!(Key {
+    permissions,
+    name,
+    by,
+    changed
 });
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,6 +146,8 @@ pub(crate) struct Cluster {
     /// then from another slot.
     pub elected: Slot,
     pub change: Option<Change>,
+    /// The last one that an operator asked for.
+    pub rebalance: Option<Rebalance>,
 }
 
 codec_struct!(Cluster {
@@ -134,7 +161,28 @@ codec_struct!(Cluster {
     configured,
     voters,
     elected,
-    change
+    change,
+    rebalance
+});
+
+/// One pass through all shards that moves each to where a placement from
+/// nothing would put it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Rebalance {
+    pub by: ClientKey,
+    /// When the one before it began, as the request named it. With `by` that
+    /// tells a repeated request.
+    pub expected: Slot,
+    pub started: Slot,
+    /// The next shard to look at, or `None` once it went through all.
+    pub next: Option<ShardId>,
+}
+
+codec_struct!(Rebalance {
+    by,
+    expected,
+    started,
+    next
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -253,7 +301,12 @@ impl Node {
     /// Whether the node takes part in the cluster. A draining node still
     /// serves and answers for what it holds.
     pub fn is_member(&self) -> bool {
-        matches!(self.state, NodeState::Active | NodeState::Draining)
+        self.state.is_member()
+    }
+
+    /// Whether the node keeps the seats it has for `role`.
+    pub fn keeps_seat(&self, role: Roles) -> bool {
+        keeps_seat(self.state, self.roles, self.weight, role)
     }
 
     /// Whether the node may be given a seat for `role` in a new epoch, as
@@ -262,10 +315,7 @@ impl Node {
     ///
     /// [`NodeView::takes_seat`]: autobus_core::registry::NodeView::takes_seat
     pub fn is_eligible(&self, role: Roles) -> bool {
-        keeps_seat(self.state, self.roles, self.weight, role)
-            && self.up
-            && self.boot.is_some()
-            && !self.full
+        self.keeps_seat(role) && self.up && self.boot.is_some() && !self.full
     }
 }
 
@@ -333,6 +383,52 @@ codec_struct!(Shard {
     exclusions,
     reseats
 });
+
+/// All shards, in the order of their IDs. They are most of the state, so a
+/// copy of it shares them until either side changes one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Shards(Arc<Vec<Shard>>);
+
+impl Deref for Shards {
+    type Target = [Shard];
+
+    fn deref(&self) -> &[Shard] {
+        &self.0
+    }
+}
+
+impl DerefMut for Shards {
+    fn deref_mut(&mut self) -> &mut [Shard] {
+        Arc::make_mut(&mut self.0).as_mut_slice()
+    }
+}
+
+impl FromIterator<Shard> for Shards {
+    fn from_iter<I: IntoIterator<Item = Shard>>(shards: I) -> Self {
+        Self(Arc::new(shards.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a Shards {
+    type Item = &'a Shard;
+    type IntoIter = std::slice::Iter<'a, Shard>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl Encode for Shards {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+}
+
+impl Decode for Shards {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(Arc::new(Vec::decode(reader)?)))
+    }
+}
 
 /// Where an unresolved chain of epochs started. Writes of every epoch after
 /// `first` count against one budget until no epoch is left unresolved.
@@ -665,6 +761,13 @@ impl State {
         node.is_some_and(|node| node.banned.contains(&incarnation))
     }
 
+    /// Whether nothing that `incarnation` says counts any more, because it
+    /// is banned or its node is blocked or removed.
+    pub fn is_shut_out(&self, incarnation: Incarnation) -> bool {
+        let node = self.nodes.get(&incarnation.node);
+        node.is_some_and(|node| !node.is_member()) || self.is_banned(incarnation)
+    }
+
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
     }
@@ -704,10 +807,18 @@ impl State {
             let distinct: BTreeSet<_> = voters.iter().copied().collect();
             !voters.is_empty() && distinct.len() == voters.len() && distinct.is_subset(&known)
         };
-        ensure(are_nodes(&self.cluster.voters), "voters")?;
+        // A command that shuts a voter out leaves a majority of the others.
+        let can_decide = |voters: &[ReplicaId]| {
+            let voters = self.nodes.values().filter(|n| voters.contains(&n.replica));
+            let mut states = voters.clone().map(|node| node.state);
+            let members = voters.clone().filter(|node| node.is_member()).count();
+            states.all(|state| state != NodeState::Removed) && 2 * members > voters.count()
+        };
+        let are_voters = |voters: &[ReplicaId]| are_nodes(voters) && can_decide(voters);
+        ensure(are_voters(&self.cluster.voters), "voters")?;
         ensure(
             self.cluster.change.as_ref().is_none_or(|change| {
-                are_nodes(&change.voters)
+                are_voters(&change.voters)
                     && change.requested >= self.cluster.elected
                     && change.is_valid(&self.cluster.voters, applied)
             }),
@@ -715,9 +826,19 @@ impl State {
         )?;
         ensure(
             cluster.configured.max(cluster.elected) <= applied
-                && self.nodes.values().all(|n| n.changed <= applied),
+                && self.nodes.values().all(|n| n.changed <= applied)
+                && self.keys.values().all(|key| key.changed <= applied),
             "a change from a later slot",
         )?;
+        ensure(
+            cluster.rebalance.is_none_or(|last| {
+                last.expected < last.started
+                    && last.started <= applied
+                    && last.next.is_none_or(|next| next.0 < cluster.shard_count)
+            }) && self.trickled_ms <= self.clock.time_ms,
+            "a rebalance that nobody can have begun",
+        )?;
+        self.check_keys()?;
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
             "boot from a later slot",
@@ -749,9 +870,13 @@ impl State {
         ensure(
             self.nodes.iter().all(|(id, node)| {
                 node.reports.iter().all(|(reporter, report)| {
-                    let boot = self.nodes.get(reporter).and_then(Node::boot_slot);
-                    let counts = self.is_voter(*reporter) || !report.stands();
-                    reporter != id && boot >= Some(report.boot) && counts
+                    let reporter = (reporter != id).then(|| self.nodes.get_key_value(reporter));
+                    reporter.flatten().is_some_and(|(id, node)| {
+                        let counts = self.is_voter(*id) && node.is_member();
+                        node.state != NodeState::Removed
+                            && node.boot_slot() >= Some(report.boot)
+                            && (counts || !report.stands())
+                    })
                 })
             }),
             "a report that nobody can have made",
@@ -760,11 +885,23 @@ impl State {
             self.nodes.values().all(|node| node.up == self.is_up(node)),
             "a node is up or down for no reason",
         )?;
+        let mut removed = self
+            .nodes
+            .values()
+            .filter(|n| n.state == NodeState::Removed);
+        ensure(
+            removed.all(Node::is_forgotten),
+            "a removed node that can come back",
+        )?;
         let keys = self.nodes.values().map(|node| node.key);
         ensure(
             keys.collect::<BTreeSet<_>>().len() == self.nodes.len()
                 && known.len() == self.nodes.len(),
             "two nodes with one identity",
+        )?;
+        ensure(
+            self.nodes.values().all(Node::is_described),
+            "a node beyond the limits",
         )?;
         ensure(
             self.nodes.keys().all(|id| *id < self.next_node)
@@ -852,6 +989,19 @@ impl State {
                     epoch.phase != Phase::Open
                         || !epoch.incarnations().any(|named| self.is_banned(named)),
                     "an open epoch of a banned boot",
+                )?;
+                let mut states = epoch
+                    .incarnations()
+                    .filter_map(|named| Some(self.nodes.get(&named.node)?.state));
+                ensure(
+                    states.all(|state| match epoch.phase {
+                        Phase::Open => {
+                            matches!(state, NodeState::Active | NodeState::Draining)
+                        }
+                        Phase::Recovered => true,
+                        _ => state != NodeState::Removed,
+                    }),
+                    "an epoch that waits for a node that is shut out",
                 )?;
                 ensure(
                     epoch.abandoned.as_ref().is_none_or(|abandoned| {

@@ -1,14 +1,16 @@
 //! Join tokens, the identities they grant and the registry of a new node.
 
-use autobus_core::id::{Permissions, TokenId};
+use autobus_core::id::TokenId;
 use autobus_core::registry::{NodeState, RegistryEvent, TokenView};
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
 
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
+use super::inspect::open_as_seen;
 use super::*;
 use crate::engine::{Engine, Seat};
+use crate::state::Key;
 use crate::testing::disk::{Memory, aftermaths};
 use crate::{Admitted, OpenError, PullError, Snapshot, Weather, token_hash};
 
@@ -103,6 +105,7 @@ fn a_token_is_created_once_by_an_admin() {
 
     assert_eq!(rig.run(good.clone()), Ok(Applied::TokenCreate));
     let view = TokenView {
+        by: ADMIN,
         secret_sha256: token_hash(rig.view().cluster.cluster_id, TOKEN, &SECRET),
         expires_ms: 5_000,
         uses_left: 2,
@@ -130,7 +133,7 @@ fn a_token_is_created_once_by_an_admin() {
         assert_eq!(rig.run(other), Err(Rejected::Invalid));
     }
     let admins = |state: &mut crate::state::State| {
-        state.keys.insert(stranger, Permissions::ALL);
+        state.keys.insert(stranger, Key::first(Slot(0)));
     };
     let mut registry = rig.registry.clone();
     registry.edit(admins);
@@ -520,7 +523,7 @@ fn interrupted(
         drop(joined);
         for (what, disk) in aftermaths(&memory.disk()) {
             let memory = Memory::new(disk);
-            match Engine::open(memory.clone(), second_seat()) {
+            match open_as_seen(&memory, second_seat()) {
                 Ok(engine) => assert_eq!(whole(&engine), *expected),
                 Err(OpenError::Missing) => nothing.push(memory),
                 Err(error) => panic!("operation {fail_at}, {what}: {error}"),
@@ -542,7 +545,7 @@ fn a_join_leaves_a_whole_registry_or_none() {
         drop(join_second(&memory, snapshot).expect("joins"));
         let again = join_second(&memory, snapshot);
         assert!(matches!(again, Err(OpenError::Exists)));
-        let state = whole(&Engine::open(memory, second_seat()).expect("opens"));
+        let state = whole(&open_as_seen(&memory, second_seat()).expect("opens"));
         assert_eq!(
             state,
             (
@@ -561,7 +564,7 @@ fn a_join_leaves_a_whole_registry_or_none() {
         for memory in interrupted(&memory, newer, &second) {
             left_again += 1;
             drop(join_second(&memory, newer).expect("joins at last"));
-            let engine = Engine::open(memory, second_seat()).expect("opens");
+            let engine = open_as_seen(&memory, second_seat()).expect("opens");
             assert_eq!(whole(&engine), second);
         }
     }
@@ -723,7 +726,7 @@ fn only_a_node_that_never_ran_can_join() {
     };
     unfit(first, founded.export(), "the node votes");
 
-    let mut engine = Engine::open(memory, seat(3)).expect("opens");
+    let mut engine = open_as_seen(&memory, seat(3)).expect("opens");
     let mut rig = Rig::cold(bootstrap(1, 2), vec![plain_node()]);
     let proposal = Proposal {
         version: 1,

@@ -171,6 +171,8 @@ struct MemberState {
     // offset sent to it when it said so. Nothing past a blocked store is
     // issued until the member reports holding it.
     blocked: Option<Offset>,
+    // The store it is blocked on found its disk full.
+    is_full: bool,
     // The member said it will not store for this epoch.
     refused: bool,
 }
@@ -223,7 +225,10 @@ pub struct Sequencer {
     required_slot: Slot,
     // When to send the commit on its own.
     commit_due: Option<MonoTime>,
-    reseat_at: Option<MonoTime>,
+    // When a new epoch was last asked for, while this one is current.
+    reseat_asked: Option<MonoTime>,
+    // Whether the store of this node is full. The registry can know less.
+    is_full: bool,
     // When the registry is told what this sequencer heard of its closed
     // epoch.
     tell_at: Option<MonoTime>,
@@ -276,7 +281,8 @@ impl Sequencer {
             id_hold: None,
             required_slot: epoch.created,
             commit_due: None,
-            reseat_at: None,
+            reseat_asked: None,
+            is_full: false,
             tell_at: None,
         };
         let mut out = Vec::new();
@@ -516,10 +522,8 @@ impl Sequencer {
         if shard.store_gate.is_none() {
             return Err(Err(PublishError::RecoveryInProgress));
         }
-        if let Some(msg_id) = &publish.msg_id {
-            if !self.ids_ready(now) {
-                return Err(Err(PublishError::IdNotReady));
-            }
+        let ids_ready = self.ids_ready(now);
+        if let Some(msg_id) = publish.msg_id.as_ref().filter(|_| ids_ready) {
             let id_key = (publish.queue.clone(), msg_id.clone());
             match self.ids.get(&id_key) {
                 Some(entry) if matches!(entry.state, IdState::Pending) => {
@@ -549,6 +553,14 @@ impl Sequencer {
                 }
                 _ => {}
             }
+        }
+        // What is new needs room at every member. A repeated publish does not:
+        // it has its answer by now.
+        self.find_room(now, out).map_err(Err)?;
+        if publish.msg_id.is_some() {
+            if !ids_ready {
+                return Err(Err(PublishError::IdNotReady));
+            }
             self.expire_ids(now);
             if self.ids.len() >= self.limits.max_ids {
                 return Err(Err(PublishError::CapacityExhausted));
@@ -556,11 +568,11 @@ impl Sequencer {
         }
         // A member that could not reserve space pauses the whole shard: no
         // position is issued past a blocked store.
-        if self
-            .progress
-            .iter()
-            .any(|progress| progress.blocked.is_some())
-        {
+        let mut blocked = self.progress.iter().filter(|p| p.blocked.is_some());
+        if blocked.clone().any(|progress| progress.is_full) {
+            return Err(Err(PublishError::CapacityExhausted));
+        }
+        if blocked.next().is_some() {
             return Err(Err(PublishError::WriteCapReached));
         }
         let Some(offset) = self.next_offset() else {
@@ -686,6 +698,7 @@ impl Sequencer {
                 // blocked one: only holding it lifts the pause.
                 if progress.blocked.is_some_and(|through| tail >= through) {
                     progress.blocked = None;
+                    progress.is_full = false;
                 }
                 if progress.resend_from.is_some_and(|from| tail > from) {
                     progress.resend_from = Some(tail);
@@ -721,6 +734,7 @@ impl Sequencer {
                     // no budget and asks for no reseat.
                     Lag::RecoveryStalled => {
                         progress.blocked = Some(progress.sent);
+                        progress.is_full = false;
                         progress.lag_since = None;
                         STALLED_RETRY
                     }
@@ -763,6 +777,24 @@ impl Sequencer {
             // now. Only what every member holds is ever trimmed, so the
             // member has long said so.
             StoreAnswer::Refused(Refusal::Trimmed { .. }) => {}
+            // It holds everything by now.
+            StoreAnswer::Refused(Refusal::Full)
+                if self.progress[index].tail >= self.progress[index].sent => {}
+            // Without room elsewhere the epoch would end and none begin. So
+            // it stays, and waits for room here or there.
+            StoreAnswer::Refused(Refusal::Full)
+                if self.state == State::Active
+                    && !self
+                        .view
+                        .has_place_besides(self.members[index].replica.node) =>
+            {
+                let progress = &mut self.progress[index];
+                progress.resend_from = Some(progress.tail);
+                progress.blocked = Some(progress.sent);
+                progress.is_full = true;
+                progress.clear_failure_timers();
+                progress.retry_at = Some(now + STALLED_RETRY);
+            }
             StoreAnswer::Refused(_) => {
                 self.progress[index].refused = true;
                 let node = self.members[index].replica.node;
@@ -776,10 +808,26 @@ impl Sequencer {
         self.members.iter().any(|member| member.replica == self.me)
     }
 
-    /// Gives the epoch up, because the store of this node takes nothing. It
-    /// is what a member with a full disk brings about by refusing a store.
-    pub fn out_of_room(&mut self, now: MonoTime, out: &mut Vec<Output>) {
-        self.request_reseat(now, vec![self.me.node], out);
+    /// Notes whether the store of this node has a full disk.
+    pub fn set_full(&mut self, full: bool) {
+        self.is_full = full;
+    }
+
+    // Fails if a member is known to have no room. Then others get the shard,
+    // if they have some. The registry has to know first which member it is, or
+    // it could take the same ones again.
+    fn find_room(&mut self, now: MonoTime, out: &mut Vec<Output>) -> Result<(), PublishError> {
+        let full = |node: &NodeId| self.view.nodes.get(node).is_some_and(|node| node.full);
+        let here = self.is_full && self.stores_here();
+        let mut members = self.members.iter().map(|member| &member.replica.node);
+        if !here && !members.any(full) {
+            return Ok(());
+        }
+        if self.view.has_place() && (!here || full(&self.me.node)) {
+            self.request_reseat(now, Vec::new(), out);
+            return Err(PublishError::ShardUnavailable);
+        }
+        Err(PublishError::CapacityExhausted)
     }
 
     /// Handles a request to stop for good, which arrived from `from`.
@@ -845,7 +893,8 @@ impl Sequencer {
                 self.send_from(now, index, out);
             }
         }
-        if !failed.is_empty() || self.reseat_at.is_some_and(|at| now >= at) {
+        let is_due = |asked| now.saturating_since(asked) >= store_timeout;
+        if !failed.is_empty() || self.reseat_asked.is_some_and(is_due) {
             self.request_reseat(now, failed, out);
         }
         if self.commit_due.is_some_and(|at| now >= at) {
@@ -937,7 +986,10 @@ impl Sequencer {
             ]
         });
         per_member
-            .chain([self.commit_due, self.reseat_at])
+            .chain([
+                self.commit_due,
+                self.reseat_asked.map(|at| at + store_timeout),
+            ])
             .flatten()
             .min()
     }
@@ -1084,7 +1136,7 @@ impl Sequencer {
             .epoch(self.key)
             .is_none_or(|epoch| epoch.superseded.is_some());
         if superseded {
-            self.reseat_at = None;
+            self.reseat_asked = None;
             for progress in &mut self.progress {
                 progress.clear_failure_timers();
             }
@@ -1095,7 +1147,7 @@ impl Sequencer {
     // the record lacks: how far it committed, and how far each member
     // synced. Nobody else heard all of that. What all members are known to
     // have synced needs no new copies, and a member that is gone for good
-    // cannot say it again. The word of a banned one counts for nothing,
+    // cannot say it again. The word of one that is shut out counts for nothing,
     // and with it in there the registry would take none of the others.
     fn put_on_record(&mut self, now: MonoTime, epoch: &EpochView, out: &mut Vec<Output>) {
         let open_end = matches!(epoch.phase, Phase::Closing | Phase::Fenced | Phase::Decided);
@@ -1121,7 +1173,7 @@ impl Sequencer {
             .iter()
             .zip(&self.progress)
             .enumerate()
-            .filter(|(_, (member, _))| !self.view.is_banned(member.replica))
+            .filter(|(_, (member, _))| !self.view.is_shut_out(member.replica))
             .filter_map(|(at, (member, progress))| {
                 let through = progress.durable?.min(end);
                 let known = epoch.durable.get(at).copied().unwrap_or(Offset::ZERO);
@@ -1154,7 +1206,7 @@ impl Sequencer {
             return;
         }
         self.state = State::Stopped;
-        self.reseat_at = None;
+        self.reseat_asked = None;
         self.commit_due = None;
         for pending in self.pending.drain(..) {
             for token in pending.tokens {
@@ -1206,8 +1258,7 @@ impl Sequencer {
                 })
             })
             .collect();
-        let store_timeout = Duration::from_millis(self.view.cluster.settings.store_timeout_ms);
-        self.reseat_at = Some(now + store_timeout);
+        self.reseat_asked = Some(now);
         out.push(Output::Propose(Command::Reseat {
             key: self.key,
             sequencer: self.me,
@@ -1914,12 +1965,7 @@ mod tests {
 
     #[test]
     fn a_member_that_will_not_store_is_given_up_on() {
-        for refusal in [
-            Refusal::Stale,
-            Refusal::Dirty,
-            Refusal::Full,
-            Refusal::Conflict,
-        ] {
+        for refusal in [Refusal::Stale, Refusal::Dirty, Refusal::Conflict] {
             let mut seq = sequencer(3);
             let mut out = Vec::new();
             seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
@@ -1944,19 +1990,195 @@ mod tests {
         assert!(!seq.is_active());
     }
 
+    // The open epoch of nodes 1 to 3 in a cluster of `nodes`, of which those
+    // in `full` are known to have a full disk.
+    fn view_with(applied: u64, nodes: u64, full: &[u64]) -> Arc<RegistryView> {
+        let epochs = vec![epoch_view(1, me(), &replicas(3), 8, Phase::Open)];
+        let mut view = view(applied, epochs);
+        for node in 1..=nodes {
+            view = with_node(&view, node, 4 + node);
+        }
+        let edited = Arc::make_mut(&mut view);
+        for (id, node) in Arc::make_mut(&mut edited.nodes) {
+            node.full = full.contains(&id.0);
+        }
+        view
+    }
+
+    #[test]
+    fn a_full_member_is_given_up_on_if_others_have_room() {
+        // Whether the registry knows of it already makes no difference.
+        for full in [&[][..], &[2]] {
+            let mut seq = sequencer(3);
+            let mut out = Vec::new();
+            seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+            seq.on_view(at(0), view_with(11, 4, full), &mut out);
+            out.clear();
+            let refused = StoreAnswer::Refused(Refusal::Full);
+            answer(&mut seq, at(1), 2, refused, &mut out);
+            assert_eq!(reseats(&out), [(vec![2], 0)]);
+            assert!(!seq.is_active());
+        }
+    }
+
+    #[test]
+    fn a_full_member_is_waited_for_if_nobody_else_has_room() {
+        // Three nodes that take a seat are too few if this one is among
+        // them, so the registry need not know of it yet.
+        for (nodes, full) in [(3, &[][..]), (3, &[2]), (4, &[2, 4])] {
+            let mut seq = sequencer(3);
+            let mut out = Vec::new();
+            seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+            seq.on_view(at(0), view_with(11, nodes, full), &mut out);
+            stored(&mut seq, at(1), 1, 1, &mut out);
+            stored(&mut seq, at(1), 3, 1, &mut out);
+            out.clear();
+            let refused = || StoreAnswer::Refused(Refusal::Full);
+            answer(&mut seq, at(1), 2, refused(), &mut out);
+            for ms in (501..60_000).step_by(500) {
+                assert_eq!(seq.next_deadline(), Some(at(ms)));
+                out.clear();
+                seq.on_timeout(at(ms), &mut out);
+                assert_eq!(stores(&out), [(2, vec![1], 0)]);
+                answer(&mut seq, at(ms), 2, refused(), &mut out);
+                assert!(reseats(&out).is_empty());
+            }
+            // Nothing more is taken meanwhile, and the publisher is told why.
+            out.clear();
+            seq.publish(at(60_000), WALL, 2, message("orders", None), &mut out);
+            assert_eq!(acks(&out), [(2, Err(PublishError::CapacityExhausted))]);
+
+            // Room is made on another node: the epoch goes there.
+            let mut moved = seq_with_room_elsewhere(&mut out);
+            answer(&mut moved, at(502), 2, refused(), &mut out);
+            assert_eq!(reseats(&out), [(vec![2], 0)]);
+
+            // Or on the member: what waited is committed.
+            out.clear();
+            stored(&mut seq, at(60_100), 2, 1, &mut out);
+            assert_eq!(acks(&out), [(1, Ok((1, false)))]);
+            seq.on_view(at(60_100), view_with(12, nodes, &[]), &mut out);
+            out.clear();
+            seq.publish(at(60_101), WALL, 3, message("orders", None), &mut out);
+            assert_eq!(stores(&out).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_repeated_publish_has_its_answer_although_a_disk_is_full() {
+        for (nodes, why) in [
+            (3, PublishError::CapacityExhausted),
+            (4, PublishError::ShardUnavailable),
+        ] {
+            let mut seq = sequencer(3);
+            let mut out = Vec::new();
+            seq.publish(at(0), WALL, 1, message("orders", Some("m1")), &mut out);
+            for member in 1..=3 {
+                stored(&mut seq, at(0), member, 1, &mut out);
+            }
+            seq.publish(at(1), WALL, 2, message("orders", Some("m2")), &mut out);
+            seq.on_view(at(1), view_with(11, nodes, &[2]), &mut out);
+            out.clear();
+            seq.publish(at(2), WALL, 3, message("orders", Some("m1")), &mut out);
+            assert_eq!(acks(&out), [(3, Ok((1, true)))]);
+            out.clear();
+            // This one waits with the first.
+            seq.publish(at(2), WALL, 4, message("orders", Some("m2")), &mut out);
+            assert!(out.is_empty() && seq.is_active(), "{out:?}");
+            seq.publish(at(2), WALL, 5, message("orders", Some("m3")), &mut out);
+            assert_eq!(acks(&out), [(5, Err(why))]);
+        }
+    }
+
+    #[test]
+    fn a_member_that_holds_everything_is_not_given_up_on_for_an_old_answer() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.on_view(at(0), view_with(11, 4, &[]), &mut out);
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        stored(&mut seq, at(1), 2, 1, &mut out);
+        out.clear();
+        let refused = StoreAnswer::Refused(Refusal::Full);
+        answer(&mut seq, at(2), 2, refused, &mut out);
+        assert!(out.is_empty() && seq.is_active(), "{out:?}");
+    }
+
+    // A sequencer that waits for member 2 and learns that node 4 has room.
+    fn seq_with_room_elsewhere(out: &mut Vec<Output>) -> Sequencer {
+        let mut seq = sequencer(3);
+        seq.publish(at(0), WALL, 1, message("orders", None), out);
+        seq.on_view(at(0), view_with(11, 3, &[2]), out);
+        let refused = StoreAnswer::Refused(Refusal::Full);
+        answer(&mut seq, at(1), 2, refused, out);
+        assert!(seq.is_active());
+        seq.on_view(at(2), view_with(12, 4, &[2]), out);
+        seq.on_timeout(at(501), out);
+        out.clear();
+        seq
+    }
+
+    #[test]
+    fn a_member_that_waits_for_space_and_then_finds_its_disk_full_says_the_latter() {
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.on_view(at(0), view_with(11, 3, &[]), &mut out);
+        seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
+        let stalled = StoreAnswer::Lag(Lag::RecoveryStalled);
+        let full = StoreAnswer::Refused(Refusal::Full);
+        for (at_ms, why, told) in [
+            (0, stalled, PublishError::WriteCapReached),
+            (500, full, PublishError::CapacityExhausted),
+            (1_000, stalled, PublishError::WriteCapReached),
+        ] {
+            seq.on_timeout(at(at_ms), &mut out);
+            answer(&mut seq, at(at_ms), 2, why, &mut out);
+            out.clear();
+            seq.publish(at(at_ms), WALL, 2, message("orders", None), &mut out);
+            assert_eq!(acks(&out), [(2, Err(told))]);
+        }
+    }
+
+    #[test]
+    fn a_new_epoch_is_asked_for_again_after_the_store_timeout_in_force() {
+        let with_timeout = |applied, ms| {
+            let mut view = view_with(applied, 4, &[2]);
+            let cluster = Arc::make_mut(&mut Arc::make_mut(&mut view).cluster);
+            cluster.settings.store_timeout_ms = ms;
+            view
+        };
+        let mut seq = sequencer(3);
+        let mut out = Vec::new();
+        seq.on_view(at(0), with_timeout(11, 60_000), &mut out);
+        seq.publish(at(1), WALL, 1, message("orders", None), &mut out);
+        assert_eq!(seq.next_deadline(), Some(at(60_001)));
+        seq.on_view(at(1_000), with_timeout(12, 3_000), &mut out);
+        assert_eq!(seq.next_deadline(), Some(at(3_001)));
+        out.clear();
+        seq.on_timeout(at(3_000), &mut out);
+        assert!(reseats(&out).is_empty());
+        seq.on_timeout(at(3_001), &mut out);
+        assert_eq!(reseats(&out).len(), 1);
+    }
+
     #[test]
     fn a_sequencer_whose_own_disk_is_full_gives_its_epoch_up() {
         let mut seq = sequencer(3);
         let mut out = Vec::new();
         assert!(seq.stores_here());
+        seq.on_view(at(0), view_with(11, 4, &[]), &mut out);
         seq.publish(at(0), WALL, 1, message("orders", None), &mut out);
         out.clear();
-        seq.out_of_room(at(1), &mut out);
-        assert_eq!(reseats(&out), [(vec![1], 0)]);
-        assert!(!seq.is_active());
+        // Others have room. The registry does not know yet that it has none.
+        seq.set_full(true);
+        seq.publish(at(1), WALL, 2, message("orders", None), &mut out);
+        assert_eq!(acks(&out), [(2, Err(PublishError::CapacityExhausted))]);
+        assert!(reseats(&out).is_empty() && seq.is_active());
+        seq.on_view(at(1), view_with(12, 4, &[1]), &mut out);
         out.clear();
-        seq.publish(at(2), WALL, 2, message("orders", None), &mut out);
-        assert_eq!(acks(&out), [(2, Err(PublishError::ShardUnavailable))]);
+        seq.publish(at(2), WALL, 3, message("orders", None), &mut out);
+        assert_eq!(acks(&out), [(3, Err(PublishError::ShardUnavailable))]);
+        assert_eq!(reseats(&out), [(vec![], 0)]);
+        assert!(!seq.is_active());
         // What it sent before can still be stored by all.
         out.clear();
         for member in 1..=3 {

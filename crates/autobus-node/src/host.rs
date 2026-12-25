@@ -18,8 +18,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,10 +31,13 @@ use autobus_core::ingress::{
 };
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::queue::QueueName;
-use autobus_core::registry::{Command, Outcome, RegistryClient, RegistryView};
+use autobus_core::registry::{
+    Command, NodeChange, NodeState, Outcome, RegistryClient, RegistryView,
+};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use autobus_core::wire::{JoinRequest, RegistryMessage};
 
@@ -47,6 +51,14 @@ const IDLE_TICK: Duration = Duration::from_millis(50);
 /// everything else that waits. Control goes first, and never alone for
 /// long: a flood of it must not keep clients, data and timers waiting.
 const CONTROL_BURST: usize = 32;
+
+/// How the handle opens a connection to another node of its own accord.
+pub(crate) trait Dial: Send + Sync {
+    /// Whether a new connection to `url` finds whoever holds `key`.
+    fn reach(&self, url: String, key: NodeKey) -> Reached;
+}
+
+pub(crate) type Reached = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 type PublishReply = oneshot::Sender<Result<PublishAck, PublishError>>;
 // Derives the client addresses of the cluster from an applied view.
@@ -80,6 +92,7 @@ enum Asker {
 
 // What the edge reads without asking the loop.
 struct Shared {
+    dial: OnceLock<Box<dyn Dial>>,
     // Until when clients are admitted, in nanoseconds of the node's
     // clock, or zero for not at all. A time and not a flag: the loop that
     // writes it may stand still while the edge goes on admitting.
@@ -257,6 +270,92 @@ impl Handle {
     }
 }
 
+impl Handle {
+    /// Has this node reach others through `dial` from now on.
+    pub(crate) fn set_dial(&self, dial: Box<dyn Dial>) {
+        // Set once, by the one place that builds the transport.
+        let _ = self.shared.dial.set(dial);
+    }
+}
+
+impl Handle {
+    // Finds out what `command` counts on and the registry cannot know: that
+    // the nodes answer which it takes for alive, or that a node is there at
+    // the address it is to have.
+    async fn reach_for(&self, caller: ClientKey, command: &Command) -> Result<(), AdminError> {
+        let counts = match command {
+            Command::Remove { force, .. } => *force,
+            Command::UpdateNode { change, .. } => change.url.is_some(),
+            _ => false,
+        };
+        if !counts {
+            return Ok(());
+        }
+        let view = self.registry().await.map_err(|_| AdminError::NotReady)?;
+        // The registry refuses it. This node calls no address for somebody
+        // who may not ask for that.
+        if !view.permissions(&caller).contains(Permissions::ADMIN) {
+            return Ok(());
+        }
+        let dial = self.shared.dial.get().map(|dial| &**dial);
+        match command {
+            // By force a node goes although it has copies. That none of them
+            // is the last one goes by who is up, and a node that has just
+            // died counts as up until the voters notice.
+            Command::Remove { node, .. } => reach_all_but(&view, *node, dial).await,
+            // The others dial the address on record. With a wrong one the
+            // node is lost to them once its links break.
+            Command::UpdateNode { node, change, .. } => reach_at(&view, *node, change, dial).await,
+            _ => Ok(()),
+        }
+    }
+}
+
+// Whether `node` itself answers at the address that `change` gives it.
+async fn reach_at(
+    view: &RegistryView,
+    node: NodeId,
+    change: &NodeChange,
+    dial: Option<&dyn Dial>,
+) -> Result<(), AdminError> {
+    let known = view.nodes.get(&node);
+    let member = known.filter(|known| known.state != NodeState::Removed);
+    // The registry knows better what is wrong with one that is not there.
+    let (Some(known), Some(url)) = (member, &change.url) else {
+        return Ok(());
+    };
+    let dial = dial.ok_or(AdminError::NotReached { node })?;
+    let reached = dial.reach(url.clone(), known.key).await;
+    reached.then_some(()).ok_or(AdminError::NotReached { node })
+}
+
+/// Opens a new connection to every node that counts as up in `view`, other
+/// than `gone`. The error names one that does not answer.
+pub(crate) async fn reach_all_but(
+    view: &RegistryView,
+    gone: NodeId,
+    dial: Option<&dyn Dial>,
+) -> Result<(), AdminError> {
+    let mut calls = JoinSet::new();
+    for (node, known) in view.nodes.iter() {
+        if !known.up || !known.state.is_member() || *node == gone {
+            continue;
+        }
+        let node = *node;
+        let dial = dial.ok_or(AdminError::NotReached { node })?;
+        let reached = dial.reach(known.url.clone(), known.key);
+        calls.spawn(async move { (node, reached.await) });
+    }
+    while let Some(call) = calls.join_next().await {
+        match call {
+            Ok((_, true)) => {}
+            Ok((node, false)) => return Err(AdminError::NotReached { node }),
+            Err(_) => return Err(AdminError::NotReady),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 impl Handle {
     // Sets the stop without waking the loop, as a stop does that lands
@@ -377,7 +476,11 @@ impl Backend for Handle {
         caller: ClientKey,
         command: Command,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
-        self.ask(Some(caller), command)
+        let handle = self.clone();
+        async move {
+            handle.reach_for(caller, &command).await?;
+            handle.ask(Some(caller), command).await
+        }
     }
 
     fn rehearse(
@@ -385,14 +488,19 @@ impl Backend for Handle {
         caller: ClientKey,
         command: Command,
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
-        let calls = self.calls.clone();
+        let handle = self.clone();
         async move {
             let (reply, outcome) = oneshot::channel();
-            let call = Call::Rehearse(caller, command, reply);
-            if calls.send(call).await.is_err() {
+            let call = Call::Rehearse(caller, command.clone(), reply);
+            if handle.calls.send(call).await.is_err() {
                 return Err(AdminError::NotReady);
             }
-            outcome.await.unwrap_or(Err(AdminError::NotReady))
+            let outcome = outcome.await.unwrap_or(Err(AdminError::NotReady))?;
+            // What the registry has against it comes first.
+            if outcome.is_ok() {
+                handle.reach_for(caller, &command).await?;
+            }
+            Ok(outcome)
         }
     }
 }
@@ -478,6 +586,11 @@ pub enum LinkEvent {
     /// The answer to a probe the links took: who answered under the
     /// node's key, or nobody.
     Probed(u64, Option<PeerId>),
+    /// A member of the cluster refused a link and has proved that it was the
+    /// one to say so: this node was removed.
+    Removed,
+    /// Somebody refused a link because this node is blocked.
+    Blocked,
 }
 
 /// The events of the links, one queue per class, so that a flood on one
@@ -506,6 +619,16 @@ impl Links for NoLinks {
     fn registry(&self, _: Origin, _: RegistryMessage) {}
 }
 
+/// The client edge, as the loop uses it. No call may block.
+pub(crate) trait Edge: Send {
+    /// What `key` may do has changed. The view that says so is out already,
+    /// so whoever asks from now on is told of it.
+    fn changed(&self, key: ClientKey);
+
+    /// The client addresses of the cluster are now `urls`.
+    fn moved(&self, urls: &[String]);
+}
+
 /// The host loop of one node.
 pub struct Host<S, R> {
     core: Core<S, R, SystemClock>,
@@ -516,6 +639,8 @@ pub struct Host<S, R> {
     info: ServerInfo,
     advertise: ConnectUrls,
     links: Box<dyn Links>,
+    // Nobody to tell while no clients are served.
+    edge: Option<Box<dyn Edge>>,
     // The events of the links by class, each absent for a node without
     // links or once its queue has closed.
     control: Option<mpsc::Receiver<LinkEvent>>,
@@ -539,6 +664,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
     ) -> (Self, Handle) {
         let (sender, calls) = mpsc::channel(1024);
         let shared = Arc::new(Shared {
+            dial: OnceLock::new(),
             ready_until: AtomicU64::new(0),
             gains: Mutex::new(0),
             stopping: AtomicBool::new(false),
@@ -562,6 +688,7 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             info,
             advertise: Box::new(connect_urls),
             links: Box::new(NoLinks),
+            edge: None,
             control: None,
             data: None,
             bulk: None,
@@ -578,6 +705,13 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
         self.control = Some(events.control);
         self.data = Some(events.data);
         self.bulk = Some(events.bulk);
+        self
+    }
+
+    /// Gives the node the edge that its clients are connected to.
+    #[must_use]
+    pub(crate) fn with_edge(mut self, edge: Box<dyn Edge>) -> Self {
+        self.edge = Some(edge);
         self
     }
 
@@ -805,6 +939,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             Some(LinkEvent::Down(origin)) => self.core.peer_down(origin),
             Some(LinkEvent::Up(origin)) => self.core.peer_up(origin),
             Some(LinkEvent::Probed(probe, answer)) => self.core.probed(probe, answer),
+            Some(LinkEvent::Removed) => self.core.removed(),
+            Some(LinkEvent::Blocked) => self.core.turned_away(),
             // That queue is closed for good: the links are gone. The
             // node goes on without them.
             None => match class {
@@ -854,7 +990,8 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
             }
         }
         let urls = (self.advertise)(&view);
-        if urls != self.info.connect_urls || view.cluster.max_payload != self.info.max_payload {
+        let moved = urls != self.info.connect_urls;
+        if moved || view.cluster.max_payload != self.info.max_payload {
             self.info.connect_urls = urls;
             self.info.max_payload = view.cluster.max_payload;
             *self
@@ -863,12 +1000,36 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = self.info.clone();
         }
-        *self
+        let before = self
             .shared
             .view
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(view);
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::clone(&view));
+        // Only now: a client that is let in again asks the view.
+        let Some(edge) = &self.edge else { return };
+        if let Some(before) = before {
+            for key in changed_keys(&before, &view) {
+                edge.changed(key);
+            }
+        }
+        if moved {
+            edge.moved(&self.info.connect_urls);
+        }
     }
+}
+
+// The keys that may do more or less than they could. One that is new has no
+// connections yet.
+fn changed_keys(before: &RegistryView, now: &RegistryView) -> Vec<ClientKey> {
+    if Arc::ptr_eq(&before.keys, &now.keys) {
+        return Vec::new();
+    }
+    let known = before.keys.iter();
+    known
+        .filter(|(key, could)| now.permissions(key) != could.permissions)
+        .map(|(key, _)| *key)
+        .collect()
 }
 
 // The next event of one queue, or never when the node has none.

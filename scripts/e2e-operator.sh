@@ -1,0 +1,970 @@
+#!/bin/sh
+# End-to-end check of operator commands against four real nodes at three
+# replicas per epoch while continuous publishers write through every node:
+#   1. Drain a node that sequences at least one shard (--dry-run first, then
+#      real): node list counts down to 0 shards to leave while the node stays
+#      up and still serves reads and publishes; a second drain without --force
+#      is refused.
+#   2. Undrain it: shows active again and receives shards on later placement.
+#   3. Settings: --max-planned-moves 0 pauses a drain (nothing moves); setting
+#      it back lets the shards leave and places shards back on the undrained
+#      node.
+#   4. Voter demote and promote: demote a voter (node 1, first in leader order)
+#      so info shows two voters, verify cluster continues and node 1 still
+#      serves, promote it back to three voters, and check cluster cancel-voters
+#      with no pending change refuses cleanly saying no voter change is pending.
+#   5. Block and unblock both a non-voter (node 4, which cannot learn of its
+#      block from the registry) and a voter holding shards: verify voter demote
+#      reminder only on the voter, confirm each blocked node takes no clients
+#      (HTTP 503) while publishers keep moving via failover, then unblock each
+#      and confirm it rejoins and serves directly again.
+#   6. Stop publishers and read back every acknowledged record from every node,
+#      once and in order, with --fail-on-gap.
+#   7. Drain node 4, verify `node remove 4` refuses naming how long it still
+#      holds copies, shorten retention (above the default 2-minute dedup
+#      window), remove node 4 once its copies trim, verify its daemon exits on
+#      its own and logs why, then start node 4 again and verify it exits
+#      non-zero by itself with the same reason.
+#
+# Measures and prints:
+#   - Longest publish acknowledgement wait by phase (and overall)
+#   - Drain durations (from command to 0 shards leaving)
+#   - Time until each blocked node refuses direct reads (must be <= 7 s)
+#
+# The data directories must be on a filesystem the store accepts, so they
+# are created under target/ and not under /tmp.
+set -eu
+
+cd "$(dirname "$0")/.."
+cargo build --locked -p autobus
+BIN=$PWD/target/debug/autobus
+DIR=$(mktemp -d "$PWD/target/e2e-ops.XXXXXX")
+BASE=${AUTOBUS_E2E_PORT:-17510}
+PIDS=""
+PUB_PIDS=""
+FEEDER_PIDS=""
+
+cleanup() {
+    : > "$DIR/stop_pubs" 2>/dev/null || true
+    for pid in $FEEDER_PIDS $PUB_PIDS $PIDS; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+    for n in 1 2 3 4; do
+        if [ -f "$DIR/pid$n" ]; then
+            pid=$(cat "$DIR/pid$n" 2>/dev/null || true)
+            [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    wait 2>/dev/null || true
+    if [ "${AUTOBUS_E2E_KEEP_LOGS:-0}" = "1" ]; then
+        echo "e2e-operator: kept logs under $DIR" >&2
+    else
+        rm -rf "$DIR"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+url() {
+    echo "ws://127.0.0.1:$((BASE + $1))"
+}
+
+dump_cluster() {
+    echo "--- info (node 1) ---" >&2
+    "$BIN" --server "$(url 1)" info >&2 || true
+    echo "--- node list (node 1) ---" >&2
+    "$BIN" --server "$(url 1)" node list >&2 || true
+    echo "--- shard list (node 1) ---" >&2
+    "$BIN" --server "$(url 1)" shard list >&2 || true
+    for s in 0 1 2 3; do
+        echo "--- shard $s info (node 1) ---" >&2
+        "$BIN" --server "$(url 1)" shard info "$s" >&2 || true
+    done
+    for n in 1 2 3 4; do
+        [ -f "$DIR/lat.$n" ] && echo "--- lat.$n (tail 10) ---" >&2 && tail -n 10 "$DIR/lat.$n" >&2
+        [ -f "$DIR/pub$n.err" ] && [ -s "$DIR/pub$n.err" ] && sed "s/^/pub $n err: /" "$DIR/pub$n.err" >&2
+        [ -f "$DIR/run$n.log" ] && sed "s/^/node $n: /" "$DIR/run$n.log" >&2
+    done
+    [ -f "$DIR/run4-restart.log" ] && sed "s/^/node 4 (restart): /" "$DIR/run4-restart.log" >&2
+}
+
+fail() {
+    echo "e2e-operator: FAILED: $1" >&2
+    dump_cluster
+    exit 1
+}
+
+expect() {
+    [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"
+}
+
+client() {
+    node=$1
+    shift
+    "$BIN" --server "$(url "$node")" "$@" 2> "$DIR/client.err" \
+        || fail "autobus $* at node $node: exit $?: $(cat "$DIR/client.err")"
+}
+
+# Column $3 of node $2 in `node list` as shown by node $1:
+#   3=STATE 4=UP 5=VOTER 13=FULL 14=TO_LEAVE
+node_col() {
+    "$BIN" --server "$(url "$1")" node list 2> /dev/null \
+        | awk -F '\t' -v n="$2" -v col="$3" 'NR > 1 && $1 == n { print $col }'
+}
+
+start() {
+    "$BIN" run --data "$DIR/n$1" >> "$DIR/run$1.log" 2>&1 &
+    pid=$!
+    PIDS="$PIDS $pid"
+    echo "$pid" > "$DIR/pid$1"
+    for _ in $(seq 1 300); do
+        if grep -q "listening on" "$DIR/run$1.log" \
+            && "$BIN" --server "$(url "$1")" info > /dev/null 2>&1; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || fail "node $1 exited"
+        sleep 0.1
+    done
+    fail "node $1 did not start serving"
+}
+
+stop() {
+    pid=$(cat "$DIR/pid$1")
+    kill "-$2" "$pid"
+    code=0
+    { wait "$pid" || code=$?; } 2> /dev/null
+    rm -f "$DIR/pid$1"
+    [ "$code" = "$3" ] || fail "node $1 ended with $code after SIG$2, expected $3"
+}
+
+join() {
+    node=$1
+    seed=$2
+    shift 2
+    "$BIN" join --data "$DIR/n$node" --seed "$(url "$seed")" --advertise "$(url "$node")" \
+        --listen "127.0.0.1:$((BASE + node))" --token-file "$DIR/token" "$@" \
+        2> "$DIR/join$node.log"
+}
+
+nodes_up() {
+    for _ in $(seq 1 300); do
+        up=$("$BIN" --server "$(url "$1")" node list 2> /dev/null \
+            | awk -F '\t' 'NR > 1 && $4 == "yes"' | wc -l)
+        [ "$up" = "$2" ] && return 0
+        sleep 0.1
+    done
+    fail "node $1 does not see $2 nodes up: $("$BIN" --server "$(url "$1")" node list 2>&1)"
+}
+
+shards_open() {
+    for _ in $(seq 1 600); do
+        open=$("$BIN" --server "$(url "$1")" shard list 2> /dev/null \
+            | awk -F '\t' 'NR > 1 && $3 == "open" && $4 == "0"' | wc -l)
+        [ "$open" = 4 ] && return 0
+        sleep 0.1
+    done
+    fail "shards did not open: $("$BIN" --server "$(url "$1")" shard list 2>&1)"
+}
+
+wait_voters() {
+    node=$1
+    want=$2
+    for _ in $(seq 1 400); do
+        got=$("$BIN" --server "$(url "$node")" info 2> /dev/null | awk '$1 == "voters:" { print $2 }')
+        [ "$got" = "$want" ] && return 0
+        sleep 0.1
+    done
+    fail "voters at node $node stayed '$got', expected '$want': $("$BIN" --server "$(url "$node")" info 2>&1)"
+}
+
+# Counts how many open epochs across shards 0..3 currently assign node $2
+# (as sequencer or replica).
+open_shards_on_node() {
+    qnode=$1
+    target=$2
+    count=0
+    for s in 0 1 2 3; do
+        line=$("$BIN" --server "$(url "$qnode")" shard info "$s" 2> /dev/null \
+            | grep 'phase=open ' | tail -n 1 || true)
+        if printf '%s\n' "$line" | grep -qE "(seq=[^ ]*:${target}:|replicas=\[[^]]*:${target}:)"; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
+
+# Prints one of Q0..Q3 whose open epoch currently assigns node $2, so a
+# blocked-node read probe tests a shard that node holds locally.
+held_queue_for_node() {
+    hq_qnode=$1
+    hq_target=$2
+    for s in 0 1 2 3; do
+        line=$("$BIN" --server "$(url "$hq_qnode")" shard info "$s" 2> /dev/null \
+            | grep 'phase=open ' | tail -n 1 || true)
+        if printf '%s\n' "$line" | grep -qE "(seq=[^ ]*:${hq_target}:|replicas=\[[^]]*:${hq_target}:)"; then
+            cat "$DIR/q.$s"
+            return 0
+        fi
+    done
+    cat "$DIR/q.1"
+}
+
+# Polls direct reads against blocked node $1 on queue $2 until refused with
+# exit 3 (HTTP 503 / unavailable), failing if that takes longer than 7 s from
+# $3 (nanoseconds). Prints elapsed milliseconds on stdout.
+wait_blocked_read_refusal() {
+    wbr_node=$1
+    wbr_queue=$2
+    wbr_since_ns=$3
+    wbr_tag=$4
+    while :; do
+        wbr_code=0
+        "$BIN" --server "$(url "$wbr_node")" --timeout 500ms read "$wbr_queue" --limit 1 \
+            > "$DIR/${wbr_tag}-read.out" 2> "$DIR/${wbr_tag}-read.err" || wbr_code=$?
+        wbr_ms=$((($(date +%s%N) - wbr_since_ns) / 1000000))
+        if [ "$wbr_code" -eq 3 ]; then
+            if [ "$wbr_ms" -gt 7000 ]; then
+                fail "blocked node $wbr_node took ${wbr_ms}ms (> 7000ms) to refuse read"
+            fi
+            echo "$wbr_ms"
+            return 0
+        fi
+        if [ "$wbr_code" -ne 0 ]; then
+            fail "blocked node $wbr_node read exited $wbr_code (expected 0 then 3): $(cat "$DIR/${wbr_tag}-read.err")"
+        fi
+        if [ "$wbr_ms" -gt 7000 ]; then
+            fail "blocked node $wbr_node still answered read after ${wbr_ms}ms (> 7000ms)"
+        fi
+        sleep 0.1
+    done
+}
+
+set_phase() {
+    printf '%s\n' "$1" > "$DIR/phase"
+}
+
+# Starts a persistent `autobus pub --lines --json` worker attached to node $1
+# writing to queue $2 (which hashes to shard $3). Each line waits for its JSON
+# ack before sending the next, recording:
+#   - exact acked payload in $DIR/acked.$3
+#   - latency sample "<wait_ms> <phase> <node> <shard>" in $DIR/lat.$1
+start_publisher() {
+    pnode=$1
+    pqueue=$2
+    pshard=$3
+    mkfifo "$DIR/in.$pnode" "$DIR/out.$pnode"
+    "$BIN" -v --server "$(url "$pnode")" pub "$pqueue" --lines --json --retry-timeout 30s \
+        < "$DIR/in.$pnode" > "$DIR/out.$pnode" 2> "$DIR/pub$pnode.err" &
+    pub_pid=$!
+    PUB_PIDS="$PUB_PIDS $pub_pid"
+    echo "$pub_pid" > "$DIR/pubpid.$pnode"
+
+    (
+        exec 3> "$DIR/in.$pnode"
+        exec 4< "$DIR/out.$pnode"
+        seq_no=0
+        while [ ! -f "$DIR/stop_pubs" ]; do
+            seq_no=$((seq_no + 1))
+            payload="n${pnode}-s${pshard}-m${seq_no}"
+            ph=$(cat "$DIR/phase" 2>/dev/null || echo "steady")
+            t0=$(date +%s%N)
+            printf '%s\n' "$payload" >&3 || break
+            if ! IFS= read -r ack <&4; then
+                echo "publisher $pnode EOF waiting for ack of $payload" > "$DIR/pub$pnode.fail"
+                break
+            fi
+            t1=$(date +%s%N)
+            wait_ms=$(((t1 - t0) / 1000000))
+            ph_after=$(cat "$DIR/phase" 2>/dev/null || echo "steady")
+            # Keep the full phase name, preferring a move phase if overlapped.
+            case "$ph" in
+                move:*) sample_ph="$ph" ;;
+                *)
+                    case "$ph_after" in
+                        move:*) sample_ph="$ph_after" ;;
+                        *)
+                            if [ "$ph" != "steady" ]; then
+                                sample_ph="$ph"
+                            else
+                                sample_ph="$ph_after"
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+            printf '%s\n' "$payload" >> "$DIR/acked.$pshard"
+            printf '%s %s %s %s %s\n' "$wait_ms" "$sample_ph" "$pnode" "$pshard" "$payload" >> "$DIR/lat.$pnode"
+            sleep 0.02
+        done
+        exec 3>&-
+        exec 4<&-
+    ) &
+    feeder_pid=$!
+    FEEDER_PIDS="$FEEDER_PIDS $feeder_pid"
+    echo "$feeder_pid" > "$DIR/feederpid.$pnode"
+}
+
+stop_publishers() {
+    : > "$DIR/stop_pubs"
+    for n in 1 2 3 4; do
+        fpid=$(cat "$DIR/feederpid.$n")
+        wait "$fpid" || fail "feeder $n exited non-zero"
+        ppid=$(cat "$DIR/pubpid.$n")
+        wait "$ppid" || fail "publisher $n exited non-zero: $(cat "$DIR/pub$n.err")"
+        if [ -f "$DIR/pub$n.fail" ]; then
+            fail "publisher $n failed: $(cat "$DIR/pub$n.fail"); stderr: $(cat "$DIR/pub$n.err")"
+        fi
+    done
+}
+
+# Ensures every background publisher is still alive and making progress.
+check_publishers_alive() {
+    for n in 1 2 3 4; do
+        ppid=$(cat "$DIR/pubpid.$n")
+        kill -0 "$ppid" 2>/dev/null || fail "publisher $n died early: $(cat "$DIR/pub$n.err")"
+        [ ! -f "$DIR/pub$n.fail" ] || fail "publisher $n failed: $(cat "$DIR/pub$n.fail")"
+    done
+}
+
+# Checks that node $1 ITSELF serves a read on $2 and an ID-bearing publish on
+# dedicated queue $3 (so ordering never races with a background publisher),
+# without failing over to another node in INFO.connect_urls.
+check_direct_node() {
+    dnode=$1
+    dreadq=$2
+    dpubq=$3
+    dtag=$4
+    dport=$((BASE + dnode))
+    dpayload="direct-${dtag}-n${dnode}"
+    "$BIN" -v --server "$(url "$dnode")" read "$dreadq" --limit 1 --fail-on-gap \
+        > /dev/null 2> "$DIR/direct.read.err" \
+        || fail "direct read $dreadq at node $dnode ($dtag) failed: $(cat "$DIR/direct.read.err")"
+    grep -q "ws://127.0.0.1:${dport}" "$DIR/direct.read.err" \
+        || fail "direct read ($dtag) did not connect to node $dnode: $(cat "$DIR/direct.read.err")"
+    if grep -q "retrying" "$DIR/direct.read.err"; then
+        fail "direct read ($dtag) at node $dnode retried/failed over: $(cat "$DIR/direct.read.err")"
+    fi
+    "$BIN" -v --server "$(url "$dnode")" pub "$dpubq" "$dpayload" --id "$dpayload" --retry-timeout 15s \
+        > /dev/null 2> "$DIR/direct.pub.err" \
+        || fail "direct pub $dpubq at node $dnode ($dtag) failed: $(cat "$DIR/direct.pub.err")"
+    grep -q "ws://127.0.0.1:${dport}" "$DIR/direct.pub.err" \
+        || fail "direct pub ($dtag) did not connect to node $dnode: $(cat "$DIR/direct.pub.err")"
+    printf '%s\t%s\n' "$dpubq" "$dpayload" >> "$DIR/direct.acked"
+}
+
+echo "== setup: four nodes at replication 3 (voters 1,2,3; node 4 joins after shards open)"
+"$BIN" init --data "$DIR/n1" --advertise "$(url 1)" --admin-key-out "$DIR/admin.nk" \
+    --listen "127.0.0.1:$((BASE + 1))" --shards 4 --replication 3 2> "$DIR/init.log" \
+    || fail "init: $(cat "$DIR/init.log")"
+export AUTOBUS_KEY="$DIR/admin.nk"
+start 1
+nodes_up 1 1
+
+if [ -n "${AUTOBUS_E2E_DEDUP_WINDOW:-}" ]; then
+    OUT=$(client 1 config set --dedup-window "$AUTOBUS_E2E_DEDUP_WINDOW")
+    echo "   configured dedup-window=${AUTOBUS_E2E_DEDUP_WINDOW} (override)"
+fi
+
+(umask 077 && : > "$DIR/token")
+"$BIN" --server "$(url 1)" token create --ttl 10m --uses 3 > "$DIR/token" 2> "$DIR/token.err" \
+    || fail "token create: $(cat "$DIR/token.err")"
+join 2 1 || fail "join 2: $(cat "$DIR/join2.log")"
+start 2
+join 3 1 || fail "join 3: $(cat "$DIR/join3.log")"
+start 3
+nodes_up 1 3
+
+OUT=$(client 1 node promote 2 3)
+wait_voters 3 "1,2,3"
+shards_open 1
+
+join 4 1 --roles storage,sequencer || fail "join 4: $(cat "$DIR/join4.log")"
+start 4
+nodes_up 1 4
+nodes_up 4 4
+
+# Discover one queue name per shard (0..3) so background publishers hit every
+# shard AND arrive at every node (node 1->s0, node 2->s1, node 3->s2, node 4->s3).
+for s in 0 1 2 3; do
+    rm -f "$DIR/q.$s" "$DIR/acked.$s"
+done
+cand=0
+found=0
+while [ "$found" -lt 4 ]; do
+    cand=$((cand + 1))
+    qname="ops-q-$cand"
+    info_json=$("$BIN" --server "$(url 1)" --json pub "$qname" "seed-$qname" --id "seed-$qname" 2> "$DIR/client.err") \
+        || fail "seed pub $qname: $(cat "$DIR/client.err")"
+    sh=$(printf '%s\n' "$info_json" | sed -n 's/.*"stream":"shard-\([0-9][0-9]*\)-[^"]*".*/\1/p')
+    case "$sh" in
+        0 | 1 | 2 | 3)
+            if [ ! -f "$DIR/q.$sh" ]; then
+                printf '%s\n' "$qname" > "$DIR/q.$sh"
+                printf '%s\n' "seed-$qname" > "$DIR/acked.$sh"
+                found=$((found + 1))
+            fi
+            ;;
+    esac
+done
+Q0=$(cat "$DIR/q.0")
+Q1=$(cat "$DIR/q.1")
+Q2=$(cat "$DIR/q.2")
+Q3=$(cat "$DIR/q.3")
+echo "   queues mapped to shards 0..3: $Q0, $Q1, $Q2, $Q3"
+
+# Pick a node among 1..3 that currently sequences at least one shard.
+DRAIN_NODE=""
+for s in 0 1 2 3; do
+    seq_node=$("$BIN" --server "$(url 1)" shard list 2> /dev/null \
+        | awk -F '\t' -v s="$s" 'NR > 1 && $1 == s { print $8 }' | cut -d: -f2)
+    case "$seq_node" in
+        1 | 2 | 3)
+            DRAIN_NODE=$seq_node
+            break
+            ;;
+    esac
+done
+[ -n "$DRAIN_NODE" ] || fail "could not find a sequencer node among 1..3"
+OTHER_NODE=""
+for n in 1 2 3; do
+    if [ "$n" != "$DRAIN_NODE" ]; then
+        OTHER_NODE=$n
+        break
+    fi
+done
+echo "   selected drain target: node $DRAIN_NODE (second drain target: node $OTHER_NODE)"
+
+set_phase "steady"
+start_publisher 1 "$Q0" 0
+start_publisher 2 "$Q1" 1
+start_publisher 3 "$Q2" 2
+start_publisher 4 "$Q3" 3
+sleep 0.3
+check_publishers_alive
+
+echo "== 1. drain node $DRAIN_NODE (--dry-run first, then real; second drain refused without --force)"
+DRY_DRAIN=$(client "$OTHER_NODE" node drain "$DRAIN_NODE" --dry-run)
+FIRST_LINE=$(printf '%s\n' "$DRY_DRAIN" | head -n 1)
+expect "$FIRST_LINE" "dry run: nothing was changed" "node drain --dry-run first line"
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)" "active" "node $DRAIN_NODE state after --dry-run"
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 14)" "0" "node $DRAIN_NODE TO_LEAVE after --dry-run"
+
+set_phase "move:drain1"
+drain1_start=$(date +%s%N)
+REAL_DRAIN=$(client "$OTHER_NODE" node drain "$DRAIN_NODE")
+printf '%s\n' "$REAL_DRAIN" | grep -q "autobus node list" \
+    || fail "node drain output missing progress hint: $REAL_DRAIN"
+printf '%s\n' "$REAL_DRAIN" | sed 's/^/   /'
+
+# Wait until node list counts down to 0 shards leaving and all shards are open.
+seen_zero=""
+for _ in $(seq 1 600); do
+    st=$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)
+    up=$(node_col "$OTHER_NODE" "$DRAIN_NODE" 4)
+    left=$(node_col "$OTHER_NODE" "$DRAIN_NODE" 14)
+    expect "$st" "draining" "node $DRAIN_NODE state while draining"
+    expect "$up" "yes" "node $DRAIN_NODE stays up while draining"
+    if [ "$left" = "0" ]; then
+        seen_zero=yes
+        break
+    fi
+    sleep 0.05
+done
+drain1_ms=$((($(date +%s%N) - drain1_start) / 1000000))
+[ -n "$seen_zero" ] || fail "node $DRAIN_NODE did not reach 0 shards to leave within ${drain1_ms}ms"
+shards_open "$OTHER_NODE"
+set_phase "steady"
+echo "   node $DRAIN_NODE drained to 0 shards in ${drain1_ms}ms"
+
+# Wait for every publisher to observe at least one ack after the move settles
+# (bounded so a stalled shard surfaces promptly), then confirm drained node
+# holds 0 open shards, stays up, and serves direct reads and publishes itself.
+expect "$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")" "0" "open shards on drained node $DRAIN_NODE"
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 4)" "yes" "drained node $DRAIN_NODE still up"
+check_direct_node "$DRAIN_NODE" "$Q1" "ops-direct-drained" "drained"
+check_publishers_alive
+for n in 1 2 3 4; do
+    wc -l < "$DIR/lat.$n" > "$DIR/before.$n"
+done
+for n in 1 2 3 4; do
+    before_cnt=$(cat "$DIR/before.$n")
+    progressed=""
+    for _ in $(seq 1 100); do
+        check_publishers_alive
+        after_cnt=$(wc -l < "$DIR/lat.$n")
+        if [ "$after_cnt" -gt "$before_cnt" ]; then
+            progressed=yes
+            break
+        fi
+        sleep 0.1
+    done
+    [ -n "$progressed" ] \
+        || fail "publisher on node $n (shard $((n - 1))) made no progress for 10s after drain ($before_cnt -> $after_cnt)"
+done
+check_publishers_alive
+
+# Draining a second node without --force must be refused (3 copies need 3 nodes).
+code=0
+"$BIN" --server "$(url "$OTHER_NODE")" node drain "$OTHER_NODE" \
+    > "$DIR/drain2-refuse.out" 2> "$DIR/drain2-refuse.err" || code=$?
+expect "$code" 1 "second drain without --force exit code (stderr: $(cat "$DIR/drain2-refuse.err"))"
+grep -q -- "--force" "$DIR/drain2-refuse.err" \
+    || fail "second drain refusal missing --force guidance: $(cat "$DIR/drain2-refuse.err")"
+expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE stayed active after refusal"
+echo "   second drain (node $OTHER_NODE) refused without --force as expected"
+
+echo "== 2. undrain node $DRAIN_NODE"
+UNDRAIN_OUT=$(client "$OTHER_NODE" node undrain "$DRAIN_NODE")
+expect "$(node_col "$OTHER_NODE" "$DRAIN_NODE" 3)" "active" "node $DRAIN_NODE state after undrain"
+echo "   $UNDRAIN_OUT"
+
+echo "== 3. settings: --max-planned-moves 0 pauses drain, restoring it lets shards leave"
+OUT=$(client "$OTHER_NODE" config set --max-planned-moves 0)
+CFG_GET=$(client "$OTHER_NODE" config get)
+printf '%s\n' "$CFG_GET" | grep -qx "max-planned-moves: 0" \
+    || fail "config get did not show max-planned-moves: 0: $CFG_GET"
+
+BEFORE_PAUSE=$(open_shards_on_node "$OTHER_NODE" "$OTHER_NODE")
+[ "$BEFORE_PAUSE" -ge 1 ] || fail "node $OTHER_NODE has no open shards to pause drain"
+OUT=$(client "$OTHER_NODE" node drain "$OTHER_NODE")
+expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "draining" "node $OTHER_NODE state under paused moves"
+sleep 3
+AFTER_PAUSE=$(node_col "$OTHER_NODE" "$OTHER_NODE" 14)
+expect "$AFTER_PAUSE" "$BEFORE_PAUSE" "shards moved despite --max-planned-moves 0"
+INFO_PAUSED=$(client "$OTHER_NODE" info)
+printf '%s\n' "$INFO_PAUSED" | grep -q "moves: waiting=$BEFORE_PAUSE running=0 stalled=0" \
+    || fail "info did not show waiting=$BEFORE_PAUSE running=0 under paused moves: $INFO_PAUSED"
+echo "   paused drain held at $AFTER_PAUSE/$BEFORE_PAUSE shards for 3s"
+
+set_phase "move:drain2"
+drain2_start=$(date +%s%N)
+OUT=$(client "$OTHER_NODE" config set --max-planned-moves 8)
+seen_zero2=""
+for _ in $(seq 1 600); do
+    left=$(node_col "$OTHER_NODE" "$OTHER_NODE" 14)
+    if [ "$left" = "0" ]; then
+        seen_zero2=yes
+        break
+    fi
+    sleep 0.05
+done
+drain2_ms=$((($(date +%s%N) - drain2_start) / 1000000))
+[ -n "$seen_zero2" ] || fail "node $OTHER_NODE did not drain after restoring max-planned-moves within ${drain2_ms}ms"
+shards_open "$OTHER_NODE"
+set_phase "steady"
+echo "   node $OTHER_NODE drained to 0 shards in ${drain2_ms}ms after restoring max-planned-moves=8"
+
+# Undrained node $DRAIN_NODE must now hold shards again (replication 3 across the 3 active nodes).
+REGAINED=$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")
+[ "$REGAINED" -ge 1 ] || fail "undrained node $DRAIN_NODE did not receive any shards after draining node $OTHER_NODE"
+echo "   undrained node $DRAIN_NODE now holds $REGAINED open shard(s) again"
+
+OUT=$(client "$OTHER_NODE" node undrain "$OTHER_NODE")
+expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE active after undrain"
+check_publishers_alive
+
+echo "== 4. voter demote (node 1, first in leader order), continue, promote back, cancel-voters refusal"
+set_phase "voter:demote"
+demote_start=$(date +%s%N)
+DEMOTE_OUT=$(client 2 node demote 1)
+echo "   $DEMOTE_OUT"
+wait_voters 2 "2,3"
+wait_voters 1 "2,3"
+demote_ms=$((($(date +%s%N) - demote_start) / 1000000))
+echo "   voters are now 2,3 (took ${demote_ms}ms); verifying cluster and demoted node 1 continue serving"
+check_direct_node 1 "$Q1" "ops-direct-demoted" "demoted"
+before_n1=$(wc -l < "$DIR/lat.1")
+before_n2=$(wc -l < "$DIR/lat.2")
+sleep 0.5
+after_n1=$(wc -l < "$DIR/lat.1")
+after_n2=$(wc -l < "$DIR/lat.2")
+[ "$after_n1" -gt "$before_n1" ] || fail "demoted node 1 stopped serving publishes"
+[ "$after_n2" -gt "$before_n2" ] || fail "voter node 2 stopped serving publishes after demote"
+check_publishers_alive
+
+set_phase "voter:promote"
+promote_start=$(date +%s%N)
+PROMOTE_OUT=$(client 2 node promote 1)
+echo "   $PROMOTE_OUT"
+wait_voters 2 "1,2,3"
+wait_voters 1 "1,2,3"
+promote_ms=$((($(date +%s%N) - promote_start) / 1000000))
+set_phase "steady"
+echo "   voters restored to 1,2,3 (took ${promote_ms}ms)"
+
+code=0
+"$BIN" --server "$(url 1)" cluster cancel-voters \
+    > "$DIR/cancel.out" 2> "$DIR/cancel.err" || code=$?
+expect "$code" 1 "cluster cancel-voters without pending change exit code (stderr: $(cat "$DIR/cancel.err"))"
+grep -q "no voter change is pending" "$DIR/cancel.err" \
+    || fail "cluster cancel-voters refusal did not say no voter change is pending: $(cat "$DIR/cancel.err")"
+echo "   cluster cancel-voters with no pending change refused (exit $code): $(cat "$DIR/cancel.err")"
+
+echo "== 5. block and unblock non-voter node 4 and voter node $DRAIN_NODE (both hold shards)"
+# 5a. Non-voter node 4 (cannot learn of its block from the registry; stops
+#     admitting clients once freshness runs out, then rejoins after unblock).
+N4_BLOCK_SHARDS=$(open_shards_on_node "$OTHER_NODE" 4)
+[ "$N4_BLOCK_SHARDS" -ge 1 ] || fail "node 4 has no open shards to test block"
+BLOCK4_QUEUE=$(held_queue_for_node "$OTHER_NODE" 4)
+
+set_phase "move:block4"
+block4_start=$(date +%s%N)
+BLOCK4_OUT=$(client "$OTHER_NODE" node block 4)
+printf '%s\n' "$BLOCK4_OUT" | sed 's/^/   /'
+if printf '%s\n' "$BLOCK4_OUT" | grep -q "autobus node demote"; then
+    fail "node block on non-voter node 4 unexpectedly printed voter demote reminder: $BLOCK4_OUT"
+fi
+
+blocked4_settled=""
+for _ in $(seq 1 300); do
+    st=$(node_col "$OTHER_NODE" 4 3)
+    up=$(node_col "$OTHER_NODE" 4 4)
+    if [ "$st" = "blocked" ] && [ "$up" = "no" ]; then
+        blocked4_settled=yes
+        break
+    fi
+    sleep 0.05
+done
+[ -n "$blocked4_settled" ] || fail "node 4 did not settle to state=blocked up=no"
+shards_open "$OTHER_NODE"
+block4_ms=$((($(date +%s%N) - block4_start) / 1000000))
+set_phase "blocked:4"
+expect "$(open_shards_on_node "$OTHER_NODE" 4)" "0" "open shards on blocked node 4"
+echo "   non-voter node 4 blocked and all 4 shards reopened without it in ${block4_ms}ms"
+
+# A blocked node may serve reads until its last proof of contact expires (up to
+# node_timeout=5s); poll read until refused (<= 7s), then verify info refuses too.
+read4_refuse_ms=$(wait_blocked_read_refusal 4 "$BLOCK4_QUEUE" "$block4_start" "block4")
+b4code=0
+"$BIN" --server "$(url 4)" --timeout 1s info \
+    > "$DIR/block4-info.out" 2> "$DIR/block4-info.err" || b4code=$?
+expect "$b4code" 3 "blocked node 4 direct info exit code (stderr: $(cat "$DIR/block4-info.err"))"
+echo "   blocked node 4 refused client read after ${read4_refuse_ms}ms and info (exit 3 / 503)"
+
+check_publishers_alive
+for n in 1 2 3 4; do
+    wc -l < "$DIR/lat.$n" > "$DIR/before_blk4.$n"
+done
+for n in 1 2 3 4; do
+    before_cnt=$(cat "$DIR/before_blk4.$n")
+    progressed=""
+    for _ in $(seq 1 100); do
+        check_publishers_alive
+        after_cnt=$(wc -l < "$DIR/lat.$n")
+        if [ "$after_cnt" -gt "$before_cnt" ]; then
+            progressed=yes
+            break
+        fi
+        sleep 0.1
+    done
+    [ -n "$progressed" ] \
+        || fail "publisher on node $n (shard $((n - 1))) stalled while node 4 was blocked"
+done
+
+UNBLOCK4_OUT=$(client "$OTHER_NODE" node unblock 4)
+echo "   $UNBLOCK4_OUT"
+expect "$(node_col "$OTHER_NODE" 4 3)" "active" "node 4 state after unblock"
+nodes_up "$OTHER_NODE" 4
+nodes_up 4 4
+check_direct_node 4 "$Q1" "ops-direct-unblocked4" "unblocked4"
+set_phase "steady"
+check_publishers_alive
+echo "   node 4 unblocked, rejoined cluster (4 up), and serves directly again"
+
+# 5b. Voter node $DRAIN_NODE (--dry-run + real, voter demote reminder, client refusal,
+#     and moving shards back onto active node 4 for step 7).
+BLOCK_NODE="$DRAIN_NODE"
+BLOCK_SHARDS=$(open_shards_on_node "$OTHER_NODE" "$BLOCK_NODE")
+[ "$BLOCK_SHARDS" -ge 1 ] || fail "node $BLOCK_NODE has no open shards to test block"
+BLOCK_QUEUE=$(held_queue_for_node "$OTHER_NODE" "$BLOCK_NODE")
+
+DRY_BLOCK=$(client "$OTHER_NODE" node block "$BLOCK_NODE" --dry-run)
+expect "$(printf '%s\n' "$DRY_BLOCK" | head -n 1)" "dry run: nothing was changed" "node block --dry-run first line"
+printf '%s\n' "$DRY_BLOCK" | grep -q "autobus node demote $BLOCK_NODE" \
+    || fail "node block --dry-run on voter missing demote reminder: $DRY_BLOCK"
+expect "$(node_col "$OTHER_NODE" "$BLOCK_NODE" 3)" "active" "node $BLOCK_NODE state after block --dry-run"
+
+set_phase "move:block"
+block_start=$(date +%s%N)
+BLOCK_OUT=$(client "$OTHER_NODE" node block "$BLOCK_NODE")
+printf '%s\n' "$BLOCK_OUT" | sed 's/^/   /'
+printf '%s\n' "$BLOCK_OUT" | grep -q "autobus node demote $BLOCK_NODE" \
+    || fail "node block on voter missing demote reminder: $BLOCK_OUT"
+
+blocked_settled=""
+for _ in $(seq 1 300); do
+    st=$(node_col "$OTHER_NODE" "$BLOCK_NODE" 3)
+    up=$(node_col "$OTHER_NODE" "$BLOCK_NODE" 4)
+    if [ "$st" = "blocked" ] && [ "$up" = "no" ]; then
+        blocked_settled=yes
+        break
+    fi
+    sleep 0.05
+done
+[ -n "$blocked_settled" ] || fail "node $BLOCK_NODE did not settle to state=blocked up=no"
+shards_open "$OTHER_NODE"
+block_ms=$((($(date +%s%N) - block_start) / 1000000))
+set_phase "blocked:voter"
+expect "$(open_shards_on_node "$OTHER_NODE" "$BLOCK_NODE")" "0" "open shards on blocked node $BLOCK_NODE"
+echo "   node $BLOCK_NODE blocked and all 4 shards reopened without it in ${block_ms}ms"
+
+# Confirm the blocked voter stops taking reads within 7 s, then refuses info too.
+read_refuse_ms=$(wait_blocked_read_refusal "$BLOCK_NODE" "$BLOCK_QUEUE" "$block_start" "block")
+bcode=0
+"$BIN" --server "$(url "$BLOCK_NODE")" --timeout 1s info \
+    > "$DIR/block-info.out" 2> "$DIR/block-info.err" || bcode=$?
+expect "$bcode" 3 "blocked node $BLOCK_NODE direct info exit code (stderr: $(cat "$DIR/block-info.err"))"
+echo "   blocked node $BLOCK_NODE refused client read after ${read_refuse_ms}ms and info (exit 3 / 503)"
+
+# Confirm every background publisher (including the one started against $BLOCK_NODE,
+# which must have failed over via INFO.connect_urls) keeps making progress.
+check_publishers_alive
+for n in 1 2 3 4; do
+    wc -l < "$DIR/lat.$n" > "$DIR/before_blk.$n"
+done
+for n in 1 2 3 4; do
+    before_cnt=$(cat "$DIR/before_blk.$n")
+    progressed=""
+    for _ in $(seq 1 100); do
+        check_publishers_alive
+        after_cnt=$(wc -l < "$DIR/lat.$n")
+        if [ "$after_cnt" -gt "$before_cnt" ]; then
+            progressed=yes
+            break
+        fi
+        sleep 0.1
+    done
+    [ -n "$progressed" ] \
+        || fail "publisher on node $n (shard $((n - 1))) stalled while node $BLOCK_NODE was blocked"
+done
+
+UNBLOCK_OUT=$(client "$OTHER_NODE" node unblock "$BLOCK_NODE")
+echo "   $UNBLOCK_OUT"
+expect "$(node_col "$OTHER_NODE" "$BLOCK_NODE" 3)" "active" "node $BLOCK_NODE state after unblock"
+nodes_up "$OTHER_NODE" 4
+nodes_up "$BLOCK_NODE" 4
+check_direct_node "$BLOCK_NODE" "$Q1" "ops-direct-unblocked" "unblocked"
+set_phase "steady"
+check_publishers_alive
+echo "   node $BLOCK_NODE unblocked, rejoined cluster (4 up), and serves directly again"
+
+echo "== 6. stop publishers, read every acknowledged record from every node with --fail-on-gap"
+stop_publishers
+
+total_acked=0
+for s in 0 1 2 3; do
+    q=$(cat "$DIR/q.$s")
+    cnt=$(wc -l < "$DIR/acked.$s")
+    total_acked=$((total_acked + cnt))
+    [ "$cnt" -gt 10 ] || fail "shard $s queue $q had too few acknowledged records ($cnt)"
+    for n in 1 2 3 4; do
+        "$BIN" --server "$(url "$n")" read "$q" --fail-on-gap > "$DIR/read.s$s.n$n" 2> "$DIR/read.err" \
+            || fail "read $q at node $n failed: exit $?: $(cat "$DIR/read.err")"
+        if ! diff -u "$DIR/acked.$s" "$DIR/read.s$s.n$n" > "$DIR/diff.out"; then
+            head -n 40 "$DIR/diff.out" >&2
+            fail "mismatch reading $q (shard $s) from node $n"
+        fi
+    done
+done
+if [ -f "$DIR/direct.acked" ]; then
+    while IFS="$(printf '\t')" read -r dq dpay; do
+        for n in 1 2 3 4; do
+            got=$("$BIN" --server "$(url "$n")" read "$dq" --fail-on-gap 2> "$DIR/read.err") \
+                || fail "read direct queue $dq at node $n failed: $(cat "$DIR/read.err")"
+            expect "$got" "$dpay" "direct queue $dq payload at node $n"
+        done
+    done < "$DIR/direct.acked"
+fi
+echo "   verified all $total_acked acknowledged records across 4 queues from all 4 nodes (--fail-on-gap)"
+
+# Compute max ack wait during moves, by phase, and overall.
+cat "$DIR"/lat.* > "$DIR/lat.all"
+MOVE_MAX=$(awk '$2 ~ /^move:/ { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+ALL_MAX=$(awk '{ if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+MOVE_MS=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $1 }')
+MOVE_PHASE=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $2 }')
+MOVE_NODE=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $3 }')
+MOVE_SHARD=$(printf '%s\n' "$MOVE_MAX" | awk '{ print $4 }')
+ALL_MS=$(printf '%s\n' "$ALL_MAX" | awk '{ print $1 }')
+ALL_PHASE=$(printf '%s\n' "$ALL_MAX" | awk '{ print $2 }')
+ALL_NODE=$(printf '%s\n' "$ALL_MAX" | awk '{ print $3 }')
+ALL_SHARD=$(printf '%s\n' "$ALL_MAX" | awk '{ print $4 }')
+
+VOTER_MAX=$(awk '$2 ~ /^voter:/ { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+VOTER_MS=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $1 }')
+VOTER_PHASE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $2 }')
+VOTER_NODE=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $3 }')
+VOTER_SHARD=$(printf '%s\n' "$VOTER_MAX" | awk '{ print $4 }')
+
+echo "== 7. drain node 4, check remove refusal with copy lifetime, shorten retention, remove node 4"
+N4_BEFORE=$(open_shards_on_node 1 4)
+[ "$N4_BEFORE" -ge 1 ] || fail "node 4 holds no open shards before step 7"
+echo "   node 4 holds $N4_BEFORE open shard(s) before drain"
+
+drain4_start=$(date +%s%N)
+DRAIN4_OUT=$(client 1 node drain 4)
+printf '%s\n' "$DRAIN4_OUT" | sed 's/^/   /'
+seen_zero4=""
+for _ in $(seq 1 600); do
+    st=$(node_col 1 4 3)
+    left=$(node_col 1 4 14)
+    expect "$st" "draining" "node 4 state while draining"
+    if [ "$left" = "0" ]; then
+        seen_zero4=yes
+        break
+    fi
+    sleep 0.05
+done
+drain4_ms=$((($(date +%s%N) - drain4_start) / 1000000))
+[ -n "$seen_zero4" ] || fail "node 4 did not reach 0 shards to leave within ${drain4_ms}ms"
+shards_open 1
+expect "$(open_shards_on_node 1 4)" "0" "open shards on drained node 4"
+echo "   node 4 drained to 0 shards in ${drain4_ms}ms"
+
+# Without --force, node remove 4 must refuse and show how long it still holds copies.
+code=0
+"$BIN" --server "$(url 1)" node remove 4 \
+    > "$DIR/rem4-early.out" 2> "$DIR/rem4-early.err" || code=$?
+expect "$code" 1 "early node remove 4 exit code (stderr: $(cat "$DIR/rem4-early.err"))"
+grep -q "retained copies" "$DIR/rem4-early.err" \
+    || fail "early node remove 4 refusal missing retained copies explanation: $(cat "$DIR/rem4-early.err")"
+grep -q "trimmed in about " "$DIR/rem4-early.err" \
+    || fail "early node remove 4 refusal missing copy lifetime duration: $(cat "$DIR/rem4-early.err")"
+sed 's/^/   /' "$DIR/rem4-early.err"
+
+# Shorten retention just above the default 2-minute dedup window (122s > 120s).
+RET_OUT=$(client 1 config set --retention 122s --force)
+echo "   $RET_OUT"
+CFG_RET=$(client 1 config get)
+printf '%s\n' "$CFG_RET" | grep -qx "retention: 2m2s" \
+    || fail "config get did not show retention: 2m2s: $CFG_RET"
+
+# Wait for marks and retention trimming to clear node 4's retained copies.
+trim_wait_start=$(date +%s)
+copies_gone=""
+for iter in $(seq 1 150); do
+    dcode=0
+    "$BIN" --server "$(url 1)" node remove 4 --dry-run \
+        > "$DIR/rem4-dry.out" 2> "$DIR/rem4-dry.err" || dcode=$?
+    if [ "$dcode" -eq 0 ]; then
+        copies_gone=yes
+        break
+    fi
+    if [ $((iter % 15)) -eq 1 ]; then
+        elapsed=$(($(date +%s) - trim_wait_start))
+        rem_line=$(grep "trimmed in about " "$DIR/rem4-dry.err" | head -n 1 || cat "$DIR/rem4-dry.err")
+        echo "   waiting for node 4 copies to trim (${elapsed}s elapsed): $rem_line"
+    fi
+    sleep 2
+done
+trim_wait_s=$(($(date +%s) - trim_wait_start))
+[ -n "$copies_gone" ] \
+    || fail "node 4 copies did not trim within ${trim_wait_s}s; last refusal: $(cat "$DIR/rem4-dry.err")"
+expect "$(head -n 1 "$DIR/rem4-dry.out")" "dry run: nothing was changed" "node remove 4 --dry-run first line"
+expect "$(node_col 1 4 3)" "draining" "node 4 state stayed draining after remove --dry-run"
+echo "   node 4 copies trimmed after ${trim_wait_s}s; removing node 4 without --force"
+
+REM4_OUT=$(client 1 --timeout 30s node remove 4)
+echo "   $REM4_OUT"
+expect "$(node_col 1 4 3)" "removed" "node 4 state after remove"
+expect "$(node_col 1 4 4)" "no" "node 4 up column after remove"
+
+# Node 4's process must exit on its own (non-zero) and log why it stopped.
+pid4=$(cat "$DIR/pid4")
+exited4=""
+for _ in $(seq 1 200); do
+    if ! kill -0 "$pid4" 2>/dev/null; then
+        exited4=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$exited4" ] || fail "removed node 4 process (pid $pid4) did not exit within 20s"
+code4=0
+{ wait "$pid4" || code4=$?; } 2> /dev/null
+rm -f "$DIR/pid4"
+[ "$code4" -ne 0 ] || fail "removed node 4 exited with 0, expected non-zero"
+grep -q "an operator removed this node from the cluster" "$DIR/run4.log" \
+    || fail "removed node 4 log did not explain removal: $(tail -n 20 "$DIR/run4.log")"
+echo "   node 4 exited on its own (code=$code4): $(grep 'an operator removed this node from the cluster' "$DIR/run4.log" | tail -n 1)"
+
+# Starting removed node 4 again must exit on its own (non-zero) with the same reason.
+"$BIN" run --data "$DIR/n4" >> "$DIR/run4-restart.log" 2>&1 &
+pid4_restart=$!
+PIDS="$PIDS $pid4_restart"
+echo "$pid4_restart" > "$DIR/pid4"
+exited4_restart=""
+for _ in $(seq 1 200); do
+    if ! kill -0 "$pid4_restart" 2>/dev/null; then
+        exited4_restart=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$exited4_restart" ] \
+    || fail "restarted removed node 4 process (pid $pid4_restart) did not exit within 20s"
+code4_restart=0
+{ wait "$pid4_restart" || code4_restart=$?; } 2> /dev/null
+rm -f "$DIR/pid4"
+[ "$code4_restart" -ne 0 ] || fail "restarted removed node 4 exited with 0, expected non-zero"
+grep -q "an operator removed this node from the cluster" "$DIR/run4-restart.log" \
+    || fail "restarted removed node 4 log did not explain removal: $(tail -n 20 "$DIR/run4-restart.log")"
+echo "   restarted node 4 exited on its own (code=$code4_restart): $(grep 'an operator removed this node from the cluster' "$DIR/run4-restart.log" | tail -n 1)"
+
+nodes_up 1 3
+shards_open 1
+
+echo "== metrics"
+echo "   total acknowledged records: $total_acked"
+echo "   drain 1 (node $DRAIN_NODE) duration to 0 shards: ${drain1_ms} ms"
+echo "   drain 2 (node $OTHER_NODE) duration to 0 shards: ${drain2_ms} ms"
+echo "   block (node 4, non-voter) duration to 4 shards open: ${block4_ms} ms (read refused after ${read4_refuse_ms} ms)"
+echo "   block (node $BLOCK_NODE, voter) duration to 4 shards open: ${block_ms} ms (read refused after ${read_refuse_ms} ms)"
+echo "   drain 4 (node 4) duration to 0 shards: ${drain4_ms} ms"
+echo "   node 4 copy trim wait at 122s retention: ${trim_wait_s} s"
+echo "   voter demote (node 1) duration: ${demote_ms} ms"
+echo "   voter promote (node 1) duration: ${promote_ms} ms"
+echo "   max publish ack wait during a move: ${MOVE_MS} ms (phase=${MOVE_PHASE} node=${MOVE_NODE} shard=${MOVE_SHARD})"
+echo "   max publish ack wait during voter change: ${VOTER_MS} ms (phase=${VOTER_PHASE} node=${VOTER_NODE} shard=${VOTER_SHARD})"
+echo "   max publish ack wait overall: ${ALL_MS} ms (phase=${ALL_PHASE} node=${ALL_NODE} shard=${ALL_SHARD})"
+echo "   max publish ack wait by phase:"
+awk '
+{
+    ph = $2
+    ms = $1 + 0
+    if (!(ph in seen)) {
+        order[++n] = ph
+        seen[ph] = 1
+        max[ph] = -1
+    }
+    if (ms >= max[ph]) {
+        max[ph] = ms
+        node[ph] = $3
+        shard[ph] = $4
+        msg[ph] = $5
+    }
+}
+END {
+    for (i = 1; i <= n; i++) {
+        ph = order[i]
+        printf "      %-16s %5d ms (node=%s shard=%s msg=%s)\n", ph, max[ph], node[ph], shard[ph], msg[ph]
+    }
+}' "$DIR/lat.all"
+for s in 0 1 2 3; do
+    sline=$(awk -v s="$s" '$2 ~ /^move:/ && $4 == s { if ($1 + 0 >= max) { max = $1 + 0; line = $0 } } END { if (line == "") print "0 none - - -"; else print line }' "$DIR/lat.all")
+    smax=$(printf '%s\n' "$sline" | awk '{ print $1 }')
+    sphase=$(printf '%s\n' "$sline" | awk '{ print $2 }')
+    echo "   shard $s max move ack wait: ${smax} ms (phase=${sphase})"
+done
+
+if [ "$MOVE_MS" -gt 1000 ] && [ "$MOVE_SHARD" != "-" ]; then
+    echo "WARNING: publish ack wait during a move exceeded 1000 ms on shard $MOVE_SHARD:" >&2
+    "$BIN" --server "$(url 1)" shard info "$MOVE_SHARD" >&2 || true
+fi
+
+echo "== stop"
+stop 3 TERM 0
+stop 2 TERM 0
+stop 1 TERM 0
+echo "e2e-operator: ok"

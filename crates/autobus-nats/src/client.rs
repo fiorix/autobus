@@ -26,14 +26,15 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
     ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse, ConfigSetRequest,
-    ConfigSetResponse, KeyListRequest, KeyListResponse, NodeDemoteRequest, NodeDemoteResponse,
-    NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
-    NodePromoteResponse, NodeUndrainRequest, NodeUndrainResponse, ShardAbandonEpochRequest,
-    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
-    ShardForceEndPlanRequest, ShardForceEndPlanResponse, ShardForceEndRequest,
-    ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
-    ShardListResponse, TokenCreateRequest, TokenCreateResponse, TokenListRequest,
-    TokenListResponse,
+    ConfigSetResponse, KeyListRequest, KeyListResponse, NodeBlockRequest, NodeBlockResponse,
+    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest,
+    NodeListResponse, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
+    NodeRemoveResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
+    NodeUndrainResponse, ShardAbandonEpochRequest, ShardAbandonEpochResponse,
+    ShardConfirmStopRequest, ShardConfirmStopResponse, ShardForceEndPlanRequest,
+    ShardForceEndPlanResponse, ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest,
+    ShardInfoResponse, ShardListRequest, ShardListResponse, TokenCreateRequest,
+    TokenCreateResponse, TokenListRequest, TokenListResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -512,6 +513,59 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<NodeUndrainResponse>(&payload)
+    }
+
+    /// Shuts a node out of the cluster via `$AB.API.NODE.BLOCK` (admin
+    /// permission).
+    pub async fn block_node(
+        &self,
+        req: &NodeBlockRequest,
+    ) -> Result<NodeBlockResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeBlockRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.BLOCK",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeBlockResponse>(&payload)
+    }
+
+    /// Lets a blocked node back into the cluster via `$AB.API.NODE.UNBLOCK`
+    /// (admin permission).
+    pub async fn unblock_node(
+        &self,
+        req: &NodeUnblockRequest,
+    ) -> Result<NodeUnblockResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeUnblockRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.UNBLOCK",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeUnblockResponse>(&payload)
+    }
+
+    /// Permanently removes a node via `$AB.API.NODE.REMOVE` (admin permission).
+    pub async fn remove_node(
+        &self,
+        req: &NodeRemoveRequest,
+    ) -> Result<NodeRemoveResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("NodeRemoveRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.NODE.REMOVE",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<NodeRemoveResponse>(&payload)
     }
 
     /// Updates mutable cluster settings via `$AB.API.CONFIG.SET` (admin

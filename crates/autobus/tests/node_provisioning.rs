@@ -6,8 +6,11 @@
 //! durability.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use autobus_node::local::Export;
 
 const BIN: &str = env!("CARGO_BIN_EXE_autobus");
 
@@ -334,6 +337,163 @@ fn listing(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     }
     found.sort();
     found
+}
+
+fn inspect(data: &Path, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["local", "inspect", "--data"])
+        .arg(data)
+        .args(extra)
+        .output()
+        .expect("inspect runs")
+}
+
+#[test]
+fn a_look_into_a_node_changes_nothing_and_tells_what_it_cannot_read() {
+    let dir = scratch("inspect");
+    let (data, meta) = (dir.join("data"), dir.join("meta"));
+    // Whatever is not a node stays as it is.
+    fs::create_dir_all(&data).expect("a directory");
+    for place in [&data, &dir.join("absent")] {
+        let output = inspect(place, &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(stderr(&output).contains("not an initialised data directory"));
+        assert!(is_empty_or_absent(place));
+    }
+
+    let meta_dir = meta.to_str().expect("a path");
+    let made = init(&data, &dir.join("admin"), &["--meta-dir", meta_dir]);
+    assert!(made.status.success(), "{made:?}");
+    let before = [listing(&data), listing(&meta)];
+    let look = |extra: &[&str]| {
+        let output = inspect(&data, extra);
+        let text = String::from_utf8(output.stdout).expect("text");
+        assert_eq!([listing(&data), listing(&meta)], before);
+        (output.status.code(), text)
+    };
+    let (code, text) = look(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    for line in ["node: 1", "last_run: -", "missing_files: -"] {
+        assert!(text.lines().any(|found| found == line), "{line}: {text}");
+    }
+    assert!(text.contains("records: not read"), "{text}");
+    let (code, text) = look(&["--verify-crc"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("records: read and checked"), "{text}");
+    let (code, text) = look(&["--verify-crc", "--json"]);
+    assert_eq!(code, Some(0), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("one object");
+    assert_eq!(json["node"], 1);
+    assert_eq!(json["store"]["checked"]["disk_full"], false);
+    let registry = &json["registry"];
+    assert_eq!(registry["refused"], serde_json::Value::Null);
+    assert_eq!(registry["voters"], serde_json::json!(["1"]));
+    assert_eq!(registry["nodes"][0]["state"], "active");
+    assert_eq!(registry["cluster_id"], json["identity"]["cluster_id"]);
+
+    // The rest can be seen if one of the two cannot be read.
+    let node_file = meta.join("node.json");
+    let whole = fs::read(&node_file).expect("readable");
+    fs::write(&node_file, "{").expect("written");
+    let output = inspect(&data, &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one object");
+    assert!(json["identity"]["error"].is_string(), "{json}");
+    assert_eq!(json["registry"], serde_json::Value::Null);
+    assert_eq!(json["store"]["missing_files"], serde_json::json!([]));
+    fs::write(&node_file, whole).expect("written");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn export(data: &Path, out: &Path, extra: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["local", "snapshot-export", "--data"])
+        .arg(data)
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .output()
+        .expect("the export runs")
+}
+
+#[test]
+fn a_registry_is_exported_whole_or_by_force() {
+    let dir = scratch("export");
+    let (data, file) = (dir.join("data"), dir.join("one.snapshot"));
+    let made = init(&data, &dir.join("admin"), &[]);
+    assert!(made.status.success(), "{made:?}");
+    let before = listing(&data);
+    let output = export(&data, &file, &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one object");
+    assert_eq!((&json["node"], &json["whole"]), (&1.into(), &true.into()));
+    let bytes = fs::read(&file).expect("the file");
+    let read = Export::from_file(&bytes).expect("whole");
+    assert_eq!(read.state.through.0, json["slot"]);
+    assert_eq!(read.to_file(), bytes);
+    let mode = fs::metadata(&file).expect("the file").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // It never writes over a file, which can be the last good export.
+    let again = export(&data, &file, &[]);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert_eq!(fs::read(&file).expect("the file"), bytes);
+    // A file that is not as it was written is found out.
+    for (what, damaged) in [
+        (
+            "a byte",
+            [&bytes[..60], &[!bytes[60]], &bytes[61..]].concat(),
+        ),
+        ("the end", bytes[..bytes.len() - 1].to_vec()),
+        ("most", bytes[..12].to_vec()),
+        ("all", Vec::new()),
+    ] {
+        assert!(Export::from_file(&damaged).is_err(), "{what}");
+    }
+
+    // One byte of the log is damaged. What comes before it is still there.
+    let log = data.join("registry/log");
+    let mut damaged = fs::read(&log).expect("the log");
+    let at = damaged.len() / 2;
+    damaged[at] ^= 1;
+    fs::write(&log, damaged).expect("written");
+    let output = inspect(&data, &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let seen: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one object");
+    let why = seen["registry"]["refused"].as_str().expect("a reason");
+    assert!(why.contains("corrupt registry"), "{why}");
+    assert_eq!(seen["registry"]["voters"], serde_json::json!(["1"]));
+    let other = dir.join("two.snapshot");
+    let refused = export(&data, &other, &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(stderr(&refused).contains("--force"), "{refused:?}");
+    assert!(!other.exists());
+    let forced = export(&data, &other, &["--force"]);
+    assert_eq!(forced.status.code(), Some(0), "{forced:?}");
+    let left = Export::from_file(&fs::read(&other).expect("the file")).expect("whole");
+    assert!(!left.is_whole);
+    assert!(left.state.through <= read.state.through);
+    assert_eq!(listing(&data).len(), before.len());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_registry_of_another_cluster_is_not_exported() {
+    let dir = scratch("export-other");
+    let (data, other) = (dir.join("data"), dir.join("other"));
+    for (place, key) in [(&data, "admin"), (&other, "admin-2")] {
+        let made = init(place, &dir.join(key), &[]);
+        assert!(made.status.success(), "{made:?}");
+    }
+    fs::rename(data.join("registry"), dir.join("own")).expect("moved away");
+    fs::rename(other.join("registry"), data.join("registry")).expect("moved in");
+    let output = inspect(&data, &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let file = dir.join("snapshot");
+    let refused = export(&data, &file, &["--force"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(!file.exists());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

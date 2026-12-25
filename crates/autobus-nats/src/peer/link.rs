@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{ClusterId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
+use autobus_core::id::{ClusterId, GenerationId, Incarnation, NodeId, NodeKey, ReplicaId, Slot};
 use autobus_core::peer::{FRAME_BYTES, LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Genesis, NodeState, RegistryView};
 use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest};
@@ -30,11 +30,11 @@ use crate::peer::manager::{
 use crate::peer::proto::{
     ClientAuth, ClientHello, ConnectHello, DecodedFrame, FrameDecoder, HandshakeReject,
     HandshakeRole, JoinHello, JoinServerHello, JoinSubmit, LOCAL_CAPABILITIES,
-    MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, PeerFrame, ProbeHello, ProbeReply,
-    ServerAuthAck, ServerHandshakeMsg, ServerHello, TranscriptInput, WIRE_VERSION_MAX,
-    WIRE_VERSION_MIN, build_join_challenge_transcript, build_join_submit_transcript,
-    build_link_transcript, build_probe_transcript, encode_message_frames, negotiate_version,
-    peer_endpoint_url,
+    MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, NodeRemovedTranscriptInput, PeerFrame,
+    ProbeHello, ProbeReply, ServerAuthAck, ServerHandshakeMsg, ServerHello, TranscriptInput,
+    WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_join_challenge_transcript,
+    build_join_submit_transcript, build_link_transcript, build_node_removed_transcript,
+    build_probe_transcript, encode_message_frames, negotiate_version, peer_endpoint_url,
 };
 use crate::peer::signer::{NodeSigner, verify_node_signature};
 use crate::peer::{DisconnectReason, PeerEvent, PeerSendError};
@@ -362,9 +362,9 @@ async fn maybe_catch_up(
     let needs_catchup = match view.nodes.get(&remote_node) {
         None => true,
         Some(node) => {
-            remote_boot.is_some_and(|claimed| node.boot.is_none_or(|cur| claimed > cur))
-                || (remote_slot > view.applied
-                    && !matches!(node.state, NodeState::Active | NodeState::Draining))
+            node.state != NodeState::Removed
+                && (remote_boot.is_some_and(|claimed| node.boot.is_none_or(|cur| claimed > cur))
+                    || (remote_slot > view.applied && node.state == NodeState::Blocked))
         }
     };
     if !needs_catchup {
@@ -401,44 +401,122 @@ pub(crate) fn is_incarnation_banned(view: &RegistryView, node: NodeId, boot: Opt
     })
 }
 
+/// Unsigned peer-view validation rejection.
+///
+/// Separating `NodeRemoved { slot }` from wire [`HandshakeReject`] guarantees
+/// that every inbound refusal signs the removal transcript before writing to
+/// the wire rather than sending an unsigned placeholder signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PeerViewReject {
+    /// Node is blocked by an operator.
+    NodeBlocked,
+    /// Node was permanently removed at `slot` (`NodeView::changed`).
+    NodeRemoved { slot: Slot },
+    /// Peer's or local node's boot incarnation is permanently banned.
+    BootBanned,
+    /// Any other structured rejection.
+    Other(HandshakeReject),
+}
+
+impl PeerViewReject {
+    /// Converts this rejection into a local-only [`HandshakeReject`] for
+    /// [`HandshakeError::LocalReject`] (never sent over the wire).
+    pub(crate) fn into_local_reject(self) -> HandshakeReject {
+        match self {
+            Self::NodeBlocked => HandshakeReject::NodeBlocked,
+            Self::NodeRemoved { slot } => HandshakeReject::NodeRemoved {
+                slot,
+                signature: [0u8; 64],
+            },
+            Self::BootBanned => HandshakeReject::BootBanned,
+            Self::Other(reject) => reject,
+        }
+    }
+
+    /// Converts this rejection into a wire [`HandshakeReject`], signing
+    /// [`HandshakeReject::NodeRemoved`] with the acceptor's Ed25519 node key.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn into_wire_reject(
+        self,
+        signer: &NodeSigner,
+        cluster_id: ClusterId,
+        recovery_generation: GenerationId,
+        dialer_node: NodeId,
+        acceptor_node: NodeId,
+        dialer_nonce: &[u8; 32],
+    ) -> Result<HandshakeReject, HandshakeError> {
+        match self {
+            Self::NodeBlocked => Ok(HandshakeReject::NodeBlocked),
+            Self::NodeRemoved { slot } => {
+                let transcript = build_node_removed_transcript(&NodeRemovedTranscriptInput {
+                    cluster_id,
+                    recovery_generation,
+                    dialer_node,
+                    acceptor_node,
+                    dialer_nonce,
+                    removed_slot: slot,
+                });
+                let signature = signer
+                    .sign(&transcript)
+                    .map_err(|e| HandshakeError::Transport(e.to_string()))?;
+                Ok(HandshakeReject::NodeRemoved { slot, signature })
+            }
+            Self::BootBanned => Ok(HandshakeReject::BootBanned),
+            Self::Other(reject) => Ok(reject),
+        }
+    }
+}
+
 pub(crate) fn validate_peer_in_view(
     view: &RegistryView,
     local: PeerId,
     remote_node: NodeId,
     remote_boot: Option<Slot>,
     class: LinkClass,
-) -> Result<NodeKey, HandshakeReject> {
+) -> Result<NodeKey, PeerViewReject> {
     if remote_node == local.node {
-        return Err(HandshakeReject::Protocol("self peer connection".into()));
+        return Err(PeerViewReject::Other(HandshakeReject::Protocol(
+            "self peer connection".into(),
+        )));
     }
     if is_incarnation_banned(view, local.node, local.boot) {
-        return Err(HandshakeReject::NodeNotAllowed);
+        return Err(PeerViewReject::BootBanned);
     }
     if (remote_boot.is_none() || local.boot.is_none()) && class == LinkClass::Data {
-        return Err(HandshakeReject::ClassNotAllowedBeforeBoot);
+        return Err(PeerViewReject::Other(
+            HandshakeReject::ClassNotAllowedBeforeBoot,
+        ));
     }
     let Some(node_view) = view.nodes.get(&remote_node) else {
-        return Err(HandshakeReject::UnknownNode);
+        return Err(PeerViewReject::Other(HandshakeReject::UnknownNode));
     };
-    if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
-        return Err(HandshakeReject::NodeNotAllowed);
+    match node_view.state {
+        NodeState::Active | NodeState::Draining => {}
+        NodeState::Blocked => return Err(PeerViewReject::NodeBlocked),
+        NodeState::Removed => {
+            return Err(PeerViewReject::NodeRemoved {
+                slot: node_view.changed,
+            });
+        }
     }
     if is_incarnation_banned(view, remote_node, remote_boot) {
-        return Err(HandshakeReject::NodeNotAllowed);
+        return Err(PeerViewReject::BootBanned);
     }
     if let Some(claimed) = remote_boot {
         if let Some(current) = node_view.boot
             && claimed < current
         {
-            return Err(HandshakeReject::StaleBoot { current });
+            return Err(PeerViewReject::Other(HandshakeReject::StaleBoot {
+                current,
+            }));
         }
         // Reject a claimed boot slot that the local applied view already
         // covers without recording that boot for this node.
         if view.applied >= claimed && node_view.boot != Some(claimed) {
-            return Err(HandshakeReject::Protocol(format!(
+            return Err(PeerViewReject::Other(HandshakeReject::Protocol(format!(
                 "claimed boot slot {claimed} is refuted by applied slot {}",
                 view.applied
-            )));
+            ))));
         }
     }
     Ok(node_view.key)
@@ -1328,17 +1406,36 @@ pub(crate) async fn run_inbound_connection<S>(
     // Register atomically under the links lock BEFORE answering ServerAuthAck::Ok
     // so any block, removal, supersede, or local boot change applied while the
     // handshake was parked rejects the link instead of admitting it.
-    if let Err(reject) =
+    if let Err(view_reject) =
         state.register_link(origin, pair.outbound.clone(), close_tx, &admitted.admission)
     {
-        state.record_handshake_failure(
-            origin.peer.node,
-            origin.class,
-            false,
-            HandshakeError::LocalReject(reject.clone()),
-        );
-        let _ =
-            send_binary_frame(&mut ws, ServerAuthAck::Reject(reject).to_bytes(), deadline).await;
+        let wire_reject = match admitted.admission.generation {
+            Some(generation) => view_reject.into_wire_reject(
+                &state.signer,
+                admitted.cluster_id,
+                generation,
+                origin.peer.node,
+                admitted.admission.local.node,
+                &admitted.dialer_nonce,
+            ),
+            None => Ok(view_reject.into_local_reject()),
+        };
+        match wire_reject {
+            Ok(reject) => {
+                state.record_handshake_failure(
+                    origin.peer.node,
+                    origin.class,
+                    false,
+                    HandshakeError::LocalReject(reject.clone()),
+                );
+                let _ =
+                    send_binary_frame(&mut ws, ServerAuthAck::Reject(reject).to_bytes(), deadline)
+                        .await;
+            }
+            Err(err) => {
+                state.record_handshake_failure(origin.peer.node, origin.class, false, err);
+            }
+        }
         let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.send(Message::Close(None))).await;
         let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws.close(None)).await;
         return;
@@ -1423,12 +1520,12 @@ where
     let pair = LinkOutbound::create(origin.class, max_bytes, max_msgs);
     let (close_tx, close_rx) = watch::channel::<Option<DisconnectReason>>(None);
 
-    if let Err(reject) =
+    if let Err(view_reject) =
         state.register_link(origin, pair.outbound.clone(), close_tx, &admitted.admission)
     {
         let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.send(Message::Close(None))).await;
         let _ = tokio::time::timeout(WRITER_FLUSH_GRACE, ws_tx.close()).await;
-        return Err(HandshakeError::LocalReject(reject));
+        return Err(HandshakeError::LocalReject(view_reject.into_local_reject()));
     }
 
     let reason =
@@ -1440,6 +1537,8 @@ where
 struct AdmittedPeer {
     peer: PeerId,
     class: LinkClass,
+    cluster_id: ClusterId,
+    dialer_nonce: [u8; 32],
     admission: LinkAdmission,
 }
 
@@ -1560,7 +1659,15 @@ where
     let peer_key =
         match validate_peer_in_view(&view, local, hello.node, hello.boot_slot, hello.class) {
             Ok(key) => key,
-            Err(reject) => {
+            Err(view_reject) => {
+                let reject = view_reject.into_wire_reject(
+                    &state.signer,
+                    view.cluster.cluster_id,
+                    effective_gen,
+                    hello.node,
+                    local.node,
+                    &hello.nonce,
+                )?;
                 let _ = send_binary_frame(
                     ws,
                     ServerHandshakeMsg::Reject(reject.clone()).to_bytes(),
@@ -1669,6 +1776,8 @@ where
             boot: hello.boot_slot,
         },
         class: hello.class,
+        cluster_id: view.cluster.cluster_id,
+        dialer_nonce: hello.nonce,
         admission: LinkAdmission {
             local,
             generation: Some(effective_gen),
@@ -1677,6 +1786,47 @@ where
             from_join: false,
         },
     })
+}
+
+/// Validates a remote [`HandshakeReject`] received by an outbound dialer.
+///
+/// [`HandshakeReject::NodeRemoved`] must carry a valid Ed25519 signature by
+/// `target_node`'s pinned key (which must be an active or draining member in
+/// the dialer's local view) over [`build_node_removed_transcript`]. An
+/// unverifiable removal refusal or one from an unknown/shut-out node is
+/// downgraded to a local rejection so the dialer treats it as an ordinary
+/// failed handshake and never halts on unauthenticated input.
+fn verify_remote_reject(
+    view: &RegistryView,
+    local_gen: GenerationId,
+    local_node: NodeId,
+    target_node: NodeId,
+    dialer_nonce: &[u8; 32],
+    reason: HandshakeReject,
+) -> HandshakeError {
+    match reason {
+        HandshakeReject::NodeRemoved { slot, signature } => {
+            let Some(acceptor) = view.nodes.get(&target_node) else {
+                return HandshakeError::LocalReject(HandshakeReject::UnknownNode);
+            };
+            if !matches!(acceptor.state, NodeState::Active | NodeState::Draining) {
+                return HandshakeError::LocalReject(HandshakeReject::BadSignature);
+            }
+            let transcript = build_node_removed_transcript(&NodeRemovedTranscriptInput {
+                cluster_id: view.cluster.cluster_id,
+                recovery_generation: local_gen,
+                dialer_node: local_node,
+                acceptor_node: target_node,
+                dialer_nonce,
+                removed_slot: slot,
+            });
+            if verify_node_signature(acceptor.key, &transcript, &signature).is_err() {
+                return HandshakeError::LocalReject(HandshakeReject::BadSignature);
+            }
+            HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, signature })
+        }
+        other => HandshakeError::Rejected(other),
+    }
 }
 
 async fn handshake_outbound<Tx, Rx>(
@@ -1718,7 +1868,16 @@ where
     let second = recv_handshake_frame(ws_rx, deadline).await?;
     let server_hello = match ServerHandshakeMsg::from_slice(&second) {
         Ok(ServerHandshakeMsg::Hello(h)) => *h,
-        Ok(ServerHandshakeMsg::Reject(reason)) => return Err(HandshakeError::Rejected(reason)),
+        Ok(ServerHandshakeMsg::Reject(reason)) => {
+            return Err(verify_remote_reject(
+                &view,
+                local_gen,
+                local.node,
+                target_node,
+                &dialer_nonce,
+                reason,
+            ));
+        }
         Err(err) => {
             return Err(HandshakeError::LocalReject(HandshakeReject::Protocol(
                 err.to_string(),
@@ -1802,7 +1961,7 @@ where
         server_hello.boot_slot,
         class,
     )
-    .map_err(HandshakeError::LocalReject)?;
+    .map_err(|r| HandshakeError::LocalReject(r.into_local_reject()))?;
 
     if verified_with_key != Some(peer_key)
         && verify_node_signature(peer_key, &server_transcript, &server_hello.signature).is_err()
@@ -1849,6 +2008,8 @@ where
                 boot: server_hello.boot_slot,
             },
             class,
+            cluster_id: view.cluster.cluster_id,
+            dialer_nonce,
             admission: LinkAdmission {
                 local,
                 generation: Some(local_gen),
@@ -1857,7 +2018,14 @@ where
                 from_join: false,
             },
         }),
-        Ok(ServerAuthAck::Reject(reason)) => Err(HandshakeError::Rejected(reason)),
+        Ok(ServerAuthAck::Reject(reason)) => Err(verify_remote_reject(
+            &view,
+            local_gen,
+            local.node,
+            target_node,
+            &dialer_nonce,
+            reason,
+        )),
         Err(err) => Err(HandshakeError::LocalReject(HandshakeReject::Protocol(
             err.to_string(),
         ))),

@@ -21,16 +21,18 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{
     JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage, Reply,
 };
-use autobus_nats::peer::{HandshakeError, PeerEvent, PeerHandle, PeerReceivers, PeerSendError};
+use autobus_nats::peer::{
+    HandshakeError, HandshakeReject, PeerEvent, PeerHandle, PeerReceivers, PeerSendError,
+};
 use autobus_registry::{Inbox, Outbox, token_hash};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::core::Probe;
 use crate::daemon::Notice;
-use crate::host::{Handle, LinkEvent, LinkEvents, Links, SystemClock};
+use crate::host::{Dial, Handle, LinkEvent, LinkEvents, Links, Reached, SystemClock};
 
-/// How long a probe of another node's address may take. A voter holds a
-/// boot back for the answer, so it is short.
+/// How long a probe of another node's address may take at most. A voter
+/// holds a boot back for the answer, so it is short.
 const PROBE_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the admission of one node may take, from its request to its
@@ -84,6 +86,13 @@ impl Outbox for Wire {
     }
 }
 
+impl Dial for PeerHandle {
+    fn reach(&self, url: String, key: NodeKey) -> Reached {
+        let peer = self.clone();
+        Box::pin(async move { peer.probe(&url, Some(key), PROBE_WAIT).await.is_ok() })
+    }
+}
+
 /// The links as the host loop uses them.
 pub(crate) struct NodeLinks {
     peer: PeerHandle,
@@ -124,7 +133,8 @@ impl Links for NodeLinks {
         let peer = self.peer.clone();
         let answers = self.answers.clone();
         tokio::spawn(async move {
-            let found = peer.probe(&probe.url, Some(probe.key), PROBE_WAIT).await;
+            let wait = probe_wait(probe.patience);
+            let found = peer.probe(&probe.url, Some(probe.key), wait).await;
             // Who the answering process says it is, and nothing more. A
             // process that holds the key and names no node, as one that
             // is still joining does, is reported as nobody: it is not
@@ -134,6 +144,12 @@ impl Links for NodeLinks {
         });
         true
     }
+}
+
+// How long to try for a voter that waits for `patience`. Half of it leaves
+// time for the answer to reach the voter, which a full queue can delay.
+fn probe_wait(patience: Duration) -> Duration {
+    PROBE_WAIT.min(patience / 2)
 }
 
 // Answers on the connection of the request. When that is gone, whoever asked
@@ -544,6 +560,21 @@ pub(crate) fn fit(
     (links, events)
 }
 
+// What a link that failed says about this node. What this node says when it
+// turns another one away looks much the same.
+fn refusal(dialed: bool, error: &HandshakeError) -> Option<LinkEvent> {
+    match error {
+        // The transport has checked who says so.
+        HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. }) if dialed => {
+            Some(LinkEvent::Removed)
+        }
+        HandshakeError::Rejected(HandshakeReject::NodeBlocked) if dialed => {
+            Some(LinkEvent::Blocked)
+        }
+        _ => None,
+    }
+}
+
 // Carries the events of one class to the host loop until either end is
 // gone. A request to join never reaches the loop: it is answered from
 // here.
@@ -592,10 +623,13 @@ async fn pump(
                 continue;
             }
             // A link that did not come up is dialed again by the
-            // transport. The loop has nothing to do about it, and what
-            // the transport last ran into is read from it where the
-            // node's log is written.
-            PeerEvent::HandshakeFailed { .. } => continue,
+            // transport. The loop has nothing to do about it unless it says
+            // something about this node, and what the transport last ran into
+            // is read from it where the node's log is written.
+            PeerEvent::HandshakeFailed { dialed, error, .. } => match refusal(dialed, &error) {
+                Some(event) => event,
+                None => continue,
+            },
         };
         if to.send(event).await.is_err() {
             return;
@@ -614,6 +648,26 @@ mod tests {
 
     use super::*;
     use LinkClass::{Bulk, Control, Data};
+
+    #[test]
+    fn a_node_goes_only_by_the_refusal_of_one_that_it_dialed() {
+        let removed = || HandshakeReject::NodeRemoved {
+            slot: Slot(412),
+            signature: [0; 64],
+        };
+        let blocked = || HandshakeReject::NodeBlocked;
+        let said = |reject| refusal(true, &HandshakeError::Rejected(reject));
+        assert!(matches!(said(removed()), Some(LinkEvent::Removed)));
+        assert!(matches!(said(blocked()), Some(LinkEvent::Blocked)));
+        assert!(said(HandshakeReject::BootBanned).is_none());
+        assert!(refusal(true, &refused()).is_none());
+        // What this node says itself about another one.
+        for reject in [removed, blocked] {
+            assert!(refusal(false, &HandshakeError::Rejected(reject())).is_none());
+            assert!(refusal(false, &HandshakeError::LocalReject(reject())).is_none());
+            assert!(refusal(true, &HandshakeError::LocalReject(reject())).is_none());
+        }
+    }
 
     fn refused() -> HandshakeError {
         HandshakeError::Transport("connection refused".to_owned())
@@ -692,6 +746,14 @@ mod tests {
         class: Bulk,
         queued_bytes: 8 << 20,
     };
+
+    #[test]
+    fn a_probe_ends_well_before_the_voter_gives_up_on_it() {
+        let wait = |patience| probe_wait(Duration::from_millis(patience));
+        assert_eq!(wait(60_000), PROBE_WAIT);
+        assert_eq!(wait(5_000), Duration::from_millis(2_500));
+        assert_eq!(wait(1_000), Duration::from_millis(500));
+    }
 
     #[test]
     fn who_waits_for_a_page_hears_that_the_queue_had_no_room_for_it() {

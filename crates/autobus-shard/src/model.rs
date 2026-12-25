@@ -754,6 +754,7 @@ pub(crate) fn view(applied: u64, epochs: Vec<EpochView>) -> Arc<RegistryView> {
             change: None,
             configured: Slot(0),
             elected: Slot(0),
+            rebalance: None,
         }),
         nodes: Arc::new(BTreeMap::new()),
         keys: Arc::new(BTreeMap::new()),

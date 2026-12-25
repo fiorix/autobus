@@ -26,8 +26,8 @@ const DRIVE_AGAIN: Duration = Duration::from_secs(1);
 
 /// What a voter can put to consensus about who votes.
 struct Drive {
-    /// The slot that recorded the change, and whether it was called off.
-    of: (Slot, bool),
+    /// The slot that recorded the change.
+    of: Slot,
     voters: Vec<ReplicaId>,
 }
 
@@ -39,8 +39,8 @@ impl<F: Files> Engine<F> {
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         for (origin, message) in std::mem::take(&mut self.letters) {
-            // It can have been banned after it sent this, or in this turn.
-            if !belongs(&origin, &message) || self.registry.is_banned(origin.peer) {
+            // It can have been shut out after it sent this, or in this turn.
+            if !belongs(&origin, &message) || self.registry.is_shut_out(origin.peer) {
                 continue;
             }
             match message {
@@ -122,7 +122,6 @@ impl<F: Files> Engine<F> {
             Known::Conflict => return Err(RelayRefusal::Unknown),
             Known::Full => return Err(RelayRefusal::Busy),
         }
-        let until = self.now + self.patience();
         if let Some((node, boot)) = replaced(&proposal, &view)? {
             let name = (origin.peer.node, id);
             if self.carried.is_refused(&name, boot) {
@@ -136,22 +135,25 @@ impl<F: Files> Engine<F> {
                 url: node.url.clone(),
                 key: node.key,
             });
-            self.carried.hold(origin, id, payload, (probe, boot), until);
+            let hold = (probe, boot);
+            self.carried.hold(self.now, origin, id, payload, hold);
             return Ok(());
         }
-        self.carried.propose(origin, id, &payload, until);
+        self.carried.propose(self.now, origin, id, &payload);
         self.submitted
             .push(Submission::carried(origin.peer.node, id, payload));
         Ok(())
     }
 
-    /// Takes the answer to a `ProbeNode`. Only the process that was looked
-    /// for is proof that it still runs. If another one has taken its place,
-    /// the boot that expects it is rejected wherever it applies.
+    /// Takes the answer to a `ProbeNode`, for the boot that waits for it or
+    /// for the voter that wants to know who can be reached. Only the process
+    /// that was looked for is proof that it still runs. If another one has
+    /// taken its place, the boot that expects it is rejected wherever it
+    /// applies.
     pub fn probed(&mut self, now: MonoTime, probe: u64, answer: Option<PeerId>) {
         self.now = self.now.max(now);
         let Some((name, boot)) = self.carried.held(probe) else {
-            return;
+            return self.contact.liveness.dialed(probe, answer);
         };
         let runs = answer.is_some_and(|peer| peer.node == name.0 && peer.boot == Some(boot));
         if !runs {
@@ -171,8 +173,7 @@ impl<F: Files> Engine<F> {
 
     /// Lets a boot go on after the process that it replaces was looked for.
     pub(super) fn release(&mut self, name: &Name) {
-        let until = self.now + self.patience();
-        if let Some(payload) = self.carried.release(name, until) {
+        if let Some(payload) = self.carried.release(self.now, name) {
             self.submitted
                 .push(Submission::carried(name.0, name.1, payload));
         }
@@ -261,7 +262,7 @@ impl<F: Files> Engine<F> {
         let is_ready = new.all(|voter| has_caught_up(&voter))
             && (present.iter().all(|voter| voters.contains(voter)) || may_leave());
         is_ready.then(|| Drive {
-            of: (change.requested, change.cancelled),
+            of: change.requested,
             voters: voters.clone(),
         })
     }
@@ -297,7 +298,7 @@ impl<F: Files> Engine<F> {
         match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
             Ok(id) => self.driving = Some(id),
             // Apply records nothing of the kind.
-            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.of.0),
+            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.of),
             Err(_) => self.drive_from = self.now + DRIVE_AGAIN,
         }
     }
@@ -482,7 +483,8 @@ impl<F: Files> Engine<F> {
 
     /// The voters that lead rather than this one. One that is not up comes
     /// after all that are: most voters cannot reach it, so whatever it led
-    /// would wait. `None` if this node is no voter.
+    /// would wait, and one that is shut out counts as down for good. `None`
+    /// if this node is no voter, or shut out itself.
     fn voters_before(&self) -> Option<Vec<quepaxa::MemberView>> {
         if !self.replica.is_member() {
             return None;
@@ -492,6 +494,11 @@ impl<F: Files> Engine<F> {
             let mut nodes = view.nodes.values();
             !nodes.any(|node| node.up && member(node.replica) == id)
         };
+        let own = |node: &&NodeView| member(node.replica) == self.replica.id();
+        let own = view.nodes.values().find(own);
+        if own.is_some_and(|node| !node.state.is_member()) {
+            return None;
+        }
         let members = self.replica.members();
         let own = members.iter().position(|m| m.id == self.replica.id());
         let own = (is_down(self.replica.id()), own);

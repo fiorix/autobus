@@ -3,16 +3,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
+use autobus_core::id::{ClientKey, GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss, IdHold,
-    Location, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView, VoterChange,
-    WriteCap,
+    KeyView, Location, NodeView, Rebalance, RegistryView, RepairReceipt, ShardView, Suspicion,
+    TokenView, VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
 use crate::reports::Report;
-use crate::state::{Copies, EpochState, Node, Shard, State, Token};
+use crate::state::{Copies, EpochState, Key, Node, Shard, State, Token};
 
 /// The latest view and the epochs it was built from. An epoch that is still
 /// the same allocation has not changed, so its view is shared.
@@ -33,7 +33,7 @@ impl ViewCache {
                 tick_seq: state.clock.seq,
                 cluster: Arc::new(cluster_view(state)),
                 nodes: Arc::new(node_views(state)),
-                keys: Arc::new(state.keys.clone()),
+                keys: Arc::new(key_views(state)),
                 tokens: Arc::new(token_views(state)),
                 shards: shards
                     .map(|(shard, id)| Arc::new(shard_view(ShardId(id), shard, None)))
@@ -68,7 +68,7 @@ impl ViewCache {
                 Arc::new(node_views(state))
             },
             keys: if changes.keys {
-                Arc::new(state.keys.clone())
+                Arc::new(key_views(state))
             } else {
                 old.keys.clone()
             },
@@ -113,11 +113,29 @@ fn cluster_view(state: &State) -> ClusterView {
             effective: change.effective,
             cancelled: change.cancelled,
         }),
+        rebalance: cluster.rebalance.map(|last| Rebalance {
+            by: last.by,
+            expected: last.expected,
+            started: last.started,
+            next: last.next,
+        }),
     }
+}
+
+fn key_views(state: &State) -> BTreeMap<ClientKey, KeyView> {
+    let view = |key: &Key| KeyView {
+        permissions: key.permissions,
+        name: key.name.clone(),
+        by: key.by,
+        changed: key.changed,
+    };
+    let keys = state.keys.iter();
+    keys.map(|(id, key)| (*id, view(key))).collect()
 }
 
 fn token_views(state: &State) -> BTreeMap<TokenId, TokenView> {
     let view = |token: &Token| TokenView {
+        by: token.by,
         secret_sha256: token.secret_sha256,
         expires_ms: token.expires_ms,
         uses_left: token.uses_left,

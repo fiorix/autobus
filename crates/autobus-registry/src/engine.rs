@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{NodeId, ReplicaId, Slot};
@@ -25,7 +26,7 @@ use crate::consensus::{
 };
 use crate::events::join_applied;
 use crate::files::Files;
-use crate::log::{Log, MAX_RECORD, OpenError};
+use crate::log::{Contents, Log, MAX_RECORD, OpenError};
 use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
 use crate::peer::Outbox;
 use crate::record::{Fate, Settled};
@@ -86,11 +87,6 @@ pub(crate) enum Request {
         payload: Bytes,
         /// Whether it asks for the boot of this node.
         boots: bool,
-    },
-    /// Asks what the only command of `proposal` would do.
-    Rehearse {
-        id: RequestId,
-        proposal: Proposal,
     },
     Barrier {
         id: RequestId,
@@ -210,15 +206,24 @@ struct Proposed {
 /// A proposal of this node that was not found in the log yet.
 struct Open {
     request: RequestId,
-    /// When its fate counts as unknown.
-    until: MonoTime,
+    since: MonoTime,
+    boots: bool,
+}
+
+impl Open {
+    /// When its fate counts as unknown, if `patience` is how long another
+    /// node may be silent. The voter that a boot goes through may wait as
+    /// long for the process that it replaces.
+    fn until(&self, patience: Duration) -> MonoTime {
+        self.since + patience * if self.boots { 2 } else { 1 }
+    }
 }
 
 struct Barrier {
     request: RequestId,
     /// By the clock of the client.
     started: MonoTime,
-    until: MonoTime,
+    since: MonoTime,
 }
 
 /// What was applied and written since the last snapshot.
@@ -287,10 +292,9 @@ pub(crate) struct Engine<F> {
     driving: Option<quepaxa::ProposalId>,
     /// When it may try again, if it could not.
     drive_from: MonoTime,
-    /// The slot that recorded the change that waits and whether it was
-    /// called off, and since when this voter could have put that to
-    /// consensus.
-    ready: Option<((Slot, bool), MonoTime)>,
+    /// The slot that recorded the change that waits, and since when this
+    /// voter could have put it to consensus.
+    ready: Option<(Slot, MonoTime)>,
     /// The slot that recorded a change which consensus can never accept.
     impossible: Option<Slot>,
     contact: Contact,
@@ -373,7 +377,7 @@ impl<F: Files> Engine<F> {
 
     /// Starts from the snapshot of another replica. Nothing is written until
     /// the engine is told to go on.
-    fn receive(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
+    pub fn receive(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
         if !fits_links(&seat.genesis) {
             return Err(OpenError::Unfit(TOO_LARGE));
         }
@@ -450,10 +454,19 @@ impl<F: Files> Engine<F> {
     /// or soon, also applies whatever else was decided. Any other registry
     /// can be behind the others until its first barrier completes.
     pub fn open(files: F, seat: Seat) -> Result<Self, OpenError> {
+        let (log, contents) = Log::open(files)?;
+        let mut engine = Self::read(log, &contents, seat)?;
+        engine.catch_up()?;
+        engine.go_on()?;
+        Ok(engine)
+    }
+
+    /// The first step of [`open`](Self::open): the state of the snapshot,
+    /// and a replica that knows what the log holds.
+    pub fn read(log: Log<F>, contents: &Contents, seat: Seat) -> Result<Self, OpenError> {
         check_limits(&seat.genesis)?;
         let garbled = |_| OpenError::Corrupt("the log does not decode");
-        let (log, contents) = Log::open(files)?;
-        let checkpoint = Checkpoint::from_bytes(&contents.snapshot.into()).map_err(garbled)?;
+        let checkpoint = Checkpoint::from_bytes(&contents.snapshot).map_err(garbled)?;
         let mut records = checkpoint.records;
         for batch in &contents.records {
             records.extend(Vec::<Bytes>::from_slice(batch).map_err(garbled)?);
@@ -477,28 +490,43 @@ impl<F: Files> Engine<F> {
             core: checkpoint.core,
         });
         engine.writes.records = records;
-        engine
-            .replay()
+        Ok(engine)
+    }
+
+    /// The second step: applies what the log proves to be decided. If that
+    /// fails, the registry is at the last slot before.
+    pub fn catch_up(&mut self) -> Result<(), OpenError> {
+        self.replay()
             .map_err(|reason| Failure::Halt(reason).refuses())?;
-        if engine.replica.emitted_index() != engine.registry.next_slot().0 {
-            return Err(OpenError::Corrupt("the log does not continue the snapshot"));
+        if self.replica.emitted_index() == self.registry.next_slot().0 {
+            Ok(())
+        } else {
+            Err(OpenError::Corrupt("the log does not continue the snapshot"))
         }
+    }
+
+    /// The last step, and the first that writes.
+    pub fn go_on(&mut self) -> Result<(), OpenError> {
         // A snapshot that waits for its lag is lost with the process. If
         // none ever lasted that long, the log would grow for ever.
-        let Pace { interval, lag } = engine.pace;
-        if engine.written.reaches(interval.and(lag)) {
-            engine.capture();
-            engine
-                .compact()
+        let Pace { interval, lag } = self.pace;
+        if self.written.reaches(interval.and(lag)) {
+            self.capture();
+            self.compact()
                 .map_err(|reason| Failure::Halt(reason).refuses())?;
         }
-        let settled = if engine.stays_alone() {
-            engine.settle()
+        let settled = if self.stays_alone() {
+            self.settle()
         } else {
-            engine.advance(&mut Vec::new())
+            self.advance(&mut Vec::new())
         };
-        settled.map_err(Failure::refuses)?;
-        Ok(engine)
+        settled.map_err(Failure::refuses)
+    }
+
+    /// Ends it. Leaves the registry, and what consensus needs to go on. That
+    /// is of a later slot if the registry could not apply one.
+    pub fn into_parts(self) -> (Registry, Bytes) {
+        (self.registry, self.replica.core_state())
     }
 
     /// An engine whose replica has never run before.
@@ -573,6 +601,12 @@ impl<F: Files> Engine<F> {
         self.driving.is_some()
     }
 
+    /// Whether a boot waits for the answer to `probe`.
+    #[cfg(test)]
+    pub fn holds(&self, probe: u64) -> bool {
+        self.carried.held(probe).is_some()
+    }
+
     /// Puts no change of the voters to consensus before `until`, as if that
     /// were busy.
     #[cfg(test)]
@@ -606,15 +640,16 @@ impl<F: Files> Engine<F> {
 
     /// When [`run`](Self::run) has to be called again if nothing arrives.
     pub fn deadline(&self) -> Option<MonoTime> {
-        let open = self.open.values().map(|open| open.until).min();
-        let barriers = self.barriers.values().map(|barrier| barrier.until).min();
+        let patience = self.patience();
+        let open = self.open.values().map(|open| open.until(patience)).min();
+        let barriers = self.barriers.values().map(|barrier| barrier.since).min();
         let pull = self.pull.as_ref().map(|(_, pull)| pull.deadline());
         let all = [
             self.timer(),
             open,
-            barriers,
+            barriers.map(|since| since + patience),
             self.errands.deadline(),
-            self.carried.deadline(),
+            self.carried.deadline(patience),
             self.offer.deadline(),
             pull,
             self.leads_from().filter(|at| *at > self.now),
@@ -644,15 +679,13 @@ impl<F: Files> Engine<F> {
                 payload,
                 boots,
             } => {
-                // The voter that a boot goes through may wait as long for
-                // the process that it replaces.
-                let patience = self.patience() * if boots { 2 } else { 1 };
                 if boots {
                     self.contact.process = Some(proposal.process);
                 }
                 let open = Open {
                     request: id,
-                    until: self.now + patience,
+                    since: self.now,
+                    boots,
                 };
                 self.open.insert(proposal, open);
                 self.submitted.push(Submission {
@@ -662,24 +695,14 @@ impl<F: Files> Engine<F> {
                     sender: None,
                 });
             }
-            Request::Rehearse { id, proposal } => {
-                events.push(match self.registry.rehearse(&proposal) {
-                    Some((slot, outcome)) => RegistryEvent::Rehearsed {
-                        request: id,
-                        slot,
-                        outcome,
-                    },
-                    None => RegistryEvent::Unknown { request: id },
-                });
-            }
             Request::Barrier { id, started } => {
-                let until = self.now + self.patience();
+                let since = self.now;
                 match self.call(|replica, now| replica.read_barrier(now)) {
                     Ok(barrier) => {
                         let open = Barrier {
                             request: id,
                             started,
-                            until,
+                            since,
                         };
                         self.barriers.insert(barrier, open);
                     }
@@ -702,7 +725,7 @@ impl<F: Files> Engine<F> {
         let Some(header) = quepaxa::peek_header(&frame) else {
             return;
         };
-        if !self.registry.is_banned(origin.peer)
+        if !self.registry.is_shut_out(origin.peer)
             && !origin.dialed
             && Some(header.from) == self.replica_of(origin.peer.node)
             && link_class(header.class()) == origin.class
@@ -761,10 +784,10 @@ impl<F: Files> Engine<F> {
         self.observe();
         self.read_letters(events)?;
         self.compare_digests(events)?;
-        for name in self.carried.overdue(self.now) {
+        for name in self.carried.overdue(self.now, self.patience()) {
             self.release(&name);
         }
-        self.look_after_others();
+        self.look_after_others(events);
         self.propose(events);
         self.drive_change();
         self.send_due();
@@ -784,7 +807,12 @@ impl<F: Files> Engine<F> {
         let holds_all = self.voters_hold_all();
         if holds_all != self.holds_all {
             self.holds_all = holds_all;
-            events.push(RegistryEvent::VotersHoldAll(holds_all));
+            // Whoever waits for a barrier goes by it from then on, and other
+            // voters may have begun in this very turn.
+            let is_barrier = |event: &_| matches!(event, RegistryEvent::Barrier { .. });
+            let first = events.iter().position(is_barrier);
+            let at = first.unwrap_or(events.len());
+            events.insert(at, RegistryEvent::VotersHoldAll(holds_all));
         }
         Ok(())
     }
@@ -835,15 +863,18 @@ impl<F: Files> Engine<F> {
         }
     }
 
-    /// Gives up on whatever took too long. It may still be decided.
+    /// Gives up on whatever took too long. It may still be decided. What
+    /// counts is `node_timeout` as it is now: if it got shorter, nobody waits
+    /// for as long as it was before.
     fn expire(&mut self, events: &mut Vec<RegistryEvent>) {
-        let now = self.now;
-        let late = self.open.iter().filter(|(_, open)| open.until <= now);
+        let (now, patience) = (self.now, self.patience());
+        let open = self.open.iter();
+        let late = open.filter(|(_, open)| open.until(patience) <= now);
         for id in late.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.conclude(&id, None, events);
         }
         self.barriers.retain(|_, barrier| {
-            let waits = barrier.until > now;
+            let waits = barrier.since + patience > now;
             if !waits {
                 events.push(RegistryEvent::Unknown {
                     request: barrier.request,
@@ -851,7 +882,7 @@ impl<F: Files> Engine<F> {
             }
             waits
         });
-        self.carried.expire(now);
+        self.carried.expire(now, patience);
     }
 
     fn refusal(&self, request: RequestId, error: Error) -> RegistryEvent {
@@ -921,7 +952,7 @@ impl<F: Files> Engine<F> {
         let nobody = Barrier {
             request: RequestId(0),
             started: self.now,
-            until: self.now,
+            since: self.now,
         };
         self.barriers.insert(barrier, nobody);
         loop {
@@ -947,7 +978,7 @@ impl<F: Files> Engine<F> {
 
     /// Whether the registry and consensus name the same voters for the next
     /// slot. That tells something only while they are level.
-    fn agrees_on_voters(&self) -> bool {
+    pub fn agrees_on_voters(&self) -> bool {
         let Some(view) = self.registry.view() else {
             return false;
         };
@@ -1189,6 +1220,12 @@ impl<F: Files> Engine<F> {
         peers::latest(&self.registry, &self.replica).expect("something is applied")
     }
 
+    /// The digests that it compares with those of other nodes.
+    #[cfg(test)]
+    pub fn digests(&self) -> Vec<autobus_core::wire::Digest> {
+        self.own_digests().collect()
+    }
+
     /// Has the replica forget every slot that the snapshot covers.
     fn compact(&mut self) -> Result<(), HaltReason> {
         let Some(snapshot) = self.snapshot.take() else {
@@ -1275,7 +1312,7 @@ fn decided(from: quepaxa::Slot, members: &[quepaxa::NodeId]) -> Decided {
     }
 }
 
-fn restore(state: &[u8]) -> Result<Registry, OpenError> {
+pub(crate) fn restore(state: &[u8]) -> Result<Registry, OpenError> {
     Registry::from_snapshot(state).map_err(|error| match error {
         SnapshotError::Unsupported { needed } => OpenError::Unsupported { needed },
         _ => OpenError::Corrupt("the snapshot does not decode"),

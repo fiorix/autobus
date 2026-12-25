@@ -6,7 +6,7 @@
 
 use autobus_core::codec_struct;
 use autobus_core::id::{ClientKey, NodeId, ReplicaId, Slot};
-use autobus_core::registry::{Applied, Concern, Outcome, Rejected};
+use autobus_core::registry::{Applied, Outcome, RegistryView, Rejected};
 
 use crate::apply::Changes;
 use crate::machine::ApplyError;
@@ -30,6 +30,20 @@ pub(crate) struct Change {
     /// Whether it was called off. Consensus may have decided it all the
     /// same, or still do so.
     pub cancelled: bool,
+}
+
+/// Whether more than half of the voters hold every slot before the one that
+/// they began with, if each has applied the slot that `applied` names.
+pub(crate) fn most_hold_all(view: &RegistryView, applied: impl Fn(NodeId) -> Option<Slot>) -> bool {
+    let voters = &view.cluster.voters;
+    let holders = view.nodes.iter().filter(|(id, node)| {
+        // The next one is the first that they decide, or a later one.
+        let first = view.cluster.elected.0;
+        let holds_all = applied(**id).is_some_and(|applied| applied.0 + 1 >= first);
+        // Nobody can ask one that is shut out for anything.
+        voters.contains(&node.replica) && node.state.is_member() && holds_all
+    });
+    2 * holders.count() > voters.len()
 }
 
 codec_struct!(Change {
@@ -128,13 +142,8 @@ impl State {
             return Err(Rejected::Invalid);
         }
         voters.retain(|voter| *voter != leaves);
-        let nodes = self.nodes.values();
-        let up = nodes.filter(|node| node.up && voters.contains(&node.replica));
-        let (left, need) = (up.count(), voters.len() / 2 + 1);
-        if left < need {
-            let count = |of| u32::try_from(of).unwrap_or(u32::MAX);
-            let (left, need) = (count(left), count(need));
-            let concerns = vec![Concern::NoMajority { left, need }];
+        if let Some(concern) = self.no_majority(&voters, id) {
+            let concerns = vec![concern];
             return Err(Rejected::Unsafe { concerns });
         }
         self.cluster.ask_for(slot, voters.clone(), changes);

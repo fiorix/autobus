@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use crate::files::Files;
+use crate::files::{Content, Files, Reads};
 
 /// What a power cut leaves of bytes that were written and never synced.
 #[derive(Clone, Copy, Debug)]
@@ -258,11 +258,18 @@ fn failure() -> io::Error {
     io::Error::other("injected")
 }
 
-impl Files for Memory {
-    fn read(&mut self, name: &'static str) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.disk().inode(name).ok().map(|inode| inode.live.clone()))
+impl Reads for Memory {
+    fn read(&mut self, name: &'static str) -> Option<Content> {
+        let mut disk = self.disk();
+        let inode = disk.inode(name).ok()?;
+        Some(Content {
+            bytes: inode.live.clone(),
+            error: None,
+        })
     }
+}
 
+impl Files for Memory {
     fn create(&mut self, name: &'static str, parts: &[&[u8]]) -> io::Result<()> {
         let bytes = parts.concat();
         let mut disk = self.disk();

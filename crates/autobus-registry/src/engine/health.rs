@@ -17,7 +17,7 @@ use super::{Engine, Submission};
 use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
-use crate::state::SCHEMA_VERSION;
+use crate::voters::most_hold_all;
 
 /// How many nodes are reported in one proposal. That is far below what a slot
 /// takes.
@@ -124,17 +124,9 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
-        let generation = self.registry.view().and_then(|v| v.active_generation());
+    pub(super) fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
         let digests = self.registry.digests();
-        digests.filter_map(move |digest| {
-            Some(Digest {
-                generation: generation?,
-                through: digest.slot,
-                schema: SCHEMA_VERSION,
-                sha256: digest.sha256,
-            })
-        })
+        digests.filter_map(|digest| self.registry.to_tell(digest))
     }
 
     /// Whether more than half of the voters hold every slot before the one
@@ -144,25 +136,34 @@ impl<F: Files> Engine<F> {
             return false;
         };
         let own = self.node();
-        let holds = |id: &NodeId| {
-            let applied = if own == Some(*id) {
+        most_hold_all(&view, |id| {
+            if own == Some(id) {
                 Some(view.applied)
             } else {
-                self.contact.applied.get(id).copied()
-            };
-            // The next one is the first that they decide, or a later one.
-            applied.is_some_and(|applied| applied.0 + 1 >= view.cluster.elected.0)
-        };
-        let voters = voters(&view);
-        2 * voters.iter().filter(|id| holds(id)).count() > voters.len()
+                self.contact.applied.get(&id).copied()
+            }
+        })
     }
 
     /// Begins a round if one is due, and proposes what a voter has to report.
-    pub(super) fn look_after_others(&mut self) {
+    pub(super) fn look_after_others(&mut self, events: &mut Vec<RegistryEvent>) {
         let (Some(me), Some(view)) = (self.incarnation(), self.registry.view()) else {
             return;
         };
         self.contact.round = self.contact.liveness.next_round(self.now);
+        self.contact.liveness.dial(self.now, |id| {
+            let probe = self.next_probe;
+            self.next_probe += 1;
+            // No node ever leaves the view.
+            let node = &view.nodes[&id];
+            events.push(RegistryEvent::ProbeNode {
+                probe,
+                node: id,
+                url: node.url.clone(),
+                key: node.key,
+            });
+            probe
+        });
         let commands = self.contact.liveness.poll(self.now, me, &view);
         for commands in commands.chunks(MAX_REPORTS) {
             self.report(me, &view, commands.to_vec());

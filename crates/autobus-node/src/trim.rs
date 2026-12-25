@@ -252,6 +252,7 @@ mod tests {
                 change: None,
                 configured: Slot(0),
                 elected: Slot(0),
+                rebalance: None,
             }),
             nodes: Arc::default(),
             keys: Arc::default(),

@@ -6,22 +6,29 @@ mod canonical;
 mod client;
 mod cluster;
 mod commands;
+mod crowd;
+mod dials;
 mod digests;
 mod durable;
 mod files;
 mod health;
+pub(crate) mod inspect;
+mod keys;
 mod leaving;
 mod liveness;
 mod log;
 mod model;
 mod moves;
 mod network;
+mod nodes;
 mod peers;
 mod placement;
+mod rebalance;
 mod recovery;
 mod reports;
 mod retention;
 mod scripted;
+mod shut_out;
 mod tick;
 mod transfer;
 mod voters;
@@ -40,6 +47,7 @@ use autobus_core::registry::{
     SealAnswer, Settings, ShardView, StopEvidence, TailReport,
 };
 
+use crate::apply::Changes;
 use crate::placement::can_place;
 use crate::record::Record;
 use crate::state::State;
@@ -252,10 +260,28 @@ impl Rig {
         self.by(node, Command::Down { incarnation })
     }
 
-    /// Lets `node` take part or not. No command blocks or removes one yet.
+    /// Lets `node` take part or not, whatever speaks against it. One that is
+    /// shut out has no vote either, and another node has it if nobody else
+    /// does.
     pub fn set_state(&mut self, node: u64, state: NodeState) {
+        let slot = self.applied();
         self.registry.edit(|all| {
-            all.nodes.get_mut(&NodeId(node)).expect("a node").state = state;
+            let changes = &mut Changes::default();
+            let changed = all.nodes.get_mut(&NodeId(node)).expect("a node");
+            changed.state = state;
+            if state == NodeState::Removed {
+                changed.forget();
+            }
+            let mut members = all.nodes.values().filter(|node| node.is_member());
+            let known: Vec<_> = members.clone().map(|node| node.replica).collect();
+            all.cluster.voters.retain(|voter| known.contains(voter));
+            if all.cluster.voters.is_empty() {
+                let another = members.next().expect("another node");
+                all.cluster.voters.push(another.replica);
+            }
+            all.drop_reports_of_others(changes);
+            let ids: Vec<_> = all.nodes.keys().copied().collect();
+            all.count_reports(slot, &ids, changes);
         });
         self.restored = self.registry.clone();
     }

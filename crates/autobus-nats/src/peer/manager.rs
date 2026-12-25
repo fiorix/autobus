@@ -16,7 +16,7 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::client::build_tls_config;
 use crate::peer::link::{
-    HandshakeError, LinkOutbound, ProbeError, ProbeResult, is_incarnation_banned,
+    HandshakeError, LinkOutbound, PeerViewReject, ProbeError, ProbeResult, is_incarnation_banned,
     run_outbound_connection, run_probe, validate_peer_in_view,
 };
 use crate::peer::proto::{HandshakeReject, peer_endpoint_url};
@@ -199,6 +199,11 @@ pub(crate) struct EventSenders {
     pub(crate) bulk: mpsc::Sender<PeerEvent>,
 }
 
+struct RecordedHandshakeFailure {
+    error: HandshakeError,
+    delivered: bool,
+}
+
 pub(crate) struct PeerState {
     pub(crate) signer: NodeSigner,
     pub(crate) limits: PeerLimits,
@@ -216,7 +221,7 @@ pub(crate) struct PeerState {
     topology_tx: watch::Sender<u64>,
     links: Mutex<ActiveLinks>,
     pending_joins: Mutex<HashMap<u64, oneshot::Sender<JoinAnswer>>>,
-    last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass, bool), HandshakeError>>,
+    last_handshake_failures: Mutex<HashMap<(NodeId, LinkClass, bool), RecordedHandshakeFailure>>,
     anonymous_handshake_failures: AtomicU64,
     down_tasks: Mutex<Vec<JoinHandle<()>>>,
     events: EventSenders,
@@ -399,10 +404,14 @@ impl PeerState {
     }
 
     /// Records a handshake failure for an outbound dial or an authenticated
-    /// inbound node. Updates `last_handshake_error` to the latest details, but
-    /// emits `PeerEvent::HandshakeFailed` only when the failure kind changes
-    /// for `(node, class, dialed)` (treating consecutive `Transport(_)` errors
-    /// as the same kind so a closing or flapping socket does not spam events).
+    /// inbound node. Updates `last_handshake_error` to the latest details, and
+    /// emits `PeerEvent::HandshakeFailed` on `events.control` when the failure
+    /// kind changes for `(node, class, dialed)`.
+    ///
+    /// For a verified outbound removal (`HandshakeError::Rejected(
+    /// HandshakeReject::NodeRemoved { .. })`), if `events.control` is full,
+    /// `delivered` stays `false` so subsequent refusals keep retrying
+    /// `try_send` until the event is accepted into the control queue.
     pub(crate) fn record_handshake_failure(
         &self,
         node: NodeId,
@@ -410,26 +419,35 @@ impl PeerState {
         dialed: bool,
         error: HandshakeError,
     ) {
-        let should_emit = {
-            let mut map = self
-                .last_handshake_failures
-                .lock()
-                .expect("last_handshake_failures lock poisoned");
-            let key = (node, class, dialed);
-            let same = map
-                .get(&key)
-                .is_some_and(|prev| same_handshake_error_kind(prev, &error));
-            map.insert(key, error.clone());
-            !same
-        };
-        if should_emit {
-            let _ = self.events.control.try_send(PeerEvent::HandshakeFailed {
-                node: Some(node),
-                class: Some(class),
-                dialed,
+        let mut map = self
+            .last_handshake_failures
+            .lock()
+            .expect("last_handshake_failures lock poisoned");
+        let key = (node, class, dialed);
+        let verified_removed = dialed
+            && matches!(
                 error,
-            });
-        }
+                HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. })
+            );
+        let already_reported = map.get(&key).is_some_and(|prev| {
+            same_handshake_error_kind(&prev.error, &error) && (!verified_removed || prev.delivered)
+        });
+        let delivered = if already_reported {
+            true
+        } else {
+            let sent = self
+                .events
+                .control
+                .try_send(PeerEvent::HandshakeFailed {
+                    node: Some(node),
+                    class: Some(class),
+                    dialed,
+                    error: error.clone(),
+                })
+                .is_ok();
+            !verified_removed || sent
+        };
+        map.insert(key, RecordedHandshakeFailure { error, delivered });
     }
 
     pub(crate) fn clear_handshake_failure(&self, node: NodeId, class: LinkClass, dialed: bool) {
@@ -450,7 +468,7 @@ impl PeerState {
             .expect("last_handshake_failures lock poisoned");
         map.get(&(node, class, true))
             .or_else(|| map.get(&(node, class, false)))
-            .cloned()
+            .map(|r| r.error.clone())
     }
 
     pub(crate) fn last_handshake_error_in(
@@ -463,7 +481,7 @@ impl PeerState {
             .lock()
             .expect("last_handshake_failures lock poisoned")
             .get(&(node, class, dialed))
-            .cloned()
+            .map(|r| r.error.clone())
     }
 
     pub(crate) fn links_up(&self) -> Vec<(PeerId, LinkClass, bool)> {
@@ -594,13 +612,17 @@ impl PeerState {
         outbound: LinkOutbound,
         close_tx: watch::Sender<Option<DisconnectReason>>,
         admission: &LinkAdmission,
-    ) -> Result<(), HandshakeReject> {
+    ) -> Result<(), PeerViewReject> {
         if self.is_shutting_down() {
-            return Err(HandshakeReject::Protocol("transport shutting down".into()));
+            return Err(PeerViewReject::Other(HandshakeReject::Protocol(
+                "transport shutting down".into(),
+            )));
         }
         let mut links = self.links.lock().expect("peer links lock poisoned");
         if self.is_shutting_down() {
-            return Err(HandshakeReject::Protocol("transport shutting down".into()));
+            return Err(PeerViewReject::Other(HandshakeReject::Protocol(
+                "transport shutting down".into(),
+            )));
         }
 
         let peer_boot_at_register = {
@@ -609,19 +631,27 @@ impl PeerState {
 
             if admission.from_join {
                 if let Some(node_view) = view.nodes.get(&origin.peer.node) {
-                    if !matches!(node_view.state, NodeState::Active | NodeState::Draining) {
-                        return Err(HandshakeReject::NodeNotAllowed);
+                    match node_view.state {
+                        NodeState::Active | NodeState::Draining => {}
+                        NodeState::Blocked => return Err(PeerViewReject::NodeBlocked),
+                        NodeState::Removed => {
+                            return Err(PeerViewReject::NodeRemoved {
+                                slot: node_view.changed,
+                            });
+                        }
                     }
                     if let Some(current) = node_view.boot {
-                        return Err(HandshakeReject::StaleBoot { current });
+                        return Err(PeerViewReject::Other(HandshakeReject::StaleBoot {
+                            current,
+                        }));
                     }
                 }
                 None
             } else {
                 if current_local != admission.local {
-                    return Err(HandshakeReject::Protocol(
+                    return Err(PeerViewReject::Other(HandshakeReject::Protocol(
                         "local node identity changed during handshake".into(),
-                    ));
+                    )));
                 }
                 let effective_view: &RegistryView = match admission.catch_up_view.as_deref() {
                     Some(cv) if cv.applied > view.applied => cv,
@@ -631,14 +661,14 @@ impl PeerState {
                     && effective_view.active_generation() != Some(bound_gen)
                 {
                     if let Some(local_gen) = effective_view.active_generation() {
-                        return Err(HandshakeReject::GenerationMismatch {
+                        return Err(PeerViewReject::Other(HandshakeReject::GenerationMismatch {
                             local: local_gen,
                             remote: bound_gen,
-                        });
+                        }));
                     }
-                    return Err(HandshakeReject::Protocol(
+                    return Err(PeerViewReject::Other(HandshakeReject::Protocol(
                         "active generation changed during handshake".into(),
-                    ));
+                    )));
                 }
 
                 validate_peer_in_view(
@@ -656,9 +686,9 @@ impl PeerState {
                 if origin.dialed {
                     let current_url = peer_endpoint_url(&node_view.url).ok();
                     if current_url != admission.dialed_url {
-                        return Err(HandshakeReject::Protocol(
+                        return Err(PeerViewReject::Other(HandshakeReject::Protocol(
                             "peer url changed during handshake".into(),
-                        ));
+                        )));
                     }
                 }
                 node_view.boot
@@ -1205,6 +1235,14 @@ async fn wait_for_nudge_or_stop(
 fn same_handshake_error_kind(a: &HandshakeError, b: &HandshakeError) -> bool {
     match (a, b) {
         (HandshakeError::Transport(_), HandshakeError::Transport(_)) => true,
+        (
+            HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot: a, .. }),
+            HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot: b, .. }),
+        )
+        | (
+            HandshakeError::LocalReject(HandshakeReject::NodeRemoved { slot: a, .. }),
+            HandshakeError::LocalReject(HandshakeReject::NodeRemoved { slot: b, .. }),
+        ) => a == b,
         _ => a == b,
     }
 }

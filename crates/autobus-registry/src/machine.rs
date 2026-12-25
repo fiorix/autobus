@@ -11,6 +11,7 @@ use autobus_core::peer::PeerId;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId, RegistryView,
 };
+use autobus_core::wire;
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, apply, settle};
@@ -238,20 +239,21 @@ impl Registry {
 
     /// Applies slots that nobody follows and builds the view once, after
     /// the last. A view per slot would cost a pointer per shard each time.
+    /// If one cannot be applied, the view is of the slot before.
     pub(crate) fn replay(
         &mut self,
-        slots: impl Iterator<Item = Result<ReplayedSlot, HaltReason>>,
+        mut slots: impl Iterator<Item = Result<ReplayedSlot, HaltReason>>,
     ) -> Result<(), HaltReason> {
-        for entry in slots {
+        let replayed = slots.try_for_each(|entry| {
             let (slot, voters, proposals) = entry?;
-            self.advance(slot, voters.as_ref(), &proposals)
-                .map_err(|error| error.halts(slot))?;
-        }
+            let advanced = self.advance(slot, voters.as_ref(), &proposals);
+            advanced.map(drop).map_err(|error| error.halts(slot))
+        });
         self.view = self
             .applied
             .zip(self.state.as_ref())
             .map(|(applied, state)| ViewCache::build(applied, state));
-        Ok(())
+        replayed
     }
 
     /// Applies a slot to everything but the view.
@@ -296,13 +298,20 @@ impl Registry {
 
     /// What the only command of `proposal` would do in the next slot, with
     /// the slot that the state is of. Nothing changes.
+    ///
+    /// New voters begin there if that is their slot. Whether consensus
+    /// decides a change of the voters with it nobody can know yet, as little
+    /// as what other commands come first.
     pub(crate) fn rehearse(&self, proposal: &Proposal) -> Option<(Slot, Outcome)> {
         let [command] = proposal.commands.as_slice() else {
             return None;
         };
-        let mut state = self.state.clone();
+        let (mut state, slot) = (self.state.clone(), self.next_slot());
         let changes = &mut Changes::default();
-        let outcome = apply(&mut state, self.next_slot(), proposal, command, changes);
+        if let Some(state) = &mut state {
+            state.enter(slot, None, changes).ok()?;
+        }
+        let outcome = apply(&mut state, slot, proposal, command, changes);
         Some((self.applied?, outcome))
     }
 
@@ -353,6 +362,16 @@ impl Registry {
         })
     }
 
+    /// The version of the schema that `snapshot` is written in, and its slot
+    /// if this binary knows that schema.
+    pub(crate) fn heading(snapshot: &[u8]) -> (Option<u32>, Option<Slot>) {
+        let mut reader = Reader::new(snapshot);
+        let schema = u32::decode(&mut reader).ok();
+        let known = schema.is_some_and(|schema| check_version(schema).is_ok());
+        let slot = known.then(|| Decode::decode(&mut reader).ok().flatten());
+        (schema, slot.flatten())
+    }
+
     /// Changes the state behind the back of the log, for states no command
     /// reaches yet.
     #[cfg(any(test, feature = "testing"))]
@@ -363,12 +382,15 @@ impl Registry {
         }
     }
 
-    /// Whether `peer` is a banned boot, whose word counts for nothing. A
-    /// process of its node that has yet to boot is none.
-    pub(crate) fn is_banned(&self, peer: PeerId) -> bool {
+    /// Whether the word of `peer` counts for nothing: its node is blocked or
+    /// removed, or it is a banned boot. A process that has yet to boot is
+    /// none.
+    pub(crate) fn is_shut_out(&self, peer: PeerId) -> bool {
         self.state.as_ref().is_some_and(|state| {
+            let node = state.nodes.get(&peer.node);
             let boot = peer.incarnation(state.generation());
-            boot.is_some_and(|boot| state.is_banned(boot))
+            node.is_some_and(|node| !node.is_member())
+                || boot.is_some_and(|boot| state.is_banned(boot))
         })
     }
 
@@ -388,6 +410,16 @@ impl Registry {
     /// The SHA-256 of the current snapshot.
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.snapshot()).into()
+    }
+
+    /// `digest` as nodes tell it to each other.
+    pub(crate) fn to_tell(&self, digest: StateDigest) -> Option<wire::Digest> {
+        Some(wire::Digest {
+            generation: self.view.as_ref()?.view.active_generation()?,
+            through: digest.slot,
+            schema: SCHEMA_VERSION,
+            sha256: digest.sha256,
+        })
     }
 
     /// The digests taken every 1,024 slots, oldest first, up to four.

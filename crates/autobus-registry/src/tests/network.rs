@@ -6,13 +6,17 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use autobus_core::peer::{LinkClass, MAX_CONSENSUS_FRAME, Origin, PeerId};
-use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, RequestId, SubmitError};
+use autobus_core::registry::{
+    HaltReason, RegistryClient, RegistryEvent, RequestId, SettingsChange, SubmitError,
+};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 use bytes::Bytes;
 
 use super::cluster::{Cluster, LONG, cluster, cluster_of, order};
 use super::durable::create;
+use super::inspect::open_as_seen;
+use super::moves::set_config;
 use super::*;
 use crate::consensus::max_payload;
 use crate::engine::{Engine, Pace, Request, Seat};
@@ -633,6 +637,8 @@ struct History {
     /// How often a snapshot took the place of the log.
     installed: usize,
     unknown: usize,
+    /// How often somebody was told that the settings are others now.
+    configured: usize,
 }
 
 impl History {
@@ -668,6 +674,11 @@ impl History {
                     // A copy that was decided later returns the first slot.
                     (Command::Boot { .. }, Ok(Applied::Boot { incarnation })) => {
                         assert_eq!(incarnation.boot_slot, slot, "seed {seed}: {node}");
+                    }
+                    (Command::SetConfig { .. }, outcome) => {
+                        let is_late = matches!(outcome, Err(Rejected::Changed { .. }));
+                        assert!(outcome.is_ok() || is_late, "seed {seed}: {outcome:?}");
+                        self.configured += usize::from(outcome.is_ok());
                     }
                     _ => {}
                 }
@@ -709,6 +720,20 @@ struct Damage {
     unknown: AtomicUsize,
     slots: AtomicU64,
     grown: AtomicUsize,
+    configured: AtomicUsize,
+}
+
+/// Settings with which nodes are quicker or slower to give each other up.
+fn other_timing(random: &mut Random) -> SettingsChange {
+    let node_timeout_ms = [400, 1_000, 2_500][random.below(3) as usize];
+    SettingsChange {
+        node_timeout_ms: Some(node_timeout_ms),
+        store_timeout_ms: Some(node_timeout_ms / 2),
+        liveness_interval_ms: Some(node_timeout_ms / [3, 10][random.below(2) as usize]),
+        follow_interval_ms: Some([50, 200, 1_000][random.below(3) as usize]),
+        tick_interval_ms: Some([100, 1_000][random.below(2) as usize]),
+        ..SettingsChange::default()
+    }
 }
 
 /// Lets a cluster work under bad weather, with cuts and power failures, and
@@ -753,6 +778,12 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
             4 | 5 => {
                 let now = network.now();
                 network.registry(node).expect("running").read_barrier(now);
+            }
+            7 if random.below(3) == 0 && network.boot_of(node).is_some() => {
+                let expect = network.view(node).cluster.configured;
+                let command = set_config(expect, other_timing(&mut random), false);
+                let request = network.send(node, command.clone());
+                history.open.insert((node, request), command);
             }
             6 if voters == 1 && network.boot_of(node).is_some() => {
                 let cluster = network.view(node).cluster.clone();
@@ -821,7 +852,8 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
         network.restart(node).expect("opens");
         network.boot(node, nonce);
     }
-    network.pass(Duration::from_secs(4));
+    // Four times as long as the longest timeout.
+    network.pass(10 * SECOND);
     network.level();
     let view = network.view(first);
     for (id, node) in view.nodes.iter() {
@@ -835,6 +867,8 @@ fn storm(seed: u64, kind: Kind, damage: &Damage) {
         .fetch_add(history.installed, Ordering::Relaxed);
     damage.unknown.fetch_add(history.unknown, Ordering::Relaxed);
     damage.slots.fetch_add(slots, Ordering::Relaxed);
+    let configured = history.configured;
+    damage.configured.fetch_add(configured, Ordering::Relaxed);
     let grown = network.view(first).cluster.voters.len() - voters;
     damage.grown.fetch_add(grown, Ordering::Relaxed);
 }
@@ -875,9 +909,14 @@ fn assert_rough(damage: &Damage, seeds: u64, installs: usize) {
         of(&damage.unknown),
     );
     let slots = damage.slots.load(Ordering::Relaxed);
-    let told =
-        format!("{crashes} crashes, {installed} installed, {unknown} unknown, {slots} slots");
+    let configured = of(&damage.configured);
+    let told = format!(
+        "{crashes} crashes, {installed} installed, {unknown} unknown, {slots} slots, \
+         {configured} times other settings"
+    );
+    println!("{told}");
     assert!(crashes as u64 > 5 * seeds && slots > 40 * seeds, "{told}");
+    assert!(configured as u64 > seeds, "{told}");
     assert!(unknown > 0 && installed >= installs, "{told}");
 }
 
@@ -1138,7 +1177,7 @@ fn what_an_earlier_start_proposed_is_not_taken_for_a_new_proposal() {
     drop(first);
     sent.0.lock().expect("sent").clear();
 
-    let mut first = Engine::open(disk, seat(1, 3)).expect("opens");
+    let mut first = open_as_seen(&disk, seat(1, 3)).expect("opens");
     first.request(first.now(), direct(2, &proposal_of(300, 2)), &mut events);
     let mut told = Vec::new();
     for tenth in 0..40 {
@@ -1267,7 +1306,7 @@ fn a_voter_that_restarts_still_knows_what_it_was_handed() {
     drop(voter);
     let (group, _) = Group::found(bootstrap(3, 1), Vec::new(), others()).expect("valid");
     let seat = Seat::new(group.genesis, ReplicaId(1), [9; 32], Box::new(sent.clone()));
-    let mut voter = Engine::open(disk, seat).expect("opens");
+    let mut voter = open_as_seen(&disk, seat).expect("opens");
     assert_eq!(relay(&mut voter, &tick), Some(Ok(Slot(2))));
     assert_eq!(voter.registry().snapshot(), snapshot);
 }
@@ -1377,7 +1416,7 @@ fn a_registry_that_halts_in_mid_turn_shows_only_what_it_still_has() {
     )
     .expect("valid");
     let seat = Seat::new(group.genesis, ReplicaId(2), [9; 32], Box::new(()));
-    let again = Engine::open(disk, seat).expect("opens");
+    let again = open_as_seen(&disk, seat).expect("opens");
     assert_eq!(again.registry().applied(), known);
 }
 

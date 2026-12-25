@@ -357,7 +357,7 @@ async fn blocker1_update_during_parked_handshake_blocks_supersedes_or_rejects_lo
         .await
         .expect("send auth2");
     let ack2 = ServerAuthAck::from_slice(&recv_bin(&mut ws2).await).expect("ack2");
-    assert_eq!(ack2, ServerAuthAck::Reject(HandshakeReject::NodeNotAllowed));
+    assert_eq!(ack2, ServerAuthAck::Reject(HandshakeReject::NodeBlocked));
 
     // Variant B: Advance node 3's boot slot while its handshake is parked.
     let (mut ws3, auth3) = start_parked_handshake(&peer_url, NodeId(3), Some(Slot(5)), &s3).await;

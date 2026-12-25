@@ -28,7 +28,7 @@ use autobus_core::range::OffsetRange;
 use autobus_core::record::Record;
 use autobus_core::registry::{
     Applied, Bootstrap, Command, CommitReport, ExpectedState, HaltReason, Outcome, Phase,
-    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings,
+    ProposalId, RegistryClient, RegistryEvent, RegistryView, RequestId, Settings, Trimmed,
 };
 use autobus_core::store::{LocalStore as _, ReadItems, ReadPage, StoreEvent};
 use autobus_core::time::MonoTime;
@@ -276,6 +276,12 @@ struct Cluster {
     behind: u64,
     // The cursors that readers were given to go on from.
     handed: Vec<Cursor>,
+    // What was in the files of each node when time last passed, and how many
+    // of them went since the start.
+    files: Vec<BTreeMap<u64, Vec<u8>>>,
+    files_gone: u64,
+    // The highest number that a file of each node ever had.
+    newest_file: Vec<u64>,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -292,6 +298,13 @@ struct Cluster {
     token: u64,
     // The kind of every request carried between two nodes, in order.
     carried: Vec<&'static str>,
+}
+
+// Whether `record` is in what a file has, whole.
+fn has_record(file: &[u8], record: &Record) -> bool {
+    let mut body = Vec::new();
+    record.encode_body(&mut body);
+    file.windows(body.len()).any(|part| part == body)
 }
 
 // The name the rig knows a kind of request by.
@@ -391,6 +404,9 @@ impl Cluster {
             by_time: [0; 2],
             behind: 0,
             handed: Vec::new(),
+            files: vec![BTreeMap::new(); count],
+            newest_file: vec![0; count],
+            files_gone: 0,
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -567,13 +583,14 @@ impl Cluster {
         self.running(a) && self.running(b) && (a == b || !self.cut.contains(&(a, b)))
     }
 
-    // Whether the boot that `node` runs as was banned. The voters hear
-    // nothing of it, and it proves nothing to itself. A process that has not
-    // booted yet is not the one that was banned.
-    fn banned(&self, node: u64) -> bool {
+    // Whether the boot that `node` runs as was banned, or the node blocked or
+    // removed. The voters hear nothing of it, and it proves nothing to
+    // itself. A process that has not booted yet is not the one that was
+    // banned.
+    fn shut_out(&self, node: u64) -> bool {
         let core = self.members[node as usize - 1].core.as_ref();
         core.and_then(Core::boot)
-            .is_some_and(|boot| self.view().is_banned(boot))
+            .is_some_and(|boot| self.view().is_shut_out(boot))
     }
 
     // Says whom the registry serves now, and has the voters report the
@@ -585,8 +602,8 @@ impl Cluster {
         }
         let voters = 1..=VOTERS as u64;
         let majority = |cluster: &Self, node: u64| {
-            let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.banned(*voter);
-            !cluster.banned(node) && 2 * voters.clone().filter(hears).count() > VOTERS
+            let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.shut_out(*voter);
+            !cluster.shut_out(node) && 2 * voters.clone().filter(hears).count() > VOTERS
         };
         let served: BTreeSet<NodeId> = self
             .nodes()
@@ -679,6 +696,55 @@ impl Cluster {
         self.watch();
         self.clock.0.0.set(self.clock.0.0.get() + ms);
         self.settle();
+        self.look_at_files();
+    }
+
+    // Finds the files that went from the disks since the last look. No
+    // record in one may be needed yet, unless the node has it in another. A
+    // read does not show that: it waits, and is told of a gap once the
+    // record is trimmed.
+    fn look_at_files(&mut self) {
+        let view = self.view();
+        // What is behind the end of an epoch never became part of it, and goes
+        // with it.
+        let is_trimmed = |key: EpochKey, offset: Offset| {
+            let shard = view.shard(key.shard).expect("a shard");
+            shard.epochs.first().is_some_and(|oldest| {
+                let through = match oldest.trimmed() {
+                    Trimmed::Nothing => Offset::ZERO,
+                    Trimmed::Through(through) => through,
+                    Trimmed::Whole => Offset::MAX,
+                };
+                (key.epoch, offset) <= (oldest.key.epoch, through)
+            })
+        };
+        for node in self.nodes() {
+            // Looking for every number there can be takes too long to do it
+            // each time. The next ones are close to the last one that was
+            // there, also if none is left.
+            let known = std::mem::take(&mut self.files[node as usize - 1]);
+            let newest = self.newest_file[node as usize - 1];
+            let ids = known.keys().copied().chain(newest + 1..newest + 8);
+            let there: BTreeMap<_, _> = ids
+                .filter_map(|id| Some((id, self.file(node, id)?)))
+                .collect();
+            let gone = known.into_iter().filter(|(id, _)| !there.contains_key(id));
+            let gone: Vec<_> = gone.collect();
+            let last = there.keys().last().copied().unwrap_or(0);
+            self.newest_file[node as usize - 1] = newest.max(last);
+            self.files[node as usize - 1] = there;
+            for (id, bytes) in gone {
+                self.files_gone += 1;
+                for (key, offset, record) in self.log.borrow().oracle.records() {
+                    assert!(
+                        is_trimmed(key, offset)
+                            || !has_record(&bytes, record)
+                            || self.on_disks(record).contains(&node),
+                        "node {node} removed file {id}, and {offset:?} of {key:?} is needed"
+                    );
+                }
+            }
+        }
     }
 
     // Both directions between two nodes stop carrying, and each end is
@@ -2223,15 +2289,26 @@ impl Cluster {
         }
     }
 
+    fn file(&self, node: u64, id: u64) -> Option<Vec<u8>> {
+        let disk = &self.members[node as usize - 1].disk;
+        disk.bytes(&format!("log/p-{id:08}.data"))
+    }
+
+    // The numbers of the files with records on the disk of a node. None is
+    // given twice.
+    fn files_of(&self, node: u64) -> Vec<u64> {
+        let is_there = |id: &u64| self.file(node, *id).is_some();
+        (0..512).filter(is_there).collect()
+    }
+
     // The file and the place of every record on the disk of a node, in the
     // order they were written.
     fn on_its_disk(&self, node: u64) -> Vec<(String, usize)> {
-        let disk = &self.members[node as usize - 1].disk;
         let body = b"payload-";
         let mut found = Vec::new();
-        for id in 0..64 {
+        for id in self.files_of(node) {
             let file = format!("log/p-{id:08}.data");
-            let bytes = disk.bytes(&file).unwrap_or_default();
+            let bytes = self.file(node, id).unwrap_or_default();
             let parts = bytes.windows(body.len()).enumerate();
             let here = parts.filter(|(_, part)| *part == body).map(|(at, _)| at);
             found.extend(here.map(|at| (file.clone(), at)));
@@ -2252,14 +2329,9 @@ impl Cluster {
 
     // The nodes that have `record` on their disks, whole.
     fn on_disks(&self, record: &Record) -> Vec<u64> {
-        let mut body = Vec::new();
-        record.encode_body(&mut body);
         let holds = |node: &u64| {
-            let disk = &self.members[*node as usize - 1].disk;
-            (0..64).any(|id| {
-                let bytes = disk.bytes(&format!("log/p-{id:08}.data"));
-                bytes.is_some_and(|bytes| bytes.windows(body.len()).any(|part| part == body))
-            })
+            let mut files = self.files_of(*node).into_iter();
+            files.any(|id| has_record(&self.file(*node, id).unwrap_or_default(), record))
         };
         self.nodes().filter(holds).collect()
     }
@@ -2431,6 +2503,8 @@ struct Covered {
     behind: u64,
     // What an operator changed.
     orders: u64,
+    // Files that were deleted since all in them was trimmed.
+    files_gone: u64,
 }
 
 // Where a record sits in its shard: epoch and offset.
@@ -2709,6 +2783,32 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
             "seed {seed}: publish {token} at {} is on the disks of {disks:?} only",
             ack.position
         );
+    }
+}
+
+// Holds the files that a node has at rest, when everything but the last
+// publish is trimmed, against that. Only the one that is written to may be
+// without a record that is needed.
+fn check_files(seed: u64, cluster: &Cluster, last: u64) {
+    let needed = format!("payload-{last}");
+    for node in cluster.nodes() {
+        let files = cluster.files_of(node);
+        // None escaped the look that is taken each time that time passes.
+        let seen = cluster.files[node as usize - 1].keys().copied();
+        let seen: Vec<_> = seen.collect();
+        assert_eq!(files, seen, "seed {seed}: the files of node {node}");
+        let Some((_, closed)) = files.split_last() else {
+            continue;
+        };
+        for id in closed {
+            let bytes = cluster.file(node, *id).unwrap_or_default();
+            assert!(
+                bytes
+                    .windows(needed.len())
+                    .any(|part| part == needed.as_bytes()),
+                "seed {seed}: node {node} keeps file {id}, and all of it is trimmed"
+            );
+        }
     }
 }
 
@@ -3070,6 +3170,10 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.by_time = cluster.by_time;
     covered.behind = cluster.behind;
     covered.trimmed = covered.acked - left.len() as u64;
+    covered.files_gone = cluster.files_gone;
+    if trims {
+        check_files(seed, &cluster, history.last);
+    }
     covered.gaps = batch
         .items
         .iter()
@@ -4663,6 +4767,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.trims_told += covered.trims_told;
         total.behind += covered.behind;
         total.orders += covered.orders;
+        total.files_gone += covered.files_gone;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
         }
@@ -4690,6 +4795,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     assert!(!gaps || total.gaps >= runs / 10, "{total:?}");
     assert!(!setting.trims || total.trimmed >= 2 * runs, "{total:?}");
     assert!(!setting.trims || total.behind >= 5 * runs, "{total:?}");
+    assert!(!setting.trims || total.files_gone >= 3 * runs, "{total:?}");
     let by_time = total.by_time.iter().all(|reads| *reads >= runs);
     assert!(!setting.trims || by_time, "{total:?}");
     assert!(!setting.moves || total.orders >= 3 * runs, "{total:?}");
@@ -4713,21 +4819,25 @@ impl Drop for Named {
 // link, into the other loop and its core, and back.
 mod hosts {
     use std::collections::BTreeMap;
+    use std::pin::pin;
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use autobus_core::id::{ClientKey, NodeId};
+    use autobus_core::id::{ClientKey, NodeId, NodeKey, Permissions};
     use autobus_core::ingress::{
         AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
     };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-    use autobus_core::registry::RegistryView;
+    use autobus_core::registry::{NodeChange, RegistryView, Rejected};
     use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::host::{Handle, Host, LinkEvent, LinkEvents, Links, SystemClock, Wakeup};
+    use crate::host::{
+        Dial, Edge, Handle, Host, LinkEvent, LinkEvents, Links, Reached, SystemClock, Wakeup,
+    };
 
     struct Wire {
         // One clock for every loop of the test, as one machine has.
@@ -4881,6 +4991,9 @@ mod hosts {
         (host, handle)
     }
 
+    // The node timeout of a cluster of one, which is not the default.
+    const SOLO_TIMEOUT: Duration = Duration::from_secs(4);
+
     // The same, with the log its registry stands on.
     fn solo_on_log(
         advertise: impl Fn(&RegistryView) -> Vec<String> + Send + 'static,
@@ -4894,6 +5007,7 @@ mod hosts {
             max_dedup_window_ms: 120_000,
             settings: Settings {
                 replication: 1,
+                node_timeout_ms: SOLO_TIMEOUT.as_millis() as u64,
                 ..Settings::default()
             },
             node_key: NodeKey([1; 32]),
@@ -4978,6 +5092,7 @@ mod hosts {
         fn registry(&self, _: Origin, _: RegistryMessage) {}
 
         fn probe(&self, probe: crate::Probe) -> bool {
+            assert_eq!(probe.patience, SOLO_TIMEOUT);
             self.0
                 .try_send(LinkEvent::Probed(probe.probe, Some(self.1)))
                 .is_ok()
@@ -5016,7 +5131,7 @@ mod hosts {
             running.abort();
             let _ = running.await;
             let left = handle.ready_for().expect("ready when the loop stopped");
-            assert!(left <= Duration::from_secs(5), "{left:?}");
+            assert!(left <= SOLO_TIMEOUT, "{left:?}");
             // The last proof of contact runs out by the clock, and with
             // it what the edge admits on: there is no flag that somebody
             // would have to clear.
@@ -5076,6 +5191,178 @@ mod hosts {
             handle.stop();
             assert!(handle.registry().await.is_err());
             assert!(handle.admin(ADMIN, token(ADMIN)).await.is_err());
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
+    }
+
+    // An edge that notes what it is told, and what a client is told who asks
+    // for its permissions at that very moment.
+    struct Told {
+        handle: Handle,
+        keys: Arc<Mutex<Vec<(ClientKey, Permissions)>>>,
+        urls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Edge for Told {
+        fn changed(&self, key: ClientKey) {
+            let mut asks = pin!(self.handle.authorize(key));
+            let answer = asks.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            let Poll::Ready(Ok(may)) = answer else {
+                panic!("the view is out before the edge is told");
+            };
+            self.keys.lock().expect("no panic").push((key, may));
+        }
+
+        fn moved(&self, urls: &[String]) {
+            *self.urls.lock().expect("no panic") = urls.to_vec();
+        }
+    }
+
+    // Finds nodes at the addresses that end in `.new`, and notes whom it was
+    // asked for.
+    #[derive(Clone, Default)]
+    struct Caller(Arc<Mutex<Vec<(String, NodeKey)>>>);
+
+    impl Dial for Caller {
+        fn reach(&self, url: String, key: NodeKey) -> Reached {
+            let answers = url.ends_with(".new");
+            self.0.lock().expect("no panic").push((url, key));
+            Box::pin(async move { answers })
+        }
+    }
+
+    fn update(by: ClientKey, node: u64, url: Option<&str>, weight: Option<u32>) -> Command {
+        Command::UpdateNode {
+            by,
+            node: NodeId(node),
+            expect: Slot(0),
+            change: Box::new(NodeChange {
+                url: url.map(str::to_owned),
+                weight,
+                ..NodeChange::default()
+            }),
+            force: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_edge_hears_whose_permissions_change_and_where_the_nodes_are() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let advertise = |view: &RegistryView| {
+                let nodes = view.nodes.values();
+                nodes.map(|node| node.url.clone()).collect()
+            };
+            let (host, handle) = solo(advertise);
+            let (keys, urls) = <(Arc<Mutex<Vec<_>>>, Arc<Mutex<_>>)>::default();
+            handle.set_dial(Box::new(Caller::default()));
+            let host = host.with_edge(Box::new(Told {
+                handle: handle.clone(),
+                keys: Arc::clone(&keys),
+                urls: Arc::clone(&urls),
+            }));
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            let key = ClientKey([8; 32]);
+            let set = async |permissions, name: &str| {
+                let view = handle.registry().await.expect("a view");
+                let command = Command::SetKey {
+                    by: ADMIN,
+                    key,
+                    expect: view.keys.get(&key).map_or(Slot(0), |known| known.changed),
+                    permissions,
+                    name: Some(name.to_owned()),
+                };
+                let done = handle.admin(ADMIN, command).await;
+                assert!(matches!(done, Ok(Ok(Applied::SetKey { .. }))), "{done:?}");
+                handle.registry().await.expect("a view");
+                std::mem::take(&mut *keys.lock().expect("no panic"))
+            };
+            // Nobody is connected under a key that was not known.
+            assert_eq!(set(Permissions::READ, "one").await, []);
+            assert_eq!(
+                set(Permissions::PUBLISH, "one").await,
+                [(key, Permissions::PUBLISH)]
+            );
+            assert_eq!(set(Permissions::PUBLISH, "two").await, []);
+            assert_eq!(
+                set(Permissions::NONE, "two").await,
+                [(key, Permissions::NONE)]
+            );
+
+            let command = update(ADMIN, 1, Some("wss://node-1.new"), None);
+            let done = handle.admin(ADMIN, command).await;
+            assert!(
+                matches!(done, Ok(Ok(Applied::UpdateNode { .. }))),
+                "{done:?}"
+            );
+            handle.registry().await.expect("a view");
+            assert_eq!(*urls.lock().expect("no panic"), ["wss://node-1.new"]);
+            assert_eq!(*keys.lock().expect("no panic"), []);
+        });
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("the loop answers");
+    }
+
+    #[tokio::test]
+    async fn a_node_gets_an_address_only_after_it_has_answered_there() {
+        let local = tokio::task::LocalSet::new();
+        let done = local.run_until(async {
+            let (host, handle) = solo(|_| Vec::new());
+            tokio::task::spawn_local(async move {
+                let _ = host.run().await;
+            });
+            ready(&handle).await;
+            let node = NodeId(1);
+            let good = update(ADMIN, 1, Some("wss://node-1.new"), None);
+            // Without a way to ask, nobody has answered.
+            let blind = handle.admin(ADMIN, good.clone()).await;
+            assert_eq!(blind, Err(AdminError::NotReached { node }));
+
+            let caller = Caller::default();
+            handle.set_dial(Box::new(caller.clone()));
+            let asked = || std::mem::take(&mut *caller.0.lock().expect("no panic"));
+            let bad = update(ADMIN, 1, Some("wss://node-1.bad"), None);
+            let call = ("wss://node-1.bad".to_owned(), NodeKey([1; 32]));
+            let missed = handle.rehearse(ADMIN, bad.clone()).await;
+            assert_eq!(missed, Err(AdminError::NotReached { node }));
+            assert_eq!(asked(), std::slice::from_ref(&call));
+            let missed = handle.admin(ADMIN, bad).await;
+            assert_eq!(missed, Err(AdminError::NotReached { node }));
+            assert_eq!(asked(), [call]);
+            let view = handle.registry().await.expect("a view");
+            assert_eq!(view.nodes[&node].url, "https://node-1.test");
+
+            // Nobody is called where nothing depends on it: for a change of
+            // something else, for one that the registry refuses, and for
+            // somebody who is no admin.
+            let heavier = update(ADMIN, 1, None, Some(2));
+            assert!(matches!(handle.rehearse(ADMIN, heavier).await, Ok(Ok(_))));
+            let empty = update(ADMIN, 1, Some("wss://node-1.new"), Some(0));
+            assert!(matches!(handle.rehearse(ADMIN, empty).await, Ok(Err(_))));
+            let nobody = update(ADMIN, 9, Some("wss://node-9.new"), None);
+            assert!(matches!(handle.admin(ADMIN, nobody).await, Ok(Err(_))));
+            let other = ClientKey([8; 32]);
+            let theirs = update(other, 1, Some("wss://node-1.new"), None);
+            assert_eq!(
+                handle.admin(other, theirs).await,
+                Ok(Err(Rejected::NotPermitted))
+            );
+            assert_eq!(asked(), []);
+
+            let done = handle.rehearse(ADMIN, good.clone()).await;
+            assert!(matches!(done, Ok(Ok(_))), "{done:?}");
+            assert_eq!(asked().len(), 1);
+            let done = handle.admin(ADMIN, good).await;
+            assert!(matches!(done, Ok(Ok(_))), "{done:?}");
+            assert_eq!(asked().len(), 1);
+            let view = handle.registry().await.expect("a view");
+            assert_eq!(view.nodes[&node].url, "wss://node-1.new");
         });
         tokio::time::timeout(Duration::from_secs(20), done)
             .await

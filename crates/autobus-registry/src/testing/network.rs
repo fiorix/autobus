@@ -311,6 +311,9 @@ impl Network {
         host.stop();
         let (replica, disk, shown) = (host.replica, host.disk.clone(), host.shown);
         let (seat, outbox) = self.seat(replica);
+        #[cfg(test)]
+        let engine = crate::tests::inspect::open_as_seen(&disk, seat)?;
+        #[cfg(not(test))]
         let engine = Engine::open(disk, seat)?;
         let applied = engine.registry().applied();
         assert!(
@@ -393,6 +396,13 @@ impl Network {
     /// Stops everything from `from` to `to`, in this direction only.
     pub fn cut(&mut self, from: NodeId, to: NodeId) {
         self.cuts.insert((from, to));
+    }
+
+    /// Whether nothing gets from `from` to `to`, or nothing back, so that no
+    /// new connection can be made.
+    #[cfg(test)]
+    pub(crate) fn is_cut(&self, from: NodeId, to: NodeId) -> bool {
+        self.cuts.contains(&(from, to)) || self.cuts.contains(&(to, from))
     }
 
     /// Loses every message for which `sieve` says so, until the next call.
@@ -668,6 +678,12 @@ impl Network {
     pub(crate) fn drives(&self, node: NodeId) -> bool {
         let process = self.nodes[&node].process.as_ref().expect("running");
         process.worker.drives()
+    }
+
+    /// Whether a boot waits for the answer to `probe`, a question of `node`.
+    pub(crate) fn holds(&self, node: NodeId, probe: u64) -> bool {
+        let process = self.nodes[&node].process.as_ref().expect("running");
+        process.worker.holds(probe)
     }
 
     /// Has the process of `node` stand still until `until`. What is sent to

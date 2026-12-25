@@ -10,6 +10,7 @@ pub mod daemon;
 mod disk;
 mod holdings;
 pub mod host;
+pub mod local;
 mod peers;
 mod remote;
 mod trim;

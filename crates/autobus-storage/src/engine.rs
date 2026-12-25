@@ -1450,7 +1450,7 @@ impl Store {
             // registry of the old one, what is on record here since then would
             // mean something else.
             if self.left.contains(&b.generation) {
-                return Err(StoreError::Stale);
+                return Err(StoreError::GenerationOver);
             }
             self.starting = true;
             self.changes.push((Entry::Boot(b), Some(t)));

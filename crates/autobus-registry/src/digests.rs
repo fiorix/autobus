@@ -125,7 +125,8 @@ impl Digests {
             let Some(node) = view.nodes.get(id).filter(|n| n.boot == Some(report.boot)) else {
                 continue;
             };
-            let votes = voters.contains(&node.replica) && !is_banned(node, report.boot);
+            let counts = node.state.is_member() && !is_banned(node, report.boot);
+            let votes = voters.contains(&node.replica) && counts;
             for theirs in &report.digests {
                 let same = |ours: &&Digest| key(ours) == key(&theirs.digest);
                 let Some(ours) = own.iter().find(same) else {

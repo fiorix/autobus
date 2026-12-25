@@ -27,7 +27,7 @@ fn a_store_does_not_go_back_to_a_generation_that_it_has_left() {
                 let mut s = open(&d, checkpoint_bytes);
                 call(&mut s, boot_in(generation, slot))
             };
-            let refused = Err(StoreError::Stale);
+            let refused = Err(StoreError::GenerationOver);
             boots(first, 1).unwrap();
             boots(first, 5).unwrap();
             boots(second, 9).unwrap();
@@ -57,6 +57,9 @@ fn a_generation_is_left_once_a_boot_in_another_one_is_on_record() {
     drop(s);
     call(&mut open(&d, 1 << 20), boot_in(8, 9)).unwrap();
     let mut s = open(&d, 1 << 20);
-    assert_eq!(call(&mut s, boot_in(5, 12)), Err(StoreError::Stale));
+    assert_eq!(
+        call(&mut s, boot_in(5, 12)),
+        Err(StoreError::GenerationOver)
+    );
     call(&mut s, boot_in(8, 12)).unwrap();
 }

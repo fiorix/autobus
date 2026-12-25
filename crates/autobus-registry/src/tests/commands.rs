@@ -308,11 +308,7 @@ fn only_a_current_incarnation_may_propose() {
 #[test]
 fn a_blocked_node_can_neither_boot_nor_propose() {
     let mut rig = Rig::new(3, 1, 4);
-    rig.registry.edit(|state| {
-        let node = state.nodes.get_mut(&NodeId(4)).expect("node");
-        node.state = autobus_core::registry::NodeState::Blocked;
-    });
-    rig.restored = rig.registry.clone();
+    rig.set_state(4, NodeState::Blocked);
     let boot = rig.boot_command(4);
     assert_eq!(rig.apply(None, boot), Err(Rejected::NotPermitted));
     let tick = Command::Tick {

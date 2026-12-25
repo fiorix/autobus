@@ -33,6 +33,8 @@ pub(super) struct Cluster {
     /// Which running nodes said that the voters hold everything from before
     /// them, or that they may not.
     holds_all: BTreeMap<NodeId, bool>,
+    /// The number of the last probe that each running node asked for.
+    last_probe: BTreeMap<NodeId, u64>,
     /// The last slot that each node had applied, the ones that are away
     /// included.
     applied: BTreeMap<NodeId, Slot>,
@@ -40,9 +42,12 @@ pub(super) struct Cluster {
     pub twins: BTreeSet<NodeId>,
     /// Nodes that nobody listens to.
     pub deaf: BTreeSet<NodeId>,
+    /// Between whom no new connection can be made, although what is there
+    /// goes on: who asks for it, and to whom.
+    pub refused: BTreeSet<(NodeId, NodeId)>,
     /// Whether nobody ever says what came of looking for a process.
     pub mute: bool,
-    /// How often somebody was looked for.
+    /// How often a boot waited until somebody had looked for the one before.
     pub probes: usize,
 }
 
@@ -74,9 +79,11 @@ pub(super) fn cluster_of(bootstrap: Bootstrap, voters: usize, others: usize, see
         heard: BTreeMap::new(),
         leads: BTreeMap::new(),
         holds_all: BTreeMap::new(),
+        last_probe: BTreeMap::new(),
         applied: BTreeMap::new(),
         twins: BTreeSet::new(),
         deaf: BTreeSet::new(),
+        refused: BTreeSet::new(),
         mute: false,
         probes: 0,
     }
@@ -112,16 +119,21 @@ impl Cluster {
                     probe, node: whom, ..
                 } = event
                 {
-                    self.probes += 1;
-                    if self.mute {
-                        continue;
-                    }
-                    let boot = if self.twins.contains(&whom) {
+                    let last = self.last_probe.insert(node, probe);
+                    assert!(last < Some(probe), "no two have one number");
+                    let is_twin = self.twins.contains(&whom);
+                    let boot = if is_twin {
                         self.view(node).nodes[&whom].boot
                     } else {
                         self.network.boot_of(whom)
                     };
-                    let there = self.twins.contains(&whom) || self.network.is_up(whom);
+                    self.probes += usize::from(self.network.holds(node, probe));
+                    if self.mute {
+                        continue;
+                    }
+                    let is_up = is_twin || self.network.is_up(whom);
+                    let is_refused = self.refused.contains(&(node, whom));
+                    let there = is_up && !is_refused && !self.network.is_cut(node, whom);
                     let answer = there.then_some(PeerId { node: whom, boot });
                     let registry = self.network.registry(node).expect("it asked");
                     registry.probed(probe, answer);
@@ -209,6 +221,7 @@ impl Cluster {
         self.heard.remove(&node);
         self.leads.remove(&node);
         self.holds_all.remove(&node);
+        self.last_probe.remove(&node);
     }
 
     pub fn send(&mut self, node: NodeId, command: Command) -> RequestId {

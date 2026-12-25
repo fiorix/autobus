@@ -1,9 +1,12 @@
 //! Who can still be reached, as far as one voter can tell.
 //!
-//! Two paths lead to every node: the link that it dialed, over which its
-//! heartbeats come, and the link that the voter dialed, over which it
-//! answers probes. Either can fail alone. A voter reports the ones that
-//! have been silent for too long, and the registry counts the reports.
+//! Three paths lead to every node: the link that it dialed, over which its
+//! heartbeats come, the link that the voter dialed, over which it answers
+//! probes, and a new connection now and then. Each can fail alone. A voter
+//! reports the links that have been silent for too long and the connections
+//! that cannot be made, and the registry counts the reports. When it opens a
+//! new connection, and what one that fails shows, is said in
+//! [`dials`](crate::dials). What follows is about the two links.
 //!
 //! A voter that is cut off hears nobody either, so its clock says nothing
 //! about the others. What does are the rounds that a majority of the voters
@@ -18,7 +21,8 @@
 //! both, during the same rounds that a majority answered with no cut between
 //! them. What came after the last of those rounds has to wait for the next
 //! ones to count: they may show that there was a cut, and that what came over
-//! the other path was before it.
+//! the other path was before it. And a new connection has to have worked that
+//! was begun after the node was suspected.
 //!
 //! All times in here are of a clock that stops when a round is due and goes
 //! on once it leaves. A process that stands still hears nobody and lets no
@@ -58,15 +62,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use autobus_core::id::{Incarnation, NodeId, Paths, Slot};
-use autobus_core::registry::{Command, NodeState, NodeView, RegistryView};
+use autobus_core::peer::PeerId;
+use autobus_core::registry::{Command, NodeView, RegistryView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
+use crate::dials::Dials;
 use crate::view::is_banned;
 use crate::voters::LEAD_TIME;
 
 /// The paths that have to work before a report is taken back.
-const TESTED: Paths = Paths::HEARTBEAT.union(Paths::PROBE);
+const ALL: Paths = Paths::HEARTBEAT
+    .union(Paths::PROBE)
+    .union(Paths::FRESH_DIAL);
 
 /// Measures the silence of other nodes.
 ///
@@ -95,6 +103,8 @@ pub(crate) struct Liveness {
     proofs: VecDeque<Proof>,
     /// The other nodes that run, if this one votes.
     watched: BTreeMap<NodeId, Watched>,
+    /// The new connections to them.
+    dials: Dials,
     next_seq: u64,
 }
 
@@ -130,6 +140,8 @@ struct Watched {
     boot: Slot,
     /// From when on its silence counts. What came before that shows nothing.
     since: MonoTime,
+    /// Since when a majority answers this voter with no cut.
+    contact: MonoTime,
     /// The number of the latest heartbeat.
     beat: Option<u64>,
     /// When heartbeats arrived.
@@ -189,6 +201,7 @@ impl Watched {
         Self {
             boot,
             since: now,
+            contact: now,
             beat: None,
             heartbeats: Heard::default(),
             probes: Heard::default(),
@@ -199,24 +212,40 @@ impl Watched {
         }
     }
 
+    /// Takes the next rounds to judge by, and returns since when there was no
+    /// cut.
+    fn in_contact(&mut self, window: Window) -> MonoTime {
+        let is_cut = self.judged.is_none_or(|last| last.end < window.start);
+        if is_cut {
+            self.contact = window.start;
+        }
+        self.contact
+    }
+
     /// The paths that count as failed and the ones that work, by the rounds
-    /// of `window`. If those show nothing of a path it is neither, unless it
-    /// was `reported`: then it is as it was.
-    fn judge(&mut self, window: Window, reported: Paths) -> (Paths, Paths) {
+    /// of `window` and by whether new connections work. If those show nothing
+    /// of a path it is neither, unless it was `reported`: then it is as it
+    /// was.
+    fn judge(&mut self, window: Window, dials: Option<bool>, reported: Paths) -> (Paths, Paths) {
         self.judged = Some(window);
         // With a longer timeout they can start before the ones that showed
         // that a path has failed.
         self.since = self.since.max(window.start);
         let is_silence = window.spans && self.since == window.start;
-        let (mut failed, mut works) = (Paths::NONE, Paths::NONE);
-        for (path, heard) in [
-            (Paths::HEARTBEAT, &self.heartbeats),
-            (Paths::PROBE, &self.probes),
-        ] {
+        let link = |heard: &Heard| {
             let is_silent = is_silence && heard.last() <= Some(self.since);
-            if heard.is_between(self.since, window.end) {
+            let is_heard = heard.is_between(self.since, window.end);
+            (is_heard || is_silent).then_some(is_heard)
+        };
+        let (mut failed, mut works) = (Paths::NONE, Paths::NONE);
+        for (path, shown) in [
+            (Paths::HEARTBEAT, link(&self.heartbeats)),
+            (Paths::PROBE, link(&self.probes)),
+            (Paths::FRESH_DIAL, dials),
+        ] {
+            if shown == Some(true) {
                 works = works.union(path);
-            } else if is_silent || reported.contains(path) {
+            } else if shown == Some(false) || reported.contains(path) {
                 failed = failed.union(path);
             }
         }
@@ -260,6 +289,7 @@ impl Liveness {
         let all = view.nodes.keys().copied();
         self.voters = all.filter(|id| votes(view, *id)).collect();
         let Some(me) = me.filter(|me| votes(view, me.node)) else {
+            self.dials = Dials::default();
             return;
         };
         let others = view.nodes.iter().filter(|(id, _)| **id != me.node);
@@ -270,6 +300,10 @@ impl Liveness {
                 Some((*id, same.unwrap_or_else(|| Watched::new(boot, now))))
             })
             .collect();
+        let boots = self.watched.iter().map(|(id, watched)| (*id, watched.boot));
+        let interval = Duration::from_millis(settings.fresh_dial_interval_ms);
+        let times = (interval, self.timeout);
+        self.dials.observe(now, me.node, boots, times);
     }
 
     /// No answer that counts from now on takes longer than `timeout`, so
@@ -288,6 +322,11 @@ impl Liveness {
     /// When it has something to do although nothing arrives. Silence is
     /// found with the next round.
     pub fn deadline(&self) -> Option<MonoTime> {
+        let dial = self.dials.deadline().map(|at| at + self.stopped);
+        dial.into_iter().chain(self.round_due()).min()
+    }
+
+    fn round_due(&self) -> Option<MonoTime> {
         let due = self.round_from + self.stopped;
         self.has_company.then_some(due)
     }
@@ -300,7 +339,7 @@ impl Liveness {
 
     /// Begins the next round of heartbeats and probes, if one is due.
     pub fn next_round(&mut self, now: MonoTime) -> Option<u64> {
-        let late = now.saturating_since(self.deadline().filter(|at| *at <= now)?);
+        let late = now.saturating_since(self.round_due().filter(|at| *at <= now)?);
         let now = self.round_from;
         self.stopped += late;
         self.round += 1;
@@ -317,6 +356,19 @@ impl Liveness {
             self.proved(now, now);
         }
         Some(self.round)
+    }
+
+    /// Begins every new connection that is due. `ask` has it opened and
+    /// names the question.
+    pub fn dial(&mut self, now: MonoTime, ask: impl FnMut(NodeId) -> u64) {
+        let now = self.clock(now);
+        self.dials.dial(now, ask);
+    }
+
+    /// Takes the answer to a question that [`dial`](Self::dial) put: who is
+    /// at the other end of the new connection, or `None` if there is none.
+    pub fn dialed(&mut self, question: u64, answer: Option<PeerId>) {
+        self.dials.answered(question, answer);
     }
 
     /// The nodes that this voter probes.
@@ -462,8 +514,12 @@ impl Liveness {
             let node = view.nodes.get(id);
             let standing = node.and_then(|node| node.suspected_by.get(&me.node));
             let reported = standing.map_or(Paths::NONE, |report| report.failed);
-            let (failed, works) = watched.judge(window, reported);
-            if failed == reported || failed == Paths::NONE && works != TESTED {
+            self.dials.forget(*id, watched.in_contact(window));
+            let dials = self.dials.works(*id, window.end);
+            let (failed, works) = watched.judge(window, dials, reported);
+            let is_suspected = failed.union(reported) != Paths::NONE;
+            self.dials.suspect(now, *id, is_suspected);
+            if failed == reported || failed == Paths::NONE && works != ALL {
                 continue;
             }
             let waits =
@@ -514,7 +570,6 @@ fn votes(view: &RegistryView, node: NodeId) -> bool {
 
 /// The boot of `node`, if that has reason to answer.
 fn running(node: &NodeView) -> Option<Slot> {
-    let takes_part = matches!(node.state, NodeState::Active | NodeState::Draining);
     node.boot
-        .filter(|boot| takes_part && !node.stopped && !is_banned(node, *boot))
+        .filter(|boot| node.state.is_member() && !node.stopped && !is_banned(node, *boot))
 }

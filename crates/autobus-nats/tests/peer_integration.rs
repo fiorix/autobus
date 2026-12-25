@@ -7,7 +7,7 @@ mod stub;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autobus_core::codec::{Decode, Encode};
@@ -29,10 +29,11 @@ use autobus_core::wire::{
     Reply, Request, Seal, Store, StoreAnswer,
 };
 use autobus_nats::peer::proto::{
-    ClientAuth, ClientHello, ConnectHello, HandshakeRole, JoinHello, JoinServerHello, PeerFrame,
-    ServerAuthAck, ServerHandshakeMsg, TranscriptInput, WIRE_VERSION_MAX, WIRE_VERSION_MIN,
-    build_link_transcript,
+    ClientAuth, ClientHello, ConnectHello, HandshakeRole, JoinHello, JoinServerHello,
+    NodeRemovedTranscriptInput, PeerFrame, ServerAuthAck, ServerHandshakeMsg, TranscriptInput,
+    WIRE_VERSION_MAX, WIRE_VERSION_MIN, build_link_transcript, build_node_removed_transcript,
 };
+use autobus_nats::peer::verify_node_signature;
 use autobus_nats::{
     Client, ClientConfig, ClientError, DisconnectReason, EdgeLimits, HandshakeError,
     HandshakeReject, IngressHandle, JoinError, JoinOutcome, NKeySeed, NodeSigner, PeerAcceptor,
@@ -533,6 +534,7 @@ async fn handshake_matrix_rejects_bad_peers_enforces_pre_boot_and_catches_up() {
     let removed_signer = NodeSigner::generate();
     let late_signer = NodeSigner::generate();
 
+    let server_key = server_signer.node_key();
     let mut nodes = BTreeMap::new();
     nodes.insert(
         NodeId(1),
@@ -692,17 +694,29 @@ async fn handshake_matrix_rejects_bad_peers_enforces_pre_boot_and_catches_up() {
         ServerHandshakeMsg::Reject(HandshakeReject::UnknownNode)
     );
 
-    // 5. Blocked and Removed nodes rejected.
+    // 5. Blocked and Removed nodes rejected with distinct reasons (and Removed is signed).
     let (_, resp) = send_step1(base_hello(NodeId(3), Some(Slot(15)), LinkClass::Control)).await;
     assert_eq!(
         resp,
-        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeBlocked)
     );
-    let (_, resp) = send_step1(base_hello(NodeId(4), Some(Slot(15)), LinkClass::Control)).await;
-    assert_eq!(
-        resp,
-        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
-    );
+    let h4 = base_hello(NodeId(4), Some(Slot(15)), LinkClass::Control);
+    let (_, resp) = send_step1(h4.clone()).await;
+    match resp {
+        ServerHandshakeMsg::Reject(HandshakeReject::NodeRemoved { slot, signature }) => {
+            assert_eq!(slot, Slot(1));
+            let transcript = build_node_removed_transcript(&NodeRemovedTranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                dialer_node: NodeId(4),
+                acceptor_node: NodeId(1),
+                dialer_nonce: &h4.nonce,
+                removed_slot: slot,
+            });
+            assert!(verify_node_signature(server_key, &transcript, &signature).is_ok());
+        }
+        other => panic!("expected signed NodeRemoved rejection, got {other:?}"),
+    }
 
     // 6. Stale boot_slot rejected with current boot slot.
     let (_, resp) = send_step1(base_hello(NodeId(2), Some(Slot(19)), LinkClass::Control)).await;
@@ -2440,7 +2454,7 @@ async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows
                 } => {
                     assert_eq!(
                         error,
-                        HandshakeError::LocalReject(HandshakeReject::NodeNotAllowed)
+                        HandshakeError::LocalReject(HandshakeReject::BootBanned)
                     );
                     saw_outbound_local_reject = true;
                 }
@@ -2476,11 +2490,11 @@ async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows
     );
     assert_eq!(
         n1.peers.last_handshake_error(NodeId(2), LinkClass::Control),
-        Some(HandshakeError::LocalReject(HandshakeReject::NodeNotAllowed))
+        Some(HandshakeError::LocalReject(HandshakeReject::BootBanned))
     );
 
     // 3. Inbound handshake from the banned boot slot 12 is refused directly
-    //    with HandshakeReject::NodeNotAllowed.
+    //    with HandshakeReject::BootBanned.
     let peer_url1 = peer_endpoint_url(&url1).expect("peer url1");
     let (mut ws, _) = connect_async(&peer_url1).await.expect("connect n1");
     let banned_hello = ClientHello {
@@ -2511,33 +2525,33 @@ async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows
     };
     assert_eq!(
         ServerHandshakeMsg::from_slice(&reply).expect("decode ServerHandshakeMsg"),
-        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+        ServerHandshakeMsg::Reject(HandshakeReject::BootBanned)
     );
     let _ = ws.close(None).await;
 
     // 4. Node 2's outbound dialer (still presenting banned boot 12) observes
-    //    HandshakeError::Rejected(HandshakeReject::NodeNotAllowed) from node 1.
+    //    HandshakeError::Rejected(HandshakeReject::BootBanned) from node 1.
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = n2.rx.control.recv().await {
             if let PeerEvent::HandshakeFailed {
                 node: Some(n),
                 class: Some(LinkClass::Control),
                 dialed: true,
-                error: HandshakeError::Rejected(HandshakeReject::NodeNotAllowed),
+                error: HandshakeError::Rejected(HandshakeReject::BootBanned),
             } = ev
                 && n == NodeId(1)
             {
                 return;
             }
         }
-        panic!("n2 control channel closed before remote NodeNotAllowed rejection");
+        panic!("n2 control channel closed before remote BootBanned rejection");
     })
     .await
     .expect("timed out waiting for n2 to observe inbound rejection from n1");
 
     // 5. A later non-banned boot (slot 30) of node 2 is allowed in both
     //    directions while the old banned boot (slot 12) stays rejected with
-    //    NodeNotAllowed (not merely StaleBoot).
+    //    BootBanned (not merely StaleBoot).
     let mut nodes_restarted = nodes_banned;
     nodes_restarted.get_mut(&NodeId(2)).expect("node 2").boot = Some(Slot(30));
     let view_restarted = build_view(CLUSTER, GEN, Slot(30), nodes_restarted);
@@ -2566,7 +2580,7 @@ async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows
     assert_eq!(new_data_in.peer.boot, Some(Slot(30)));
 
     // Even after boot 30 is active, presenting banned boot 12 still gets
-    // HandshakeReject::NodeNotAllowed.
+    // HandshakeReject::BootBanned.
     let (mut ws2, _) = connect_async(&peer_url1).await.expect("connect n1 again");
     let old_banned_hello = ClientHello {
         min_version: WIRE_VERSION_MIN,
@@ -2596,7 +2610,7 @@ async fn banned_incarnation_closes_live_links_refuses_both_directions_and_allows
     };
     assert_eq!(
         ServerHandshakeMsg::from_slice(&reply2).expect("decode ServerHandshakeMsg"),
-        ServerHandshakeMsg::Reject(HandshakeReject::NodeNotAllowed)
+        ServerHandshakeMsg::Reject(HandshakeReject::BootBanned)
     );
     let _ = ws2.close(None).await;
 
@@ -2913,6 +2927,833 @@ async fn ask_commit_and_commits_travel_on_data_link_and_are_refused_before_boot(
     assert!(got_reply_21.dialed);
     assert_eq!(got_reply_21.class, LinkClass::Data);
     assert_eq!(got_commits_2, commits_none);
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+#[tokio::test]
+async fn blocked_and_unblocked_node_reconnects_both_directions_and_inflight_requests_fail() {
+    use std::collections::{HashMap, HashSet};
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr 1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr 2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(10)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(12)),
+    };
+
+    let mut nodes_active = BTreeMap::new();
+    nodes_active.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(10))),
+    );
+    nodes_active.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(12))),
+    );
+    let view_initial = build_view(CLUSTER, GEN, Slot(15), nodes_active.clone());
+
+    let limits = PeerLimits {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(60),
+        ..Default::default()
+    };
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&view_initial), local1);
+    cfg1.limits = limits.clone();
+    let mut cfg2 = PeerConfig::new(s2, Arc::clone(&view_initial), local2);
+    cfg2.limits = limits;
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    async fn wait_for_both_up(
+        rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+        peer: PeerId,
+    ) -> (Origin, Origin) {
+        let mut out_origin = None;
+        let mut in_origin = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while out_origin.is_none() || in_origin.is_none() {
+                let ev = rx.recv().await.expect("event channel open");
+                if let PeerEvent::Up { origin } = ev
+                    && origin.peer == peer
+                {
+                    if origin.dialed {
+                        out_origin = Some(origin);
+                    } else {
+                        in_origin = Some(origin);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for outbound and inbound Up");
+        (out_origin.expect("out"), in_origin.expect("in"))
+    }
+
+    async fn wait_for_links_down(
+        rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+        out_link: u64,
+        in_link: u64,
+    ) -> (DisconnectReason, DisconnectReason) {
+        let mut reasons: HashMap<u64, DisconnectReason> = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reasons.len() < 2 {
+                let ev = rx.recv().await.expect("event channel open");
+                match ev {
+                    PeerEvent::Message { origin, .. } if origin.link == out_link => {
+                        panic!("unexpected reply on blocked in-flight link {out_link}");
+                    }
+                    PeerEvent::Down { origin, reason }
+                        if origin.link == out_link || origin.link == in_link =>
+                    {
+                        reasons.insert(origin.link, reason);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("in-flight links hung instead of closing with an error");
+        (
+            reasons.remove(&out_link).expect("out down"),
+            reasons.remove(&in_link).expect("in down"),
+        )
+    }
+
+    // 1. Wait for Control, Data, and Bulk links in BOTH directions on BOTH nodes.
+    let (n1_ctrl_out, n1_ctrl_in) = wait_for_both_up(&mut n1.rx.control, local2).await;
+    let (n1_data_out, n1_data_in) = wait_for_both_up(&mut n1.rx.data, local2).await;
+    let (n1_bulk_out, n1_bulk_in) = wait_for_both_up(&mut n1.rx.bulk, local2).await;
+    let (n2_ctrl_out, n2_ctrl_in) = wait_for_both_up(&mut n2.rx.control, local1).await;
+    let (n2_data_out, n2_data_in) = wait_for_both_up(&mut n2.rx.data, local1).await;
+    let (n2_bulk_out, n2_bulk_in) = wait_for_both_up(&mut n2.rx.bulk, local1).await;
+
+    // 2. Start in-flight requests in BOTH directions on Control, Data, and Bulk
+    //    (each request is delivered to the peer and held without replying yet,
+    //    simulating in-flight RPCs underway when the block arrives).
+    let req_ctrl_12 = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(b"c12")));
+    let req_ctrl_21 = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(b"c21")));
+    let req_data_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 101 });
+    let req_data_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 202 });
+    let req_bulk_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 303 });
+    let req_bulk_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 404 });
+
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Control, req_ctrl_12.clone()),
+        Ok(n1_ctrl_out)
+    );
+    assert_eq!(
+        n2.peers
+            .try_send(NodeId(1), LinkClass::Control, req_ctrl_21.clone()),
+        Ok(n2_ctrl_out)
+    );
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Data, req_data_12.clone()),
+        Ok(n1_data_out)
+    );
+    assert_eq!(
+        n2.peers
+            .try_send(NodeId(1), LinkClass::Data, req_data_21.clone()),
+        Ok(n2_data_out)
+    );
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Bulk, req_bulk_12.clone()),
+        Ok(n1_bulk_out)
+    );
+    assert_eq!(
+        n2.peers
+            .try_send(NodeId(1), LinkClass::Bulk, req_bulk_21.clone()),
+        Ok(n2_bulk_out)
+    );
+
+    let (got_n2_ctrl_in, m) = wait_for_message(&mut n2.rx.control).await;
+    assert_eq!((got_n2_ctrl_in, m), (n2_ctrl_in, req_ctrl_12));
+    let (got_n1_ctrl_in, m) = wait_for_message(&mut n1.rx.control).await;
+    assert_eq!((got_n1_ctrl_in, m), (n1_ctrl_in, req_ctrl_21));
+    let (got_n2_data_in, m) = wait_for_message(&mut n2.rx.data).await;
+    assert_eq!((got_n2_data_in, m), (n2_data_in, req_data_12));
+    let (got_n1_data_in, m) = wait_for_message(&mut n1.rx.data).await;
+    assert_eq!((got_n1_data_in, m), (n1_data_in, req_data_21));
+    let (got_n2_bulk_in, m) = wait_for_message(&mut n2.rx.bulk).await;
+    assert_eq!((got_n2_bulk_in, m), (n2_bulk_in, req_bulk_12));
+    let (got_n1_bulk_in, m) = wait_for_message(&mut n1.rx.bulk).await;
+    assert_eq!((got_n1_bulk_in, m), (n1_bulk_in, req_bulk_21));
+
+    // Also queue a large chunked Bulk payload right before blocking so we check
+    // link close completes promptly and nothing leaks onto reconnected links.
+    let stale_bulk = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![
+        0x5a;
+        128 * 1024
+    ])));
+    let _ = n1.peers.try_send(NodeId(2), LinkClass::Bulk, stale_bulk);
+
+    // 3. Block node 2 on node 1. Every in-flight request link on BOTH nodes
+    //    across Control, Data, and Bulk must close promptly with an error
+    //    instead of hanging, and replies on old Origins must fail.
+    let mut nodes_blocked = nodes_active.clone();
+    nodes_blocked.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    nodes_blocked.get_mut(&NodeId(2)).expect("n2").changed = Slot(20);
+    let view_blocked = build_view(CLUSTER, GEN, Slot(20), nodes_blocked);
+    n1.peers.update(Arc::clone(&view_blocked), local1);
+
+    assert_eq!(
+        wait_for_links_down(&mut n1.rx.control, n1_ctrl_out.link, n1_ctrl_in.link).await,
+        (DisconnectReason::Blocked, DisconnectReason::Blocked)
+    );
+    assert_eq!(
+        wait_for_links_down(&mut n1.rx.data, n1_data_out.link, n1_data_in.link).await,
+        (DisconnectReason::Blocked, DisconnectReason::Blocked)
+    );
+    assert_eq!(
+        wait_for_links_down(&mut n1.rx.bulk, n1_bulk_out.link, n1_bulk_in.link).await,
+        (DisconnectReason::Blocked, DisconnectReason::Blocked)
+    );
+
+    let (n2_ctrl_out_err, n2_ctrl_in_err) =
+        wait_for_links_down(&mut n2.rx.control, n2_ctrl_out.link, n2_ctrl_in.link).await;
+    let (n2_data_out_err, n2_data_in_err) =
+        wait_for_links_down(&mut n2.rx.data, n2_data_out.link, n2_data_in.link).await;
+    let (n2_bulk_out_err, n2_bulk_in_err) =
+        wait_for_links_down(&mut n2.rx.bulk, n2_bulk_out.link, n2_bulk_in.link).await;
+    for reason in [
+        n2_ctrl_out_err,
+        n2_ctrl_in_err,
+        n2_data_out_err,
+        n2_data_in_err,
+        n2_bulk_out_err,
+        n2_bulk_in_err,
+    ] {
+        assert!(
+            matches!(
+                reason,
+                DisconnectReason::PeerClosed | DisconnectReason::IoError(_)
+            ),
+            "unexpected node 2 disconnect reason: {reason:?}"
+        );
+    }
+
+    let dummy_reply = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 999 });
+    for old_origin in [n1_ctrl_in, n1_data_in, n1_bulk_in] {
+        assert_eq!(
+            n1.peers.reply(old_origin, dummy_reply.clone()),
+            Err(PeerSendError::Disconnected)
+        );
+    }
+    for old_origin in [n2_ctrl_in, n2_data_in, n2_bulk_in] {
+        assert_eq!(
+            n2.peers.reply(old_origin, dummy_reply.clone()),
+            Err(PeerSendError::Disconnected)
+        );
+    }
+    for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+        assert_eq!(
+            n1.peers.try_send(NodeId(2), class, dummy_reply.clone()),
+            Err(PeerSendError::Disconnected)
+        );
+    }
+    assert!(
+        n1.peers.links_up().is_empty(),
+        "node 1 must hold no active link while node 2 is blocked"
+    );
+
+    // Wait for node 2's redial to observe RemoteReject(NodeBlocked) from node 1
+    // (never NodeRemoved) and check its operator-facing message text.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = n2.rx.control.recv().await.expect("n2 control open");
+            if let PeerEvent::HandshakeFailed {
+                node: Some(NodeId(1)),
+                dialed: true,
+                error,
+                ..
+            } = ev
+            {
+                assert!(
+                    !matches!(
+                        error,
+                        HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. })
+                    ),
+                    "blocked node must never be told it was removed: {error:?}"
+                );
+                if error == HandshakeError::Rejected(HandshakeReject::NodeBlocked) {
+                    assert!(
+                        error.to_string().contains("an operator blocked this node"),
+                        "error={error}"
+                    );
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for node 2 redial refusal while blocked");
+
+    // Simulate node 2 also having applied its own block view before losing links;
+    // unblocking on node 1 must still reconnect both directions without restart.
+    n2.peers.update(view_blocked, local2);
+
+    // 4. Unblock node 2 on node 1 WITHOUT restarting either node (and before
+    //    node 2 even learns the unblock view). Both directions across Control,
+    //    Data, and Bulk must come back Up with fresh link IDs.
+    let mut nodes_unblocked = nodes_active;
+    nodes_unblocked.get_mut(&NodeId(2)).expect("n2").changed = Slot(25);
+    let view_unblocked = build_view(CLUSTER, GEN, Slot(25), nodes_unblocked);
+    n1.peers.update(Arc::clone(&view_unblocked), local1);
+
+    let (n1_ctrl_out2, n1_ctrl_in2) = wait_for_both_up(&mut n1.rx.control, local2).await;
+    let (n1_data_out2, n1_data_in2) = wait_for_both_up(&mut n1.rx.data, local2).await;
+    let (n1_bulk_out2, n1_bulk_in2) = wait_for_both_up(&mut n1.rx.bulk, local2).await;
+    let (n2_ctrl_out2, n2_ctrl_in2) = wait_for_both_up(&mut n2.rx.control, local1).await;
+    let (n2_data_out2, n2_data_in2) = wait_for_both_up(&mut n2.rx.data, local1).await;
+    let (n2_bulk_out2, n2_bulk_in2) = wait_for_both_up(&mut n2.rx.bulk, local1).await;
+
+    assert_ne!(n1_ctrl_out2.link, n1_ctrl_out.link);
+    assert_ne!(n1_ctrl_in2.link, n1_ctrl_in.link);
+    assert_ne!(n1_data_out2.link, n1_data_out.link);
+    assert_ne!(n1_data_in2.link, n1_data_in.link);
+    assert_ne!(n1_bulk_out2.link, n1_bulk_out.link);
+    assert_ne!(n1_bulk_in2.link, n1_bulk_in.link);
+
+    let expected_n1: HashSet<(PeerId, LinkClass, bool)> = [
+        (local2, LinkClass::Control, true),
+        (local2, LinkClass::Control, false),
+        (local2, LinkClass::Data, true),
+        (local2, LinkClass::Data, false),
+        (local2, LinkClass::Bulk, true),
+        (local2, LinkClass::Bulk, false),
+    ]
+    .into_iter()
+    .collect();
+    let got_n1: HashSet<_> = n1.peers.links_up().into_iter().collect();
+    assert_eq!(got_n1, expected_n1);
+
+    let expected_n2: HashSet<(PeerId, LinkClass, bool)> = [
+        (local1, LinkClass::Control, true),
+        (local1, LinkClass::Control, false),
+        (local1, LinkClass::Data, true),
+        (local1, LinkClass::Data, false),
+        (local1, LinkClass::Bulk, true),
+        (local1, LinkClass::Bulk, false),
+    ]
+    .into_iter()
+    .collect();
+    let got_n2: HashSet<_> = n2.peers.links_up().into_iter().collect();
+    assert_eq!(got_n2, expected_n2);
+
+    // Pre-block Origins must still be rejected even after fresh links are Up.
+    assert_eq!(
+        n1.peers.reply(n1_ctrl_in, dummy_reply.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+    assert_eq!(
+        n2.peers.reply(n2_ctrl_in, dummy_reply.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+
+    // Deliver the unblock view to node 2 as well, then prove fresh request/reply
+    // exchanges work cleanly in BOTH directions on Control, Data, and Bulk
+    // (with no stale pre-block message replayed).
+    n2.peers.update(view_unblocked, local2);
+
+    let after_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1201 });
+    let reply_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1202 });
+    let after_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 2101 });
+    let reply_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 2102 });
+
+    for (class, n1_out, n2_in, n2_out, n1_in) in [
+        (
+            LinkClass::Control,
+            n1_ctrl_out2,
+            n2_ctrl_in2,
+            n2_ctrl_out2,
+            n1_ctrl_in2,
+        ),
+        (
+            LinkClass::Data,
+            n1_data_out2,
+            n2_data_in2,
+            n2_data_out2,
+            n1_data_in2,
+        ),
+        (
+            LinkClass::Bulk,
+            n1_bulk_out2,
+            n2_bulk_in2,
+            n2_bulk_out2,
+            n1_bulk_in2,
+        ),
+    ] {
+        let (rx1, rx2) = match class {
+            LinkClass::Control => (&mut n1.rx.control, &mut n2.rx.control),
+            LinkClass::Data => (&mut n1.rx.data, &mut n2.rx.data),
+            LinkClass::Bulk => (&mut n1.rx.bulk, &mut n2.rx.bulk),
+        };
+        assert_eq!(
+            n1.peers.try_send(NodeId(2), class, after_12.clone()),
+            Ok(n1_out)
+        );
+        let (got_in, msg) = wait_for_message(rx2).await;
+        assert_eq!((got_in, msg), (n2_in, after_12.clone()));
+        n2.peers
+            .reply(got_in, reply_21.clone())
+            .expect("reply 2->1 after unblock");
+        let (got_rep, msg) = wait_for_message(rx1).await;
+        assert_eq!((got_rep, msg), (n1_out, reply_21.clone()));
+
+        assert_eq!(
+            n2.peers.try_send(NodeId(1), class, after_21.clone()),
+            Ok(n2_out)
+        );
+        let (got_in, msg) = wait_for_message(rx1).await;
+        assert_eq!((got_in, msg), (n1_in, after_21.clone()));
+        n1.peers
+            .reply(got_in, reply_12.clone())
+            .expect("reply 1->2 after unblock");
+        let (got_rep, msg) = wait_for_message(rx2).await;
+        assert_eq!((got_rep, msg), (n2_out, reply_12.clone()));
+    }
+
+    n1.stop().await;
+    n2.stop().await;
+}
+
+#[tokio::test]
+async fn removed_node_receives_signed_refusal_and_rejects_forged_wrong_node_and_replayed_refusals()
+{
+    // Part A: real acceptor (node 1) marks node 2 Removed at slot 412 while
+    // node 2 still believes both nodes are Active. Node 2 must observe the
+    // verified NodeRemoved event carrying Slot(412).
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let s3 = NodeSigner::generate();
+
+    let mut nodes_active = BTreeMap::new();
+    nodes_active.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            url1.clone(),
+            NodeState::Active,
+            Some(Slot(10)),
+        ),
+    );
+    nodes_active.insert(
+        NodeId(2),
+        node_view(
+            2,
+            s2.node_key(),
+            url2.clone(),
+            NodeState::Active,
+            Some(Slot(11)),
+        ),
+    );
+    let mut nodes_removed = nodes_active.clone();
+    {
+        let n2 = nodes_removed.get_mut(&NodeId(2)).expect("n2");
+        n2.state = NodeState::Removed;
+        n2.changed = Slot(412);
+    }
+
+    let view_n1 = build_view(CLUSTER, GEN, Slot(412), nodes_removed);
+    let view_n2 = build_view(CLUSTER, GEN, Slot(20), nodes_active);
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(10)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(11)),
+    };
+
+    let mut cfg1 = PeerConfig::new(s1.clone(), view_n1, local1);
+    cfg1.limits.reconnect_base = Duration::from_millis(10);
+    cfg1.limits.reconnect_max = Duration::from_millis(30);
+    let mut cfg2 = PeerConfig::new(s2.clone(), view_n2, local2);
+    cfg2.limits.reconnect_base = Duration::from_millis(10);
+    cfg2.limits.reconnect_max = Duration::from_millis(30);
+
+    let n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    let removed_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n2.rx.control.recv().await {
+            if let PeerEvent::HandshakeFailed {
+                node: Some(NodeId(1)),
+                dialed: true,
+                error: err @ HandshakeError::Rejected(HandshakeReject::NodeRemoved { .. }),
+                ..
+            } = ev
+            {
+                return err;
+            }
+        }
+        panic!("n2 control channel closed before verified NodeRemoved event");
+    })
+    .await
+    .expect("timed out waiting for verified NodeRemoved event");
+
+    match &removed_err {
+        HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. }) => {
+            assert_eq!(*slot, Slot(412));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(
+        removed_err
+            .to_string()
+            .contains("an operator removed this node from the cluster"),
+        "display={removed_err}"
+    );
+    assert!(
+        removed_err.to_string().contains("412"),
+        "display={removed_err}"
+    );
+
+    n1.stop().await;
+    n2.stop().await;
+
+    // Part B: scripted listener at node 1's URL serves (1) a corrupted
+    // signature, (2) a signature made by another cluster member (node 3),
+    // (3) a replayed valid signature from attempt 1 (wrong dialer_nonce), and
+    // finally (4) a fresh valid signature by node 1. None of (1)-(3) may emit
+    // Rejected(NodeRemoved), and the dialer must keep dialing through attempt 4.
+    let fake_l1 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake l1");
+    let fake_url1 = format!("ws://{}", fake_l1.local_addr().expect("fake addr1"));
+    let l2b = TcpListener::bind("127.0.0.1:0").await.expect("bind l2b");
+    let url2b = format!("ws://{}", l2b.local_addr().expect("addr2b"));
+
+    let mut nodes_b = BTreeMap::new();
+    nodes_b.insert(
+        NodeId(1),
+        node_view(
+            1,
+            s1.node_key(),
+            fake_url1,
+            NodeState::Active,
+            Some(Slot(10)),
+        ),
+    );
+    nodes_b.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2b, NodeState::Active, None),
+    );
+    // Node 3 is a real member of the cluster (key in view) but marked Blocked
+    // here so node 2 only dials node 1 (single Control worker, deterministic
+    // attempt order 1 -> 2 -> 3 -> 4).
+    nodes_b.insert(
+        NodeId(3),
+        node_view(
+            3,
+            s3.node_key(),
+            "ws://127.0.0.1:1".into(),
+            NodeState::Blocked,
+            Some(Slot(12)),
+        ),
+    );
+    let view_b = build_view(CLUSTER, GEN, Slot(20), nodes_b);
+    let local2b = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+
+    let current_attempt = Arc::new(AtomicU32::new(0));
+    let attempt_bg = Arc::clone(&current_attempt);
+    let s1_bg = s1.clone();
+    let s3_bg = s3.clone();
+    let fake_server = tokio::spawn(async move {
+        let mut first_nonce: Option<[u8; 32]> = None;
+        let mut replayed_sig: Option<[u8; 64]> = None;
+        for attempt in 1u32..=4 {
+            let Ok((tcp, _)) = fake_l1.accept().await else {
+                break;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                continue;
+            };
+            let Some(Ok(Message::Binary(frame))) = ws.next().await else {
+                continue;
+            };
+            let Ok(ConnectHello::Link(hello)) = ConnectHello::from_slice(&frame) else {
+                continue;
+            };
+            assert_eq!(hello.node, NodeId(2));
+            let transcript = build_node_removed_transcript(&NodeRemovedTranscriptInput {
+                cluster_id: CLUSTER,
+                recovery_generation: GEN,
+                dialer_node: NodeId(2),
+                acceptor_node: NodeId(1),
+                dialer_nonce: &hello.nonce,
+                removed_slot: Slot(412),
+            });
+            let sig = match attempt {
+                1 => {
+                    // Valid signature captured for replay on attempt 3, sent corrupted here.
+                    let good = s1_bg.sign(&transcript).expect("sign attempt 1");
+                    first_nonce = Some(hello.nonce);
+                    replayed_sig = Some(good);
+                    let mut bad = good;
+                    bad[0] ^= 0xff;
+                    bad
+                }
+                2 => {
+                    // Valid signature over the current nonce, but by another node (node 3).
+                    s3_bg.sign(&transcript).expect("sign attempt 2 with node 3")
+                }
+                3 => {
+                    // Replay the genuine node-1 signature from attempt 1 against a new nonce.
+                    assert_ne!(
+                        Some(hello.nonce),
+                        first_nonce,
+                        "dialer must pick a fresh nonce per handshake"
+                    );
+                    replayed_sig.expect("attempt 1 signature")
+                }
+                4 => {
+                    // Finally send a genuine, fresh node-1 signature for attempt 4.
+                    s1_bg.sign(&transcript).expect("sign attempt 4")
+                }
+                _ => unreachable!(),
+            };
+            // Publish attempt index BEFORE sending the reject frame so the
+            // dialer's HandshakeFailed event always sees the exact attempt
+            // that produced it with no channel race.
+            attempt_bg.store(attempt, Ordering::Release);
+            let reject = ServerHandshakeMsg::Reject(HandshakeReject::NodeRemoved {
+                slot: Slot(412),
+                signature: sig,
+            });
+            let _ = ws
+                .send(Message::Binary(Bytes::from(reject.to_bytes())))
+                .await;
+            let _ = ws.close(None).await;
+        }
+    });
+
+    let mut cfg2b = PeerConfig::new(s2, view_b, local2b);
+    cfg2b.limits.reconnect_base = Duration::from_millis(10);
+    cfg2b.limits.reconnect_max = Duration::from_millis(25);
+    let mut n2b = spawn_peer_node(
+        l2b,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2b,
+    )
+    .await;
+
+    let mut saw_bad_sig = false;
+    let verified_slot = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n2b.rx.control.recv().await {
+            if let PeerEvent::HandshakeFailed {
+                node: Some(NodeId(1)),
+                dialed: true,
+                error,
+                ..
+            } = ev
+            {
+                match error {
+                    HandshakeError::LocalReject(HandshakeReject::BadSignature) => {
+                        saw_bad_sig = true;
+                    }
+                    HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. }) => {
+                        let att = current_attempt.load(Ordering::Acquire);
+                        assert_eq!(
+                            att, 4,
+                            "NodeRemoved must not fire before attempt 4 (forged/wrong-node/replay accepted at attempt {att})"
+                        );
+                        return slot;
+                    }
+                    other => panic!("unexpected failure during forgery test: {other:?}"),
+                }
+            }
+        }
+        panic!("n2b control channel closed before attempt 4 verified NodeRemoved");
+    })
+    .await
+    .expect("timed out waiting for attempt 4 verified NodeRemoved");
+
+    assert!(saw_bad_sig, "forged refusals must surface as BadSignature");
+    assert_eq!(current_attempt.load(Ordering::Acquire), 4);
+    assert_eq!(verified_slot, Slot(412));
+
+    n2b.stop().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), fake_server).await;
+}
+
+#[tokio::test]
+async fn removed_node_event_redelivers_when_control_queue_was_full_on_first_refusal() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind l1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind l2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+
+    let mut nodes_active = BTreeMap::new();
+    nodes_active.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(10))),
+    );
+    nodes_active.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, None),
+    );
+    let view_active = build_view(CLUSTER, GEN, Slot(20), nodes_active.clone());
+
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(10)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: None,
+    };
+
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&view_active), local1);
+    cfg1.limits.reconnect_base = Duration::from_millis(10);
+    cfg1.limits.reconnect_max = Duration::from_millis(25);
+    let mut cfg2 = PeerConfig::new(s2, view_active, local2);
+    // Capacity 1 so the initial Up event fills node 2's control queue completely.
+    cfg2.limits.event_channel_capacity = 1;
+    cfg2.limits.reconnect_base = Duration::from_millis(10);
+    cfg2.limits.reconnect_max = Duration::from_millis(25);
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    // Wait until node 1 sees node 2's Control link Up, and node 2's outbound
+    // Control link is announced (filling its 1-slot control event queue while
+    // we deliberately leave n2.rx.control undrained).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n1.rx.control.recv().await {
+            if matches!(ev, PeerEvent::Up { origin } if origin.peer.node == NodeId(2)) {
+                return;
+            }
+        }
+        panic!("n1 control closed before Up");
+    })
+    .await
+    .expect("timed out waiting for initial Control link Up");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !n2.peers.links_up().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for n2 link up");
+
+    // Mark node 2 Removed on node 1 at Slot(555) while n2.rx.control is STILL FULL.
+    let mut nodes_removed = nodes_active;
+    {
+        let nv = nodes_removed.get_mut(&NodeId(2)).expect("n2");
+        nv.state = NodeState::Removed;
+        nv.changed = Slot(555);
+    }
+    n1.peers
+        .update(build_view(CLUSTER, GEN, Slot(555), nodes_removed), local1);
+
+    // Wait until node 2 has observed at least one verified NodeRemoved refusal
+    // while its control queue was full (and wait a bit more for a second hit).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                n2.peers
+                    .last_handshake_error_in(NodeId(1), LinkClass::Control, true),
+                Some(HandshakeError::Rejected(HandshakeReject::NodeRemoved {
+                    slot: Slot(555),
+                    ..
+                }))
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for n2 to record NodeRemoved while control queue was full");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Now drain n2.rx.control: the pre-filled Up/Down events come out first,
+    // and the next refusal must deliver HandshakeFailed(Rejected(NodeRemoved)).
+    let got_slot = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = n2.rx.control.recv().await {
+            if let PeerEvent::HandshakeFailed {
+                node: Some(NodeId(1)),
+                class: Some(LinkClass::Control),
+                dialed: true,
+                error: HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. }),
+            } = ev
+            {
+                return slot;
+            }
+        }
+        panic!("n2 control channel closed before redelivered NodeRemoved");
+    })
+    .await
+    .expect("NodeRemoved event was lost when control queue was full on first refusal");
+    assert_eq!(got_slot, Slot(555));
 
     n1.stop().await;
     n2.stop().await;

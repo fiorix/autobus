@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use autobus_core::disk::Disk;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, JoinToken, NodeId, Permissions, ReplicaId, Roles, Slot,
+    ClientKey, ClusterId, GenerationId, Incarnation, JoinToken, NodeId, Permissions, ReplicaId,
+    Roles, Slot,
 };
 use autobus_core::ingress::{
     Backend, NotReady, Publish, PublishAck, PublishError, PublishInfo, ReadBatch, ReadError,
@@ -31,7 +32,7 @@ use autobus_nats::peer::{
     JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
     peer_transport,
 };
-use autobus_nats::{NKeySeed, Server, ServerConfig};
+use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
 use autobus_registry::{
     Admitted, LocalRegistry, OpenError, SCHEMA_VERSION, Snapshot, SnapshotPull, genesis,
 };
@@ -41,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{Alert, Config, Core, Status};
 use crate::disk::SILENT;
-use crate::host::{Handle, Host, Readiness, SystemClock, Wakeup};
+use crate::host::{Edge, Handle, Host, Readiness, SystemClock, Wakeup};
 use crate::peers::{self, Wire};
 
 const NODE_FILE: &str = "node.json";
@@ -56,7 +57,7 @@ const KEY_FOR_JOIN: &str = "# autobus node key, made to join cluster ";
 // The node file while it is being written. The store knows this name as
 // one a provisioning run may leave behind.
 const NODE_FILE_TMP: &str = "node.json.tmp";
-const REGISTRY_DIR: &str = "registry";
+pub(crate) const REGISTRY_DIR: &str = "registry";
 // The registry's own bounds on what a node says of itself. A request that
 // breaks them would be refused only after files were written.
 const MAX_URL: usize = 2_048;
@@ -132,7 +133,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error {
+pub(crate) fn failed(what: &str, path: &Path, error: impl fmt::Display) -> Error {
     Error::new(format!("{what} {}: {error}", path.display()))
 }
 
@@ -219,22 +220,41 @@ pub struct RunOptions {
 // The node's local record of who it is. The registry is the authority for
 // everything else.
 #[derive(Debug, Serialize, Deserialize)]
-struct NodeFile {
+pub(crate) struct NodeFile {
     format: u32,
     node_id: u64,
-    cluster_id: String,
-    generation: String,
+    pub(crate) cluster_id: String,
+    pub(crate) generation: String,
     store_id: String,
     listen: String,
-    advertise: String,
+    pub(crate) advertise: String,
     // The node's member id in consensus, and the configuration every
     // member of the generation started from. A node that joined received
     // both from its seed; neither can be derived later. They are absent
     // from a file of an earlier format, which is refused by its format.
     #[serde(default)]
-    replica: u32,
+    pub(crate) replica: u32,
     #[serde(default)]
     consensus: ConsensusFile,
+}
+
+impl NodeFile {
+    /// What consensus started from in the generation that the node ran in
+    /// last. `None` if the file names none.
+    pub(crate) fn genesis(&self) -> Option<Genesis> {
+        let generation = self.generation.parse().ok()?;
+        Some(self.consensus.genesis(generation))
+    }
+
+    /// Whether `view` is of the cluster that this node belongs to. The
+    /// registry sits beside the store and can be swapped for another one, in
+    /// which the same node ID exists too.
+    pub(crate) fn is_of(&self, view: &RegistryView) -> bool {
+        let cluster = &view.cluster;
+        let mut generations = cluster.generations.iter();
+        cluster.cluster_id.to_string() == self.cluster_id
+            && generations.any(|generation| generation.to_string() == self.generation)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -270,8 +290,32 @@ impl ConsensusFile {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether somebody set a node up in this directory.
+pub(crate) fn is_initialised(data: &Path) -> bool {
+    data.join(STORE_ID_FILE).is_file()
+}
+
+/// Reads what a node has on record of itself. It must describe the same node
+/// as the store: one that was moved under another identity is refused before
+/// anything goes by it.
+pub(crate) fn read_node_file(meta: &Path, node: NodeId, store_id: &str) -> Result<NodeFile, Error> {
+    let path = meta.join(NODE_FILE);
+    let bytes = fs::read(&path).map_err(|error| failed("read", &path, error))?;
+    let file: NodeFile =
+        serde_json::from_slice(&bytes).map_err(|error| failed("parse", &path, error))?;
+    if file.format != NODE_FILE_FORMAT {
+        let why = format!("unsupported format {}", file.format);
+        return Err(failed("read", &path, why));
+    }
+    if NodeId(file.node_id) != node || file.store_id != store_id {
+        let why = "the store does not belong to this node";
+        return Err(failed("open", &path, why));
+    }
+    Ok(file)
 }
 
 fn random<const N: usize>() -> Result<[u8; N], Error> {
@@ -344,7 +388,7 @@ fn sync_dir(dir: &Path) -> Result<(), Error> {
 
 // Writes a file that must not exist yet, readable by its owner only, and
 // syncs it and its directory.
-fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), Error> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1017,6 +1061,16 @@ async fn pull(mut link: JoinLink, through: Slot) -> Result<Snapshot, String> {
     }
 }
 
+impl Edge for IngressHandle {
+    fn changed(&self, key: ClientKey) {
+        self.revoke_key(key);
+    }
+
+    fn moved(&self, urls: &[String]) {
+        self.update_connect_urls(urls.to_vec());
+    }
+}
+
 // The client address a node advertises, as `host:port`.
 fn client_address(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -1071,7 +1125,7 @@ pub async fn run(
     let ca = ca_bundle(options.ca.as_deref())?;
     // Opening the store creates its lock file. A directory that was never
     // initialised is left as it is, so that init can still take it.
-    if !data.join(STORE_ID_FILE).is_file() {
+    if !is_initialised(data) {
         return Err(failed(
             "run",
             data,
@@ -1082,28 +1136,8 @@ pub async fn run(
         .map_err(|error| failed("open the store in", data, error))?;
     let meta = lock.meta_dir().to_path_buf();
     let node_path = meta.join(NODE_FILE);
-    let node: NodeFile = fs::read(&node_path)
-        .map_err(|error| failed("read", &node_path, error))
-        .and_then(|bytes| {
-            serde_json::from_slice(&bytes).map_err(|error| failed("parse", &node_path, error))
-        })?;
-    if node.format != NODE_FILE_FORMAT {
-        return Err(failed(
-            "read",
-            &node_path,
-            format!("unsupported format {}", node.format),
-        ));
-    }
-    // The store and the node file must describe the same node: a store
-    // moved under another identity is refused before the registry opens.
-    let node_id = NodeId(node.node_id);
-    if lock.node_id() != node_id || hex(&lock.store_id()) != node.store_id {
-        return Err(failed(
-            "open",
-            data,
-            "the store does not belong to this node",
-        ));
-    }
+    let node_id = lock.node_id();
+    let node = read_node_file(&meta, node_id, &hex(&lock.store_id()))?;
     let listen = match options.listen {
         Some(listen) => listen,
         None => node
@@ -1115,11 +1149,9 @@ pub async fn run(
     let wakeup = Wakeup::default();
     let clock = SystemClock::start();
     let registry_dir = meta.join(REGISTRY_DIR);
-    let generation: GenerationId = node
-        .generation
-        .parse()
-        .map_err(|_| failed("read", &node_path, "its generation is not one"))?;
-    let consensus = node.consensus.genesis(generation);
+    let consensus = node
+        .genesis()
+        .ok_or_else(|| failed("read", &node_path, "its generation is not one"))?;
     // The registry opens before the links exist, which start from its
     // view. Until they are bound to it, it reaches nobody.
     let wire = Wire::default();
@@ -1133,17 +1165,10 @@ pub async fn run(
     .map_err(|error| failed("open the registry in", &registry_dir, format!("{error:?}")))?;
     let inbox = registry.inbox();
     let view = registry.view();
-    // The registry directory sits beside the store and can be swapped for
-    // another cluster's, where this node id exists too. Before the store
-    // is started or anything is proposed, the registry must be the one
-    // this node was made for and must know this node by its own key.
-    if view.cluster.cluster_id.to_string() != node.cluster_id
-        || !view
-            .cluster
-            .generations
-            .iter()
-            .any(|generation| generation.to_string() == node.generation)
-    {
+    // Before the store is started or anything is proposed, the registry must
+    // be the one this node was made for and must know this node by its own
+    // key.
+    if !node.is_of(&view) {
         return Err(failed(
             "open the registry in",
             &registry_dir,
@@ -1182,8 +1207,7 @@ pub async fn run(
     // if no marker of the store names a later slot.
     let registered = view.nodes.get(&node_id).and_then(|known| known.boot);
     if let Some(last) = store.startup().last_boot
-        && view.cluster.generations.last() == Some(&last.generation)
-        && registered.is_none_or(|slot| slot < last.boot_slot)
+        && !holds_boot(&view.cluster.generations, view.applied, registered, last)
     {
         return Err(failed(
             "open the registry in",
@@ -1243,6 +1267,7 @@ pub async fn run(
     }));
     let (dialer, peer, receivers, acceptor) = peer_transport(links);
     wire.bind(peer.clone());
+    handle.set_dial(Box::new(peer.clone()));
     let (link_notices, mut link_noticed) = tokio::sync::mpsc::channel(LINK_NOTICES);
     let desk = peers::Desk::new(handle.clone(), peer.clone(), cluster_id, consensus);
     let said = peers::Said {
@@ -1258,6 +1283,7 @@ pub async fn run(
     let (server, ingress) = Server::bind(listen, Arc::new(handle.clone()), edge)
         .await
         .map_err(|error| Error::new(format!("listen on {listen}: {error}")))?;
+    let host = host.with_edge(Box::new(ingress.clone()));
     notify(Notice::Listening(ingress.local_addr()));
     let mut serving = tokio::spawn(server.run());
     let mut running = tokio::spawn(host.run());
@@ -1422,6 +1448,12 @@ pub async fn run(
              it never served, and its next start replaces a boot that may be on record"
                 .to_owned(),
         )),
+        (Status::Halted(HaltReason::Removed), _) => Err(Error::new(
+            "an operator removed this node from the cluster, so it stopped. \
+             It can join again only as a new node, with empty data directories \
+             and a join token"
+                .to_owned(),
+        )),
         (other, _) => Err(Error::new(
             hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
         )),
@@ -1443,6 +1475,21 @@ fn teardown(status: Status) -> (Duration, Status) {
         }
         failed => (TEARDOWN_WAIT, failed),
     }
+}
+
+// Whether a registry that has applied the slots through `applied`, and shows
+// `registered` as the boot of this node, can have the boot `last` in its
+// history. Slots go on from one generation to the next. Only the boot of the
+// newest generation is still shown.
+fn holds_boot(
+    generations: &[GenerationId],
+    applied: Slot,
+    registered: Option<Slot>,
+    last: Incarnation,
+) -> bool {
+    let is_shown = generations.last() != Some(&last.generation)
+        || registered.is_some_and(|slot| slot >= last.boot_slot);
+    generations.contains(&last.generation) && last.boot_slot <= applied && is_shown
 }
 
 // What an operator is told of a node that ended because a disk hangs.
@@ -1703,6 +1750,32 @@ mod tests {
     use autobus_core::registry::{ClusterView, VoterChange};
 
     use super::*;
+
+    #[test]
+    fn a_registry_has_to_have_the_last_boot_of_the_store_in_its_history() {
+        let [old, new, other] = [1, 2, 3].map(|id| GenerationId([id; 16]));
+        let boot = |generation, slot| Incarnation {
+            generation,
+            node: NodeId(1),
+            boot_slot: Slot(slot),
+        };
+        let holds = |registered: Option<u64>, last| {
+            holds_boot(&[old, new], Slot(40), registered.map(Slot), last)
+        };
+        // Of the newest generation the last boot of the node is shown. A
+        // later one can have been proposed by a start that did not get on.
+        assert!(holds(Some(30), boot(new, 30)));
+        assert!(holds(Some(35), boot(new, 30)));
+        assert!(!holds(Some(29), boot(new, 30)));
+        assert!(!holds(None, boot(new, 30)));
+        // Of the one before it nothing is shown any more, and the slot tells
+        // whether the registry can know of it.
+        assert!(holds(None, boot(old, 30)));
+        assert!(holds(Some(35), boot(old, 40)));
+        assert!(!holds(Some(35), boot(old, 41)));
+        // Nothing leads from a generation that the registry never had.
+        assert!(!holds(Some(35), boot(other, 30)));
+    }
 
     fn ready(gains: u64) -> Readiness {
         Readiness {

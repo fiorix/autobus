@@ -479,7 +479,7 @@ fn store_answer(error: StoreError) -> StoreAnswer {
         StoreError::RecoveryStalled => StoreAnswer::Lag(Lag::RecoveryStalled),
         StoreError::Full => StoreAnswer::Refused(Refusal::Full),
         StoreError::Fenced => StoreAnswer::Refused(Refusal::Fenced),
-        StoreError::Stale => StoreAnswer::Refused(Refusal::Stale),
+        StoreError::Stale | StoreError::GenerationOver => StoreAnswer::Refused(Refusal::Stale),
         StoreError::Dirty => StoreAnswer::Refused(Refusal::Dirty),
         StoreError::Hole { expected } => StoreAnswer::Refused(Refusal::Hole { expected }),
         StoreError::Conflict => StoreAnswer::Refused(Refusal::Conflict),
