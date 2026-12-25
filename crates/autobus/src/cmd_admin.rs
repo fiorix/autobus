@@ -1888,7 +1888,7 @@ async fn run_shard_force_end_plan_apply(global: &GlobalOpts, args: ShardForceEnd
                 Err(ClientError::Server(env))
                     if matches!(
                         env.error.reason.as_str(),
-                        "wrong_state" | "review_changed" | "not_found"
+                        "wrong_state" | "review_changed" | "not_found" | "trimmed"
                     ) =>
                 {
                     skipped += 1;

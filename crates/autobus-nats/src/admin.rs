@@ -12,7 +12,7 @@ use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
 use autobus_core::registry::{
     Abandoned, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold, Location,
     NodeState, NodeView, Phase, RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings,
-    ShardView, StopEvidence, TailReport, TokenView, VoterChange, WriteCap,
+    ShardView, StopEvidence, TailReport, TokenView, Trimmed, VoterChange, WriteCap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -949,7 +949,8 @@ pub struct ShardSummary {
     /// Highest epoch allocated in the active generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_water: Option<u32>,
-    /// Trim position (`generation:epoch:offset`), if trimmed.
+    /// Trim cursor right after the last trimmed record or gap (`generation:epoch:offset`
+    /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<String>,
     /// Store gate slot required for writes to the current epoch, if open.
@@ -2501,6 +2502,11 @@ pub fn build_force_end_review(
         return Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch));
     };
     let Some(epoch) = shard_view.epoch(parsed.key) else {
+        if view.trimmed(parsed.key) == Some(Trimmed::Whole)
+            && let Some(floor) = shard_view.floor()
+        {
+            return Err(ForceEndReviewError::Rejected(Rejected::Trimmed { floor }));
+        }
         return Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch));
     };
     let cur_version = epoch.decision.as_ref().map(|d| d.version);
@@ -3104,7 +3110,8 @@ pub struct ShardInfoResponse {
     /// Highest epoch allocated in the active generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_water: Option<u32>,
-    /// Trim position (`generation:epoch:offset`), if trimmed.
+    /// Trim cursor right after the last trimmed record or gap (`generation:epoch:offset`
+    /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<String>,
     /// Store gate slot required for writes to the current epoch, if open.
@@ -3628,7 +3635,7 @@ mod tests {
     use autobus_core::id::{
         ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeKey, Offset, ReplicaId, Slot,
     };
-    use autobus_core::position::Position;
+    use autobus_core::position::Cursor;
     use autobus_core::registry::{ClusterView, Suspicion, TokenView};
 
     use super::*;
@@ -3697,6 +3704,7 @@ mod tests {
             replicas: vec![inc(1, 6), inc(2, 7), inc(4, 9)],
             dedup_window_ms: 120_000,
             created: Slot(10),
+            floor: off(5),
             superseded: None,
             phase: Phase::Open,
             last_transition_ms: 1000,
@@ -3714,7 +3722,12 @@ mod tests {
             current: Some(s0_key),
             epochs: vec![s0_ep1],
             high_water: Some(Epoch::FIRST),
-            trim: Position::new(gen2, Epoch::FIRST, off(5)),
+            trim: Some(Cursor::At {
+                generation: gen2,
+                epoch: Epoch::FIRST,
+                offset: off(5),
+            }),
+            marks: Vec::new(),
             store_gate: Some(Slot(10)),
             write_cap: None,
             id_hold: None,
@@ -3738,6 +3751,7 @@ mod tests {
             replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
             dedup_window_ms: 120_000,
             created: Slot(10),
+            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 5_000,
@@ -3766,6 +3780,7 @@ mod tests {
             replicas: vec![inc(1, 6), inc(2, 7), inc(4, 9)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: None,
             phase: Phase::Open,
             last_transition_ms: 5_000,
@@ -3784,6 +3799,7 @@ mod tests {
             epochs: vec![s1_ep1, s1_ep2],
             high_water: Epoch::new(2),
             trim: None,
+            marks: Vec::new(),
             store_gate: Some(Slot(22)),
             write_cap: Some(WriteCap {
                 since_ms: 5_000,
@@ -3803,6 +3819,7 @@ mod tests {
             epochs: Vec::new(),
             high_water: None,
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -5525,6 +5542,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Closing,
                 last_transition_ms: 10_000,
@@ -5539,6 +5557,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -5555,6 +5574,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Fenced,
                 last_transition_ms: 10_000,
@@ -5580,6 +5600,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -5597,6 +5618,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Fenced,
                 last_transition_ms: 10_000,
@@ -5622,6 +5644,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -5638,6 +5661,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Fenced,
                 last_transition_ms: 10_000,
@@ -5667,6 +5691,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -5684,6 +5709,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -5737,6 +5763,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -5754,6 +5781,7 @@ mod tests {
                 replicas: reps,
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -5814,6 +5842,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -6156,6 +6185,7 @@ mod tests {
                 replicas: vec![inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Decided,
                 last_transition_ms: 20_000,
@@ -6187,6 +6217,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -6204,6 +6235,7 @@ mod tests {
                 replicas: vec![inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Decided,
                 last_transition_ms: 20_000,
@@ -6248,6 +6280,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -6265,6 +6298,7 @@ mod tests {
                 replicas: vec![inc(2, 12), inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Decided,
                 last_transition_ms: 20_000,
@@ -6309,6 +6343,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -6325,6 +6360,7 @@ mod tests {
                 replicas: vec![inc(3, 13)],
                 dedup_window_ms: 120_000,
                 created: Slot(15),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(20)),
                 phase: Phase::Decided,
                 last_transition_ms: 20_000,
@@ -6339,6 +6375,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -6485,6 +6522,7 @@ mod tests {
             replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
             dedup_window_ms: 120_000,
             created: Slot(10),
+            floor: Offset::ZERO,
             superseded: Some(Slot(15)),
             phase: Phase::Recovered,
             last_transition_ms: 5_000,
@@ -6516,6 +6554,7 @@ mod tests {
             replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
             dedup_window_ms: 120_000,
             created: Slot(20),
+            floor: Offset::ZERO,
             superseded: Some(Slot(25)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -6603,6 +6642,7 @@ mod tests {
                 epochs: vec![ep1, ep2],
                 high_water: Epoch::new(2),
                 trim: None,
+                marks: Vec::new(),
                 store_gate: None,
                 write_cap: None,
                 id_hold: None,
@@ -6909,6 +6949,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(25)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -6976,6 +7017,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -6991,6 +7033,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(25)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -7058,6 +7101,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -7073,6 +7117,7 @@ mod tests {
                 replicas: reps.clone(),
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(25)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -7140,6 +7185,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -7156,6 +7202,7 @@ mod tests {
                 replicas: reps,
                 dedup_window_ms: 120_000,
                 created: Slot(20),
+                floor: Offset::ZERO,
                 superseded: Some(Slot(25)),
                 phase: Phase::Fenced,
                 last_transition_ms: 10_000,
@@ -7213,6 +7260,7 @@ mod tests {
             })],
             high_water: Epoch::new(1),
             trim: None,
+            marks: Vec::new(),
             store_gate: None,
             write_cap: None,
             id_hold: None,
@@ -7361,6 +7409,91 @@ mod tests {
             plan.entries[1].notes.iter().any(|n| n == expected_phrase),
             "notes={:?}",
             plan.entries[1].notes
+        );
+    }
+
+    #[test]
+    fn trimmed_cursor_formats_in_info_and_list_and_force_end_review_reports_trimmed() {
+        use autobus_core::position::LogPoint;
+
+        let mut view = sample_view();
+        let gen2 = GenerationId([0x33; 16]);
+        let shard0 = Arc::make_mut(&mut view.shards[0]);
+        let ep2_key = EpochKey {
+            generation: gen2,
+            shard: ShardId(0),
+            epoch: Epoch::new(2).expect("epoch 2"),
+        };
+        let mut ep2 = (*shard0.epochs[0]).clone();
+        ep2.key = ep2_key;
+        ep2.floor = Offset::ZERO;
+        shard0.current = Some(ep2_key);
+        shard0.high_water = Some(ep2_key.epoch);
+        shard0.epochs = vec![Arc::new(ep2)];
+        shard0.trim = Some(Cursor::EpochEnd {
+            generation: gen2,
+            epoch: Epoch::FIRST,
+        });
+
+        let info = build_shard_info(&view, ShardId(0), true).expect("shard 0 info");
+        assert_eq!(info.trim.as_deref(), Some(format!("{gen2}:1:end").as_str()));
+
+        let list = build_shard_list(&view, &ShardListRequest::default(), 1 << 20).expect("list");
+        assert_eq!(
+            list.shards[0].trim.as_deref(),
+            Some(format!("{gen2}:1:end").as_str())
+        );
+        assert_eq!(list.shards[1].trim, None);
+        assert_eq!(list.shards[2].trim, None);
+
+        // Dry-run force-end on trimmed epoch 1 returns Rejected::Trimmed (not UnknownEpoch).
+        let trimmed_req = ShardForceEndRequest {
+            request_id: None,
+            shard: 0,
+            generation: gen2.to_string(),
+            epoch: 1,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: Vec::new(),
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse trimmed review");
+        assert_eq!(
+            build_force_end_review(&view, &trimmed_req),
+            Err(ForceEndReviewError::Rejected(Rejected::Trimmed {
+                floor: LogPoint {
+                    generation: gen2,
+                    epoch: Epoch::new(2).expect("epoch 2"),
+                    offset: Offset::ZERO,
+                },
+            }))
+        );
+
+        // An unknown future epoch still returns UnknownEpoch.
+        let future_req = ShardForceEndRequest {
+            request_id: None,
+            shard: 0,
+            generation: gen2.to_string(),
+            epoch: 9,
+            expected_state: "fenced".into(),
+            decision_version: None,
+            loss_range: None,
+            reviewed: None,
+            gone: Vec::new(),
+            accept_loss: true,
+            reason: String::new(),
+            dry_run: true,
+        }
+        .parse_and_validate()
+        .expect("parse future review");
+        assert_eq!(
+            build_force_end_review(&view, &future_req),
+            Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch))
         );
     }
 }
