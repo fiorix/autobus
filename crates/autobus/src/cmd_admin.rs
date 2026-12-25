@@ -3134,7 +3134,11 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
         info.high_water
             .map_or_else(|| "-".to_owned(), |e| e.to_string())
     )?;
-    writeln!(out, "trim: {}", info.trim.as_deref().unwrap_or("-"))?;
+    match (&info.trim, info.trim_ms) {
+        (Some(trim), Some(trim_ms)) => writeln!(out, "trim: {trim} trim_ms={trim_ms}")?,
+        (Some(trim), None) => writeln!(out, "trim: {trim}")?,
+        (None, _) => writeln!(out, "trim: -")?,
+    }
     if let Some(hold) = &info.trim_hold {
         if let Some(mark) = &hold.oldest_mark {
             writeln!(
@@ -4276,6 +4280,7 @@ mod tests {
             current_epoch: None,
             high_water: Some(2),
             trim: None,
+            trim_ms: None,
             trim_hold: None,
             store_gate: None,
             write_cap: None,
@@ -4446,6 +4451,7 @@ mod tests {
             current_epoch: Some(1),
             high_water: Some(1),
             trim: Some(format!("{gen_id}:1:5")),
+            trim_ms: Some(8_000),
             trim_hold: Some(TrimHoldInfo {
                 reason: "no_mark".to_owned(),
                 retention_ms: 259_200_000,
@@ -4501,12 +4507,29 @@ mod tests {
         };
 
         let no_mark = render(&info);
+        assert!(
+            no_mark.contains(&format!("trim: {gen_id}:1:5 trim_ms=8000\n")),
+            "text={no_mark}"
+        );
         assert!(no_mark.contains("oldest_mark: -\n"), "text={no_mark}");
         assert!(
             no_mark.contains("trim_hold: no mark yet\n"),
             "text={no_mark}"
         );
         assert!(no_mark.contains(" floor=5\n"), "text={no_mark}");
+
+        let mut untrimmed = info.clone();
+        untrimmed.trim = None;
+        untrimmed.trim_ms = None;
+        let untrimmed_text = render(&untrimmed);
+        assert!(
+            untrimmed_text.contains("trim: -\n"),
+            "text={untrimmed_text}"
+        );
+        assert!(
+            !untrimmed_text.contains("trim_ms="),
+            "text={untrimmed_text}"
+        );
 
         info.trim_hold = Some(TrimHoldInfo {
             reason: "not_old_enough".to_owned(),
