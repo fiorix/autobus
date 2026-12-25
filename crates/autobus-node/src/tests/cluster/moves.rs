@@ -199,6 +199,86 @@ fn a_node_drains_while_everybody_publishes() {
     assert_eq!(cluster.view().nodes[&NodeId(node)].state, NodeState::Active);
 }
 
+// The places of a queue, whose three holders then drain. The shard is on the
+// three other nodes in the end, none of which has a copy of what came before.
+fn move_to_strangers(cluster: &mut Cluster) -> Vec<u64> {
+    for (id, offset) in [("a", 1), ("b", 2), ("c", 3)] {
+        assert_eq!(
+            cluster.publish(1, "orders", Some(id)),
+            Ok((1, offset, false))
+        );
+    }
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let view = cluster.view();
+    let epoch = view.shard(shard).and_then(|shard| shard.current());
+    let members = &epoch.expect("an epoch").replicas;
+    let holders: Vec<u64> = members.iter().map(|member| member.node.0).collect();
+    for holder in &holders {
+        let drain = cluster.drain_of(*holder, false);
+        assert!(matches!(
+            cluster.ask(1 + holder % 6, drain, false),
+            Ok(Ok(_))
+        ));
+        for _ in 0..50 {
+            cluster.pass(20);
+        }
+        assert_eq!(cluster.seats(*holder), 0);
+    }
+    holders
+}
+
+#[test]
+fn a_sequencer_without_a_copy_gets_the_message_ids_from_others() {
+    let mut cluster = Cluster::strict(6);
+    let holders = move_to_strangers(&mut cluster);
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    assert!(!holders.contains(&sequencer));
+    // Three seconds are over, and no window. An ID from before the move is
+    // known where the shard is now, and a new one is taken.
+    for (id, offset) in [("a", 1), ("b", 2), ("c", 3)] {
+        let again = cluster.publish(holders[0], "orders", Some(id));
+        assert_eq!(again, Ok((1, offset, true)));
+    }
+    let new = cluster.publish(holders[0], "orders", Some("d"));
+    assert!(matches!(new, Ok((2.., 1, false))), "{new:?}");
+}
+
+#[test]
+fn a_scan_for_message_ids_waits_for_holders_that_come_back() {
+    let mut cluster = Cluster::strict(7);
+    let holders = move_to_strangers(&mut cluster);
+    let first = cluster.sequencer("orders").expect("an epoch");
+    let others: Vec<u64> = cluster
+        .nodes()
+        .filter(|node| !holders.contains(node))
+        .collect();
+    for (holder, other) in holders
+        .iter()
+        .flat_map(|h| others.iter().map(move |o| (*h, *o)))
+    {
+        cluster.cut(holder, other);
+    }
+    // The next sequencer reaches no holder. It takes no IDs, and does not
+    // give the scan up either.
+    cluster.leave(first, &mut BTreeMap::new());
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    let sequencer = cluster.sequencer("orders").expect("an epoch");
+    assert!(sequencer != first && !holders.contains(&sequencer));
+    let taken = cluster.publish(sequencer, "orders", Some("a"));
+    assert_eq!(taken, Err(PublishError::IdNotReady));
+    // One of them is enough, and it need not be the first in the order.
+    cluster.heal(holders[2], sequencer);
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    for (id, offset) in [("a", 1), ("b", 2), ("c", 3)] {
+        let again = cluster.publish(sequencer, "orders", Some(id));
+        assert_eq!(again, Ok((1, offset, true)));
+    }
+}
+
 #[test]
 fn a_node_with_a_full_disk_gets_no_seats_until_it_has_room() {
     let mut cluster = Cluster::strict(5);
