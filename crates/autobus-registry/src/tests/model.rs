@@ -66,6 +66,8 @@ struct Truth {
     copied: [u64; NODES],
     /// What came on record of each node by a receipt.
     told: [u64; NODES],
+    /// What of it did so only after the recovery.
+    late: [u64; NODES],
     /// Receipts that were taken, as a delayed command can carry them.
     receipts: Vec<RepairReceipt>,
     /// Highest contiguous offset ever synced.
@@ -369,7 +371,7 @@ impl World {
         (0..NODES).for_each(|n| self.restart(n));
         for e in 0..self.epochs.len() {
             let key = self.epochs[e].key;
-            for _ in 0..4 {
+            for round in 0..6 {
                 let phase = self.rig.epoch(key).phase;
                 if matches!(phase, Phase::Closing | Phase::Fenced) {
                     let mut answers = Vec::new();
@@ -400,7 +402,9 @@ impl World {
                     (0..NODES).for_each(|n| self.repair(e, n));
                     self.force(e, phase);
                     self.stop(e);
-                    self.recover_from(e, 100);
+                    // Not everybody has to vouch for what it has.
+                    let percent = if round < 4 { 70 } else { 100 };
+                    self.recover_from(e, percent);
                 }
             }
             let phase = self.rig.epoch(key).phase;
@@ -409,6 +413,44 @@ impl World {
                 "epoch {e} is stuck in {phase:?} after {}",
                 self.last
             );
+        }
+    }
+
+    /// What can happen to epochs that are recovered: nodes come and go,
+    /// disks go bad, copies are told of and records are declared lost.
+    fn grow_old(&mut self) {
+        let recorded = self.epochs.iter().enumerate();
+        let recorded = recorded.filter(|(_, epoch)| epoch.released && epoch.end > Some(0));
+        let some: Vec<usize> = recorded.map(|(e, _)| e).take(2).collect();
+        if some.is_empty() {
+            return;
+        }
+        for _ in 0..60 {
+            let e = some[self.aside.below(some.len() as u64) as usize];
+            let n = self.aside.below(NODES as u64) as usize;
+            match self.aside.below(9) {
+                0 => self.step(),
+                1 => self.kill(n, false),
+                2 | 3 => self.restart(n),
+                4 => self.wear(e),
+                5 => self.force(e, Phase::Recovered),
+                _ => self.tell(e),
+            }
+        }
+    }
+
+    /// One record goes bad on most of the disks that have it.
+    fn wear(&mut self, e: usize) {
+        let end = self.epochs[e].end.expect("decided");
+        let bit = 1 << self.aside.below(end);
+        for n in 0..NODES {
+            let epoch = &mut self.epochs[e];
+            if epoch.held(n) & bit != 0 && self.aside.below(5) != 0 {
+                epoch.durable[n] &= !bit;
+                epoch.copied[n] &= !bit;
+                epoch.damaged[n] |= bit;
+                epoch.clean[n] = false;
+            }
         }
     }
 
@@ -564,14 +606,15 @@ impl World {
             for (node, ranges) in receipts {
                 self.is_told(e, node as usize - 1, ranges);
             }
+            self.epochs[e].late = [0; NODES];
             self.compare_disks(e, &self.rig.epoch(self.epochs[e].key));
         }
     }
 
-    /// Tells of copies before the epoch is recovered. A receipt can be told
-    /// of long after it was taken, and more than once. By then its holder
-    /// may be down, may have booted again or may have lost the copy, and the
-    /// record may be declared lost or the epoch recovered.
+    /// Tells of copies, before the epoch is recovered or after it. A receipt
+    /// can be told of long after it was taken, and more than once. By then
+    /// its holder may be down, may have booted again or may have lost the
+    /// copy, and the record may be declared lost.
     fn tell(&mut self, e: usize) {
         let key = self.epochs[e].key;
         let epoch = self.rig.epoch(key);
@@ -609,11 +652,9 @@ impl World {
             key,
             receipts: receipts.clone(),
         };
+        self.tell_while_blocked(from, &receipts, &command);
         let outcome = self.rig.apply(Some(from), command.clone());
-        let name = if epoch.phase == Phase::Recovered {
-            assert!(matches!(outcome, Err(Rejected::WrongState { .. })));
-            "copy too late"
-        } else if over {
+        let name = if over {
             assert!(
                 matches!(
                     outcome,
@@ -637,17 +678,49 @@ impl World {
             assert_eq!(again, Ok(Applied::Repaired));
             let after = published(self).expect("retained");
             assert!(Arc::ptr_eq(&before, &after), "told twice");
-            "copy on record"
+            match epoch.phase {
+                Phase::Recovered => "copy after the recovery",
+                _ => "copy on record",
+            }
         };
         *self.applied.entry(name).or_default() += 1;
         self.observe();
         self.compare_disks(e, &self.rig.epoch(key));
     }
 
+    /// Whoever holds one of `receipts` tells of nothing while its node is
+    /// blocked, and of the same once it is let in again.
+    fn tell_while_blocked(&self, from: Incarnation, receipts: &[RepairReceipt], command: &Command) {
+        let mut nodes = receipts.iter().map(|receipt| receipt.holder.node.0);
+        let Some(node) = nodes.find(|node| *node != from.node.0) else {
+            return;
+        };
+        let mut aside = self.rig.clone();
+        aside.set_state(node, NodeState::Blocked);
+        let refused = aside.apply(Some(from), command.clone());
+        assert!(
+            matches!(
+                refused,
+                Err(Rejected::NotPermitted | Rejected::StaleIncarnation { .. })
+            ),
+            "{refused:?}"
+        );
+        aside.set_state(node, NodeState::Active);
+        let taken = aside.apply(Some(from), command.clone());
+        assert_eq!(taken, self.rig.clone().apply(Some(from), command.clone()));
+    }
+
+    /// Notes that `ranges` of node `n` came on record.
     fn is_told(&mut self, e: usize, n: usize, ranges: &[OffsetRange]) {
         let held = |at: &u64| ranges.iter().any(|range| range.contains(offset(*at)));
         let told = (1..=MAX_OFFSET).filter(held);
-        self.epochs[e].told[n] |= told.fold(0, |mask, at| mask | 1 << (at - 1));
+        let told = told.fold(0, |mask, at| mask | 1 << (at - 1));
+        let epoch = &mut self.epochs[e];
+        // An epoch counts as released once its recovery was seen.
+        if epoch.released {
+            epoch.late[n] |= told & !epoch.told[n];
+        }
+        epoch.told[n] |= told;
     }
 
     fn stop(&mut self, e: usize) {
@@ -727,7 +800,11 @@ impl World {
         } else {
             command
         };
-        self.submit("forced", command);
+        let name = match phase {
+            Phase::Recovered => "forced after the recovery",
+            _ => "forced",
+        };
+        self.submit(name, command);
     }
 
     /// Gives the epoch up if none of its processes runs any more. Later
@@ -793,6 +870,7 @@ impl World {
                 damaged: [0; NODES],
                 copied: [0; NODES],
                 told: [0; NODES],
+                late: [0; NODES],
                 receipts: Vec::new(),
                 history: [0; NODES],
                 learned: [0; NODES],
@@ -964,7 +1042,7 @@ impl World {
     /// Whoever has told of a record that is still on its disk may hold it,
     /// and has to be given up before the record can be declared lost. That
     /// goes for the report of a member and for a copy that was made since,
-    /// whichever node has it.
+    /// whichever node has it and whether the epoch was recovered by then.
     fn compare_disks(&mut self, e: usize, epoch: &EpochView) {
         let Some(decision) = &epoch.decision else {
             return;
@@ -986,6 +1064,9 @@ impl World {
                     assert!(may_hold.contains(&node), "{node:?} has {at}: {epoch:?}");
                     let name = if copied { "copy named" } else { "on a disk" };
                     *self.applied.entry(name).or_default() += 1;
+                    if copied && holds(truth.late[n], at) {
+                        *self.applied.entry("late copy named").or_default() += 1;
+                    }
                 }
             }
         }
@@ -1160,6 +1241,8 @@ fn run_seeds(seeds: std::ops::RangeInclusive<u64>) -> (BTreeMap<&'static str, u3
             world.step();
         }
         world.settle();
+        world.grow_old();
+        world.settle();
         for (name, count) in &world.applied {
             *applied.entry(*name).or_default() += count;
         }
@@ -1194,6 +1277,7 @@ fn random_schedules_keep_what_the_stores_hold() {
         "early loss",
         "fenced",
         "forced",
+        "forced after the recovery",
         "lost between",
         "lost tail",
         "missing holder",
@@ -1209,9 +1293,10 @@ fn random_schedules_keep_what_the_stores_hold() {
         "tick",
         "told late",
         "copy on record",
-        "copy too late",
+        "copy after the recovery",
         "copy of an earlier boot",
         "copy named",
+        "late copy named",
     ];
     for name in names {
         let count = applied.get(name).copied().unwrap_or(0);

@@ -467,6 +467,104 @@ const TRACE_DIGESTS: [&str; 3] = [
     "cdf6869c3cb5cdb170bdb52d02ebead0f4d77dd8440c931e030b588c4049c8a5",
 ];
 
+/// Copies that are told of after the recovery, by a member that was never
+/// heard, by a node outside of the epoch and by a member that has all of
+/// it on record. Between them the fifth record is declared lost. Returns
+/// the epoch as well.
+fn told_after_the_recovery(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>, EpochKey) {
+    let mut rig = Rig::new(3, 1, 5);
+    let key = rig.current();
+    let members: Vec<u64> = rig.epoch(key).replicas.iter().map(|r| r.node.0).collect();
+    let [a, b, c] = members[..] else {
+        panic!("three replicas");
+    };
+    let spares: Vec<u64> = (1..=5).filter(|node| !members.contains(node)).collect();
+    rig.reseat(&[], 0).expect("reseat");
+    let command = rig.decided(key, &[(a, tail(true, 9, 0)), (b, tail(true, 9, 0))]);
+    rig.run(command).expect("decided");
+    let command = rig.stop(key, 9);
+    rig.run(command).expect("stopped");
+    let whole = [range(1, 9)];
+    let holders = [a, b, spares[0]].map(|node| (node, &whole[..]));
+    let command = rig.recovered(key, &holders);
+    rig.run(command).expect("recovered");
+
+    let mut outcomes = Vec::new();
+    let mut run = |rig: &mut Rig, node: u64, mut command: Command| {
+        arrange(&mut command);
+        outcomes.push(rig.by(node, command));
+    };
+    let copies: [(u64, &[OffsetRange]); 4] = [
+        (spares[1], &[range(8, 9), range(1, 2)]),
+        (c, &[range(4, 6), range(9, 9), range(1, 3)]),
+        (b, &whole),
+        (c, &[range(6, 7)]),
+    ];
+    let first = rig.repaired(key, &copies);
+    run(&mut rig, 2, first.clone());
+    let decision = rig.epoch(key).decision.expect("decided");
+    let lost = Command::ForceEnd {
+        request_id: [5; 16],
+        by: ADMIN,
+        key,
+        expect: ExpectedState {
+            phase: Phase::Recovered,
+            version: Some(decision.version),
+        },
+        range: Some(range(5, 5)),
+        reviewed: None,
+        gone: (1..=5).map(|node| rig.incarnation(node)).collect(),
+        answers: Vec::new(),
+        accept_loss: true,
+        reason: "all disks destroyed".to_owned(),
+    };
+    run(&mut rig, 3, lost);
+    rig.boot(c);
+    run(&mut rig, 2, first);
+    let copies: [(u64, &[OffsetRange]); 2] = [
+        (c, &[range(8, 9), range(5, 8)]),
+        (spares[1], &[range(3, 6)]),
+    ];
+    let command = rig.repaired(key, &copies);
+    run(&mut rig, 2, command);
+    (rig, outcomes, key)
+}
+
+#[test]
+fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
+    let (rig, outcomes, key) = told_after_the_recovery(|_| {});
+    let accepted: Vec<bool> = outcomes.iter().map(Result::is_ok).collect();
+    assert_eq!(accepted, [true, true, false, true]);
+    // The last node was never told to have the seventh record.
+    let epoch = rig.epoch(key);
+    let members: Vec<u64> = epoch.replicas.iter().map(|r| r.node.0).collect();
+    let last = (1..=5).rfind(|node| !members.contains(node));
+    let expected = (1..=5).flat_map(|node| match Some(node) == last {
+        true => vec![(node, 1, 4), (node, 6, 6), (node, 8, 9)],
+        false => vec![(node, 1, 4), (node, 6, 9)],
+    });
+    let listed = epoch.locations.iter();
+    let listed = listed.map(|l| (l.node.0, l.range.first().get(), l.range.last().get()));
+    assert_eq!(listed.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    let snapshot = Sha256::digest(rig.registry.snapshot());
+    assert_eq!(hex(&snapshot), TOLD_DIGEST);
+    for seed in 0..64 {
+        let mut random = Random::new(seed);
+        let (other, shuffled, _) = told_after_the_recovery(|command| {
+            if let Command::Repaired { receipts, .. } = command {
+                random.shuffle(receipts);
+                for receipt in receipts {
+                    random.shuffle(&mut receipt.ranges);
+                }
+            }
+        });
+        assert_eq!(shuffled, outcomes, "seed {seed}");
+        assert_eq!(effects(&other.registry), effects(&rig.registry));
+    }
+}
+
+const TOLD_DIGEST: &str = "fef8bdf63d7ad65835fb691d90737589c0b9d0fff6720abe24b2a386ef904c8e";
+
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
     for outcome in outcomes {

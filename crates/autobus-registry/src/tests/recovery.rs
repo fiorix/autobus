@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use autobus_core::id::{EpochKey, NodeId, Offset, Slot};
+use autobus_core::id::{Epoch, EpochKey, NodeId, Offset, Slot};
 use autobus_core::range::LossRange;
 use autobus_core::registry::{
     Applied, Command, EpochView, ExpectedState, IdHold, Location, Phase, Rejected, ReviewedEnd,
@@ -1222,35 +1222,6 @@ fn receipts_must_be_current_and_match_the_decision() {
         }
         assert_eq!(s.run(command), wrong(Phase::Decided, Some(0)));
     }
-    // Told of before the recovery they have to meet the same.
-    let told = |edit: fn(&mut RepairReceipt)| {
-        let Command::Recovered { mut receipts, .. } = good.clone() else {
-            unreachable!("made above");
-        };
-        edit(&mut receipts[0]);
-        Command::Repaired { key, receipts }
-    };
-    let before = s.state_bytes();
-    for (command, refusal) in [
-        (told(|r| r.decided_at = Slot(0)), Rejected::Invalid),
-        (told(|r| r.key.shard = ShardId(7)), Rejected::Invalid),
-        (
-            told(|r| r.ranges = vec![range(1, 5)]),
-            Rejected::Contradiction { node: NodeId(a) },
-        ),
-        (told(|r| r.holder.node = NodeId(9)), Rejected::UnknownNode),
-        (
-            Command::Repaired {
-                key,
-                receipts: Vec::new(),
-            },
-            Rejected::Invalid,
-        ),
-    ] {
-        assert_eq!(s.run(command.clone()), Err(refusal), "{command:?}");
-    }
-    assert_eq!(s.state_bytes(), before);
-    let replaced = told(|_| {});
     // A receipt from a boot that has been replaced has to be renewed.
     let by = if b == 1 { c } else { 1 };
     let current = s.boot(b).boot_slot;
@@ -1258,7 +1229,6 @@ fn receipts_must_be_current_and_match_the_decision() {
         current: Some(current),
     });
     assert_eq!(s.by(by, good), stale);
-    assert_eq!(s.by(by, replaced), stale);
     assert!(s.epoch(key).locations.is_empty(), "all or nothing");
 }
 
@@ -2153,10 +2123,178 @@ fn a_copy_that_was_told_of_outlives_the_recovery_and_does_not_count_for_it() {
     let copies = [a, b, c, spare].map(|node| (node, whole));
     let told = vec![(s.incarnation(spare), vec![whole])];
     assert_eq!(on_record(&s), (told, BTreeSet::from(copies)));
+}
 
-    // Now it comes too late.
-    let late = s.repaired(key, &[(a, &[whole])]);
-    assert_eq!(s.run(late), wrong(Phase::Recovered, Some(0)));
+#[test]
+fn a_member_that_comes_back_after_the_recovery_has_to_be_given_up_as_well() {
+    let (mut s, _) = ended_at_seven();
+    let (key, spare) = (s.key, s.spare);
+    let [a, b, c] = s.members;
+    let (whole, fifth) = (range(1, 7), range(5, 5));
+    let stop = s.stop(key, 7);
+    s.run(stop).expect("stopped");
+    let holders = [a, b, spare];
+    let copy = [whole];
+    let command = s.recovered(key, &holders.map(|node| (node, &copy[..])));
+    s.run(command).expect("recovered");
+    s.elapse(10);
+    let before = s.epoch(key);
+    assert_eq!(
+        listed(&s),
+        BTreeSet::from(holders.map(|node| (node, whole)))
+    );
+    // An operator is shown who has the fifth record. Then the member that
+    // was never heard is back.
+    let reviewed = force(&s, Some(fifth), &holders, 1);
+    s.boot(c);
+    let command = s.repaired(key, &[(c, &[whole])]);
+    let shard = s.shard();
+    assert_eq!(s.run(command.clone()), Ok(Applied::Repaired));
+
+    // It joins the others, and nothing else changes.
+    let all = [a, b, c, spare].map(|node| (node, whole));
+    let epoch = s.epoch(key);
+    assert_eq!(listed(&s), BTreeSet::from(all));
+    let mut evidence = (*epoch.evidence).clone();
+    let told = evidence.receipts.iter().map(|receipt| receipt.holder);
+    assert!(told.eq((1..=4).map(|node| s.incarnation(node))));
+    evidence.receipts.retain(|told| told.holder.node.0 != c);
+    let mut same = epoch.clone();
+    same.locations.retain(|copy| copy.node.0 != c);
+    same.evidence = Arc::new(evidence);
+    assert_eq!(format!("{same:?}"), format!("{before:?}"));
+    let others = |shard: &ShardView| (shard.id_hold, shard.write_cap, shard.store_gate);
+    assert_eq!(others(&s.shard()), others(&shard));
+
+    // The version is the one that was reviewed, but it is named as missing.
+    let missing = vec![NodeId(c)];
+    let refused = Err(Rejected::IncompleteEvidence { missing });
+    assert_eq!(s.run(reviewed), refused);
+    let gone = force(&s, Some(fifth), &[a, b, c, spare], 2);
+    s.run(gone).expect("all of them are given up");
+
+    // Told of again, also by the next boot, it fills no gap.
+    let bytes = s.state_bytes();
+    let from = s.incarnation(1);
+    let repeated = s.entry(Some(from), vec![command]);
+    assert_eq!(repeated.outcomes, [Ok(Applied::Repaired)]);
+    assert!(repeated.changed.shards.is_empty());
+    assert_eq!(s.state_bytes(), bytes);
+    s.boot(c);
+    let command = s.repaired(key, &[(c, &[fifth])]);
+    assert_eq!(s.run(command), Ok(Applied::Repaired));
+    let command = s.repaired(key, &[(c, &[whole])]);
+    assert_eq!(s.run(command), Ok(Applied::Repaired));
+    let left = |node| [(node, range(1, 4)), (node, range(6, 7))];
+    let left = [a, b, c, spare].into_iter().flat_map(left);
+    assert_eq!(listed(&s), left.collect());
+}
+
+#[test]
+fn it_does_not_matter_whether_a_copy_is_told_of_before_the_recovery() {
+    let whole = [range(1, 7)];
+    let mut records = Vec::new();
+    for order in 0..3 {
+        let (mut s, _) = ended_at_seven();
+        let (key, spare) = (s.key, s.spare);
+        let told = s.repaired(key, &[(spare, &whole)]);
+        let recovered = s.recovered(key, &s.members.map(|node| (node, &whole[..])));
+        let entries = match order {
+            0 => vec![vec![told], vec![recovered]],
+            1 => vec![vec![recovered], vec![told]],
+            _ => vec![vec![recovered, told]],
+        };
+        for entry in entries {
+            let from = s.incarnation(1);
+            let outcomes = s.entry(Some(from), entry).outcomes;
+            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        }
+        assert_eq!(s.epoch(key).phase, Phase::Recovered);
+        assert_eq!(listed(&s).len(), 4);
+        records.push(on_record(&s));
+    }
+    assert!(records.iter().all(|record| *record == records[0]));
+}
+
+#[test]
+fn a_copy_is_told_of_under_the_same_terms_before_the_recovery_and_after_it() {
+    let whole = [range(1, 7)];
+    for phase in [Phase::Decided, Phase::Recovered] {
+        let (mut s, _) = ended_at_seven();
+        let (key, spare) = (s.key, s.spare);
+        let [a, b, c] = s.members;
+        if phase == Phase::Recovered {
+            let holders = [a, b, c].map(|node| (node, &whole[..]));
+            let command = s.recovered(key, &holders);
+            s.run(command).expect("recovered");
+        }
+        // The first receipt is good, and is not taken without the second.
+        let two = s.repaired(key, &[(a, &[range(1, 3)]), (spare, &whole)]);
+        let told = |edit: &dyn Fn(&mut RepairReceipt)| {
+            edited(two.clone(), |command| match command {
+                Command::Repaired { receipts, .. } => edit(&mut receipts[1]),
+                other => unreachable!("{other:?}"),
+            })
+        };
+        let earlier = s.incarnation(spare);
+        let current = Some(s.boot(spare).boot_slot);
+        let two_now = s.repaired(key, &[(a, &[range(1, 3)]), (spare, &whole)]);
+        let before = s.state_bytes();
+        let past = Rejected::Contradiction {
+            node: NodeId(spare),
+        };
+        let nobody = Command::Repaired {
+            key,
+            receipts: Vec::new(),
+        };
+        let elsewhere = EpochKey {
+            epoch: Epoch::new(77).expect("an epoch"),
+            ..key
+        };
+        let unknown = Command::Repaired {
+            key: elsewhere,
+            receipts: Vec::new(),
+        };
+        let now = s.incarnation(spare);
+        for (command, refusal) in [
+            (told(&|_| {}), Rejected::StaleIncarnation { current }),
+            (
+                told(&|r| (r.holder, r.decided_at) = (now, Slot(0))),
+                Rejected::Invalid,
+            ),
+            (
+                told(&|r| (r.holder, r.key.shard) = (now, ShardId(7))),
+                Rejected::Invalid,
+            ),
+            (
+                told(&|r| (r.holder, r.ranges) = (now, vec![range(1, 8)])),
+                past,
+            ),
+            (told(&|r| r.holder.node = NodeId(9)), Rejected::UnknownNode),
+            (nobody, Rejected::Invalid),
+            (unknown.clone(), Rejected::UnknownEpoch),
+        ] {
+            let outcome = s.run(command.clone());
+            assert_eq!(outcome, Err(refusal), "{phase:?}: {command:?}");
+        }
+        assert!(earlier.boot_slot < now.boot_slot);
+
+        // Nor is anything taken from a node that takes no part any more.
+        let by = if spare == 1 { a } else { 1 };
+        for state in [NodeState::Blocked, NodeState::Removed] {
+            s.set_state(spare, state);
+            let refused = Err(Rejected::NotPermitted);
+            assert_eq!(s.by(by, two_now.clone()), refused, "{phase:?}: {state:?}");
+        }
+        s.set_state(spare, NodeState::Active);
+        assert_eq!(s.state_bytes(), before);
+        // It is once it does. What is refused beside it stops nothing.
+        let from = s.incarnation(by);
+        let outcomes = s.entry(Some(from), vec![unknown, two_now]).outcomes;
+        let expected = [Err(Rejected::UnknownEpoch), Ok(Applied::Repaired)];
+        assert_eq!(outcomes, expected, "{phase:?}");
+        assert!(listed(&s).contains(&(spare, whole[0])));
+    }
 }
 
 #[test]
@@ -2244,7 +2382,6 @@ fn every_epoch_keeps_the_settings_it_was_assigned_with() {
 
 #[test]
 fn a_member_that_was_blocked_can_be_declared_gone() {
-    use autobus_core::registry::NodeState;
     for (state, decided) in [
         (NodeState::Blocked, false),
         (NodeState::Blocked, true),
@@ -2262,10 +2399,7 @@ fn a_member_that_was_blocked_can_be_declared_gone() {
             let command = s.decided(key, &[(c, tail(true, 40, 0))]);
             s.run(command).expect("decided");
         }
-        s.registry.edit(|all| {
-            all.nodes.get_mut(&NodeId(c)).expect("a member").state = state;
-        });
-        s.restored = s.registry.clone();
+        s.set_state(c, state);
 
         // The boot has to be the last one all the same. A later one could
         // still answer.

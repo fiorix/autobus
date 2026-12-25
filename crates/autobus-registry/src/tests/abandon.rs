@@ -553,6 +553,60 @@ fn nothing_is_taken_from_a_banned_incarnation() {
 }
 
 #[test]
+fn a_banned_boot_tells_of_no_copy_and_an_abandoned_epoch_takes_none() {
+    let Aftermath {
+        mut rig,
+        x,
+        y,
+        speaker,
+        silent,
+        ..
+    } = aftermath(|rig, y, [speaker, sequencer, silent]| {
+        let clean = |node| (node, tail(true, 6, 0));
+        let command = rig.decided(y, &[clean(speaker), clean(sequencer)]);
+        rig.run(command).expect("decided");
+        let proved = Command::AdvanceProven {
+            key: y,
+            commits: vec![rig.commit(y, 6)],
+            durable: vec![rig.durable(y, silent, 6)],
+        };
+        rig.run(proved).expect("no contradiction");
+        // It has lost the fifth record since.
+        let mut holed = tail(false, 4, 0);
+        holed.beyond = vec![range(6, 6)];
+        holed.unavailable = vec![range(5, 5)];
+        let answers = rig.answers(y, &[(silent, holed)]);
+        let command = Command::Fenced { key: y, answers };
+        rig.run(command).expect("on record");
+    });
+    let command = rig.recovered(y, &[]);
+    rig.by(speaker, command).expect("nobody owes a copy");
+    let listed = |rig: &Rig| {
+        let copies = rig.epoch(y).locations.into_iter();
+        let own = copies.filter(|copy| copy.node == NodeId(silent));
+        own.map(|copy| copy.range).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&rig), [range(1, 4), range(6, 6)]);
+
+    // The copy that it got is taken from its next boot.
+    let fifth = [range(5, 5)];
+    let told = rig.repaired(y, &[(silent, &fifth)]);
+    assert_eq!(rig.by(speaker, told), Err(Rejected::NotPermitted));
+    rig.boot(silent);
+    let told = rig.repaired(y, &[(silent, &fifth)]);
+    assert_eq!(rig.by(speaker, told), Ok(Applied::Repaired));
+    assert_eq!(listed(&rig), [range(1, 6)]);
+
+    // Nothing of the epoch that was given up is retained, whoever has it.
+    let before = rig.state_bytes();
+    let told = rig.repaired(x, &[(silent, &fifth)]);
+    let node = NodeId(silent);
+    let refused = Err(Rejected::Contradiction { node });
+    assert_eq!(rig.by(speaker, told), refused);
+    assert_eq!(rig.state_bytes(), before);
+}
+
+#[test]
 fn what_a_banned_incarnation_said_before_stays_on_record() {
     let mut said = Vec::new();
     let Aftermath {

@@ -31,9 +31,9 @@ use autobus_core::id::{
 };
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, CommitReport, DurableReport, EpochView, FenceReceipt, Outcome,
-    Proposal, ProposalId, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer, Settings,
-    ShardView, StopEvidence, TailReport,
+    Applied, Bootstrap, Command, CommitReport, DurableReport, EpochView, FenceReceipt, NodeState,
+    Outcome, Proposal, ProposalId, RegistryView, Rejected, RepairReceipt, ReviewedEnd, SealAnswer,
+    Settings, ShardView, StopEvidence, TailReport,
 };
 
 use crate::record::Record;
@@ -223,6 +223,14 @@ impl Rig {
         self.by(node, Command::Down { incarnation })
     }
 
+    /// Lets `node` take part or not. No command does this yet.
+    pub fn set_state(&mut self, node: u64, state: NodeState) {
+        self.registry.edit(|all| {
+            all.nodes.get_mut(&NodeId(node)).expect("a node").state = state;
+        });
+        self.restored = self.registry.clone();
+    }
+
     pub fn tick(&mut self, delta_ms: u64) -> Outcome {
         let base_seq = self.view().tick_seq;
         self.run(Command::Tick { base_seq, delta_ms })
@@ -368,7 +376,7 @@ impl Rig {
         }
     }
 
-    /// What tells of the same receipts before the epoch is recovered.
+    /// What tells of the same receipts and leaves the epoch in its phase.
     pub fn repaired(&self, key: EpochKey, receipts: &[(u64, &[OffsetRange])]) -> Command {
         let Command::Recovered { receipts, .. } = self.recovered(key, receipts) else {
             unreachable!("made above");
