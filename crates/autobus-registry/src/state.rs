@@ -4,8 +4,10 @@
 //! struct lists its fields for the codec is the snapshot schema.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use autobus_core::codec::{Decode, DecodeError, Encode, Reader};
 use autobus_core::codec_struct;
 use autobus_core::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
@@ -50,7 +52,7 @@ pub(crate) struct State {
     /// Results of the latest accepted admin requests, oldest first, so that
     /// a relay retry returns the first result instead of acting twice.
     pub admin_results: Vec<AdminResult>,
-    pub shards: Vec<Shard>,
+    pub shards: Shards,
 }
 
 codec_struct!(State {
@@ -381,6 +383,52 @@ codec_struct!(Shard {
     exclusions,
     reseats
 });
+
+/// All shards, in the order of their IDs. They are most of the state, so a
+/// copy of it shares them until either side changes one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Shards(Arc<Vec<Shard>>);
+
+impl Deref for Shards {
+    type Target = [Shard];
+
+    fn deref(&self) -> &[Shard] {
+        &self.0
+    }
+}
+
+impl DerefMut for Shards {
+    fn deref_mut(&mut self) -> &mut [Shard] {
+        Arc::make_mut(&mut self.0).as_mut_slice()
+    }
+}
+
+impl FromIterator<Shard> for Shards {
+    fn from_iter<I: IntoIterator<Item = Shard>>(shards: I) -> Self {
+        Self(Arc::new(shards.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a Shards {
+    type Item = &'a Shard;
+    type IntoIter = std::slice::Iter<'a, Shard>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl Encode for Shards {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+}
+
+impl Decode for Shards {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(Arc::new(Vec::decode(reader)?)))
+    }
+}
 
 /// Where an unresolved chain of epochs started. Writes of every epoch after
 /// `first` count against one budget until no epoch is left unresolved.
