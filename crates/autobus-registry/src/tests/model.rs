@@ -248,6 +248,7 @@ impl World {
                 let percent = if self.chance(50) { 100 } else { 60 };
                 let answers = self.collect(e, percent);
                 let commits = self.commits(e);
+                self.hand_over_on_old_answers(e);
                 let command = if self.chance(50) {
                     Command::SealClean {
                         key,
@@ -289,6 +290,61 @@ impl World {
             26 if phase >= Phase::Decided => self.tell(e),
             _ => {}
         }
+    }
+
+    /// Tries a clean handoff on what the members ever answered. Taken it is
+    /// only if every boot that is quoted still runs, and only while none of
+    /// the nodes is blocked.
+    fn hand_over_on_old_answers(&mut self, e: usize) {
+        let epoch = &self.epochs[e];
+        let mut answers = Vec::new();
+        for member in epoch.members.iter().flatten() {
+            let clean = |answer: &&SealAnswer| answer.tail.as_ref().is_some_and(|tail| tail.clean);
+            let of = epoch.answers.iter().filter(|a| a.fence.member == *member);
+            let said: Vec<&SealAnswer> = of.filter(clean).collect();
+            if said.is_empty() {
+                return;
+            }
+            answers.push(said[self.aside.below(said.len() as u64) as usize].clone());
+        }
+        let key = epoch.key;
+        let speakers: Vec<Incarnation> = answers.iter().map(|a| a.fence.answered_by).collect();
+        let running = |by: &Incarnation| self.incarnation(by.node.0 as usize - 1) == *by;
+        let over = !speakers.iter().all(running);
+        let banned = speakers.iter().any(|by| self.is_banned(*by));
+        let command = Command::SealClean {
+            key,
+            answers,
+            commits: Vec::new(),
+        };
+        let Some((outcome, _)) = self.try_out(key, command.clone()) else {
+            return;
+        };
+        let name = match outcome {
+            Ok(_) => {
+                assert!(!over && !banned, "{command:?}");
+                // Any of them, if it is not the one that proposes this.
+                let from = (0..NODES).map(|n| self.incarnation(n));
+                let from = from.clone().find(|by| !self.is_banned(*by));
+                let others = speakers.iter().filter(|by| Some(**by) != from);
+                for blocked in others {
+                    let mut aside = self.rig.clone();
+                    aside.set_state(blocked.node.0, NodeState::Blocked);
+                    let refused = aside.apply(from, command.clone());
+                    assert_eq!(refused, Err(Rejected::NotPermitted));
+                }
+                "old answers that count"
+            }
+            Err(Rejected::StaleIncarnation { .. }) => {
+                assert!(over, "{command:?}");
+                "answers of a boot that is over"
+            }
+            // Dirt that is on record by now, or a ban.
+            Err(Rejected::Contradiction { .. }) => return,
+            Err(Rejected::NotPermitted) if banned => return,
+            other => panic!("{other:?} for {command:?}"),
+        };
+        *self.applied.entry(name).or_default() += 1;
     }
 
     fn store(&mut self, e: usize, n: usize) {
@@ -1289,6 +1345,8 @@ fn random_schedules_keep_what_the_stores_hold() {
         "reseat",
         "reviewed end",
         "seal clean",
+        "old answers that count",
+        "answers of a boot that is over",
         "stopped",
         "tick",
         "told late",

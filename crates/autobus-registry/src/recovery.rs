@@ -182,7 +182,14 @@ impl State {
         self.merge_answers(&mut epoch, slot, answers)?;
         self.merge_progress(&mut epoch, commits, &[])?;
         // Recovery in one step skips the repair that would verify the
-        // copies, so an earlier answer cannot stand in for a current one.
+        // copies, so an earlier answer cannot stand in for a current one,
+        // and neither can that of a boot that is over or of a node that is
+        // out: its disk can have lost since what it called clean.
+        let mut speakers: Vec<Incarnation> = answers.iter().map(|a| a.fence.answered_by).collect();
+        speakers.sort_unstable();
+        for speaker in speakers {
+            self.require_current(speaker)?;
+        }
         let clean: BTreeSet<NodeId> = answers
             .iter()
             .filter(|a| a.tail.as_ref().is_some_and(|tail| tail.clean))
