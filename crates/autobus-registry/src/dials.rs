@@ -1,0 +1,299 @@
+//! New connections to the other nodes, as one voter has them opened.
+//!
+//! The links between nodes can be weeks old. A certificate that has expired
+//! since, or a proxy that takes no new connections, shows in none of them.
+//! So a voter has a new connection opened to every other node that runs,
+//! once per interval, and learns which boot is at the other end.
+//!
+//! Two that fail in a row are a failed path, but only if somebody was reached
+//! on a new connection between the two. Otherwise what fails can be this
+//! voter, or something that all nodes share. Then every voter would report
+//! every node, and a cluster that goes on over the links it has would stop.
+//! What failed before anybody was reached shows nothing: a voter that was cut
+//! off comes back to one node after the other.
+//!
+//! A voter that waits for this proof looks for it, with one more dial per
+//! second. First it tries others that nothing speaks against until one
+//! answers, and then again the ones that failed before that.
+//!
+//! Every node has its place in the interval, which follows from its number
+//! and that of the voter. The first dial comes at the first such place. One
+//! that failed is repeated at once, and a node that this voter suspects by
+//! whatever path is tried every second until it is reached.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use autobus_core::id::{NodeId, Slot};
+use autobus_core::peer::PeerId;
+use autobus_core::time::MonoTime;
+
+/// How often a node is tried that is suspected and was not reached since.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The other nodes, by when they were dialed and what came of it. It does no
+/// IO: [`dial`](Self::dial) says whom to dial, and the answer comes back
+/// through [`answered`](Self::answered).
+#[derive(Debug, Default)]
+pub(crate) struct Dials {
+    interval: Duration,
+    /// Since when that is the interval.
+    since: MonoTime,
+    /// How long an answer may take.
+    timeout: Duration,
+    me: NodeId,
+    nodes: BTreeMap<NodeId, Dialed>,
+    /// When the last dial began that somebody answered.
+    reached: Option<MonoTime>,
+    /// When somebody was last dialed for a proof.
+    looked: Option<MonoTime>,
+}
+
+#[derive(Debug)]
+struct Dialed {
+    boot: Slot,
+    /// Since when it is known here.
+    since: MonoTime,
+    /// The question that is not answered yet.
+    open: Option<u64>,
+    /// When the last dial began.
+    last: Option<MonoTime>,
+    /// The dials that failed in a row.
+    failed: Option<Failed>,
+    /// Whether the last one failed after one that did not.
+    again: bool,
+    /// When the last dial began that this boot answered.
+    worked: Option<MonoTime>,
+    /// Since when this voter suspects the node.
+    suspected: Option<MonoTime>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Failed {
+    /// When the first of them began.
+    first: MonoTime,
+    /// Whether there are more.
+    is_repeated: bool,
+    /// Whether anybody was reached after that and before the last one began.
+    is_vouched: bool,
+    /// Whether anybody was reached between two of them.
+    is_proven: bool,
+}
+
+impl Dialed {
+    fn new(boot: Slot, now: MonoTime) -> Self {
+        Self {
+            boot,
+            since: now,
+            open: None,
+            last: None,
+            failed: None,
+            again: false,
+            worked: None,
+            suspected: None,
+        }
+    }
+
+    /// Whether this boot was reached, and since it is suspected if it is.
+    fn is_reached(&self) -> bool {
+        self.failed.is_none() && self.worked.is_some() && self.worked >= self.suspected
+    }
+
+    /// Begins the next dial. The last one that somebody answered began when
+    /// `reached` says.
+    fn begin(&mut self, now: MonoTime, question: u64, reached: Option<MonoTime>) {
+        self.open = Some(question);
+        self.last = Some(now);
+        self.again = false;
+        if let Some(failed) = &mut self.failed {
+            failed.is_vouched = reached >= Some(failed.first);
+        }
+    }
+
+    fn fail(&mut self) {
+        self.open = None;
+        self.again = self.failed.is_none();
+        self.failed = Some(match self.failed {
+            None => Failed {
+                first: self.last.unwrap_or(self.since),
+                is_repeated: false,
+                is_vouched: false,
+                is_proven: false,
+            },
+            Some(failed) => Failed {
+                is_repeated: true,
+                is_proven: failed.is_proven || failed.is_vouched,
+                ..failed
+            },
+        });
+    }
+
+    /// Since when it fails, if nothing shows whose fault that is and no
+    /// answer is on its way that could.
+    fn unproven(&self) -> Option<MonoTime> {
+        let failed = self.failed.filter(|f| f.is_repeated && !f.is_proven);
+        let failed = failed.filter(|_| self.open.is_none());
+        failed.map(|failed| failed.first)
+    }
+}
+
+impl Dials {
+    /// Has this follow the state: `boots` are those of the other nodes that
+    /// run, for `me` to dial.
+    pub fn observe(
+        &mut self,
+        now: MonoTime,
+        me: NodeId,
+        boots: impl Iterator<Item = (NodeId, Slot)>,
+        (interval, timeout): (Duration, Duration),
+    ) {
+        if self.interval != interval {
+            (self.interval, self.since) = (interval, now);
+        }
+        (self.me, self.timeout) = (me, timeout);
+        let mut known = std::mem::take(&mut self.nodes);
+        let nodes = boots.map(|(id, boot)| {
+            let same = known.remove(&id).filter(|node| node.boot == boot);
+            (id, same.unwrap_or_else(|| Dialed::new(boot, now)))
+        });
+        self.nodes = nodes.collect();
+    }
+
+    /// Notes whether this voter suspects `id` by any path.
+    pub fn suspect(&mut self, now: MonoTime, id: NodeId, is_suspected: bool) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            let since = node.suspected.unwrap_or(now);
+            node.suspected = is_suspected.then_some(since);
+        }
+    }
+
+    /// Whether new connections to `id` work, or `None` if they show nothing.
+    pub fn works(&self, id: NodeId) -> Option<bool> {
+        let node = self.nodes.get(&id)?;
+        if node.failed.is_some_and(|failed| failed.is_proven) {
+            Some(false)
+        } else {
+            node.is_reached().then_some(true)
+        }
+    }
+
+    /// Begins every dial that is due. `ask` puts the question and names it.
+    /// One that nobody answered in time has failed.
+    pub fn dial(&mut self, now: MonoTime, mut ask: impl FnMut(NodeId) -> u64) {
+        let timeout = self.timeout;
+        for node in self.nodes.values_mut() {
+            let is_late = node.last.is_some_and(|last| last + timeout <= now);
+            if node.open.is_some() && is_late {
+                node.fail();
+            }
+        }
+        let nodes = self.nodes.iter();
+        let due = nodes.filter(|(id, node)| self.next(**id, node) <= now);
+        let due: Vec<NodeId> = due.map(|(id, _)| *id).collect();
+        for id in due {
+            self.begin(now, id, &mut ask);
+        }
+        if let Some((id, at)) = self.proof()
+            && at <= now
+        {
+            self.looked = Some(now);
+            self.begin(now, id, &mut ask);
+        }
+    }
+
+    fn begin(&mut self, now: MonoTime, id: NodeId, ask: &mut impl FnMut(NodeId) -> u64) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.begin(now, ask(id), self.reached);
+        }
+    }
+
+    /// Takes the answer to `question`: the process that answered, or `None`
+    /// if nobody did. Another boot than the one looked for says nothing of
+    /// that one, but it was reached.
+    pub fn answered(&mut self, question: u64, answer: Option<PeerId>) {
+        let mut nodes = self.nodes.iter_mut();
+        let asked = nodes.find(|(_, node)| node.open == Some(question));
+        let Some((id, node)) = asked else {
+            return;
+        };
+        let Some(peer) = answer else {
+            return node.fail();
+        };
+        node.open = None;
+        self.reached = self.reached.max(node.last);
+        if peer.node == *id && peer.boot == Some(node.boot) {
+            node.failed = None;
+            node.worked = node.last;
+        }
+    }
+
+    /// When the next dial is due, or an answer overdue.
+    pub fn deadline(&self) -> Option<MonoTime> {
+        let nodes = self.nodes.iter().map(|(id, node)| self.next(*id, node));
+        nodes.chain(self.proof().map(|(_, at)| at)).min()
+    }
+
+    fn next(&self, id: NodeId, node: &Dialed) -> MonoTime {
+        let last = node.last.unwrap_or(node.since);
+        if node.open.is_some() {
+            return last + self.timeout;
+        }
+        if node.again {
+            return last;
+        }
+        if let Some(since) = node.suspected.filter(|_| !node.is_reached()) {
+            return if node.last < Some(since) {
+                since
+            } else {
+                last + spread(last, id)
+            };
+        }
+        // Of another interval none has missed its place.
+        self.place_after(last.max(self.since), id)
+    }
+
+    /// Whom to dial for a proof of whose fault it is that others fail, and
+    /// when, if that is open. If anybody was reached since, it is the one
+    /// that failed and was not dialed for the longest time. Otherwise it is
+    /// the one that was reached last of those that nothing speaks against.
+    fn proof(&self) -> Option<(NodeId, MonoTime)> {
+        let nodes = self.nodes.iter();
+        let open = nodes.clone().filter(|(_, node)| node.unproven().is_some());
+        open.clone().next()?;
+        let failed = open.filter(|(_, node)| node.unproven() <= self.reached);
+        let failed = failed.min_by_key(|(_, node)| node.last);
+        let others = nodes.filter(|(_, node)| node.open.is_none() && node.failed.is_none());
+        let (id, _) = failed.or_else(|| others.max_by_key(|(_, node)| node.worked))?;
+        let at = self.looked.map_or(MonoTime::ZERO, |looked| looked + RETRY);
+        Some((*id, at))
+    }
+
+    /// The first place of `id` in the interval that comes after `time`.
+    fn place_after(&self, time: MonoTime, id: NodeId) -> MonoTime {
+        // Numbers in a row get places that divide the interval evenly. So
+        // do the nodes that one voter dials, and the voters that dial one
+        // node.
+        let interval = self.interval.as_nanos().max(1);
+        let place = share(interval, id.0.wrapping_add(self.me.0));
+        let rounds = (u128::from(time.as_nanos()) + interval - place) / interval;
+        let at = place + rounds * interval;
+        MonoTime::from_nanos(u64::try_from(at).unwrap_or(u64::MAX))
+    }
+}
+
+/// How long to wait after a dial that began at `last` and did not reach the
+/// node, a second more or less. Several nodes that fell silent together are
+/// not dialed together for good.
+fn spread(last: MonoTime, id: NodeId) -> Duration {
+    let more = share(RETRY.as_nanos() / 2, last.as_nanos().wrapping_add(id.0));
+    RETRY * 3 / 4 + Duration::from_nanos(u64::try_from(more).unwrap_or(u64::MAX))
+}
+
+/// A part of `span` for `number`. The parts of many numbers in a row are
+/// spread evenly over it.
+fn share(span: u128, number: u64) -> u128 {
+    // The golden section of all numbers. Its multiples never come close to
+    // each other early.
+    const SECTION: u64 = 0x9E37_79B9_7F4A_7C15;
+    (span * u128::from(number.wrapping_mul(SECTION))) >> 64
+}

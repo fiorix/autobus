@@ -155,11 +155,24 @@ impl<F: Files> Engine<F> {
     }
 
     /// Begins a round if one is due, and proposes what a voter has to report.
-    pub(super) fn look_after_others(&mut self) {
+    pub(super) fn look_after_others(&mut self, events: &mut Vec<RegistryEvent>) {
         let (Some(me), Some(view)) = (self.incarnation(), self.registry.view()) else {
             return;
         };
         self.contact.round = self.contact.liveness.next_round(self.now);
+        self.contact.liveness.dial(self.now, |id| {
+            let probe = self.next_probe;
+            self.next_probe += 1;
+            // No node ever leaves the view.
+            let node = &view.nodes[&id];
+            events.push(RegistryEvent::ProbeNode {
+                probe,
+                node: id,
+                url: node.url.clone(),
+                key: node.key,
+            });
+            probe
+        });
         let commands = self.contact.liveness.poll(self.now, me, &view);
         for commands in commands.chunks(MAX_REPORTS) {
             self.report(me, &view, commands.to_vec());

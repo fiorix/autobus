@@ -643,6 +643,12 @@ impl<F: Files> Worker<F> {
         self.engine.drives()
     }
 
+    /// Whether a boot waits for the answer to `probe`.
+    #[cfg(test)]
+    pub fn holds(&self, probe: u64) -> bool {
+        self.engine.holds(probe)
+    }
+
     #[cfg(test)]
     pub fn hold_change(&mut self, until: MonoTime) {
         self.engine.hold_change(until);

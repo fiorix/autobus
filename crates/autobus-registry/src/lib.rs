@@ -15,6 +15,7 @@ mod admission;
 mod apply;
 mod client;
 mod consensus;
+mod dials;
 mod digests;
 mod engine;
 mod events;

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use autobus_core::id::Paths;
+use autobus_core::peer::PeerId;
 use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
@@ -24,6 +25,8 @@ struct Post {
     dead: BTreeMap<u64, Paths>,
     /// Whether anybody at all reaches node 1.
     connected: bool,
+    /// How many new connections it asked for.
+    dials: u64,
 }
 
 impl Post {
@@ -40,6 +43,7 @@ impl Post {
             round: 0,
             dead: BTreeMap::new(),
             connected: true,
+            dials: 0,
         }
     }
 
@@ -73,6 +77,24 @@ impl Post {
         }
     }
 
+    /// Opens every new connection that is due, unless that path is dead.
+    fn dial(&mut self) {
+        let mut asked = Vec::new();
+        let dials = &mut self.dials;
+        self.liveness.dial(self.now, |id| {
+            *dials += 1;
+            asked.push((id, *dials));
+            *dials
+        });
+        for (id, question) in asked {
+            let dead = self.dead.get(&id.0).copied().unwrap_or(Paths::NONE);
+            let works = self.connected && !dead.contains(Paths::FRESH_DIAL);
+            let boot = Some(self.rig.incarnation(id.0).boot_slot);
+            let answer = works.then_some(PeerId { node: id, boot });
+            self.liveness.dialed(question, answer);
+        }
+    }
+
     /// Lets a second pass, in which everybody is heard over the paths that
     /// work, and returns what is to be proposed.
     fn second(&mut self) -> Vec<Command> {
@@ -97,6 +119,7 @@ impl Post {
                 }
             }
         }
+        self.dial();
         let (me, view) = (self.me(), self.rig.view());
         self.liveness.poll(self.now, me, &view)
     }
@@ -156,6 +179,63 @@ fn a_path_that_is_silent_for_too_long_is_reported_until_both_work() {
         assert_eq!(post.applied_second(), [post.unsuspect(4, seq)]);
         post.quiet_seconds(20);
     }
+}
+
+#[test]
+fn a_report_is_taken_back_only_when_all_three_paths_work() {
+    let paths = [Paths::HEARTBEAT, Paths::PROBE, Paths::FRESH_DIAL];
+    for failed in 1..8_u8 {
+        let is_in = |index: &usize| failed & (1 << index) != 0;
+        let dead = (0..3).filter(is_in).map(|index| paths[index]);
+        let dead = dead.fold(Paths::NONE, Paths::union);
+        let mut post = Post::new(3, 4);
+        post.quiet_seconds(70);
+        post.dead.insert(4, dead);
+        let mut told = Vec::new();
+        for _ in 0..70 {
+            told.extend(post.applied_second());
+        }
+        let seq = told.len() as u64;
+        assert_eq!(told.last(), Some(&post.suspect(4, seq, dead)), "{told:?}");
+        // One after the other works again. That is reported, and the node is
+        // cleared with the last of them.
+        let mut left = dead;
+        for path in (0..3).filter(is_in).map(|index| paths[index]) {
+            let rest = paths.iter().filter(|p| left.contains(**p) && **p != path);
+            left = rest.fold(Paths::NONE, |all, path| all.union(*path));
+            post.dead.insert(4, left);
+            let told: Vec<_> = (0..4).flat_map(|_| post.applied_second()).collect();
+            let [command] = &told[..] else {
+                panic!("{dead:?}, {left:?}: {told:?}");
+            };
+            let is_cleared = matches!(command, Command::Unsuspect { .. });
+            assert_eq!(is_cleared, left == Paths::NONE, "{dead:?}: {command:?}");
+            if let Command::Suspect { failed, .. } = command {
+                assert_eq!(*failed, left);
+            }
+        }
+        post.quiet_seconds(70);
+    }
+}
+
+/// The links can work again long before anybody tries a new connection.
+#[test]
+fn a_report_waits_for_a_new_connection_made_after_it() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(70);
+    post.dead.insert(4, BOTH);
+    post.quiet_seconds(4);
+    assert_eq!(post.applied_second(), [post.suspect(4, 1, BOTH)]);
+    // Nothing says that they fail, and nothing that they work.
+    post.dead.insert(4, Paths::FRESH_DIAL);
+    let mut told = Vec::new();
+    for _ in 0..30 {
+        told.extend(post.applied_second());
+    }
+    assert_eq!(told, [post.suspect(4, 2, Paths::FRESH_DIAL)]);
+    post.dead.clear();
+    let told: Vec<_> = (0..3).flat_map(|_| post.applied_second()).collect();
+    assert_eq!(told, [post.unsuspect(4, 3)]);
 }
 
 #[test]
@@ -291,6 +371,7 @@ fn told_of_node_4(
                     post.liveness.answered(post.now, &health);
                 }
             }
+            post.dial();
             let (me, view) = (post.me(), post.rig.view());
             for command in post.liveness.poll(post.now, me, &view) {
                 let (target, failed) = match &command {
@@ -417,6 +498,7 @@ fn a_heartbeat_at_the_time_of_a_round_counts_the_same_before_and_after_it() {
                         post.liveness.answered(post.now, &health);
                     }
                 }
+                post.dial();
                 let (me, view) = (post.me(), post.rig.view());
                 for command in post.liveness.poll(post.now, me, &view) {
                     match &command {
@@ -597,9 +679,10 @@ fn only_a_voter_watches_and_only_others_that_run() {
     post.rig.boot(5);
     post.observe();
     assert_eq!(probed(&post), []);
-    let round = post.round;
-    post.quiet_seconds(30);
-    assert_eq!(post.round, round + 30);
+    let (round, dials) = (post.round, post.dials);
+    post.quiet_seconds(90);
+    assert_eq!(post.round, round + 90);
+    assert_eq!(post.dials, dials, "it opens no new connections");
 
     // Before this process has booted nobody hears of it.
     post.rig.boot(5);

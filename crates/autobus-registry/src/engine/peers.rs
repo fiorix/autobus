@@ -146,13 +146,15 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    /// Takes the answer to a `ProbeNode`. Only the process that was looked
-    /// for is proof that it still runs. If another one has taken its place,
-    /// the boot that expects it is rejected wherever it applies.
+    /// Takes the answer to a `ProbeNode`, for the boot that waits for it or
+    /// for the voter that wants to know who can be reached. Only the process
+    /// that was looked for is proof that it still runs. If another one has
+    /// taken its place, the boot that expects it is rejected wherever it
+    /// applies.
     pub fn probed(&mut self, now: MonoTime, probe: u64, answer: Option<PeerId>) {
         self.now = self.now.max(now);
         let Some((name, boot)) = self.carried.held(probe) else {
-            return;
+            return self.contact.liveness.dialed(probe, answer);
         };
         let runs = answer.is_some_and(|peer| peer.node == name.0 && peer.boot == Some(boot));
         if !runs {

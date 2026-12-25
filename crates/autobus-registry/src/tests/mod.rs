@@ -6,6 +6,7 @@ mod canonical;
 mod client;
 mod cluster;
 mod commands;
+mod dials;
 mod digests;
 mod durable;
 mod files;

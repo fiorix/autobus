@@ -21,6 +21,7 @@ const SECOND: Duration = Duration::from_secs(1);
 const FIRST: NodeId = NodeId(1);
 const OTHER: NodeId = NodeId(4);
 const BOTH: Paths = Paths::HEARTBEAT.union(Paths::PROBE);
+const ALL: Paths = BOTH.union(Paths::FRESH_DIAL);
 
 /// Three voters and as many `others` as asked for, all of them well.
 fn healthy(others: usize, seed: u64) -> Cluster {
@@ -160,8 +161,7 @@ fn a_voter_that_alone_cannot_reach_a_node_takes_nobody_down() {
     network.cut(FIRST, OTHER);
     network.cut(OTHER, FIRST);
     network.pass(LONG);
-    let both = Paths::HEARTBEAT.union(Paths::PROBE);
-    assert_eq!(reports(&mut network, OTHER), [(1, both)]);
+    assert_eq!(reports(&mut network, OTHER), [(1, ALL)]);
     assert!(network.view(FIRST).nodes[&OTHER].up);
     assert!(seats(&mut network, OTHER) > 0);
     network.heal();
@@ -906,7 +906,7 @@ fn a_cut_between_the_voters_brings_nobody_back() {
             }
         }
         network.pass(10 * SECOND);
-        let reported = [1, 2, 3].map(|voter| (voter, BOTH));
+        let reported = [1, 2, 3].map(|voter| (voter, ALL));
         assert_eq!(reports(&mut network, OTHER), reported);
         for (from, to) in voters.iter().flat_map(|a| voters.map(|b| (*a, b))) {
             network.cut(from, to);
@@ -1164,6 +1164,104 @@ fn one_lost_message_is_no_silence() {
                 assert!(is_well, "{index}, {delay:?}, {voters} voters");
             }
         }
+    }
+}
+
+/// The interval at which every voter dials every node, and what follows from
+/// a dial that fails.
+const INTERVAL: Duration = Duration::from_secs(60);
+
+fn refuse(network: &mut Cluster, from: &[u64], to: &[NodeId]) {
+    let pairs = from
+        .iter()
+        .flat_map(|a| to.iter().map(|b| (NodeId(*a), *b)));
+    network.refused.extend(pairs.filter(|(a, b)| a != b));
+}
+
+#[test]
+fn a_node_that_takes_no_new_connections_goes_down_and_comes_back() {
+    for (voters, others, seed) in [(3, 2, 1), (3, 1, 2), (1, 3, 3), (3, 0, 4)] {
+        let mut network = cluster(voters, others, 4, seed);
+        network.boot_all();
+        network.pass(2 * INTERVAL);
+        assert_well(&mut network);
+        let node = NodeId((voters + others) as u64);
+        let boot = network.boot_of(node);
+        let all: Vec<u64> = (1..=voters as u64).collect();
+        refuse(&mut network, &all, &[node]);
+        let start = network.now();
+        let down = |network: &mut Cluster| !network.view(FIRST).nodes[&node].up;
+        let limit = INTERVAL + 5 * SECOND;
+        assert!(network.wait(limit, down), "{voters} voters");
+        network.pass(INTERVAL);
+        let fresh = |voter: &u64| (NodeId(*voter) != node).then_some((*voter, Paths::FRESH_DIAL));
+        let reported: Vec<_> = all.iter().filter_map(fresh).collect();
+        assert_eq!(reports(&mut network, node), reported);
+        assert_eq!(seats(&mut network, node), 0);
+        assert!(network.now() > start);
+
+        network.refused.clear();
+        let took = until(&mut network, node, true);
+        assert!(took < 4 * SECOND, "{voters} voters: {took:?}");
+        network.pass(3 * SECOND);
+        assert_well(&mut network);
+        assert_eq!(network.boot_of(node), boot, "without a new boot");
+    }
+}
+
+#[test]
+fn a_voter_that_can_dial_nobody_takes_nobody_down() {
+    // The links that it has go on, so its reports would count.
+    for (voters, others) in [(3, 2), (1, 3), (1, 1), (3, 0)] {
+        let mut network = cluster(voters, others, 4, 5);
+        network.boot_all();
+        network.pass(INTERVAL);
+        let nodes: Vec<NodeId> = network.up();
+        refuse(&mut network, &[1], &nodes);
+        for _ in 0..300 {
+            network.pass(SECOND);
+            assert_well(&mut network);
+        }
+        network.refused.clear();
+        for _ in 0..90 {
+            network.pass(SECOND);
+            assert_well(&mut network);
+        }
+    }
+}
+
+#[test]
+fn one_voter_that_cannot_dial_a_node_takes_it_down_only_if_it_is_alone() {
+    let mut network = healthy(2, 6);
+    refuse(&mut network, &[1], &[OTHER]);
+    network.pass(2 * INTERVAL);
+    assert_eq!(reports(&mut network, OTHER), [(1, Paths::FRESH_DIAL)]);
+    assert!(network.view(FIRST).nodes[&OTHER].up);
+    // The second one makes it a majority.
+    refuse(&mut network, &[2], &[OTHER]);
+    network.pass(2 * INTERVAL);
+    assert!(!network.view(FIRST).nodes[&OTHER].up);
+}
+
+/// As when the authority that signed all certificates has expired.
+#[test]
+fn a_cluster_that_can_open_no_new_connections_goes_on_with_those_it_has() {
+    for (voters, others) in [(3, 2), (1, 3)] {
+        let mut network = cluster(voters, others, 4, 7);
+        network.boot_all();
+        network.pass(INTERVAL);
+        let nodes: Vec<NodeId> = network.up();
+        let all: Vec<u64> = (1..=voters as u64).collect();
+        refuse(&mut network, &all, &nodes);
+        for _ in 0..200 {
+            network.pass(SECOND);
+            assert_well(&mut network);
+        }
+        // A node that dies is found by its links.
+        network.crash(OTHER);
+        until(&mut network, OTHER, false);
+        let view = network.view(FIRST);
+        assert_eq!(view.nodes.values().filter(|node| !node.up).count(), 1);
     }
 }
 

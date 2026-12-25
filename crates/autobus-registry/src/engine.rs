@@ -572,6 +572,12 @@ impl<F: Files> Engine<F> {
         self.driving.is_some()
     }
 
+    /// Whether a boot waits for the answer to `probe`.
+    #[cfg(test)]
+    pub fn holds(&self, probe: u64) -> bool {
+        self.carried.held(probe).is_some()
+    }
+
     /// Puts no change of the voters to consensus before `until`, as if that
     /// were busy.
     #[cfg(test)]
@@ -763,7 +769,7 @@ impl<F: Files> Engine<F> {
         for name in self.carried.overdue(self.now) {
             self.release(&name);
         }
-        self.look_after_others();
+        self.look_after_others(events);
         self.propose(events);
         self.drive_change();
         self.send_due();
