@@ -15,7 +15,7 @@ use crate::block;
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
 use crate::partition::{Batch, Block, Flush, Partitions, data_path};
-use crate::pins::Update;
+use crate::pins::{self, Update};
 use crate::read::{self, Scan};
 use autobus_core::time::MonoTime;
 
@@ -156,7 +156,12 @@ impl Writer {
                 step().await;
                 let full = d.full(0, self.full);
                 self.full = full.as_ref().copied().unwrap_or(true);
-                return Output::Capacity(full, self.files.changes(d, false).await);
+                let mut update = self.files.changes(d, false).await;
+                // Others write to the disk as well.
+                if update.headroom.is_none() {
+                    update.headroom = Some(pins::headroom(d).await);
+                }
+                return Output::Capacity(full, update);
             }
         };
         if result

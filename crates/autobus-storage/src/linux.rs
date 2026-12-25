@@ -220,7 +220,7 @@ impl StoreLock {
         &self.pair.meta
     }
 
-    fn device(&self, config: Config) -> io::Result<Device> {
+    pub(crate) fn device(&self, config: Config) -> io::Result<Device> {
         let align = alignment(&self.pair.locks[0])?;
         let shared = self.pair.data.metadata().at("stat", &self.pair.data)?.dev()
             == self.pair.meta.metadata().at("stat", &self.pair.meta)?.dev();
@@ -583,6 +583,35 @@ impl Backend for Linux {
         }
     }
     fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
+        let space = self.space()?;
+        let threshold = if recovering {
+            space.reserve.saturating_add(space.growth)
+        } else {
+            space.reserve
+        };
+        Ok(space.free.saturating_sub(extra) <= threshold || !space.metadata)
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        let space = self.space()?;
+        Ok(if space.metadata {
+            space.free.saturating_sub(space.reserve)
+        } else {
+            0
+        })
+    }
+}
+
+struct Space {
+    // Free once both buffers are on disk.
+    free: u64,
+    reserve: u64,
+    growth: u64,
+    // A metadata device of its own has room.
+    metadata: bool,
+}
+
+impl Linux {
+    fn space(&self) -> io::Result<Space> {
         let space = |path: &Path| -> io::Result<(u64, u64)> {
             let (_, s) = statfs(path)?;
             Ok((
@@ -597,21 +626,19 @@ impl Backend for Linux {
             .saturating_mul(2)
             .saturating_add(cfg.segment_bytes as u64);
         let meta = if self.shared { cfg.meta_reserve } else { 0 };
-        let low = (capacity / 100 * u64::from(cfg.reserve_pct)).max(growth.saturating_add(meta));
-        let threshold = if recovering {
-            low.saturating_add(growth)
-        } else {
-            low
-        };
+        let reserve =
+            (capacity / 100 * u64::from(cfg.reserve_pct)).max(growth.saturating_add(meta));
         // A probe may finish after a whole swap, with the other buffer
         // already full. Neither buffer can be refused by the writer.
         let pending = (cfg.buffer_bytes as u64)
             .saturating_mul(2)
             .saturating_add(cfg.allocation_step);
-        Ok(
-            free.saturating_sub(extra).saturating_sub(pending) <= threshold
-                || (!self.shared && space(&self.pair.meta)?.1 <= cfg.meta_reserve),
-        )
+        Ok(Space {
+            free: free.saturating_sub(pending),
+            reserve,
+            growth,
+            metadata: self.shared || space(&self.pair.meta)?.1 > cfg.meta_reserve,
+        })
     }
 }
 

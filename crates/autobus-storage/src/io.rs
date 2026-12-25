@@ -77,6 +77,9 @@ pub(crate) trait Backend: Send + Sync {
     fn discard_index(&self, _path: &str) {}
     fn sync_dir(&self, log: bool) -> io::Result<()>;
     fn full(&self, growth: u64, recovering: bool) -> io::Result<bool>;
+    /// Bytes that can still be allocated before the disk counts as full,
+    /// with all accepted writes on it.
+    fn headroom(&self) -> io::Result<u64>;
 }
 
 #[derive(Clone)]

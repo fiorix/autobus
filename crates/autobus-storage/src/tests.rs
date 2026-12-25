@@ -22,6 +22,7 @@ fn config() -> Config {
         partition_bytes: 8192,
         index_bytes: 32768,
         allocation_step: 4096,
+        max_pinned_partition_bytes: Some(0),
         ..Config::default()
     }
 }
@@ -724,6 +725,32 @@ mod ext4 {
             last_durable: off(1),
             error: StoreError::Io
         }));
+    }
+
+    // Others write to this disk while the test runs, so leave them a
+    // margin.
+    #[test]
+    fn the_headroom_ends_where_the_disk_counts_as_full() {
+        const MARGIN: u64 = 256 << 20;
+        let headroom = |reserve_pct, meta_reserve| {
+            let dir = Scratch::new();
+            let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+            let config = Config {
+                reserve_pct,
+                meta_reserve,
+                ..config()
+            };
+            let d = lock.device(config).unwrap();
+            let left = d.headroom().unwrap();
+            assert!(d.full(left.saturating_add(MARGIN), false).unwrap());
+            assert_eq!(
+                d.full(left.saturating_sub(MARGIN), false).unwrap(),
+                left == 0
+            );
+            left
+        };
+        assert!(headroom(0, 0) > 0);
+        assert_eq!(headroom(0, u64::MAX / 2), 0);
     }
 
     #[test]

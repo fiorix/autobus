@@ -177,6 +177,7 @@ impl Host {
             index_bytes: 32768,
             allocation_step: 4096,
             cold_slots: 1,
+            max_pinned_partition_bytes: Some(0),
             ..Config::default()
         }
     }

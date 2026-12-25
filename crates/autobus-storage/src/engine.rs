@@ -230,7 +230,7 @@ impl Store {
             ring: VecDeque::new(),
             hot_bytes: 0,
             blocks: recovery.blocks,
-            pins: Pins::new(recovery.allocations),
+            pins: Pins::new(recovery.allocations, recovery.headroom),
             swap: false,
             now: MonoTime::ZERO,
             estimate: recovery.estimate,

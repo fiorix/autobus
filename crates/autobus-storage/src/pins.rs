@@ -60,6 +60,15 @@ impl File {
     }
 }
 
+/// What the disk has left above its reserve. Nothing if it cannot tell.
+pub(crate) async fn headroom(d: &Device) -> u64 {
+    step().await;
+    d.headroom().unwrap_or_else(|e| {
+        eprintln!("measure headroom: {e}");
+        0
+    })
+}
+
 pub(crate) type Files = BTreeMap<u64, File>;
 
 pub(crate) struct Window {
@@ -72,6 +81,7 @@ pub(crate) struct Window {
 pub(crate) struct Update {
     pub files: Files,
     pub open: Option<Window>,
+    pub headroom: Option<u64>,
 }
 
 // The writer can rotate between blocks, never inside one. Hold a full
@@ -127,15 +137,18 @@ pub(crate) struct Pins {
     readers: BTreeMap<Ticket, (ShardId, BTreeSet<u64>)>,
     buffer: Plan,
     flushing: Plan,
-    // Cache only the disk part of the charge. The two pending write
-    // buffers change on the hot path and cost constant time to add.
-    disk_charge: Option<u128>,
+    // Cache only the disk part of the charge, what is held and how far it
+    // can grow. The two pending write buffers change on the hot path and
+    // cost constant time to add.
+    disk_charge: Option<(u64, u64)>,
+    headroom: u64,
 }
 
 impl Pins {
-    pub fn new(files: Files) -> Self {
+    pub fn new(files: Files, headroom: u64) -> Self {
         Self {
             files,
+            headroom,
             ..Self::default()
         }
     }
@@ -162,6 +175,7 @@ impl Pins {
     }
 
     pub fn update(&mut self, delta: Update) {
+        self.headroom = delta.headroom.unwrap_or(self.headroom);
         if delta.files.is_empty() {
             return;
         }
@@ -243,11 +257,23 @@ impl Pins {
         u128::from(files) * u128::from(cfg.partition_bytes + cfg.index_bytes)
     }
 
+    // Most that may be held and reserved while `held` is on disk. Files
+    // that are held already took their space from the headroom, and half
+    // of what is left stays for the shards that are not behind anything.
+    fn limit(&self, cfg: &Config, held: u64) -> u128 {
+        match cfg.max_pinned_partition_bytes {
+            Some(budget) => budget.into(),
+            // The size of a file could not be measured.
+            None if held == u64::MAX => 0,
+            None => u128::from(held) + u128::from(self.headroom / 2),
+        }
+    }
+
     pub fn usage(&self, cfg: &Config) -> PinUsage {
         let mut usage = self.disk_usage(cfg);
         let reserved = u128::from(usage.reserved_bytes) + self.pending(cfg, self.buffer);
         usage.over_budget = u128::from(usage.pinned_partition_bytes) + reserved
-            > u128::from(cfg.max_pinned_partition_bytes);
+            > self.limit(cfg, usage.pinned_partition_bytes);
         usage.reserved_bytes = reserved.try_into().unwrap_or(u64::MAX);
         usage
     }
@@ -304,20 +330,20 @@ impl Pins {
             plan.push(record, pinned, cfg.segment_bytes);
         }
         if view.capped.contains(&key) {
-            if cfg.max_pinned_partition_bytes == 0 {
+            if cfg.max_pinned_partition_bytes == Some(0) {
                 return Err(StoreError::RecoveryStalled);
             }
-            let limit = u128::from(cfg.max_pinned_partition_bytes);
-            let disk = match self.disk_charge {
-                Some(bytes) => bytes,
+            let (held, growth) = match self.disk_charge {
+                Some(charge) => charge,
                 None => {
                     let usage = self.disk_usage(cfg);
-                    let bytes =
-                        u128::from(usage.pinned_partition_bytes) + u128::from(usage.reserved_bytes);
-                    self.disk_charge = Some(bytes);
-                    bytes
+                    let charge = (usage.pinned_partition_bytes, usage.reserved_bytes);
+                    self.disk_charge = Some(charge);
+                    charge
                 }
             };
+            let limit = self.limit(cfg, held);
+            let disk = u128::from(held) + u128::from(growth);
             if disk + self.pending(cfg, plan) > limit {
                 // When room is tight the next block can use the already
                 // reserved file. Freeze its size and rotation time, and
@@ -338,5 +364,21 @@ impl Pins {
         }
         self.buffer = plan;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_unknown_size_leaves_nothing_to_reserve() {
+        let config = Config::default();
+        let mut pins = Pins::new(Files::new(), u64::MAX);
+        let limit = |pins: &Pins, held| pins.limit(&config, held);
+        assert!(limit(&pins, u64::MAX - 1) > u128::from(u64::MAX));
+        assert_eq!(limit(&pins, u64::MAX), 0);
+        pins.headroom = 0;
+        assert_eq!(limit(&pins, 7), 7);
     }
 }
