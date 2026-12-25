@@ -998,7 +998,14 @@ impl Store {
             }
             StoreOp::Fence { member, applied } => {
                 if let Some(e) = self.member(member)? {
-                    if let Some(receipt) = e.fence {
+                    if let Some(synced) = e.fence {
+                        // The refusal belongs to the store and outlives the
+                        // boot that synced it, whose word may count for
+                        // nothing by now.
+                        let receipt = FenceReceipt {
+                            answered_by: boot,
+                            ..synced
+                        };
                         return Ok(Started::Ready(StoreReply::Fenced(receipt)));
                     }
                     if e.fencing {

@@ -444,4 +444,45 @@ fn a_store_on_either_side_of_the_idle_sync_waits_for_a_new_open_sync() {
     }
 }
 
+#[test]
+fn a_later_boot_seals_in_its_own_name_what_an_earlier_one_fenced() {
+    let image = Memory::default();
+    let link = origin(LinkClass::Control, 7);
+    let mut before: Option<SealAnswer> = None;
+    for me in [member().replica, boot(2, 12), boot(2, 20)] {
+        let mut host = Host::open(&image, me);
+        if before.is_none() {
+            host.send(origin(LinkClass::Data, 1), append(1));
+            host.drive();
+            host.out.clear();
+        }
+        host.seal(link);
+        let replies: Vec<_> = host.out.drain(..).collect();
+        let [
+            Output::Reply {
+                reply: Reply::Fenced(fence),
+                ..
+            },
+            ..,
+            Output::Reply {
+                reply: Reply::Sealed(answer),
+                ..
+            },
+        ] = &replies[..]
+        else {
+            panic!("expected a fence and a tail, got {replies:?}");
+        };
+        // Both say which boot speaks. The rest is what the store holds.
+        assert_eq!(fence.answered_by, me);
+        assert_eq!(answer.fence, *fence);
+        if let Some(mut same) = before {
+            same.fence.answered_by = me;
+            assert_eq!(*answer, same);
+        }
+        before = Some(answer.clone());
+        drop(host);
+        image.crash();
+    }
+}
+
 mod ranges;
