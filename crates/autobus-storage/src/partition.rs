@@ -709,15 +709,14 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     for (&key, v) in &coverage {
         epochs.push(v.survivor(key, state)?);
     }
+    // An epoch that is not clean stays so, also when a later start finds
+    // nothing wrong: a block can be read again, or be trimmed.
     let tails: Vec<_> = epochs
         .iter()
         .filter_map(|epoch| {
             let saved = &state.epochs[&epoch.key];
-            (saved.tail < epoch.durable).then_some((
-                saved.member,
-                epoch.durable,
-                epoch.saved_commit,
-            ))
+            let news = saved.tail < epoch.durable || (!epoch.clean && !saved.dirty);
+            news.then_some((saved.member, epoch.durable, epoch.saved_commit))
         })
         .collect();
     if !ends.is_empty() || !tails.is_empty() || high > state.high {

@@ -2575,6 +2575,7 @@ fn answers_of_five_boots(seed: u64) -> [u32; 3] {
     let mut now = NOW;
     let mut synced = None;
     let mut before: Option<TailReport> = None;
+    let mut clean = true;
     // What the registry has on record: what the member proved durable, how
     // far that is trimmed, and the answers of the member.
     let (mut durable, mut trimmed) = (0, 0);
@@ -2700,6 +2701,9 @@ fn answers_of_five_boots(seed: u64) -> [u32; 3] {
             d.inject(Fault::ReadError(4096 * pick(4)));
         }
         s = d.open(config()).unwrap();
+        let found = s.startup().epochs.first().is_none_or(|of| of.clean);
+        assert!(clean || !found, "seed {seed}");
+        clean = found;
         now = NOW;
         call(&mut s, StoreOp::BeginBoot(boot(21 + 20 * turn))).unwrap();
         raise(&mut s, trimmed);

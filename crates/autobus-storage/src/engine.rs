@@ -71,9 +71,8 @@ impl Epoch {
         }
     }
     fn report(&self) -> TailReport {
-        let whole = self.tail == self.durable && self.unavailable.is_empty();
         TailReport {
-            clean: !self.dirty && whole && self.beyond.is_empty(),
+            clean: !self.dirty && self.tail == self.durable,
             floor: self.floor,
             tail: self.durable,
             beyond: self.beyond.iter().map(|(range, _)| *range).collect(),
@@ -245,9 +244,7 @@ impl Store {
             let saved = &journal.state.epochs[&s.key];
             let coverage = &recovery.coverage[&s.key];
             let mut e = Epoch::new(saved.member);
-            // Where the journal knows of more than the disk still has, the
-            // floor can come to cover the difference.
-            e.tail = s.durable.max(saved.tail);
+            e.tail = s.durable;
             e.durable = s.durable;
             e.committed = saved.committed.max(coverage.commit);
             let spans = coverage.spans.iter().copied();
@@ -256,8 +253,7 @@ impl Store {
                 e.durable_bytes = e.beyond.remove(0).1;
             }
             e.unavailable = s.unavailable.clone();
-            e.dirty = saved.dirty;
-            debug_assert_eq!(e.report().clean, s.clean, "{}", s.key);
+            e.dirty = !s.clean;
             e.fence = saved.fence;
             if let Status::Sealed(report) = &saved.status
                 && *report == e.report()
@@ -859,11 +855,7 @@ impl Store {
                         self.complete(t, Err(error));
                         continue;
                     }
-                    let e = self.epochs.get_mut(&m.key).expect("fenced epoch");
-                    let report = e.report();
-                    // Nothing makes a member clean again that said it is
-                    // not, also not a floor above what it lacks.
-                    e.dirty |= !report.clean;
+                    let report = self.epochs[&m.key].report();
                     self.changes.push((Entry::Sealed(m, report), Some(t)));
                 }
                 Barrier::Shutdown(t) => {
@@ -1049,11 +1041,11 @@ impl Store {
         for t in std::mem::take(&mut self.reads).into_keys() {
             self.complete(t, Err(error));
         }
-        let boot = self.boot;
-        affected.extend(self.epochs.iter().filter_map(|(&key, e)| {
-            let ours = Some(e.member.replica) == boot;
-            (ours && e.tail > e.durable && !e.dirty).then_some(key)
-        }));
+        affected.extend(
+            self.epochs
+                .iter()
+                .filter_map(|(&key, e)| (e.tail > e.durable && !e.dirty).then_some(key)),
+        );
         for key in affected {
             self.fault(key, error);
         }

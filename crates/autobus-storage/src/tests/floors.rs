@@ -463,38 +463,13 @@ fn a_seal_that_waits_learns_that_its_epoch_is_trimmed_whole() {
 }
 
 #[test]
-fn a_halt_says_nothing_of_what_an_earlier_boot_left() {
+fn a_hole_counts_only_as_far_as_it_is_not_trimmed() {
     let (d, mut s) = blocks();
     report(&mut s);
-    corrupt(&d, &[2]);
+    corrupt(&d, &[1]);
     let mut s = restart(s, &d);
     let found = &s.startup().epochs[0];
-    assert_eq!(found.unavailable, [range(7, 9)]);
-    d.inject(Fault::MetaSync);
-    ticket(&mut s, verify(1, 3));
-    let faults = drive(&mut s);
-    let faults = faults
-        .iter()
-        .filter(|e| matches!(e, StoreEvent::Fault { .. }));
-    assert_eq!(faults.count(), 0);
-    assert_eq!(call(&mut s, seal()), Err(StoreError::Io));
-}
-
-#[test]
-fn a_hole_counts_only_as_far_as_it_is_not_trimmed() {
-    let start = || {
-        let (d, mut s) = blocks();
-        call(&mut s, fence()).unwrap();
-        call(&mut s, seal()).unwrap();
-        corrupt(&d, &[1]);
-        let s = restart(s, &d);
-        let [found] = &s.startup().epochs[..] else {
-            panic!()
-        };
-        assert_eq!((found.durable, found.clean), (off(3), false));
-        (d, s)
-    };
-    let (d, mut s) = start();
+    assert_eq!((found.durable, found.clean), (off(3), false));
     let mut before = u64::MAX;
     for (floor, tail, missing) in [
         (0, 3, Some((4, 6))),
@@ -518,17 +493,36 @@ fn a_hole_counts_only_as_far_as_it_is_not_trimmed() {
             before = said.retained_bytes;
         }
     }
-    // Once said, it stays: nobody would believe it to be clean later on.
-    let mut s = restart(s, &d);
-    raise(&mut s, 8);
-    assert!(!report(&mut s).clean);
+}
 
-    // Where it is trimmed before anybody asks, nothing is missing.
-    let (_d, mut s) = start();
-    raise(&mut s, 6);
-    let said = report(&mut s);
-    assert!(said.clean && said.retained_bytes > 0, "{said:?}");
-    assert_eq!((said.floor, said.tail), (off(6), off(9)));
+// Nobody believes a member that takes back that it is not clean. The second
+// start finds a block that cannot be read, and tells nobody.
+#[test]
+fn an_epoch_that_was_not_clean_at_one_start_is_not_at_the_next() {
+    for damaged in [false, true] {
+        let (d, mut s) = blocks();
+        assert!(report(&mut s).clean);
+        drop(s);
+        d.crash();
+        match damaged {
+            true => corrupt(&d, &[1]),
+            false => d.inject(Fault::ReadError(written(&d)[1].at as u64)),
+        }
+        let s = d.open(config()).unwrap();
+        let found = s.startup().epochs[0].clone();
+        assert!(!found.clean && found.durable < off(9), "{found:?}");
+        drop(s);
+        d.crash();
+
+        let mut s = d.open(config()).unwrap();
+        let next = s.startup().epochs[0].clone();
+        assert_eq!((next.clean, next.durable == off(9)), (false, !damaged));
+        call(&mut s, StoreOp::BeginBoot(boot(41))).unwrap();
+        raise(&mut s, 6);
+        let said = report(&mut s);
+        assert!(!said.clean && said.unavailable.is_empty(), "{said:?}");
+        assert_eq!((said.floor, said.tail), (off(6), off(9)));
+    }
 }
 
 #[test]

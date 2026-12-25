@@ -94,6 +94,8 @@ struct Rig {
     // What a start found broken of the blocks of the member, and all that
     // it reported so far.
     holes: BTreeSet<u64>,
+    // Whether any start did.
+    found: bool,
     evidence: MemberEvidence,
     seen: BTreeMap<&'static str, u32>,
 }
@@ -124,6 +126,7 @@ impl Rig {
             floor: 0,
             trims: seed % 2 == 1,
             holes: BTreeSet::new(),
+            found: false,
             evidence: MemberEvidence::default(),
             seen: BTreeMap::new(),
         };
@@ -165,6 +168,8 @@ impl Rig {
         self.told.clear();
         let own = self.bad.iter().filter(|(block, _)| *block < self.originals);
         self.holes = own.map(|(_, n)| *n).collect();
+        self.found |= !self.holes.is_empty();
+        assert!(!(self.found && self.s.startup().epochs[0].clean));
         raise(&mut self.s, self.floor);
         self
     }
@@ -338,7 +343,8 @@ impl Rig {
         );
         // The first start finds a member that was not closed.
         let before = self.evidence.tail.as_ref().is_none_or(|tail| !tail.clean);
-        assert!(report.clean || before || self.doubted || !runs.is_empty());
+        assert!(report.clean || before || self.doubted || self.found);
+        assert!(!(report.clean && self.found));
         if self.holes.range(..=self.floor).next().is_some() {
             self.note("a hole is trimmed");
         }
