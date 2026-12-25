@@ -66,6 +66,7 @@ enum Call {
     // A command for the registry: an admin's, with the key the admin
     // authenticated as, or this node's own.
     Propose(Option<ClientKey>, Command, OutcomeReply),
+    Rehearse(ClientKey, Command, OutcomeReply),
 }
 
 type ViewReply = oneshot::Sender<Result<Arc<RegistryView>, NotReady>>;
@@ -378,6 +379,22 @@ impl Backend for Handle {
     ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
         self.ask(Some(caller), command)
     }
+
+    fn rehearse(
+        &self,
+        caller: ClientKey,
+        command: Command,
+    ) -> impl Future<Output = Result<Outcome, AdminError>> + Send {
+        let calls = self.calls.clone();
+        async move {
+            let (reply, outcome) = oneshot::channel();
+            let call = Call::Rehearse(caller, command, reply);
+            if calls.send(call).await.is_err() {
+                return Err(AdminError::NotReady);
+            }
+            outcome.await.unwrap_or(Err(AdminError::NotReady))
+        }
+    }
 }
 
 /// The clocks of this machine: a monotonic one that starts with the
@@ -679,7 +696,9 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                         Some(Call::Fresh(reply)) if stopping => {
                             let _ = reply.send(Err(NotReady));
                         }
-                        Some(Call::Propose(_, _, reply)) if stopping => {
+                        Some(Call::Propose(_, _, reply) | Call::Rehearse(_, _, reply))
+                            if stopping =>
+                        {
                             let _ = reply.send(Err(AdminError::NotReady));
                         }
                         Some(Call::Publish(publish, arrived, reply)) => {
@@ -722,6 +741,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                                 Some(caller) => self.core.admin(next_id, caller, command),
                                 None => self.core.propose(next_id, command),
                             }
+                        }
+                        Some(Call::Rehearse(caller, command, reply)) => {
+                            next_id += 1;
+                            asks.insert(next_id, Asker::Outcome(reply));
+                            self.core.rehearse(next_id, caller, command);
                         }
                         // Every handle is gone: nobody is left to serve.
                         // A closed channel stays readable, so it is not

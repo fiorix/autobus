@@ -1831,6 +1831,7 @@ mod tests {
                     requested: applied,
                     voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
                     effective,
+                    cancelled: false,
                 }),
             )
         };

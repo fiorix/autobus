@@ -2266,6 +2266,8 @@ mod tests {
             stopped: false,
             suspected_by: std::collections::BTreeMap::new(),
             banned: Vec::new(),
+            changed: Slot(0),
+            full: false,
         }
     }
 

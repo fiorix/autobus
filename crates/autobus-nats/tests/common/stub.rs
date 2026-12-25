@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, Epoch, GenerationId, NodeId, Offset, Permissions, ShardId, Slot,
+    ClientKey, ClusterId, Epoch, GenerationId, NodeId, Offset, Permissions, Roles, ShardId, Slot,
 };
 use autobus_core::ingress::{
     AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
@@ -22,12 +22,12 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Decision, ForcedLoss, Location, Outcome, Phase, RegistryView,
-    Rejected, StopEvidence, TokenView,
+    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, Location, NodeState, Outcome,
+    Phase, RegistryView, Rejected, StopEvidence, TokenView, VoterChange,
 };
-use autobus_nats::MAX_OPERATOR_REASON_BYTES;
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
+use autobus_nats::{IngressHandle, MAX_OPERATOR_REASON_BYTES};
 use bytes::Bytes;
 use tokio::sync::Notify;
 
@@ -66,6 +66,8 @@ struct StubState {
     registry_view: Option<Arc<RegistryView>>,
     admin_scripts: VecDeque<Result<Outcome, AdminError>>,
     admin_log: Vec<(ClientKey, Command)>,
+    rehearse_scripts: VecDeque<Result<Outcome, AdminError>>,
+    rehearse_log: Vec<(ClientKey, Command)>,
     admin_results: HashMap<(ClientKey, [u8; 16]), (Command, Applied)>,
     read_log: Vec<ReadRequest>,
     release_cap: Option<Cursor>,
@@ -86,6 +88,8 @@ pub struct StubBackend {
     publish_delay: Mutex<Duration>,
     accept_then_err: Mutex<VecDeque<PublishError>>,
     accept_then_delay: Mutex<VecDeque<Duration>>,
+    admin_apply_then_err: Mutex<VecDeque<AdminError>>,
+    admin_apply_then_close: Mutex<VecDeque<IngressHandle>>,
 }
 
 impl StubBackend {
@@ -127,6 +131,8 @@ impl StubBackend {
                 registry_view: None,
                 admin_scripts: VecDeque::new(),
                 admin_log: Vec::new(),
+                rehearse_scripts: VecDeque::new(),
+                rehearse_log: Vec::new(),
                 admin_results: HashMap::new(),
                 read_log: Vec::new(),
                 release_cap: None,
@@ -139,6 +145,8 @@ impl StubBackend {
             publish_delay: Mutex::new(Duration::ZERO),
             accept_then_err: Mutex::new(VecDeque::new()),
             accept_then_delay: Mutex::new(VecDeque::new()),
+            admin_apply_then_err: Mutex::new(VecDeque::new()),
+            admin_apply_then_close: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -401,8 +409,48 @@ impl StubBackend {
             .push_back(result);
     }
 
+    pub fn script_rehearse(&self, result: Result<Outcome, AdminError>) {
+        self.state
+            .lock()
+            .expect("stub lock")
+            .rehearse_scripts
+            .push_back(result);
+    }
+
+    /// Applies the next ops admin command to the stub view and then returns
+    /// `err` instead of the applied outcome (simulating a lost answer after
+    /// apply).
+    pub fn script_admin_apply_then_err(&self, err: AdminError) {
+        self.admin_apply_then_err
+            .lock()
+            .expect("admin_apply_then_err lock")
+            .push_back(err);
+    }
+
+    /// Applies the next ops admin command to the stub view, drops all active
+    /// client connections via `handle.close_all_clients()`, and stalls before
+    /// answering so the caller observes a real disconnect after apply.
+    pub fn script_admin_apply_then_close(&self, handle: IngressHandle) {
+        self.admin_apply_then_close
+            .lock()
+            .expect("admin_apply_then_close lock")
+            .push_back(handle);
+    }
+
+    pub fn recorded_rehearse_commands(&self) -> Vec<(ClientKey, Command)> {
+        self.state.lock().expect("stub lock").rehearse_log.clone()
+    }
+
+    pub fn clear_rehearse_commands(&self) {
+        self.state.lock().expect("stub lock").rehearse_log.clear();
+    }
+
     pub fn recorded_admin_commands(&self) -> Vec<(ClientKey, Command)> {
         self.state.lock().expect("stub lock").admin_log.clone()
+    }
+
+    pub fn clear_admin_commands(&self) {
+        self.state.lock().expect("stub lock").admin_log.clear();
     }
 
     pub fn clear_scripts(&self) {
@@ -415,6 +463,7 @@ impl StubBackend {
         s.payload_publish_scripts.clear();
         s.payload_hold_until_scripts_done.clear();
         s.admin_scripts.clear();
+        s.rehearse_scripts.clear();
         drop(s);
         self.script_notify.notify_waiters();
         self.accept_then_err
@@ -424,6 +473,14 @@ impl StubBackend {
         self.accept_then_delay
             .lock()
             .expect("accept_then_delay lock")
+            .clear();
+        self.admin_apply_then_err
+            .lock()
+            .expect("admin_apply_then_err lock")
+            .clear();
+        self.admin_apply_then_close
+            .lock()
+            .expect("admin_apply_then_close lock")
             .clear();
     }
 
@@ -840,6 +897,27 @@ impl Backend for StubBackend {
     }
 
     async fn admin(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        let mut close_handle: Option<IngressHandle> = None;
+        let result = self.admin_sync(caller, command, &mut close_handle);
+        if let Some(handle) = close_handle {
+            handle.close_all_clients(Duration::ZERO);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        result
+    }
+
+    async fn rehearse(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        self.rehearse_sync(caller, command)
+    }
+}
+
+impl StubBackend {
+    fn admin_sync(
+        &self,
+        caller: ClientKey,
+        command: Command,
+        close_handle: &mut Option<IngressHandle>,
+    ) -> Result<Outcome, AdminError> {
         if !self.is_ready() {
             return Err(AdminError::NotReady);
         }
@@ -1371,20 +1449,335 @@ impl Backend for StubBackend {
                 }
                 Ok(Ok(Applied::TokenCreate))
             }
-            Command::Promote { expect, nodes, .. } => {
-                let mut voters = expect;
-                if let Some(ref view) = s.registry_view {
-                    for id in nodes {
-                        if let Some(nv) = view.nodes.get(&id)
-                            && !voters.contains(&nv.replica)
-                        {
-                            voters.push(nv.replica);
-                        }
+            cmd @ (Command::Promote { .. }
+            | Command::Demote { .. }
+            | Command::CancelVoters { .. }
+            | Command::Drain { .. }
+            | Command::Undrain { .. }
+            | Command::SetConfig { .. }) => {
+                let is_admin = s
+                    .keys
+                    .get(&caller)
+                    .copied()
+                    .unwrap_or(Permissions::NONE)
+                    .contains(Permissions::ADMIN);
+                if !is_admin {
+                    Ok(Err(Rejected::NotPermitted))
+                } else {
+                    let outcome = eval_ops_command(&mut s.registry_view, cmd);
+                    if let Some(err) = self
+                        .admin_apply_then_err
+                        .lock()
+                        .expect("admin_apply_then_err lock")
+                        .pop_front()
+                    {
+                        Err(err)
+                    } else {
+                        *close_handle = self
+                            .admin_apply_then_close
+                            .lock()
+                            .expect("admin_apply_then_close lock")
+                            .pop_front();
+                        Ok(outcome)
                     }
                 }
-                Ok(Ok(Applied::Promote { voters }))
             }
             _ => Err(AdminError::NotAdmin),
         }
+    }
+}
+
+impl StubBackend {
+    fn rehearse_sync(&self, caller: ClientKey, command: Command) -> Result<Outcome, AdminError> {
+        if !self.is_ready() {
+            return Err(AdminError::NotReady);
+        }
+        let mut s = self.state.lock().expect("stub lock");
+        s.rehearse_log.push((caller, command.clone()));
+        if let Some(scripted) = s.rehearse_scripts.pop_front() {
+            return scripted;
+        }
+        if command.admin_key() != Some(caller) {
+            return Err(AdminError::NotAdmin);
+        }
+        let is_admin = s
+            .keys
+            .get(&caller)
+            .copied()
+            .unwrap_or(Permissions::NONE)
+            .contains(Permissions::ADMIN);
+        if !is_admin {
+            return Ok(Err(Rejected::NotPermitted));
+        }
+        let mut copy = s.registry_view.clone();
+        Ok(eval_ops_command(&mut copy, command))
+    }
+}
+
+fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) -> Outcome {
+    match command {
+        Command::Promote { expect, nodes, .. } => {
+            if let Some(view_arc) = view_opt {
+                if expect != view_arc.cluster.elected {
+                    return Err(Rejected::Changed {
+                        current: view_arc.cluster.elected,
+                    });
+                }
+                let mut voters = view_arc.cluster.voters.clone();
+                for id in &nodes {
+                    let Some(nv) = view_arc.nodes.get(id) else {
+                        return Err(Rejected::UnknownNode);
+                    };
+                    if !nv.up {
+                        return Err(Rejected::NotReady { node: *id });
+                    }
+                    if !voters.contains(&nv.replica) {
+                        voters.push(nv.replica);
+                    }
+                }
+                voters.sort_unstable();
+                if let Some(existing) = view_arc.cluster.change.as_ref() {
+                    if !existing.cancelled && existing.voters == voters {
+                        return Ok(Applied::Promote { voters });
+                    }
+                    return Err(Rejected::ChangePending);
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let requested = view.applied;
+                let cluster = Arc::make_mut(&mut view.cluster);
+                cluster.change = Some(VoterChange {
+                    requested,
+                    voters: voters.clone(),
+                    effective: None,
+                    cancelled: false,
+                });
+                Ok(Applied::Promote { voters })
+            } else {
+                Ok(Applied::Promote { voters: Vec::new() })
+            }
+        }
+        Command::Demote { expect, node, .. } => {
+            if let Some(view_arc) = view_opt {
+                if expect != view_arc.cluster.elected {
+                    return Err(Rejected::Changed {
+                        current: view_arc.cluster.elected,
+                    });
+                }
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if !view_arc.cluster.voters.contains(&nv.replica) {
+                    return Err(Rejected::Invalid);
+                }
+                let target_replica = nv.replica;
+                let voters: Vec<_> = view_arc
+                    .cluster
+                    .voters
+                    .iter()
+                    .copied()
+                    .filter(|r| *r != target_replica)
+                    .collect();
+                if voters.is_empty() {
+                    return Err(Rejected::Invalid);
+                }
+                if let Some(existing) = view_arc.cluster.change.as_ref() {
+                    if !existing.cancelled && existing.voters == voters {
+                        return Ok(Applied::Demote { voters });
+                    }
+                    return Err(Rejected::ChangePending);
+                }
+                let up_left = voters
+                    .iter()
+                    .filter(|r| view_arc.nodes.values().any(|n| n.replica == **r && n.up))
+                    .count() as u32;
+                let need = (voters.len() as u32) / 2 + 1;
+                if up_left < need {
+                    return Err(Rejected::Unsafe {
+                        concerns: vec![Concern::NoMajority {
+                            left: up_left,
+                            need,
+                        }],
+                    });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let requested = view.applied;
+                let cluster = Arc::make_mut(&mut view.cluster);
+                cluster.change = Some(VoterChange {
+                    requested,
+                    voters: voters.clone(),
+                    effective: None,
+                    cancelled: false,
+                });
+                Ok(Applied::Demote { voters })
+            } else {
+                Ok(Applied::Demote { voters: Vec::new() })
+            }
+        }
+        Command::CancelVoters { requested, .. } => {
+            if let Some(view_arc) = view_opt {
+                let Some(change) = view_arc.cluster.change.as_ref() else {
+                    return Err(Rejected::Changed {
+                        current: view_arc.cluster.elected,
+                    });
+                };
+                if change.requested != requested {
+                    return Err(Rejected::Changed {
+                        current: change.requested,
+                    });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let cluster = Arc::make_mut(&mut view.cluster);
+                if let Some(change) = cluster.change.as_mut() {
+                    change.cancelled = true;
+                }
+            }
+            Ok(Applied::CancelVoters)
+        }
+        Command::Drain {
+            node,
+            expect,
+            force,
+            ..
+        } => {
+            if let Some(view_arc) = view_opt {
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if nv.state == NodeState::Draining {
+                    return Ok(Applied::Drain {
+                        changed: nv.changed,
+                    });
+                }
+                if nv.state != NodeState::Active {
+                    return Err(Rejected::Invalid);
+                }
+                if expect != nv.changed {
+                    return Err(Rejected::Changed {
+                        current: nv.changed,
+                    });
+                }
+                let mut concerns = Vec::new();
+                let need = u32::from(view_arc.cluster.settings.replication);
+                let left_stores = view_arc
+                    .nodes
+                    .iter()
+                    .filter(|(id, n)| **id != node && n.takes_seat(Roles::STORAGE))
+                    .count() as u32;
+                if left_stores < need {
+                    concerns.push(Concern::TooFewStores {
+                        left: left_stores,
+                        need,
+                    });
+                }
+                let has_seq = view_arc
+                    .nodes
+                    .iter()
+                    .any(|(id, n)| *id != node && n.takes_seat(Roles::SEQUENCER));
+                if !has_seq {
+                    concerns.push(Concern::NoSequencer);
+                }
+                if !concerns.is_empty() && !force {
+                    return Err(Rejected::Unsafe { concerns });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let nodes = Arc::make_mut(&mut view.nodes);
+                let nv_mut = nodes.get_mut(&node).expect("checked");
+                nv_mut.state = NodeState::Draining;
+                nv_mut.changed = slot;
+                Ok(Applied::Drain { changed: slot })
+            } else {
+                Ok(Applied::Drain { changed: expect })
+            }
+        }
+        Command::Undrain { node, expect, .. } => {
+            if let Some(view_arc) = view_opt {
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if nv.state == NodeState::Active {
+                    return Ok(Applied::Undrain {
+                        changed: nv.changed,
+                    });
+                }
+                if nv.state != NodeState::Draining {
+                    return Err(Rejected::Invalid);
+                }
+                if expect != nv.changed {
+                    return Err(Rejected::Changed {
+                        current: nv.changed,
+                    });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let nodes = Arc::make_mut(&mut view.nodes);
+                let nv_mut = nodes.get_mut(&node).expect("checked");
+                nv_mut.state = NodeState::Active;
+                nv_mut.changed = slot;
+                Ok(Applied::Undrain { changed: slot })
+            } else {
+                Ok(Applied::Undrain { changed: expect })
+            }
+        }
+        Command::SetConfig {
+            expect,
+            change,
+            force,
+            ..
+        } => {
+            if let Some(view_arc) = view_opt {
+                let next = view_arc.cluster.settings.with(&change);
+                if next == view_arc.cluster.settings {
+                    return Ok(Applied::SetConfig {
+                        changed: view_arc.cluster.configured,
+                    });
+                }
+                if expect != view_arc.cluster.configured {
+                    return Err(Rejected::Changed {
+                        current: view_arc.cluster.configured,
+                    });
+                }
+                if (next.replication != 1 && next.replication != 3)
+                    || next.store_timeout_ms >= next.node_timeout_ms
+                    || next.dedup_window_ms < 4
+                    || next.dedup_window_ms > view_arc.cluster.max_dedup_window_ms
+                    || next.retention_ms <= view_arc.cluster.max_dedup_window_ms
+                    || next.follow_interval_ms == 0
+                    || next.liveness_interval_ms == 0
+                    || next.tick_interval_ms == 0
+                {
+                    return Err(Rejected::Invalid);
+                }
+                let mut concerns = Vec::new();
+                if next.replication != view_arc.cluster.settings.replication {
+                    concerns.push(Concern::Replication {
+                        now: view_arc.cluster.settings.replication,
+                    });
+                }
+                if next.retention_ms < view_arc.cluster.settings.retention_ms {
+                    concerns.push(Concern::ShorterRetention {
+                        now_ms: view_arc.cluster.settings.retention_ms,
+                    });
+                }
+                if !concerns.is_empty() && !force {
+                    return Err(Rejected::Unsafe { concerns });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let cluster = Arc::make_mut(&mut view.cluster);
+                cluster.settings = next;
+                cluster.configured = slot;
+                Ok(Applied::SetConfig { changed: slot })
+            } else {
+                Ok(Applied::SetConfig { changed: expect })
+            }
+        }
+        _ => Err(Rejected::Invalid),
     }
 }

@@ -511,6 +511,8 @@ mod tests {
             stopped: false,
             suspected_by: BTreeMap::new(),
             banned: Vec::new(),
+            changed: Slot(0),
+            full: false,
         };
         RegistryView {
             applied: Slot(40),
@@ -526,6 +528,8 @@ mod tests {
                 settings: Settings::default(),
                 voters: Vec::new(),
                 change: None,
+                configured: Slot(0),
+                elected: Slot(0),
             }),
             nodes: Arc::new(BTreeMap::from([(NodeId(3), node)])),
             keys: Arc::default(),
