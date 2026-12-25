@@ -21,7 +21,9 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{
     JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage, Reply,
 };
-use autobus_nats::peer::{HandshakeError, PeerEvent, PeerHandle, PeerReceivers, PeerSendError};
+use autobus_nats::peer::{
+    HandshakeError, HandshakeReject, PeerEvent, PeerHandle, PeerReceivers, PeerSendError,
+};
 use autobus_registry::{Inbox, Outbox, token_hash};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -558,6 +560,13 @@ pub(crate) fn fit(
     (links, events)
 }
 
+// Whether a link failed because this node was removed. What this node says
+// when it turns another one away looks much the same.
+fn is_removed(dialed: bool, error: &HandshakeError) -> bool {
+    let removed = |reject: &HandshakeReject| matches!(reject, HandshakeReject::NodeRemoved { .. });
+    dialed && matches!(error, HandshakeError::Rejected(reject) if removed(reject))
+}
+
 // Carries the events of one class to the host loop until either end is
 // gone. A request to join never reaches the loop: it is answered from
 // here.
@@ -605,6 +614,11 @@ async fn pump(
                 desk.take(link, key, request);
                 continue;
             }
+            // The transport has checked who says so, and says it again if
+            // this queue is full.
+            PeerEvent::HandshakeFailed { dialed, error, .. } if is_removed(dialed, &error) => {
+                LinkEvent::Removed
+            }
             // A link that did not come up is dialed again by the
             // transport. The loop has nothing to do about it, and what
             // the transport last ran into is read from it where the
@@ -628,6 +642,23 @@ mod tests {
 
     use super::*;
     use LinkClass::{Bulk, Control, Data};
+
+    #[test]
+    fn a_node_is_removed_only_on_the_proved_word_of_one_that_it_dialed() {
+        let removed = || HandshakeReject::NodeRemoved {
+            slot: Slot(412),
+            signature: [0; 64],
+        };
+        assert!(is_removed(true, &HandshakeError::Rejected(removed())));
+        // What this node says itself about another one.
+        assert!(!is_removed(false, &HandshakeError::Rejected(removed())));
+        assert!(!is_removed(false, &HandshakeError::LocalReject(removed())));
+        assert!(!is_removed(true, &HandshakeError::LocalReject(removed())));
+        // It can be let in again.
+        let blocked = HandshakeError::Rejected(HandshakeReject::NodeBlocked);
+        assert!(!is_removed(true, &blocked));
+        assert!(!is_removed(true, &refused()));
+    }
 
     fn refused() -> HandshakeError {
         HandshakeError::Transport("connection refused".to_owned())

@@ -1569,6 +1569,14 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         self.prove_fresh();
     }
 
+    /// Stops for good, because this node was removed. The registry does not
+    /// tell it: one that is removed has no vote, and the voters close its
+    /// links the moment they know.
+    pub fn removed(&mut self) {
+        self.tick();
+        self.halt(HaltReason::Removed);
+    }
+
     /// Proposes one command an admin issued as `caller` and reports what
     /// the registry made of it. A command that names no author, or
     /// another one, is not proposed.

@@ -480,6 +480,52 @@ fn a_node_is_removed_only_once_the_voters_hold_everything_and_then_stops() {
     );
 }
 
+#[test]
+fn a_node_that_nobody_talks_to_any_more_stops_when_it_is_told_that_it_was_removed() {
+    for starts_again in [false, true] {
+        let mut cluster = Cluster::strict(5);
+        let drain = cluster.drain_of(5, false);
+        assert!(matches!(cluster.ask(1, drain, false), Ok(Ok(_))));
+        for _ in 0..5 {
+            cluster.pass(1_000);
+        }
+        let log = Rc::clone(&cluster.log);
+        log.borrow_mut()
+            .registry
+            .set_voters_hold_all(NodeId(1), true);
+        for other in 1..=4 {
+            cluster.cut(5, other);
+        }
+        cluster.pass(1_000);
+        if starts_again {
+            // Its boot waits for voters that do not answer.
+            cluster.crash(5);
+            cluster.start(5);
+        }
+        let remove = Command::Remove {
+            by: ADMIN,
+            node: NodeId(5),
+            expect: cluster.view().nodes[&NodeId(5)].changed,
+            force: false,
+        };
+        let removed = cluster.ask(1, remove, false);
+        assert!(
+            matches!(removed, Ok(Ok(Applied::Remove { .. }))),
+            "{removed:?}"
+        );
+        for _ in 0..10 {
+            cluster.pass(1_000);
+        }
+        // It knows nothing of it, and takes nobody.
+        let node = cluster.core(5);
+        assert_eq!(node.boot().is_none(), starts_again);
+        assert!(!matches!(node.status(), Status::Halted(_)));
+        assert!(!node.is_ready());
+        node.removed();
+        assert_eq!(node.status(), Status::Halted(HaltReason::Removed));
+    }
+}
+
 // Reaches all but one node, and notes whom it was asked for.
 struct Dialer {
     dead: String,
