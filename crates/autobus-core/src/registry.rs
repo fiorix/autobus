@@ -1415,8 +1415,9 @@ pub enum Concern {
         /// How many shards have such records.
         shards: u32,
         /// How long it takes until the last of them is trimmed, if the shards
-        /// go on as they do.
-        for_ms: u64,
+        /// go on as they do. Never, if one of these shards has no open epoch:
+        /// nothing says of its newest records how old they are.
+        for_ms: Option<u64>,
     },
 }
 
@@ -2870,7 +2871,11 @@ mod tests {
                     Concern::TakesLastCopy { shards: 3 },
                     Concern::HasCopies {
                         shards: 40,
-                        for_ms: 7_200_000,
+                        for_ms: Some(7_200_000),
+                    },
+                    Concern::HasCopies {
+                        shards: 1,
+                        for_ms: None,
                     },
                 ],
             },
