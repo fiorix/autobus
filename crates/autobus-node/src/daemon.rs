@@ -202,9 +202,10 @@ pub struct RunOptions {
     pub listen: Option<SocketAddr>,
     /// Accept a filesystem the store would otherwise refuse.
     pub allow_unsafe_fs: bool,
-    /// Overrides the store's limits. The shard count and payload limit are
-    /// always taken from the cluster.
-    pub storage: Option<autobus_storage::Config>,
+    /// The most bytes of files that the store holds, and lets grow, for
+    /// writes behind an epoch that is not recovered. Zero refuses such
+    /// writes. Without it the disk sets the limit.
+    pub max_pinned_partition_bytes: Option<u64>,
     /// A file of PEM certificates to trust for `wss://` links to other
     /// nodes, in place of the public roots.
     pub ca: Option<PathBuf>,
@@ -1164,7 +1165,8 @@ pub async fn run(
     let storage = autobus_storage::Config {
         shards: view.cluster.shard_count,
         max_payload: view.cluster.max_payload,
-        ..options.storage.unwrap_or_default()
+        max_pinned_partition_bytes: options.max_pinned_partition_bytes,
+        ..autobus_storage::Config::default()
     };
     let store = lock
         .start(node_id, lock.store_id(), storage, wakeup.waker())

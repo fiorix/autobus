@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles, Slot,
-    TokenId,
+    ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles,
+    Slot, TokenId,
 };
 use autobus_core::ingress::{
     AdminError, Publish, PublishAck, PublishError, ReadBatch, ReadError, ReadItem, ReadRequest,
@@ -280,7 +280,9 @@ struct Stepped {
     store: Store,
     // Every record a sequencer had this store append, by its epoch, for
     // a harness that keeps its own account. Copies are not among them.
-    appended: Vec<(autobus_core::id::EpochKey, autobus_core::record::Record)>,
+    appended: Vec<(EpochKey, autobus_core::record::Record)>,
+    // What the store was told to keep, and what to cap, each time.
+    pins: Vec<(Vec<EpochKey>, Vec<EpochKey>)>,
     // An event the store reports next.
     inject: Option<StoreEvent>,
     // While set, no IO completes.
@@ -308,6 +310,7 @@ impl Stepped {
         Self {
             store,
             appended: Vec::new(),
+            pins: Vec::new(),
             inject: None,
             hold: false,
             fail_shutdown: false,
@@ -350,6 +353,12 @@ impl LocalStore for Stepped {
                 scanned_through: next,
             };
             return Ok(Started::Ready(StoreReply::Page(page)));
+        }
+        if let StoreOp::SetPins {
+            unresolved, capped, ..
+        } = &op
+        {
+            self.pins.push((unresolved.clone(), capped.clone()));
         }
         if let StoreOp::Append(append) = &op {
             let key = append.member.key;

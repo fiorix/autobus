@@ -12,7 +12,7 @@ use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::duration::parse_duration;
+use crate::duration::{parse_byte_size, parse_duration};
 use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, GlobalOpts};
 
 /// Arguments of `autobus init`.
@@ -132,6 +132,11 @@ pub struct RunArgs {
     /// Overrides the listen address recorded at init.
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
+    /// The most disk space held for writes behind an epoch that is not
+    /// recovered (e.g. `64GiB`). `0` refuses such writes. Without it, the
+    /// free space on the disk sets the limit.
+    #[arg(long, value_name = "SIZE", value_parser = parse_byte_size)]
+    max_pinned_partition_bytes: Option<u64>,
     /// Accept a filesystem the store would otherwise refuse. For
     /// development and tests.
     #[arg(long)]
@@ -179,6 +184,7 @@ pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
                 return EXIT_OK;
             }
             let then = RunArgs {
+                max_pinned_partition_bytes: None,
                 data: args.data,
                 meta_dir: args.meta_dir,
                 listen: Some(args.listen),
@@ -251,6 +257,7 @@ pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
                 return EXIT_OK;
             }
             let then = RunArgs {
+                max_pinned_partition_bytes: None,
                 data: args.data,
                 meta_dir: options.meta,
                 listen: Some(options.listen),
@@ -310,7 +317,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         meta: args.meta_dir,
         listen: args.listen,
         allow_unsafe_fs: args.allow_unsafe_fs,
-        storage: None,
+        max_pinned_partition_bytes: args.max_pinned_partition_bytes,
         ca: global.ca.clone(),
         verbose: global.verbose,
     };

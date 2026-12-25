@@ -40,7 +40,7 @@ use autobus_storage::Memory;
 use bytes::Bytes;
 
 use super::{ADMIN, GENERATION, SHARDS, Stepped, TestClock, delivered, queue, storage_config};
-use crate::core::{Trace, Traced};
+use crate::core::{Trace, Traced, pin_sets};
 use crate::{Answer, Config, Core, Outbound, Status};
 
 mod epochs;
@@ -3532,6 +3532,72 @@ fn a_member_that_comes_back_with_its_records_goes_on_record() {
         let own = told(&cluster).len();
         assert_eq!(own, after.len(), "{crashes}");
     }
+}
+
+#[test]
+fn every_store_knows_what_to_keep_while_an_epoch_is_not_recovered() {
+    let mut cluster = Cluster::strict(4);
+    let old = cluster.sequencer("orders").expect("an epoch");
+    cluster.publish(old, "orders", None).expect("acknowledged");
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let current = |cluster: &Cluster| cluster.view().shard(shard).and_then(|shard| shard.current);
+    let first = current(&cluster).expect("an epoch");
+    // The sequencer dies, and nobody gets to check a copy: the epoch has
+    // an end and stays unrecovered.
+    cluster.lost.insert("Verify");
+    cluster.crash(old);
+    for _ in 0..8 {
+        cluster.pass(1_000);
+    }
+    let second = current(&cluster).expect("the next epoch");
+    assert_ne!(first, second);
+    let left: Vec<u64> = (1..=4).filter(|node| *node != old).collect();
+    for node in &left {
+        let told = cluster.core(*node).store_mut().pins.last().cloned();
+        let (unresolved, capped) = told.expect("it was told");
+        assert!(unresolved.contains(&first), "node {node}: {unresolved:?}");
+        assert!(capped.contains(&second), "node {node}: {capped:?}");
+        assert!(!capped.contains(&first), "node {node}: {capped:?}");
+    }
+    // Once it is recovered nothing of it is kept for its sake.
+    cluster.lost.clear();
+    for _ in 0..40 {
+        cluster.pass(1_000);
+    }
+    for node in &left {
+        let told = cluster.core(*node).store_mut().pins.last().cloned();
+        assert_eq!(told, Some((Vec::new(), Vec::new())), "node {node}");
+    }
+}
+
+#[test]
+fn an_epoch_is_kept_for_as_long_as_one_before_it_is_not_recovered() {
+    let mut view = (*Cluster::of(3).view()).clone();
+    let shard = Arc::make_mut(&mut view.shards[0]);
+    let one = shard.epochs[0].clone();
+    let phases = [
+        Phase::Recovered,
+        Phase::Decided,
+        Phase::Recovered,
+        Phase::Closing,
+        Phase::Open,
+    ];
+    shard.epochs = (1..)
+        .zip(phases)
+        .map(|(number, phase)| {
+            let mut epoch = (*one).clone();
+            epoch.key.epoch = Epoch::new(number).expect("a number");
+            epoch.phase = phase;
+            Arc::new(epoch)
+        })
+        .collect();
+    let numbers = |keys: Vec<EpochKey>| {
+        let ours = keys.into_iter().filter(|key| key.shard == one.key.shard);
+        ours.map(|key| key.epoch.get()).collect::<Vec<_>>()
+    };
+    let (unresolved, capped) = pin_sets(&view);
+    assert_eq!(numbers(unresolved), [2, 4]);
+    assert_eq!(numbers(capped), [3, 4, 5]);
 }
 
 #[test]
