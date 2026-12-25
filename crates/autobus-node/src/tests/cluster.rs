@@ -4829,7 +4829,7 @@ mod hosts {
         AdminError, Backend, Publish, ReadItem, ReadRequest, ReadStart, ServerInfo,
     };
     use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-    use autobus_core::registry::{NodeChange, Rejected, RegistryView};
+    use autobus_core::registry::{NodeChange, RegistryView, Rejected};
     use autobus_core::wire::{JoinRequest, RegistryMessage};
     use bytes::Bytes;
     use tokio::sync::mpsc;

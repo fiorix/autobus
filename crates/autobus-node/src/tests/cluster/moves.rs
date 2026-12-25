@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use autobus_core::id::{ClientKey, NodeKey, ShardId};
 use autobus_core::ingress::AdminError;
-use autobus_core::registry::{Concern, NodeState, Rejected, SettingsChange};
+use autobus_core::registry::{Concern, NodeChange, NodeState, Rejected, SettingsChange};
 
 use super::*;
 use crate::host::{Dial, Reached, reach_all_but};
@@ -90,6 +90,24 @@ impl Cluster {
         }
     }
 
+    fn update_of(&self, node: u64, change: NodeChange) -> Command {
+        Command::UpdateNode {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+            change: Box::new(change),
+            force: true,
+        }
+    }
+
+    fn rebalance(&self) -> Command {
+        let last = self.view().cluster.rebalance;
+        Command::Rebalance {
+            by: ADMIN,
+            expect: last.map_or(Slot(0), |last| last.started),
+        }
+    }
+
     // How many open epochs have a seat on `node`.
     fn seats(&self, node: u64) -> usize {
         let view = self.view();
@@ -109,13 +127,26 @@ impl Cluster {
         let node = 1 + dice.roll(self.members.len() as u64);
         let view = self.view();
         let blocked = self.blocked();
-        let command = match dice.roll(16) {
+        let command = match dice.roll(21) {
             0..=3 => self.drain_of(node, dice.roll(4) == 0),
             4..=6 => self.undrain_of(node),
             12 | 13 => self.block_of(node),
-            14.. if !blocked.is_empty() => {
+            14 | 15 if !blocked.is_empty() => {
                 self.unblock_of(blocked[dice.roll(blocked.len() as u64) as usize])
             }
+            16..=18 => {
+                let mut change = NodeChange::default();
+                match dice.roll(3) {
+                    0 => change.weight = Some([0, 1, 3][dice.roll(3) as usize]),
+                    1 => {
+                        let roles = [Roles::ALL, Roles::STORAGE, Roles::SEQUENCER];
+                        change.roles = Some(roles[dice.roll(3) as usize]);
+                    }
+                    _ => change.zone = Some((dice.roll(2) == 0).then(|| "east".to_owned())),
+                }
+                self.update_of(node, change)
+            }
+            19.. => self.rebalance(),
             kind => {
                 let change = match kind {
                     7 => SettingsChange {
@@ -201,6 +232,16 @@ impl Cluster {
         }
         self.pass(1_000);
         for node in self.nodes() {
+            self.insist(|cluster| {
+                let change = NodeChange {
+                    weight: Some(1),
+                    roles: Some(Roles::ALL),
+                    ..NodeChange::default()
+                };
+                cluster.update_of(node, change)
+            });
+        }
+        for node in self.nodes() {
             if self.view().has_place() {
                 break;
             }
@@ -213,6 +254,8 @@ impl Cluster {
     pub(super) fn check_moved(&self, seed: u64) {
         let view = self.view();
         assert_eq!(view.moves(), Default::default(), "seed {seed}");
+        let runs = view.cluster.rebalance.and_then(|last| last.next);
+        assert_eq!(runs, None, "seed {seed}: a rebalance still runs");
         for shard in &view.shards {
             let epoch = shard.current().expect("an epoch");
             let copies = usize::from(view.cluster.settings.replication);
@@ -280,6 +323,74 @@ fn a_node_drains_while_everybody_publishes() {
     let back = cluster.undrain_of(node);
     assert!(matches!(cluster.ask(through, back, false), Ok(Ok(_))));
     assert_eq!(cluster.view().nodes[&NodeId(node)].state, NodeState::Active);
+}
+
+#[test]
+fn shards_come_back_by_a_rebalance_and_leave_a_node_that_stores_no_more() {
+    let mut cluster = Cluster::strict(4);
+    let names = one_queue_per_shard();
+    let mut acked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut publish = |cluster: &mut Cluster, rounds: u64| {
+        for round in 0..rounds {
+            for name in &names {
+                if let Ok((epoch, offset, _)) = cluster.publish(1 + round % 4, name, None) {
+                    let place = format!("{epoch}:{offset}");
+                    acked.entry(name).or_default().push(place);
+                }
+            }
+            cluster.pass(100);
+        }
+        acked.clone()
+    };
+    let before: Vec<usize> = (1..=4).map(|node| cluster.seats(node)).collect();
+    let node = (1..=4)
+        .max_by_key(|node| cluster.seats(*node))
+        .expect("one");
+    let through = 1 + node % 4;
+    let drain = cluster.drain_of(node, false);
+    assert!(matches!(cluster.ask(through, drain, false), Ok(Ok(_))));
+    publish(&mut cluster, 20);
+    assert_eq!(cluster.seats(node), 0);
+    let back = cluster.undrain_of(node);
+    assert!(matches!(cluster.ask(through, back, false), Ok(Ok(_))));
+    // By itself it would get its shards back one a minute.
+    publish(&mut cluster, 20);
+    let few = cluster.seats(node);
+    assert!(few < before[node as usize - 1]);
+    let rebalance = cluster.rebalance();
+    assert!(matches!(cluster.ask(through, rebalance, false), Ok(Ok(_))));
+    let mut turns = 0..20;
+    while cluster
+        .view()
+        .cluster
+        .rebalance
+        .is_some_and(|last| last.next.is_some())
+    {
+        publish(&mut cluster, 10);
+        assert!(turns.next().is_some(), "it does not end");
+    }
+    let after: Vec<usize> = (1..=4).map(|node| cluster.seats(node)).collect();
+    assert_eq!(after, before);
+
+    // Now it is to store nothing any more. What it has it still serves.
+    let change = NodeChange {
+        roles: Some(Roles::SEQUENCER),
+        ..NodeChange::default()
+    };
+    let update = cluster.update_of(node, change);
+    assert!(matches!(cluster.ask(through, update, false), Ok(Ok(_))));
+    let acked = publish(&mut cluster, 20);
+    let view = cluster.view();
+    let open = view.shards.iter().filter_map(|shard| shard.current());
+    for epoch in open {
+        assert!(epoch.replica(NodeId(node)).is_none());
+    }
+    cluster.pass(1_000);
+    for name in &names {
+        for node in 1..=4 {
+            assert_eq!(cluster.read(node, name), acked[name.as_str()], "{name}");
+        }
+    }
 }
 
 // The places of a queue, whose three holders then drain. The shard is on the
