@@ -6,8 +6,8 @@ use std::sync::Arc;
 use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss, IdHold,
-    Location, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView, VoterChange,
-    WriteCap,
+    Location, NodeState, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView,
+    VoterChange, WriteCap,
 };
 
 use crate::apply::Changes;
@@ -133,6 +133,11 @@ fn node_views(state: &State) -> BTreeMap<NodeId, NodeView> {
     nodes
         .map(|(id, node)| (*id, node_view(generation, node)))
         .collect()
+}
+
+/// Whether `node` is blocked or removed, so that nobody talks to it.
+pub(crate) fn is_shut_out(node: &NodeView) -> bool {
+    matches!(node.state, NodeState::Blocked | NodeState::Removed)
 }
 
 /// Whether the boot of `node` at `slot` is banned.

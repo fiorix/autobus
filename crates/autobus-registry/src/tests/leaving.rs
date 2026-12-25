@@ -216,7 +216,7 @@ fn what_a_former_voter_reported_counts_no_more() {
 
 /// Lets `seconds` pass, in which whoever leads advances the time, as a node
 /// has it.
-fn go_on(network: &mut Cluster, seconds: u32) {
+pub(super) fn go_on(network: &mut Cluster, seconds: u32) {
     for _ in 0..seconds {
         for node in network.up() {
             if network.leads(node) {

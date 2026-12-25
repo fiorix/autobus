@@ -37,7 +37,7 @@ pub(super) fn short_lived(replication: u8, shards: u32, nodes: u64) -> Rig {
 }
 
 /// Tells of a commit whose sequencer has the clock of the registry.
-fn release(rig: &mut Rig, key: EpochKey, committed: u64) -> Outcome {
+pub(super) fn release(rig: &mut Rig, key: EpochKey, committed: u64) -> Outcome {
     let now_ms = rig.view().time_ms;
     release_at(rig, key, &[(committed, now_ms)])
 }
@@ -54,7 +54,7 @@ fn release_at(rig: &mut Rig, key: EpochKey, commits: &[(u64, u64)]) -> Outcome {
 }
 
 /// Marks `committed` of the open epoch and lets its age begin.
-fn mark(rig: &mut Rig, committed: u64) {
+pub(super) fn mark(rig: &mut Rig, committed: u64) {
     let marks = rig.shard().marks.len();
     let key = rig.current();
     assert_eq!(release(rig, key, committed), Ok(Applied::Released));
@@ -66,7 +66,7 @@ fn mark(rig: &mut Rig, committed: u64) {
 }
 
 /// Marks `committed` and lets the mark grow old enough.
-fn trim(rig: &mut Rig, committed: u64) {
+pub(super) fn trim(rig: &mut Rig, committed: u64) {
     mark(rig, committed);
     rig.elapse(AGE_MS);
     assert_eq!(rig.shard().marks, []);
@@ -88,13 +88,13 @@ fn cursor(key: EpochKey, at: u64) -> Option<Cursor> {
     })
 }
 
-fn members(rig: &Rig, key: EpochKey) -> Vec<u64> {
+pub(super) fn members(rig: &Rig, key: EpochKey) -> Vec<u64> {
     let replicas = &rig.epoch(key).replicas;
     replicas.iter().map(|replica| replica.node.0).collect()
 }
 
 /// Supersedes the open epoch of shard 0 and ends it at `end`, clean.
-fn hand_over(rig: &mut Rig, end: u64) -> EpochKey {
+pub(super) fn hand_over(rig: &mut Rig, end: u64) -> EpochKey {
     let key = rig.current();
     rig.reseat(&[], 0).expect("reseat");
     let tails: Vec<_> = members(rig, key)
@@ -107,7 +107,7 @@ fn hand_over(rig: &mut Rig, end: u64) -> EpochKey {
 }
 
 /// The operator's word that `range` of `key` is lost.
-fn force(rig: &Rig, key: EpochKey, range: OffsetRange) -> Command {
+pub(super) fn force(rig: &Rig, key: EpochKey, range: OffsetRange) -> Command {
     let epoch = rig.epoch(key);
     let nodes = rig.view().nodes.len() as u64;
     Command::ForceEnd {
@@ -127,7 +127,7 @@ fn force(rig: &Rig, key: EpochKey, range: OffsetRange) -> Command {
     }
 }
 
-fn abandon(rig: &Rig, key: EpochKey) -> Command {
+pub(super) fn abandon(rig: &Rig, key: EpochKey) -> Command {
     let epoch = rig.epoch(key);
     Command::AbandonEpoch {
         request_id: [8; 16],

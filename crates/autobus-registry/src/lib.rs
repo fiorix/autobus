@@ -19,6 +19,7 @@ mod digests;
 mod engine;
 mod events;
 mod files;
+mod holders;
 mod liveness;
 mod log;
 mod machine;

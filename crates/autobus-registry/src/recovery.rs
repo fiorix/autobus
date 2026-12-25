@@ -133,7 +133,7 @@ impl State {
         if epoch.member(member.node).map(|m| m.replica) != Some(member) {
             return Err(Rejected::NotMember { node: member.node });
         }
-        self.require_unbanned(by)?;
+        self.require_heard(by)?;
         // A restart keeps the store, so any boot from the assigned one
         // through the current one can have synced the fence.
         let same_store = by.generation == member.generation
@@ -288,7 +288,7 @@ impl State {
                     return Err(Rejected::Invalid);
                 }
             }
-            StopEvidence::ProcessExited { attested_by } => self.require_unbanned(*attested_by)?,
+            StopEvidence::ProcessExited { attested_by } => self.require_heard(*attested_by)?,
             StopEvidence::Stopped { .. } => {}
         }
         let phases = [
@@ -306,7 +306,7 @@ impl State {
                 committed,
             } => {
                 epoch.require_sequencer(*key, *sequencer)?;
-                self.require_unbanned(*sequencer)?;
+                self.require_heard(*sequencer)?;
                 // The commit is final, so there is only one. It counts even
                 // if the stop was proven in another way before.
                 match epoch.final_commit {
@@ -650,7 +650,7 @@ impl State {
     ) -> Result<(), Rejected> {
         let sequencers = commits.iter().map(|report| report.sequencer);
         let members = durable.iter().map(|report| report.member.replica);
-        if sequencers.chain(members).any(|by| self.is_banned(by)) {
+        if sequencers.chain(members).any(|by| self.is_shut_out(by)) {
             return Err(Rejected::NotPermitted);
         }
         epoch.merge_durable(durable)?;
@@ -886,7 +886,7 @@ impl EpochState {
     }
 
     /// Everything the decided epoch retains.
-    fn retained(&self) -> Vec<OffsetRange> {
+    pub(crate) fn retained(&self) -> Vec<OffsetRange> {
         self.decision
             .as_ref()
             .map(|d| retained(self.floor, d.end, &d.losses))

@@ -43,7 +43,7 @@ impl Rig {
         self.by(voter, Command::Unsuspect { target, seq })
     }
 
-    fn is_up(&self, node: u64) -> bool {
+    pub(super) fn is_up(&self, node: u64) -> bool {
         self.view().nodes[&NodeId(node)].up
     }
 

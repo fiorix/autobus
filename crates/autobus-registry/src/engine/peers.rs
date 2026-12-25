@@ -20,6 +20,7 @@ use crate::machine::{Registry, SnapshotError, decode_proposal};
 use crate::record::{Fate, Settled};
 use crate::relay::{Known, Name, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
+use crate::view::is_shut_out;
 
 /// How long a change of the voters that could not be proposed waits.
 const DRIVE_AGAIN: Duration = Duration::from_secs(1);
@@ -39,8 +40,8 @@ impl<F: Files> Engine<F> {
         events: &mut Vec<RegistryEvent>,
     ) -> Result<(), HaltReason> {
         for (origin, message) in std::mem::take(&mut self.letters) {
-            // It can have been banned after it sent this, or in this turn.
-            if !belongs(&origin, &message) || self.registry.is_banned(origin.peer) {
+            // It can have been shut out after it sent this, or in this turn.
+            if !belongs(&origin, &message) || self.registry.is_shut_out(origin.peer) {
                 continue;
             }
             match message {
@@ -482,7 +483,8 @@ impl<F: Files> Engine<F> {
 
     /// The voters that lead rather than this one. One that is not up comes
     /// after all that are: most voters cannot reach it, so whatever it led
-    /// would wait. `None` if this node is no voter.
+    /// would wait. One that is shut out never leads. `None` if this node is
+    /// no voter, or shut out itself.
     fn voters_before(&self) -> Option<Vec<quepaxa::MemberView>> {
         if !self.replica.is_member() {
             return None;
@@ -492,11 +494,18 @@ impl<F: Files> Engine<F> {
             let mut nodes = view.nodes.values();
             !nodes.any(|node| node.up && member(node.replica) == id)
         };
+        let is_out = |id| {
+            let mut nodes = view.nodes.values();
+            nodes.any(|node| is_shut_out(node) && member(node.replica) == id)
+        };
+        if is_out(self.replica.id()) {
+            return None;
+        }
         let members = self.replica.members();
         let own = members.iter().position(|m| m.id == self.replica.id());
         let own = (is_down(self.replica.id()), own);
         let ranked = members.into_iter().enumerate();
-        let before = ranked.filter(|(at, m)| (is_down(m.id), Some(*at)) < own);
+        let before = ranked.filter(|(at, m)| (is_down(m.id), Some(*at)) < own && !is_out(m.id));
         Some(before.map(|(_, member)| member).collect())
     }
 

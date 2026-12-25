@@ -18,6 +18,7 @@ use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
 use crate::state::SCHEMA_VERSION;
+use crate::view::is_shut_out;
 
 /// How many nodes are reported in one proposal. That is far below what a slot
 /// takes.
@@ -145,6 +146,10 @@ impl<F: Files> Engine<F> {
         };
         let own = self.node();
         let holds = |id: &NodeId| {
+            // Nobody can ask it for anything.
+            if view.nodes.get(id).is_none_or(is_shut_out) {
+                return false;
+            }
             let applied = if own == Some(*id) {
                 Some(view.applied)
             } else {

@@ -288,6 +288,40 @@ pub(crate) fn apply(
             };
             state.undrain(slot, order, *node, changes)
         }
+        Command::Block {
+            by,
+            node,
+            expect,
+            force,
+        } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: *force,
+            };
+            state.block(slot, order, *node, changes)
+        }
+        Command::Unblock { by, node, expect } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: false,
+            };
+            state.unblock(slot, order, *node, changes)
+        }
+        Command::Remove {
+            by,
+            node,
+            expect,
+            force,
+        } => {
+            let order = Order {
+                by,
+                expect: *expect,
+                force: *force,
+            };
+            state.remove(slot, order, *node, changes)
+        }
         Command::SetConfig {
             by,
             expect,
@@ -414,10 +448,11 @@ impl State {
         }
     }
 
-    /// Requires that `speaker`, whose word somebody else passes on, is not
-    /// banned. What it said before that and is on record stays.
-    pub(crate) fn require_unbanned(&self, speaker: Incarnation) -> Result<(), Rejected> {
-        if self.is_banned(speaker) {
+    /// Requires that the word of `speaker`, which somebody else passes on,
+    /// counts: it is not banned, and its node not shut out. What it said
+    /// before that and is on record stays.
+    pub(crate) fn require_heard(&self, speaker: Incarnation) -> Result<(), Rejected> {
+        if self.is_shut_out(speaker) {
             Err(Rejected::NotPermitted)
         } else {
             Ok(())

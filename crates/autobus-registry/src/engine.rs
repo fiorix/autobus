@@ -702,7 +702,7 @@ impl<F: Files> Engine<F> {
         let Some(header) = quepaxa::peek_header(&frame) else {
             return;
         };
-        if !self.registry.is_banned(origin.peer)
+        if !self.registry.is_shut_out(origin.peer)
             && !origin.dialed
             && Some(header.from) == self.replica_of(origin.peer.node)
             && link_class(header.class()) == origin.class

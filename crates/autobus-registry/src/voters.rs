@@ -6,7 +6,7 @@
 
 use autobus_core::codec_struct;
 use autobus_core::id::{ClientKey, NodeId, ReplicaId, Slot};
-use autobus_core::registry::{Applied, Concern, Outcome, Rejected};
+use autobus_core::registry::{Applied, Outcome, Rejected};
 
 use crate::apply::Changes;
 use crate::machine::ApplyError;
@@ -128,13 +128,8 @@ impl State {
             return Err(Rejected::Invalid);
         }
         voters.retain(|voter| *voter != leaves);
-        let nodes = self.nodes.values();
-        let up = nodes.filter(|node| node.up && voters.contains(&node.replica));
-        let (left, need) = (up.count(), voters.len() / 2 + 1);
-        if left < need {
-            let count = |of| u32::try_from(of).unwrap_or(u32::MAX);
-            let (left, need) = (count(left), count(need));
-            let concerns = vec![Concern::NoMajority { left, need }];
+        if let Some(concern) = self.no_majority(&voters, id) {
+            let concerns = vec![concern];
             return Err(Rejected::Unsafe { concerns });
         }
         self.cluster.ask_for(slot, voters.clone(), changes);
