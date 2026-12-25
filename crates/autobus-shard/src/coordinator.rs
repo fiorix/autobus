@@ -299,7 +299,7 @@ impl Coordinator {
         }
         self.view = view;
         self.forget_banned();
-        self.forget_refuted();
+        self.forget_overruled();
         self.drive(now, out);
     }
 
@@ -328,23 +328,26 @@ impl Coordinator {
         }
     }
 
-    // Whether the registry would refuse `answer` for what it has on
-    // record of the epoch. A member that reported dirty never becomes
-    // clean, for one: a clean report that comes after it was sent
-    // earlier, by a boot that has lost its tail since. One refused answer
-    // refuses all that is proposed with it, and while it is kept its
-    // member is not asked for one that holds.
-    fn refuted(view: &RegistryView, answer: &SealAnswer) -> bool {
-        view.epoch(answer.fence.key)
-            .is_some_and(|epoch| epoch.would_learn(answer).is_err())
+    // Whether `answer` counts for nothing beside what the registry has on
+    // record of the epoch, for one of two reasons. A later boot of the
+    // member has reported, and its word is the one that holds. Or apply
+    // would refuse it, and with it all that is proposed at once. While such
+    // an answer is kept its member is not asked for one that counts.
+    fn overruled(view: &RegistryView, answer: &SealAnswer) -> bool {
+        let fence = &answer.fence;
+        view.epoch(fence.key).is_some_and(|epoch| {
+            let known = epoch.evidence_of(fence.member.node);
+            let by = known.and_then(|known| known.reported_by);
+            by > Some(fence.answered_by.boot_slot) || epoch.would_learn(answer).is_err()
+        })
     }
 
-    // Drops the answers that the record contradicts by now. Their members
+    // Drops the answers that the record overrules by now. Their members
     // are asked again, and say what holds today.
-    fn forget_refuted(&mut self) {
+    fn forget_overruled(&mut self) {
         let view = &self.view;
         for recovery in self.recoveries.values_mut() {
-            recovery.keep_answers(|answer| !Self::refuted(view, answer));
+            recovery.keep_answers(|answer| !Self::overruled(view, answer));
         }
     }
 
@@ -381,7 +384,7 @@ impl Coordinator {
                     return;
                 }
                 let node = answer.fence.member.node;
-                let refuted = Self::refuted(&self.view, &answer);
+                let overruled = Self::overruled(&self.view, &answer);
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
                     // Answers can overtake each other. A later boot has seen
                     // the store since, and a member that reported dirty
@@ -392,7 +395,7 @@ impl Coordinator {
                         let dirty = known.tail.as_ref().is_some_and(|tail| !tail.clean);
                         boot < known.fence.answered_by.boot_slot || (dirty && clean)
                     });
-                    if !refuted && !earlier {
+                    if !overruled && !earlier {
                         recovery.first_receipt_at.get_or_insert(now);
                         recovery.answers.insert(node, answer);
                     }
@@ -4786,6 +4789,12 @@ mod tests {
         }
     }
 
+    // The same from the next boot of the member.
+    fn booted_again(mut answer: SealAnswer) -> SealAnswer {
+        answer.fence.answered_by.boot_slot.0 += 1;
+        answer
+    }
+
     #[test]
     fn an_answer_that_comes_while_the_epoch_is_fenced_is_put_on_record() {
         let view = handoff(3, Phase::Closing, 22, |_| {});
@@ -4891,7 +4900,7 @@ mod tests {
         // A later boot of the first member reported its tail dirty at 4,
         // and the registry has it. An answer of its earlier boot, clean
         // at 8, arrives late and is not taken.
-        let dirty = || on_record(vec![answer(1, false, 4)]);
+        let dirty = || on_record(vec![booted_again(answer(1, false, 4))]);
         let view = handoff(3, Phase::Fenced, 23, dirty());
         let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
         let mut out = Vec::new();
@@ -4917,7 +4926,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refuted_answer_does_not_keep_its_member_from_being_asked() {
+    fn an_overruled_answer_does_not_keep_its_member_from_being_asked() {
         // The end is fixed, and nobody has the last two records. That the
         // first member lost its tail is on record.
         let known = |applied, answers: Vec<SealAnswer>| {
@@ -4927,7 +4936,7 @@ mod tests {
                 epoch.durable = vec![offset(40); 3];
             })
         };
-        let record = || vec![answer(1, true, 40), answer(1, false, 39)];
+        let record = || vec![answer(1, true, 40), booted_again(answer(1, false, 39))];
         let mut coordinator = Coordinator::new(me(), known(23, record()));
         let mut out = Vec::new();
         coordinator.on_view(at(0), known(23, record()), &mut out);
@@ -4939,11 +4948,12 @@ mod tests {
         out.clear();
         coordinator.on_timeout(at(600), &mut out);
         assert!(seals(&out).iter().any(|(node, _)| *node == 1), "{out:?}");
-        // By now it has lost one more.
-        coordinator.on_reply(at(601), Reply::Sealed(answer(1, false, 38)), &mut out);
+        // By now it has started once more, and lost another.
+        let last = booted_again(booted_again(answer(1, false, 38)));
+        coordinator.on_reply(at(601), Reply::Sealed(last.clone()), &mut out);
         let told = proposals(&out).pop().expect("a proposal");
         assert!(
-            matches!(&told[..], [Command::Fenced { answers, .. }] if *answers == [answer(1, false, 38)]),
+            matches!(&told[..], [Command::Fenced { answers, .. }] if *answers == [last.clone()]),
             "{told:?}"
         );
     }
@@ -5292,7 +5302,7 @@ mod tests {
         let asked: Vec<u64> = seals(&out).iter().map(|(node, _)| *node).collect();
         assert_eq!(asked, [1, 2, 3]);
         out.clear();
-        let shorter = answer(1, false, 38);
+        let shorter = booted_again(answer(1, false, 38));
         coordinator.on_reply(at(2), Reply::Sealed(shorter.clone()), &mut out);
         let told = |out: &[Output]| {
             let mut proposed = proposals(out).into_iter();

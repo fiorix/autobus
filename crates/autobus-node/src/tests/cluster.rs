@@ -1704,13 +1704,13 @@ fn evidence_counts_only_from_the_node_it_is_about() {
         }))
     };
     let cases: Vec<(&str, Incarnation, Reply, bool)> = vec![
-        // A fence the member's node made before it restarted, sent by
-        // the boot that holds the store now.
+        // The boot that holds the store now answers in its own name, and
+        // not in that of the one that made the fence.
         (
             "an earlier receipt",
             later,
             Reply::Fenced(fence(first, first)),
-            true,
+            false,
         ),
         (
             "its own receipt",
@@ -1718,7 +1718,8 @@ fn evidence_counts_only_from_the_node_it_is_about() {
             Reply::Fenced(fence(first, later)),
             true,
         ),
-        ("a seal the same way", later, sealed(first, first), true),
+        ("a seal the same way", later, sealed(first, later), true),
+        ("an earlier seal", later, sealed(first, first), false),
         (
             "a receipt from the future",
             first,
