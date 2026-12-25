@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobus_core::id::{EpochKey, Incarnation, Offset, Roles};
+use autobus_core::id::{EpochKey, Incarnation, Offset};
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{Command, EpochView, Phase, RegistryView, RepairReceipt, ShardView};
 use autobus_core::time::MonoTime;
@@ -403,7 +403,7 @@ impl Holdings {
 #[cfg(test)]
 mod tests {
     use autobus_core::id::{
-        ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, ShardId, Slot,
+        ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::range::LossRange;
     use autobus_core::registry::{ClusterView, Decision, Location, NodeState, NodeView, Settings};
