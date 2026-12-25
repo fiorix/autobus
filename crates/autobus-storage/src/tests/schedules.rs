@@ -772,6 +772,7 @@ impl Rig {
                 assert!(of.floor == WHOLE || of.held.is_empty(), "{key}");
                 forgotten += u32::from(of.floor == WHOLE);
                 (of.given, of.taken) = (0, 0);
+                of.doubted = of.is_behind();
                 continue;
             };
             let durable = found.durable.get();
