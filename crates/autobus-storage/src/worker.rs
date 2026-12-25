@@ -15,7 +15,7 @@ use autobus_core::store::{Install, StoreError, Ticket};
 use crate::block;
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
-use crate::partition::{Batch, Block, Flush, Partitions, data_path};
+use crate::partition::{self, Batch, Block, Flush, Partitions, data_path};
 use crate::pins::{self, Update};
 use crate::read::{self, Broken, Scan};
 use autobus_core::time::MonoTime;
@@ -27,6 +27,8 @@ pub enum Worker {
     Flusher,
     /// One read slot, indexed from zero.
     Cold(usize),
+    /// Removes files whose records are all trimmed.
+    Remover,
 }
 
 pub(crate) enum Job {
@@ -42,6 +44,7 @@ pub(crate) enum Output {
     Fatal(io::Error),
     Read(Ticket, read::Outcome),
     Capacity(io::Result<bool>, Update),
+    Removed(u64, io::Result<()>),
 }
 
 pub(crate) struct Installation {
@@ -196,6 +199,8 @@ impl Writer {
 pub(crate) trait Driver: Send {
     fn write(&mut self, job: Job);
     fn read(&mut self, ticket: Ticket, scan: Scan) -> Result<(), StoreError>;
+    /// Removes a file, once the last removal has come back.
+    fn remove(&mut self, part: u64);
     fn next(&mut self) -> Option<Output>;
     fn step(&mut self, worker: Worker) -> bool;
 }
@@ -209,6 +214,7 @@ pub(crate) struct Manual {
     writing: Option<Task<(Writer, Output)>>,
     reading: Vec<Option<Task<(Output, ReadSlot)>>>,
     slots: Vec<ReadSlot>,
+    removing: Option<Task<Output>>,
     results: VecDeque<Output>,
 }
 
@@ -222,6 +228,7 @@ impl Manual {
             writing: None,
             reading: (0..slots).map(|_| None).collect(),
             slots: (0..slots).map(|_| ReadSlot::default()).collect(),
+            removing: None,
             results: VecDeque::new(),
         }
     }
@@ -249,6 +256,12 @@ impl Driver for Manual {
         }));
         Ok(())
     }
+    fn remove(&mut self, part: u64) {
+        let d = self.device.clone();
+        self.removing = Some(Box::pin(async move {
+            Output::Removed(part, partition::remove(&d, part).await)
+        }));
+    }
     fn next(&mut self) -> Option<Output> {
         self.results.pop_front()
     }
@@ -271,6 +284,15 @@ impl Driver for Manual {
                 if let Poll::Ready((output, buf)) = poll(task.as_mut()) {
                     self.reading[n] = None;
                     self.slots[n] = buf;
+                    self.results.push_back(output);
+                }
+            }
+            Worker::Remover => {
+                let Some(task) = &mut self.removing else {
+                    return false;
+                };
+                if let Poll::Ready(output) = poll(task.as_mut()) {
+                    self.removing = None;
                     self.results.push_back(output);
                 }
             }

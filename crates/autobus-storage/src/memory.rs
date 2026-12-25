@@ -39,6 +39,8 @@ pub enum Fault {
     ReadPanic,
     /// Panic in the next payload writer.
     WritePanic,
+    /// Fail to remove the next file, which stays.
+    Remove,
     /// Positional reads bring less than they were asked for.
     ShortReads {
         /// The most bytes that one of them brings.
@@ -55,6 +57,8 @@ struct Image {
     allocated: BTreeMap<String, u64>,
     stable: BTreeMap<String, Vec<u8>>,
     log_names: BTreeSet<String>,
+    // Files that were removed since the last crash. Nobody may ask for one.
+    removed: BTreeSet<String>,
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
@@ -72,7 +76,12 @@ impl Image {
         true
     }
 
+    fn touch(&self, name: &str) {
+        assert!(!self.removed.contains(name), "{name} was removed");
+    }
+
     fn write(&mut self, name: &str, at: usize, data: &[u8]) {
+        self.touch(name);
         let bytes = self.current.entry(name.into()).or_default();
         bytes.resize(bytes.len().max(at + data.len()), 0);
         bytes[at..][..data.len()].copy_from_slice(data);
@@ -138,8 +147,19 @@ impl Memory {
             .retain(|path, _| !path.starts_with("log/") || names.contains(path));
         i.current = i.stable.clone();
         i.allocated.clear();
+        i.removed.clear();
         i.rename = None;
         i.fault = None;
+    }
+    /// Has the disk keep some of the removals that nobody has synced yet. A
+    /// crash brings the other files back.
+    pub fn settle_removals(&self, mut keeps: impl FnMut(&str) -> bool) {
+        let mut i = self.image();
+        for path in i.removed.clone() {
+            if i.log_names.contains(&path) && keeps(&path) {
+                i.log_names.remove(&path);
+            }
+        }
     }
     /// Returns a copy of a file, relative to META or under log/ for DATA.
     pub fn bytes(&self, path: &str) -> Option<Vec<u8>> {
@@ -245,6 +265,7 @@ impl Backend for Memory {
             }
             _ => usize::MAX,
         };
+        i.touch(path);
         let Some(data) = i.current.get(path) else {
             return (buf, Err(missing(path)));
         };
@@ -289,6 +310,7 @@ impl Backend for Memory {
         if path.ends_with(".data") && i.take(Fault::NoSpace) {
             return Err(Error::new(ErrorKind::StorageFull, path.to_string()));
         }
+        i.touch(path);
         i.current.entry(path.into()).or_default();
         let bytes = i.allocated.entry(path.into()).or_default();
         *bytes = (*bytes).max(offset + len);
@@ -337,6 +359,17 @@ impl Backend for Memory {
             return Err(Error::other(format!("failed sync {path}")));
         }
         i.sync(path)
+    }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        let mut i = self.image();
+        if i.take(Fault::Remove) {
+            return Err(Error::other(format!("remove {path}")));
+        }
+        if i.current.remove(path).is_some() {
+            i.allocated.remove(path);
+            i.removed.insert(path.into());
+        }
+        Ok(())
     }
     fn sync_dir(&self, log: bool) -> io::Result<()> {
         let mut i = self.image();

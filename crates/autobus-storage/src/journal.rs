@@ -1,6 +1,6 @@
 //! CRC-framed, sequenced metadata batches and the compacted replay base.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use autobus_core::codec::{Decode, Encode};
@@ -11,6 +11,7 @@ use autobus_core::{codec_enum, codec_struct};
 use crc32c::crc32c;
 
 use crate::io::{Device, context, finish, invalid, step};
+use crate::trim::Floors;
 
 const LOG: &str = "meta.journal";
 const SNAP: &str = "meta.checkpoint";
@@ -67,6 +68,14 @@ pub(crate) struct State {
     pub estimate: u64,
     pub epochs: BTreeMap<EpochKey, Saved>,
     pub confirmed: BTreeMap<u64, u64>,
+    // Of those shards of which files went.
+    pub floors: Floors,
+    // Files that are given up and can still be there, or come back with a
+    // crash. A start removes them and never reads them.
+    pub dropped: BTreeSet<u64>,
+    // The highest number of a file that is given up. None is used twice, or
+    // a block of the one could be taken for one of the other.
+    pub last: u64,
 }
 codec_struct!(State {
     boot,
@@ -74,7 +83,10 @@ codec_struct!(State {
     high,
     estimate,
     epochs,
-    confirmed
+    confirmed,
+    floors,
+    dropped,
+    last
 });
 
 #[derive(Clone, Debug)]
@@ -103,6 +115,17 @@ pub(crate) enum Entry {
         tails: Vec<(Member, Offset, Offset)>,
         ends: Vec<(u64, u64)>,
     },
+    // Synced before any of the files goes, with all that a start would miss
+    // in them otherwise.
+    Dropped {
+        applied: Slot,
+        floors: Vec<(EpochKey, Offset)>,
+        parts: Vec<u64>,
+        // Trimmed whole. What is left of them in other files is passed over.
+        retired: Vec<EpochKey>,
+    },
+    // These cannot come back.
+    Removed(Vec<u64>),
 }
 codec_enum!(Entry {
     0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
@@ -110,6 +133,7 @@ codec_enum!(Entry {
     6=>Verified(receipt),7=>Clean(boot,commits),
     8=>Rescanned {tails,ends},
     9=>Installed {receipt,required_slot,ends},10=>CopyScan(slot),
+    11=>Dropped {applied,floors,parts,retired},12=>Removed(parts),
 });
 
 impl State {
@@ -213,6 +237,33 @@ impl State {
                     .ok_or_else(|| invalid("meta.journal: orphan receipt"))?;
                 if !e.receipts.contains(&receipt) {
                     e.receipts.push(receipt);
+                }
+            }
+            Entry::Dropped {
+                applied,
+                floors,
+                parts,
+                retired,
+            } => {
+                self.high = self.high.max(applied);
+                for (key, floor) in floors {
+                    self.floors.rise(key, floor);
+                }
+                for part in parts {
+                    self.confirmed.remove(&part);
+                    self.last = self.last.max(part);
+                    self.dropped.insert(part);
+                }
+                for key in retired {
+                    if !self.floors.whole(key) {
+                        return Err(invalid("meta.journal: retired epoch is still needed"));
+                    }
+                    self.epochs.remove(&key);
+                }
+            }
+            Entry::Removed(parts) => {
+                for part in parts {
+                    self.dropped.remove(&part);
                 }
             }
             Entry::Clean(boot, commits) => {

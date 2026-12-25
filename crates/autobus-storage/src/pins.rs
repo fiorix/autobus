@@ -5,13 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use autobus_core::id::{EpochKey, ShardId, Slot};
+use autobus_core::id::{EpochKey, Offset, ShardId, Slot};
 use autobus_core::record::Record;
 use autobus_core::store::{StoreError, Ticket};
 use autobus_core::time::MonoTime;
 
 use crate::block::{self, Keyed};
 use crate::io::{Device, step};
+use crate::trim::Floors;
 use crate::{Config, index, partition};
 
 /// Physical file usage through the last completed writer operation.
@@ -33,7 +34,13 @@ pub struct PinUsage {
 
 #[derive(Default)]
 pub(crate) struct File {
-    pub keys: BTreeSet<EpochKey>,
+    // With the highest offset of each that is in here.
+    keys: BTreeMap<EpochKey, Offset>,
+    // One of them that was still needed at the last look. Those before it
+    // are not, and never will be again.
+    needed: Option<EpochKey>,
+    // Its records are given up, and it takes up space until it is gone.
+    dropped: bool,
     // An unreadable header leaves the file's owners uncertain.
     pub unknown: bool,
     data: u64,
@@ -41,6 +48,25 @@ pub(crate) struct File {
 }
 
 impl File {
+    pub fn holds(&mut self, ranges: impl IntoIterator<Item = (EpochKey, Offset)>) {
+        for (key, last) in ranges {
+            let known = self.keys.entry(key).or_insert(last);
+            *known = last.max(*known);
+        }
+    }
+
+    // Whether all of it is trimmed, as far as one can tell what it holds.
+    fn trimmed(&mut self, floors: &Floors) -> bool {
+        let mut rest = match self.needed {
+            Some(key) => self.keys.range(key..),
+            None => self.keys.range(..),
+        };
+        self.needed = rest
+            .find(|(key, last)| floors.of(**key) < **last)
+            .map(|(key, _)| *key);
+        self.needed.is_none()
+    }
+
     pub async fn measure(&mut self, d: &Device, part: u64) {
         async fn bytes(d: &Device, path: String) -> u64 {
             step().await;
@@ -132,6 +158,11 @@ impl View {
 #[derive(Default)]
 pub(crate) struct Pins {
     view: Option<View>,
+    pub floors: Floors,
+    // Whether a file can have become one that nobody needs.
+    due: bool,
+    // Whether only a reader stood in the way at the last look.
+    waits: bool,
     files: Files,
     open: Option<Window>,
     readers: BTreeMap<Ticket, (ShardId, BTreeSet<u64>)>,
@@ -145,9 +176,11 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
-    pub fn new(files: Files, headroom: u64) -> Self {
+    pub fn new(files: Files, headroom: u64, floors: Floors) -> Self {
         Self {
             files,
+            floors,
+            due: true,
             headroom,
             ..Self::default()
         }
@@ -179,11 +212,14 @@ impl Pins {
         if delta.files.is_empty() {
             return;
         }
+        // Only one that is closed can go.
+        let part = |open: &Option<Window>| open.as_ref().map(|window| window.part);
+        self.due |= part(&self.open) != part(&delta.open);
         self.open = delta.open;
         self.disk_charge = None;
-        for (part, mut file) in delta.files {
+        for (part, file) in delta.files {
             if let Some(old) = self.files.get_mut(&part) {
-                old.keys.append(&mut file.keys);
+                old.holds(file.keys);
                 old.data = file.data;
                 old.index = file.index;
             } else {
@@ -199,12 +235,84 @@ impl Pins {
 
     pub fn release(&mut self, ticket: Ticket) {
         self.readers.remove(&ticket);
+        self.due |= std::mem::take(&mut self.waits);
         self.disk_charge = None;
+    }
+
+    /// Returns whether that is news.
+    pub fn rise(&mut self, key: EpochKey, floor: Offset) -> bool {
+        let news = self.floors.rise(key, floor);
+        if news {
+            self.due = true;
+            self.disk_charge = None;
+        }
+        news
+    }
+
+    pub fn is_due(&self) -> bool {
+        self.due
+    }
+
+    /// The closed files of which all is trimmed and that nobody reads. What
+    /// is in one with a header that does not read, nobody knows. It counts
+    /// as trimmed only where nothing is `missing` that could be in there.
+    pub fn trimmed(&mut self, missing: bool) -> Vec<u64> {
+        self.due = false;
+        let open = self.open.as_ref().map(|window| window.part);
+        let mut parts = Vec::new();
+        for (&part, file) in &mut self.files {
+            if file.dropped
+                || Some(part) == open
+                || (file.unknown && missing)
+                || !file.trimmed(&self.floors)
+            {
+                continue;
+            }
+            if self.readers.values().any(|(_, held)| held.contains(&part)) {
+                self.waits = true;
+                continue;
+            }
+            parts.push(part);
+        }
+        parts
+    }
+
+    /// What a start would miss without `parts`: how far the epochs are
+    /// trimmed that had something in them.
+    pub fn floors_of(&self, parts: &[u64]) -> BTreeMap<EpochKey, Offset> {
+        let files = parts.iter().map(|part| &self.files[part]);
+        let keys = files.flat_map(|file| file.keys.keys());
+        keys.filter_map(|key| self.floors.beside(*key)).collect()
+    }
+
+    pub fn is_unknown(&self, part: u64) -> bool {
+        self.files[&part].unknown
+    }
+
+    /// Nothing of `parts` counts any more except the space they take.
+    pub fn drop_files(&mut self, parts: &[u64]) {
+        for part in parts {
+            let file = self.files.get_mut(part).expect("it was named");
+            file.dropped = true;
+            file.unknown = false;
+            file.keys.clear();
+        }
+        self.disk_charge = None;
+    }
+
+    pub fn removed(&mut self, part: u64) {
+        self.files.remove(&part);
+    }
+
+    // Whether recovery needs what `file` has of `key`.
+    fn pinned(&self, view: &View, key: &EpochKey, last: &Offset) -> bool {
+        view.pins(key) && self.floors.of(*key) < *last
     }
 
     fn held(&self, file: &File) -> bool {
         self.view.as_ref().is_some_and(|v| {
-            file.keys.iter().any(|key| v.pins(key))
+            let mut keys = file.keys.iter();
+            keys.any(|(key, last)| self.pinned(v, key, last))
                 || (file.unknown && (!v.unresolved.is_empty() || !v.capped.is_empty()))
         })
     }
@@ -225,7 +333,9 @@ impl Pins {
                 if file.unknown {
                     shards.extend(v.unresolved.iter().chain(&v.capped).map(|k| k.shard));
                 } else {
-                    shards.extend(file.keys.iter().filter(|k| v.pins(k)).map(|k| k.shard));
+                    let keys = file.keys.iter();
+                    let keys = keys.filter(|(key, last)| self.pinned(v, key, last));
+                    shards.extend(keys.map(|(key, _)| key.shard));
                 }
             }
             for (shard, parts) in self.readers.values() {
@@ -374,7 +484,7 @@ mod tests {
     #[test]
     fn a_file_of_unknown_size_leaves_nothing_to_reserve() {
         let config = Config::default();
-        let mut pins = Pins::new(Files::new(), u64::MAX);
+        let mut pins = Pins::new(Files::new(), u64::MAX, Floors::default());
         let limit = |pins: &Pins, held| pins.limit(&config, held);
         assert!(limit(&pins, u64::MAX - 1) > u128::from(u64::MAX));
         assert_eq!(limit(&pins, u64::MAX), 0);

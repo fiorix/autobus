@@ -9,7 +9,8 @@ use std::thread::{self, JoinHandle};
 
 use autobus_core::store::{StoreError, Ticket};
 
-use crate::io::{ReadSlot, finish};
+use crate::io::{ReadSlot, Role, finish};
+use crate::partition;
 use crate::read::Scan;
 use crate::worker::{Driver, Job, Output, Worker, Writer};
 
@@ -17,6 +18,7 @@ pub(crate) struct Threaded {
     writer: Option<Sender<Job>>,
     readers: Vec<Sender<(Ticket, Scan)>>,
     available: Vec<usize>,
+    remover: Option<Sender<u64>>,
     results: Receiver<(Option<usize>, Output)>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -24,8 +26,8 @@ pub(crate) struct Threaded {
 impl Threaded {
     pub fn new(mut writer: Writer, waker: Waker) -> io::Result<Self> {
         let slots = writer.files.config.cold_slots;
-        let device = &writer.device;
-        let device = device.for_readers().unwrap_or_else(|| device.clone());
+        let device = writer.device.only(Role::Read);
+        let files = writer.device.only(Role::Remove);
         let (tx, rx) = mpsc::channel();
         let (done, results) = mpsc::channel();
         let wake = waker.clone();
@@ -47,12 +49,28 @@ impl Threaded {
                     }
                 }
             })?;
+        let (remover, parts) = mpsc::channel();
+        let send = done.clone();
+        let wake = waker.clone();
+        // Freeing a large file takes a while, and a flush must not wait.
+        let removing = thread::Builder::new()
+            .name("autobus-remove".into())
+            .spawn(move || {
+                for part in parts {
+                    let result = finish(partition::remove(&files, part));
+                    if send.send((None, Output::Removed(part, result))).is_err() {
+                        break;
+                    }
+                    wake.wake_by_ref();
+                }
+            })?;
         let mut driver = Self {
             writer: Some(tx),
+            remover: Some(remover),
             readers: vec![],
             available: (0..slots).rev().collect(),
             results,
-            threads: vec![flusher],
+            threads: vec![flusher, removing],
         };
         for slot in 0..slots {
             let (tx, rx) = mpsc::channel::<(Ticket, Scan)>();
@@ -99,6 +117,10 @@ impl Driver for Threaded {
             .send((ticket, scan))
             .map_err(|_| StoreError::Io)
     }
+    fn remove(&mut self, part: u64) {
+        let remover = self.remover.as_ref().expect("owned until drop");
+        remover.send(part).expect("it runs until the sender closes");
+    }
     fn next(&mut self) -> Option<Output> {
         let (slot, out) = self.results.try_recv().ok()?;
         self.available.extend(slot);
@@ -112,6 +134,7 @@ impl Driver for Threaded {
 impl Drop for Threaded {
     fn drop(&mut self) {
         self.writer.take();
+        self.remover.take();
         self.readers.clear();
         for handle in self.threads.drain(..) {
             if handle.join().is_err() {

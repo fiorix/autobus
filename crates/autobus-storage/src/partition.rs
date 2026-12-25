@@ -2,7 +2,7 @@
 
 use crate::index::{self, Index, Pointer};
 use crate::io::finish;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
@@ -11,6 +11,7 @@ use crate::block::{self, Address, Header, Keyed};
 use crate::io::{Device, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
 use crate::pins::{self, Files, Update, Window};
+use crate::trim::{Held, above};
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
@@ -19,6 +20,21 @@ use autobus_core::time::MonoTime;
 
 pub(crate) fn data_path(part: u64) -> String {
     format!("log/p-{part:08}.data")
+}
+
+/// Removes a file for good.
+pub(crate) async fn remove(d: &Device, part: u64) -> io::Result<()> {
+    unlink(d, part).await?;
+    step().await;
+    d.sync_dir(true)
+}
+
+// Without its records nobody finds the index, so that goes first.
+async fn unlink(d: &Device, part: u64) -> io::Result<()> {
+    step().await;
+    d.remove(&index::path(part))?;
+    step().await;
+    d.remove(&data_path(part))
 }
 
 #[derive(Debug)]
@@ -290,11 +306,9 @@ impl Partitions {
                 d.alignment(),
             );
             let path = data_path(self.part);
-            self.changed
-                .entry(self.part)
-                .or_default()
-                .keys
-                .extend(block.header.ranges.keys());
+            let ranges = block.header.ranges.iter();
+            let ranges = ranges.map(|(key, (span, _))| (*key, span.last()));
+            self.changed.entry(self.part).or_default().holds(ranges);
             let end = self.offset + block.bytes.len() as u64;
             if end > self.allocated {
                 let target = end
@@ -422,17 +436,21 @@ impl Verified {
         Ok(())
     }
 
+    /// What of it lies above `floor`.
+    pub fn held(&self, floor: Offset) -> Held {
+        let spans = self.spans.iter().copied();
+        Held::above(floor, spans.zip(self.sizes.iter().copied()))
+    }
+
     fn survivor(&self, key: EpochKey, state: &State) -> io::Result<Survivor> {
         let saved = state
             .epochs
             .get(&key)
             .ok_or_else(|| invalid(format!("missing journal history for {key}")))?;
-        let mut beyond = self.spans.clone();
-        let durable = if beyond.first().is_some_and(|s| s.first().get() == 1) {
-            beyond.remove(0).last()
-        } else {
-            Offset::ZERO
-        };
+        let floor = state.floors.of(key);
+        let held = self.held(floor);
+        let durable = held.through;
+        let beyond: Vec<_> = held.beyond.into_iter().map(|(span, _)| span).collect();
         // A receipt can cover records that survived the data sync but
         // lost the progress frame. It says nothing about gaps below it.
         let mut known: Vec<_> = OffsetRange::after(Offset::ZERO, saved.tail)
@@ -445,7 +463,7 @@ impl Verified {
             known.extend_from_slice(&report.beyond);
             known.extend_from_slice(&report.unavailable);
         }
-        let unavailable = missing(known, &self.spans);
+        let unavailable = above(floor, &missing(known, &self.spans));
         let clean = !saved.dirty
             && saved.tail == durable
             && beyond.is_empty()
@@ -457,11 +475,12 @@ impl Verified {
             marker: saved.marker(),
             clean,
             fenced: saved.fence.is_some(),
-            floor: Offset::ZERO,
+            floor,
             durable,
             beyond,
             unavailable,
-            saved_commit: saved.committed.max(self.commit).min(durable),
+            // Only what every member was known to hold was ever trimmed.
+            saved_commit: saved.committed.max(self.commit).max(floor).min(durable),
         })
     }
 }
@@ -534,6 +553,20 @@ pub(crate) struct Recovery {
 
 pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
     let state = &journal.state;
+    // What is given up is not looked at. One of these files can still be
+    // there, or be back after a crash.
+    let mut kept = BTreeSet::new();
+    for &part in &state.dropped {
+        if let Err(e) = finish(unlink(d, part)) {
+            eprintln!("remove {}: {e}", data_path(part));
+            kept.insert(part);
+        }
+    }
+    let removed: Vec<_> = state.dropped.difference(&kept).copied().collect();
+    if !removed.is_empty() {
+        d.sync_dir(true)?;
+    }
+    let whole = |key: &EpochKey| state.floors.whole(*key);
     let mut ends = Vec::new();
     let mut estimate = state.estimate;
     let mut copies = Vec::new();
@@ -542,13 +575,18 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     let mut coverage: BTreeMap<EpochKey, Verified> = state
         .epochs
         .keys()
+        .filter(|key| !whole(key))
         .map(|k| (*k, Verified::default()))
         .collect();
     let mut blocks = Vec::new();
     let mut last = state.confirmed.keys().next_back().copied().unwrap_or(0);
+    last = last.max(state.last);
     let alignment = d.alignment();
     let mut allocations = Files::new();
     for part in d.partitions()? {
+        if kept.contains(&part) {
+            continue;
+        }
         let file = allocations.entry(part).or_default();
         last = last.max(part);
         let path = data_path(part);
@@ -606,7 +644,11 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                 continue;
             };
             file.unknown |= resync;
-            file.keys.extend(head.ranges.keys());
+            file.holds(
+                head.ranges
+                    .iter()
+                    .map(|(key, (span, _))| (*key, span.last())),
+            );
             let addr = head.address;
             let data = d.probe(&path, offset, addr.len as usize)?;
             offset += addr.len as u64;
@@ -631,6 +673,9 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             let mut entry = Block::new(&decoded.header, decoded.stamp);
             if let Some(stamp) = decoded.stamp {
                 let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
+                if whole(&key) {
+                    continue;
+                }
                 if decisions
                     .insert(key, stamp.decided_at)
                     .is_some_and(|old| old != stamp.decided_at)
@@ -651,7 +696,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                     range,
                 }));
             } else {
-                for (key, record) in &decoded.records {
+                for (key, record) in decoded.records.iter().filter(|(key, _)| !whole(key)) {
                     let v = coverage
                         .get_mut(key)
                         .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
@@ -719,13 +764,33 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             news.then_some((saved.member, epoch.durable, epoch.saved_commit))
         })
         .collect();
+    let mut changes = Vec::new();
+    if !removed.is_empty() {
+        changes.push(Entry::Removed(removed));
+    }
+    let retired: Vec<_> = state
+        .epochs
+        .keys()
+        .filter(|key| whole(key))
+        .copied()
+        .collect();
+    if !retired.is_empty() {
+        changes.push(Entry::Dropped {
+            applied: state.high,
+            floors: Vec::new(),
+            parts: Vec::new(),
+            retired,
+        });
+    }
     if !ends.is_empty() || !tails.is_empty() || high > state.high {
         // Do not let the next crash turn a prefix we advertised into
         // an unconfirmed write. Every contributing file was synced above.
-        let mut changes = vec![Entry::Rescanned { tails, ends }];
+        changes.push(Entry::Rescanned { tails, ends });
         if high > state.high {
             changes.push(Entry::CopyScan(high));
         }
+    }
+    if !changes.is_empty() {
         finish(journal.append(d, changes))?;
     }
     let startup = Startup {
