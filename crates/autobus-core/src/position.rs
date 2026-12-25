@@ -5,8 +5,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader};
+use crate::codec_struct;
 use crate::id::{Epoch, EpochKey, GenerationId, Offset, ShardId, parse_canonical_u64};
-use crate::{codec_enum, codec_struct};
 
 /// The position of one record in a shard: generation, epoch and offset.
 ///
@@ -168,12 +168,6 @@ pub enum Cursor {
         epoch: Epoch,
     },
 }
-
-codec_enum!(Cursor {
-    0 => GenerationStart(generation),
-    1 => At { generation, epoch, offset },
-    2 => EpochEnd { generation, epoch },
-});
 
 /// Cursors of one generation compare by where they stand. Those of
 /// different generations are ordered only by registry history.
