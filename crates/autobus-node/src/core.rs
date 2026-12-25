@@ -371,6 +371,8 @@ enum Question {
     View(AskId),
     // Somebody who asked what a command would do to it.
     Rehearsal(AskId, Box<Command>),
+    // Somebody who wants a node removed.
+    Removal(AskId, Box<Command>),
     // A read from a cursor that this node knows nothing of.
     Cursor(ReadId),
 }
@@ -1571,29 +1573,36 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     /// Nor is a removal while a voter from before the ones in force can
     /// still be needed: the node may be such a voter, and it would be gone
     /// for good. The registry cannot tell when it applies the command, and
-    /// every node is told.
+    /// every node is told. What this one was told counts only once it knows
+    /// which voters are in force.
     pub fn admin(&mut self, ask: AskId, caller: ClientKey, command: Command) {
-        let refused = if command.admin_key() != Some(caller) {
-            AdminError::NotAdmin
-        } else if matches!(command, Command::Remove { .. }) && !self.voters_hold_all {
-            AdminError::NotReady
-        } else {
+        if !matches!(command, Command::Remove { .. }) && command.admin_key() == Some(caller) {
             return self.propose(ask, command);
-        };
-        self.answers.push((ask, Answer::Outcome(Err(refused))));
+        }
+        self.ask_first(ask, caller, command, Question::Removal);
     }
 
     /// Reports what the registry would make of one command of `caller`,
     /// checked like [`admin`](Self::admin), and proposes nothing.
     pub fn rehearse(&mut self, ask: AskId, caller: ClientKey, command: Command) {
+        self.ask_first(ask, caller, command, Question::Rehearsal);
+    }
+
+    // Has `command` wait for a state that is fresh.
+    fn ask_first(
+        &mut self,
+        ask: AskId,
+        caller: ClientKey,
+        command: Command,
+        question: fn(AskId, Box<Command>) -> Question,
+    ) {
         self.tick();
         let refused = if command.admin_key() != Some(caller) {
             AdminError::NotAdmin
         } else if self.is_over() || self.asks() >= MAX_ASKS {
             AdminError::NotReady
         } else {
-            let question = Question::Rehearsal(ask, Box::new(command));
-            self.fresh_next.push(question);
+            self.fresh_next.push(question(ask, Box::new(command)));
             self.prove_fresh();
             return;
         };
@@ -1629,13 +1638,15 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     Question::View(ask) => {
                         self.answers.push((ask, Answer::View(Err(NotReady))));
                     }
-                    Question::Rehearsal(ask, _) => self.not_rehearsed(ask),
+                    Question::Rehearsal(ask, _) | Question::Removal(ask, _) => {
+                        self.not_proposed(ask);
+                    }
                     // The read has ended with the others.
                     Question::Cursor(_) => {}
                 }
             }
             for (_, ask) in std::mem::take(&mut self.rehearsed) {
-                self.not_rehearsed(ask);
+                self.not_proposed(ask);
             }
             for (_, ask) in std::mem::take(&mut self.proposed) {
                 let unknown = Answer::Outcome(Err(AdminError::UnknownOutcome));
@@ -1721,7 +1732,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let request = self.registry.rehearse(*command);
                     self.rehearsed.insert(request, ask);
                 }
-                Question::Rehearsal(ask, _) => self.not_rehearsed(ask),
+                Question::Removal(ask, command) if proved && self.voters_hold_all => {
+                    self.propose(ask, *command);
+                }
+                Question::Rehearsal(ask, _) | Question::Removal(ask, _) => {
+                    self.not_proposed(ask);
+                }
                 Question::Cursor(id) => {
                     if let Some(opening) = self.doubted.remove(&id) {
                         match proved {
@@ -2344,7 +2360,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 if self.rehearsed.contains_key(&request) =>
             {
                 if let Some(ask) = self.rehearsed.remove(&request) {
-                    self.not_rehearsed(ask);
+                    self.not_proposed(ask);
                 }
             }
             RegistryEvent::VotersHoldAll(hold_all) => self.voters_hold_all = hold_all,
@@ -2362,7 +2378,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     }
 
     // Nothing was proposed, so nothing is unknown.
-    fn not_rehearsed(&mut self, ask: AskId) {
+    fn not_proposed(&mut self, ask: AskId) {
         let outcome = Err(AdminError::NotReady);
         self.answers.push((ask, Answer::Outcome(outcome)));
     }

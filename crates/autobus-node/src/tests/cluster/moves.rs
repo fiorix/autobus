@@ -416,9 +416,33 @@ fn a_node_is_removed_only_once_the_voters_hold_everything_and_then_stops() {
         Err(AdminError::NotReady)
     );
     let log = Rc::clone(&cluster.log);
-    log.borrow_mut()
-        .registry
-        .set_voters_hold_all(NodeId(1), true);
+    let set_hold_all = |hold_all| {
+        let registry = &mut log.borrow_mut().registry;
+        registry.set_voters_hold_all(NodeId(1), hold_all);
+    };
+    set_hold_all(true);
+    cluster.settle();
+    // That can be about voters that are in force no more. A node that hears
+    // no majority waits until it knows, and goes by what is true then.
+    for other in 2..=5 {
+        cluster.cut(1, other);
+    }
+    cluster.core(1).admin(52, ADMIN, remove.clone());
+    cluster.pass(100);
+    set_hold_all(false);
+    for other in 2..=5 {
+        cluster.heal(1, other);
+    }
+    cluster.pass(1_000);
+    let answers = cluster.core(1).take_answers();
+    assert!(
+        matches!(
+            answers[..],
+            [(52, Answer::Outcome(Err(AdminError::NotReady)))]
+        ),
+        "{answers:?}"
+    );
+    set_hold_all(true);
     cluster.settle();
     let removed = cluster.ask(1, remove, false);
     assert!(
