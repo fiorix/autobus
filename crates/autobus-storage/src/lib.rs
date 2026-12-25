@@ -77,9 +77,13 @@ pub struct Config {
     /// Maximum encoded block and index segment span. Must be a multiple
     /// of the IO alignment and at most 64 MiB.
     pub segment_bytes: usize,
-    /// Maximum size of one partition.
+    /// Maximum size of one partition. Zero takes 1/64 of the disk that
+    /// holds the data, but no less than one segment span and no more than
+    /// 8 GiB. The disk is measured when the store opens, and partitions
+    /// that are there already keep their size.
     pub partition_bytes: u64,
     /// Maximum size of one partition index, at least four segment spans.
+    /// Zero takes 1/8 of a partition, from 256 MiB to 1 GiB.
     pub index_bytes: u64,
     /// Node budget for files held by recovery, including reservations
     /// for growth. Zero disables capped writes. Recovery itself can
@@ -117,8 +121,8 @@ impl Default for Config {
             buffer_bytes: 256 << 20,
             tail_bytes: 256 << 20,
             segment_bytes: 64 << 20,
-            partition_bytes: 8 << 30,
-            index_bytes: 1 << 30,
+            partition_bytes: 0,
+            index_bytes: 0,
             max_pinned_partition_bytes: None,
             allocation_step: 64 << 20,
             checkpoint_bytes: 16 << 20,
@@ -135,6 +139,22 @@ impl Default for Config {
 const MAX_BLOCK: usize = 64 << 20;
 
 impl Config {
+    // A capped write reserves a whole partition with its index. Files of
+    // full size would keep a small disk from ever taking one.
+    fn fit(mut self, d: &io::Device) -> std::io::Result<Self> {
+        const GIB: u64 = 1 << 30;
+        if self.partition_bytes == 0 {
+            self.partition_bytes = (d.capacity()? / 64)
+                .max(self.segment_bytes as u64)
+                .min(8 * GIB);
+        }
+        if self.index_bytes == 0 {
+            self.index_bytes = (self.partition_bytes / 8).clamp(GIB / 4, GIB);
+        }
+        self.validate(d.alignment())?;
+        Ok(self)
+    }
+
     fn validate(&self, align: usize) -> std::io::Result<()> {
         // An ID may occupy almost all the original header budget and
         // occurs independently in the record and in its block summary.
