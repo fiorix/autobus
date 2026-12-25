@@ -700,27 +700,20 @@ async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
     };
     req.expect = Some(info.configured_slot);
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.config_set(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_ops_admin(
-                    global,
-                    "config set",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "config set",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.config_set(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -762,27 +755,20 @@ async fn run_cluster_cancel_voters(global: &GlobalOpts, args: ClusterCancelVoter
         dry_run: args.dry_run,
     };
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.cancel_voters(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_ops_admin(
-                    global,
-                    "cluster cancel-voters",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "cluster cancel-voters",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.cancel_voters(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -832,27 +818,20 @@ async fn run_node_drain(global: &GlobalOpts, args: NodeDrainArgs) -> u8 {
         dry_run: args.dry_run,
     };
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.drain_node(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_ops_admin(
-                    global,
-                    "node drain",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node drain",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.drain_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
 
@@ -910,27 +889,20 @@ async fn run_node_undrain(global: &GlobalOpts, args: NodeUndrainArgs) -> u8 {
         dry_run: args.dry_run,
     };
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.undrain_node(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_ops_admin(
-                    global,
-                    "node undrain",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node undrain",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.undrain_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -970,27 +942,20 @@ async fn run_node_promote(global: &GlobalOpts, args: NodePromoteArgs) -> u8 {
     };
     req.expect = Some(info.elected_slot);
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.promote_nodes(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_ops_admin(
-                    global,
-                    "node promote",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node promote",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.promote_nodes(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -1024,27 +989,20 @@ async fn run_node_demote(global: &GlobalOpts, args: NodeDemoteArgs) -> u8 {
         dry_run: args.dry_run,
     };
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.demote_node(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_ops_admin(
-                    global,
-                    "node demote",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "node demote",
+        op_timeout,
+        RetryPolicy::PinnedSlot,
+        async |c| c.demote_node(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -1086,27 +1044,20 @@ async fn run_node_list(global: &GlobalOpts, args: NodeListArgs) -> u8 {
             after: after.clone(),
             limit: remaining,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let page = loop {
-            match client.node_list(&req).await {
-                Ok(page) => break page,
-                Err(err) => {
-                    if let Err(code) = maybe_retry_admin(
-                        global,
-                        "node list",
-                        start,
-                        op_timeout,
-                        &mut attempt,
-                        &mut client,
-                        err,
-                    )
-                    .await
-                    {
-                        client.close().await;
-                        return code;
-                    }
-                }
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "node list",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.node_list(&req).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
             }
         };
 
@@ -1185,27 +1136,20 @@ async fn run_shard_list(global: &GlobalOpts, args: ShardListArgs) -> u8 {
             limit: remaining,
             stalled: args.stalled,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let page = loop {
-            match client.shard_list(&req).await {
-                Ok(page) => break page,
-                Err(err) => {
-                    if let Err(code) = maybe_retry_admin(
-                        global,
-                        "shard list",
-                        start,
-                        op_timeout,
-                        &mut attempt,
-                        &mut client,
-                        err,
-                    )
-                    .await
-                    {
-                        client.close().await;
-                        return code;
-                    }
-                }
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "shard list",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.shard_list(&req).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
             }
         };
 
@@ -1252,27 +1196,20 @@ async fn run_shard_info(global: &GlobalOpts, args: ShardInfoArgs) -> u8 {
     };
 
     let shard = ShardId(args.shard);
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let info = loop {
-        match client.shard_info(shard).await {
-            Ok(info) => break info,
-            Err(err) => {
-                if let Err(code) = maybe_retry_admin(
-                    global,
-                    "shard info",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let info = match retry_admin(
+        &mut client,
+        global,
+        "shard info",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.shard_info(shard).await,
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -1311,27 +1248,20 @@ async fn run_shard_confirm_stop(global: &GlobalOpts, args: ShardConfirmStopArgs)
         Err(code) => return code,
     };
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.confirm_stop(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_admin(
-                    global,
-                    "shard confirm-stop",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "shard confirm-stop",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.confirm_stop(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -1881,32 +1811,25 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
             Ok(pair) => pair,
             Err(code) => return code,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let review = loop {
-            match client.force_end(&preview_req).await {
-                Ok(resp) => break resp,
-                Err(ClientError::Server(env)) if env.error.reason == "incomplete_evidence" => {
-                    eprintln!("autobus shard force-end: {}", env.error.description);
-                    client.close().await;
-                    return EXIT_INVALID_ARG;
-                }
-                Err(err) => {
-                    if let Err(code) = maybe_retry_admin(
-                        global,
-                        "shard force-end",
-                        start,
-                        op_timeout,
-                        &mut attempt,
-                        &mut client,
-                        err,
-                    )
-                    .await
-                    {
-                        client.close().await;
-                        return code;
-                    }
-                }
+        let review = match retry_admin_raw(
+            &mut client,
+            global,
+            "shard force-end",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.force_end(&preview_req).await,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(ClientError::Server(env)) if env.error.reason == "incomplete_evidence" => {
+                eprintln!("autobus shard force-end: {}", env.error.description);
+                client.close().await;
+                return EXIT_INVALID_ARG;
+            }
+            Err(err) => {
+                client.close().await;
+                return report_client_error("shard force-end", err);
             }
         };
         let nodes = if parsed_preview.gone.is_empty() {
@@ -2018,35 +1941,28 @@ async fn run_shard_force_end(global: &GlobalOpts, args: ShardForceEndArgs) -> u8
     // Only the exact same request (same request_id, same reviewed/expect/range)
     // is ever retried on transient transport/503 errors. ReviewChanged and
     // WrongState are non-retryable and return straight to the operator.
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.force_end(&apply_req).await {
-            Ok(resp) => break resp,
-            Err(ClientError::Server(env)) if env.error.reason == "review_changed" => {
-                eprintln!(
-                    "autobus shard force-end: {} (re-run without --confirm-force-end to review again)",
-                    env.error.description
-                );
-                client.close().await;
-                return EXIT_ERR;
-            }
-            Err(err) => {
-                if let Err(code) = maybe_retry_admin(
-                    global,
-                    "shard force-end",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin_raw(
+        &mut client,
+        global,
+        "shard force-end",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.force_end(&apply_req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(ClientError::Server(env)) if env.error.reason == "review_changed" => {
+            eprintln!(
+                "autobus shard force-end: {} (re-run without --confirm-force-end to review again)",
+                env.error.description
+            );
+            client.close().await;
+            return EXIT_ERR;
+        }
+        Err(err) => {
+            client.close().await;
+            return report_client_error("shard force-end", err);
         }
     };
     client.close().await;
@@ -2223,27 +2139,20 @@ async fn run_shard_force_end_plan_generate(global: &GlobalOpts, args: ShardForce
             dry_run: true,
             after_shard,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let page = loop {
-            match client.force_end_plan(&req).await {
-                Ok(page) => break page,
-                Err(err) => {
-                    if let Err(code) = maybe_retry_admin(
-                        global,
-                        "shard force-end",
-                        start,
-                        op_timeout,
-                        &mut attempt,
-                        &mut client,
-                        err,
-                    )
-                    .await
-                    {
-                        client.close().await;
-                        return code;
-                    }
-                }
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "shard force-end",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.force_end_plan(&req).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
             }
         };
         if cluster_id.is_empty() {
@@ -2994,27 +2903,20 @@ async fn run_shard_abandon_epoch(global: &GlobalOpts, args: ShardAbandonEpochArg
         return EXIT_INVALID_ARG;
     }
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.abandon_epoch(&req).await {
-            Ok(resp) => break resp,
-            Err(err) => {
-                if let Err(code) = maybe_retry_admin(
-                    global,
-                    "shard abandon-epoch",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin(
+        &mut client,
+        global,
+        "shard abandon-epoch",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.abandon_epoch(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     client.close().await;
@@ -3063,17 +2965,15 @@ async fn fetch_all_nodes(
             after: after.clone(),
             limit: None,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let page = loop {
-            match client.node_list(&req).await {
-                Ok(page) => break page,
-                Err(err) => {
-                    maybe_retry_admin(global, cmd, start, op_timeout, &mut attempt, client, err)
-                        .await?;
-                }
-            }
-        };
+        let page = retry_admin(
+            client,
+            global,
+            cmd,
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.node_list(&req).await,
+        )
+        .await?;
         all_nodes.extend(page.nodes);
         if page.next_cursor.is_none() || page.next_cursor == after {
             break;
@@ -3212,27 +3112,20 @@ async fn run_token_list(global: &GlobalOpts, args: TokenListArgs) -> u8 {
             after: after.clone(),
             limit: remaining,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let page = loop {
-            match client.token_list(&req).await {
-                Ok(page) => break page,
-                Err(err) => {
-                    if let Err(code) = maybe_retry_admin(
-                        global,
-                        "token list",
-                        start,
-                        op_timeout,
-                        &mut attempt,
-                        &mut client,
-                        err,
-                    )
-                    .await
-                    {
-                        client.close().await;
-                        return code;
-                    }
-                }
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "token list",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.token_list(&req).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
             }
         };
 
@@ -3300,27 +3193,20 @@ async fn run_key_list(global: &GlobalOpts, args: KeyListArgs) -> u8 {
             after: after.clone(),
             limit: remaining,
         };
-        let start = Instant::now();
-        let mut attempt: u32 = 0;
-        let page = loop {
-            match client.key_list(&req).await {
-                Ok(page) => break page,
-                Err(err) => {
-                    if let Err(code) = maybe_retry_admin(
-                        global,
-                        "key list",
-                        start,
-                        op_timeout,
-                        &mut attempt,
-                        &mut client,
-                        err,
-                    )
-                    .await
-                    {
-                        client.close().await;
-                        return code;
-                    }
-                }
+        let page = match retry_admin(
+            &mut client,
+            global,
+            "key list",
+            op_timeout,
+            RetryPolicy::Standard,
+            async |c| c.key_list(&req).await,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(code) => {
+                client.close().await;
+                return code;
             }
         };
 
@@ -3404,27 +3290,11 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
 
     // Read registry_time_ms once before creating the request so every retry of
     // this invocation sends the exact same fixed expires_ms.
-    let info_start = Instant::now();
-    let mut info_attempt: u32 = 0;
-    let info = loop {
-        match client.cluster_info().await {
-            Ok(info) => break info,
-            Err(err) => {
-                if let Err(code) = maybe_retry_admin(
-                    global,
-                    "token create",
-                    info_start,
-                    op_timeout,
-                    &mut info_attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let info = match fetch_cluster_info(&mut client, global, "token create", op_timeout).await {
+        Ok(info) => info,
+        Err(code) => {
+            client.close().await;
+            return code;
         }
     };
     let expires_ms = info.registry_time_ms.saturating_add(ttl_ms);
@@ -3448,36 +3318,29 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
     // stays local and is printed once on stdout.
     let req = TokenCreateRequest::from_join_token(&join_token, expires_ms, args.uses, roles);
 
-    let start = Instant::now();
-    let mut attempt: u32 = 0;
-    let resp = loop {
-        match client.create_token(&req).await {
-            Ok(resp) => break resp,
-            Err(ClientError::Server(env))
-                if env.error.reason == "token_expired" || env.error.reason == "token_refused" =>
-            {
-                eprintln!(
-                    "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied"
-                );
-                client.close().await;
-                return EXIT_ERR;
-            }
-            Err(err) => {
-                if let Err(code) = maybe_retry_admin(
-                    global,
-                    "token create",
-                    start,
-                    op_timeout,
-                    &mut attempt,
-                    &mut client,
-                    err,
-                )
-                .await
-                {
-                    client.close().await;
-                    return code;
-                }
-            }
+    let resp = match retry_admin_raw(
+        &mut client,
+        global,
+        "token create",
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.create_token(&req).await,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(ClientError::Server(env))
+            if env.error.reason == "token_expired" || env.error.reason == "token_refused" =>
+        {
+            eprintln!(
+                "autobus token create: token expiry ({expires_ms} ms) had already passed when the command applied"
+            );
+            client.close().await;
+            return EXIT_ERR;
+        }
+        Err(err) => {
+            client.close().await;
+            return report_client_error("token create", err);
         }
     };
     client.close().await;
@@ -3513,98 +3376,99 @@ async fn connect_admin_client(global: &GlobalOpts, cmd: &str) -> Result<(Client,
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryPolicy {
+    /// Retry retryable server errors, disconnects, and timeouts.
+    Standard,
+    /// Same as `Standard`, and also retry `unknown_outcome` because the
+    /// command pins its `expect` or `requested` slot across retries.
+    PinnedSlot,
+}
+
 async fn fetch_cluster_info(
     client: &mut Client,
     global: &GlobalOpts,
     cmd: &str,
     op_timeout: Duration,
 ) -> Result<ClusterInfoResponse, u8> {
+    retry_admin(
+        client,
+        global,
+        cmd,
+        op_timeout,
+        RetryPolicy::Standard,
+        async |c| c.cluster_info().await,
+    )
+    .await
+}
+
+async fn retry_admin<T, F>(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+    policy: RetryPolicy,
+    call: F,
+) -> Result<T, u8>
+where
+    F: AsyncFnMut(&Client) -> Result<T, ClientError>,
+{
+    retry_admin_raw(client, global, cmd, op_timeout, policy, call)
+        .await
+        .map_err(|err| report_client_error(cmd, err))
+}
+
+async fn retry_admin_raw<T, F>(
+    client: &mut Client,
+    global: &GlobalOpts,
+    cmd: &str,
+    op_timeout: Duration,
+    policy: RetryPolicy,
+    mut call: F,
+) -> Result<T, ClientError>
+where
+    F: AsyncFnMut(&Client) -> Result<T, ClientError>,
+{
     let start = Instant::now();
     let mut attempt: u32 = 0;
     loop {
-        match client.cluster_info().await {
-            Ok(info) => return Ok(info),
-            Err(err) => {
-                maybe_retry_admin(global, cmd, start, op_timeout, &mut attempt, client, err)
-                    .await?;
+        match call(client).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if start.elapsed() >= op_timeout => return Err(err),
+            Err(ClientError::Server(env))
+                if env.error.retryable
+                    || (policy == RetryPolicy::PinnedSlot
+                        && env.error.reason == "unknown_outcome") =>
+            {
+                attempt = attempt.saturating_add(1);
+                if global.verbose {
+                    if policy == RetryPolicy::PinnedSlot && env.error.reason == "unknown_outcome" {
+                        eprintln!(
+                            "autobus {cmd}: retrying with same slot after {} ({})",
+                            env.error.code, env.error.description
+                        );
+                    } else {
+                        eprintln!(
+                            "autobus {cmd}: retrying after {} ({})",
+                            env.error.code, env.error.description
+                        );
+                    }
+                }
+                if attempt >= 2 {
+                    let _ = client.reconnect().await;
+                }
+                tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
+                    .await;
             }
-        }
-    }
-}
-
-async fn maybe_retry_admin(
-    global: &GlobalOpts,
-    cmd: &str,
-    start: Instant,
-    op_timeout: Duration,
-    attempt: &mut u32,
-    client: &mut Client,
-    err: ClientError,
-) -> Result<(), u8> {
-    match err {
-        ClientError::Server(env) if env.error.retryable && start.elapsed() < op_timeout => {
-            *attempt = attempt.saturating_add(1);
-            if global.verbose {
-                eprintln!(
-                    "autobus {cmd}: retrying after {} ({})",
-                    env.error.code, env.error.description
-                );
-            }
-            if *attempt >= 2 {
+            Err(ClientError::Disconnected(_) | ClientError::Timeout) => {
+                attempt = attempt.saturating_add(1);
                 let _ = client.reconnect().await;
+                tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
+                    .await;
             }
-            tokio::time::sleep(Duration::from_millis(
-                (50u64 << (*attempt).min(5)).min(1_000),
-            ))
-            .await;
-            Ok(())
+            Err(err) => return Err(err),
         }
-        ClientError::Disconnected(_) | ClientError::Timeout if start.elapsed() < op_timeout => {
-            *attempt = attempt.saturating_add(1);
-            let _ = client.reconnect().await;
-            tokio::time::sleep(Duration::from_millis(
-                (50u64 << (*attempt).min(5)).min(1_000),
-            ))
-            .await;
-            Ok(())
-        }
-        other => Err(report_client_error(cmd, other)),
     }
-}
-
-/// Retry helper for pinned-slot operator commands where repeating the exact
-/// same command (with the same `expect`/`requested` slot) after a lost answer
-/// (`unknown_outcome`, disconnect, or timeout) is safe.
-async fn maybe_retry_ops_admin(
-    global: &GlobalOpts,
-    cmd: &str,
-    start: Instant,
-    op_timeout: Duration,
-    attempt: &mut u32,
-    client: &mut Client,
-    err: ClientError,
-) -> Result<(), u8> {
-    if let ClientError::Server(ref env) = err
-        && env.error.reason == "unknown_outcome"
-        && start.elapsed() < op_timeout
-    {
-        *attempt = attempt.saturating_add(1);
-        if global.verbose {
-            eprintln!(
-                "autobus {cmd}: retrying with same slot after {} ({})",
-                env.error.code, env.error.description
-            );
-        }
-        if *attempt >= 2 {
-            let _ = client.reconnect().await;
-        }
-        tokio::time::sleep(Duration::from_millis(
-            (50u64 << (*attempt).min(5)).min(1_000),
-        ))
-        .await;
-        return Ok(());
-    }
-    maybe_retry_admin(global, cmd, start, op_timeout, attempt, client, err).await
 }
 
 fn format_duration_ms(ms: u64) -> String {
@@ -3941,7 +3805,7 @@ fn write_cluster_info_text(out: &mut impl Write, info: &ClusterInfoResponse) -> 
 fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Result<()> {
     writeln!(
         out,
-        "NODE\tREPLICA\tSTATE\tFULL\tTO_LEAVE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL"
+        "NODE\tREPLICA\tSTATE\tUP\tVOTER\tROLES\tWEIGHT\tZONE\tBOOT\tSUSPECTS\tBANNED\tURL\tFULL\tTO_LEAVE"
     )?;
     for n in &resp.nodes {
         writeln!(
@@ -3950,8 +3814,6 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
             n.node_id,
             n.replica_id,
             n.state,
-            if n.full { "yes" } else { "no" },
-            n.shards_to_give_up,
             if n.up { "yes" } else { "no" },
             if n.voter { "yes" } else { "no" },
             if n.roles.is_empty() {
@@ -3965,7 +3827,9 @@ fn write_node_list_text(out: &mut impl Write, resp: &NodeListResponse) -> io::Re
                 .map_or_else(|| "-".to_owned(), |s| s.to_string()),
             n.suspected_by.len(),
             n.banned.len(),
-            n.url
+            n.url,
+            if n.full { "yes" } else { "no" },
+            n.shards_to_give_up,
         )?;
     }
     if let Some(cursor) = &resp.next_cursor {
@@ -5897,12 +5761,9 @@ mod tests {
         let mut buf = Vec::new();
         write_node_list_text(&mut buf, &nl).expect("node list text");
         let nl_text = String::from_utf8(buf).expect("utf8");
+        assert!(nl_text.contains("URL\tFULL\tTO_LEAVE"), "text={nl_text}");
         assert!(
-            nl_text.contains("NODE\tREPLICA\tSTATE\tFULL\tTO_LEAVE\tUP"),
-            "text={nl_text}"
-        );
-        assert!(
-            nl_text.contains("3\t3\tdraining\tyes\t5\tyes"),
+            nl_text.contains("3\t3\tdraining\tyes\tyes") && nl_text.contains("\tyes\t5\n"),
             "text={nl_text}"
         );
     }
