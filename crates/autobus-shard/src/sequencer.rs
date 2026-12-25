@@ -1095,7 +1095,7 @@ impl Sequencer {
     // the record lacks: how far it committed, and how far each member
     // synced. Nobody else heard all of that. What all members are known to
     // have synced needs no new copies, and a member that is gone for good
-    // cannot say it again. The word of a banned one counts for nothing,
+    // cannot say it again. The word of one that is shut out counts for nothing,
     // and with it in there the registry would take none of the others.
     fn put_on_record(&mut self, now: MonoTime, epoch: &EpochView, out: &mut Vec<Output>) {
         let open_end = matches!(epoch.phase, Phase::Closing | Phase::Fenced | Phase::Decided);
@@ -1121,7 +1121,7 @@ impl Sequencer {
             .iter()
             .zip(&self.progress)
             .enumerate()
-            .filter(|(_, (member, _))| !self.view.is_banned(member.replica))
+            .filter(|(_, (member, _))| !self.view.is_shut_out(member.replica))
             .filter_map(|(at, (member, progress))| {
                 let through = progress.durable?.min(end);
                 let known = epoch.durable.get(at).copied().unwrap_or(Offset::ZERO);

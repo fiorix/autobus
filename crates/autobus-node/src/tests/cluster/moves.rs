@@ -1,11 +1,14 @@
 //! Shards leave a node that drains or whose disk is full, a few at a time,
 //! while everybody goes on to publish and to read.
 
-use autobus_core::id::{ClientKey, ShardId};
+use std::sync::Mutex;
+
+use autobus_core::id::{ClientKey, NodeKey, ShardId};
 use autobus_core::ingress::AdminError;
 use autobus_core::registry::{Concern, NodeState, Rejected, SettingsChange};
 
 use super::*;
+use crate::host::{Dial, Reached, reach_all_but};
 
 // A queue in each shard.
 fn one_queue_per_shard() -> Vec<String> {
@@ -38,6 +41,15 @@ impl Cluster {
             node: NodeId(node),
             expect: self.view().nodes[&NodeId(node)].changed,
             force,
+        }
+    }
+
+    fn block_of(&self, node: u64) -> Command {
+        Command::Block {
+            by: ADMIN,
+            node: NodeId(node),
+            expect: self.view().nodes[&NodeId(node)].changed,
+            force: true,
         }
     }
 
@@ -277,6 +289,131 @@ fn a_scan_for_message_ids_waits_for_holders_that_come_back() {
         let again = cluster.publish(sequencer, "orders", Some(id));
         assert_eq!(again, Ok((1, offset, true)));
     }
+}
+
+#[test]
+fn a_blocked_node_takes_nobody_until_it_is_let_in_again() {
+    let mut cluster = Cluster::strict(5);
+    cluster.publish(1, "orders", Some("a")).expect("taken");
+    let old = cluster.sequencer("orders").expect("an epoch");
+    let publisher = 1 + old % 5;
+    assert!(cluster.core(old).is_ready());
+    let block = cluster.block_of(old);
+    assert!(matches!(
+        cluster.ask(publisher, block, false),
+        Ok(Ok(Applied::Block { .. }))
+    ));
+    // It has heard of it, and does not wait until its contact runs out.
+    assert!(!cluster.core(old).is_ready());
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    // The others go on without it, with all that it acknowledged.
+    assert_ne!(cluster.sequencer("orders"), Some(old));
+    assert_eq!(
+        cluster.publish(publisher, "orders", Some("a")),
+        Ok((1, 1, true))
+    );
+    assert_eq!(cluster.seats(old), 0);
+    let unblock = Command::Unblock {
+        by: ADMIN,
+        node: NodeId(old),
+        expect: cluster.view().nodes[&NodeId(old)].changed,
+    };
+    assert!(matches!(
+        cluster.ask(publisher, unblock, false),
+        Ok(Ok(Applied::Unblock { .. }))
+    ));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    assert!(cluster.core(old).is_ready());
+    assert_eq!(cluster.publish(old, "orders", Some("a")), Ok((1, 1, true)));
+}
+
+#[test]
+fn a_node_is_removed_only_once_the_voters_hold_everything_and_then_stops() {
+    let mut cluster = Cluster::strict(5);
+    // Nothing was published, so it has no copy of anything.
+    let drain = cluster.drain_of(5, false);
+    assert!(matches!(cluster.ask(1, drain, false), Ok(Ok(_))));
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
+    let remove = Command::Remove {
+        by: ADMIN,
+        node: NodeId(5),
+        expect: cluster.view().nodes[&NodeId(5)].changed,
+        force: false,
+    };
+    // It could be a voter from before that is still needed.
+    assert_eq!(
+        cluster.ask(1, remove.clone(), false),
+        Err(AdminError::NotReady)
+    );
+    let log = Rc::clone(&cluster.log);
+    log.borrow_mut()
+        .registry
+        .set_voters_hold_all(NodeId(1), true);
+    cluster.settle();
+    let removed = cluster.ask(1, remove, false);
+    assert!(
+        matches!(removed, Ok(Ok(Applied::Remove { .. }))),
+        "{removed:?}"
+    );
+    assert_eq!(
+        cluster.core(5).status(),
+        Status::Halted(HaltReason::Removed)
+    );
+}
+
+// Reaches all but one node, and notes whom it was asked for.
+struct Dialer {
+    dead: String,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Dial for Dialer {
+    fn reach(&self, url: String, _: NodeKey) -> Reached {
+        let answers = url != self.dead;
+        self.asked.lock().expect("no panic").push(url);
+        Box::pin(async move { answers })
+    }
+}
+
+#[test]
+fn a_removal_by_force_counts_on_nobody_who_does_not_answer() {
+    let mut cluster = Cluster::strict(5);
+    cluster.crash(4);
+    for _ in 0..10 {
+        cluster.pass(1_000);
+    }
+    let view = cluster.view();
+    let url = |node: u64| view.nodes[&NodeId(node)].url.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    let reach = |dead: String| {
+        let asked = Mutex::new(Vec::new());
+        let dialer = Dialer { dead, asked };
+        let reached = runtime.block_on(reach_all_but(&view, NodeId(5), Some(&dialer)));
+        let mut asked = dialer.asked.into_inner().expect("no panic");
+        asked.sort();
+        (reached, asked)
+    };
+    // Neither the one that goes nor one that is known to be down is needed.
+    let needed = vec![url(1), url(2), url(3)];
+    assert_eq!(reach(url(5)), (Ok(()), needed.clone()));
+    assert_eq!(reach(url(4)), (Ok(()), needed.clone()));
+    // One has died, and the voters have not noticed yet.
+    let node = NodeId(3);
+    assert_eq!(
+        reach(url(3)),
+        (Err(AdminError::NotReached { node }), needed)
+    );
+    // Without a way to ask nobody is taken for alive.
+    let blind = runtime.block_on(reach_all_but(&view, NodeId(5), None));
+    assert!(matches!(blind, Err(AdminError::NotReached { .. })));
 }
 
 #[test]

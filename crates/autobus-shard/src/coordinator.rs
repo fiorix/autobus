@@ -369,31 +369,33 @@ impl Coordinator {
             return;
         }
         self.view = view;
-        self.forget_banned();
+        self.forget_shut_out();
         self.forget_overruled();
         self.drive(now, out);
     }
 
-    // Drops what was gathered from a boot that is banned now. The
-    // registry refuses the word of such a boot whoever passes it on, so
-    // a proposal that carried it would be refused for as long as it was
-    // held, and the node's next boot, whose word counts, never asked.
-    fn forget_banned(&mut self) {
+    // Drops what was gathered from a boot that is banned now, or whose node
+    // was blocked or removed. The registry refuses the word of such a boot
+    // whoever passes it on, so a proposal that carried it would be refused
+    // for as long as it was held. The node's next boot, whose word counts,
+    // would never be asked, and nor would the same one once its node is let
+    // in again.
+    fn forget_shut_out(&mut self) {
         let view = &self.view;
         for recovery in self.recoveries.values_mut() {
-            recovery.keep_answers(|answer| !view.is_banned(answer.fence.answered_by));
+            recovery.keep_answers(|answer| !view.is_shut_out(answer.fence.answered_by));
             recovery
                 .receipts
-                .retain(|receipt| !view.is_banned(receipt.holder));
+                .retain(|receipt| !view.is_shut_out(receipt.holder));
             recovery
                 .untold
-                .retain(|(_, receipt)| !view.is_banned(receipt.holder));
-            let from_banned = match &recovery.stop {
-                Some(StopEvidence::Stopped { sequencer, .. }) => view.is_banned(*sequencer),
-                Some(StopEvidence::ProcessExited { attested_by }) => view.is_banned(*attested_by),
+                .retain(|(_, receipt)| !view.is_shut_out(receipt.holder));
+            let is_void = match &recovery.stop {
+                Some(StopEvidence::Stopped { sequencer, .. }) => view.is_shut_out(*sequencer),
+                Some(StopEvidence::ProcessExited { attested_by }) => view.is_shut_out(*attested_by),
                 Some(StopEvidence::Operator { .. }) | None => false,
             };
-            if from_banned {
+            if is_void {
                 recovery.stop = None;
             }
         }
@@ -424,8 +426,8 @@ impl Coordinator {
 
     /// Handles a reply from a member or from a superseded sequencer.
     pub fn on_reply(&mut self, now: MonoTime, reply: Reply, out: &mut Vec<Output>) {
-        // What a banned boot says is not kept, for the reason that what
-        // it said before is dropped.
+        // What a boot that is shut out says is not kept, for the reason
+        // that what it said before is dropped.
         let said_by = match &reply {
             Reply::Fenced(fence) => Some(fence.answered_by),
             Reply::Sealed(answer) => Some(answer.fence.answered_by),
@@ -434,7 +436,7 @@ impl Coordinator {
             Reply::Range(reply) => Some(reply.call.to),
             _ => None,
         };
-        if said_by.is_some_and(|boot| self.view.is_banned(boot)) {
+        if said_by.is_some_and(|boot| self.view.is_shut_out(boot)) {
             return;
         }
         match reply {
@@ -1024,7 +1026,7 @@ impl Coordinator {
                 boot_slot: known.boot?,
             };
             let kept = matches!(known.state, NodeState::Active | NodeState::Draining);
-            (known.up && kept && !self.view.is_banned(boot)).then_some((boot, known))
+            (known.up && kept && !self.view.is_shut_out(boot)).then_some((boot, known))
         };
         // A view that does not know a member at all is a partial one.
         let away = epoch
@@ -1412,7 +1414,7 @@ impl Coordinator {
                 // a partial one, and the member is asked as assigned.
                 None => Some(*member),
             })
-            .filter(|holder| !self.view.is_banned(*holder))
+            .filter(|holder| !self.view.is_shut_out(*holder))
             .collect();
         // The registry wants as many copies as the epoch had members, on
         // as many stores, and does not mind whose they are. For a member
@@ -7609,6 +7611,41 @@ mod tests {
         let mut again = answer(2, false, 50);
         again.fence.answered_by = incarnation(2, 30);
         coordinator.on_reply(at(10_020), Reply::Sealed(again), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Fenced { answers, .. }] if answers.len() == 1),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn what_a_blocked_node_answered_is_dropped_until_it_is_let_in_again() {
+        let view = handoff(3, Phase::Closing, 22, |_| {});
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(10), Reply::Sealed(answer(2, false, 50)), &mut out);
+        assert_eq!(proposals(&out).len(), 1);
+        // One answer of a node that is shut out has the registry refuse the
+        // whole command, with what the others said in it.
+        let blocked = NodeView {
+            state: NodeState::Blocked,
+            ..node_view(false, 6)
+        };
+        let view = with_nodes(handoff(3, Phase::Closing, 23, |_| {}), &[(2, blocked)]);
+        out.clear();
+        coordinator.on_view(at(20), view, &mut out);
+        coordinator.on_reply(at(30), Reply::Sealed(answer(2, false, 50)), &mut out);
+        coordinator.on_timeout(at(10_000), &mut out);
+        assert!(proposals(&out).is_empty(), "{out:?}");
+        // The same boot counts again once the node is let in.
+        let view = handoff(3, Phase::Closing, 24, |_| {});
+        let view = with_nodes(view, &[(2, node_view(true, 6))]);
+        out.clear();
+        coordinator.on_view(at(10_010), view, &mut out);
+        coordinator.on_timeout(at(20_000), &mut out);
+        assert!(seals(&out).contains(&(2, 9)), "{out:?}");
+        coordinator.on_reply(at(20_010), Reply::Sealed(answer(2, false, 50)), &mut out);
         let commands = proposals(&out).pop().expect("a proposal");
         assert!(
             matches!(&commands[..], [Command::Fenced { answers, .. }] if answers.len() == 1),

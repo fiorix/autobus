@@ -567,13 +567,14 @@ impl Cluster {
         self.running(a) && self.running(b) && (a == b || !self.cut.contains(&(a, b)))
     }
 
-    // Whether the boot that `node` runs as was banned. The voters hear
-    // nothing of it, and it proves nothing to itself. A process that has not
-    // booted yet is not the one that was banned.
-    fn banned(&self, node: u64) -> bool {
+    // Whether the boot that `node` runs as was banned, or the node blocked or
+    // removed. The voters hear nothing of it, and it proves nothing to
+    // itself. A process that has not booted yet is not the one that was
+    // banned.
+    fn shut_out(&self, node: u64) -> bool {
         let core = self.members[node as usize - 1].core.as_ref();
         core.and_then(Core::boot)
-            .is_some_and(|boot| self.view().is_banned(boot))
+            .is_some_and(|boot| self.view().is_shut_out(boot))
     }
 
     // Says whom the registry serves now, and has the voters report the
@@ -585,8 +586,8 @@ impl Cluster {
         }
         let voters = 1..=VOTERS as u64;
         let majority = |cluster: &Self, node: u64| {
-            let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.banned(*voter);
-            !cluster.banned(node) && 2 * voters.clone().filter(hears).count() > VOTERS
+            let hears = |voter: &u64| cluster.reaches(node, *voter) && !cluster.shut_out(*voter);
+            !cluster.shut_out(node) && 2 * voters.clone().filter(hears).count() > VOTERS
         };
         let served: BTreeSet<NodeId> = self
             .nodes()

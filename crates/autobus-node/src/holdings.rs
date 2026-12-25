@@ -16,9 +16,7 @@ use std::time::Duration;
 
 use autobus_core::id::{EpochKey, Incarnation, Offset, Roles};
 use autobus_core::range::{OffsetRange, intersect, union, without};
-use autobus_core::registry::{
-    Command, EpochView, NodeState, Phase, RegistryView, RepairReceipt, ShardView,
-};
+use autobus_core::registry::{Command, EpochView, Phase, RegistryView, RepairReceipt, ShardView};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{DecisionRef, RangeCall, RangeDone, RangeError, RangeReply};
 
@@ -336,11 +334,11 @@ impl Holdings {
 
     fn step(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
         self.heard = view.active_generation() == Some(self.boot.generation)
-            && !view.is_banned(self.boot)
-            && view.nodes.get(&self.boot.node).is_some_and(|node| {
-                node.boot == Some(self.boot.boot_slot)
-                    && !matches!(node.state, NodeState::Blocked | NodeState::Removed)
-            });
+            && !view.is_shut_out(self.boot)
+            && view
+                .nodes
+                .get(&self.boot.node)
+                .is_some_and(|node| node.boot == Some(self.boot.boot_slot));
         if !self.heard {
             return;
         }
@@ -415,7 +413,7 @@ mod tests {
         ClusterId, Epoch, GenerationId, NodeId, NodeKey, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::LossRange;
-    use autobus_core::registry::{ClusterView, Decision, Location, NodeView, Settings};
+    use autobus_core::registry::{ClusterView, Decision, Location, NodeState, NodeView, Settings};
 
     use super::*;
 
