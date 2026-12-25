@@ -2382,3 +2382,371 @@ fn copies_are_made_while_no_majority_of_the_voters_is_left() {
         assert_eq!(read, ["1:1", "1:2", "1:3"], "at {node}");
     }
 }
+
+fn just(at: u64) -> OffsetRange {
+    let at = Offset::new(at).expect("an offset");
+    OffsetRange::new(at, at).expect("a range")
+}
+
+// The nodes that are on record with the record at `at` of an epoch.
+fn listed(epoch: &EpochView, at: u64) -> BTreeSet<u64> {
+    let copies = epoch.locations.iter();
+    let copies = copies.filter(|copy| copy.range.covers(&just(at)));
+    copies.map(|copy| copy.node.0).collect()
+}
+
+impl Cluster {
+    // `count` records of the first epoch, on the disks of all its members.
+    // Returns those, the sequencer first.
+    fn with_records(count: u64) -> (Self, [u64; 3]) {
+        let mut cluster = Self::strict(6);
+        let members = cluster.copies("orders");
+        for _ in 0..count {
+            let acked = cluster.publish(members[0], "orders", None);
+            acked.expect("acknowledged");
+            cluster.pass(1_000);
+        }
+        (cluster, members)
+    }
+
+    // The disks of `nodes` lose the record of publish `token`.
+    fn lose(&mut self, nodes: &BTreeSet<u64>, token: u64) {
+        for node in nodes {
+            self.crash(*node);
+            self.damage(*node, token);
+        }
+        for node in nodes {
+            self.start(*node);
+        }
+        self.seconds(30);
+    }
+
+    // What `node` itself told of its own copies, by epoch, with one entry
+    // for each command.
+    fn told_by(&self, node: u64) -> BTreeMap<EpochKey, Vec<Vec<OffsetRange>>> {
+        let log = self.log.borrow();
+        let landed = log.registry.steps().iter().flat_map(|step| &step.landed);
+        let mut told: BTreeMap<EpochKey, Vec<Vec<OffsetRange>>> = BTreeMap::new();
+        for command in landed
+            .filter(|landed| landed.node == NodeId(node))
+            .flat_map(|landed| &landed.commands)
+        {
+            let Command::Repaired { key, receipts } = command else {
+                continue;
+            };
+            let own = receipts.iter().filter(|r| r.holder.node.0 == node);
+            let entries = told.entry(*key).or_default();
+            entries.extend(own.map(|receipt| receipt.ranges.clone()));
+        }
+        told.retain(|_, commands| !commands.is_empty());
+        told
+    }
+}
+
+// A member is away while its epoch of two records is recovered, and comes
+// back with both on its disk. Then everybody who was listed until then
+// loses the second one.
+fn the_only_one_left_was_away(
+    case: &str,
+    place: usize,
+    leaves: impl FnOnce(&mut Cluster, [u64; 3], u64),
+    returns: impl FnOnce(&mut Cluster, u64),
+) {
+    let (mut cluster, members) = Cluster::with_records(2);
+    let away = members[place];
+    leaves(&mut cluster, members, away);
+    let epoch = cluster.recovered_epoch();
+    let others = listed(&epoch, 2);
+    assert!(!others.contains(&away), "{case}: {others:?}");
+
+    returns(&mut cluster, away);
+    cluster.seconds(20);
+    let epoch = &cluster.epochs("orders")[0];
+    for at in [1, 2] {
+        assert!(listed(epoch, at).contains(&away), "{case}: {epoch:?}");
+    }
+    cluster.lose(&others, 2);
+
+    // An operator who does not know of it is told whom to ask, and nobody
+    // has to give up the record.
+    let epoch = cluster.shown(away);
+    let done = cluster.admin(away, stopped(&epoch));
+    assert!(done.is_ok(), "{case}: {done:?}");
+    let others: Vec<u64> = others.into_iter().collect();
+    let gone = cluster.boots(&others);
+    let lost = cluster.admin(away, declare_lost(&epoch, just(2), gone));
+    let missing = vec![NodeId(away)];
+    assert_eq!(
+        lost,
+        Err(Rejected::IncompleteEvidence { missing }),
+        "{case}"
+    );
+    for node in cluster.nodes() {
+        // Where all members had crashed, readers are told that nobody
+        // knows what came after the two.
+        let read = cluster.read(node, "orders");
+        assert_eq!(read[..2], ["1:1", "1:2"], "{case}: at {node}");
+    }
+}
+
+#[test]
+fn a_member_that_was_only_cut_off_is_the_one_that_still_has_a_record() {
+    the_only_one_left_was_away(
+        "cut off",
+        2,
+        |cluster, _, away| cluster.isolate(away),
+        |cluster, away| cluster.reconnect(away),
+    );
+}
+
+#[test]
+fn a_member_that_was_down_is_the_one_that_still_has_a_record() {
+    the_only_one_left_was_away(
+        "down",
+        2,
+        |cluster, _, away| cluster.crash(away),
+        |cluster, away| cluster.start(away),
+    );
+}
+
+#[test]
+fn the_sequencer_that_died_is_the_one_that_still_has_a_record() {
+    the_only_one_left_was_away(
+        "the sequencer, down",
+        0,
+        |cluster, _, away| cluster.crash(away),
+        |cluster, away| cluster.start(away),
+    );
+    the_only_one_left_was_away(
+        "the sequencer, cut off",
+        0,
+        |cluster, _, away| cluster.isolate(away),
+        |cluster, away| cluster.reconnect(away),
+    );
+}
+
+#[test]
+fn a_member_that_left_before_it_was_verified_is_the_one_that_still_has_a_record() {
+    the_only_one_left_was_away(
+        "left after its report",
+        2,
+        |cluster, members, away| {
+            // All report what they hold, and nobody gets to verify it.
+            cluster.lost.extend(["Verify", "Repair"]);
+            for node in members {
+                cluster.crash(node);
+            }
+            for node in members {
+                cluster.start(node);
+            }
+            cluster.seconds(5);
+            assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+            cluster.crash(away);
+            cluster.lost.clear();
+        },
+        |cluster, away| cluster.start(away),
+    );
+}
+
+#[test]
+fn a_member_that_comes_back_with_a_damaged_record_tells_of_the_others() {
+    let (mut cluster, [.., away]) = Cluster::with_records(3);
+    cluster.crash(away);
+    cluster.recovered_epoch();
+    cluster.damage(away, 2);
+    cluster.start(away);
+    cluster.seconds(20);
+    let epoch = &cluster.epochs("orders")[0];
+    let has = [1, 2, 3].map(|at| listed(epoch, at).contains(&away));
+    assert_eq!(has, [true, false, true]);
+    // What it does not have is not asked for or told of again and again.
+    let told = cluster.told_by(away);
+    cluster.seconds(600);
+    assert_eq!(cluster.told_by(away), told);
+}
+
+#[test]
+fn a_member_that_comes_back_after_a_loss_was_declared_fills_no_gap() {
+    let (mut cluster, [.., away]) = Cluster::with_records(3);
+    cluster.crash(away);
+    let epoch = cluster.recovered_epoch();
+    cluster.lose(&listed(&epoch, 2), 2);
+    let asked = cluster.nodes().find(|node| *node != away).expect("a node");
+    let epoch = cluster.shown(asked);
+    let done = cluster.admin(asked, stopped(&epoch));
+    assert!(done.is_ok(), "{done:?}");
+    let named: Vec<u64> = epoch.may_hold(just(2)).iter().map(|node| node.0).collect();
+    let gone = cluster.boots(&named);
+    let lost = cluster.admin(asked, declare_lost(&epoch, just(2), gone));
+    assert!(matches!(lost, Ok(Applied::ForceEnd { .. })), "{lost:?}");
+    cluster.seconds(10);
+
+    cluster.start(away);
+    cluster.seconds(20);
+    // It has the record that was given up, and tells of the two others.
+    assert!(cluster.on_disk(away, 2).is_some());
+    let told = cluster.told_by(away).into_values().flatten().flatten();
+    let told: BTreeSet<_> = told.collect();
+    assert_eq!(told, BTreeSet::from([just(1), just(3)]));
+    let epoch = &cluster.epochs("orders")[0];
+    let has = [1, 2, 3].map(|at| listed(epoch, at).contains(&away));
+    assert_eq!(has, [true, false, true]);
+    assert_eq!(listed(epoch, 2), BTreeSet::new());
+    for node in cluster.nodes() {
+        let read = cluster.read(node, "orders");
+        assert_eq!(read, ["1:1", "gap>1:2", "1:3"], "at {node}");
+    }
+}
+
+#[test]
+fn a_member_that_comes_back_with_more_than_the_end_tells_of_what_was_kept() {
+    let (mut cluster, [old, ..]) = Cluster::with_records(2);
+    // A third record gets to the disk of its sequencer and no further.
+    cluster.lost.insert("Store");
+    cluster.submit(old, "orders", None);
+    cluster.pass(1_000);
+    cluster.crash(old);
+    cluster.lost.clear();
+    assert!(cluster.on_disk(old, 3).is_some());
+    let epoch = cluster.recovered_epoch();
+    let end = epoch.decision.as_ref().map(|decision| decision.end.get());
+    assert_eq!(end, Some(2));
+    assert!(!listed(&epoch, 2).contains(&old));
+
+    cluster.start(old);
+    cluster.seconds(20);
+    let epoch = &cluster.epochs("orders")[0];
+    let own = epoch.locations.iter().filter(|copy| copy.node.0 == old);
+    let own: Vec<_> = own
+        .map(|copy| (copy.range.first().get(), copy.range.last().get()))
+        .collect();
+    assert_eq!(own, [(1, 2)]);
+    for node in cluster.nodes() {
+        assert_eq!(cluster.read(node, "orders"), ["1:1", "1:2"], "at {node}");
+    }
+}
+
+#[test]
+fn a_member_that_is_back_before_the_recovery_and_not_heard_is_listed_after_it() {
+    let (mut cluster, [old, slow, away], spare) = copied_for_one_that_is_away();
+    // It is back while the epoch waits for another member, and nothing
+    // that anybody asks gets through to it.
+    for other in cluster.nodes().filter(|other| *other != away) {
+        for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+            cluster.full.insert((other, away, class));
+        }
+    }
+    cluster.start(away);
+    cluster.seconds(5);
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+    // As long as copies can count for the recovery they are for its
+    // coordinator to tell of.
+    assert!(cluster.told_by(away).is_empty());
+    cluster.core(slow).store_mut().hold = false;
+    cluster.recovered_epoch();
+    cluster.seconds(10);
+    // The three others were enough. It was on record with the first record,
+    // which is known to have been on all disks, and tells of the second.
+    let told: Vec<_> = cluster.told_by(away).into_values().collect();
+    assert_eq!(told, [[vec![just(2)]]]);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(listed(epoch, 2), BTreeSet::from([old, slow, spare, away]));
+}
+
+#[test]
+fn a_copy_that_is_finished_after_the_recovery_is_listed() {
+    // The sequencer is gone, so another node makes a third copy.
+    let one_is_gone = |slow: Option<u64>| {
+        let (mut cluster, members) = Cluster::with_records(2);
+        cluster.crash(members[0]);
+        if let Some(slow) = slow {
+            cluster.core(slow).store_mut().hold = true;
+        }
+        cluster.seconds(10);
+        (cluster, members)
+    };
+    let (cluster, members) = one_is_gone(None);
+    let epoch = &cluster.epochs("orders")[0];
+    assert_eq!(epoch.phase, Phase::Recovered);
+    let made = listed(epoch, 2);
+    let made: Vec<u64> = made.into_iter().filter(|n| !members.contains(n)).collect();
+    let [spare] = made[..] else {
+        panic!("one more copy, not {made:?}");
+    };
+    // The same again, but the disk of that node takes its time, and the
+    // sequencer is back before the copy is made.
+    let (mut cluster, [old, ..]) = one_is_gone(Some(spare));
+    assert_eq!(cluster.epochs("orders")[0].phase, Phase::Decided);
+    cluster.start(old);
+    let epoch = cluster.recovered_epoch();
+    assert_eq!(listed(&epoch, 2), BTreeSet::from(members));
+    assert!(cluster.on_disk(spare, 2).is_none());
+    cluster.core(spare).store_mut().hold = false;
+    cluster.seconds(20);
+    assert!(cluster.on_disk(spare, 2).is_some());
+    let epoch = &cluster.epochs("orders")[0];
+    assert!(listed(epoch, 2).contains(&spare));
+}
+
+#[test]
+fn many_epochs_are_told_of_once_each_and_not_again_after_a_restart() {
+    // Every epoch has three of the four nodes, so whenever one goes down
+    // all shards go on without it, and take in the one that is back.
+    let mut cluster = Cluster::strict(4);
+    let mut queues: BTreeMap<u32, String> = BTreeMap::new();
+    for n in 0..100 {
+        let name = format!("queue-{n}");
+        let shard = shard_of(&queue(&name), SHARDS);
+        queues.entry(shard.0).or_insert(name);
+    }
+    assert_eq!(queues.len(), SHARDS as usize);
+    for round in 0..16 {
+        for name in queues.values() {
+            let sequencer = cluster.sequencer(name).expect("an epoch");
+            let acked = cluster.publish(sequencer, name, None);
+            acked.expect("acknowledged");
+        }
+        cluster.seconds(2);
+        let away = round % 4 + 1;
+        cluster.crash(away);
+        cluster.seconds(12);
+        cluster.start(away);
+        cluster.seconds(12);
+    }
+    let told: Vec<_> = cluster.nodes().map(|node| cluster.told_by(node)).collect();
+    for (told, node) in told.iter().zip(1..) {
+        assert!(told.len() > 10, "{node} told of {} epochs", told.len());
+        let once = told.values().all(|commands| commands.len() == 1);
+        assert!(once, "{node}: {told:?}");
+    }
+    // Everybody runs, and nobody has lost anything: each member of each
+    // epoch is on record with all of it.
+    for epoch in cluster.view().shards.iter().flat_map(|s| &s.epochs) {
+        let Some(decision) = &epoch.decision else {
+            continue;
+        };
+        assert_eq!(epoch.phase, Phase::Recovered);
+        let members: BTreeSet<u64> = epoch.replicas.iter().map(|m| m.node.0).collect();
+        for at in 1..=decision.end.get() {
+            let listed = listed(epoch, at);
+            assert!(listed.is_superset(&members), "{at} of {epoch:?}");
+        }
+    }
+
+    // All of them start twice more. What is on record is not told again.
+    for _ in 0..2 {
+        for node in cluster.nodes() {
+            cluster.crash(node);
+            cluster.start(node);
+            cluster.seconds(12);
+        }
+    }
+    for (before, node) in told.iter().zip(1..) {
+        let now = cluster.told_by(node);
+        for (key, commands) in before {
+            assert_eq!(now[key], *commands, "{node}: {key:?}");
+        }
+        let once = now.values().all(|commands| commands.len() == 1);
+        assert!(once, "{node}: {now:?}");
+    }
+}
