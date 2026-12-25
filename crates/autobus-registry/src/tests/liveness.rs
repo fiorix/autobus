@@ -25,6 +25,8 @@ struct Post {
     dead: BTreeMap<u64, Paths>,
     /// Which nodes let new connections come to nothing without a word.
     mute: BTreeSet<u64>,
+    /// Where new connections reach another process of the node.
+    strange: BTreeSet<u64>,
     /// Whether anybody at all reaches node 1.
     connected: bool,
     /// How many new connections it asked for.
@@ -45,6 +47,7 @@ impl Post {
             round: 0,
             dead: BTreeMap::new(),
             mute: BTreeSet::new(),
+            strange: BTreeSet::new(),
             connected: true,
             dials: 0,
         }
@@ -95,7 +98,9 @@ impl Post {
         for (id, question) in asked {
             let dead = self.dead.get(&id.0).copied().unwrap_or(Paths::NONE);
             let works = !dead.contains(Paths::FRESH_DIAL);
-            let boot = Some(self.rig.incarnation(id.0).boot_slot);
+            let boot = self.rig.incarnation(id.0).boot_slot;
+            let is_strange = self.strange.contains(&id.0);
+            let boot = Some(Slot(boot.0 + u64::from(is_strange)));
             let answer = works.then_some(PeerId { node: id, boot });
             self.liveness.dialed(question, answer);
         }
@@ -666,6 +671,23 @@ fn a_voter_that_starts_again_takes_nothing_back_unseen() {
     assert_eq!(post.applied_second(), [command]);
     post.dead.clear();
     assert_eq!(post.applied_second(), [post.unsuspect(4, 2)]);
+}
+
+/// The links work again before it is reached, so nothing fails any more. The
+/// report still stands, and that is reason enough.
+#[test]
+fn a_node_is_dialed_every_second_until_its_report_is_taken_back() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(1);
+    post.strange.insert(4);
+    post.dead.insert(4, BOTH);
+    post.quiet_seconds(4);
+    assert_eq!(post.applied_second(), [post.suspect(4, 1, BOTH)]);
+    post.dead.clear();
+    post.quiet_seconds(20);
+    post.strange.clear();
+    let told: Vec<_> = (0..3).flat_map(|_| post.applied_second()).collect();
+    assert_eq!(told, [post.unsuspect(4, 2)]);
 }
 
 /// What it reported before still stands, though nothing fails any more.
