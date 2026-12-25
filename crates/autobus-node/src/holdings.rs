@@ -22,20 +22,24 @@ use autobus_core::registry::{
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{DecisionRef, RangeCall, RangeDone, RangeError, RangeReply};
 
-/// How long the store may work on one stretch. Each time that runs out the
-/// next may take twice as long, up to the longest.
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
-const VERIFY_TIMEOUT_MAX: Duration = Duration::from_secs(640);
+/// How many records the store is asked about first. How long that takes is
+/// not known here: it reads whole blocks, with what other shards have in
+/// them. So the next piece is twice as long after one that was quick, and
+/// half as long after one that was slow.
+const FIRST_PIECE: u64 = 1024;
+const QUICK: Duration = Duration::from_secs(1);
+const SLOW: Duration = Duration::from_secs(2);
 
-/// How much longer an answer is waited for.
-const GRACE: Duration = Duration::from_secs(1);
+/// How long an answer is waited for, and then once more before the store is
+/// asked again: it may still be reading.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// When to ask again after there was no answer that settles anything.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// How long what was told may take to come on record before it is told
-/// again.
-const TELL_AGAIN: Duration = Duration::from_secs(5);
+/// again, with what was found since.
+const TELL_AGAIN: Duration = Duration::from_secs(30);
 
 /// The most epochs that wait to be told of. They go out in one proposal.
 const MAX_FOUND: usize = 256;
@@ -72,11 +76,12 @@ pub(crate) struct Holdings {
     found: BTreeMap<EpochKey, RepairReceipt>,
     told: BTreeSet<EpochKey>,
     tell_at: Option<MonoTime>,
-    // The stretch the store is at, and until when it is waited for.
+    // What the store is at, and since when.
     asked: Option<(RangeCall, MonoTime)>,
     ask_at: Option<MonoTime>,
     calls: u64,
-    timeout: Duration,
+    // How many records it is asked about at once.
+    piece: u64,
     // Whether the registry takes this node's word now, and whether this
     // node may hold copies of epochs it was no member of.
     heard: bool,
@@ -99,7 +104,7 @@ impl Holdings {
             asked: None,
             ask_at: None,
             calls: 0,
-            timeout: VERIFY_TIMEOUT,
+            piece: FIRST_PIECE,
             heard: false,
             stores: false,
         }
@@ -112,7 +117,7 @@ impl Holdings {
 
     /// When to call [`on_timeout`](Self::on_timeout) at the latest.
     pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
-        let answer = self.asked.as_ref().map(|(_, until)| *until);
+        let answer = self.asked.map(|(_, since)| since + VERIFY_TIMEOUT);
         let ask = self
             .ask_at
             .filter(|_| self.heard && self.asked.is_none() && !self.todo.is_empty());
@@ -164,26 +169,30 @@ impl Holdings {
         out: &mut Vec<Output>,
     ) {
         let RangeReply { call, result } = reply;
-        if self.asked.is_none_or(|(asked, _)| asked != call) {
-            return;
+        let since = self.asked.filter(|(asked, _)| *asked == call);
+        let took = since.map(|(_, since)| now.saturating_since(since));
+        if let Some(took) = took {
+            self.asked = None;
+            // As long as the store was at it, others have it to themselves.
+            self.ask_at = Some(now + took);
         }
-        self.asked = None;
         match result {
+            // It proves itself, also when it was not waited for any more.
             Ok(RangeDone::Verified(receipt)) if self.proves(&call, &receipt) => {
-                self.timeout = VERIFY_TIMEOUT;
+                if took.is_some_and(|took| took < QUICK) {
+                    self.piece = self.piece.saturating_mul(2);
+                } else if took.is_some_and(|took| took > SLOW) {
+                    self.piece = (self.piece / 2).max(1);
+                }
                 let found = self.found.entry(call.key).or_insert(RepairReceipt {
                     ranges: Vec::new(),
                     ..receipt
                 });
                 found.ranges.push(call.range);
                 found.ranges = union(std::mem::take(&mut found.ranges));
-                // It may be on record by now, or in a declared loss.
-                if let Some(epoch) = view.epoch(call.key) {
-                    self.look(epoch);
-                }
             }
+            _ if took.is_none() => return,
             Err(RangeError::Unavailable(gap) | RangeError::Corrupt(gap)) => {
-                self.timeout = VERIFY_TIMEOUT;
                 let absent = self.absent.entry(call.key).or_default();
                 // A gap elsewhere says nothing of the stretch, and asking
                 // the same again would bring the same.
@@ -193,12 +202,20 @@ impl Holdings {
             Err(RangeError::OutOfTime) => self.out_of_time(now),
             _ => self.ask_at = Some(now + ASK_AGAIN),
         }
+        // What was found may be on record by now, lie in a declared loss or
+        // be gone again.
+        if let Some(epoch) = view.epoch(call.key) {
+            self.look(epoch);
+        }
         self.step(now, view, out);
     }
 
     /// Does what is due.
     pub(crate) fn on_timeout(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
-        if self.asked.is_some_and(|(_, until)| now >= until) {
+        if self
+            .asked
+            .is_some_and(|(_, since)| now >= since + VERIFY_TIMEOUT)
+        {
             self.asked = None;
             self.out_of_time(now);
         }
@@ -222,8 +239,8 @@ impl Holdings {
     }
 
     fn out_of_time(&mut self, now: MonoTime) {
-        self.timeout = (self.timeout * 2).min(VERIFY_TIMEOUT_MAX);
-        self.ask_at = Some(now + ASK_AGAIN);
+        self.piece = (self.piece / 2).max(1);
+        self.ask_at = Some(now + VERIFY_TIMEOUT);
     }
 
     fn proves(&self, call: &RangeCall, receipt: &RepairReceipt) -> bool {
@@ -243,7 +260,8 @@ impl Holdings {
                 let parts = missing.iter().filter_map(|part| intersect(*range, *part));
                 parts.collect::<Vec<_>>()
             });
-            found.ranges = union(still.collect());
+            let absent = self.absent.get(&epoch.key);
+            found.ranges = without(&union(still.collect()), absent.map_or(&[], Vec::as_slice));
             if found.ranges.is_empty() {
                 self.found.remove(&epoch.key);
             }
@@ -298,8 +316,8 @@ impl Holdings {
         self.tell(now, out);
     }
 
-    // One stretch at a time, so that a node that comes back to a long
-    // history leaves its store to its clients.
+    // One piece at a time, and a pause after each, so that a node that comes
+    // back to a long history leaves its store to its clients.
     fn ask(&mut self, now: MonoTime, view: &RegistryView, out: &mut Vec<Output>) {
         if self.ask_at.is_some_and(|at| now >= at) {
             self.ask_at = None;
@@ -310,7 +328,10 @@ impl Holdings {
         while let Some(key) = self.todo.first().copied() {
             let next = view.epoch(key).and_then(|epoch| {
                 let range = *self.unasked(epoch, &self.missing(epoch)).first()?;
-                Some((epoch.decision.as_ref()?, range))
+                let last = range.first().get().saturating_add(self.piece - 1);
+                let last = Offset::new(last).map_or(range.last(), |last| last.min(range.last()));
+                let piece = OffsetRange::new(range.first(), last)?;
+                Some((epoch.decision.as_ref()?, piece))
             });
             let Some((decision, range)) = next else {
                 self.todo.remove(&key);
@@ -326,10 +347,10 @@ impl Holdings {
                     version: decision.version,
                 }),
                 range,
-                timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+                timeout_ms: VERIFY_TIMEOUT.as_secs() * 1_000,
             };
             self.calls += 1;
-            self.asked = Some((call, now + self.timeout + GRACE));
+            self.asked = Some((call, now));
             out.push(Output::Verify(call));
             return;
         }
@@ -434,6 +455,13 @@ mod tests {
             locations: vec![copy(1), copy(2)],
             evidence: Arc::default(),
         }
+    }
+
+    // The same with `end` records.
+    fn long(number: u32, end: u64) -> EpochView {
+        let mut epoch = recovered(number);
+        epoch.decision.as_mut().expect("a decision").end = offset(end);
+        epoch
     }
 
     fn view(epochs: Vec<EpochView>) -> RegistryView {
@@ -597,7 +625,7 @@ mod tests {
         rig.verified(call);
         assert_eq!(rig.told(), [(1, vec![range(1, 10)])]);
         // It is told again for as long as it does not show, at a pace.
-        rig.wait(4_999);
+        rig.wait(29_999);
         assert_eq!(rig.told(), []);
         rig.wait(1);
         assert_eq!(rig.told(), [(1, vec![range(1, 10)])]);
@@ -633,7 +661,7 @@ mod tests {
         // What comes while a proposal is out goes with the next.
         rig.verified(upper);
         assert_eq!(rig.told(), []);
-        rig.wait(5_000);
+        rig.wait(30_000);
         assert_eq!(rig.told(), [(1, vec![range(1, 3), range(6, 7)])]);
     }
 
@@ -717,43 +745,85 @@ mod tests {
     }
 
     #[test]
-    fn a_store_that_does_not_answer_is_asked_again_and_given_longer() {
-        let mut rig = Rig::new(&[], view(vec![recovered(1)]));
+    fn a_store_that_does_not_answer_is_asked_again_for_less() {
+        let mut rig = Rig::new(&[], view(vec![long(1, 5_000)]));
         let first = rig.call().expect("a call");
-        assert_eq!(first.timeout_ms, 10_000);
+        assert_eq!((first.range, first.timeout_ms), (range(1, 1_024), 60_000));
         // It had no room: nothing was looked at yet.
         rig.reply(first, Err(RangeError::Busy));
         rig.wait(4_999);
         assert_eq!(rig.call(), None);
         rig.wait(1);
         let second = rig.call().expect("a call");
-        assert_eq!(second.timeout_ms, 10_000);
-        // It says nothing at all.
-        rig.wait(11_000);
-        rig.wait(5_000);
+        assert_eq!(second.range, first.range);
+        // It says nothing at all. It may be at it still, and has as long
+        // again before it is asked for the half.
+        rig.wait(60_000);
+        rig.wait(59_999);
+        assert_eq!(rig.call(), None);
+        rig.wait(1);
         let third = rig.call().expect("a call");
-        assert_eq!(third.timeout_ms, 20_000);
-        // An answer to a call that was given up on is dropped.
-        rig.verified(second);
-        assert_eq!(rig.out, []);
+        assert_eq!(third.range, range(1, 512));
         rig.reply(third, Err(RangeError::OutOfTime));
-        rig.wait(5_000);
-        let mut call = rig.call().expect("a call");
-        assert_eq!(call.timeout_ms, 40_000);
-        for _ in 0..10 {
-            rig.reply(call, Err(RangeError::OutOfTime));
-            rig.wait(5_000);
-            call = rig.call().expect("a call");
+        rig.wait(60_000);
+        let fourth = rig.call().expect("a call");
+        assert_eq!(fourth.range, range(1, 256));
+        // What it says of the first now is as good as in time. Anything
+        // else that comes late settles nothing.
+        rig.reply(third, Err(RangeError::Unavailable(range(1, 512))));
+        rig.verified(second);
+        assert_eq!(rig.told(), [(1, vec![range(1, 1_024)])]);
+        // The gap was seen after that.
+        rig.reply(fourth, Err(RangeError::Unavailable(range(200, 200))));
+        assert_eq!(rig.call().map(|call| call.range), Some(range(1_025, 1_280)));
+        rig.verified(second);
+        rig.wait(30_000);
+        let held = vec![range(1, 199), range(201, 1_024)];
+        assert_eq!(rig.told(), [(1, held)]);
+    }
+
+    #[test]
+    fn a_long_epoch_is_checked_in_pieces_that_leave_the_store_to_others() {
+        // The store reads 50 records in a millisecond, or 2 of an epoch
+        // whose blocks are full of other shards.
+        for rate in [50, 2] {
+            let end = 1_000_000;
+            let mut rig = Rig::new(&[], view(vec![long(1, end)]));
+            let (mut busy, mut longest, mut calls) = (0, 0, 0);
+            let mut told = Vec::new();
+            while told != [(1, vec![range(1, end)])] {
+                let next = rig.holdings.next_deadline().expect("something is due");
+                let out = std::mem::take(&mut rig.out);
+                let mut call = None;
+                for output in out {
+                    match output {
+                        Output::Verify(made) => call = Some(made),
+                        Output::Tell(_) => {
+                            rig.out = vec![output];
+                            told = rig.told();
+                        }
+                    }
+                }
+                match call {
+                    Some(call) => {
+                        let range = call.range;
+                        let takes = (range.last().get() - range.first().get() + 1) / rate + 1;
+                        busy += takes;
+                        longest = longest.max(takes);
+                        calls += 1;
+                        rig.now += takes;
+                        rig.verified(call);
+                    }
+                    None => {
+                        let due = (0..).find(|ms| at(rig.now + ms) >= next);
+                        rig.wait(due.expect("a time"));
+                    }
+                }
+            }
+            assert!(longest <= 4_000, "{longest} ms for one piece");
+            assert!(rig.now >= 2 * busy - longest, "{busy} of {} ms", rig.now);
+            assert!(calls <= 10 + busy / 500, "{calls} calls in {busy} ms");
         }
-        assert_eq!(call.timeout_ms, 640_000);
-        // One that is done is no measure for the next.
-        rig.verified(call);
-        assert_eq!(rig.told().len(), 1);
-        rig.show(view(vec![
-            listed(recovered(1), &[range(1, 10)]),
-            recovered(2),
-        ]));
-        assert_eq!(rig.call().map(|call| call.timeout_ms), Some(10_000));
     }
 
     #[test]
@@ -826,7 +896,7 @@ mod tests {
                 }
             }
             if waiting.is_empty() {
-                rig.wait(5_000);
+                rig.wait(30_000);
                 continue;
             }
             for commands in waiting {

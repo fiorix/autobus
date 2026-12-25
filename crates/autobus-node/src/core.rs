@@ -2379,8 +2379,12 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 self.wake_reads();
             }
             Work::ToCoordinator(Reply::Range(reply)) if Holdings::asked(&reply) => {
+                // One that stops asks its store nothing more: the store
+                // does not close while it reads.
                 let mut out = Vec::new();
-                if let Some(process) = &mut self.process {
+                if self.status == Status::Running
+                    && let Some(process) = &mut self.process
+                {
                     let holdings = &mut process.holdings;
                     holdings.on_reply(now, &self.view, *reply, &mut out);
                 }
