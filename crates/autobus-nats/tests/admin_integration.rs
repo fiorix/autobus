@@ -1325,6 +1325,7 @@ async fn shard_info_and_list_evidence_redacts_operator_details_for_read_and_show
                     committed: off(200),
                     retained_bytes: 16_384,
                 }),
+                ..MemberEvidence::default()
             },
             MemberEvidence {
                 fence: Some(FenceReceipt {
@@ -1334,6 +1335,7 @@ async fn shard_info_and_list_evidence_redacts_operator_details_for_read_and_show
                     applied: Slot(31),
                 }),
                 tail: None,
+                ..MemberEvidence::default()
             },
             MemberEvidence::default(),
         ],
@@ -2153,6 +2155,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                                 committed: off(100),
                                 retained_bytes: 8_192,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: Some(FenceReceipt {
@@ -2170,6 +2173,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                                 committed: off(80),
                                 retained_bytes: 4_096,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence::default(),
                     ],
@@ -2253,6 +2257,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             committed: off(60),
                             retained_bytes: 4_096,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -2270,6 +2275,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             committed: off(10),
                             retained_bytes: 512,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence::default(),
                 ],
@@ -2880,6 +2886,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             committed: off(4),
                             retained_bytes: 400,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: None,
@@ -2892,6 +2899,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             committed: off(4),
                             retained_bytes: 400,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: None,
@@ -2904,6 +2912,7 @@ async fn shard_force_end_api_covers_both_forms_review_author_binding_idempotency
                             committed: off(4),
                             retained_bytes: 400,
                         }),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()
@@ -3119,6 +3128,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             committed: off(70),
                             retained_bytes: 7_000,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -3136,6 +3146,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             committed: off(50),
                             retained_bytes: 5_000,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence::default(),
                 ],
@@ -3206,6 +3217,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             committed: off(40),
                             retained_bytes: 4_000,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -3223,6 +3235,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             committed: off(40),
                             retained_bytes: 4_000,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -3240,6 +3253,7 @@ async fn shard_force_end_plan_api_enforces_admin_dry_run_live_guard_and_exclusio
                             committed: off(60),
                             retained_bytes: 6_000,
                         }),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()
