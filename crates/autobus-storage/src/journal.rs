@@ -436,14 +436,14 @@ impl Journal {
         // sync. Persist the verified prefix on a fresh inode before use.
         let kept = &data[..bytes];
         if let Err(e) = finish(replace(d, LOG, kept)) {
-            if e.kind() != ErrorKind::StorageFull || safe.is_empty() {
+            if e.kind() != ErrorKind::StorageFull {
                 return Err(e);
             }
-            // What is on its way out can make the room that this takes.
-            for part in safe {
-                finish(partition::remove(d, part))?;
+            finish(make_room(d, safe));
+            if let Err(e) = finish(replace(d, LOG, kept)) {
+                finish(make_room(d, BTreeSet::new()));
+                return Err(e);
             }
-            finish(replace(d, LOG, kept))?;
         }
         state.mark_interrupted();
         Ok(Self {
@@ -485,8 +485,29 @@ impl Journal {
     }
 }
 
+// What was begun of a new file, and what is on its way out, can take the
+// room that the journal needs. One that does not go is no reason to give up:
+// the others may be enough.
+async fn make_room(d: &Device, parts: BTreeSet<u64>) {
+    for path in [LOG, SNAP] {
+        step().await;
+        if let Err(e) = d.remove(&tmp(path)) {
+            eprintln!("remove {}: {e}", tmp(path));
+        }
+    }
+    for part in parts {
+        if let Err(e) = partition::remove(d, part).await {
+            eprintln!("remove {}: {e}", partition::data_path(part));
+        }
+    }
+}
+
+fn tmp(path: &str) -> String {
+    format!("{path}.tmp")
+}
+
 async fn replace(d: &Device, path: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = format!("{path}.tmp");
+    let tmp = tmp(path);
     step().await;
     d.write_meta(&tmp, bytes, false)?;
     step().await;
