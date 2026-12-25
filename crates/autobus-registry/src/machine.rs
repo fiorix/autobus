@@ -11,6 +11,7 @@ use autobus_core::peer::PeerId;
 use autobus_core::registry::{
     Bootstrap, Changed, Command, HaltReason, Outcome, Proposal, ProposalId, RegistryView,
 };
+use autobus_core::wire;
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, apply, settle};
@@ -398,6 +399,16 @@ impl Registry {
     /// The SHA-256 of the current snapshot.
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.snapshot()).into()
+    }
+
+    /// `digest` as nodes tell it to each other.
+    pub(crate) fn to_tell(&self, digest: StateDigest) -> Option<wire::Digest> {
+        Some(wire::Digest {
+            generation: self.view.as_ref()?.view.active_generation()?,
+            through: digest.slot,
+            schema: SCHEMA_VERSION,
+            sha256: digest.sha256,
+        })
     }
 
     /// The digests taken every 1,024 slots, oldest first, up to four.
