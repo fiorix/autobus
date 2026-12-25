@@ -4,15 +4,19 @@
 //! and only ever submits evidence that is true. The registry must never
 //! call such evidence a contradiction, and what it publishes must match
 //! what the stores hold. What a view says that apply would do is tried out
-//! on a copy.
+//! on a copy. What is trimmed was readable for long enough, and a store that
+//! hears of a floor deletes what lies below it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{EpochKey, Incarnation, Slot};
 use autobus_core::range::{LossRange, retained};
-use autobus_core::registry::{Command, ExpectedState, Phase, Rejected, StopEvidence, TailReport};
+use autobus_core::registry::{
+    Command, ExpectedState, Phase, Rejected, StopEvidence, TailReport, Trimmed,
+};
 
 use super::canonical::Random;
+use super::retention::{AGE_MS, short_lived};
 use super::*;
 
 const NODES: usize = 5;
@@ -96,12 +100,29 @@ struct Truth {
     end: Option<u64>,
     losses: Vec<LossRange>,
     released: bool,
+    /// The floor each store was told, below which it holds nothing.
+    floors: [u64; NODES],
+    /// Since when each offset is readable, that of the start in front.
+    readable: [Option<u64>; MAX_OFFSET as usize + 1],
+    /// Since when all of it is, with every gap.
+    whole: Option<u64>,
 }
 
 impl Truth {
     /// Everything node `n` can give a copy of.
     fn held(&self, n: usize) -> u64 {
         self.durable[n] | self.copied[n]
+    }
+
+    /// All that member `n` stored is on its disk, but for what is deleted.
+    fn sync(&mut self, n: usize) {
+        self.durable[n] |= through(self.stored[n]) & !through(self.floors[n]);
+        self.history[n] = self.history[n].max(self.stored[n]);
+    }
+
+    /// How far member `n` holds everything that its store still keeps.
+    fn prefix(&self, n: usize) -> u64 {
+        u64::from((self.durable[n] | through(self.floors[n])).trailing_ones())
     }
 
     /// What member `n` has on its disk and told of, as far as anybody heard
@@ -125,7 +146,13 @@ struct World {
     alive: [bool; NODES],
     destroyed: [bool; NODES],
     epochs: Vec<Truth>,
+    /// How many of the epochs are trimmed whole.
+    gone: usize,
+    /// Commands that applied, by what they are, which can come again.
+    done: Vec<(&'static str, Command)>,
     now_ms: u64,
+    /// The latest slot that fixed an end, also of an epoch that is gone.
+    decided_at: Slot,
     /// When the last loss became final, until a full window has passed.
     id_wait_from: Option<u64>,
     loss_pending: bool,
@@ -137,14 +164,17 @@ struct World {
 impl World {
     fn new(seed: u64) -> Self {
         let mut world = Self {
-            rig: Rig::new(3, 1, NODES as u64),
+            rig: short_lived(3, 1, NODES as u64),
             random: Random::new(seed),
             aside: Random::new(!seed),
             compared: Vec::new(),
             alive: [true; NODES],
             destroyed: [false; NODES],
             epochs: Vec::new(),
+            gone: 0,
+            done: Vec::new(),
             now_ms: 0,
+            decided_at: Slot(0),
             id_wait_from: None,
             loss_pending: false,
             request: 0,
@@ -199,6 +229,7 @@ impl World {
         if outcome.is_ok() {
             *self.applied.entry(name).or_default() += 1;
             self.hear(&command);
+            self.done.push((name, command));
         }
         self.observe();
         self.last = format!("{name}: {outcome:?}");
@@ -263,9 +294,12 @@ impl World {
         }
         // A read that fails without a trace: the store tells of what comes
         // before it, and does not know that there is more.
-        if !report.clean && report.tail > Offset::ZERO && self.aside.below(4) == 0 {
-            let short = self.aside.below(report.tail.get());
-            report = tail(false, short, report.committed.get());
+        if !report.clean && report.tail > report.floor && self.aside.below(4) == 0 {
+            let floor = report.floor;
+            let short = self.aside.below(report.tail.get() - floor.get());
+            report = tail(false, floor.get() + short, report.committed.get());
+            report.floor = floor;
+            report.retained_bytes = short * 100;
         }
         epoch.said[n] = Some((boot, report.clone()));
         Some(report)
@@ -276,11 +310,12 @@ impl World {
         let epoch = &mut self.epochs[e];
         epoch.fenced[n] = true;
         if epoch.clean[n] {
-            epoch.durable[n] |= through(epoch.stored[n]);
-            epoch.history[n] = epoch.history[n].max(epoch.stored[n]);
+            epoch.sync(n);
         }
-        let prefix = u64::from(epoch.durable[n].trailing_ones());
+        let prefix = epoch.prefix(n);
         let mut report = tail(epoch.clean[n], prefix, epoch.learned[n]);
+        report.floor = offset(epoch.floors[n]);
+        report.retained_bytes = (prefix - epoch.floors[n]) * 100;
         let above = epoch.durable[n] & !through(prefix);
         report.beyond = runs(above);
         report.unavailable = runs(epoch.damaged[n] & !epoch.durable[n]);
@@ -360,13 +395,13 @@ impl World {
         let oldest = self.epochs.iter().position(|epoch| !epoch.released);
         let e = match self.pick(3) {
             0 => self.epochs.len() - 1,
-            1 => oldest.unwrap_or(0),
-            _ => self.pick(self.epochs.len()),
+            1 => oldest.unwrap_or(self.gone),
+            _ => self.gone + self.pick(self.epochs.len() - self.gone),
         };
         let n = self.pick(NODES);
         let key = self.epochs[e].key;
         let phase = self.rig.epoch(key).phase;
-        match self.random.below(27) {
+        match self.random.below(33) {
             0..=4 => self.store(e, n),
             5 => self.sync(e, n),
             6 => self.learn(e, n),
@@ -435,8 +470,160 @@ impl World {
             24 if self.chance(20) => (0..NODES).for_each(|n| self.kill(n, false)),
             25 if phase == Phase::Closing => self.abandon(e),
             26 if phase >= Phase::Decided => self.tell(e),
+            27..=29 => self.release(),
+            30 => self.trim_stores(),
+            31 => self.pass(),
+            32 => self.come_again(),
             _ => {}
         }
+    }
+
+    /// The sequencer tells what it has committed, or had a while ago.
+    fn release(&mut self) {
+        let shard = self.rig.shard();
+        let Some(open) = shard.current() else { return };
+        let s = open.sequencer.node.0 as usize - 1;
+        if !self.alive[s] {
+            return;
+        }
+        let e = self.epochs.len() - 1;
+        self.learn(e, s);
+        let committed = self.epochs[e].committed;
+        let late = self.aside.below(4) == 0;
+        let told = if late {
+            self.aside.below(committed + 1)
+        } else {
+            committed
+        };
+        let commits = vec![self.rig.commit(open.key, told)];
+        self.submit_as("released", open.sequencer, Command::Released { commits });
+        if self.rig.shard().marks.len() > shard.marks.len() {
+            assert!(!self.epochs[..e].iter().any(|epoch| !epoch.released));
+            *self.applied.entry("marked").or_default() += 1;
+        }
+    }
+
+    /// Some of the stores hear how far the shard is trimmed by now, and
+    /// delete what goes with that.
+    fn trim_stores(&mut self) {
+        for n in 0..NODES {
+            if !self.alive[n] || self.aside.below(2) == 0 {
+                continue;
+            }
+            for epoch in &mut self.epochs[self.gone..] {
+                let floor = self.rig.epoch(epoch.key).floor.get();
+                let deleted = through(floor);
+                epoch.floors[n] = floor;
+                epoch.durable[n] &= !deleted;
+                epoch.copied[n] &= !deleted;
+                epoch.damaged[n] &= !deleted;
+                epoch.stored[n] = epoch.stored[n].max(floor);
+            }
+        }
+    }
+
+    /// Enough time goes by for some marks to be old.
+    fn pass(&mut self) {
+        for _ in 0..1 + self.aside.below(4) {
+            self.tick_after(45_000);
+        }
+    }
+
+    /// Commands that applied once come again, from anybody. None of them
+    /// changes anything, and one for an epoch that is gone learns so.
+    fn come_again(&mut self) {
+        for _ in 0..6.min(self.done.len()) {
+            let (name, command) = &self.done[self.aside.below(self.done.len() as u64) as usize];
+            // It may have been too soon for a mark then, and not now.
+            if *name == "released" {
+                continue;
+            }
+            let (name, command) = (*name, command.clone());
+            let mut speakers = (0..NODES).map(|n| self.incarnation(n));
+            let Some(from) = speakers.find(|by| !self.is_banned(*by)) else {
+                return;
+            };
+            let key = match &command {
+                Command::Reseat { key, .. }
+                | Command::Fenced { key, .. }
+                | Command::SealClean { key, .. }
+                | Command::Decided { key, .. }
+                | Command::AdvanceProven { key, .. }
+                | Command::StopSequencer { key, .. }
+                | Command::Recovered { key, .. }
+                | Command::ForceEnd { key, .. }
+                | Command::AbandonEpoch { key, .. } => Some(*key),
+                _ => None,
+            };
+            let mut aside = self.rig.clone();
+            let before = aside.state_bytes();
+            let outcome = aside.apply(Some(from), command);
+            assert_eq!(aside.state_bytes(), before, "{name}: {outcome:?}");
+            let view = aside.view();
+            let gone = key.is_some_and(|key| view.trimmed(key) == Some(Trimmed::Whole))
+                && key.is_some_and(|key| view.epoch(key).is_none());
+            // What an operator was answered once is answered again.
+            if !gone || outcome.is_ok() {
+                continue;
+            }
+            let floor = view.shards[0].floor().expect("an epoch");
+            assert!(
+                matches!(&outcome, Err(Rejected::NotPermitted))
+                    || outcome == Err(Rejected::Trimmed { floor }),
+                "{name}: {outcome:?}"
+            );
+            *self.applied.entry("for an epoch that is gone").or_default() += 1;
+        }
+    }
+
+    /// Notes what is readable by now. Nothing is behind an unresolved epoch.
+    fn note_readable(&mut self) {
+        let now_ms = self.now_ms;
+        for epoch in &mut self.epochs {
+            let last = if epoch.released {
+                epoch.whole.get_or_insert(now_ms);
+                MAX_OFFSET
+            } else {
+                epoch.committed
+            };
+            for since in &mut epoch.readable[..=last as usize] {
+                since.get_or_insert(now_ms);
+            }
+            if !epoch.released {
+                break;
+            }
+        }
+    }
+
+    /// Holds the floor to what was readable, and what it was before.
+    fn check_floor(&mut self, shard: &ShardView) {
+        let is_old = |since: Option<u64>| since.is_some_and(|at| at + AGE_MS <= self.now_ms);
+        let first = &shard.epochs[0];
+        let gone = self.epochs.iter().position(|epoch| epoch.key == first.key);
+        let gone = gone.expect("a known epoch");
+        assert!(gone >= self.gone, "an epoch came back");
+        for epoch in &self.epochs[self.gone..gone] {
+            assert!(is_old(epoch.whole), "{:?} went too early", epoch.key);
+        }
+        if gone > self.gone {
+            *self.applied.entry("an epoch trimmed whole").or_default() += 1;
+        }
+        let floor = first.floor.get();
+        let epoch = &self.epochs[gone];
+        assert!(epoch.floors.iter().all(|known| *known <= floor), "it fell");
+        let mut trimmed = epoch.readable[1..=floor as usize].iter();
+        assert!(
+            trimmed.all(|since| is_old(*since)),
+            "{floor} went too early"
+        );
+        if !matches!(first.phase, Phase::Open | Phase::Recovered) && floor > 0 {
+            let name = "trimmed and unresolved";
+            *self.applied.entry(name).or_default() += 1;
+            // Whoever repairs begins above what everybody has on record.
+            let durable = first.durable_prefix().min(first.committed_prefix);
+            assert!(first.floor <= durable);
+        }
+        self.gone = gone;
     }
 
     /// Tries a clean handoff on what the members ever answered. Taken it is
@@ -509,8 +696,7 @@ impl World {
     fn sync(&mut self, e: usize, n: usize) {
         let epoch = &mut self.epochs[e];
         if self.alive[n] && epoch.members[n].is_some() && epoch.clean[n] {
-            epoch.durable[n] |= through(epoch.stored[n]);
-            epoch.history[n] = epoch.history[n].max(epoch.stored[n]);
+            epoch.sync(n);
         }
     }
 
@@ -556,11 +742,10 @@ impl World {
                 continue;
             }
             if graceful && epoch.clean[n] {
-                epoch.durable[n] |= through(epoch.stored[n]);
-                epoch.history[n] = epoch.history[n].max(epoch.stored[n]);
+                epoch.sync(n);
             } else if epoch.stored[n] > 0 {
                 epoch.clean[n] = false;
-                epoch.stored[n] = u64::from(epoch.durable[n].trailing_ones());
+                epoch.stored[n] = epoch.prefix(n);
             }
         }
         if graceful {
@@ -572,7 +757,7 @@ impl World {
     /// recovery, which has to be possible from any state.
     fn settle(&mut self) {
         (0..NODES).for_each(|n| self.restart(n));
-        for e in 0..self.epochs.len() {
+        for e in self.gone..self.epochs.len() {
             let key = self.epochs[e].key;
             for round in 0..6 {
                 let phase = self.rig.epoch(key).phase;
@@ -624,16 +809,42 @@ impl World {
         }
     }
 
+    /// With every epoch resolved records are published and marked, and time
+    /// goes by until some of them are trimmed. What closes the epoch comes
+    /// before that, after it or in between.
+    fn live_on(&mut self) {
+        for _ in 0..3 {
+            for _ in 0..2 + self.aside.below(3) {
+                let e = self.epochs.len() - 1;
+                for _ in 0..1 + self.aside.below(8) {
+                    (0..NODES).for_each(|n| self.store(e, n));
+                }
+                (0..NODES).for_each(|n| self.sync(e, n));
+                self.release();
+                self.tick_after(10_000);
+            }
+            if self.aside.below(2) == 0 {
+                self.reseat();
+            }
+            self.pass();
+            self.trim_stores();
+            for _ in 0..12 {
+                self.step();
+            }
+            self.come_again();
+        }
+    }
+
     /// What can happen to epochs that are recovered: nodes come and go,
     /// disks go bad, copies are told of and records are declared lost.
     fn grow_old(&mut self) {
-        let recorded = self.epochs.iter().enumerate();
-        let recorded = recorded.filter(|(_, epoch)| epoch.released && epoch.end > Some(0));
-        let some: Vec<usize> = recorded.map(|(e, _)| e).take(2).collect();
-        if some.is_empty() {
-            return;
-        }
         for _ in 0..60 {
+            let recorded = self.epochs.iter().enumerate().skip(self.gone);
+            let recorded = recorded.filter(|(_, epoch)| epoch.released && epoch.end > Some(0));
+            let some: Vec<usize> = recorded.map(|(e, _)| e).take(2).collect();
+            if some.is_empty() {
+                return;
+            }
             let e = some[self.aside.below(some.len() as u64) as usize];
             let n = self.aside.below(NODES as u64) as usize;
             match self.aside.below(9) {
@@ -748,11 +959,30 @@ impl World {
 
     fn tick(&mut self) {
         let elapsed = [1, 700, 5_000, 45_000][self.pick(4)];
+        self.tick_after(elapsed);
+    }
+
+    fn tick_after(&mut self, elapsed: u64) {
+        self.note_readable();
         self.now_ms += elapsed;
         // The proposer measured less than what really passed.
         let delta_ms = elapsed - self.random.below(elapsed.min(50));
         let base_seq = self.rig.view().tick_seq;
-        self.submit("tick", Command::Tick { base_seq, delta_ms });
+        let tick = Command::Tick { base_seq, delta_ms };
+        // The same without a mark, so with nothing to trim.
+        let mut unmarked = self.rig.registry.clone();
+        unmarked.edit(|state| state.shards[0].marks.clear());
+        let mut unmarked = Rig::of(unmarked);
+        if self.submit("tick", tick.clone()) {
+            let Some(from) = self.speaker() else { return };
+            let _ = unmarked.apply(Some(from), tick);
+            let (shard, other) = (self.rig.shard(), unmarked.shard());
+            if self.rig.view().tick_seq == unmarked.view().tick_seq {
+                assert_eq!(shard.store_gate, other.store_gate);
+                assert_eq!(shard.write_cap, other.write_cap);
+                assert_eq!(shard.id_hold, other.id_hold);
+            }
+        }
     }
 
     /// What a random part of the members ever proved, by way of the
@@ -977,9 +1207,10 @@ impl World {
         } else {
             // Something the epoch should hold and no store has any more.
             let end = self.epochs[e].end.expect("decided");
+            let floor = view.floor.get();
             let held = (0..NODES).fold(0, |held, n| held | self.epochs[e].held(n));
             let decision = view.decision.as_ref().expect("decided");
-            let missing = (1..=end)
+            let missing = (floor + 1..=end)
                 .filter(|at| !holds(held, *at))
                 .filter(|at| !decision.losses.iter().any(|l| l.contains(offset(*at))))
                 .fold(0, |mask, at| mask | 1 << (at - 1));
@@ -1062,7 +1293,16 @@ impl World {
         let shard = self.rig.shard();
         assert!(view.time_ms <= self.now_ms, "registry time ran ahead");
 
-        for epoch in &shard.epochs[self.epochs.len()..] {
+        let known = self.epochs.len() - self.gone;
+        for epoch in shard
+            .epochs
+            .iter()
+            .skip(known.max(1))
+            .chain(&shard.epochs[..1])
+        {
+            if self.epochs.iter().any(|known| known.key == epoch.key) {
+                continue;
+            }
             let mut members = [None; NODES];
             for replica in &epoch.replicas {
                 members[replica.node.0 as usize - 1] = Some(*replica);
@@ -1092,17 +1332,23 @@ impl World {
                 end: None,
                 losses: Vec::new(),
                 released: false,
+                floors: [0; NODES],
+                readable: [None; MAX_OFFSET as usize + 1],
+                whole: None,
             });
         }
+        self.check_floor(&shard);
 
         let mut gate = shard.current().map(|epoch| epoch.created);
-        for (epoch, truth) in shard.epochs.iter().zip(&mut self.epochs) {
+        for (epoch, truth) in shard.epochs.iter().zip(&mut self.epochs[self.gone..]) {
             assert_eq!(epoch.key, truth.key);
             hold_clean_tails(epoch);
             assert!(epoch.committed_prefix.get() <= truth.committed);
+            let floor = epoch.floor.get();
             for (replica, durable) in epoch.replicas.iter().zip(&epoch.durable) {
                 let n = replica.node.0 as usize - 1;
-                assert!(durable.get() <= truth.history[n], "progress nobody made");
+                let made = truth.history[n].max(floor);
+                assert!(durable.get() <= made, "progress nobody made");
             }
             // The latest boot that was heard of each member speaks for it.
             for (replica, known) in epoch.replicas.iter().zip(&epoch.evidence.members) {
@@ -1117,7 +1363,7 @@ impl World {
                 assert_eq!(truth.end, None, "a decision vanished");
                 continue;
             };
-            gate = gate.map(|slot| slot.max(decision.decided_at));
+            self.decided_at = self.decided_at.max(decision.decided_at);
             let end = decision.end.get();
             let unasked = epoch.evidence.forced.is_empty() && epoch.evidence.abandoned.is_none();
             if truth.end.is_none() && unasked && !decision.losses.is_empty() {
@@ -1138,6 +1384,9 @@ impl World {
             for loss in &truth.losses {
                 assert!(decision.losses.contains(loss), "a loss changed");
             }
+            let mut losses = decision.losses.iter();
+            let touching = losses.find(|l| !truth.losses.contains(l) && l.first().get() <= floor);
+            assert_eq!(touching, None, "what is trimmed is not lost");
             let new_loss = decision.losses.len() > truth.losses.len();
             truth.losses.clone_from(&decision.losses);
             for loss in &decision.losses {
@@ -1163,7 +1412,7 @@ impl World {
                 );
             }
             if releasing {
-                for at in (1..=end).filter(|at| !lost(*at)) {
+                for at in (floor + 1..=end).filter(|at| !lost(*at)) {
                     let proven = at <= truth.committed
                         && (0..NODES)
                             .filter(|n| truth.members[*n].is_some())
@@ -1175,7 +1424,7 @@ impl World {
         }
 
         let unresolved = shard.unresolved().next().is_some();
-        assert_eq!(shard.store_gate, gate);
+        assert_eq!(shard.store_gate, gate.map(|slot| slot.max(self.decided_at)));
         assert_eq!(shard.write_cap.is_some(), unresolved);
         if self.loss_pending && !unresolved {
             self.loss_pending = false;
@@ -1187,15 +1436,15 @@ impl World {
         if waiting && !unresolved {
             assert!(shard.id_hold.is_some(), "IDs return too early");
         }
+        self.note_readable();
         self.compare(&shard);
     }
 
     /// Holds every epoch that changed since the last call to what apply
     /// would do with it.
     fn compare(&mut self, shard: &ShardView) {
-        for (e, epoch) in shard.epochs.iter().enumerate() {
-            let known = self.compared.get(e);
-            if known.is_some_and(|known| Arc::ptr_eq(known, epoch)) {
+        for (e, epoch) in (self.gone..).zip(&shard.epochs) {
+            if self.compared.iter().any(|known| Arc::ptr_eq(known, epoch)) {
                 continue;
             }
             if matches!(epoch.phase, Phase::Closing | Phase::Fenced) {
@@ -1265,7 +1514,7 @@ impl World {
         let Some(decision) = &epoch.decision else {
             return;
         };
-        for at in 1..=decision.end.get() {
+        for at in epoch.floor.get() + 1..=decision.end.get() {
             let range = range(at, at);
             let lost = |loss: &LossRange| loss.contains(range.first());
             if decision.losses.iter().any(lost) {
@@ -1329,7 +1578,20 @@ impl World {
         let Some(decision) = &epoch.decision else {
             return;
         };
-        let stretches = retained(Offset::ZERO, decision.end, &decision.losses);
+        if epoch.floor > Offset::ZERO && (epoch.phase, epoch.stopped) != (Phase::Recovered, false) {
+            let last = 1 + self.aside.below(MAX_OFFSET);
+            let first = 1 + self.aside.below(epoch.floor.get().min(last));
+            let mut command = self.force_of(epoch, &BTreeSet::new());
+            if let Command::ForceEnd { range: lost, .. } = &mut command {
+                *lost = Some(range(first, last));
+            }
+            let floor = self.rig.shard().floor().expect("an epoch");
+            if let Some((outcome, _)) = self.try_out(epoch.key, command) {
+                assert_eq!(outcome, Err(Rejected::Trimmed { floor }));
+                *self.applied.entry("a loss of what is trimmed").or_default() += 1;
+            }
+        }
+        let stretches = retained(epoch.floor, decision.end, &decision.losses);
         if stretches.is_empty() {
             return;
         }
@@ -1468,9 +1730,11 @@ fn run_seeds(seeds: std::ops::RangeInclusive<u64>) -> (BTreeMap<&'static str, u3
     let mut lossy = 0;
     for seed in seeds {
         let mut world = World::new(seed);
-        for _ in 0..250 {
+        for _ in 0..200 {
             world.step();
         }
+        world.settle();
+        world.live_on();
         world.settle();
         world.grow_old();
         world.settle();
@@ -1536,6 +1800,11 @@ fn random_schedules_keep_what_the_stores_hold() {
         "copy of an earlier boot",
         "copy named",
         "late copy named",
+        "marked",
+        "an epoch trimmed whole",
+        "trimmed and unresolved",
+        "a loss of what is trimmed",
+        "for an epoch that is gone",
     ];
     for name in names {
         let count = applied.get(name).copied().unwrap_or(0);

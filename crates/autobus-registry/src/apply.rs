@@ -203,7 +203,7 @@ fn apply(
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
         Command::Repaired { key, receipts } => state.repaired(*key, receipts, changes),
-        Command::Released { .. } => Err(Rejected::Invalid),
+        Command::Released { commits } => state.released(from, commits, changes),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
         Command::AbandonEpoch { .. } => state.abandon_epoch(slot, command, changes),
         Command::TokenCreate {
@@ -430,9 +430,13 @@ impl State {
         self.clock = Clock { time_ms, seq };
         changes.ticked = true;
         self.expire_tokens(changes);
-        let cooldown_ms = self.cluster.settings.reseat_cooldown_ms;
+        let settings = &self.cluster.settings;
+        let cooldown_ms = settings.reseat_cooldown_ms;
+        let trim_after_ms = settings.trim_after_ms(self.cluster.max_dedup_window_ms);
         for (shard, id) in self.shards.iter_mut().zip(0..) {
-            if shard.elapse(time_ms, cooldown_ms) {
+            let waited = shard.elapse(time_ms, cooldown_ms);
+            let aged = shard.age(time_ms, trim_after_ms);
+            if waited || aged {
                 changes.shards.insert(ShardId(id));
             }
         }
@@ -653,6 +657,7 @@ impl State {
             members,
             dedup_window_ms: self.cluster.settings.dedup_window_ms,
             created: slot,
+            floor: Offset::ZERO,
             superseded: None,
             phase: Phase::Open,
             last_transition_ms: self.clock.time_ms,
