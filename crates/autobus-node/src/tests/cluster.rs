@@ -857,10 +857,12 @@ impl Cluster {
                     sequences,
                     short,
                 } => {
-                    // The oracle knows what a queue holds from its start.
-                    if request.start != ReadStart::Oldest {
-                        continue;
-                    }
+                    let from = match request.start {
+                        ReadStart::Oldest => None,
+                        ReadStart::After(cursor) => Some(cursor),
+                        // The oracle does not say where these begin.
+                        ReadStart::Tail | ReadStart::Time(_) => continue,
+                    };
                     let shard = view
                         .shard(shard_of(&request.queue, SHARDS))
                         .expect("the node had the shard");
@@ -887,12 +889,15 @@ impl Cluster {
                     self.whole_reads += u64::from(complete);
                     hold(
                         log.oracle
-                            .read(shard, &request.queue, committed, &batch, complete),
+                            .read(shard, &request.queue, from, committed, &batch, complete),
                     );
                     // Every node owes what the state it had applied
                     // releases, and the sequencer's its commit as well,
                     // also while an earlier epoch is being recovered.
-                    if !short && (batch.items.len() as u64) < u64::from(request.max_items) {
+                    if !short
+                        && from.is_none()
+                        && (batch.items.len() as u64) < u64::from(request.max_items)
+                    {
                         let open = if sequences { committed } else { Offset::ZERO };
                         let owed = log.oracle.owed(shard, &request.queue, open);
                         let owed = owed.unwrap_or_else(|violation| panic!("oracle: {violation}"));
@@ -935,7 +940,7 @@ impl Cluster {
             .log
             .borrow()
             .oracle
-            .read(shard, &name, committed, batch, false);
+            .read(shard, &name, None, committed, batch, false);
         hold(verdict);
     }
 
