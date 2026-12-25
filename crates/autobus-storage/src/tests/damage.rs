@@ -15,7 +15,7 @@ pub(super) struct Written {
     pub(super) path: String,
     pub(super) at: usize,
     // The offsets of each chunk, and where its bytes begin.
-    chunks: Vec<(usize, Vec<u64>)>,
+    pub(super) chunks: Vec<(usize, Vec<u64>)>,
 }
 
 impl Written {
@@ -104,7 +104,7 @@ struct Rig {
     // What a start found broken of the blocks of the member, and all that
     // it reported so far.
     holes: BTreeSet<u64>,
-    // Whether any start did.
+    // Whether any start did, or a report said that the member is not clean.
     found: bool,
     evidence: MemberEvidence,
     seen: BTreeMap<&'static str, u32>,
@@ -249,7 +249,8 @@ impl Rig {
     }
 
     // Lets the store remove some of what it gave up. A file may go only with
-    // nothing in it that is above the floor.
+    // nothing in it that is above the floor, as far as a start can make out
+    // what it has.
     fn remove(&mut self) {
         let fails = self.dice.roll(6) == 0;
         if fails {
@@ -271,13 +272,17 @@ impl Rig {
             if self.removed.contains(&path) || self.d.bytes(&path).is_some() {
                 continue;
             }
-            let blocks = self.blocks.iter().filter(|block| block.path == path);
-            let held: Vec<u64> = blocks.flat_map(Written::offsets).collect();
-            if held.is_empty() {
+            let blocks = self.blocks.iter().enumerate();
+            let blocks: Vec<_> = blocks.filter(|(_, block)| block.path == path).collect();
+            if blocks.is_empty() {
                 continue;
             }
             let floor = self.floor;
-            assert!(held.iter().all(|n| *n <= floor), "{path} over {floor}");
+            for (index, block) in blocks {
+                let trimmed = block.offsets().all(|n| n <= floor);
+                let broken = block.offsets().all(|n| self.bad.contains(&(index, n)));
+                assert!(trimmed || broken, "{path} over {floor}");
+            }
             self.removed.insert(path);
             self.note("removed");
         }
@@ -394,6 +399,7 @@ impl Rig {
         let before = self.evidence.tail.as_ref().is_none_or(|tail| !tail.clean);
         assert!(report.clean || before || self.doubted || self.found);
         assert!(!(report.clean && self.found));
+        self.found |= !report.clean;
         if self.holes.range(..=self.floor).next().is_some() {
             self.note("a hole is trimmed");
         }

@@ -863,8 +863,9 @@ impl Store {
             return;
         }
         let floors = &self.pins.floors;
+        let lacks = |e: &Epoch| !e.unavailable.is_empty() || !e.damage.is_empty();
         let mut epochs = self.epochs.iter();
-        let missing = epochs.any(|(key, e)| !e.unavailable.is_empty() && !floors.whole(*key));
+        let missing = epochs.any(|(key, e)| lacks(e) && !floors.whole(*key));
         let parts = self.pins.trimmed(missing);
         if parts.is_empty() {
             return;

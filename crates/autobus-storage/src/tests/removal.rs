@@ -311,6 +311,11 @@ impl Rig {
                 }
             }
             Err(StoreError::Unavailable(_)) if of.member.is_none() => {}
+            // It found nothing where the floor is by now.
+            Err(StoreError::Trimmed { floor }) if of.member.is_none() => {
+                assert!(op.after.get() < of.floor);
+                assert_eq!(floor.get(), of.floor);
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -696,6 +701,51 @@ fn a_file_with_a_header_that_does_not_read_stays_while_anything_is_missing() {
         (off(9), 0, false)
     );
     assert_eq!(said.committed, off(9));
+}
+
+// The second file has two copies, made when the originals failed to read once.
+// Those are good again when the store starts, and the header of the first copy
+// does not read.
+fn unreadable_copy() -> (Memory, Store) {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for first in [1, 4] {
+        call(&mut s, append(first, first + 2)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    call(&mut s, fence()).unwrap();
+    for (at, first) in [(4096, 4), (0, 1)] {
+        d.inject(Fault::ReadError(at));
+        let copy = install::page(first, first + 2, Some(member()));
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+    }
+    d.corrupt(&partition::data_path(2), 0, 0x80).unwrap();
+    let mut s = restart(s, &d);
+    assert_eq!(s.startup().epochs[0].durable, off(6));
+    assert!(s.startup().epochs[0].unavailable.is_empty());
+    remove(&mut s);
+    assert_eq!(parts(&d), [1, 2]);
+    (d, s)
+}
+
+#[test]
+fn a_file_that_nobody_can_make_out_stays_once_its_records_can_be_the_last() {
+    let (d, mut s) = unreadable_copy();
+    raise(&mut s, 3);
+    remove(&mut s);
+    assert_eq!(parts(&d), [1]);
+
+    let (d, mut s) = unreadable_copy();
+    let original = &damage::written(&d)[1];
+    let at = original.chunks[0].0 + 6;
+    d.corrupt(&original.path, at, 1).unwrap();
+    assert!(call(&mut s, verify(4, 6)).is_err());
+    raise(&mut s, 3);
+    remove(&mut s);
+    assert_eq!(parts(&d), [1, 2]);
+    raise(&mut s, 6);
+    remove(&mut s);
+    assert_eq!(parts(&d), []);
 }
 
 #[test]
