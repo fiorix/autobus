@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::disk::DiskWork;
+use crate::disk::{Disk, DiskWork};
 use crate::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, Member, NodeId, NodeKey,
     Offset, Paths, Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
@@ -1564,9 +1564,8 @@ pub enum HaltReason {
     /// A disk was asked and answered nothing for too long. It has not
     /// failed: calls on it do not return.
     DiskStuck {
-        /// Whether it is the one with the journal and the registry's log,
-        /// and not the one with the records.
-        log: bool,
+        /// The disk.
+        disk: Disk,
     },
     /// A payload of a supported version does not decode.
     Corrupt {

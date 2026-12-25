@@ -24,10 +24,35 @@ pub struct DiskWork {
     pub finished: u64,
 }
 
+/// What a store asked of its disks. What is counted together does not go on
+/// while a part of it is dead, so that the one cannot hide the other.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StoreWork {
+    /// The disk with the records, as asked by the one thread that writes,
+    /// with what it reads there and its syncs.
+    pub writes: DiskWork,
+    /// The same disk, as asked by the threads that only read. One of them
+    /// can wait for a bad spot while the others go on.
+    pub reads: DiskWork,
+    /// The disk with the journal, also when it is the same.
+    pub journal: DiskWork,
+}
+
+/// Which disk of a node is meant, by what is on it. They can all be one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disk {
+    /// The one with the records.
+    Records,
+    /// The one with the store's journal.
+    Journal,
+    /// The one with the registry's log.
+    Registry,
+}
+
 impl DiskCalls {
-    /// Makes one call to the disk: one read, one write or one sync, which
-    /// a working disk is done with in seconds. Work of many calls that is
-    /// counted as one looks like a disk that hangs.
+    /// Makes one call to the disk: one open, one read, one write or one
+    /// sync, which a working disk is done with in seconds. Work of many
+    /// calls that is counted as one looks like a disk that hangs.
     pub fn count<T>(&self, call: impl FnOnce() -> T) -> T {
         // Counted as returned also when the call unwinds.
         struct Returned<'a>(&'a AtomicU64);

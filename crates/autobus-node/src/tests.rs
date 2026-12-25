@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use autobus_core::disk::DiskWork;
+use autobus_core::disk::{Disk, DiskWork, StoreWork};
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
     ClientKey, ClusterId, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Permissions, Roles,
@@ -311,7 +311,7 @@ struct Stepped {
     // How many such pages were handed out.
     instant_pages: u32,
     // What the disks have done.
-    disks: [DiskWork; 2],
+    disks: StoreWork,
 }
 
 impl Stepped {
@@ -422,7 +422,7 @@ impl LocalStore for Stepped {
         self.store.advance(now, registry_ms);
     }
 
-    fn disks(&self) -> [DiskWork; 2] {
+    fn disks(&self) -> StoreWork {
         self.disks
     }
 }
@@ -1710,19 +1710,37 @@ const HANGS: DiskWork = DiskWork {
 
 #[test]
 fn a_node_ends_when_one_of_its_disks_hangs() {
-    for hanging in 0..3 {
+    let hanging = [
+        (Disk::Records, "writes"),
+        (Disk::Records, "reads"),
+        (Disk::Journal, "journal"),
+        (Disk::Registry, "registry"),
+    ];
+    for (disk, calls) in hanging {
         let mut machine = Machine::init();
         machine.publish(1, "orders", None).expect("acknowledged");
-        match hanging {
-            2 => machine.durable.borrow_mut().disk = HANGS,
-            at => machine.store().disks[at] = HANGS,
+        match calls {
+            "writes" => machine.store().disks.writes = HANGS,
+            "reads" => machine.store().disks.reads = HANGS,
+            "journal" => machine.store().disks.journal = HANGS,
+            _ => machine.durable.borrow_mut().disk = HANGS,
         }
         let mut seconds = 0;
         while machine.core().status() == Status::Running && seconds < 100 {
+            // Whatever else the node asks of its disks is answered.
+            for work in {
+                let disks = &mut machine.store().disks;
+                [&mut disks.writes, &mut disks.reads, &mut disks.journal]
+            } {
+                if !work.owes() {
+                    work.started += 1;
+                    work.finished += 1;
+                }
+            }
             machine.pass(1_000);
             seconds += 1;
         }
-        let reason = HaltReason::DiskStuck { log: hanging > 0 };
+        let reason = HaltReason::DiskStuck { disk };
         assert_eq!(machine.core().status(), Status::Halted(reason));
         assert!((60..=61).contains(&seconds), "after {seconds} s");
         assert!(!machine.core().is_ready());
@@ -1739,11 +1757,13 @@ fn a_stop_does_not_wait_for_ever_for_a_disk_that_hangs() {
     machine.core().stop();
     machine.poll();
     assert_eq!(machine.store().shutdowns, 1);
-    machine.store().disks[0] = HANGS;
+    machine.store().disks.writes = HANGS;
     (0..59).for_each(|_| machine.pass(1_000));
     assert_eq!(machine.core().status(), Status::Stopping);
     (0..3).for_each(|_| machine.pass(1_000));
-    let reason = HaltReason::DiskStuck { log: false };
+    let reason = HaltReason::DiskStuck {
+        disk: Disk::Records,
+    };
     assert_eq!(machine.core().status(), Status::Halted(reason));
 }
 

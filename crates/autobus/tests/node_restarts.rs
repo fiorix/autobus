@@ -494,3 +494,57 @@ fn a_registry_that_lost_the_boot_the_store_began_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A read of a pipe that nobody writes to does not return, like one of a
+// disk that hangs.
+#[test]
+#[ignore = "waits as long as a start does before it says something"]
+fn a_start_that_waits_for_its_disk_says_so_and_can_be_stopped() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("node-start-hangs-{}", std::process::id()));
+    let (data, _) = cluster(&dir);
+    let file = data.join("node.json");
+    std::fs::remove_file(&file).expect("removed");
+    let made = Command::new("mkfifo").arg(&file).status();
+    assert!(made.expect("mkfifo runs").success());
+
+    let mut child = Command::new(BIN)
+        .args(["run", "--data"])
+        .arg(&data)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run starts");
+    let (say, said) = mpsc::channel();
+    let stderr = child.stderr.take().expect("piped");
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = say.send(line);
+        }
+    });
+    let next = || said.recv_timeout(Duration::from_secs(20));
+    let first = next().unwrap_or_default();
+    let stopped = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status();
+    let last = next().unwrap_or_default();
+    let started = Instant::now();
+    let exit = loop {
+        let exit = child.try_wait().expect("the node can be waited for");
+        if exit.is_some() || started.elapsed() > Duration::from_secs(5) {
+            break exit;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    assert!(first.contains("still opening the store in"), "{first}");
+    assert!(stopped.expect("kill runs").success());
+    assert!(
+        last.contains("while its store was still being opened"),
+        "{last}"
+    );
+    assert_eq!(exit.and_then(|status| status.code()), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}

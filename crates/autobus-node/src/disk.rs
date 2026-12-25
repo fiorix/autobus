@@ -17,12 +17,21 @@ const BETWEEN_LOOKS: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub(crate) struct Watch {
     finished: u64,
+    owes: bool,
     looked: Option<MonoTime>,
     // For how long calls have been open and none has returned.
     silent: Duration,
 }
 
 impl Watch {
+    /// When to look again while the disk owes an answer. Time that passes
+    /// without a look counts for little.
+    pub fn next_look(&self) -> Option<MonoTime> {
+        self.looked
+            .filter(|_| self.owes)
+            .map(|at| at + BETWEEN_LOOKS)
+    }
+
     /// Takes the count at `now`, and says whether the disk has stopped
     /// answering.
     pub fn stuck(&mut self, now: MonoTime, work: DiskWork) -> bool {
@@ -33,6 +42,7 @@ impl Watch {
             self.silent += since.unwrap_or_default().min(BETWEEN_LOOKS);
         }
         self.finished = work.finished;
+        self.owes = work.owes();
         self.silent >= SILENT
     }
 }
@@ -84,6 +94,14 @@ mod tests {
         assert!(!watch.stuck(MonoTime::from_millis(3_600_000), open));
         let later = |s: u64| MonoTime::from_millis(3_600_000 + s * 1_000);
         assert!((1..59).all(|s| !watch.stuck(later(s), open)));
+        assert_eq!(watch.next_look(), Some(later(59)));
         assert!(watch.stuck(later(59), open));
+        // With no call open there is nothing to look for.
+        let returned = DiskWork {
+            started: 1,
+            finished: 1,
+        };
+        assert!(!watch.stuck(later(60), returned));
+        assert_eq!(watch.next_look(), None);
     }
 }

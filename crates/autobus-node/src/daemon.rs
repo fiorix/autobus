@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
 
+use autobus_core::disk::Disk;
 use autobus_core::id::{
     ClientKey, ClusterId, GenerationId, JoinToken, NodeId, Permissions, ReplicaId, Roles, Slot,
 };
@@ -1302,24 +1303,30 @@ pub async fn run(
             Some(notice) = link_noticed.recv() => notify(notice),
         }
     };
+    // When the voters that stay up are no majority, nothing can be decided
+    // until enough of them run again. Without a view nothing is known of
+    // that, and nothing is said.
+    let warn = || {
+        if let Some(view) = handle.view()
+            && leaves_no_majority(&view, ReplicaId(node.replica))
+        {
+            notify(Notice::StoppingMajority);
+        }
+    };
     let (core, edge) = match ended {
         Ended::Asked => {
             notify(Notice::Stopping);
-            // When the voters that stay up are no majority, nothing can
-            // be decided until enough of them run again. Without a view
-            // nothing is known of that, and nothing is said.
-            if let Some(view) = handle.view()
-                && leaves_no_majority(&view, ReplicaId(node.replica))
-            {
-                notify(Notice::StoppingMajority);
-            }
+            warn();
             // Clients first, so nothing new is admitted, then the node.
             ingress.close_all_clients(CLIENT_CLOSE_JITTER);
             handle.stop();
             (running.await, None)
         }
         // The node stopped or halted by itself.
-        Ended::Core(core) => (core, None),
+        Ended::Core(core) => {
+            warn();
+            (core, None)
+        }
         // Without its listener the node serves nobody. It stops cleanly
         // and the failure is reported.
         Ended::Edge(edge) => {
@@ -1396,7 +1403,14 @@ pub async fn run(
         // go when it ends or when the process does, never before the
         // store is through.
         return Err(Error::new(match hung(status, data, &meta) {
-            Some(hung) => hung,
+            Some(hung) => {
+                let held = if meta == *data {
+                    data.display().to_string()
+                } else {
+                    format!("{} and {}", data.display(), meta.display())
+                };
+                format!("{hung}. Until it answers, a new start can find {held} in use")
+            }
             None => format!("the node ended as {status:?} and its store did not close"),
         }));
     }
@@ -1414,22 +1428,19 @@ pub async fn run(
     }
 }
 
-// What an operator is told of a node that ended because a disk hangs. A
-// thread that waits for that disk keeps the locks of both directories for
-// as long as it does, also when the process is gone otherwise.
+// What an operator is told of a node that ended because a disk hangs.
 fn hung(status: Status, data: &Path, meta: &Path) -> Option<String> {
-    let Status::Halted(HaltReason::DiskStuck { log }) = status else {
+    let Status::Halted(HaltReason::DiskStuck { disk }) = status else {
         return None;
     };
-    let (what, place) = if log {
-        ("logs", meta)
-    } else {
-        ("records", data)
+    let (what, place) = match disk {
+        Disk::Records => ("the records", data),
+        Disk::Journal => ("the store's journal", meta),
+        Disk::Registry => ("the registry's log", meta),
     };
     Some(format!(
-        "the disk with the {what} in {} has answered nothing for a minute: the node stopped, \
-         so that the others go on without it. Look at the disk first. Until it answers again, \
-         a new start can find the directory in use",
+        "the disk with {what} in {} answered nothing for a minute, so the node stopped. \
+         Look at the disk before it is started again",
         place.display()
     ))
 }
@@ -1599,8 +1610,8 @@ pub enum Notice {
     /// A stop was asked for. The node lets its clients go, hands over
     /// what it leads and then ends.
     Stopping,
-    /// A stop was asked for, and without this node the voters that are
-    /// up are no majority.
+    /// The node stops or has ended, and without it the voters that are up
+    /// are no majority.
     StoppingMajority,
     /// Links with another node of the cluster cannot be made. The node
     /// keeps trying. It says so once for each kind of failure, and again
@@ -1890,12 +1901,21 @@ mod tests {
     #[test]
     fn an_operator_is_told_which_disk_hangs() {
         let (data, meta) = (Path::new("/srv/data"), Path::new("/ssd/meta"));
-        let said = |log| {
-            let status = Status::Halted(HaltReason::DiskStuck { log });
-            hung(status, data, meta).expect("a disk that hangs")
-        };
-        assert!(said(false).starts_with("the disk with the records in /srv/data has answered"));
-        assert!(said(true).starts_with("the disk with the logs in /ssd/meta has answered"));
+        for (disk, start) in [
+            (Disk::Records, "the disk with the records in /srv/data "),
+            (
+                Disk::Journal,
+                "the disk with the store's journal in /ssd/meta ",
+            ),
+            (
+                Disk::Registry,
+                "the disk with the registry's log in /ssd/meta ",
+            ),
+        ] {
+            let status = Status::Halted(HaltReason::DiskStuck { disk });
+            let said = hung(status, data, meta).expect("a disk that hangs");
+            assert!(said.starts_with(start), "{said}");
+        }
         for other in [Status::Stopped, Status::Halted(HaltReason::Storage)] {
             assert_eq!(hung(other, data, meta), None);
         }

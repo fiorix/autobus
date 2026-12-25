@@ -3,6 +3,8 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use autobus_core::id::JoinToken;
 use autobus_core::peer::LinkClass;
@@ -11,6 +13,7 @@ use autobus_node::Alert;
 use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::Notify;
 
 use crate::duration::{parse_byte_size, parse_duration};
 use crate::{EXIT_ERR, EXIT_INVALID_ARG, EXIT_OK, GlobalOpts};
@@ -300,6 +303,45 @@ impl StopSignals {
     }
 }
 
+/// How long a start takes before it is said that it still goes on.
+const START_NOTICE: Duration = Duration::from_secs(10);
+
+/// How long a start that is told to stop may take to get to where it can
+/// be stopped cleanly.
+const START_STOP_WAIT: Duration = Duration::from_secs(5);
+
+// Ends when the node is to stop. Until the node has `opened` its store
+// nobody listens to that: opening waits for the disk, and a disk that
+// hangs would keep a process that says nothing and cannot be stopped.
+// Nothing was admitted by then, so the process may end as it stands.
+async fn asked_to_stop(signals: StopSignals, opened: Arc<Notify>, data: PathBuf) {
+    let asked = signals.received();
+    tokio::pin!(asked);
+    tokio::select! {
+        biased;
+        () = opened.notified() => return asked.await,
+        () = &mut asked => {}
+        () = tokio::time::sleep(START_NOTICE) => {
+            eprintln!(
+                "autobus: still opening the store in {}: it is large, or a disk is slow or hangs",
+                data.display()
+            );
+            tokio::select! {
+                biased;
+                () = opened.notified() => return asked.await,
+                () = &mut asked => {}
+            }
+        }
+    }
+    if tokio::time::timeout(START_STOP_WAIT, opened.notified())
+        .await
+        .is_err()
+    {
+        eprintln!("autobus: run failed: stopped while its store was still being opened");
+        std::process::exit(i32::from(EXIT_ERR));
+    }
+}
+
 /// Runs a node until SIGINT or SIGTERM, then stops it gracefully.
 pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
     // Before anything is opened or announced: a signal that arrived after
@@ -312,6 +354,10 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             return EXIT_ERR;
         }
     };
+    // On a task of its own: opening keeps this one.
+    let opened = Arc::new(Notify::new());
+    let asked = asked_to_stop(signals, Arc::clone(&opened), args.data.clone());
+    let asked = tokio::spawn(asked);
     let options = RunOptions {
         data: args.data,
         meta: args.meta_dir,
@@ -327,10 +373,13 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         LinkClass::Bulk => "bulk",
     };
     let notify = |notice| match notice {
-        Notice::Listening(addr) => eprintln!("autobus: listening on {addr}"),
+        Notice::Listening(addr) => {
+            opened.notify_one();
+            eprintln!("autobus: listening on {addr}");
+        }
         Notice::Stopping => eprintln!("autobus: stopping"),
         Notice::StoppingMajority => eprintln!(
-            "autobus: this stop leaves the registry without a majority of its voters: \
+            "autobus: without this node the registry has no majority of its voters: \
              nothing can be decided until enough of them run again"
         ),
         Notice::LinkFailed {
@@ -378,7 +427,10 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),
         Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
     };
-    match daemon::run(options, signals.received(), notify).await {
+    let asked = async {
+        let _ = asked.await;
+    };
+    match daemon::run(options, asked, notify).await {
         Ok(()) => {
             eprintln!("autobus: stopped");
             EXIT_OK

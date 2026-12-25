@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use autobus_core::disk::Disk;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
     ClientKey, EpochKey, Incarnation, Member, NodeId, NodeKey, Offset, Permissions, ShardId, Slot,
@@ -469,9 +470,9 @@ pub struct Core<S, R, C> {
     // The store failed a flush. The node is closing its store to save what
     // it still holds, until this time at the latest, and then halts.
     failing: Option<MonoTime>,
-    // The disk with the records, the one with the store's journal and the
-    // one with the registry's log.
-    disks: [Watch; 3],
+    // Writes of records, reads of them, the store's journal and the
+    // registry's log.
+    disks: [Watch; 4],
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
@@ -826,13 +827,21 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
     // member that is up, be asked again and again and be chosen as the
     // next sequencer. It ends instead, so that the others go on without it.
     fn watch_disks(&mut self) {
-        let [records, journal] = self.store.disks();
-        let disks = [records, journal, self.registry.disk()];
-        for (at, (watch, work)) in self.disks.iter_mut().zip(disks).enumerate() {
+        let store = self.store.disks();
+        let work = [
+            (Disk::Records, store.writes),
+            (Disk::Records, store.reads),
+            (Disk::Journal, store.journal),
+            (Disk::Registry, self.registry.disk()),
+        ];
+        let mut stuck = None;
+        for (watch, (disk, work)) in self.disks.iter_mut().zip(work) {
             if watch.stuck(self.now, work) {
-                self.halt(HaltReason::DiskStuck { log: at > 0 });
-                return;
+                stuck = stuck.or(Some(disk));
             }
+        }
+        if let Some(disk) = stuck {
+            self.halt(HaltReason::DiskStuck { disk });
         }
     }
 
@@ -874,7 +883,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let grace = self.down.as_ref().and_then(|down| down.until);
         let forwards = self.forwards.values().map(|forward| Some(forward.until));
         let scans = self.id_scans.values().map(|scan| scan.retry_at);
+        let disks = self.disks.iter().map(Watch::next_look);
         machines
+            .chain(disks)
             .chain(reads)
             .chain(asking)
             .chain(forwards)
