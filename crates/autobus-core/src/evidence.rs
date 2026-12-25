@@ -68,27 +68,38 @@ impl MemberEvidence {
     /// member is proven durable through `durable`.
     ///
     /// The first fence stays: the refusal is permanent and a repeat adds
-    /// nothing. A tail is checked against itself and against what the
-    /// member said before, and takes back whatever either says is damaged
-    /// or gone. Whether the answer counts at all is not looked at: that
-    /// takes the epoch's members, their boots and the bans.
+    /// nothing. Of the tails that of the latest boot stays, whichever comes
+    /// first. An earlier one can say more, where a record was lost since,
+    /// and less, where one could not be read for a while. Whether the
+    /// answer counts at all is not looked at: that takes the epoch's
+    /// members, their boots and the bans.
     ///
     /// # Errors
     ///
-    /// [`Rejected::Contradiction`] naming the member.
+    /// [`Rejected::Contradiction`] naming the member, for a tail that cannot
+    /// be true, by itself or after the one on record.
     pub fn merged(&self, durable: Offset, answer: &SealAnswer) -> Result<Self, Rejected> {
-        let tail = match &answer.tail {
-            Some(said) => {
-                let merged = merge_tail(durable, self.tail.as_ref(), said);
-                let node = answer.fence.member.node;
-                Some(merged.ok_or(Rejected::Contradiction { node })?)
-            }
-            None => self.tail.clone(),
+        let mut merged = self.clone();
+        merged.fence = self.fence.or(Some(answer.fence));
+        let Some(said) = &answer.tail else {
+            return Ok(merged);
         };
-        Ok(Self {
-            fence: self.fence.or(Some(answer.fence)),
-            tail,
-        })
+        let node = answer.fence.member.node;
+        let refused = Rejected::Contradiction { node };
+        let said = sound(durable, said).ok_or(refused.clone())?;
+        let boot = Some(answer.fence.answered_by.boot_slot);
+        if boot > self.reported_by {
+            if self
+                .tail
+                .as_ref()
+                .is_some_and(|known| !can_follow(known, &said))
+            {
+                return Err(refused);
+            }
+            merged.tail = Some(said);
+            merged.reported_by = boot;
+        }
+        Ok(merged)
     }
 }
 
@@ -130,12 +141,14 @@ impl EpochView {
                 return Err(Rejected::Contradiction { node: replica.node });
             }
         }
-        // What a report verified is proven for good, also where it adds
-        // nothing to the tail on record. Past a fixed end it means nothing.
-        let proven = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
+        // What a report verified or knew as committed is proven for good,
+        // also where it adds nothing to the tail on record. Past a fixed
+        // end it means nothing.
         let end = self.decision.as_ref().map(|decision| decision.end);
-        let proven = end.map_or(proven, |end| proven.min(end));
-        Ok(merged != known || proven > durable)
+        let within = |proven: Offset| end.map_or(proven, |end| proven.min(end));
+        let proven = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
+        let raised = within(proven) > durable || within(reported) > self.committed_prefix;
+        Ok(merged != known || raised)
     }
 
     /// The end that a forced end would fix from the evidence on record,
@@ -217,16 +230,9 @@ impl EpochView {
     }
 }
 
-// `said` checked against itself and against `known`, what the member said
-// before, or `None` where they cannot both be true.
-fn merge_tail(
-    durable: Offset,
-    known: Option<&TailReport>,
-    said: &TailReport,
-) -> Option<TailReport> {
-    let mut said = said.clone();
-    said.beyond.sort_unstable();
-    said.unavailable.sort_unstable();
+// `said` with its ranges joined, or `None` where it cannot be true of a
+// member that is proven durable through `durable`.
+fn sound(durable: Offset, said: &TailReport) -> Option<TailReport> {
     let mut above: Vec<OffsetRange> = Vec::new();
     above.extend(&said.beyond);
     above.extend(&said.unavailable);
@@ -238,8 +244,8 @@ fn merge_tail(
     // A range that touches the tail would have extended it.
     let after_hole = said
         .beyond
-        .first()
-        .is_none_or(|range| Some(range.first()) > said.tail.next());
+        .iter()
+        .all(|range| Some(range.first()) > said.tail.next());
     // Nothing is trimmed, so a report that starts above zero is missing
     // records it should hold.
     let from_start = said.floor == Offset::ZERO;
@@ -247,67 +253,21 @@ fn merge_tail(
     // Stores accept no hole, so a clean tail has nothing above it, and it
     // cannot end below what the member proved durable.
     let whole = !said.clean || (above.is_empty() && durable <= said.tail);
-    // A fenced member accepts nothing more: a clean tail never moves,
-    // damage can only shorten it, and nothing makes a dirty one clean.
-    let repeats = match known {
-        Some(earlier) if earlier.clean => {
-            said.tail == earlier.tail || (!said.clean && said.tail < earlier.tail)
-        }
-        Some(_) => !said.clean,
-        None => true,
-    };
-    if !(disjoint && above_tail && after_hole && from_start && sized && whole && repeats) {
-        return None;
-    }
-    Some(match known {
-        Some(earlier) => withdraw(earlier, said),
-        // Joined like every later one, so that a repeat of the first
-        // report leaves the record as it is.
-        None => TailReport {
-            beyond: union(said.beyond),
-            unavailable: union(said.unavailable),
-            ..said
-        },
+    (disjoint && above_tail && after_hole && from_start && sized && whole).then(|| TailReport {
+        beyond: union(said.beyond.clone()),
+        unavailable: union(said.unavailable.clone()),
+        ..said.clone()
     })
 }
 
-// `later` without anything that `earlier` or it says is damaged or gone.
-//
-// Reports carry no order, so the later one can be a delayed copy from
-// before the damage. That is why a member names what it lost: it stays
-// gone, whichever report comes first. What it verifies again it can prove
-// with a repair receipt.
-//
-// A later one that has more, where nothing was named as gone, is taken at
-// its word. If that is wrong, a record is looked for in vain. The other
-// way round one would be given up that is there.
-fn withdraw(earlier: &TailReport, later: TailReport) -> TailReport {
-    let mut withdrawn = without(&earlier.held(), &later.held());
-    withdrawn.extend(&earlier.unavailable);
-    withdrawn.extend(&later.unavailable);
-    let withdrawn = union(withdrawn);
-    let mut beyond = without(&later.held(), &withdrawn);
-    let from_start = beyond.first().map(OffsetRange::first) == Offset::ZERO.next();
-    let tail = match from_start {
-        true => beyond.remove(0).last(),
-        false => Offset::ZERO,
-    };
-    TailReport {
-        clean: later.clean,
-        floor: later.floor,
-        tail,
-        beyond,
-        unavailable: withdrawn,
-        committed: earlier.committed.max(later.committed),
-        // Between two reported tails the size is unknown. The larger one
-        // can only shrink the write budget.
-        retained_bytes: if tail == Offset::ZERO {
-            0
-        } else if tail == earlier.tail {
-            earlier.retained_bytes
-        } else {
-            later.retained_bytes
-        },
+// Whether a later boot of the member that reported `known` can report
+// `said`. A fenced member accepts nothing more: nothing joins a clean tail,
+// it stays or damage takes from it, and nothing makes a dirty one clean.
+fn can_follow(known: &TailReport, said: &TailReport) -> bool {
+    match (known.clean, said.clean) {
+        (true, true) => said.tail == known.tail,
+        (true, false) => without(&said.held(), &known.held()).is_empty(),
+        (false, clean) => !clean,
     }
 }
 
@@ -366,6 +326,13 @@ mod tests {
             },
             tail,
         }
+    }
+
+    // The same from a later boot of the node, at `slot`.
+    fn answer_of(node: u64, slot: u64, tail: TailReport) -> SealAnswer {
+        let mut answer = answer(node, Some(tail));
+        answer.fence.answered_by = boot(node, slot);
+        answer
     }
 
     // A fenced epoch of nodes 1 to 3 with these answers on record.
@@ -478,36 +445,89 @@ mod tests {
     }
 
     #[test]
-    fn a_later_report_takes_back_and_never_adds() {
-        let merge = |known: &MemberEvidence, tail: TailReport| {
-            known.merged(Offset::ZERO, &answer(1, Some(tail)))
+    fn the_report_of_the_latest_boot_counts_whichever_comes_first() {
+        // The first boot held eight records. The second could not read the
+        // last four, and names none as lost. The third reads them again,
+        // but for the sixth.
+        let mut holed = report(false, 5);
+        holed.beyond = vec![range(7, 8)];
+        holed.unavailable = vec![range(6, 6)];
+        let said = [report(false, 8), report(false, 4), holed];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let mut known = MemberEvidence::default();
+            let mut latest = 0;
+            // Each of them comes a second time.
+            for at in order.into_iter().chain(order) {
+                let boot = at as u64 + 1;
+                known = known
+                    .merged(Offset::ZERO, &answer_of(1, boot, said[at].clone()))
+                    .expect("no contradiction");
+                latest = latest.max(at);
+                assert_eq!(known.tail.as_ref(), Some(&said[latest]), "{order:?}");
+                assert_eq!(known.reported_by, Some(Slot(latest as u64 + 1)));
+            }
+        }
+        // A boot gives one report. What else comes in its name is no other.
+        let known = MemberEvidence::default()
+            .merged(Offset::ZERO, &answer_of(1, 5, report(false, 8)))
+            .expect("the first");
+        let again = answer_of(1, 5, report(false, 4));
+        assert_eq!(known.merged(Offset::ZERO, &again), Ok(known.clone()));
+        // The fence of the first answer stays, and one without a tail takes
+        // none away and is no report.
+        let mut fence = answer(1, None);
+        fence.fence.answered_by = boot(1, 15);
+        assert_eq!(known.merged(Offset::ZERO, &fence), Ok(known));
+        let fenced = MemberEvidence::default().merged(Offset::ZERO, &fence);
+        let expected = MemberEvidence {
+            fence: Some(fence.fence),
+            ..MemberEvidence::default()
         };
+        assert_eq!(fenced, Ok(expected));
+    }
+
+    #[test]
+    fn a_later_boot_cannot_have_more_than_a_clean_tail_or_be_clean_after_dirt() {
         let refused = Err(Rejected::Contradiction { node: NodeId(1) });
-        let long = merge(&MemberEvidence::default(), report(false, 8)).expect("the first");
-        let short = merge(&long, report(false, 4)).expect("damage since");
-        let tail = short.tail.as_ref().expect("a tail");
-        assert_eq!(tail.tail, offset(4));
-        assert_eq!(tail.unavailable, [range(5, 8)]);
-        // The first report again, delayed, brings nothing back.
-        assert_eq!(merge(&short, report(false, 8)), Ok(short.clone()));
-        // Dirt is for good, and a clean tail does not move.
-        assert_eq!(merge(&short, report(true, 8)), refused);
-        let clean = merge(&MemberEvidence::default(), report(true, 8)).expect("the first");
-        assert_eq!(merge(&clean, report(true, 9)), refused);
-        assert_eq!(merge(&clean, report(true, 8)), Ok(clean.clone()));
-        assert!(merge(&clean, report(false, 6)).is_ok());
-        assert_eq!(
-            merge(&clean, report(false, 8)).map(|e| e.tail.map(|t| t.clean)),
-            Ok(Some(false))
-        );
+        let after = |known: TailReport, slot: u64, said: TailReport| {
+            MemberEvidence::default()
+                .merged(Offset::ZERO, &answer_of(1, 5, known))
+                .expect("the first")
+                .merged(Offset::ZERO, &answer_of(1, slot, said))
+        };
+        let tail = |merged: Result<MemberEvidence, Rejected>| {
+            merged.expect("no contradiction").tail.expect("a tail")
+        };
+        assert_eq!(after(report(false, 8), 6, report(true, 8)), refused);
+        assert_eq!(after(report(true, 8), 6, report(true, 9)), refused);
+        assert_eq!(after(report(true, 8), 6, report(true, 7)), refused);
+        assert_eq!(after(report(true, 8), 6, report(false, 9)), refused);
+        let mut above = report(false, 8);
+        above.beyond = vec![range(10, 12)];
+        assert_eq!(after(report(true, 8), 6, above), refused);
+        for said in [report(true, 8), report(false, 8), report(false, 6)] {
+            assert_eq!(tail(after(report(true, 8), 6, said.clone())), said);
+        }
+        // What an earlier boot said was true then: that it was clean, or
+        // held more, is no contradiction.
+        for said in [report(true, 8), report(false, 9)] {
+            assert_eq!(
+                tail(after(report(false, 6), 4, said.clone())),
+                report(false, 6)
+            );
+            assert_eq!(tail(after(report(true, 6), 4, said)), report(true, 6));
+        }
         // A clean tail below what the member proved durable is none.
         let short = answer(1, Some(report(true, 3)));
         assert_eq!(MemberEvidence::default().merged(offset(4), &short), refused);
-        // The fence of the first answer stays, and one without a tail
-        // takes none away.
-        let mut later = answer(1, None);
-        later.fence.answered_by = boot(1, 15);
-        assert_eq!(clean.merged(offset(8), &later), Ok(clean));
     }
 
     #[test]
@@ -548,30 +568,33 @@ mod tests {
         let epoch = fenced(&[split.clone(), fence.clone()]);
         assert_eq!(epoch.would_learn(&split), Ok(false));
         assert_eq!(epoch.would_learn(&fence), Ok(false));
-        // Another boot that says the same says nothing new. A tail for a
-        // fence, a shorter tail and a higher commit do.
+        // That a later boot says the same is news, since nothing earlier
+        // counts from then on. So are a tail for a fence and a shorter tail,
+        // but not one in the name of the same boot.
         let mut again = split.clone();
         again.fence.answered_by = boot(1, 15);
-        assert_eq!(epoch.would_learn(&again), Ok(false));
+        assert_eq!(epoch.would_learn(&again), Ok(true));
         let tail = answer(2, Some(report(false, 1)));
         assert_eq!(epoch.would_learn(&tail), Ok(true));
+        let shorter = report(false, 3);
         assert_eq!(
-            epoch.would_learn(&answer(1, Some(report(false, 3)))),
+            epoch.would_learn(&answer_of(1, 15, shorter.clone())),
             Ok(true)
         );
-        if let Some(tail) = &mut again.tail {
-            tail.committed = offset(2);
-        }
-        assert_eq!(epoch.would_learn(&again), Ok(true));
-        // A tail longer than the one on record adds nothing to it, and
-        // still proves how far the member once was durable.
-        let mut gone = report(false, 4);
-        gone.unavailable = vec![range(5, 8)];
-        let mut epoch = fenced(&[answer(1, Some(gone))]);
-        let longer = answer(1, Some(report(false, 8)));
+        assert_eq!(epoch.would_learn(&answer(1, Some(shorter))), Ok(false));
+        // An earlier boot adds nothing to the tail, and still proves how
+        // far the member once was durable and what was committed.
+        let mut epoch = fenced(&[answer_of(1, 15, report(false, 4))]);
+        let mut longer = report(false, 8);
+        longer.committed = offset(6);
+        let longer = answer(1, Some(longer));
         assert_eq!(epoch.would_learn(&longer), Ok(true));
         epoch.durable[0] = offset(8);
+        assert_eq!(epoch.would_learn(&longer), Ok(true));
+        epoch.committed_prefix = offset(6);
         assert_eq!(epoch.would_learn(&longer), Ok(false));
+        epoch.durable[0] = offset(7);
+        assert_eq!(epoch.would_learn(&longer), Ok(true));
         // Another boot than the one that was assigned is no member.
         let mut stranger = split;
         stranger.fence.member = boot(1, 15);
@@ -669,7 +692,7 @@ mod tests {
         epoch.durable = vec![offset(5), offset(5), Offset::ZERO];
         assert_eq!(epoch.would_learn(&long), Ok(false));
         // That it has less is.
-        let shorter = answer(1, Some(report(false, 4)));
+        let shorter = answer_of(1, 15, report(false, 4));
         assert_eq!(epoch.would_learn(&shorter), Ok(true));
         // A commit past the end still contradicts the clean tail there.
         let mut told = report(false, 7);
@@ -700,7 +723,7 @@ mod tests {
         let mut holed = report(false, 4);
         holed.beyond = vec![range(6, 7)];
         holed.unavailable = vec![range(5, 5)];
-        let said = answer(1, Some(holed));
+        let said = answer_of(1, 15, holed);
         assert_eq!(epoch.would_learn(&said), Ok(true));
         let record = &mut Arc::make_mut(&mut epoch.evidence).members[0];
         *record = record.merged(offset(0), &said).expect("it can be");
