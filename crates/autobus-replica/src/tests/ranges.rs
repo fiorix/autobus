@@ -142,6 +142,23 @@ impl Host {
         };
         Ok(page)
     }
+
+    // The page ends right in front of `gap` with nothing of it, and whoever
+    // goes on from there is refused.
+    fn page_ends_at(&mut self, mut request: Fetch, gap: OffsetRange) {
+        let last = offset(gap.first().get() - 1);
+        let page = self.page(request.clone()).unwrap();
+        assert_eq!(page.scanned_through, last);
+        let offsets: Vec<Offset> = match page.items {
+            ReadItems::Records(records) => records.iter().map(|r| r.position().offset()).collect(),
+            ReadItems::Ids(hits) => hits.iter().map(|hit| hit.offset).collect(),
+        };
+        let served = OffsetRange::new(request.call.range.first(), last).unwrap();
+        assert!(offsets.iter().all(|at| served.contains(*at)), "{offsets:?}");
+        assert_eq!(offsets.len() as u64, served.len());
+        request.call.range = OffsetRange::new(gap.first(), request.call.range.last()).unwrap();
+        assert_eq!(self.page(request), Err(RangeError::Unavailable(gap)));
+    }
 }
 
 #[test]
@@ -157,10 +174,7 @@ fn no_read_beyond_commit_even_when_flushed_and_no_commit_regression() {
     host.flush();
     let mut request = fetch(call(span(1, 2)));
     assert_eq!(host.replica.open_committed(request.call.key), offset(1));
-    assert_eq!(
-        host.page(request.clone()),
-        Err(RangeError::Unavailable(span(2, 2)))
-    );
+    host.page_ends_at(request.clone(), span(2, 2));
     host.send(origin(LinkClass::Data, 1), commit(2));
     host.send(origin(LinkClass::Data, 1), commit(1));
     assert_eq!(host.replica.open_committed(request.call.key), offset(2));
@@ -292,10 +306,7 @@ fn loss_hides_the_unrecovered_suffix_and_ids_require_complete_location_coverage(
         range: span(2, 3),
     });
     host.replica.on_view(view(epoch.clone(), 12));
-    assert_eq!(
-        host.page(ids.clone()),
-        Err(RangeError::Unavailable(span(2, 3)))
-    );
+    host.page_ends_at(ids.clone(), span(2, 3));
     epoch.locations.insert(
         0,
         Location {
@@ -334,10 +345,7 @@ fn a_dirty_restart_caps_reads_but_can_verify_the_whole_surviving_range() {
     call.to = host.replica.boot;
     assert!(host.page(fetch(call)).is_ok());
     call.range = span(1, 3);
-    assert_eq!(
-        host.page(fetch(call)),
-        Err(RangeError::Unavailable(span(2, 3)))
-    );
+    host.page_ends_at(fetch(call), span(2, 3));
     assert!(
         matches!(host.query(Request::Verify(call)), Ok(RangeDone::Verified(r)) if r.holder == host.replica.boot)
     );

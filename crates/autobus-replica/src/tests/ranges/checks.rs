@@ -81,13 +81,34 @@ fn local_tail_cannot_extend_the_decision_or_fill_a_declared_gap() {
         .losses
         .push(LossRange::bounded(span(2, 2)));
     host.replica.on_view(view(epoch, 12));
-    assert_eq!(
-        host.page(fetch(decided_call(span(1, 3)))),
-        Err(RangeError::Unavailable(span(2, 2)))
-    );
+    host.page_ends_at(fetch(decided_call(span(1, 3))), span(2, 2));
     for at in [1, 3] {
         assert!(host.page(fetch(decided_call(span(at, at)))).is_ok());
     }
+}
+
+#[test]
+fn a_page_gives_out_no_more_than_may_be_when_it_is_read() {
+    let mut host = Host::new();
+    host.write(3);
+    host.flush();
+    host.send(origin(LinkClass::Data, 1), commit(3));
+    let link = origin(LinkClass::Bulk, 1);
+    let request = fetch(call(span(1, 3)));
+    assert!(host.page(request.clone()).is_ok());
+    // The disk is at it when the epoch closes with less on record.
+    host.out.clear();
+    host.send(link, Request::Fetch(request.clone()));
+    assert_eq!(host.replica.pending.len(), 1);
+    let mut closing = epoch();
+    closing.superseded = Some(Slot(9));
+    closing.phase = Phase::Closing;
+    closing.committed_prefix = offset(1);
+    host.replica.on_view(view(closing, 9));
+    assert_eq!(
+        host.receive(link, request.call),
+        Err(RangeError::Unavailable(span(2, 3)))
+    );
 }
 
 #[test]
@@ -123,10 +144,7 @@ fn pages_require_the_right_shard_slot_selection_and_member() {
     closing.phase = Phase::Closing;
     closing.committed_prefix = offset(1);
     host.replica.on_view(view(closing.clone(), 9));
-    assert_eq!(
-        host.page(fetch(call(span(1, 3)))),
-        Err(RangeError::Unavailable(span(2, 3)))
-    );
+    host.page_ends_at(fetch(call(span(1, 3))), span(2, 3));
     assert!(host.page(fetch(call(span(1, 1)))).is_ok());
     closing.replicas.remove(1);
     host.replica.on_view(view(closing, 10));

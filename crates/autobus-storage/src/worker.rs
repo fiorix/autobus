@@ -39,7 +39,7 @@ pub(crate) enum Output {
     Written(io::Result<Vec<Arc<Block>>>, bool, Update),
     Rejected(StoreError),
     Fatal(io::Error),
-    Read(Ticket, read::Result),
+    Read(Ticket, read::Outcome),
     Capacity(io::Result<bool>, Update),
 }
 
@@ -63,14 +63,15 @@ impl Installation {
             let path = data_path(addr.part);
             step().await;
             let bytes = slot
-                .read(d, &path, addr.offset, addr.len as usize)
+                .probe(d, &path, addr.offset, addr.len as usize)
                 .map_err(|e| {
                     eprintln!("compare copy in {path}: {e}");
                     StoreError::Io
                 })?;
-            let Ok(decoded) = block::decode(bytes, addr) else {
-                // A damaged block is a hole. Only verified records can
-                // contradict the source or satisfy part of the install.
+            let Some(Ok(decoded)) = bytes.map(|bytes| block::decode(bytes, addr)) else {
+                // A damaged block is a hole, and so is one the disk does
+                // not give back. Only verified records can contradict the
+                // source or satisfy part of the install.
                 continue;
             };
             if decoded.stamp != entry.stamp {

@@ -98,14 +98,31 @@ pub(crate) struct ReadSlot(Option<AlignedBuf>);
 
 impl ReadSlot {
     pub fn read(&mut self, d: &Device, path: &str, offset: u64, len: usize) -> io::Result<&[u8]> {
-        let buf = match self.0.take() {
+        let buf = self.room(d, len)?;
+        Ok(self.0.insert(d.read_into(path, offset, buf)?))
+    }
+
+    /// Like [`Device::probe`]: `None` is a span the disk does not give back.
+    pub fn probe(
+        &mut self,
+        d: &Device,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Option<&[u8]>> {
+        let buf = self.room(d, len)?;
+        let bytes = d.probe_into(path, offset, buf)?;
+        Ok(bytes.map(|buf| &**self.0.insert(buf)))
+    }
+
+    fn room(&mut self, d: &Device, len: usize) -> io::Result<AlignedBuf> {
+        match self.0.take() {
             Some(mut buf) if len <= buf.bytes.len() - buf.start => {
                 buf.len = len;
-                buf
+                Ok(buf)
             }
-            _ => AlignedBuf::new(len, d.alignment())?,
-        };
-        Ok(self.0.insert(d.read_into(path, offset, buf)?))
+            _ => AlignedBuf::new(len, d.alignment()),
+        }
     }
 }
 
@@ -115,9 +132,19 @@ impl Device {
     }
 
     // A bad sector makes just this span unavailable. Configuration,
-    // allocation and access failures must still stop startup.
+    // allocation and access failures must still stop startup, and say
+    // nothing of the bytes to a store that runs.
     pub fn probe(&self, path: &str, offset: u64, len: usize) -> io::Result<Option<AlignedBuf>> {
-        let buf = AlignedBuf::new(len, self.alignment())?;
+        self.probe_into(path, offset, AlignedBuf::new(len, self.alignment())?)
+    }
+
+    fn probe_into(
+        &self,
+        path: &str,
+        offset: u64,
+        buf: AlignedBuf,
+    ) -> io::Result<Option<AlignedBuf>> {
+        let len = buf.len();
         let (buf, result) = self.read_at(path, offset, buf);
         match result {
             Ok(n) if n == len => Ok(Some(buf)),

@@ -63,14 +63,14 @@ impl Threaded {
                 .spawn(move || {
                     let mut slot_buf = ReadSlot::default();
                     for (ticket, scan) in rx {
-                        let result = catch_unwind(AssertUnwindSafe(|| {
+                        let outcome = catch_unwind(AssertUnwindSafe(|| {
                             finish(scan.run_on(&device, &mut slot_buf))
                         }))
                         .unwrap_or_else(|_| {
                             slot_buf = ReadSlot::default();
-                            Err(StoreError::Io)
+                            StoreError::Io.into()
                         });
-                        let output = Output::Read(ticket, result);
+                        let output = Output::Read(ticket, outcome);
                         if send.send((Some(slot), output)).is_err() {
                             break;
                         }
