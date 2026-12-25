@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use autobus_core::codec::Decode;
 use autobus_core::peer::{LinkClass, Origin, PeerId};
-use autobus_core::registry::{HaltReason, RegistryClient, RegistryEvent, SubmitError};
+use autobus_core::registry::{
+    HaltReason, RegistryClient, RegistryEvent, SettingsChange, SubmitError,
+};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{RegistryMessage, RelayRefusal};
 
 use super::cluster::{Cluster, LONG, cluster};
+use super::moves::set_config;
 use super::network::{Sent, direct, engines, link_from};
 use super::*;
 use crate::Weather;
@@ -301,6 +304,93 @@ fn a_boot_goes_on_when_nobody_can_say_whether_the_old_process_runs() {
         let took = network.now().saturating_since(asked);
         assert!(took >= 5 * SECOND && took < 7 * SECOND, "{node}: {took:?}");
     }
+}
+
+/// Has a node count as gone after `node_timeout_ms`, and waits until all know.
+fn set_timeout(network: &mut Cluster, node_timeout_ms: u64) {
+    let change = SettingsChange {
+        node_timeout_ms: Some(node_timeout_ms),
+        store_timeout_ms: Some(node_timeout_ms / 2),
+        liveness_interval_ms: Some(node_timeout_ms / 10),
+        ..SettingsChange::default()
+    };
+    let first = NodeId(1);
+    let expect = network.view(first).cluster.configured;
+    let outcome = network.submit(first, set_config(expect, change, false));
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let all_know = |network: &mut Cluster| {
+        let up = network.up().into_iter();
+        let mut settings = up.map(|node| network.view(node).cluster.settings.clone());
+        settings.all(|settings| settings.node_timeout_ms == node_timeout_ms)
+    };
+    assert!(network.wait(SECOND, all_know));
+}
+
+#[test]
+fn what_waits_already_goes_by_the_timeout_as_it_is_now() {
+    // Five seconds are the timeout when it begins to wait.
+    for (timeout, boots) in [(1_500, false), (1_500, true), (9_000, false), (9_000, true)] {
+        let mut network = cluster(3, 0, 4, 5);
+        network.boot_all();
+        let node = NodeId(3);
+        if boots {
+            network.crash(node);
+            network.restart(node).expect("opens");
+        }
+        // It hears the others and nobody hears it, so nothing that it asks
+        // for gets done.
+        for other in [1, 2].map(NodeId) {
+            network.cut(node, other);
+        }
+        let asked = network.now();
+        let command = if boots {
+            network.boot_command(node, 9)
+        } else {
+            network.tick(node)
+        };
+        let request = network.send(node, command);
+        let registry = network.registry(node).expect("running");
+        let barrier = registry.read_barrier(asked);
+        network.pass(SECOND / 2);
+        set_timeout(&mut network, timeout);
+        let timeout = Duration::from_millis(timeout);
+        // The voter that takes a boot may have to wait itself.
+        let times = if boots { 2 } else { 1 };
+        for (request, expected) in [(barrier, timeout), (request, timeout * times)] {
+            let answer = network.answer(node, request);
+            assert!(
+                matches!(answer, Some(RegistryEvent::Unknown { .. })),
+                "{answer:?}"
+            );
+            let took = network.now().saturating_since(asked);
+            assert!(
+                took >= expected && took < expected + SECOND / 10,
+                "{took:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_boot_waits_no_longer_for_an_answer_than_the_timeout_is_now() {
+    let mut network = cluster(3, 1, 4, 6);
+    network.boot_all();
+    network.mute = true;
+    network.crash(OTHER);
+    network.restart(OTHER).expect("opens");
+    network.catch_up(OTHER);
+    let command = network.boot_command(OTHER, 9);
+    let asked = network.now();
+    let request = network.send(OTHER, command);
+    network.pass(SECOND / 2);
+    set_timeout(&mut network, 1_500);
+    let answer = network.answer(OTHER, request);
+    assert!(
+        matches!(answer, Some(RegistryEvent::Completed { .. })),
+        "{answer:?}"
+    );
+    let took = network.now().saturating_since(asked);
+    assert!(took >= 3 * SECOND / 2 && took < 5 * SECOND / 2, "{took:?}");
 }
 
 /// A cluster in which a new process of [`OTHER`] is about to replace the one

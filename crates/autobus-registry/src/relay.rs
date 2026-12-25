@@ -182,8 +182,8 @@ struct Carry {
     origin: Origin,
     sha256: [u8; 32],
     stage: Stage,
-    /// When it is not waited for any more.
-    until: MonoTime,
+    /// When this stage began.
+    since: MonoTime,
 }
 
 #[derive(Debug)]
@@ -238,41 +238,41 @@ impl Carried {
     }
 
     /// Notes a proposal that is handed to consensus now.
-    pub fn propose(&mut self, origin: Origin, id: ProposalId, payload: &Bytes, until: MonoTime) {
-        self.add(origin, id, payload, Stage::Proposed, until);
+    pub fn propose(&mut self, now: MonoTime, origin: Origin, id: ProposalId, payload: &Bytes) {
+        self.add(now, origin, id, payload, Stage::Proposed);
     }
 
     /// Notes a boot that waits for the answer to `probe`, which looks for
     /// the process of `boot`.
     pub fn hold(
         &mut self,
+        now: MonoTime,
         origin: Origin,
         id: ProposalId,
         payload: Bytes,
         (probe, boot): (u64, Slot),
-        until: MonoTime,
     ) {
         let stage = Stage::Held {
             probe,
             boot,
             payload: payload.clone(),
         };
-        self.add(origin, id, &payload, stage, until);
+        self.add(now, origin, id, &payload, stage);
     }
 
     fn add(
         &mut self,
+        now: MonoTime,
         origin: Origin,
         id: ProposalId,
         payload: &Bytes,
         stage: Stage,
-        until: MonoTime,
     ) {
         let carry = Carry {
             origin,
             sha256: hash(payload),
             stage,
-            until,
+            since: now,
         };
         self.all.insert((origin.peer.node, id), carry);
     }
@@ -287,11 +287,11 @@ impl Carried {
     }
 
     /// Lets a boot go on to consensus, and returns what to propose.
-    pub fn release(&mut self, name: &Name, until: MonoTime) -> Option<Bytes> {
+    pub fn release(&mut self, now: MonoTime, name: &Name) -> Option<Bytes> {
         let carry = self.all.get_mut(name)?;
         match std::mem::replace(&mut carry.stage, Stage::Proposed) {
             Stage::Held { payload, .. } => {
-                carry.until = until;
+                carry.since = now;
                 Some(payload)
             }
             Stage::Proposed => None,
@@ -348,22 +348,27 @@ impl Carried {
         refusal.is_some_and(|refusal| refusal.boot == boot && id.seq <= refusal.seq)
     }
 
-    pub fn deadline(&self) -> Option<MonoTime> {
-        self.all.values().map(|carry| carry.until).min()
+    /// When something here has waited for `patience`.
+    pub fn deadline(&self, patience: Duration) -> Option<MonoTime> {
+        let since = self.all.values().map(|carry| carry.since).min();
+        since.map(|since| since + patience)
     }
 
-    /// Boots that waited long enough for an answer.
-    pub fn overdue(&self, now: MonoTime) -> Vec<Name> {
-        let overdue =
-            |carry: &Carry| carry.until <= now && matches!(carry.stage, Stage::Held { .. });
+    /// Boots that waited for `patience` without an answer.
+    pub fn overdue(&self, now: MonoTime, patience: Duration) -> Vec<Name> {
+        let overdue = |carry: &Carry| {
+            carry.since + patience <= now && matches!(carry.stage, Stage::Held { .. })
+        };
         let all = self.all.iter().filter(|(_, carry)| overdue(carry));
         all.map(|(name, _)| *name).collect()
     }
 
-    /// Forgets what was not decided in time. Nobody waits for it any more.
-    pub fn expire(&mut self, now: MonoTime) {
-        self.all
-            .retain(|_, carry| carry.until > now || matches!(carry.stage, Stage::Held { .. }));
+    /// Forgets what was not decided within `patience`. Nobody waits for it
+    /// any more.
+    pub fn expire(&mut self, now: MonoTime, patience: Duration) {
+        self.all.retain(|_, carry| {
+            carry.since + patience > now || matches!(carry.stage, Stage::Held { .. })
+        });
     }
 }
 

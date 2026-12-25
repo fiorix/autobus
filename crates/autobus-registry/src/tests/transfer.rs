@@ -380,7 +380,7 @@ fn a_voter_carries_only_so_many_and_each_for_its_sender() {
     for seq in 0..256 {
         let known = carried.look_up(origin(1), &name(seq), &payload);
         assert_eq!(known, Known::No);
-        carried.propose(origin(1), name(seq), &payload, at(5));
+        carried.propose(at(0), origin(1), name(seq), &payload);
     }
     let look_up = |carried: &mut Carried, seq| carried.look_up(origin(2), &name(seq), &payload);
     assert_eq!(look_up(&mut carried, 256), Known::Full);
@@ -402,11 +402,14 @@ fn a_voter_carries_only_so_many_and_each_for_its_sender() {
     assert_eq!(known, Known::No);
     assert_eq!(look_up(&mut carried, 0), Known::No);
 
-    carried.expire(at(4));
+    // How long is long enough can change on the way.
+    let patience = Duration::from_secs(5);
+    assert_eq!(carried.deadline(patience), Some(at(5)));
+    carried.expire(at(4), patience);
     assert_eq!(look_up(&mut carried, 1), Known::Pending);
-    carried.expire(at(5));
+    carried.expire(at(4), Duration::from_secs(4));
     assert_eq!(look_up(&mut carried, 1), Known::No);
-    assert_eq!(carried.deadline(), None);
+    assert_eq!(carried.deadline(patience), None);
 }
 
 #[test]
