@@ -14,7 +14,7 @@ use crate::id::{EpochKey, Incarnation, Member, Offset, Slot};
 use crate::queue::QueueName;
 use crate::range::OffsetRange;
 use crate::record::Record;
-use crate::registry::{FenceReceipt, RepairReceipt, TailReport};
+use crate::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
 use crate::time::MonoTime;
 use crate::{codec_enum, codec_struct};
 
@@ -140,11 +140,36 @@ pub enum StoreOp {
         /// delayed store.
         capped: Vec<EpochKey>,
     },
+    /// Tells the store what is trimmed, by the registry state its node has
+    /// applied. Replies [`StoreReply::Done`] at once.
+    ///
+    /// The store refuses with [`StoreError::Trimmed`] what reaches below a
+    /// floor and deletes a file once nothing in it is still needed. The
+    /// node tells it every floor after the boot has begun, and then what
+    /// has changed. A floor never falls: one below what the store knows is
+    /// passed over.
+    SetFloors {
+        /// The registry slot they are taken from.
+        applied: Slot,
+        /// At most one for each shard and generation.
+        floors: Vec<Floor>,
+    },
     /// Stops accepting appends while fences and seals still run.
     Drain,
     /// Flushes, syncs the clean marker of this boot and releases the store.
     /// Replies [`StoreReply::Done`]. Nothing may follow it.
     Shutdown,
+}
+
+/// How far one shard is trimmed, as its stores are told.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Floor {
+    /// The oldest epoch of which something may be left. Every lower epoch of
+    /// the same shard and generation is trimmed whole. Of another
+    /// generation nothing is said.
+    pub key: EpochKey,
+    /// What of it is trimmed.
+    pub trimmed: Trimmed,
 }
 
 /// One page of a copy of a decided epoch, for a store that lacks it.
@@ -467,7 +492,10 @@ pub struct Survivor {
     pub clean: bool,
     /// Whether a fence is recorded.
     pub fenced: bool,
-    /// The verified contiguous durable tail.
+    /// The floor the store has on record: everything through it is trimmed,
+    /// and nothing below counts as damaged.
+    pub floor: Offset,
+    /// The verified contiguous durable tail. Never below the floor.
     pub durable: Offset,
     /// Verified durable ranges above `durable`.
     pub beyond: Vec<OffsetRange>,

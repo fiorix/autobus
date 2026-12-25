@@ -24,15 +24,21 @@ use crate::registry::{
 /// and so is whatever followed it, which nobody knows. With no member at
 /// all everything is lost.
 ///
+/// What is trimmed, through `floor`, is neither held nor lost: the end is
+/// never below it, and a loss begins after it.
+///
 /// # Errors
 ///
 /// The members without a report, in the order given, if no tail is clean.
-pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Vec<NodeId>> {
+pub fn end_of(
+    floor: Offset,
+    tails: &[(NodeId, Option<&TailReport>)],
+) -> Result<ReviewedEnd, Vec<NodeId>> {
     let reports = || tails.iter().filter_map(|(_, tail)| *tail);
     let clean = reports().filter(|tail| tail.clean).map(|tail| tail.tail);
     if let Some(end) = clean.min() {
         return Ok(ReviewedEnd {
-            end,
+            end: end.max(floor),
             losses: Vec::new(),
         });
     }
@@ -44,9 +50,10 @@ pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Ve
     if !missing.is_empty() {
         return Err(missing);
     }
-    let held = union(reports().flat_map(TailReport::held).collect());
-    let end = held.last().map_or(Offset::ZERO, OffsetRange::last);
-    let all: Vec<OffsetRange> = OffsetRange::after(Offset::ZERO, end).into_iter().collect();
+    let held = reports().flat_map(TailReport::held);
+    let held = union(held.filter_map(|held| above(floor, held)).collect());
+    let end = held.last().map_or(floor, OffsetRange::last);
+    let all: Vec<OffsetRange> = OffsetRange::after(floor, end).into_iter().collect();
     let holes = without(&all, &held).into_iter().map(LossRange::bounded);
     let rest = end.next().and_then(LossRange::unknown_tail);
     Ok(ReviewedEnd {
@@ -55,18 +62,25 @@ pub fn end_of(tails: &[(NodeId, Option<&TailReport>)]) -> Result<ReviewedEnd, Ve
     })
 }
 
+// What of `range` lies above `floor`.
+fn above(floor: Offset, range: OffsetRange) -> Option<OffsetRange> {
+    OffsetRange::after(floor, Offset::MAX).and_then(|kept| intersect(range, kept))
+}
+
 impl TailReport {
-    /// What the member holds: its prefix, and what it has beyond a hole.
+    /// What the member holds: its prefix above the floor it knew, and what
+    /// it has beyond a hole.
     pub fn held(&self) -> Vec<OffsetRange> {
-        let prefix = OffsetRange::after(Offset::ZERO, self.tail);
+        let prefix = OffsetRange::after(self.floor, self.tail);
         let all = prefix.into_iter().chain(self.beyond.iter().copied());
         union(all.collect())
     }
 }
 
 impl MemberEvidence {
-    /// This evidence with `answer` of the same member added, where the
-    /// member is proven durable through `durable`.
+    /// This evidence with `answer` of the same member added, where the epoch
+    /// is trimmed through `floor` and the member is proven durable through
+    /// `durable`.
     ///
     /// The first fence stays: the refusal is permanent and a repeat adds
     /// nothing. Of the tails that of the latest boot stays, whichever comes
@@ -79,7 +93,12 @@ impl MemberEvidence {
     ///
     /// [`Rejected::Contradiction`] naming the member, for a tail that cannot
     /// be true, by itself or after the one on record.
-    pub fn merged(&self, durable: Offset, answer: &SealAnswer) -> Result<Self, Rejected> {
+    pub fn merged(
+        &self,
+        floor: Offset,
+        durable: Offset,
+        answer: &SealAnswer,
+    ) -> Result<Self, Rejected> {
         let mut merged = self.clone();
         merged.fence = self.fence.or(Some(answer.fence));
         let Some(said) = &answer.tail else {
@@ -87,7 +106,7 @@ impl MemberEvidence {
         };
         let node = answer.fence.member.node;
         let refused = Rejected::Contradiction { node };
-        let said = sound(durable, said).ok_or(refused.clone())?;
+        let said = sound(floor, durable, said).ok_or(refused.clone())?;
         let boot = Some(answer.fence.answered_by.boot_slot);
         // Both have to be true, each in its boot, whichever comes first.
         let agree = self
@@ -134,7 +153,7 @@ impl EpochView {
         };
         let known = self.evidence.members.get(at).cloned().unwrap_or_default();
         let durable = self.durable.get(at).copied().unwrap_or(Offset::ZERO);
-        let merged = known.merged(durable, answer)?;
+        let merged = known.merged(self.floor, durable, answer)?;
         let reported = answer.tail.as_ref().map_or(Offset::ZERO, |t| t.committed);
         let committed = self.committed_prefix.max(reported);
         // A clean tail holds everything that was committed.
@@ -194,7 +213,7 @@ impl EpochView {
         if !missing.is_empty() {
             return Err(Rejected::IncompleteEvidence { missing });
         }
-        end_of(&tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+        end_of(self.floor, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// The copies that are on record of an epoch whose end is fixed. Any
@@ -204,10 +223,13 @@ impl EpochView {
     /// A member counts with what it holds by its latest report, whatever
     /// the end was fixed from: it can have lost a record since, or be heard
     /// only now. One that never reported may still hold what it once proved
-    /// durable. What was copied since is in no report.
+    /// durable. What was copied since is in no report. Nothing that is
+    /// trimmed counts.
     pub fn copies(&self) -> Vec<Location> {
         let end = self.decision.as_ref().map(|decision| decision.end);
-        let kept = end.map(|end| OffsetRange::after(Offset::ZERO, end));
+        let Some(kept) = OffsetRange::after(self.floor, end.unwrap_or(Offset::MAX)) else {
+            return Vec::new();
+        };
         let mut copies = self.locations.clone();
         for (member, durable) in self.replicas.iter().zip(&self.durable) {
             let node = member.node;
@@ -216,12 +238,15 @@ impl EpochView {
                 Some(tail) => tail.held(),
                 None => Vec::from_iter(OffsetRange::after(Offset::ZERO, *durable)),
             };
-            let held = held.into_iter().filter_map(|held| match kept {
-                Some(kept) => intersect(held, kept?),
-                None => Some(held),
-            });
-            copies.extend(held.map(|range| Location { node, range }));
+            copies.extend(held.into_iter().map(|range| Location { node, range }));
         }
+        copies.retain_mut(|copy| match intersect(copy.range, kept) {
+            Some(range) => {
+                copy.range = range;
+                true
+            }
+            None => false,
+        });
         copies
     }
 
@@ -238,8 +263,9 @@ impl EpochView {
 }
 
 // `said` with its ranges joined, or `None` where it cannot be true of a
-// member that is proven durable through `durable`.
-fn sound(durable: Offset, said: &TailReport) -> Option<TailReport> {
+// member that is proven durable through `durable`, in an epoch that is
+// trimmed through `floor`.
+fn sound(floor: Offset, durable: Offset, said: &TailReport) -> Option<TailReport> {
     let mut above: Vec<OffsetRange> = Vec::new();
     above.extend(&said.beyond);
     above.extend(&said.unavailable);
@@ -253,14 +279,15 @@ fn sound(durable: Offset, said: &TailReport) -> Option<TailReport> {
         .beyond
         .iter()
         .all(|range| Some(range.first()) > said.tail.next());
-    // Nothing is trimmed, so a report that starts above zero is missing
-    // records it should hold.
-    let from_start = said.floor == Offset::ZERO;
-    let sized = (said.tail == Offset::ZERO) == (said.retained_bytes == 0);
+    // A store learns of a floor from the registry, so it knows none that is
+    // not on record. A report that starts above that lacks records it
+    // should hold.
+    let from_floor = said.floor <= floor.min(said.tail);
+    let sized = (said.tail == said.floor) == (said.retained_bytes == 0);
     // Stores accept no hole, so a clean tail has nothing above it, and it
     // cannot end below what the member proved durable.
     let whole = !said.clean || (above.is_empty() && durable <= said.tail);
-    (disjoint && above_tail && after_hole && from_start && sized && whole).then(|| TailReport {
+    (disjoint && above_tail && after_hole && from_floor && sized && whole).then(|| TailReport {
         beyond: union(said.beyond.clone()),
         unavailable: union(said.unavailable.clone()),
         ..said.clone()
@@ -348,7 +375,7 @@ mod tests {
         for answer in answers {
             let at = answer.fence.member.node.0 as usize - 1;
             members[at] = members[at]
-                .merged(Offset::ZERO, answer)
+                .merged(Offset::ZERO, Offset::ZERO, answer)
                 .expect("no contradiction");
         }
         let tail = |known: &MemberEvidence| known.tail.as_ref().map_or(Offset::ZERO, |t| t.tail);
@@ -358,6 +385,7 @@ mod tests {
             replicas: (1..=3).map(|node| boot(node, node)).collect(),
             dedup_window_ms: 0,
             created: Slot(8),
+            floor: Offset::ZERO,
             superseded: Some(Slot(9)),
             phase: Phase::Fenced,
             last_transition_ms: 0,
@@ -388,7 +416,7 @@ mod tests {
         let (dirty4, dirty9) = (report(false, 4), report(false, 9));
         let nodes = |tails: [Option<&TailReport>; 3]| {
             let numbered = (1..).map(NodeId).zip(tails);
-            end_of(&numbered.collect::<Vec<_>>())
+            end_of(Offset::ZERO, &numbered.collect::<Vec<_>>())
         };
         // A clean tail holds everything that was accepted, so nothing is
         // lost, whatever the others hold or do not say.
@@ -405,7 +433,7 @@ mod tests {
             nodes([None, Some(&dirty9), None]),
             Err(vec![NodeId(1), NodeId(3)])
         );
-        assert_eq!(end_of(&[]), Ok(lost_after(0)));
+        assert_eq!(end_of(Offset::ZERO, &[]), Ok(lost_after(0)));
     }
 
     #[test]
@@ -419,7 +447,7 @@ mod tests {
         };
         let end = |reports: [TailReport; 3]| {
             let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
-            end_of(&numbered.collect::<Vec<_>>()).expect("all have reported")
+            end_of(Offset::ZERO, &numbered.collect::<Vec<_>>()).expect("all have reported")
         };
         let without = |lost: &[(u64, u64)], last: u64| {
             let rest = LossRange::unknown_tail(offset(last + 1)).expect("tail");
@@ -475,7 +503,11 @@ mod tests {
             for at in order.into_iter().chain(order) {
                 let boot = at as u64 + 1;
                 known = known
-                    .merged(Offset::ZERO, &answer_of(1, boot, said[at].clone()))
+                    .merged(
+                        Offset::ZERO,
+                        Offset::ZERO,
+                        &answer_of(1, boot, said[at].clone()),
+                    )
                     .expect("no contradiction");
                 latest = latest.max(at);
                 assert_eq!(known.tail.as_ref(), Some(&said[latest]), "{order:?}");
@@ -484,16 +516,23 @@ mod tests {
         }
         // A boot gives one report. What else comes in its name is no other.
         let known = MemberEvidence::default()
-            .merged(Offset::ZERO, &answer_of(1, 5, report(false, 8)))
+            .merged(
+                Offset::ZERO,
+                Offset::ZERO,
+                &answer_of(1, 5, report(false, 8)),
+            )
             .expect("the first");
         let again = answer_of(1, 5, report(false, 4));
-        assert_eq!(known.merged(Offset::ZERO, &again), Ok(known.clone()));
+        assert_eq!(
+            known.merged(Offset::ZERO, Offset::ZERO, &again),
+            Ok(known.clone())
+        );
         // The fence of the first answer stays, and one without a tail takes
         // none away and is no report.
         let mut fence = answer(1, None);
         fence.fence.answered_by = boot(1, 15);
-        assert_eq!(known.merged(Offset::ZERO, &fence), Ok(known));
-        let fenced = MemberEvidence::default().merged(Offset::ZERO, &fence);
+        assert_eq!(known.merged(Offset::ZERO, Offset::ZERO, &fence), Ok(known));
+        let fenced = MemberEvidence::default().merged(Offset::ZERO, Offset::ZERO, &fence);
         let expected = MemberEvidence {
             fence: Some(fence.fence),
             ..MemberEvidence::default()
@@ -506,9 +545,9 @@ mod tests {
         let refused = Err(Rejected::Contradiction { node: NodeId(1) });
         let after = |known: TailReport, slot: u64, said: TailReport| {
             MemberEvidence::default()
-                .merged(Offset::ZERO, &answer_of(1, 5, known))
+                .merged(Offset::ZERO, Offset::ZERO, &answer_of(1, 5, known))
                 .expect("the first")
-                .merged(Offset::ZERO, &answer_of(1, slot, said))
+                .merged(Offset::ZERO, Offset::ZERO, &answer_of(1, slot, said))
         };
         let tail = |merged: Result<MemberEvidence, Rejected>| {
             merged.expect("no contradiction").tail.expect("a tail")
@@ -549,7 +588,10 @@ mod tests {
         assert_eq!(tail(after(damaged.clone(), 5, whole)), damaged);
         // A clean tail below what the member proved durable is none.
         let short = answer(1, Some(report(true, 3)));
-        assert_eq!(MemberEvidence::default().merged(offset(4), &short), refused);
+        assert_eq!(
+            MemberEvidence::default().merged(Offset::ZERO, offset(4), &short),
+            refused
+        );
     }
 
     #[test]
@@ -557,7 +599,11 @@ mod tests {
         let refused = |edit: fn(&mut TailReport)| {
             let mut tail = report(false, 4);
             edit(&mut tail);
-            let merged = MemberEvidence::default().merged(Offset::ZERO, &answer(1, Some(tail)));
+            let merged = MemberEvidence::default().merged(
+                Offset::ZERO,
+                Offset::ZERO,
+                &answer(1, Some(tail)),
+            );
             assert_eq!(merged, Err(Rejected::Contradiction { node: NodeId(1) }));
         };
         // A range that touches the tail, overlapping ones, one below the
@@ -574,6 +620,97 @@ mod tests {
             tail.clean = true;
             tail.unavailable = vec![range(5, 6)];
         });
+    }
+
+    #[test]
+    fn what_is_trimmed_is_neither_held_nor_lost() {
+        let floor = offset(10);
+        let holds = |from: u64, tail: u64, beyond: &[(u64, u64)]| {
+            let mut report = report(false, tail);
+            report.floor = offset(from);
+            report.retained_bytes = 100 * (tail - from);
+            report.beyond = beyond.iter().map(|(a, b)| range(*a, *b)).collect();
+            report
+        };
+        let end = |reports: &[TailReport]| {
+            let numbered = (1..).map(NodeId).zip(reports.iter().map(Some));
+            end_of(floor, &numbered.collect::<Vec<_>>()).expect("all have reported")
+        };
+        // Damage below the floor, seen by a member that did not know of the
+        // floor, is no hole. Neither is what the one that knew does not tell.
+        let kept = [holds(0, 3, &[(8, 20)]), holds(10, 15, &[])];
+        assert_eq!(end(&kept), lost_after(20));
+        // Nobody has the first record above it.
+        let holed = [holds(0, 3, &[(12, 20)]), holds(10, 10, &[(13, 14)])];
+        let mut expected = lost_after(20);
+        expected.losses.insert(0, LossRange::bounded(range(11, 11)));
+        assert_eq!(end(&holed), expected);
+        // With nothing left above it the loss begins right after it, also
+        // where nobody can be asked.
+        assert_eq!(end(&[holds(0, 3, &[]), holds(4, 9, &[])]), lost_after(10));
+        assert_eq!(end(&[]), lost_after(10));
+        let clean = ReviewedEnd {
+            end: floor,
+            losses: Vec::new(),
+        };
+        assert_eq!(end(&[report(true, 10)]), clean);
+    }
+
+    #[test]
+    fn a_store_knows_no_floor_that_is_not_on_record() {
+        let merged = |floor: u64, report: TailReport| {
+            MemberEvidence::default().merged(offset(floor), Offset::ZERO, &answer(1, Some(report)))
+        };
+        let told = |from: u64, tail: u64, bytes: u64| {
+            let mut report = report(true, tail);
+            report.floor = offset(from);
+            report.retained_bytes = bytes;
+            report
+        };
+        for (floor, from, tail, bytes) in [(10, 10, 10, 0), (10, 4, 12, 7), (10, 0, 12, 900)] {
+            let merged = merged(floor, told(from, tail, bytes));
+            assert!(merged.is_ok(), "{floor} {from} {tail} {bytes}: {merged:?}");
+        }
+        // One ahead of the registry, a tail below the floor, and a size that
+        // cannot be.
+        for (floor, from, tail, bytes) in [
+            (9, 10, 12, 200),
+            (10, 10, 9, 100),
+            (10, 10, 10, 1),
+            (10, 4, 12, 0),
+        ] {
+            let refused = Err(Rejected::Contradiction { node: NodeId(1) });
+            assert_eq!(merged(floor, told(from, tail, bytes)), refused);
+        }
+        // A later boot tells of less, as the floor has risen since.
+        let known = merged(10, told(0, 12, 900)).expect("the first");
+        let mut later = told(10, 12, 200);
+        later.clean = false;
+        let known = known.merged(offset(10), Offset::ZERO, &answer_of(1, 15, later.clone()));
+        assert_eq!(known.expect("it follows").tail, Some(later));
+    }
+
+    #[test]
+    fn a_copy_of_what_is_trimmed_does_not_count() {
+        let mut epoch = fenced(&[answer(1, Some(report(false, 9)))]);
+        epoch.durable[2] = offset(4);
+        epoch.locations = vec![
+            Location {
+                node: NodeId(4),
+                range: range(2, 6),
+            },
+            Location {
+                node: NodeId(5),
+                range: range(1, 5),
+            },
+        ];
+        epoch.floor = offset(5);
+        let copy = |node, first, last| Location {
+            node: NodeId(node),
+            range: range(first, last),
+        };
+        assert_eq!(epoch.copies(), [copy(4, 6, 6), copy(1, 6, 9)]);
+        assert_eq!(epoch.may_hold(range(1, 5)), BTreeSet::new());
     }
 
     #[test]
@@ -748,7 +885,9 @@ mod tests {
         let said = answer_of(1, 15, holed);
         assert_eq!(epoch.would_learn(&said), Ok(true));
         let record = &mut Arc::make_mut(&mut epoch.evidence).members[0];
-        *record = record.merged(offset(0), &said).expect("it can be");
+        *record = record
+            .merged(Offset::ZERO, offset(0), &said)
+            .expect("it can be");
         assert_eq!(epoch.would_learn(&said), Ok(false));
         assert_eq!(epoch.may_hold(range(5, 5)), BTreeSet::new());
         for held in [range(1, 4), range(4, 5), range(6, 6)] {
@@ -771,7 +910,9 @@ mod tests {
         // the epoch goes.
         let late = answer(3, Some(report(true, 9)));
         let record = &mut Arc::make_mut(&mut epoch.evidence).members[2];
-        *record = record.merged(offset(3), &late).expect("it can be");
+        *record = record
+            .merged(Offset::ZERO, offset(3), &late)
+            .expect("it can be");
         assert_eq!(epoch.may_hold(range(5, 5)), both);
         assert_eq!(epoch.copies().last(), Some(&copy(3, 1, 7)));
     }

@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader};
+use crate::codec_struct;
 use crate::id::{Epoch, EpochKey, GenerationId, Offset, ShardId, parse_canonical_u64};
 
 /// The position of one record in a shard: generation, epoch and offset.
@@ -68,6 +69,34 @@ impl Position {
             epoch: self.epoch,
             offset: self.offset,
         }
+    }
+}
+
+/// A place in the history of a shard: after every epoch before `epoch`,
+/// with the gaps among them, and after `offset` in it.
+///
+/// Unlike a [`Position`] it need not name a record. An epoch can end
+/// without one or be lost whole, and what lies before it can be gone all
+/// the same.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LogPoint {
+    /// The generation.
+    pub generation: GenerationId,
+    /// The epoch.
+    pub epoch: Epoch,
+    /// The offset in it, or zero for its start.
+    pub offset: Offset,
+}
+
+codec_struct!(LogPoint {
+    generation,
+    epoch,
+    offset
+});
+
+impl fmt::Display for LogPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.generation, self.epoch, self.offset)
     }
 }
 
