@@ -234,9 +234,12 @@ impl Partitions {
         if flush.batch.records.is_empty() {
             let (receipt, required_slot) =
                 flush.copy.as_ref().expect("empty batch is a copy retry");
-            // All records were compared on disk. A retry with no newer
-            // registry dependency needs no new payload or completion.
-            if *required_slot > journal.state.high {
+            // All records were compared on disk. A retry needs no new payload,
+            // and a completion only if the journal does not know all of it: an
+            // earlier one can have ended before it said so.
+            let known = journal.state.copies.get(&receipt.key);
+            let known = known.map_or(&[][..], Vec::as_slice);
+            if *required_slot > journal.state.high || !without(&receipt.ranges, known).is_empty() {
                 journal
                     .append(
                         d,
@@ -768,7 +771,8 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     let copies = merge_copies(copies);
     let mut lost = BTreeMap::new();
     for (&key, known) in &state.copies {
-        let here = copies.iter().filter(|copy| copy.key == key);
+        let at = copies.partition_point(|copy| copy.key < key);
+        let here = copies[at..].iter().take_while(|copy| copy.key == key);
         let own = coverage.get(&key).map_or(&[][..], |own| &own.spans);
         let here = here.map(|copy| copy.range).chain(own.iter().copied());
         let known = without(known, &union(here.collect()));

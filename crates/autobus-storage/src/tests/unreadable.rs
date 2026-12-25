@@ -1,9 +1,10 @@
 //! Files of which a start cannot make out all blocks.
 
-use super::removal::{parts, remove, two_files};
+use super::removal::{append_to, parts, remove, second, two_files};
 use super::*;
 use crate::io::Device;
 use crate::journal::{Journal, State};
+use autobus_core::hash::shard_of;
 use std::sync::Arc;
 
 #[test]
@@ -22,7 +23,7 @@ fn a_file_with_a_header_that_does_not_read_stays_while_anything_is_missing() {
         [range(1, 3), range(7, 9)]
     );
     // The epoch is not clean, so nobody knows how far it went here.
-    for through in [8, 9] {
+    for through in [3, 6, 8, 9] {
         raise(&mut s, through);
         remove(&mut s);
         assert_eq!(parts(&d), [1, 2]);
@@ -348,18 +349,7 @@ fn a_block_that_is_trimmed_can_be_made_out() {
     };
     copy(&mut s, 1);
     copy(&mut s, 4);
-    let next = Member {
-        key: EpochKey {
-            epoch: Epoch::new(2).unwrap(),
-            ..member().key
-        },
-        ..member()
-    };
-    let StoreOp::Append(mut op) = append(1, 1) else {
-        unreachable!()
-    };
-    op.member = next;
-    op.records = vec![removal::Rig::record(next.key, 1)];
+    let op = append_to(second(), 1);
     call(&mut s, StoreOp::Append(op)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     copy(&mut s, 7);
@@ -376,4 +366,135 @@ fn a_block_that_is_trimmed_can_be_made_out() {
     let s = d.open(config()).unwrap();
     assert_eq!(s.pin_usage().unreadable_bytes, 0);
     assert_eq!(d.bytes(&path).unwrap().len(), len);
+}
+
+// An install writes its records, and the store stops before the journal
+// says so. The next one finds all of them, and has nothing to write.
+#[test]
+fn a_copy_that_was_here_already_is_on_record_as_well() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    let install = || StoreOp::Install(install::page(1, 3, None));
+    call(&mut s, StoreOp::Install(install::page(5, 6, None))).unwrap();
+    s.submit(install(), NOW).unwrap();
+    while damage::written(&d).len() < 2 {
+        assert!(s.step(Worker::Flusher));
+    }
+    drop(s);
+    let d = d.after_process_loss();
+    let mut s = d.open(config()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    let receipt = call(&mut s, install()).unwrap();
+    assert!(matches!(receipt, StoreReply::Verified(_)));
+    assert_eq!(damage::written(&d).len(), 2);
+    drop(s);
+    d.crash();
+    let known = &on_record(&d).copies[&member().key];
+    assert_eq!(known, &[range(1, 3), range(5, 6)]);
+
+    // Another one that finds all of it has nothing new to say.
+    let mut s = d.open(config()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(41))).unwrap();
+    let before = d.bytes("meta.journal").unwrap();
+    call(&mut s, install()).unwrap();
+    assert_eq!(d.bytes("meta.journal").unwrap(), before);
+}
+
+// A node with copies of an epoch and an open epoch of its own for each of
+// very many shards, and one block that nobody can make out. Every epoch is
+// looked at once for all the floors that rise, not once for each of them.
+#[test]
+#[ignore = "writes 65,536 copies"]
+fn a_start_and_a_floor_are_quick_with_very_many_epochs() {
+    const MANY: u32 = 65_536;
+    let config = Config {
+        shards: MANY,
+        buffer_bytes: 1 << 17,
+        segment_bytes: 1 << 17,
+        partition_bytes: 1 << 19,
+        index_bytes: 1 << 19,
+        checkpoint_bytes: 1 << 24,
+        ..config()
+    };
+    let mut queues = vec![None; MANY as usize];
+    let mut left = MANY;
+    for n in 0.. {
+        let name = QueueName::new(&format!("q{n}")).unwrap();
+        let queue = &mut queues[shard_of(&name, MANY).0 as usize];
+        if queue.is_none() {
+            *queue = Some(name);
+            left -= 1;
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    let of = |shard: u32, epoch| {
+        let key = EpochKey {
+            shard: ShardId(shard),
+            epoch: Epoch::new(epoch).unwrap(),
+            ..member().key
+        };
+        let record = Record::new(RecordFields {
+            position: Position::new(key.generation, key.epoch, off(1)).unwrap(),
+            queue: queues[shard as usize].clone().unwrap(),
+            timestamp_ms: 1,
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"one"),
+            msg_id: None,
+        });
+        (key, vec![record])
+    };
+    let d = Memory::default();
+    let mut s = d.open(config.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for shard in 0..MANY {
+        let (key, records) = of(shard, 1);
+        let copy = Install {
+            key,
+            range: range(1, 1),
+            records,
+            ..install::page(1, 1, None)
+        };
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+        let (key, records) = of(shard, 2);
+        let append = Append {
+            member: Member { key, ..member() },
+            required_slot: Slot(12),
+            committed: off(0),
+            records,
+        };
+        while let Err(error) = s.submit(StoreOp::Append(append.clone()), NOW) {
+            assert_eq!(error, StoreError::Busy);
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+    }
+    call(&mut s, StoreOp::Flush).unwrap();
+    drop(s);
+    d.crash();
+    d.corrupt(FILE, 0, 0x80).unwrap();
+
+    let begun = std::time::Instant::now();
+    let mut s = d.open(config).unwrap();
+    let start = begun.elapsed();
+    let found = s.startup();
+    assert_eq!(found.epochs.len(), MANY as usize);
+    assert_eq!(found.copies.len(), MANY as usize - 1);
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    let files = parts(&d).len();
+    let begun = std::time::Instant::now();
+    for shard in 0..MANY {
+        let floors = vec![Floor {
+            key: of(shard, 2).0,
+            trimmed: Trimmed::Whole,
+        }];
+        let applied = Slot(10_000);
+        call(&mut s, StoreOp::SetFloors { applied, floors }).unwrap();
+        remove(&mut s);
+    }
+    let rise = begun.elapsed() / MANY;
+    println!("{files} files: a start takes {start:?}, a floor {rise:?}");
+    assert_eq!(parts(&d), []);
+    assert!(start < Duration::from_secs(60), "{start:?}");
+    assert!(rise < Duration::from_millis(1), "{rise:?}");
 }

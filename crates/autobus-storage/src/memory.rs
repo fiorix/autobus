@@ -140,6 +140,14 @@ impl Memory {
     pub fn inject(&self, fault: Fault) {
         self.image().fault = Some(fault);
     }
+    /// Whether the fault still waits for its operation.
+    pub fn is_armed(&self) -> bool {
+        self.image().fault.is_some()
+    }
+    /// Takes the pending fault back.
+    pub fn disarm(&self) {
+        self.image().fault = None;
+    }
     /// Simulates crossing the free space reserve.
     pub fn set_full(&self, full: bool) {
         self.image().full = full;

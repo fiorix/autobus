@@ -16,6 +16,8 @@ pub(super) struct Written {
     pub(super) at: usize,
     // The offsets of each chunk, and where its bytes begin.
     pub(super) chunks: Vec<(usize, Vec<u64>)>,
+    // The epoch that each of them is of.
+    pub(super) keys: Vec<EpochKey>,
 }
 
 impl Written {
@@ -50,6 +52,7 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
                 path: path.clone(),
                 at,
                 chunks,
+                keys: header.chunks.iter().map(|chunk| chunk.key).collect(),
             });
             at += header.address.len as usize;
         }

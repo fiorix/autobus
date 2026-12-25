@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
+use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -124,6 +125,12 @@ enum AfterRead {
     Verify(RepairReceipt),
 }
 
+#[derive(Clone, Copy)]
+enum Missing {
+    Epoch(EpochKey),
+    Copy(EpochKey),
+}
+
 enum Barrier {
     Flush(Ticket),
     Seal(Ticket, Member),
@@ -157,6 +164,8 @@ pub struct Store {
     ticket: u64,
     events: VecDeque<StoreEvent>,
     epochs: BTreeMap<EpochKey, Epoch>,
+    // What was missing the last time that anybody looked.
+    missing: Option<Missing>,
     // Of the state from which the floors are.
     trimmed_at: Slot,
     // Files on their way out, one at a time, those that would not go, and
@@ -280,6 +289,7 @@ impl Store {
             ticket: 0,
             events: VecDeque::new(),
             epochs,
+            missing: None,
             trimmed_at: Slot::default(),
             leaving: VecDeque::new(),
             stuck: Vec::new(),
@@ -885,13 +895,10 @@ impl Store {
         if !self.pins.is_due() || self.boot.is_none() || self.shutdown {
             return;
         }
-        let floors = &self.pins.floors;
-        // Of an epoch that is not clean there can be more than is on record.
-        let mut epochs = self.epochs.iter();
-        let mut lost = self.lost.iter();
-        let missing = epochs.any(|(key, e)| e.dirty && !floors.whole(*key))
-            || lost.any(|(key, lost)| !above(floors.of(*key), lost).is_empty());
-        let parts = self.pins.trimmed(missing);
+        let (mut parts, unknown) = self.pins.trimmed();
+        if !unknown.is_empty() && !self.is_any_missing() {
+            parts.extend(unknown);
+        }
         if parts.is_empty() {
             return;
         }
@@ -917,6 +924,34 @@ impl Store {
             retired,
         };
         self.changes.push((entry, None));
+    }
+
+    // Whether there is anything that a block can have that nobody can make
+    // out. Floors rise all the time, and there can be very many epochs, so
+    // this goes on from where it found something the last time.
+    fn is_any_missing(&mut self) -> bool {
+        let floors = &self.pins.floors;
+        // Of an epoch that is not clean there can be more than is on record.
+        let epochs = |from| {
+            let epochs = self.epochs.range((from, Unbounded));
+            let dirty = epochs.filter(|(key, e)| e.dirty && !floors.whole(**key));
+            dirty.map(|(key, _)| Missing::Epoch(*key))
+        };
+        let copies = |from| {
+            let copies = self.lost.range((from, Unbounded));
+            let lost = copies.filter(|(key, lost)| !above(floors.of(**key), lost).is_empty());
+            lost.map(|(key, _)| Missing::Copy(*key))
+        };
+        let (epoch, copy) = match self.missing {
+            Some(Missing::Epoch(key)) => (Some(Included(key)), Unbounded),
+            Some(Missing::Copy(key)) => (None, Included(key)),
+            None => (Some(Unbounded), Unbounded),
+        };
+        let ahead = epoch.into_iter().flat_map(epochs).chain(copies(copy));
+        let mut all = ahead.chain(epochs(Unbounded)).chain(copies(Unbounded));
+        let found = all.next();
+        self.missing = found;
+        found.is_some()
     }
 
     fn given_up(&mut self, parts: Vec<u64>, retired: Vec<EpochKey>) {
@@ -1021,6 +1056,9 @@ impl Store {
             && self.now.saturating_since(self.probe_at) >= Duration::from_secs(1)
         {
             self.probe_at = self.now;
+            if self.full {
+                self.leave(Vec::new());
+            }
             // It could be the one that makes room.
             let needed = !self.full || !self.pins.is_open_trimmed();
             let now = self.now;

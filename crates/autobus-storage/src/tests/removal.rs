@@ -1,607 +1,13 @@
-use super::damage::Dice;
+use super::schedules::{SHARDS, record_of, small};
 use super::*;
 use crate::io::{Backend, Device};
 use crate::journal::Journal;
 use crate::trace::{JournalKind, Operation, Trace};
-use autobus_core::hash::shard_of;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const SHARDS: u32 = 3;
-
-fn small() -> Config {
-    Config {
-        shards: SHARDS,
-        checkpoint_bytes: 4_096,
-        ..config()
-    }
-}
-
 pub(super) fn parts(d: &Memory) -> Vec<u64> {
     d.partitions().unwrap()
-}
-
-fn queue_of(shard: ShardId) -> QueueName {
-    let mut names = (0..).map(|n| QueueName::new(&format!("q{n}")).unwrap());
-    names.find(|name| shard_of(name, SHARDS) == shard).unwrap()
-}
-
-// What the store has to have of an epoch.
-#[derive(Clone, Default)]
-struct Kept {
-    // As far as it said so, or what was copied.
-    held: BTreeSet<u64>,
-    member: Option<Member>,
-    accepted: u64,
-    floor: u64,
-}
-
-// A store beside the records that it may not lose. It is told floors, and
-// stops at any moment.
-pub(super) struct Rig {
-    d: Memory,
-    s: Store,
-    dice: Dice,
-    boot: Incarnation,
-    now: MonoTime,
-    slot: u64,
-    kept: BTreeMap<EpochKey, Kept>,
-    reading: BTreeMap<Ticket, ReadOp>,
-    copying: Option<(Ticket, EpochKey, u64, u64)>,
-    // The files, and those that were removed.
-    parts: BTreeSet<u64>,
-    removed: BTreeSet<u64>,
-    seen: BTreeMap<&'static str, u32>,
-}
-
-fn lose(d: Memory, power: bool, dice: &mut Dice) -> Memory {
-    if !power {
-        return d.after_process_loss();
-    }
-    d.settle_removals(|_| dice.roll(2) == 0);
-    d.crash();
-    d
-}
-
-// Sometimes there is a block that the next start cannot make out.
-fn misread_any(d: &Memory, dice: &mut Dice) -> Option<(String, usize)> {
-    let blocks = damage::written(d);
-    if blocks.is_empty() || dice.roll(3) != 0 {
-        return None;
-    }
-    let block = &blocks[dice.roll(blocks.len() as u64) as usize];
-    d.corrupt(&block.path, block.at, 0x80).unwrap();
-    Some((block.path.clone(), block.at))
-}
-
-const WHOLE: u64 = Offset::MAX.get();
-
-impl Rig {
-    fn new(seed: u64) -> Self {
-        let d = Memory::default();
-        let mut rig = Self {
-            s: d.open(small()).unwrap(),
-            d,
-            dice: Dice(seed),
-            boot: boot(1),
-            now: NOW,
-            slot: 100,
-            kept: BTreeMap::new(),
-            reading: BTreeMap::new(),
-            copying: None,
-            parts: BTreeSet::new(),
-            removed: BTreeSet::new(),
-            seen: BTreeMap::new(),
-        };
-        rig.begin();
-        rig
-    }
-
-    fn begin(&mut self) {
-        self.slot = self.slot.max(self.boot.boot_slot.0);
-        let begun = self.s.submit(StoreOp::BeginBoot(self.boot), self.now);
-        assert!(matches!(begun, Ok(Started::Pending(_))), "{begun:?}");
-        self.settle();
-    }
-
-    fn note(&mut self, what: &'static str) {
-        *self.seen.entry(what).or_default() += 1;
-    }
-
-    pub(super) fn record(key: EpochKey, n: u64) -> Record {
-        Record::new(RecordFields {
-            position: Position::new(key.generation, key.epoch, off(n)).unwrap(),
-            queue: queue_of(key.shard),
-            timestamp_ms: n,
-            headers: Bytes::new(),
-            payload: Bytes::from(vec![key.epoch.get() as u8 ^ n as u8; 128]),
-            msg_id: n.is_multiple_of(4).then(|| Bytes::from(format!("id-{n}"))),
-        })
-    }
-
-    // The epoch of a shard that records go to, or a new one.
-    fn current(&mut self) -> EpochKey {
-        let shard = ShardId(self.dice.roll(SHARDS.into()) as u32);
-        let generation = self.boot.generation;
-        let of_shard = |key: &&EpochKey| (key.generation, key.shard) == (generation, shard);
-        let last = self.kept.keys().rfind(of_shard).copied();
-        let ours = last.filter(|key| {
-            let of = &self.kept[key];
-            of.floor != WHOLE && of.member.is_some_and(|m| m.replica == self.boot)
-        });
-        if let Some(key) = ours
-            && self.dice.roll(12) != 0
-        {
-            return key;
-        }
-        let epoch = last.map_or(Epoch::FIRST, |key| key.epoch.next().unwrap());
-        EpochKey {
-            generation,
-            shard,
-            epoch,
-        }
-    }
-
-    fn append(&mut self) {
-        let key = self.current();
-        let member = Member {
-            key,
-            replica: self.boot,
-            sequencer: self.boot,
-        };
-        let first = self.kept.get(&key).map_or(0, |of| of.accepted) + 1;
-        let last = first + self.dice.roll(4);
-        let append = Append {
-            member,
-            required_slot: Slot(12),
-            committed: off(0),
-            records: (first..=last).map(|n| Self::record(key, n)).collect(),
-        };
-        match self.s.submit(StoreOp::Append(append), self.now) {
-            Ok(_) => {
-                let of = self.kept.entry(key).or_default();
-                of.member = Some(member);
-                of.accepted = last;
-            }
-            Err(StoreError::Busy) => self.settle(),
-            Err(error) => panic!("{error:?}"),
-        }
-    }
-
-    // Some of an epoch that others wrote.
-    fn copy(&mut self) {
-        if self.copying.is_some() {
-            return;
-        }
-        let new = self.current();
-        let known: Vec<_> = self
-            .kept
-            .iter()
-            .filter(|(_, of)| of.member.is_none())
-            .collect();
-        let known = known
-            .last()
-            .map(|(key, of)| (**key, of.held.last().copied(), of.floor));
-        let (key, first) = match known {
-            Some((key, held, floor)) if floor != WHOLE && self.dice.roll(3) != 0 => {
-                (key, held.unwrap_or(0).max(floor) + 1 + self.dice.roll(2))
-            }
-            _ if self.kept.contains_key(&new) => return,
-            _ => (new, 1),
-        };
-        let last = first + self.dice.roll(3);
-        let install = StoreOp::Install(Install {
-            key,
-            decided_at: Slot(35),
-            required_slot: Slot(42),
-            original: None,
-            range: range(first, last),
-            records: (first..=last).map(|n| Self::record(key, n)).collect(),
-        });
-        self.kept.entry(key).or_default();
-        let Ok(Started::Pending(ticket)) = self.s.submit(install, self.now) else {
-            panic!()
-        };
-        self.copying = Some((ticket, key, first, last));
-    }
-
-    // Nothing is trimmed that not every member held.
-    fn trim(&mut self) {
-        let mut floors = Vec::new();
-        for _ in 0..1 + self.dice.roll(3) {
-            let at = self.dice.roll(self.kept.len() as u64) as usize;
-            let (&key, of) = self.kept.iter().nth(at).unwrap();
-            let shard =
-                |other: &EpochKey| (other.generation, other.shard) == (key.generation, key.shard);
-            let newest = *self.kept.keys().rfind(|key| shard(key)).unwrap() == key;
-            let held = of.held.last().copied().unwrap_or(0);
-            let trimmed =
-                if (!newest || key.generation != self.boot.generation) && self.dice.roll(3) != 0 {
-                    Trimmed::Whole
-                } else {
-                    Trimmed::Through(off(self.dice.roll(held + 1)))
-                };
-            let through = match trimmed {
-                Trimmed::Through(offset) => offset.get(),
-                _ => WHOLE,
-            };
-            for (other, of) in &mut self.kept {
-                if shard(other) && other.epoch < key.epoch {
-                    of.floor = WHOLE;
-                }
-            }
-            let of = self.kept.get_mut(&key).unwrap();
-            of.floor = of.floor.max(through);
-            floors.push(Floor { key, trimmed });
-        }
-        self.tell(floors);
-    }
-
-    fn tell(&mut self, floors: Vec<Floor>) {
-        self.slot += 1;
-        let applied = Slot(self.slot);
-        let told = self
-            .s
-            .submit(StoreOp::SetFloors { applied, floors }, self.now);
-        assert_eq!(told, Ok(Started::Ready(StoreReply::Done)));
-    }
-
-    fn read(&mut self) {
-        let at = self.dice.roll(self.kept.len() as u64) as usize;
-        let (&key, of) = self.kept.iter().nth(at).unwrap();
-        let Some(&through) = of.held.last() else {
-            return;
-        };
-        let op = ReadOp {
-            key,
-            after: off(self.dice.roll(through)),
-            through: off(through),
-            select: Select::Copy,
-            deadline: self.now + Duration::from_secs(1_000_000),
-            ..read(1)
-        };
-        let below = op.after.get() < of.floor;
-        match self.s.submit(StoreOp::Read(op.clone()), self.now) {
-            Ok(Started::Pending(ticket)) => drop(self.reading.insert(ticket, op)),
-            Err(StoreError::Trimmed { floor }) => {
-                assert!(below, "{op:?} at {floor}, not {}", of.floor);
-                assert_eq!(floor.get(), of.floor);
-                self.note("refused");
-            }
-            Err(StoreError::Busy) => {}
-            // A copy need not begin where the epoch does.
-            Err(StoreError::Unavailable(_)) if of.member.is_none() => {}
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn listen(&mut self) {
-        while let Some(event) = self.s.poll() {
-            match event {
-                StoreEvent::Durable { member, through } => {
-                    let of = self.kept.get_mut(&member.key).unwrap();
-                    of.held.extend(1..=through.get());
-                }
-                StoreEvent::Complete { ticket, result } => self.ended(ticket, result),
-                other => panic!("{other:?}"),
-            }
-        }
-        // The number of one that was removed never comes back.
-        let now: BTreeSet<u64> = parts(&self.d).into_iter().collect();
-        for part in &self.parts {
-            if !now.contains(part) {
-                self.removed.insert(*part);
-                *self.seen.entry("removed").or_default() += 1;
-            }
-        }
-        let last = self.removed.last().copied().unwrap_or(0);
-        let mut new = now.difference(&self.parts);
-        assert!(new.all(|part| *part > last), "{now:?} over {last}");
-        self.parts = now;
-    }
-
-    fn ended(&mut self, ticket: Ticket, result: Result<StoreReply, StoreError>) {
-        if let Some((_, key, first, last)) = self.copying.take_if(|copy| copy.0 == ticket) {
-            let of = self.kept.get_mut(&key).unwrap();
-            match result {
-                Ok(_) => of.held.extend(first..=last),
-                Err(StoreError::Trimmed { .. }) => assert!(first <= of.floor),
-                Err(error) => panic!("{error:?}"),
-            }
-            return self.note("copied");
-        }
-        let Some(op) = self.reading.remove(&ticket) else {
-            return drop(result.unwrap());
-        };
-        let of = &self.kept[&op.key];
-        match result {
-            Ok(StoreReply::Page(page)) => {
-                let read = op.after.get() + 1..=page.scanned_through.get();
-                let records = read.map(|n| Self::record(op.key, n)).collect();
-                assert_eq!(page.items, ReadItems::Records(records));
-                if op.after.get() < of.floor {
-                    self.note("read what is trimmed by now");
-                }
-            }
-            Err(StoreError::Unavailable(_)) if of.member.is_none() => {}
-            // It found nothing where the floor is by now.
-            Err(StoreError::Trimmed { floor }) if of.member.is_none() => {
-                assert!(op.after.get() < of.floor);
-                assert_eq!(floor.get(), of.floor);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn step(&mut self) {
-        for _ in 0..self.dice.roll(12) {
-            let worker = match self.dice.roll(6) {
-                0..=2 => Worker::Flusher,
-                3 => Worker::Cold(self.dice.roll(2) as usize),
-                _ => Worker::Remover,
-            };
-            self.s.step(worker);
-            if self.dice.roll(3) == 0 {
-                self.listen();
-            }
-        }
-    }
-
-    fn settle(&mut self) {
-        while {
-            self.listen();
-            self.s.step(Worker::Flusher)
-                || self.s.step(Worker::Cold(0))
-                || self.s.step(Worker::Cold(1))
-        } {}
-    }
-
-    fn wait(&mut self, ms: u64) {
-        self.now = self.now + Duration::from_millis(ms);
-        self.s.advance(self.now, 0);
-    }
-
-    // The process ends, and sometimes the power goes as well.
-    fn stop(mut self, power: bool) -> Self {
-        let clean = self.dice.roll(3) == 0;
-        if clean {
-            self.settle();
-            let down = self.s.submit(StoreOp::Shutdown, self.now);
-            assert!(matches!(down, Ok(Started::Pending(_))), "{down:?}");
-            self.settle();
-        }
-        drop(self.s);
-        self.reading.clear();
-        self.copying = None;
-        self.d = lose(self.d, power, &mut self.dice);
-        while self.dice.roll(3) == 0 {
-            // The next start does not get far either.
-            let steps = self.dice.roll(80) as usize;
-            drop(self.d.open_until(small(), &Trace::default(), steps));
-            self.d = lose(self.d, power, &mut self.dice);
-        }
-        let block = misread_any(&self.d, &mut self.dice);
-        self.s = self.d.open(small()).unwrap();
-        if let Some((path, at)) = block {
-            self.run_without_it();
-            drop(self.s);
-            self.d = lose(self.d, power, &mut self.dice);
-            // The next one can make it out again.
-            if self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at) {
-                self.d.corrupt(&path, at, 0x80).unwrap();
-            }
-            self.s = self.d.open(small()).unwrap();
-        }
-        self.parts = parts(&self.d).into_iter().collect();
-        let back = self.parts.intersection(&self.removed);
-        assert_eq!(back.count(), 0, "{:?}", self.parts);
-        self.look(clean);
-        self.boot.boot_slot.0 += 20;
-        if self.dice.roll(6) == 0 {
-            self.boot.generation.0[0] += 1;
-        }
-        self.begin();
-        self.tell_all();
-        self.look_at_records();
-        self
-    }
-
-    fn tell_all(&mut self) {
-        let floors = self.kept.iter().filter(|(_, of)| of.floor > 0);
-        let floors = floors.map(|(&key, of)| Floor {
-            key,
-            trimmed: match of.floor {
-                WHOLE => Trimmed::Whole,
-                through => Trimmed::Through(off(through)),
-            },
-        });
-        let floors = floors.collect();
-        self.tell(floors);
-    }
-
-    // Nothing may go now that is needed once the block reads again.
-    fn run_without_it(&mut self) {
-        self.parts = parts(&self.d).into_iter().collect();
-        self.boot.boot_slot.0 += 20;
-        self.begin();
-        self.tell_all();
-        for _ in 0..self.dice.roll(20) {
-            self.settle();
-            self.s.step(Worker::Remover);
-        }
-        self.listen();
-        if self.s.pin_usage().unreadable_bytes > 0 {
-            self.note("kept what it could not make out");
-        }
-    }
-
-    // What a start finds: nothing is missing but what is trimmed.
-    fn look(&mut self, clean: bool) {
-        let startup = self.s.startup().clone();
-        assert!(startup.highest_slot.0 <= self.slot);
-        let mut whole = 0;
-        for (key, of) in &self.kept {
-            let found = startup.epochs.iter().find(|found| found.key == *key);
-            let copied = |n: &u64| {
-                let mut copies = startup.copies.iter().filter(|copy| copy.key == *key);
-                copies.any(|copy| copy.range.contains(off(*n)))
-            };
-            if of.member.is_none() {
-                let mut above = of.held.iter().filter(|n| **n > of.floor);
-                assert!(found.is_none(), "{key} {found:?}");
-                assert!(
-                    above.all(copied),
-                    "{key} {:?} {} {:?}",
-                    of.held,
-                    of.floor,
-                    startup.copies
-                );
-                continue;
-            }
-            let Some(found) = found else {
-                let held = of.held.last().copied().unwrap_or(0);
-                assert!(of.floor == WHOLE || held == 0, "{key}");
-                whole += u32::from(of.floor == WHOLE);
-                continue;
-            };
-            let held = of.held.last().copied().unwrap_or(0);
-            let durable = found.durable.get();
-            assert!(found.floor.get() <= of.floor.min(durable), "{found:?}");
-            assert!(held <= durable && durable <= of.accepted, "{found:?}");
-            assert!(found.beyond.is_empty() && found.unavailable.is_empty());
-            assert!(found.floor <= found.saved_commit && found.saved_commit <= found.durable);
-            let ours = of.member.unwrap().replica == self.boot;
-            assert!(!(clean && ours) || found.clean, "{found:?}");
-        }
-        if whole > 0 {
-            self.note("forgotten");
-        }
-        // What the start found is there from now on.
-        for found in startup.epochs {
-            let of = self.kept.get_mut(&found.key).unwrap();
-            of.accepted = found.durable.get();
-            of.held.extend(1..=of.accepted);
-        }
-    }
-
-    fn look_at_records(&mut self) {
-        for (key, of) in self.kept.clone() {
-            for n in of.held.range(of.floor.saturating_add(1)..) {
-                let op = ReadOp {
-                    key,
-                    after: off(n - 1),
-                    through: off(*n),
-                    select: Select::Copy,
-                    deadline: self.now + Duration::from_secs(1),
-                    ..read(1)
-                };
-                let op = StoreOp::Read(op);
-                let page = match call(&mut self.s, op) {
-                    Ok(StoreReply::Page(page)) => page,
-                    other => panic!("{key} at {n}: {other:?}"),
-                };
-                let expected = vec![Self::record(key, *n)];
-                assert_eq!(page.items, ReadItems::Records(expected));
-            }
-        }
-    }
-
-    // Once all is trimmed no file is left, and no number comes back.
-    fn end(mut self) -> BTreeMap<&'static str, u32> {
-        self.settle();
-        call(&mut self.s, StoreOp::Flush).unwrap();
-        while self.s.step(Worker::Remover) {
-            self.listen();
-        }
-        let left = !parts(&self.d).is_empty();
-        for of in self.kept.values_mut().filter(|of| of.member.is_some()) {
-            of.held.extend(1..=of.accepted);
-        }
-        let mut newest = BTreeMap::new();
-        for key in self.kept.keys() {
-            newest.insert((key.generation, key.shard), *key);
-        }
-        let mut floors = Vec::new();
-        for (key, of) in &mut self.kept {
-            let ours = of.member.is_some_and(|m| m.replica == self.boot);
-            let last = newest[&(key.generation, key.shard)] == *key;
-            let (floor, trimmed) = match of.held.last() {
-                Some(&held) if ours && last && of.floor != WHOLE => {
-                    (held, Trimmed::Through(off(held)))
-                }
-                _ => (WHOLE, Trimmed::Whole),
-            };
-            of.floor = floor;
-            floors.push(Floor { key: *key, trimmed });
-        }
-        self.tell(floors);
-        for _ in 0..3 {
-            self.wait(3_600_000);
-            self.settle();
-            while self.s.step(Worker::Remover) {
-                self.listen();
-            }
-        }
-        assert_eq!(parts(&self.d), []);
-        for part in 1..=self.removed.last().copied().unwrap_or(0) {
-            assert_eq!(self.d.bytes(&crate::index::path(part)), None);
-        }
-        assert_eq!(self.s.pin_usage(), PinUsage::default());
-        drop(self.s);
-        self.d.crash();
-        self.s = self.d.open(small()).unwrap();
-        self.look(false);
-        let found = &self.s.startup().epochs;
-        assert!(found.iter().all(|found| found.floor == found.durable));
-        // From which state the floors were is on record with the last file.
-        assert!(!left || self.s.startup().highest_slot == Slot(self.slot));
-        self.boot.boot_slot.0 += 20;
-        self.begin();
-        self.append();
-        call(&mut self.s, StoreOp::Flush).unwrap();
-        assert!(Some(&parts(&self.d)[0]) > self.removed.last());
-        self.seen
-    }
-}
-
-fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
-    let mut rig = Rig::new(seed);
-    rig.append();
-    for _ in 0..120 {
-        match rig.dice.roll(32) {
-            0..=9 => rig.append(),
-            10..=11 => rig.copy(),
-            12..=14 => rig.trim(),
-            15..=17 => rig.read(),
-            18 => rig.wait(1_000),
-            19 => rig.wait(40_000),
-            20 => rig.wait(3_600_000),
-            21 => rig = rig.stop(false),
-            22 => rig = rig.stop(true),
-            23 => rig.settle(),
-            _ => rig.step(),
-        }
-    }
-    rig.end()
-}
-
-#[test]
-fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
-    let mut seen: BTreeMap<_, u32> = BTreeMap::new();
-    std::thread::scope(|scope| {
-        let part =
-            |first| scope.spawn(move || (first..400).step_by(4).map(schedule).collect::<Vec<_>>());
-        let parts = [0, 1, 2, 3].map(part);
-        for one in parts.into_iter().flat_map(|part| part.join().unwrap()) {
-            for (what, times) in one {
-                *seen.entry(what).or_default() += times;
-            }
-        }
-    });
-    println!("{seen:?}");
-    // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 6, "{seen:?}");
-    assert!(seen.values().all(|times| *times > 50), "{seen:?}");
 }
 
 // Three blocks with three records each: two in a file that is closed, and
@@ -894,14 +300,10 @@ fn a_copy_of_what_is_trimmed_meanwhile_is_not_written() {
     let (d, mut s) = two_files();
     // The journal is busy, and the copy waits for its turn.
     s.submit(fence(), NOW).unwrap();
-    let key = EpochKey {
-        shard: ShardId(0),
-        epoch: Epoch::new(2).unwrap(),
-        ..member().key
-    };
+    let key = second().key;
     let mut copy = install::page(1, 3, None);
     copy.key = key;
-    copy.records = (1..=3).map(|n| Rig::record(key, n)).collect();
+    copy.records = (1..=3).map(|n| record_of(key, n)).collect();
     let Ok(Started::Pending(ticket)) = s.submit(StoreOp::Install(copy), NOW) else {
         panic!()
     };
@@ -955,34 +357,322 @@ fn how_far_all_is_trimmed_is_on_record_as_the_holes_are() {
 
 #[test]
 fn a_file_stays_until_the_last_reader_is_through_with_it() {
-    let (d, mut s) = two_files();
-    let Ok(Started::Pending(_)) = s.submit(install::copy(1, 6), NOW) else {
-        panic!()
+    let check = StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(1, 6),
     };
-    raise(&mut s, 6);
-    for _ in 0..20 {
-        s.step(Worker::Flusher);
-        s.step(Worker::Remover);
-        assert_eq!(s.poll(), None);
+    // What each of them says once the floor has passed it.
+    let trimmed = Err(StoreError::Trimmed { floor: off(6) });
+    let queue: Vec<_> = (1..=6)
+        .filter(|n| record(*n).queue().as_str() == "a")
+        .collect();
+    let page = |of: Vec<u64>| {
+        Ok(StoreReply::Page(ReadPage {
+            items: ReadItems::Records(of.into_iter().map(record).collect()),
+            scanned_through: off(6),
+        }))
+    };
+    let kinds = [
+        (install::copy(1, 6), page((1..=6).collect())),
+        (StoreOp::Read(read(6)), page(queue)),
+        (check, trimmed),
+        // They are here, and were compared.
+        (append(4, 9), Ok(StoreReply::Stored { tail: off(9) })),
+    ];
+    for (op, expected) in &kinds {
+        let ready = || {
+            let (d, mut s) = two_files();
+            if matches!(op, StoreOp::Verify { .. }) {
+                call(&mut s, fence()).unwrap();
+            }
+            (d, s)
+        };
+        let (_, mut s) = ready();
+        s.submit(op.clone(), NOW).unwrap();
+        let all = std::iter::from_fn(|| s.step(Worker::Cold(0)).then_some(())).count();
+        assert!(all > 1);
+        // The first one can be anywhere in the file when the floor comes.
+        for steps in 0..all {
+            let (d, mut s) = ready();
+            let mut left = BTreeMap::new();
+            for _ in 0..2 {
+                let Ok(Started::Pending(ticket)) = s.submit(op.clone(), NOW) else {
+                    panic!("{op:?}")
+                };
+                left.insert(ticket, expected);
+            }
+            for _ in 0..steps {
+                assert!(s.step(Worker::Cold(0)));
+            }
+            raise(&mut s, 6);
+            for reader in [0, 1] {
+                for _ in 0..20 {
+                    s.step(Worker::Flusher);
+                    s.step(Worker::Remover);
+                    assert_eq!(s.poll(), None);
+                }
+                assert_eq!(parts(&d), [1, 2], "{op:?}");
+                while s.step(Worker::Cold(reader)) {}
+                let Some(StoreEvent::Complete { ticket, result }) = s.poll() else {
+                    panic!("{op:?}")
+                };
+                assert_eq!(&result, left.remove(&ticket).unwrap(), "{op:?}");
+            }
+            remove(&mut s);
+            assert_eq!(parts(&d), [2]);
+        }
     }
-    assert_eq!(parts(&d), [1, 2]);
-    while s.step(Worker::Cold(0)) {}
-    let Some(StoreEvent::Complete { result: Ok(_), .. }) = s.poll() else {
+}
+
+#[test]
+fn a_file_stays_until_an_install_has_compared_what_is_there() {
+    let (d, mut s) = two_files();
+    call(&mut s, fence()).unwrap();
+    call(&mut s, seal()).unwrap();
+    let install = StoreOp::Install(install::page(1, 6, Some(member())));
+    let Ok(Started::Pending(ticket)) = s.submit(install, NOW) else {
         panic!()
     };
+    assert!(s.step(Worker::Flusher));
+    raise(&mut s, 6);
+    let ended = drive(&mut s).into_iter().find_map(|event| match event {
+        StoreEvent::Complete { ticket: of, result } if of == ticket => Some(result),
+        _ => None,
+    });
+    assert_eq!(ended, Some(Err(StoreError::Trimmed { floor: off(6) })));
     remove(&mut s);
     assert_eq!(parts(&d), [2]);
 }
 
-// Records from the first on, to a later epoch of the same shard.
-fn append_to(epoch: u32, last: u64) -> Append {
-    let StoreOp::Append(mut append) = append(1, last) else {
+// The disk takes no file away, for as long as the test likes.
+#[test]
+fn a_removal_that_hangs_holds_up_nothing_else() {
+    let (d, mut s) = two_files();
+    let before = s.pin_usage();
+    raise(&mut s, 6);
+    drive(&mut s);
+    for first in [10, 13, 16] {
+        call(&mut s, append(first, first + 2)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+        let page = call(&mut s, install::copy(first, first + 2)).unwrap();
+        assert!(matches!(page, StoreReply::Page(_)));
+    }
+    raise(&mut s, 12);
+    drive(&mut s);
+    assert_eq!(parts(&d), [1, 2, 3]);
+    let gone = Err(StoreError::Trimmed { floor: off(12) });
+    assert_eq!(call(&mut s, install::copy(1, 6)), gone);
+    // They still take their space.
+    assert!(s.pin_usage().allocated_bytes > before.allocated_bytes);
+    let mut seen = vec![parts(&d)];
+    while s.step(Worker::Remover) {
+        drive(&mut s);
+        seen.push(parts(&d));
+    }
+    seen.dedup();
+    assert_eq!(seen, [vec![1, 2, 3], vec![2, 3], vec![3]]);
+    let s = restart(s, &d);
+    assert_eq!(s.startup().epochs[0].durable, off(18));
+}
+
+// The process or the machine stops anywhere on the way of two files.
+#[test]
+fn a_stop_at_any_step_leaves_all_that_is_not_trimmed_on_record() {
+    let (d, mut s) = two_files();
+    let mut seen = BTreeSet::new();
+    let mut look = |known: &mut u64| {
+        let mut least = *known;
+        // Which of the removals the disk has kept: none, one or the other
+        // of the two names, or both.
+        for kept in 0..5 {
+            let image = d.after_process_loss();
+            if kept < 4 {
+                image.settle_removals(|path| kept >> u8::from(path.ends_with(".data")) & 1 == 1);
+                image.crash();
+            }
+            let mut found = image.open(config()).unwrap();
+            let epochs = &found.startup().epochs;
+            let floor = epochs[0].floor.get();
+            let left: &[u64] = match floor {
+                0 => &[1, 2],
+                6 => &[2],
+                9 => &[],
+                other => panic!("{other}"),
+            };
+            assert_eq!(parts(&image), left);
+            for part in 1..=2 {
+                let index = image.bytes(&crate::index::path(part));
+                assert_eq!(index.is_some(), left.contains(&part));
+            }
+            // What is on record only ever grows.
+            assert!(floor >= *known, "{floor} after {known}");
+            least = if kept == 0 { floor } else { least.min(floor) };
+            assert_eq!((epochs.len(), epochs[0].durable), (1, off(9)));
+            assert!(epochs[0].beyond.is_empty() && epochs[0].unavailable.is_empty());
+            assert_eq!(found.pin_usage().unreadable_bytes, 0);
+            call(&mut found, StoreOp::BeginBoot(boot(21))).unwrap();
+            if floor < 9 {
+                let last = call(&mut found, install::copy(7, 9)).unwrap();
+                assert!(matches!(last, StoreReply::Page(_)));
+            }
+            seen.insert((floor, parts(&d).len()));
+        }
+        *known = least;
+    };
+    let mut known = 0;
+    for (through, ms) in [(6, 0), (9, 3_600_000)] {
+        s.advance(MonoTime::from_millis(ms), 0);
+        let told = s.submit(floor(Trimmed::Through(off(through))), NOW);
+        assert_eq!(told, Ok(Started::Ready(StoreReply::Done)));
+        look(&mut known);
+        while s.step(Worker::Flusher) || s.step(Worker::Remover) {
+            while s.poll().is_some() {}
+            look(&mut known);
+        }
+        assert_eq!(known, through);
+    }
+    assert_eq!(parts(&d), []);
+    // Each of the two was on record before its file went, and not with it.
+    let expected = [(0, 2), (6, 2), (6, 1), (9, 1), (9, 0)];
+    assert_eq!(seen, BTreeSet::from(expected));
+}
+
+// The shards that have something in a file are trimmed in any order.
+#[test]
+fn a_file_goes_with_the_last_shard_that_is_trimmed_in_it() {
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let of = |shard| Member {
+        key: EpochKey {
+            shard: ShardId(shard),
+            ..member().key
+        },
+        ..member()
+    };
+    for order in orders {
+        let d = Memory::default();
+        let mut s = d.open(small()).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+        for shard in 0..SHARDS {
+            let append = StoreOp::Append(append_to(of(shard), 1));
+            call(&mut s, append).unwrap();
+        }
+        call(&mut s, StoreOp::Flush).unwrap();
+        s.advance(MonoTime::from_millis(3_600_000), 0);
+        for shard in order {
+            remove(&mut s);
+            assert_eq!(parts(&d), [1], "{order:?}");
+            let floors = vec![Floor {
+                key: of(shard).key,
+                trimmed: Trimmed::Through(off(1)),
+            }];
+            let applied = Slot(10_000);
+            call(&mut s, StoreOp::SetFloors { applied, floors }).unwrap();
+        }
+        remove(&mut s);
+        assert_eq!(parts(&d), [], "{order:?}");
+        drop(s);
+        d.crash();
+        let s = d.open(small()).unwrap();
+        let found = s.startup().epochs.iter();
+        assert!(found.map(|found| found.floor).eq([off(1); 3]));
+    }
+}
+
+// All that one can ask of an epoch, for records that a floor of 6 trims.
+fn questions(of: Member) -> Vec<StoreOp> {
+    let StoreOp::Append(mut append) = append(4, 6) else {
         unreachable!()
     };
-    append.member.key.epoch = Epoch::new(epoch).unwrap();
-    let key = append.member.key;
-    append.records = (1..=last).map(|n| Rig::record(key, n)).collect();
-    append
+    append.member = of;
+    vec![
+        install::copy(1, 6),
+        StoreOp::Read(read(6)),
+        StoreOp::Append(append),
+        StoreOp::Verify {
+            key: of.key,
+            decided_at: Slot(35),
+            range: range(1, 3),
+        },
+        StoreOp::Install(install::page(4, 6, None)),
+    ]
+}
+
+// Two files have blocks of the epoch, and the second one stays.
+#[test]
+fn what_is_trimmed_is_refused_whoever_asks() {
+    for (trimmed, floor_at) in [
+        (Trimmed::Whole, Offset::MAX),
+        (Trimmed::Through(off(6)), off(6)),
+    ] {
+        let (d, mut s) = two_files();
+        call(&mut s, fence()).unwrap();
+        let ask = |s: &mut Store, whole: bool| {
+            let mut ops = questions(member());
+            if whole {
+                ops.extend([fence(), seal(), append(10, 10), install::copy(7, 9)]);
+                let committed = off(9);
+                let member = member();
+                ops.push(StoreOp::Commit { member, committed });
+            }
+            for op in ops {
+                let answer = call(s, op.clone());
+                // An epoch that takes no more records says so.
+                if !whole && matches!(op, StoreOp::Append(_)) {
+                    assert!(matches!(answer, Err(StoreError::Fenced)), "{answer:?}");
+                    continue;
+                }
+                let refused = Err(StoreError::Trimmed { floor: floor_at });
+                assert_eq!(answer, refused, "{op:?}");
+            }
+        };
+        let whole = trimmed == Trimmed::Whole;
+        call(&mut s, floor(trimmed)).unwrap();
+        ask(&mut s, whole);
+        remove(&mut s);
+        assert_eq!(parts(&d), [2]);
+        ask(&mut s, whole);
+        // A start asks nobody how far it was, and believes nobody who
+        // thinks it was less.
+        let mut s = restart(s, &d);
+        ask(&mut s, whole);
+        raise(&mut s, 3);
+        ask(&mut s, whole);
+        if whole {
+            continue;
+        }
+        let StoreReply::Sealed(said) = call(&mut s, seal()).unwrap() else {
+            panic!()
+        };
+        assert_eq!((said.floor, said.tail), (off(6), off(9)));
+    }
+}
+
+// Records from the first on.
+pub(super) fn append_to(member: Member, last: u64) -> Append {
+    Append {
+        member,
+        required_slot: Slot(12),
+        committed: off(0),
+        records: (1..=last).map(|n| record_of(member.key, n)).collect(),
+    }
+}
+
+// The epoch after the first one.
+pub(super) fn second() -> Member {
+    let epoch = Epoch::new(2).unwrap();
+    let key = EpochKey {
+        epoch,
+        ..member().key
+    };
+    Member { key, ..member() }
 }
 
 // A reader holds the first file until the epoch is trimmed whole.
@@ -1024,7 +714,8 @@ fn an_epoch_does_not_rest_while_records_are_on_their_way() {
     s.submit(append(10, 11), NOW).unwrap();
     // The next epoch keeps the file that both are written to, so that the
     // floor stays off the record.
-    s.submit(StoreOp::Append(append_to(2, 1)), NOW).unwrap();
+    s.submit(StoreOp::Append(append_to(second(), 1)), NOW)
+        .unwrap();
     s.submit(StoreOp::Flush, NOW).unwrap();
     // No floor makes the records durable that were accepted.
     raise(&mut s, 11);
@@ -1094,19 +785,12 @@ fn an_epoch_can_be_forgotten_while_a_file_still_has_its_blocks() {
 
         // A store that goes on running says so with the next one.
         let next = Member {
-            key: EpochKey {
-                epoch: Epoch::FIRST.next().unwrap(),
-                ..member().key
-            },
             replica: boot(21),
             sequencer: boot(21),
+            ..second()
         };
-        let StoreOp::Append(mut append) = append(1, 1) else {
-            unreachable!()
-        };
-        append.member = next;
-        append.records = vec![Rig::record(next.key, 1)];
-        call(&mut s, StoreOp::Append(append)).unwrap();
+        let append = StoreOp::Append(append_to(next, 1));
+        call(&mut s, append).unwrap();
         call(&mut s, StoreOp::Flush).unwrap();
         s.advance(MonoTime::from_millis(3_600_000), 0);
         let floors = vec![Floor {
@@ -1137,6 +821,10 @@ fn a_hole_in_what_is_trimmed_whole_holds_no_file() {
     call(&mut s, floor(Trimmed::Whole)).unwrap();
     remove(&mut s);
     assert_eq!(parts(&d), []);
+    // Nothing of the hole is left either.
+    let s = restart(s, &d);
+    assert_eq!(s.startup().epochs, []);
+    assert_eq!(s.pin_usage(), PinUsage::default());
 }
 
 #[test]

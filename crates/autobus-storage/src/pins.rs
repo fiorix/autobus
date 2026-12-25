@@ -280,27 +280,28 @@ impl Pins {
     }
 
     /// The closed files of which all is trimmed and that nobody reads. What
-    /// is in one with a header that does not read, nobody knows. It counts
-    /// as trimmed only where nothing is `missing` that could be in there.
-    pub fn trimmed(&mut self, missing: bool) -> Vec<u64> {
+    /// is in one with a header that does not read, nobody knows, and those
+    /// come apart: something that is missing can be in there.
+    pub fn trimmed(&mut self) -> (Vec<u64>, Vec<u64>) {
         self.due = false;
         let open = self.open.as_ref().map(|window| window.part);
         let mut parts = Vec::new();
+        let mut unknown = Vec::new();
         for (&part, file) in &mut self.files {
-            if file.dropped
-                || Some(part) == open
-                || (file.unknown && missing)
-                || !file.trimmed(&self.floors)
-            {
+            if file.dropped || Some(part) == open || !file.trimmed(&self.floors) {
                 continue;
             }
             if self.readers.values().any(|(_, held)| held.contains(&part)) {
                 self.waits = true;
                 continue;
             }
-            parts.push(part);
+            if file.unknown {
+                unknown.push(part);
+            } else {
+                parts.push(part);
+            }
         }
-        parts
+        (parts, unknown)
     }
 
     /// What a start would miss without `parts`: how far the epochs are
