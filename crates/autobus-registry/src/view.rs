@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use autobus_core::id::{GenerationId, Incarnation, NodeId, Offset, ShardId, Slot, TokenId};
+use autobus_core::id::{GenerationId, Incarnation, NodeId, ShardId, Slot, TokenId};
 use autobus_core::registry::{
     Abandoned, Changed, ClusterView, Decision, EpochEvidence, EpochView, ForcedLoss, IdHold,
     Location, NodeView, RegistryView, RepairReceipt, ShardView, Suspicion, TokenView, VoterChange,
@@ -187,8 +187,8 @@ fn shard_view(
             .map(|epoch| reuse(epoch).unwrap_or_else(|| Arc::new(epoch_view(epoch))))
             .collect(),
         high_water: shard.high_water,
-        trim: None,
-        marks: Vec::new(),
+        trim: shard.trim,
+        marks: shard.marks.clone(),
         store_gate: shard.store_gate(),
         write_cap: shard.chain.as_ref().map(|chain| WriteCap {
             since_ms: chain.since_ms,
@@ -220,7 +220,7 @@ pub(crate) fn epoch_view(epoch: &EpochState) -> EpochView {
         replicas: epoch.members.iter().map(|m| m.replica).collect(),
         dedup_window_ms: epoch.dedup_window_ms,
         created: epoch.created,
-        floor: Offset::ZERO,
+        floor: epoch.floor,
         superseded: epoch.superseded,
         phase: epoch.phase,
         last_transition_ms: epoch.last_transition_ms,

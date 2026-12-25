@@ -11,8 +11,9 @@ use autobus_core::id::{
     ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
     Permissions, ReplicaId, Roles, ShardId, Slot, TokenId,
 };
+use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
-use autobus_core::registry::{Applied, NodeState, Phase, Settings, StopEvidence, TailReport};
+use autobus_core::registry::{Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport};
 
 use crate::apply::settings_are_valid;
 use crate::record::Record;
@@ -268,8 +269,14 @@ codec_struct!(Boot {
 pub(crate) struct Shard {
     /// The highest epoch allocated in the active generation.
     pub high_water: Option<Epoch>,
-    /// Retained epochs in history order. Only the last can be open.
+    /// Retained epochs in history order. Only the last can be open, and it
+    /// always stays.
     pub epochs: Vec<Arc<EpochState>>,
+    /// The cursor right after the last record or gap that is trimmed. It
+    /// outlives the epoch that it names.
+    pub trim: Option<Cursor>,
+    /// What was readable at a time, oldest first, until it is trimmed.
+    pub marks: Vec<Mark>,
     /// The latest slot that fixed the end of any epoch of the shard. It
     /// outlives the epochs, so the store gate never moves backwards.
     pub last_decision: Option<Slot>,
@@ -287,6 +294,8 @@ pub(crate) struct Shard {
 codec_struct!(Shard {
     high_water,
     epochs,
+    trim,
+    marks,
     last_decision,
     chain,
     pending_loss_window_ms,
@@ -327,6 +336,9 @@ pub(crate) struct EpochState {
     pub members: Vec<MemberState>,
     pub dedup_window_ms: u64,
     pub created: Slot,
+    /// Everything through here is trimmed. Zero in all epochs but the first
+    /// that the shard retains.
+    pub floor: Offset,
     pub superseded: Option<Slot>,
     pub phase: Phase,
     pub last_transition_ms: u64,
@@ -360,6 +372,7 @@ codec_struct!(EpochState {
     members,
     dedup_window_ms,
     created,
+    floor,
     superseded,
     phase,
     last_transition_ms,
@@ -448,7 +461,7 @@ impl EpochState {
         self.decision.as_ref().map_or(&[], |d| &d.losses)
     }
 
-    /// The offset every member once proved durable.
+    /// The offset every member once proved durable, or that is trimmed.
     pub fn durable_prefix(&self) -> Offset {
         self.members
             .iter()
@@ -848,6 +861,7 @@ impl State {
                 unresolved || shard.pending_loss_window_ms.is_none(),
                 "loss waits for nothing",
             )?;
+            shard.check_retention(self.clock.time_ms)?;
         }
         Ok(())
     }

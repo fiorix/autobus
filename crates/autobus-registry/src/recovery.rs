@@ -36,7 +36,9 @@ pub(crate) struct Place {
 impl State {
     pub(crate) fn locate(&self, key: EpochKey) -> Result<Place, Rejected> {
         let shard = self.shard(key.shard).ok_or(Rejected::UnknownEpoch)?;
-        let epoch = shard.position(key).ok_or(Rejected::UnknownEpoch)?;
+        let epoch = shard
+            .position(key)
+            .ok_or_else(|| self.why_missing(shard, key))?;
         Ok(Place {
             shard: key.shard.0 as usize,
             epoch,
@@ -97,11 +99,9 @@ impl State {
         }
         for answer in answers {
             self.check_fence(epoch, slot, &answer.fence)?;
-            let key = epoch.key;
+            let (key, floor) = (epoch.key, epoch.floor);
             let member = epoch.member_mut(answer.fence.member)?;
-            let merged = member
-                .evidence(key)
-                .merged(Offset::ZERO, member.durable, answer)?;
+            let merged = member.evidence(key).merged(floor, member.durable, answer)?;
             member.fence = merged.fence.map(|fence| Fence {
                 answered_by: fence.answered_by,
                 applied: fence.applied,
@@ -847,7 +847,7 @@ impl EpochState {
             .iter()
             .filter(|m| !gone.contains(&m.replica.node));
         let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
-        end_of(Offset::ZERO, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
+        end_of(self.floor, &tails).map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
 
     /// Fixes the end. Returns the stretches that need verified copies.
@@ -858,20 +858,19 @@ impl EpochState {
         gone: &BTreeSet<NodeId>,
     ) -> Vec<OffsetRange> {
         let mut sources = Vec::new();
-        let mut retained_bytes = (found.end == Offset::ZERO).then_some(0);
+        let mut retained_bytes = (found.end == self.floor).then_some(0);
         for member in &self.members {
             let node = member.replica.node;
             let Some(tail) = member.tail.as_ref().filter(|_| !gone.contains(&node)) else {
                 continue;
             };
-            let prefix = OffsetRange::after(Offset::ZERO, tail.tail);
-            let held = prefix.into_iter().chain(tail.beyond.iter().copied());
+            let held = tail.held().into_iter();
             sources.extend(held.map(|range| Copies { node, range }));
-            if tail.tail == found.end {
+            if tail.tail == found.end && found.end > self.floor {
                 retained_bytes = retained_bytes.max(Some(tail.retained_bytes));
             }
         }
-        let stretches = retained(Offset::ZERO, found.end, &found.losses);
+        let stretches = retained(self.floor, found.end, &found.losses);
         self.decision = Some(DecisionState {
             decided_at: slot,
             version: 0,
@@ -888,7 +887,7 @@ impl EpochState {
     fn retained(&self) -> Vec<OffsetRange> {
         self.decision
             .as_ref()
-            .map(|d| retained(Offset::ZERO, d.end, &d.losses))
+            .map(|d| retained(self.floor, d.end, &d.losses))
             .unwrap_or_default()
     }
 
@@ -914,7 +913,7 @@ impl EpochState {
             };
             copies.extend(held.into_iter().map(|range| Copies { node, range }));
         }
-        let stretches = retained(Offset::ZERO, through, self.losses());
+        let stretches = retained(self.floor, through, self.losses());
         clip(&normalize(copies), &stretches)
     }
 
@@ -974,6 +973,12 @@ impl EpochState {
         let Some(decision) = &self.decision else {
             return Err(wrong_state);
         };
+        // What is trimmed is gone, and not lost.
+        if range.first() <= self.floor {
+            return Err(Rejected::Trimmed {
+                floor: self.point(self.floor),
+            });
+        }
         let overlaps = |loss: &LossRange| {
             loss.first() <= range.last() && loss.last().is_none_or(|last| range.first() <= last)
         };
@@ -989,10 +994,17 @@ impl EpochState {
         decision.version = decision.version.checked_add(1).ok_or(Rejected::Exhausted)?;
         decision.losses.push(LossRange::bounded(range));
         decision.losses.sort_unstable();
-        let stretches = retained(Offset::ZERO, decision.end, &decision.losses);
-        decision.sources = clip(&decision.sources, &stretches);
-        self.locations = clip(&self.locations, &stretches);
+        self.withdraw();
         Ok(())
+    }
+
+    /// Takes back the copies of what is no longer retained.
+    pub(crate) fn withdraw(&mut self) {
+        let stretches = self.retained();
+        if let Some(decision) = &mut self.decision {
+            decision.sources = clip(&decision.sources, &stretches);
+        }
+        self.locations = clip(&self.locations, &stretches);
     }
 }
 
