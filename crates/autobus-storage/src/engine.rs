@@ -792,10 +792,9 @@ impl Store {
         self.complete(ticket, reply);
     }
 
-    // Takes back what was said on the strength of blocks that turn out to be
-    // broken, in every epoch that has something in them. What a copy has
-    // taken over since is not touched. Returns what is gone.
-    fn withdraw(&mut self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
+    // What is gone with blocks that turn out to be broken, of every epoch that
+    // has something in them. What a copy has taken over is not.
+    fn gone_of(&self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
         let mut lost = Vec::new();
         for of in broken {
             for (key, held) in self.blocks.held_by(&of.block) {
@@ -803,9 +802,13 @@ impl Store {
                 lost.extend(bad.into_iter().map(|bad| (key, bad)));
             }
         }
-        for &(key, bad) in &lost {
-            // Startup reconstructs an exact prefix from the device. If
-            // bytes change later, withdraw the old evidence until then.
+        lost
+    }
+
+    // Startup reconstructs an exact prefix from the device. If bytes change
+    // later, withdraw the old evidence until then.
+    fn unseal(&mut self, lost: &[(EpochKey, OffsetRange)]) {
+        for &(key, bad) in lost {
             if let Some(e) = self.epochs.get_mut(&key)
                 && e.reports(bad)
             {
@@ -814,6 +817,15 @@ impl Store {
                 e.damage = union(std::mem::take(&mut e.damage));
                 e.sealed = None;
             }
+        }
+    }
+
+    // Takes back what was said on the strength of blocks that turn out to be
+    // broken. Returns what is gone.
+    fn withdraw(&mut self, broken: &[Broken]) -> Vec<(EpochKey, OffsetRange)> {
+        let lost = self.gone_of(broken);
+        self.unseal(&lost);
+        for &(key, bad) in &lost {
             if self.copies.contains_key(&key) {
                 let lost = self.lost.entry(key).or_default();
                 lost.push(bad);
@@ -1603,6 +1615,10 @@ impl LocalStore for Store {
                 Output::Written(result, full, delta, broken) => {
                     self.pins.update(delta);
                     self.capacity(full);
+                    // A copy hides what it takes the place of, and does not
+                    // make good what the member had itself.
+                    let lost = self.gone_of(&broken);
+                    self.unseal(&lost);
                     self.on_write(result);
                     // What was just copied counts by now, and stands.
                     self.withdraw(&broken);
