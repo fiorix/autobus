@@ -395,6 +395,13 @@ impl Network {
         self.cuts.insert((from, to));
     }
 
+    /// Whether nothing gets from `from` to `to`, or nothing back, so that no
+    /// new connection can be made.
+    #[cfg(test)]
+    pub(crate) fn is_cut(&self, from: NodeId, to: NodeId) -> bool {
+        self.cuts.contains(&(from, to)) || self.cuts.contains(&(to, from))
+    }
+
     /// Loses every message for which `sieve` says so, until the next call.
     #[cfg(test)]
     pub(crate) fn lose_if(
@@ -668,6 +675,12 @@ impl Network {
     pub(crate) fn drives(&self, node: NodeId) -> bool {
         let process = self.nodes[&node].process.as_ref().expect("running");
         process.worker.drives()
+    }
+
+    /// Whether a boot waits for the answer to `probe`, a question of `node`.
+    pub(crate) fn holds(&self, node: NodeId, probe: u64) -> bool {
+        let process = self.nodes[&node].process.as_ref().expect("running");
+        process.worker.holds(probe)
     }
 
     /// Has the process of `node` stand still until `until`. What is sent to
