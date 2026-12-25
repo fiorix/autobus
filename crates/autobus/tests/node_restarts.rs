@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -310,12 +311,18 @@ fn refused(data: &Path) -> String {
     }
 }
 
-// A port that was free a moment ago.
+// A port that is free, and that no connection of anybody is given while a
+// node that had it is down: systems hand out higher ones for that. Each call
+// and each process begins its search at another place.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
+    static CALLS: AtomicU16 = AtomicU16::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed);
+    let process = (std::process::id() % 1_000) as u16;
+    let first = 20_000 + process * 10 + calls % 10;
+    (first..32_768)
+        .step_by(10)
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
         .expect("a free port")
-        .port()
 }
 
 // A new one-node cluster in `dir`, and a client for it.
