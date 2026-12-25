@@ -260,6 +260,11 @@ struct Cluster {
     whole_reads: u64,
     // And how many ended because nobody in reach had more.
     short_reads: u64,
+    // How often a read was told of what is trimmed.
+    trims_told: u64,
+    // Where a reader stands that takes little at a time, and so falls behind
+    // what is retained.
+    slow: Option<Cursor>,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -303,17 +308,21 @@ impl Cluster {
     // The same with `count` nodes. With more than three, every epoch has
     // nodes that are none of its members.
     fn of(count: usize) -> Self {
+        Self::with(count, Settings::default())
+    }
+
+    // The same with other settings. No epoch has a longer window for its
+    // message IDs than the one they name.
+    fn with(count: usize, settings: Settings) -> Self {
+        let window_ms = settings.dedup_window_ms;
         let bootstrap = Bootstrap {
             cluster_id: ClusterId([0xc1; 16]),
             generation: GENERATION,
             cluster_version: 1,
             shard_count: SHARDS,
             max_payload: 1 << 20,
-            max_dedup_window_ms: 120_000,
-            settings: Settings {
-                replication: 3,
-                ..Settings::default()
-            },
+            max_dedup_window_ms: window_ms,
+            settings,
             node_key: NodeKey([1; 32]),
             url: "https://node-1.test".to_owned(),
             zone: None,
@@ -336,7 +345,7 @@ impl Cluster {
             .expect("a cluster")
         };
         let clock = TestClock::default();
-        let mut oracle = Oracle::new(120_000);
+        let mut oracle = Oracle::new(window_ms);
         hold(oracle.applied(&registry.view(), 0));
         let trace = Trace::default();
         let mut cluster = Self {
@@ -366,6 +375,8 @@ impl Cluster {
             reads: 0,
             whole_reads: 0,
             short_reads: 0,
+            trims_told: 0,
+            slow: None,
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -887,6 +898,13 @@ impl Cluster {
                         && (batch.items.len() as u64) < u64::from(request.max_items);
                     self.reads += 1;
                     self.whole_reads += u64::from(complete);
+                    let trims = batch.items.iter().filter(
+                        |item| matches!(item, ReadItem::Gap(gap) if gap.kind == GapKind::Trimmed),
+                    );
+                    self.trims_told += trims.count() as u64;
+                    if request.max_items == SLOW_ITEMS {
+                        self.slow = Some(batch.next_after);
+                    }
                     hold(
                         log.oracle
                             .read(shard, &request.queue, from, committed, &batch, complete),
@@ -2238,7 +2256,7 @@ impl Cluster {
             });
             let copies = startup.copies.iter().filter(|copy| copy.key == epoch.key);
             have.extend(copies.map(|copy| copy.range));
-            let gone = (1..=decision.end.get())
+            let gone = (epoch.floor.get() + 1..=decision.end.get())
                 .filter_map(Offset::new)
                 .filter_map(|at| OffsetRange::new(at, at))
                 .filter(|at| have.iter().all(|range| !range.covers(at)))
@@ -2368,7 +2386,15 @@ struct Covered {
     apart: u64,
     // The longest that a recovery took with two nodes apart, in seconds.
     waited: u64,
+    // Acknowledged records that were trimmed in the end, and how often a
+    // reader was told of a trim.
+    trimmed: u64,
+    trims_told: u64,
 }
+
+// How much the slow reader of a schedule takes at a time. No other read of
+// a schedule asks for as little.
+const SLOW_ITEMS: u32 = 2;
 
 // Where a record sits in its shard: epoch and offset.
 type Place = (u32, u64);
@@ -2408,8 +2434,12 @@ fn check_served(seed: u64, history: &History) {
     let name = queue("orders");
     let shard = shard_of(&name, SHARDS);
     let place = |position: Position| (position.epoch().get(), position.offset().get());
-    // Positions only go up, and the schedule trims nothing: whatever is
-    // missing is reported as a loss.
+    // What is trimmed is no longer served. The oracle judged each time
+    // whether it could go.
+    let trim = view.shard(shard).expect("the shard").trim;
+    let trimmed = |ack: &PublishAck| trim.is_some_and(|trim| ack.position.cursor() <= trim);
+    // Positions only go up. A read of the oldest there is meets no trim:
+    // whatever else is missing is reported as a loss.
     let mut records: BTreeMap<(u32, u64), &Record> = BTreeMap::new();
     for item in &batch.items {
         match item {
@@ -2534,7 +2564,7 @@ fn check_served(seed: u64, history: &History) {
                 );
             }
         }
-        if served.is_none() {
+        if served.is_none() && !trimmed(ack) {
             // What was acknowledged and is not served was lost, and
             // nothing is lost in silence: the registry recorded it, for
             // that epoch and offset, and a reader is told in its place.
@@ -2565,10 +2595,10 @@ fn check_served(seed: u64, history: &History) {
             let Some(Seen::Acked(ack, told)) = seen.get(&second) else {
                 unreachable!("taken publishes were acknowledged");
             };
-            let window = view
-                .epoch(ack.position.epoch_key(ack.shard))
-                .expect("a retained epoch")
-                .dedup_window_ms;
+            // Its epoch can be gone. All have the same window here.
+            let epoch = view.epoch(ack.position.epoch_key(ack.shard));
+            let window = view.cluster.settings.dedup_window_ms;
+            assert!(epoch.is_none_or(|epoch| epoch.dedup_window_ms == window));
             assert!(
                 told - sent[&first].at >= window,
                 "seed {seed}: message ID {id} was taken twice in one window, for publishes {first} and {second}"
@@ -2596,7 +2626,8 @@ fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
         let Seen::Acked(ack, _) = outcome else {
             continue;
         };
-        if ack.duplicate {
+        let trim = view.shard(ack.shard).and_then(|shard| shard.trim);
+        if ack.duplicate || trim.is_some_and(|trim| ack.position.cursor() <= trim) {
             continue;
         }
         let key = ack.position.epoch_key(ack.shard);
@@ -2649,6 +2680,17 @@ struct Setting {
     // Two nodes lose sight of each other while both reach everybody else.
     // Nobody is taken down for it.
     apart: bool,
+    // Records are retained for seconds, and time passes with every step.
+    trims: bool,
+}
+
+// Settings under which a schedule outlives what it published first.
+fn short_retention() -> Settings {
+    Settings {
+        retention_ms: 6_000,
+        dedup_window_ms: 4_000,
+        ..Settings::default()
+    }
 }
 
 fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, History) {
@@ -2657,6 +2699,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         damage,
         power,
         apart,
+        trims,
     } = setting;
     let nodes = count as u64;
     let pairs: Vec<(u64, u64)> = (1..=nodes)
@@ -2666,10 +2709,11 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     let bad = (damage).then_some(1 + seed % count as u64);
     let mut hits = Dice(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let mut cluster = match strict {
-        true => Cluster::strict(count),
+    let mut cluster = match trims {
+        true => Cluster::with(count, short_retention()),
         false => Cluster::of(count),
     };
+    cluster.strict = strict;
     let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
     let mut sent: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut ids = 0;
@@ -2689,6 +2733,19 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                 wait_ms: (step % 2) * 2_000,
             },
         );
+        if trims {
+            // Another goes on from where it was, wherever it is served.
+            let start = cluster.slow.map_or(ReadStart::Oldest, ReadStart::After);
+            let request = ReadRequest {
+                queue: queue("orders"),
+                start,
+                max_items: SLOW_ITEMS,
+                max_bytes: 1 << 20,
+                wait_ms: 0,
+            };
+            cluster.core(reader).read(500 + step, request);
+            cluster.pass(400);
+        }
         match dice.roll(100) {
             0..=54 => {
                 let node = running[dice.roll(running.len() as u64) as usize];
@@ -2895,6 +2952,14 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.whole = cluster.whole_reads;
     covered.short = cluster.short_reads;
     covered.taken_down = cluster.taken_down;
+    covered.trims_told = cluster.trims_told;
+    let shard = shard_of(&queue("orders"), SHARDS);
+    let trim = history.view.shard(shard).and_then(|shard| shard.trim);
+    let trimmed = seen.values().filter(|outcome| {
+        matches!(outcome, Seen::Acked(ack, _)
+            if !ack.duplicate && trim.is_some_and(|trim| ack.position.cursor() <= trim))
+    });
+    covered.trimmed = trimmed.count() as u64;
     covered.gaps = batch
         .items
         .iter()
@@ -4367,6 +4432,39 @@ fn random_schedules_with_two_nodes_apart_and_power_cuts_lose_only_what_no_disk_h
     random_schedules(4, 20, setting);
 }
 
+// Records are retained for six seconds, less than some recoveries take.
+// Nothing may go before it was readable for that long, and a reader that
+// falls behind has to be told.
+#[test]
+fn random_schedules_with_a_short_retention_trim_nothing_too_early() {
+    let setting = Setting {
+        trims: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
+// The same where what is damaged, or on no disk, is trimmed in the end.
+#[test]
+fn random_schedules_with_a_short_retention_and_a_bad_disk_trim_nothing_too_early() {
+    let setting = Setting {
+        trims: true,
+        damage: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
+#[test]
+fn random_schedules_with_a_short_retention_and_power_cuts_trim_nothing_too_early() {
+    let setting = Setting {
+        trims: true,
+        power: true,
+        ..Setting::default()
+    };
+    random_schedules(4, 20, setting);
+}
+
 fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let runs = std::env::var("AUTOBUS_RANDOM_RUNS")
         .ok()
@@ -4411,6 +4509,8 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.given_up += covered.given_up;
         total.apart += covered.apart;
         total.waited = total.waited.max(covered.waited);
+        total.trimmed += covered.trimmed;
+        total.trims_told += covered.trims_told;
     }
     println!("{runs} schedules: {total:?}, {count} nodes, {setting:?}");
     if only.is_some() {
@@ -4430,7 +4530,11 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let cut_off = if setting.apart { runs / 4 } else { runs / 2 };
     assert!(!setting.strict || total.taken_down >= cut_off, "{total:?}");
     assert!(!setting.damage || total.damaged >= runs / 10, "{total:?}");
-    assert!(!setting.power || total.gaps >= runs / 10, "{total:?}");
+    // What is lost early in a schedule that trims is trimmed by its end.
+    let gaps = setting.power && !setting.trims;
+    assert!(!gaps || total.gaps >= runs / 10, "{total:?}");
+    assert!(!setting.trims || total.trimmed >= 2 * runs, "{total:?}");
+    assert!(!setting.trims || total.trims_told >= runs / 4, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");
 }
 

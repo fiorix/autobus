@@ -18,6 +18,7 @@ mod peers;
 mod placement;
 mod recovery;
 mod reports;
+mod retention;
 mod scripted;
 mod tick;
 mod transfer;
@@ -134,7 +135,11 @@ impl Rig {
     }
 
     pub fn cold(bootstrap: Bootstrap, nodes: Vec<TestNode>) -> Self {
-        let registry = Registry::with_nodes(bootstrap, nodes).expect("valid bootstrap");
+        Self::of(Registry::with_nodes(bootstrap, nodes).expect("valid bootstrap"))
+    }
+
+    /// Goes on with `registry` as it is.
+    pub fn of(registry: Registry) -> Self {
         Self {
             restored: registry.clone(),
             registry,

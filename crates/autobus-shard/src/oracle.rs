@@ -907,8 +907,11 @@ impl Oracle {
         );
         // The watermark is where the next read starts. It is a cursor a
         // read can resume from, it covers what was delivered, passes
-        // nothing that was owed and stays within what is released.
-        self.resumes(shard, open_committed, &batch.next_after)?;
+        // nothing that was owed and stays within what is released. One that
+        // did not move can name a record that was lost since.
+        if from != Some(batch.next_after) {
+            self.resumes(shard, open_committed, &batch.next_after)?;
+        }
         ensure!(
             mark >= at,
             "watermark {} is behind the last item delivered",
