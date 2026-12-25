@@ -3,7 +3,7 @@
 mod provision;
 pub use provision::ProvisionLock;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Error, ErrorKind, Read, Write};
@@ -56,11 +56,20 @@ pub struct StoreLock {
 /// DATA and META, held for somebody who only reads. Nothing in them changes,
 /// not even the lock files. Several can hold them at a time, but not while a
 /// node runs on them, and none can start until all are done.
+///
+/// A copy can lack a lock file, and then nothing keeps a node out. So call
+/// [`check`](Self::check) once all is read that the store does not read, such
+/// as the registry.
 pub struct ReadLock {
     pair: Arc<Pair>,
     node: NodeId,
     id: [u8; 16],
+    // The lock file of each directory, unless there was none.
+    held: Vec<(PathBuf, Option<Inode>)>,
 }
+
+// The device and the number of a file.
+type Inode = (u64, u64);
 
 const STORE_MAGIC: &[u8; 8] = b"ABSTORE1";
 
@@ -196,16 +205,25 @@ fn lock_to_read(dir: &Path) -> io::Result<Option<File>> {
 
 impl ReadLock {
     /// Holds the two directories of a store, without a change to them. Its
-    /// filesystems can be any.
+    /// filesystems can be any, also without direct IO.
     ///
     /// Fails with [`ErrorKind::WouldBlock`] while a node runs on it, or
     /// anything else that writes there.
     pub fn open(data: &Path, meta: Option<&Path>) -> io::Result<Self> {
         let data = canonical(data, false)?;
-        let mut locks = Vec::from_iter(lock_to_read(&data)?);
+        let (mut held, mut locks) = (Vec::new(), Vec::new());
+        let mut hold = |dir: &Path| -> io::Result<()> {
+            let lock = lock_to_read(dir)?;
+            let inode = lock.as_ref().map(File::metadata).transpose();
+            let inode = inode.at("stat the lock of", dir)?;
+            held.push((dir.to_owned(), inode.map(|of| (of.dev(), of.ino()))));
+            locks.extend(lock);
+            Ok(())
+        };
+        hold(&data)?;
         let meta = paired(&data, meta)?;
         if data != meta {
-            locks.extend(lock_to_read(&meta)?);
+            hold(&meta)?;
         }
         let (node, id) = identity(&data)?;
         let running = AtomicBool::new(false);
@@ -215,7 +233,34 @@ impl ReadLock {
             locks,
             running,
         });
-        Ok(Self { pair, node, id })
+        Ok(Self {
+            pair,
+            node,
+            id,
+            held,
+        })
+    }
+
+    /// Whether what was read since [`open`](Self::open) is of one piece. Fails
+    /// with [`ErrorKind::WouldBlock`] if a node can have run meanwhile, also
+    /// one that has stopped again.
+    pub fn check(&self) -> io::Result<()> {
+        for (dir, held) in &self.held {
+            let path = dir.join("lock");
+            let now = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                found => Some(found.at("stat", &path)?),
+            };
+            // Whoever starts makes the file if it is not there, and nobody
+            // removes it.
+            if now.map(|of| (of.dev(), of.ino())) != *held {
+                return Err(Error::new(
+                    ErrorKind::WouldBlock,
+                    format!("a node was started on {} meanwhile", dir.display()),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Locally generated identity of this data directory.
@@ -233,19 +278,23 @@ impl ReadLock {
         &self.pair.meta
     }
 
-    /// Looks into the store. It takes `config` for nothing but the limits
-    /// that say when the disk is full.
+    /// Looks into the store, and [checks](Self::check) that nobody changed it
+    /// meanwhile. It takes `config` for nothing but the limits that say when
+    /// the disk is full.
     pub fn inspect(&self, config: Config, look: Look) -> io::Result<Report> {
+        let report = inspect(&self.reads(config)?, Some(self.node), look)?;
+        self.check()?;
+        Ok(report)
+    }
+
+    fn reads(&self, config: Config) -> io::Result<impl Reads + use<>> {
         let path = self.pair.data.join("store.id");
         let align = alignment(&File::open(&path).at("open", &path)?)?;
         let shared = self.pair.on_one_disk()?;
-        let files = Arc::new(Files::new(self.pair.clone(), align, shared, config));
-        let report = inspect(&Linux { files, role: None }, Some(self.node), look)?;
-        // Without a lock file nothing kept a node from starting meanwhile.
-        for dir in BTreeSet::from([&self.pair.data, &self.pair.meta]) {
-            lock_to_read(dir)?;
-        }
-        Ok(report)
+        let mut files = Files::new(self.pair.clone(), align, shared, config);
+        files.only_read = true;
+        let files = Arc::new(files);
+        Ok(Linux { files, role: None })
     }
 }
 
@@ -363,6 +412,8 @@ struct Files {
     align: usize,
     config: Config,
     shared: bool,
+    // Nobody writes, so a filesystem without direct IO will do.
+    only_read: bool,
     // Sync the same open file description that performed the writes,
     // including metadata appends, to observe deferred writeback errors.
     writing: Mutex<BTreeMap<String, Arc<File>>>,
@@ -379,6 +430,7 @@ impl Files {
             align,
             config,
             shared,
+            only_read: false,
             writing: Mutex::default(),
             writes: DiskCalls::default(),
             reads: DiskCalls::default(),
@@ -508,13 +560,20 @@ impl Place<'_> {
             None => call(),
         }
     }
-    fn read(&self, offset: u64, buf: &mut AlignedBuf) -> io::Result<usize> {
-        let file = self.call("open for direct IO", |path| {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
-                .open(path)
-        })?;
+    // By way of the cache if need be and `cached` allows it.
+    fn read(&self, offset: u64, buf: &mut AlignedBuf, cached: bool) -> io::Result<usize> {
+        let open = |action, flags| {
+            self.call(action, |path| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(flags | libc::O_NOFOLLOW)
+                    .open(path)
+            })
+        };
+        let file = match open("open for direct IO", libc::O_DIRECT) {
+            Err(e) if cached && e.kind() == ErrorKind::InvalidInput => open("open", 0)?,
+            file => file?,
+        };
         self.validate_io(&file, offset, buf)?;
         retry_interrupted(|| self.count(|| file.read_at(buf, offset)))
     }
@@ -656,13 +715,14 @@ impl Reads for Linux {
     }
     fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
         let place = self.place(name);
+        let cached = self.files.only_read;
         // Several threads share this count. Memory answers all but the last
         // step, which must not look like a disk that goes on.
         let result = if matches!(self.role, Some(Role::Read)) {
             let path = place.path.clone();
-            place.count(|| Place { path, calls: None }.read(offset, &mut buf))
+            place.count(|| Place { path, calls: None }.read(offset, &mut buf, cached))
         } else {
-            place.read(offset, &mut buf)
+            place.read(offset, &mut buf, cached)
         };
         (buf, result)
     }
@@ -878,6 +938,28 @@ pub(crate) fn mkfifo(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The files of /proc refuse it as other filesystems do.
+    #[test]
+    fn a_look_reads_where_there_is_no_direct_io_and_a_store_does_not() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("autobus-cached-{}", std::process::id()));
+        let file = "/proc/version";
+        let read = |d: &dyn Reads| {
+            let buf = AlignedBuf::new(PAGE, d.alignment()).unwrap();
+            let (buf, result) = d.read_at(file, 0, buf);
+            result.map(|n| buf[..n].to_vec())
+        };
+        let lock = StoreLock::create(&root, None, NodeId(1), false).unwrap();
+        let error = read(lock.device(Config::default()).unwrap().reads()).unwrap_err();
+        assert!(error.to_string().contains("direct IO"), "{error}");
+        drop(lock);
+        let look = ReadLock::open(&root, None).unwrap();
+        let bytes = read(&look.reads(Config::default()).unwrap()).unwrap();
+        assert_eq!(bytes, fs::read(file).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     // Calls that are made uncounted, or for the other disk, change the
     // numbers.

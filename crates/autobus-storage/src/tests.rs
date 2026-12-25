@@ -1374,18 +1374,35 @@ mod ext4 {
         }
 
         // It makes no lock file where one is missing, and then it can only
-        // say afterwards that a node has started.
-        for lock in [data.join("lock"), meta.join("lock")] {
+        // say afterwards that a node has started, also if that has ended.
+        for (dir, ended) in [(&data, true), (&data, false), (&meta, true), (&meta, false)] {
+            let lock = dir.join("lock");
             fs::remove_file(&lock).unwrap();
             let look = ReadLock::open(&data, None).unwrap();
             look.inspect(config(), Look::Records).unwrap();
+            look.check().unwrap();
             assert!(!lock.exists());
             let owner = fs::File::create(&lock).unwrap();
             owner.try_lock().unwrap();
-            let error = look.inspect(config(), Look::Records).unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-            assert!(error.to_string().starts_with("a node is running on "));
+            let owner = (!ended).then_some(owner);
+            let looked = look.inspect(config(), Look::Records).map(drop);
+            for result in [looked, look.check()] {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                let dir = dir.canonicalize().unwrap();
+                let expected = format!("a node was started on {} meanwhile", dir.display());
+                assert_eq!(error.to_string(), expected);
+            }
+            drop(owner);
         }
+        // One that is held keeps nobody out any more once another is in its
+        // place.
+        let look = ReadLock::open(&data, None).unwrap();
+        for dir in [&data, &meta] {
+            fs::remove_file(dir.join("lock")).unwrap();
+        }
+        drop(StoreLock::open(&data, None, false).unwrap());
+        assert!(look.check().is_err());
     }
 
     #[test]
