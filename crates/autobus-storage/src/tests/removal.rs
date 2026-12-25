@@ -550,6 +550,9 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
         }
     });
     println!("{seen:?}");
+    // A run in which hardly anything went proves nothing.
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert!(seen.values().all(|times| *times > 50), "{seen:?}");
 }
 
 // Three blocks with three records each: two in a file that is closed, and
