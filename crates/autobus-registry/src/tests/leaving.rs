@@ -14,7 +14,7 @@ use super::voters::{
 use super::*;
 use crate::machine::ApplyError;
 use crate::testing::network::Weather;
-use crate::voters::{Decided, LEAD_TIME};
+use crate::voters::{Decided, LEAD_TIME, most_hold_all};
 
 pub(super) fn demote(expect: u64, node: u64) -> Command {
     Command::Demote {
@@ -410,6 +410,42 @@ fn young_voters_that_miss_a_slot(seed: u64) -> Cluster {
 }
 
 #[test]
+fn more_than_half_of_the_voters_have_to_hold_all_that_came_before_them() {
+    let mut four = rig(3, 5);
+    four.by(1, promote(0, &[4])).expect("recorded");
+    let first = four.decide(&[1, 2, 3, 4]).0;
+    let mut three = four.clone();
+    three.by(1, demote(first, 4)).expect("recorded");
+    let next = three.decide(&[1, 2, 3]).0;
+    let mut blocked = four.clone();
+    let expect = blocked.view().nodes[&NodeId(1)].changed;
+    let block = super::shut_out::block(1, expect, true);
+    blocked.by(2, block).expect("three are left");
+
+    // What each of the first nodes has applied, as far as anybody knows.
+    let all = Some(first - 1);
+    let less = Some(first - 2);
+    let cases: [(&Rig, &[Option<u64>], bool); 11] = [
+        (&four, &[all, all, all], true),
+        (&four, &[Some(first), Some(first + 9), all, None], true),
+        (&four, &[all, all, less], false),
+        (&four, &[all, all, less, less], false),
+        (&four, &[all, all], false),
+        (&four, &[], false),
+        // The fifth node has no vote.
+        (&four, &[all, all, None, None, all], false),
+        (&blocked, &[all, all, all], false),
+        (&blocked, &[None, all, all, all], true),
+        (&three, &[Some(next - 1), Some(next - 1)], true),
+        (&three, &[Some(next - 1), Some(next - 2), None, all], false),
+    ];
+    for (at, (rig, applied, expected)) in cases.into_iter().enumerate() {
+        let said = |id: NodeId| applied.get(id.0 as usize - 1).copied().flatten().map(Slot);
+        assert_eq!(most_hold_all(&rig.view(), said), expected, "case {at}");
+    }
+}
+
+#[test]
 fn nobody_says_that_voters_hold_all_while_one_slot_is_missing() {
     let mut network = young_voters_that_miss_a_slot(8);
     let nodes = (1..=4).map(NodeId);
@@ -503,6 +539,47 @@ fn a_voter_leaves_only_once_the_others_hold_what_it_has() {
     network.catch_up(second);
     let tick = network.tick(second);
     network.submit(second, tick).expect("they hold it all");
+}
+
+/// One of four voters is to leave. Two of the others can be heard, which is
+/// enough to go on without it, but not to know that what came before the four
+/// is safe with them.
+#[test]
+fn a_voter_stays_while_too_few_of_all_are_known_to_hold_everything() {
+    let mut network = cluster(3, 1, 4, 35);
+    network.boot_all();
+    network.pass(5 * SECOND);
+    let expect = network.view(FIRST).cluster.elected;
+    network
+        .submit(FIRST, promote(expect.0, &[4]))
+        .expect("recorded");
+    decided_change(&mut network, FIRST);
+    network.lose_if(|to, origin, message, _| {
+        let is_health = matches!(
+            message,
+            RegistryMessage::Heartbeat(_)
+                | RegistryMessage::HeartbeatSeen(_)
+                | RegistryMessage::Probe(_)
+                | RegistryMessage::ProbeSeen(_)
+        );
+        is_health && (to.0 > 2 || origin.peer.node.0 > 2)
+    });
+    settle(&mut network, FIRST);
+    assert_eq!(network.view(FIRST).cluster.voters, ids(&[1, 2, 3, 4]));
+    let asked = ask_to_leave(&mut network, FIRST, NodeId(4));
+    go_on(&mut network, 30);
+    let change = network.view(FIRST).cluster.change.clone();
+    let change = change.expect("recorded");
+    assert_eq!((change.requested, change.effective), (asked, None));
+    // Nobody is taken for down by that: two of four hear them.
+    let nodes = network.view(FIRST).nodes.clone();
+    assert!(nodes.values().all(|node| node.up));
+
+    network.lose_if(|_, _, _, _| false);
+    for node in (1..=4).map(NodeId) {
+        go_on_until(&mut network, node, &[1, 2, 3]);
+    }
+    network.level();
 }
 
 #[test]

@@ -27,8 +27,8 @@ const DRIVE_AGAIN: Duration = Duration::from_secs(1);
 
 /// What a voter can put to consensus about who votes.
 struct Drive {
-    /// The slot that recorded the change, and whether it was called off.
-    of: (Slot, bool),
+    /// The slot that recorded the change.
+    of: Slot,
     voters: Vec<ReplicaId>,
 }
 
@@ -262,7 +262,7 @@ impl<F: Files> Engine<F> {
         let is_ready = new.all(|voter| has_caught_up(&voter))
             && (present.iter().all(|voter| voters.contains(voter)) || may_leave());
         is_ready.then(|| Drive {
-            of: (change.requested, change.cancelled),
+            of: change.requested,
             voters: voters.clone(),
         })
     }
@@ -298,7 +298,7 @@ impl<F: Files> Engine<F> {
         match self.call(|replica, now| replica.propose_reconfiguration(now, voters, order)) {
             Ok(id) => self.driving = Some(id),
             // Apply records nothing of the kind.
-            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.of.0),
+            Err(quepaxa::Error::InvalidMembership(_)) => self.impossible = Some(change.of),
             Err(_) => self.drive_from = self.now + DRIVE_AGAIN,
         }
     }

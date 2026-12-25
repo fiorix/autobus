@@ -18,7 +18,7 @@ use crate::digests::Digests;
 use crate::files::Files;
 use crate::liveness::Liveness;
 use crate::state::SCHEMA_VERSION;
-use crate::view::is_shut_out;
+use crate::voters::most_hold_all;
 
 /// How many nodes are reported in one proposal. That is far below what a slot
 /// takes.
@@ -145,21 +145,13 @@ impl<F: Files> Engine<F> {
             return false;
         };
         let own = self.node();
-        let holds = |id: &NodeId| {
-            // Nobody can ask it for anything.
-            if view.nodes.get(id).is_none_or(is_shut_out) {
-                return false;
-            }
-            let applied = if own == Some(*id) {
+        most_hold_all(&view, |id| {
+            if own == Some(id) {
                 Some(view.applied)
             } else {
-                self.contact.applied.get(id).copied()
-            };
-            // The next one is the first that they decide, or a later one.
-            applied.is_some_and(|applied| applied.0 + 1 >= view.cluster.elected.0)
-        };
-        let voters = voters(&view);
-        2 * voters.iter().filter(|id| holds(id)).count() > voters.len()
+                self.contact.applied.get(&id).copied()
+            }
+        })
     }
 
     /// Begins a round if one is due, and proposes what a voter has to report.

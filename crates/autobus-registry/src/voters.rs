@@ -6,11 +6,12 @@
 
 use autobus_core::codec_struct;
 use autobus_core::id::{ClientKey, NodeId, ReplicaId, Slot};
-use autobus_core::registry::{Applied, Outcome, Rejected};
+use autobus_core::registry::{Applied, Outcome, RegistryView, Rejected};
 
 use crate::apply::Changes;
 use crate::machine::ApplyError;
 use crate::state::{Cluster, State};
+use crate::view::is_shut_out;
 
 /// How many voters consensus can count.
 const MAX_VOTERS: usize = 1_024;
@@ -30,6 +31,20 @@ pub(crate) struct Change {
     /// Whether it was called off. Consensus may have decided it all the
     /// same, or still do so.
     pub cancelled: bool,
+}
+
+/// Whether more than half of the voters hold every slot before the one that
+/// they began with, if each has applied the slot that `applied` names.
+pub(crate) fn most_hold_all(view: &RegistryView, applied: impl Fn(NodeId) -> Option<Slot>) -> bool {
+    let voters = &view.cluster.voters;
+    let holders = view.nodes.iter().filter(|(id, node)| {
+        // The next one is the first that they decide, or a later one.
+        let first = view.cluster.elected.0;
+        let holds_all = applied(**id).is_some_and(|applied| applied.0 + 1 >= first);
+        // Nobody can ask one that is shut out for anything.
+        voters.contains(&node.replica) && !is_shut_out(node) && holds_all
+    });
+    2 * holders.count() > voters.len()
 }
 
 codec_struct!(Change {
