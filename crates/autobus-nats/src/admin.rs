@@ -3109,7 +3109,8 @@ pub struct OldestMarkInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_ms: Option<u64>,
     /// Registry time in milliseconds when this mark can be trimmed
-    /// (`since_ms + retention_ms`), absent before `since_ms` is stamped.
+    /// (`since_ms + settings.trim_after_ms(max_dedup_window_ms)`), absent
+    /// before `since_ms` is stamped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligible_at_ms: Option<u64>,
 }
@@ -3133,6 +3134,11 @@ pub struct TrimHoldInfo {
     pub reason: String,
     /// Configured cluster retention window in milliseconds.
     pub retention_ms: u64,
+    /// Effective trim age in registry milliseconds
+    /// (`settings.trim_after_ms(max_dedup_window_ms)`), present only when it
+    /// differs from `retention_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_after_ms: Option<u64>,
     /// Oldest release mark on the shard, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_mark: Option<OldestMarkInfo>,
@@ -3252,11 +3258,17 @@ fn blocking_epoch_info(ep: &EpochView) -> TrimBlockingEpochInfo {
 
 fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
     let retention_ms = view.cluster.settings.retention_ms;
+    let effective_ms = view
+        .cluster
+        .settings
+        .trim_after_ms(view.cluster.max_dedup_window_ms);
+    let trim_after_ms = (effective_ms != retention_ms).then_some(effective_ms);
     let Some(mark) = shard.marks.first().copied() else {
         if let Some(ep) = shard.unresolved().next() {
             return TrimHoldInfo {
                 reason: "unrecovered_epoch".to_owned(),
                 retention_ms,
+                trim_after_ms,
                 oldest_mark: None,
                 blocking_epoch: Some(blocking_epoch_info(ep)),
             };
@@ -3264,13 +3276,14 @@ fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
         return TrimHoldInfo {
             reason: "no_mark".to_owned(),
             retention_ms,
+            trim_after_ms,
             oldest_mark: None,
             blocking_epoch: None,
         };
     };
 
     let age_ms = mark.since_ms.map(|s| view.time_ms.saturating_sub(s));
-    let eligible_at_ms = mark.since_ms.map(|s| s.saturating_add(retention_ms));
+    let eligible_at_ms = mark.since_ms.map(|s| s.saturating_add(effective_ms));
     let oldest_mark = Some(OldestMarkInfo {
         through: mark.through.to_string(),
         since_ms: mark.since_ms,
@@ -3287,6 +3300,7 @@ fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
         return TrimHoldInfo {
             reason: "unrecovered_epoch".to_owned(),
             retention_ms,
+            trim_after_ms,
             oldest_mark,
             blocking_epoch: Some(blocking_epoch_info(earlier)),
         };
@@ -3297,6 +3311,7 @@ fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
         return TrimHoldInfo {
             reason: "not_old_enough".to_owned(),
             retention_ms,
+            trim_after_ms,
             oldest_mark,
             blocking_epoch: None,
         };
@@ -3312,6 +3327,7 @@ fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
         return TrimHoldInfo {
             reason: "unrecovered_epoch".to_owned(),
             retention_ms,
+            trim_after_ms,
             oldest_mark,
             blocking_epoch: Some(blocking_epoch_info(containing)),
         };
@@ -3320,6 +3336,7 @@ fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
     TrimHoldInfo {
         reason: "ready".to_owned(),
         retention_ms,
+        trim_after_ms,
         oldest_mark,
         blocking_epoch: None,
     }
@@ -7672,6 +7689,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "no_mark".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: None,
                 blocking_epoch: None,
             })
@@ -7684,6 +7702,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "no_mark".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: None,
                 blocking_epoch: None,
             })
@@ -7696,6 +7715,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "unrecovered_epoch".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: None,
                 blocking_epoch: Some(TrimBlockingEpochInfo {
                     generation: gen2.to_string(),
@@ -7722,6 +7742,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "not_old_enough".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: Some(OldestMarkInfo {
                     through: pt0.to_string(),
                     since_ms: None,
@@ -7756,6 +7777,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "not_old_enough".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: Some(OldestMarkInfo {
                     through: pt0.to_string(),
                     since_ms: Some(12_000),
@@ -7800,6 +7822,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "unrecovered_epoch".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: Some(OldestMarkInfo {
                     through: pt1_100.to_string(),
                     since_ms: Some(10_000),
@@ -7856,6 +7879,7 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "unrecovered_epoch".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: Some(OldestMarkInfo {
                     through: pt2_5.to_string(),
                     since_ms: Some(view.time_ms - 1_000),
@@ -7889,11 +7913,70 @@ mod tests {
             Some(TrimHoldInfo {
                 reason: "not_old_enough".to_owned(),
                 retention_ms: retention,
+                trim_after_ms: None,
                 oldest_mark: Some(OldestMarkInfo {
                     through: pt_gen1.to_string(),
                     since_ms: Some(view.time_ms - 5_000),
                     age_ms: Some(5_000),
                     eligible_at_ms: Some((view.time_ms - 5_000) + retention),
+                }),
+                blocking_epoch: None,
+            })
+        );
+
+        // 8. When retention is shorter than window_over_ms(max_dedup_window_ms),
+        //    eligible_at_ms and not_old_enough follow trim_after_ms and surface it
+        //    beside retention_ms (whereas it is omitted when both match).
+        let default_json = serde_json::to_string(&s0_young).expect("default json");
+        assert!(
+            !default_json.contains("trim_after_ms"),
+            "json={default_json}"
+        );
+
+        let cluster = Arc::make_mut(&mut view.cluster);
+        cluster.settings.retention_ms = 60_000;
+        cluster.max_dedup_window_ms = 120_000;
+        let expected_after = cluster.settings.trim_after_ms(cluster.max_dedup_window_ms);
+        assert_eq!(expected_after, 121_875);
+
+        // Past retention_ms (60_000), still below trim_after_ms (121_875) -> not_old_enough.
+        view.time_ms = 12_000 + 60_000;
+        let s0_dedup_held = build_shard_info(&view, ShardId(0), true).expect("dedup held");
+        assert_eq!(
+            s0_dedup_held.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "not_old_enough".to_owned(),
+                retention_ms: 60_000,
+                trim_after_ms: Some(121_875),
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt0.to_string(),
+                    since_ms: Some(12_000),
+                    age_ms: Some(60_000),
+                    eligible_at_ms: Some(12_000 + 121_875),
+                }),
+                blocking_epoch: None,
+            })
+        );
+        let dedup_json = serde_json::to_string(&s0_dedup_held).expect("dedup json");
+        assert!(
+            dedup_json.contains(r#""retention_ms":60000,"trim_after_ms":121875"#),
+            "json={dedup_json}"
+        );
+
+        // Once time reaches since_ms + trim_after_ms, it becomes ready.
+        view.time_ms = 12_000 + 121_875;
+        let s0_dedup_ready = build_shard_info(&view, ShardId(0), true).expect("dedup ready");
+        assert_eq!(
+            s0_dedup_ready.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "ready".to_owned(),
+                retention_ms: 60_000,
+                trim_after_ms: Some(121_875),
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt0.to_string(),
+                    since_ms: Some(12_000),
+                    age_ms: Some(121_875),
+                    eligible_at_ms: Some(12_000 + 121_875),
                 }),
                 blocking_epoch: None,
             })
