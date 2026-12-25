@@ -143,6 +143,27 @@ fn any_block(d: &Memory, dice: &mut Dice) -> Option<Written> {
     (at < blocks.len()).then(|| blocks.swap_remove(at))
 }
 
+fn in_files(d: &Memory) -> BTreeSet<(EpochKey, u64)> {
+    let mut left = BTreeSet::new();
+    for block in damage::written(d) {
+        for (key, (_, offsets)) in block.keys.iter().zip(&block.chunks) {
+            left.extend(offsets.iter().map(|n| (*key, *n)));
+        }
+    }
+    left
+}
+
+// Where another file has a record of one that is gone, that is the one to ask
+// for it from now on, also if it is damaged later.
+fn hand_over(d: &Memory, contents: &mut BTreeMap<u64, BTreeMap<EpochKey, u64>>) {
+    let left = in_files(d);
+    let parts = parts(d);
+    let gone = contents.iter_mut();
+    for (_, of) in gone.filter(|(part, _)| !parts.contains(part)) {
+        of.retain(|key, last| !left.contains(&(*key, *last)));
+    }
+}
+
 // A block or a part of it is gone for good.
 fn damage_any(
     d: &Memory,
@@ -481,12 +502,7 @@ impl Rig {
     // if no other file has it.
     fn look_at_floors(&self) {
         let state = unreadable::on_record(&self.d.after_process_loss());
-        let mut left = BTreeSet::new();
-        for block in damage::written(&self.d) {
-            for (key, (_, offsets)) in block.keys.iter().zip(&block.chunks) {
-                left.extend(offsets.iter().map(|n| (*key, *n)));
-            }
-        }
+        let left = in_files(&self.d);
         for (part, of) in &self.contents {
             for (key, last) in of.iter().filter(|_| self.removed.contains(part)) {
                 let known = *last <= state.floors.of(*key).get();
@@ -861,6 +877,7 @@ impl Rig {
             let power = power || self.dice.roll(2) == 0;
             self.d = lose(self.d, power, &mut self.dice);
         }
+        hand_over(&self.d, &mut self.contents);
         if self.dice.roll(6) == 0
             && damage_any(&self.d, &mut self.dice, &mut self.broken, &mut self.kept)
         {
