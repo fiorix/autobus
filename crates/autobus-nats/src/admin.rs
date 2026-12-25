@@ -3026,6 +3026,9 @@ pub struct EpochInfo {
     pub dedup_window_ms: u64,
     /// Registry slot that created this epoch.
     pub created_slot: u64,
+    /// Everything through this offset is trimmed in this epoch.
+    #[serde(default)]
+    pub floor: u64,
     /// Registry slot that superseded this epoch, if superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_slot: Option<u64>,
@@ -3039,7 +3042,7 @@ pub struct EpochInfo {
     pub durable: Vec<MemberDurableInfo>,
     /// Lowest per-member verified durable offset.
     pub durable_prefix: u64,
-    /// Lower of `committed_prefix` and `durable_prefix`.
+    /// Lower of `committed_prefix` and `durable_prefix`, raised to at least `floor`.
     pub repair_from: u64,
     /// Stretches needing verified copies before this epoch can recover.
     pub repair_ranges: Vec<OffsetRangeInfo>,
@@ -3092,6 +3095,53 @@ pub struct EpochInfo {
     pub abandoned: Option<AbandonedInfo>,
 }
 
+/// Oldest release mark on a shard, as reported by `$AB.API.SHARD.INFO`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OldestMarkInfo {
+    /// Log point through which records were readable (`generation:epoch:offset`).
+    pub through: String,
+    /// Registry time after the first tick following the mark, or absent before
+    /// a tick has applied since the mark was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    /// Age of the mark in registry milliseconds (`registry_time_ms - since_ms`),
+    /// absent before `since_ms` is stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+    /// Registry time in milliseconds when this mark can be trimmed
+    /// (`since_ms + retention_ms`), absent before `since_ms` is stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligible_at_ms: Option<u64>,
+}
+
+/// An unrecovered epoch holding up trimming on a shard.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrimBlockingEpochInfo {
+    /// Recovery generation of the unrecovered epoch.
+    pub generation: String,
+    /// Epoch number of the unrecovered epoch.
+    pub epoch: u32,
+    /// Current lifecycle phase (`"closing"`, `"fenced"`, or `"decided"`).
+    pub phase: String,
+}
+
+/// Diagnostic summary of why old records on a shard have not been trimmed yet.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrimHoldInfo {
+    /// What holds trimming up: `"unrecovered_epoch"`, `"no_mark"`,
+    /// `"not_old_enough"`, or `"ready"`.
+    pub reason: String,
+    /// Configured cluster retention window in milliseconds.
+    pub retention_ms: u64,
+    /// Oldest release mark on the shard, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_mark: Option<OldestMarkInfo>,
+    /// The unrecovered epoch holding up trimming, present when
+    /// `reason == "unrecovered_epoch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_epoch: Option<TrimBlockingEpochInfo>,
+}
+
 /// Detailed reply payload for `$AB.API.SHARD.INFO`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShardInfoResponse {
@@ -3114,6 +3164,10 @@ pub struct ShardInfoResponse {
     /// or `generation:epoch:end`), absent while nothing is trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<String>,
+    /// Why old records on this shard have not been trimmed yet (oldest mark,
+    /// age, when it can go, and what holds it up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_hold: Option<TrimHoldInfo>,
     /// Store gate slot required for writes to the current epoch, if open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_gate: Option<u64>,
@@ -3161,6 +3215,7 @@ pub fn build_shard_info(
         current_epoch: shard_view.current.map(|k| k.epoch.get()),
         high_water: shard_view.high_water.map(|e| e.get()),
         trim: shard_view.trim.map(|p| p.to_string()),
+        trim_hold: Some(build_trim_hold(view, shard_view)),
         store_gate: shard_view.store_gate.map(|s| s.0),
         write_cap: shard_view.write_cap.map(WriteCapInfo::from),
         id_hold: shard_view.id_hold.map(IdHoldInfo::from),
@@ -3168,6 +3223,106 @@ pub fn build_shard_info(
         stalled: is_shard_stalled(shard_view),
         epochs,
     })
+}
+
+fn generation_order(view: &RegistryView, generation: GenerationId) -> Option<usize> {
+    view.cluster
+        .generations
+        .iter()
+        .position(|known| *known == generation)
+}
+
+fn epoch_before(view: &RegistryView, a: EpochKey, b_gen: GenerationId, b_epoch: Epoch) -> bool {
+    match (
+        generation_order(view, a.generation),
+        generation_order(view, b_gen),
+    ) {
+        (Some(ga), Some(gb)) => (ga, a.epoch) < (gb, b_epoch),
+        _ => a.generation == b_gen && a.epoch < b_epoch,
+    }
+}
+
+fn blocking_epoch_info(ep: &EpochView) -> TrimBlockingEpochInfo {
+    TrimBlockingEpochInfo {
+        generation: ep.key.generation.to_string(),
+        epoch: ep.key.epoch.get(),
+        phase: phase_str(ep.phase).to_owned(),
+    }
+}
+
+fn build_trim_hold(view: &RegistryView, shard: &ShardView) -> TrimHoldInfo {
+    let retention_ms = view.cluster.settings.retention_ms;
+    let Some(mark) = shard.marks.first().copied() else {
+        if let Some(ep) = shard.unresolved().next() {
+            return TrimHoldInfo {
+                reason: "unrecovered_epoch".to_owned(),
+                retention_ms,
+                oldest_mark: None,
+                blocking_epoch: Some(blocking_epoch_info(ep)),
+            };
+        }
+        return TrimHoldInfo {
+            reason: "no_mark".to_owned(),
+            retention_ms,
+            oldest_mark: None,
+            blocking_epoch: None,
+        };
+    };
+
+    let age_ms = mark.since_ms.map(|s| view.time_ms.saturating_sub(s));
+    let eligible_at_ms = mark.since_ms.map(|s| s.saturating_add(retention_ms));
+    let oldest_mark = Some(OldestMarkInfo {
+        through: mark.through.to_string(),
+        since_ms: mark.since_ms,
+        age_ms,
+        eligible_at_ms,
+    });
+
+    // An earlier unrecovered epoch pins everything before it and blocks
+    // trimming from reaching this mark.
+    if let Some(earlier) = shard
+        .unresolved()
+        .find(|ep| epoch_before(view, ep.key, mark.through.generation, mark.through.epoch))
+    {
+        return TrimHoldInfo {
+            reason: "unrecovered_epoch".to_owned(),
+            retention_ms,
+            oldest_mark,
+            blocking_epoch: Some(blocking_epoch_info(earlier)),
+        };
+    }
+
+    let old_enough = eligible_at_ms.is_some_and(|at| view.time_ms >= at);
+    if !old_enough {
+        return TrimHoldInfo {
+            reason: "not_old_enough".to_owned(),
+            retention_ms,
+            oldest_mark,
+            blocking_epoch: None,
+        };
+    }
+
+    // A superseded epoch's own marks only count up to repair_from() until the
+    // epoch is recovered, and the epoch itself cannot be dropped until then.
+    if let Some(containing) = shard.unresolved().find(|ep| {
+        ep.key.generation == mark.through.generation
+            && ep.key.epoch == mark.through.epoch
+            && (mark.through.offset > ep.repair_from() || mark.through.offset <= ep.floor)
+    }) {
+        return TrimHoldInfo {
+            reason: "unrecovered_epoch".to_owned(),
+            retention_ms,
+            oldest_mark,
+            blocking_epoch: Some(blocking_epoch_info(containing)),
+        };
+    }
+
+    TrimHoldInfo {
+        reason: "ready".to_owned(),
+        retention_ms,
+        oldest_mark,
+        blocking_epoch: None,
+    }
 }
 
 fn is_shard_id_ready(shard: &ShardView) -> bool {
@@ -3359,6 +3514,7 @@ fn build_epoch_info(
         replicas: epoch.replicas.iter().map(ToString::to_string).collect(),
         dedup_window_ms: epoch.dedup_window_ms,
         created_slot: epoch.created.0,
+        floor: epoch.floor.get(),
         superseded_slot: epoch.superseded.map(|s| s.0),
         last_transition_ms: epoch.last_transition_ms,
         fenced: epoch.fenced.iter().map(|n| n.0).collect(),
@@ -7494,6 +7650,253 @@ mod tests {
         assert_eq!(
             build_force_end_review(&view, &future_req),
             Err(ForceEndReviewError::Rejected(Rejected::UnknownEpoch))
+        );
+    }
+
+    #[test]
+    fn shard_info_reports_trim_hold_oldest_mark_age_eligibility_and_blocker() {
+        use autobus_core::position::LogPoint;
+        use autobus_core::registry::Mark;
+
+        let mut view = sample_view();
+        let gen1 = GenerationId([0x22; 16]);
+        let gen2 = GenerationId([0x33; 16]);
+        let retention = view.cluster.settings.retention_ms;
+        let off = |v: u64| Offset::new(v).expect("offset");
+
+        // 1. Healthy shard 0 with no marks -> "no_mark", and epoch floor surfaces.
+        let s0_no_mark = build_shard_info(&view, ShardId(0), true).expect("shard 0");
+        assert_eq!(s0_no_mark.epochs[0].floor, 5);
+        assert_eq!(
+            s0_no_mark.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "no_mark".to_owned(),
+                retention_ms: retention,
+                oldest_mark: None,
+                blocking_epoch: None,
+            })
+        );
+
+        // Unassigned shard 2 also reports "no_mark".
+        let s2 = build_shard_info(&view, ShardId(2), true).expect("shard 2");
+        assert_eq!(
+            s2.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "no_mark".to_owned(),
+                retention_ms: retention,
+                oldest_mark: None,
+                blocking_epoch: None,
+            })
+        );
+
+        // 2. Shard 1 has unrecovered decided epoch 1 and no marks -> "unrecovered_epoch" naming gen2/1.
+        let s1_empty = build_shard_info(&view, ShardId(1), true).expect("shard 1");
+        assert_eq!(
+            s1_empty.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "unrecovered_epoch".to_owned(),
+                retention_ms: retention,
+                oldest_mark: None,
+                blocking_epoch: Some(TrimBlockingEpochInfo {
+                    generation: gen2.to_string(),
+                    epoch: 1,
+                    phase: "decided".to_owned(),
+                }),
+            })
+        );
+
+        // 3. Shard 0 with a mark before its first tick (`since_ms: None`) -> "not_old_enough"
+        //    with age_ms and eligible_at_ms absent.
+        let pt0 = LogPoint {
+            generation: gen2,
+            epoch: Epoch::FIRST,
+            offset: off(40),
+        };
+        Arc::make_mut(&mut view.shards[0]).marks = vec![Mark {
+            through: pt0,
+            since_ms: None,
+        }];
+        let s0_unticked = build_shard_info(&view, ShardId(0), true).expect("shard 0 unticked");
+        assert_eq!(
+            s0_unticked.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "not_old_enough".to_owned(),
+                retention_ms: retention,
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt0.to_string(),
+                    since_ms: None,
+                    age_ms: None,
+                    eligible_at_ms: None,
+                }),
+                blocking_epoch: None,
+            })
+        );
+
+        // 4. Shard 0 with two marks once ticked -> reports the OLDEST mark, its age
+        //    (time_ms - since_ms), and eligible_at_ms (since_ms + retention_ms).
+        let pt0_newer = LogPoint {
+            generation: gen2,
+            epoch: Epoch::FIRST,
+            offset: off(45),
+        };
+        view.time_ms = 50_000;
+        Arc::make_mut(&mut view.shards[0]).marks = vec![
+            Mark {
+                through: pt0,
+                since_ms: Some(12_000),
+            },
+            Mark {
+                through: pt0_newer,
+                since_ms: Some(40_000),
+            },
+        ];
+        let s0_young = build_shard_info(&view, ShardId(0), true).expect("shard 0 young");
+        assert_eq!(
+            s0_young.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "not_old_enough".to_owned(),
+                retention_ms: retention,
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt0.to_string(),
+                    since_ms: Some(12_000),
+                    age_ms: Some(38_000),
+                    eligible_at_ms: Some(12_000 + retention),
+                }),
+                blocking_epoch: None,
+            })
+        );
+
+        // 5. Superseded unrecovered epoch 1 (repair_from=50) holding a mark at offset 100:
+        //    - Before retention elapses: "not_old_enough".
+        //    - Once retention elapses: "unrecovered_epoch" naming epoch 1 because 100 > repair_from(50).
+        //    - A mark at offset 40 (<= repair_from 50, > floor 0) once retention elapses: "ready".
+        let pt1_100 = LogPoint {
+            generation: gen2,
+            epoch: Epoch::FIRST,
+            offset: off(100),
+        };
+        Arc::make_mut(&mut view.shards[1]).marks = vec![Mark {
+            through: pt1_100,
+            since_ms: Some(10_000),
+        }];
+        let s1_young = build_shard_info(&view, ShardId(1), true).expect("shard 1 young");
+        assert_eq!(
+            s1_young.trim_hold.as_ref().map(|h| h.reason.as_str()),
+            Some("not_old_enough")
+        );
+        assert!(
+            s1_young
+                .trim_hold
+                .as_ref()
+                .expect("trim_hold")
+                .blocking_epoch
+                .is_none()
+        );
+
+        view.time_ms = 10_000 + retention;
+        let s1_held = build_shard_info(&view, ShardId(1), true).expect("shard 1 held");
+        assert_eq!(
+            s1_held.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "unrecovered_epoch".to_owned(),
+                retention_ms: retention,
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt1_100.to_string(),
+                    since_ms: Some(10_000),
+                    age_ms: Some(retention),
+                    eligible_at_ms: Some(10_000 + retention),
+                }),
+                blocking_epoch: Some(TrimBlockingEpochInfo {
+                    generation: gen2.to_string(),
+                    epoch: 1,
+                    phase: "decided".to_owned(),
+                }),
+            })
+        );
+
+        let pt1_40 = LogPoint {
+            generation: gen2,
+            epoch: Epoch::FIRST,
+            offset: off(40),
+        };
+        Arc::make_mut(&mut view.shards[1]).marks = vec![Mark {
+            through: pt1_40,
+            since_ms: Some(10_000),
+        }];
+        let s1_ready = build_shard_info(&view, ShardId(1), true).expect("shard 1 ready");
+        assert_eq!(
+            s1_ready.trim_hold.as_ref().map(|h| h.reason.as_str()),
+            Some("ready")
+        );
+
+        // 6. Earlier unrecovered epoch strictly before the oldest mark blocks even if the mark
+        //    is young (tested across generations: unrecovered gen1/1 before mark in gen2/1).
+        let mut earlier_ep = (*view.shards[1].epochs[0]).clone();
+        earlier_ep.key.generation = gen1;
+        earlier_ep.phase = Phase::Fenced;
+        earlier_ep.decision = None;
+        let mut recovered_ep = (*view.shards[1].epochs[0]).clone();
+        recovered_ep.phase = Phase::Recovered;
+        recovered_ep.recovered = Some(Slot(25));
+        let later_ep = Arc::clone(&view.shards[1].epochs[1]);
+        let shard1 = Arc::make_mut(&mut view.shards[1]);
+        shard1.epochs = vec![Arc::new(earlier_ep), Arc::new(recovered_ep), later_ep];
+        let pt2_5 = LogPoint {
+            generation: gen2,
+            epoch: Epoch::new(2).expect("epoch 2"),
+            offset: off(5),
+        };
+        shard1.marks = vec![Mark {
+            through: pt2_5,
+            since_ms: Some(view.time_ms.saturating_sub(1_000)),
+        }];
+        let s1_cross_gen = build_shard_info(&view, ShardId(1), true).expect("cross gen");
+        assert_eq!(
+            s1_cross_gen.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "unrecovered_epoch".to_owned(),
+                retention_ms: retention,
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt2_5.to_string(),
+                    since_ms: Some(view.time_ms - 1_000),
+                    age_ms: Some(1_000),
+                    eligible_at_ms: Some((view.time_ms - 1_000) + retention),
+                }),
+                blocking_epoch: Some(TrimBlockingEpochInfo {
+                    generation: gen1.to_string(),
+                    epoch: 1,
+                    phase: "fenced".to_owned(),
+                }),
+            })
+        );
+
+        // 7. A LATER unrecovered epoch does NOT block a mark in an earlier recovered epoch.
+        let shard1 = Arc::make_mut(&mut view.shards[1]);
+        Arc::make_mut(&mut shard1.epochs[0]).phase = Phase::Recovered;
+        Arc::make_mut(&mut shard1.epochs[1]).phase = Phase::Decided;
+        let pt_gen1 = LogPoint {
+            generation: gen1,
+            epoch: Epoch::FIRST,
+            offset: off(10),
+        };
+        shard1.marks = vec![Mark {
+            through: pt_gen1,
+            since_ms: Some(view.time_ms - 5_000),
+        }];
+        let s1_later_unres = build_shard_info(&view, ShardId(1), true).expect("later unresolved");
+        assert_eq!(
+            s1_later_unres.trim_hold,
+            Some(TrimHoldInfo {
+                reason: "not_old_enough".to_owned(),
+                retention_ms: retention,
+                oldest_mark: Some(OldestMarkInfo {
+                    through: pt_gen1.to_string(),
+                    since_ms: Some(view.time_ms - 5_000),
+                    age_ms: Some(5_000),
+                    eligible_at_ms: Some((view.time_ms - 5_000) + retention),
+                }),
+                blocking_epoch: None,
+            })
         );
     }
 }
