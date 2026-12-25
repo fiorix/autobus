@@ -2631,3 +2631,25 @@ fn only_an_admin_with_a_reason_confirms_a_stop_that_is_on_record() {
         assert_eq!(s.state_bytes() == before, recorded);
     }
 }
+
+#[test]
+fn two_clean_reports_that_differ_are_refused_in_either_order() {
+    // No store says both. A disk that was put back from a copy can, and
+    // the end must not be fixed below what the member once proved.
+    for (early, late) in [(8, 6), (6, 8)] {
+        for first in [0, 1] {
+            let mut s = closing(0);
+            let [a, ..] = s.members;
+            let key = s.key;
+            let old = s.answers(key, &[(a, tail(true, early, 0))]);
+            s.boot(a);
+            let new = s.answers(key, &[(a, tail(true, late, 0))]);
+            let mut said = [old, new].map(|answers| Command::Fenced { key, answers });
+            said.rotate_left(first);
+            let [one, other] = said;
+            s.run(one).expect("the first");
+            let refused = Err(Rejected::Contradiction { node: NodeId(a) });
+            assert_eq!(s.run(other), refused, "{early}, {late}, {first}");
+        }
+    }
+}
