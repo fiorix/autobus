@@ -500,6 +500,10 @@ impl Replica {
                 // stretch finds the next hole or proves the whole range.
                 (work.verify(), Step::Verify)
             }
+            // What this store had of the page was found damaged while the
+            // rest was written. That is no word on the source. The check
+            // finds what is missing by now, and it is asked for that.
+            (Step::Install { .. }, Err(StoreError::Corrupt(_))) => (work.verify(), Step::Verify),
             (Step::Page { .. } | Step::Copy, Ok(StoreReply::Page(page))) => {
                 // Less may be given out than when the read began.
                 let result = match beyond(call.range, through) {

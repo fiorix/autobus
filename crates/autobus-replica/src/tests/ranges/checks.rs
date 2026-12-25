@@ -451,6 +451,84 @@ fn a_pull_checks_the_id_before_handing_the_page_to_the_store() {
 }
 
 #[test]
+fn damage_that_an_install_ran_into_is_asked_for_and_not_told_of_the_source() {
+    let (_, mut store) = recorder();
+    let (to, source) = (boot(4, 8), member().replica);
+    let mut replica = Replica::new(to, with_boot(view(decided(), 11), to));
+    let mut out = Vec::new();
+    let call = RangeCall {
+        to,
+        ..decided_call(span(1, 2))
+    };
+    let repair = Request::Repair(Repair { call, source });
+    let caller = origin(LinkClass::Control, 1);
+    replica.on_request(&mut store, NOW, caller, repair, &mut out);
+    let from = Origin {
+        peer: PeerId {
+            node: source.node,
+            boot: Some(source.boot_slot),
+        },
+        dialed: true,
+        ..origin(LinkClass::Bulk, 2)
+    };
+    // The check, the page, the install that fails, and the check again.
+    let gaps = [
+        StoreError::Unavailable(span(1, 2)),
+        StoreError::Corrupt(span(1, 1)),
+    ];
+    for (round, gap) in gaps.into_iter().enumerate() {
+        let is_check =
+            |op: &StoreOp| matches!(op, StoreOp::Verify { range, .. } if *range == call.range);
+        assert_eq!(store.ops.len(), 1 + 2 * round);
+        assert!(is_check(store.ops.last().unwrap()));
+        let ticket = store.ops.len() as u64;
+        store.complete(&mut replica, NOW, ticket, Err(gap), &mut out);
+        let [
+            Output::Ask {
+                request: Request::Fetch(fetch),
+                ..
+            },
+        ] = out.as_slice()
+        else {
+            panic!("{out:?}")
+        };
+        let fetch = fetch.clone();
+        out.clear();
+        assert_eq!(fetch.call.range, [call.range, span(1, 1)][round]);
+        let last = fetch.call.range.last();
+        let records = (1..=last.get()).map(|n| {
+            Record::new(RecordFields {
+                position: Position::new(GENERATION, Epoch::FIRST, offset(n)).unwrap(),
+                queue: QueueName::new("q").unwrap(),
+                headers: Default::default(),
+                timestamp_ms: n,
+                msg_id: None,
+                payload: vec![0; 64].into(),
+            })
+        });
+        let result = Ok(RangeDone::Page(ReadPage {
+            items: ReadItems::Records(records.collect()),
+            scanned_through: last,
+        }));
+        let reply = RangeReply {
+            call: fetch.call,
+            result,
+        };
+        replica.on_reply(
+            &mut store,
+            NOW,
+            from,
+            Reply::Range(Box::new(reply)),
+            &mut out,
+        );
+        assert!(matches!(store.ops.last(), Some(StoreOp::Install(_))));
+        let refused = Err(StoreError::Corrupt(span(1, 1)));
+        store.complete(&mut replica, NOW, ticket + 1, refused, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
 fn only_a_matching_final_receipt_can_survive_expiry() {
     for change in 0..5 {
         let (mut replica, mut store) = recorder();
