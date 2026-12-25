@@ -20,7 +20,8 @@ use crate::consensus::Checkpoint;
 use crate::engine::{Engine, Pace, Seat};
 use crate::files::{Content, Reads};
 use crate::inspect::look;
-use crate::log::Log;
+use crate::log::{FORMAT, Log};
+use crate::state::SCHEMA_VERSION;
 use crate::testing::disk::{Disk, Memory};
 use crate::transfer::Snapshot;
 use crate::{Inspection, OpenError, Place, Torn};
@@ -106,7 +107,10 @@ fn a_look_tells_what_a_stopped_registry_holds() {
     let (disk, states) = stopped();
     let seen = look_at(disk);
     assert!(seen.refusal.is_none(), "{:?}", seen.refusal);
-    assert_eq!((seen.format, seen.schema), (Some(18), Some(1)));
+    assert_eq!(
+        (seen.format, seen.schema),
+        (Some(FORMAT), Some(SCHEMA_VERSION))
+    );
     assert_eq!(seen.checkpoint, Some(Slot(4)));
     assert_eq!(seen.torn, None);
     assert_eq!(seen.node, Some(NodeId(1)));
@@ -118,7 +122,7 @@ fn a_look_tells_what_a_stopped_registry_holds() {
     let export = seen.export().expect("exported");
     assert_eq!(export.state.generation, GENERATION);
     assert_eq!(export.state.through, Slot(11));
-    assert_eq!(export.state.schema, 1);
+    assert_eq!(export.state.schema, SCHEMA_VERSION);
     let sha256 = |bytes: &[u8]| <[u8; 32]>::from(Sha256::digest(bytes));
     assert_eq!(export.state.sha256, sha256(&states[11]));
     assert_eq!(export.sha256, sha256(&export.bytes));
@@ -350,7 +354,7 @@ fn a_schema_of_a_later_binary_is_named() {
         Err(OpenError::Unsupported { needed: 7 })
     ));
     let seen = look_at(memory.disk().clone());
-    assert_eq!((seen.format, seen.schema), (Some(18), Some(7)));
+    assert_eq!((seen.format, seen.schema), (Some(FORMAT), Some(7)));
     assert_eq!((seen.checkpoint, applied(&seen)), (None, None));
 }
 
