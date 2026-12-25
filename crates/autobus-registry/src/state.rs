@@ -37,13 +37,18 @@ pub(crate) struct State {
     /// whatever becomes of the node.
     pub next_node: NodeId,
     pub next_replica: ReplicaId,
-    pub keys: BTreeMap<ClientKey, Permissions>,
+    /// Every one that was ever set, revoked or not, so that a late copy of a
+    /// command brings none back.
+    pub keys: BTreeMap<ClientKey, Key>,
     /// None of them has expired. One that is used up stays until it does,
     /// so that creating it again changes nothing.
     pub tokens: BTreeMap<TokenId, Token>,
     /// Registry time of the first boot applied while no shard had an
     /// assignment. Set until a shard is placed.
     pub cold_since_ms: Option<u64>,
+    /// Registry time of the last move that brought a shard closer to an even
+    /// spread without anybody asking.
+    pub trickled_ms: u64,
     /// Results of the latest accepted admin requests, oldest first, so that
     /// a relay retry returns the first result instead of acting twice.
     pub admin_results: Vec<AdminResult>,
@@ -59,8 +64,26 @@ codec_struct!(State {
     keys,
     tokens,
     cold_since_ms,
+    trickled_ms,
     admin_results,
     shards
+});
+
+/// A client key and what it may do. One without permissions is revoked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Key {
+    pub permissions: Permissions,
+    pub name: Option<String>,
+    /// Who set it last. Nobody set the first one.
+    pub by: Option<ClientKey>,
+    pub changed: Slot,
+}
+
+codec_struct!(Key {
+    permissions,
+    name,
+    by,
+    changed
 });
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -123,6 +146,8 @@ pub(crate) struct Cluster {
     /// then from another slot.
     pub elected: Slot,
     pub change: Option<Change>,
+    /// The last one that an operator asked for.
+    pub rebalance: Option<Rebalance>,
 }
 
 codec_struct!(Cluster {
@@ -136,7 +161,28 @@ codec_struct!(Cluster {
     configured,
     voters,
     elected,
-    change
+    change,
+    rebalance
+});
+
+/// One pass through all shards that moves each to where a placement from
+/// nothing would put it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Rebalance {
+    pub by: ClientKey,
+    /// When the one before it began, as the request named it. With `by` that
+    /// tells a repeated request.
+    pub expected: Slot,
+    pub started: Slot,
+    /// The next shard to look at, or `None` once it went through all.
+    pub next: Option<ShardId>,
+}
+
+codec_struct!(Rebalance {
+    by,
+    expected,
+    started,
+    next
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -255,7 +301,12 @@ impl Node {
     /// Whether the node takes part in the cluster. A draining node still
     /// serves and answers for what it holds.
     pub fn is_member(&self) -> bool {
-        matches!(self.state, NodeState::Active | NodeState::Draining)
+        self.state.is_member()
+    }
+
+    /// Whether the node keeps the seats it has for `role`.
+    pub fn keeps_seat(&self, role: Roles) -> bool {
+        keeps_seat(self.state, self.roles, self.weight, role)
     }
 
     /// Whether the node may be given a seat for `role` in a new epoch, as
@@ -264,10 +315,7 @@ impl Node {
     ///
     /// [`NodeView::takes_seat`]: autobus_core::registry::NodeView::takes_seat
     pub fn is_eligible(&self, role: Roles) -> bool {
-        keeps_seat(self.state, self.roles, self.weight, role)
-            && self.up
-            && self.boot.is_some()
-            && !self.full
+        self.keeps_seat(role) && self.up && self.boot.is_some() && !self.full
     }
 }
 
@@ -778,9 +826,19 @@ impl State {
         )?;
         ensure(
             cluster.configured.max(cluster.elected) <= applied
-                && self.nodes.values().all(|n| n.changed <= applied),
+                && self.nodes.values().all(|n| n.changed <= applied)
+                && self.keys.values().all(|key| key.changed <= applied),
             "a change from a later slot",
         )?;
+        ensure(
+            cluster.rebalance.is_none_or(|last| {
+                last.expected < last.started
+                    && last.started <= applied
+                    && last.next.is_none_or(|next| next.0 < cluster.shard_count)
+            }) && self.trickled_ms <= self.clock.time_ms,
+            "a rebalance that nobody can have begun",
+        )?;
+        self.check_keys()?;
         ensure(
             self.nodes.values().all(|n| n.boot_slot() <= Some(applied)),
             "boot from a later slot",
@@ -840,6 +898,10 @@ impl State {
             keys.collect::<BTreeSet<_>>().len() == self.nodes.len()
                 && known.len() == self.nodes.len(),
             "two nodes with one identity",
+        )?;
+        ensure(
+            self.nodes.values().all(Node::is_described),
+            "a node beyond the limits",
         )?;
         ensure(
             self.nodes.keys().all(|id| *id < self.next_node)

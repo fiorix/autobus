@@ -6,7 +6,7 @@ use autobus_core::id::{Incarnation, NodeId, Slot};
 use autobus_core::registry::RegistryView;
 use autobus_core::wire::Digest;
 
-use crate::view::{is_banned, is_shut_out};
+use crate::view::is_banned;
 
 /// How many digests of another node are looked at. None keeps more.
 const MAX_REPORTED: usize = 4;
@@ -125,7 +125,7 @@ impl Digests {
             let Some(node) = view.nodes.get(id).filter(|n| n.boot == Some(report.boot)) else {
                 continue;
             };
-            let counts = !is_shut_out(node) && !is_banned(node, report.boot);
+            let counts = node.state.is_member() && !is_banned(node, report.boot);
             let votes = voters.contains(&node.replica) && counts;
             for theirs in &report.digests {
                 let same = |ours: &&Digest| key(ours) == key(&theirs.digest);

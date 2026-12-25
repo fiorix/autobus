@@ -915,6 +915,55 @@ pub enum Command {
         /// Whether to pass over the concerns that an operator may pass over.
         force: bool,
     },
+    /// Changes where a node is reached or what it may be assigned.
+    UpdateNode {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The node, which is not removed.
+        node: NodeId,
+        /// The last change of the node that the admin saw.
+        expect: Slot,
+        /// What is to change, at least one thing.
+        change: Box<NodeChange>,
+        /// Whether to pass over the concerns that an operator may pass over.
+        force: bool,
+    },
+    /// Says what a client may do from now on. With no permissions left the
+    /// key is revoked: what it asks for later fails, and the tokens it made
+    /// admit nobody any more. Some key always keeps the admin permission.
+    SetKey {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The key.
+        key: ClientKey,
+        /// The last change of the key that the admin saw
+        /// ([`KeyView::changed`]), zero for one the registry does not hold.
+        expect: Slot,
+        /// All that it may do, not only what is new.
+        permissions: Permissions,
+        /// What operators call it, at most [`MAX_KEY_NAME`] bytes. `None`
+        /// leaves the name as it is.
+        name: Option<String>,
+    },
+    /// Makes a token admit nobody any more. It stays on record until it
+    /// expires, so that a late copy of its creation does not bring it back.
+    RevokeToken {
+        /// The admin who asks.
+        by: ClientKey,
+        /// The token.
+        token: TokenId,
+    },
+    /// Moves every shard that lies elsewhere than a placement from nothing
+    /// would put it. Goes once through all shards, as fast as the limits of
+    /// planned moves allow. One that runs starts over.
+    Rebalance {
+        /// The admin who asks.
+        by: ClientKey,
+        /// When the last one began that the admin saw
+        /// ([`Rebalance::started`]), zero if there was none. The same admin
+        /// with the same value again repeats a request that was carried out.
+        expect: Slot,
+    },
 }
 
 impl Command {
@@ -934,6 +983,10 @@ impl Command {
             | Self::Block { by, .. }
             | Self::Unblock { by, .. }
             | Self::Remove { by, .. }
+            | Self::UpdateNode { by, .. }
+            | Self::SetKey { by, .. }
+            | Self::RevokeToken { by, .. }
+            | Self::Rebalance { by, .. }
             | Self::SetConfig { by, .. }
             | Self::AbandonEpoch { by, .. } => Some(*by),
             // A stop that an operator confirms is the operator's command,
@@ -998,6 +1051,10 @@ codec_enum!(Command {
     26 => Block { by, node, expect, force },
     27 => Unblock { by, node, expect },
     28 => Remove { by, node, expect, force },
+    29 => UpdateNode { by, node, expect, change, force },
+    30 => SetKey { by, key, expect, permissions, name },
+    31 => RevokeToken { by, token },
+    32 => Rebalance { by, expect },
 });
 
 /// Names one submission across its retries and across the voters it is
@@ -1195,6 +1252,23 @@ pub enum Applied {
         /// The slot of its last change.
         changed: Slot,
     },
+    /// The node is as asked.
+    UpdateNode {
+        /// The slot of its last change.
+        changed: Slot,
+    },
+    /// The key is as asked.
+    SetKey {
+        /// The slot of its last change.
+        changed: Slot,
+    },
+    /// The token admits nobody.
+    RevokeToken,
+    /// The rebalance runs, or has run already.
+    Rebalance {
+        /// The slot at which it began.
+        started: Slot,
+    },
 }
 
 codec_enum!(Applied {
@@ -1227,6 +1301,10 @@ codec_enum!(Applied {
     26 => Block { changed },
     27 => Unblock { changed },
     28 => Remove { changed },
+    29 => UpdateNode { changed },
+    30 => SetKey { changed },
+    31 => RevokeToken,
+    32 => Rebalance { started },
 });
 
 /// Why a command changed nothing. A rejected command leaves the registry
@@ -1365,6 +1443,8 @@ pub enum Rejected {
         /// How many shards have one.
         shards: u32,
     },
+    /// No key with the admin permission would be left.
+    LastAdmin,
 }
 
 /// What speaks against a command of an operator.
@@ -1427,6 +1507,14 @@ pub enum Concern {
         /// nothing says of its newest records how old they are.
         for_ms: Option<u64>,
     },
+    /// The copies of a shard would lie in fewer zones than they can now.
+    FewerZones {
+        /// The zones left that can store.
+        left: u32,
+        /// The zones needed to put each copy in one of its own, or all there
+        /// are now if they are fewer.
+        need: u32,
+    },
 }
 
 codec_enum!(Concern {
@@ -1439,6 +1527,7 @@ codec_enum!(Concern {
     6 => HidesLastCopy { shards },
     7 => TakesLastCopy { shards },
     8 => HasCopies { shards, for_ms },
+    9 => FewerZones { left, need },
 });
 
 impl Concern {
@@ -1480,6 +1569,7 @@ codec_enum!(Rejected {
     27 => NodeIs { state },
     28 => StillVotes,
     29 => StillAssigned { shards },
+    30 => LastAdmin,
 });
 
 /// The result of applying one command.
@@ -1501,8 +1591,8 @@ pub struct RegistryView {
     pub cluster: Arc<ClusterView>,
     /// Every node the registry holds.
     pub nodes: Arc<BTreeMap<NodeId, NodeView>>,
-    /// Active client keys and what each may do.
-    pub keys: Arc<BTreeMap<ClientKey, Permissions>>,
+    /// Every client key that was ever let in, revoked or not.
+    pub keys: Arc<BTreeMap<ClientKey, KeyView>>,
     /// The join tokens the registry holds: every one that has not expired,
     /// whether it has uses left or not. A token that is used up stays
     /// until it expires, so that creating it again changes nothing.
@@ -1594,7 +1684,8 @@ impl RegistryView {
 
     /// What `key` may do. A key the registry does not hold may do nothing.
     pub fn permissions(&self, key: &ClientKey) -> Permissions {
-        self.keys.get(key).copied().unwrap_or(Permissions::NONE)
+        let known = self.keys.get(key);
+        known.map_or(Permissions::NONE, |known| known.permissions)
     }
 
     /// The generation new appends target.
@@ -1646,6 +1737,61 @@ pub struct ClusterView {
     pub elected: Slot,
     /// A change of the voters that is recorded and not yet in effect.
     pub change: Option<VoterChange>,
+    /// The last rebalance that an operator asked for.
+    pub rebalance: Option<Rebalance>,
+}
+
+/// What of a node is to change. Two admins who change different things do not
+/// undo each other that way.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NodeChange {
+    /// The URL its peers reach it at. The node that proposes this has reached
+    /// it there first, under its own key.
+    pub url: Option<String>,
+    /// Its zone, or `Some(None)` for none.
+    pub zone: Option<Option<String>>,
+    /// Its placement weight, at most 64. With 0 it gets no shards, and those
+    /// it has move away.
+    pub weight: Option<u32>,
+    /// What it may be assigned, at least one role.
+    pub roles: Option<Roles>,
+}
+
+codec_struct!(NodeChange {
+    url,
+    zone,
+    weight,
+    roles
+});
+
+/// The last rebalance that an operator asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rebalance {
+    /// Who asked.
+    pub by: ClientKey,
+    /// When the one before it began, as the request named it.
+    pub expected: Slot,
+    /// The slot at which it began.
+    pub started: Slot,
+    /// The next shard to look at, or `None` once it went through all.
+    pub next: Option<ShardId>,
+}
+
+/// The longest name of a client key, in bytes.
+pub const MAX_KEY_NAME: usize = 64;
+
+/// What the registry holds about a client key. A revoked one stays, without
+/// permissions, so that a late copy of a command does not bring it back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyView {
+    /// What it may do.
+    pub permissions: Permissions,
+    /// What operators call it.
+    pub name: Option<String>,
+    /// The admin who changed it last. The first key of a cluster has none.
+    pub by: Option<ClientKey>,
+    /// The slot of that change.
+    pub changed: Slot,
 }
 
 /// A recorded change of the voters on its way into effect.
@@ -1665,6 +1811,8 @@ pub struct VoterChange {
 /// A join token as the registry holds it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TokenView {
+    /// The admin who made it.
+    pub by: ClientKey,
     /// The hash of its secret, as [`Command::TokenCreate`] defines it.
     pub secret_sha256: [u8; 32],
     /// The registry time at which it stops admitting.
@@ -2596,6 +2744,33 @@ mod tests {
                 expect: Slot(93),
                 force: false,
             },
+            Command::UpdateNode {
+                by: ClientKey([0x44; 32]),
+                node: NodeId(3),
+                expect: Slot(94),
+                change: Box::new(NodeChange {
+                    url: Some("wss://three.example".into()),
+                    zone: Some(None),
+                    weight: Some(0),
+                    roles: Some(Roles::STORAGE),
+                }),
+                force: true,
+            },
+            Command::SetKey {
+                by: ClientKey([0x44; 32]),
+                key: ClientKey([0x45; 32]),
+                expect: Slot(0),
+                permissions: Permissions::READ,
+                name: Some("reports".into()),
+            },
+            Command::RevokeToken {
+                by: ClientKey([0x44; 32]),
+                token: TokenId([0x66; 16]),
+            },
+            Command::Rebalance {
+                by: ClientKey([0x44; 32]),
+                expect: Slot(95),
+            },
         ]
     }
 
@@ -2605,8 +2780,8 @@ mod tests {
             .iter()
             .map(|command| command.admin_key().is_some())
             .collect();
-        let expected: Vec<bool> = (0..29)
-            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=28))
+        let expected: Vec<bool> = (0..33)
+            .map(|tag| matches!(tag, 11 | 12 | 16 | 17 | 20..=22 | 24..=32))
             .collect();
         assert_eq!(authors, expected);
     }
@@ -2702,10 +2877,10 @@ mod tests {
             assert_eq!(Command::from_slice(&encoded), Ok(command));
         }
         assert_eq!(
-            Command::from_slice(&[29]),
+            Command::from_slice(&[33]),
             Err(DecodeError::InvalidTag {
                 type_name: "Command",
-                tag: 29
+                tag: 33
             })
         );
     }
@@ -2833,6 +3008,10 @@ mod tests {
             Applied::Block { changed: Slot(92) },
             Applied::Unblock { changed: Slot(93) },
             Applied::Remove { changed: Slot(94) },
+            Applied::UpdateNode { changed: Slot(95) },
+            Applied::SetKey { changed: Slot(96) },
+            Applied::RevokeToken,
+            Applied::Rebalance { started: Slot(97) },
         ];
         for (tag, value) in applied.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -2913,6 +3092,7 @@ mod tests {
                         shards: 1,
                         for_ms: None,
                     },
+                    Concern::FewerZones { left: 2, need: 3 },
                 ],
             },
             Rejected::NodeIs {
@@ -2920,6 +3100,7 @@ mod tests {
             },
             Rejected::StillVotes,
             Rejected::StillAssigned { shards: 7 },
+            Rejected::LastAdmin,
         ];
         for (tag, value) in rejected.into_iter().enumerate() {
             let encoded = value.to_bytes();
@@ -3066,6 +3247,7 @@ mod tests {
                 voters: vec![ReplicaId(1)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
             }),
             nodes: Arc::new((1..).map(NodeId).zip(nodes.iter().cloned()).collect()),
             keys: Arc::default(),
@@ -3265,6 +3447,13 @@ mod tests {
         assert_eq!(unresolved, [6]);
 
         let admin = ClientKey([0x44; 32]);
+        let revoked = ClientKey([0x45; 32]);
+        let may = |permissions, by| KeyView {
+            permissions,
+            name: None,
+            by,
+            changed: Slot(1),
+        };
         let view = RegistryView {
             applied: Slot(9),
             time_ms: 0,
@@ -3281,14 +3470,19 @@ mod tests {
                 voters: vec![ReplicaId(1)],
                 elected: Slot(1),
                 change: None,
+                rebalance: None,
             }),
             nodes: Arc::new(BTreeMap::new()),
-            keys: Arc::new(BTreeMap::from([(admin, Permissions::ALL)])),
+            keys: Arc::new(BTreeMap::from([
+                (admin, may(Permissions::ALL, None)),
+                (revoked, may(Permissions::NONE, Some(admin))),
+            ])),
             tokens: Arc::new(BTreeMap::new()),
             shards: vec![Arc::new(shard)],
         };
         assert_eq!(view.active_generation(), Some(generation()));
         assert_eq!(view.permissions(&admin), Permissions::ALL);
+        assert_eq!(view.permissions(&revoked), Permissions::NONE);
         assert_eq!(view.permissions(&ClientKey([0; 32])), Permissions::NONE);
         assert!(view.shard(ShardId(1)).is_none());
         // Epoch 6 is the oldest that is left. What an epoch is of which this

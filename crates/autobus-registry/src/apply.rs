@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::id::{
-    ClientKey, Epoch, EpochKey, Incarnation, NodeId, Offset, Permissions, ReplicaId, Roles,
-    ShardId, Slot,
+    Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, Roles, ShardId, Slot,
 };
 use autobus_core::registry::{
     Applied, Bootstrap, Command, DurableReport, MAX_PAYLOAD, MAX_SHARDS, NodeState, Outcome, Phase,
@@ -19,10 +18,10 @@ use autobus_core::registry::{
 
 use crate::admission::{Candidate, Checked, TokenRequest};
 use crate::operator::Order;
-use crate::placement::{Vacancy, can_place, place};
+use crate::placement::{Seats, Vacancy, can_place, place};
 use crate::record::{Fate, Record, Settled};
 use crate::state::{
-    Boot, Chain, Clock, Cluster, EpochState, MAX_WEIGHT, MemberState, Node, Shard, State,
+    Boot, Chain, Clock, Cluster, EpochState, Key, MAX_WEIGHT, MemberState, Node, Shard, State,
 };
 
 /// Longest advertised URL, in bytes.
@@ -273,19 +272,11 @@ pub(crate) fn apply(
             expect,
             force,
         } => {
-            let order = Order {
-                by,
-                expect: *expect,
-                force: *force,
-            };
+            let order = Order::new(by, *expect, *force);
             state.drain(slot, order, *node, changes)
         }
         Command::Undrain { by, node, expect } => {
-            let order = Order {
-                by,
-                expect: *expect,
-                force: false,
-            };
+            let order = Order::new(by, *expect, false);
             state.undrain(slot, order, *node, changes)
         }
         Command::Block {
@@ -294,19 +285,11 @@ pub(crate) fn apply(
             expect,
             force,
         } => {
-            let order = Order {
-                by,
-                expect: *expect,
-                force: *force,
-            };
+            let order = Order::new(by, *expect, *force);
             state.block(slot, order, *node, changes)
         }
         Command::Unblock { by, node, expect } => {
-            let order = Order {
-                by,
-                expect: *expect,
-                force: false,
-            };
+            let order = Order::new(by, *expect, false);
             state.unblock(slot, order, *node, changes)
         }
         Command::Remove {
@@ -315,11 +298,7 @@ pub(crate) fn apply(
             expect,
             force,
         } => {
-            let order = Order {
-                by,
-                expect: *expect,
-                force: *force,
-            };
+            let order = Order::new(by, *expect, *force);
             state.remove(slot, order, *node, changes)
         }
         Command::SetConfig {
@@ -328,15 +307,36 @@ pub(crate) fn apply(
             change,
             force,
         } => {
-            let order = Order {
-                by,
-                expect: *expect,
-                force: *force,
-            };
+            let order = Order::new(by, *expect, *force);
             state.set_config(slot, order, change, changes)
         }
         Command::Demote { by, expect, node } => state.demote(slot, by, *expect, *node, changes),
         Command::CancelVoters { by, requested } => state.cancel_voters(by, *requested, changes),
+        Command::UpdateNode {
+            by,
+            node,
+            expect,
+            change,
+            force,
+        } => {
+            let order = Order::new(by, *expect, *force);
+            state.update_node(slot, order, *node, change, changes)
+        }
+        Command::SetKey {
+            by,
+            key,
+            expect,
+            permissions,
+            name,
+        } => {
+            let order = Order::new(by, *expect, false);
+            state.set_key(slot, order, *key, *permissions, name.as_ref(), changes)
+        }
+        Command::RevokeToken { by, token } => state.revoke_token(by, *token, changes),
+        Command::Rebalance { by, expect } => {
+            let order = Order::new(by, *expect, false);
+            state.begin_rebalance(slot, order, changes)
+        }
     }
 }
 
@@ -349,15 +349,21 @@ struct Reseat<'a> {
     unreleased_bytes: u64,
 }
 
-fn is_text(text: &str, max: usize) -> bool {
+pub(crate) fn is_text(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len())
+}
+
+pub(crate) fn is_url(url: &str) -> bool {
+    is_text(url, MAX_URL)
+}
+
+pub(crate) fn is_zone(zone: Option<&String>) -> bool {
+    zone.is_none_or(|zone| is_text(zone, MAX_ZONE))
 }
 
 /// Whether a node can be entered with these.
 pub(crate) fn describes_node(url: &str, zone: Option<&String>, weight: u32) -> bool {
-    is_text(url, MAX_URL)
-        && zone.is_none_or(|zone| is_text(zone, MAX_ZONE))
-        && (1..=MAX_WEIGHT).contains(&weight)
+    is_url(url) && is_zone(zone) && (1..=MAX_WEIGHT).contains(&weight)
 }
 
 /// Whether a cluster can run with these.
@@ -421,16 +427,16 @@ fn bootstrap(slot: Slot, version: u32, request: &Bootstrap) -> Result<State, Rej
             voters: vec![FIRST_REPLICA],
             elected: slot,
             change: None,
+            rebalance: None,
         },
         clock: Clock::default(),
         nodes: BTreeMap::from([(FIRST_NODE, node)]),
         next_node: NodeId(FIRST_NODE.0 + 1),
         next_replica: ReplicaId(FIRST_REPLICA.0 + 1),
-        // Permissions never imply each other, so the only key of a new
-        // cluster needs all of them to be of any use.
-        keys: BTreeMap::from([(request.admin_key, Permissions::ALL)]),
+        keys: BTreeMap::from([(request.admin_key, Key::first(slot))]),
         tokens: BTreeMap::new(),
         cold_since_ms: None,
+        trickled_ms: 0,
         admin_results: Vec::new(),
         shards: (0..request.shard_count).map(|_| Shard::default()).collect(),
     })
@@ -472,15 +478,6 @@ impl State {
             Err(Rejected::StaleIncarnation {
                 current: node.boot_slot(),
             })
-        }
-    }
-
-    pub(crate) fn require_admin(&self, key: &ClientKey) -> Result<(), Rejected> {
-        let held = self.keys.get(key).copied().unwrap_or(Permissions::NONE);
-        if held.contains(Permissions::ADMIN) {
-            Ok(())
-        } else {
-            Err(Rejected::NotPermitted)
         }
     }
 
@@ -733,7 +730,8 @@ impl State {
     /// Creates the next epoch of a shard that has no open one, if placement
     /// and the epoch space allow.
     fn assign(&mut self, slot: Slot, id: ShardId, leave: Option<NodeId>) -> Option<EpochKey> {
-        let epoch = self.successor(slot, id, leave)?;
+        let seats = self.seats(id, self.last_epoch(id), leave)?;
+        let epoch = self.successor(slot, id, &seats)?;
         let key = epoch.key;
         self.install(epoch);
         Some(key)
@@ -747,26 +745,33 @@ impl State {
         self.cold_since_ms = None;
     }
 
-    /// The epoch that would follow the last one of a shard now, if placement
-    /// and the epoch space allow one.
-    pub(crate) fn successor(
+    pub(crate) fn last_epoch(&self, id: ShardId) -> Option<&EpochState> {
+        self.shards[id.0 as usize].epochs.last().map(Arc::as_ref)
+    }
+
+    /// Who would hold and sequence a shard after `previous`, or if nobody
+    /// had until now.
+    pub(crate) fn seats(
         &self,
-        slot: Slot,
         id: ShardId,
+        previous: Option<&EpochState>,
         leave: Option<NodeId>,
-    ) -> Option<EpochState> {
+    ) -> Option<Seats> {
+        let vacancy = Vacancy {
+            shard: id,
+            replication: self.cluster.settings.replication,
+            previous,
+            exclusions: &self.shards[id.0 as usize].exclusions,
+            leave,
+        };
+        place(&self.nodes, &vacancy)
+    }
+
+    /// The epoch with `seats` that would follow the last one of a shard now,
+    /// if there is a number left for it.
+    pub(crate) fn successor(&self, slot: Slot, id: ShardId, seats: &Seats) -> Option<EpochState> {
         let shard = &self.shards[id.0 as usize];
         let number = shard.high_water.map_or(Some(Epoch::FIRST), Epoch::next)?;
-        let seats = place(
-            &self.nodes,
-            &Vacancy {
-                shard: id,
-                replication: self.cluster.settings.replication,
-                previous: shard.epochs.last().map(Arc::as_ref),
-                exclusions: &shard.exclusions,
-                leave,
-            },
-        )?;
         let key = EpochKey {
             generation: self.generation(),
             shard: id,
@@ -834,7 +839,7 @@ impl State {
         }
     }
 
-    fn placement_is_held(&self) -> bool {
+    pub(crate) fn placement_is_held(&self) -> bool {
         let holddown_ms = self.cluster.settings.placement_holddown_ms;
         let waiting = self
             .cold_since_ms

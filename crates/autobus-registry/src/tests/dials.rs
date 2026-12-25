@@ -325,6 +325,66 @@ fn a_dial_from_before_the_end_of_a_cut_does_not_count_when_it_fails_later() {
 }
 
 #[test]
+fn a_cut_between_two_that_fail_counts_against_neither() {
+    let node = NodeId(2);
+    let mut caller = Caller::new(1, &[2]);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, None);
+    caller.now = caller.now + SECOND;
+    let start = caller.now;
+    caller.now = caller.now + SECOND;
+    let question = next_question(&mut caller);
+    assert!(caller.now > start);
+    caller.dials.answered(question, None);
+    assert_eq!(caller.works(2), Some(false));
+    caller.dials.forget(node, start);
+    assert_eq!(caller.works(2), None);
+
+    // After it the next one does not hurry, because nothing has failed yet.
+    let mut caller = Caller::new(1, &[2]);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, None);
+    assert_eq!(caller.dials.deadline(), Some(caller.now));
+    caller.now = caller.now + SECOND;
+    caller.dials.forget(node, caller.now);
+    assert!(caller.dials.deadline() > Some(caller.now + SECOND * 10));
+}
+
+#[test]
+fn a_suspicion_counts_from_when_it_began_until_it_ends() {
+    let mut caller = Caller::new(1, &[2]);
+    let question = next_question(&mut caller);
+    caller.dials.answered(question, Some(boot_1_of(2)));
+    // The next dial does not wait, although the last one was just now.
+    caller.now = caller.now + SECOND / 10;
+    caller.suspect(2, true);
+    assert_eq!(caller.dials.deadline(), Some(caller.now));
+    assert_eq!(caller.works(2), None);
+    caller.pass(SECOND);
+    assert_eq!(caller.works(2), Some(true));
+    // It is said again with every round. That is no new one.
+    for _ in 0..180 {
+        caller.suspect(2, true);
+        caller.pass(SECOND);
+        assert_eq!(caller.works(2), Some(true));
+    }
+    assert!(caller.calls.len() <= 6, "{}", caller.calls.len());
+
+    // One that ends before the node was reached leaves things as they were.
+    caller.suspect(2, false);
+    caller.ends(&[2], End::Boot(9));
+    caller.suspect(2, true);
+    caller.pass(SECOND * 5);
+    assert_eq!(caller.works(2), None);
+    caller.suspect(2, false);
+    assert_eq!(caller.works(2), Some(true));
+    assert_eq!(caller.pass(MINUTE * 3).len(), 3);
+    // The next one begins anew.
+    caller.suspect(2, true);
+    assert_eq!(caller.works(2), None);
+}
+
+#[test]
 fn a_node_that_is_suspected_is_tried_every_second_until_it_is_reached() {
     for end in [End::Nobody, End::Boot(9)] {
         let mut caller = Caller::new(1, &[2, 3, 4]);
@@ -405,14 +465,6 @@ fn an_answer_that_takes_too_long_is_none() {
     caller.pass(MINUTE * 2);
     let times = times_of(&caller.calls, 2);
     assert_eq!(times[1].saturating_since(times[0]), TIMEOUT, "at once then");
-    eprintln!(
-        "DBG {:?}",
-        caller
-            .calls
-            .iter()
-            .map(|(at, n)| (at.as_millis(), *n))
-            .collect::<Vec<_>>()
-    );
     assert_eq!(caller.works(2), Some(false));
 
     // Whoever answers a question that is given up is not heard.

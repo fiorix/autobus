@@ -2,14 +2,17 @@
 
 use std::sync::Arc;
 
-use autobus_core::id::{Paths, ShardId, TokenId};
+use autobus_core::id::{Paths, Permissions, ShardId, TokenId};
 use autobus_core::registry::{
-    Applied, Changed, Command, ExpectedState, Phase, SettingsChange, StopEvidence,
+    Applied, Changed, Command, ExpectedState, NodeChange, Phase, SettingsChange, StopEvidence,
 };
 
 use sha2::{Digest, Sha256};
 
+use super::keys::set_key;
 use super::leaving::{cancel, demote};
+use super::nodes::update;
+use super::rebalance::rebalance;
 use super::shut_out::{block, remove, unblock};
 use super::*;
 use crate::record::Record;
@@ -341,6 +344,37 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
         force: false,
     };
     run(&mut rig, 1, command).expect("configured");
+
+    // One node gets another zone and weight. A second admin comes, makes a
+    // token and is an admin no more, and the first token is revoked.
+    let change = NodeChange {
+        zone: Some(Some("y".to_owned())),
+        weight: Some(2),
+        ..NodeChange::default()
+    };
+    let command = update(4, changed(&rig, 4), change, false);
+    run(&mut rig, 1, command).expect("changed");
+    let second = ClientKey([0xae; 32]);
+    let name = Some("second".to_owned());
+    let command = set_key(ADMIN, second, Slot(0), Permissions::ALL, name);
+    run(&mut rig, 1, command).expect("set");
+    let command = Command::TokenCreate {
+        by: second,
+        token: TokenId([8; 16]),
+        secret_sha256: [9; 32],
+        expires_ms: 700_000_000,
+        uses: 4,
+        roles: Roles::ALL,
+    };
+    run(&mut rig, 1, command).expect("token");
+    let expect = rig.view().keys[&second].changed;
+    let command = set_key(ADMIN, second, expect, Permissions::READ, None);
+    run(&mut rig, 1, command).expect("set");
+    let command = set_key(ADMIN, ADMIN, Slot(0), Permissions::READ, None);
+    run(&mut rig, 1, command).expect_err("nobody else is an admin");
+    let command = Command::RevokeToken { by: ADMIN, token };
+    run(&mut rig, 1, command).expect("revoked");
+    run(&mut rig, 1, rebalance(Slot(0))).expect("begun");
     (rig, outcomes)
 }
 
@@ -354,7 +388,7 @@ fn the_trace_covers_every_command() {
     kinds.sort_unstable();
     kinds.dedup();
     // Every tag but 0 and 2: the rig bootstraps and boots by itself.
-    let all: Vec<u8> = (1..=28).filter(|kind| *kind != 2).collect();
+    let all: Vec<u8> = (1..=32).filter(|kind| *kind != 2).collect();
     assert_eq!(kinds, all);
 }
 
@@ -497,23 +531,24 @@ fn a_fixed_snapshot_has_fixed_bytes() {
     assert_eq!(hex(&rig.registry.digest()), SNAPSHOT_DIGEST);
 }
 
-const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1010000000100000011111111\
-    1111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d4010000\
-    000000e803000000000000e8030000000000008813000000000000b80b00000000000030750000000000\
-    00c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea000000\
-    0000001027000000000000f40100000000000008000000080000000000000400000000c0270900000000\
-    000000000000000000010000000100000000000000000000000000000000000000000000000000000000\
-    010000000100000000000000010000000101010101010101010101010101010101010101010101010101\
-    0101010101011300000068747470733a2f2f6e6f64652d312e7465737400030100000000000000000000\
-    00000001010100000000000000000100000000000000010000000000000005000000302e312e30010000\
-    00000000000000000000000000000000000002000000000000000200000001000000adadadadadadadad\
-    adadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000100000001010000\
-    000100000011111111111111111111111111111111000000000100000011111111111111111111111111\
-    111111010000000000000001000000000000000100000011111111111111111111111111111111010000\
-    000000000001000000000000000000000000000000000000c0d401000000000001000000000000000000\
+const SNAPSHOT: &str = "0100000001010000000000000001c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c101000000010000001111\
+    11111111111111111111111111110100000000001000c0d4010000000000010014730f00000000c0d401\
+    0000000000e803000000000000e8030000000000008813000000000000b80b0000000000003075000000\
+    000000c80000000000000060ea000000000000307500000000000001000000983a00000000000060ea00\
+    00000000001027000000000000f40100000000000008000000080000000000000400000000c027090000\
+    000000000000000000000001000000010000000000000000000000000000000000000000000000000000\
+    000000010000000100000000000000010000000101010101010101010101010101010101010101010101\
+    0101010101010101011300000068747470733a2f2f6e6f64652d312e7465737400030100000000000000\
+    00000000000001010100000000000000000100000000000000010000000000000005000000302e312e30\
+    01000000000000000000000000000000000000000002000000000000000200000001000000adadadadad\
+    adadadadadadadadadadadadadadadadadadadadadadadadadadad070000000000000000000000000000\
+    000000000000000000000000000100000001010000000100000011111111111111111111111111111111\
+    000000000100000011111111111111111111111111111111010000000000000001000000000000000100\
+    000011111111111111111111111111111111010000000000000001000000000000000000000000000000\
+    000000c0d401000000000001000000000000000000000000000000000000000000000000000000000000\
     000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
-    00000000000000000000000000000000000000000000000000";
-const SNAPSHOT_DIGEST: &str = "011744e8f29683ff3e80dcdf11ebf4e3f50d142330c459ba5faa8cd22c9cc819";
+    00000000";
+const SNAPSHOT_DIGEST: &str = "7aa3e079b067ee27a1b0eb8ad68fe766b35c5084131614be2e3d8a509c0bfc91";
 
 #[test]
 fn a_fixed_record_has_fixed_bytes() {
@@ -557,9 +592,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "065722f2c9a93e474db0a2e5a243d030e6ab98350cb8ca86f37b89aa741ba588",
-    "de06c17bbe759e2fbd320f40e18472368589b08e88b8d6de2c40e05fd99a37c3",
-    "ddd9ee20a95dacfc08c65b51c4f67bc13e3d9428e8faf737bc8e1ff828d7fc89",
+    "5a04ce3c8539a1cfc552b7fa88c59907b037531fae4864b98dc6fde41ee71f2e",
+    "f16507ad2511f09188d13617af64d6ca449d23fbb875a9377ee537257d421c39",
+    "e04266b3f0745004fa05e76f80842f35cafd1ea8884b9fab55f68b0bc7c3ae1d",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never
@@ -658,7 +693,7 @@ fn what_is_told_after_the_recovery_has_a_fixed_digest_in_any_order() {
     }
 }
 
-const TOLD_DIGEST: &str = "93c8e6c48df3e50c05eeb4c27f25df887ff85d74c8031266a37959cced880000";
+const TOLD_DIGEST: &str = "443251645919b83691015c01a1d517c9a38600050bb544643b126a01ed82b96b";
 
 fn outcomes_bytes(outcomes: &[Outcome]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -759,6 +794,14 @@ fn change_of(state: &mut crate::state::State) -> &mut crate::voters::Change {
 
 fn token_of(state: &mut crate::state::State) -> &mut crate::state::Token {
     state.tokens.values_mut().next().expect("token")
+}
+
+fn key_of(state: &mut crate::state::State, key: ClientKey) -> &mut crate::state::Key {
+    state.keys.get_mut(&key).expect("key")
+}
+
+fn rebalance_of(state: &mut crate::state::State) -> &mut crate::state::Rebalance {
+    state.cluster.rebalance.as_mut().expect("begun")
 }
 
 fn abandonment_of(state: &mut crate::state::State) -> &mut crate::state::Abandonment {
@@ -873,7 +916,7 @@ fn restore(applied: Slot, state: crate::state::State) -> Result<Registry, Snapsh
 #[test]
 fn impossible_states_are_refused() {
     type Edit = fn(&mut crate::state::State);
-    let edits: [Edit; 56] = [
+    let edits: [Edit; 69] = [
         |s| s.cluster.shard_count += 1,
         |s| s.cluster.settings.liveness_interval_ms = s.cluster.settings.node_timeout_ms,
         |s| s.cluster.generations.clear(),
@@ -983,6 +1026,21 @@ fn impossible_states_are_refused() {
             let last = Arc::make_mut(s.shards[0].epochs.last_mut().expect("open"));
             last.receipts.push(told);
         },
+        |s| node_of(s).weight = 65,
+        |s| node_of(s).url.clear(),
+        |s| node_of(s).zone = Some(String::new()),
+        // No admin, one that nobody let in, and two that came by themselves.
+        |s| key_of(s, ADMIN).permissions = Permissions::READ,
+        |s| key_of(s, ADMIN).changed = Slot(1_000),
+        |s| key_of(s, ADMIN).by = Some(ClientKey([1; 32])),
+        |s| key_of(s, ADMIN).name = Some("x".repeat(65)),
+        |s| s.keys.values_mut().for_each(|key| key.by = None),
+        // A token of somebody who is an admin no more.
+        |s| s.tokens.values_mut().for_each(|token| token.uses_left = 1),
+        |s| rebalance_of(s).started = Slot(1_000),
+        |s| rebalance_of(s).expected = rebalance_of(s).started,
+        |s| rebalance_of(s).next = Some(ShardId(s.cluster.shard_count)),
+        |s| s.trickled_ms = s.clock.time_ms + 1,
     ];
     let (rig, _) = trace(|_| {});
     for (index, edit) in edits.into_iter().enumerate() {

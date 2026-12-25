@@ -4,18 +4,37 @@
 //! open epochs, so no move is on record. A tick finds them and starts as
 //! many as may start. A move is a handoff like any other from then on, and
 //! nothing that ends one asks why it began.
+//!
+//! Every new epoch keeps the nodes of the one before it. So after a node was
+//! away its shards are still where they went, and a new node has none. Two
+//! things bring them to where a placement from nothing would put them: a
+//! rebalance that an operator asks for goes once through all shards, and a
+//! cluster at rest moves one every now and then.
 
 use autobus_core::id::{NodeId, Roles, ShardId, Slot};
-use autobus_core::registry::{Moves, STALLED_AFTER_MS, keeps_seat};
+use autobus_core::registry::{Moves, STALLED_AFTER_MS};
 
 use crate::apply::Changes;
-use crate::placement::can_place;
-use crate::state::{Shard, State};
+use crate::placement::{Seats, can_place};
+use crate::state::{Node, Shard, State};
+
+/// How many shards a tick compares with a placement from nothing. That is
+/// the costly part, one score for each node and unit of its weight.
+const COMPARED_PER_TICK: u32 = 256;
+
+const MINUTE_MS: u64 = 60_000;
 
 impl State {
     /// Starts the planned moves that may start now. One that has nowhere to
-    /// go waits, and its epoch goes on.
+    /// go waits, and its epoch goes on. What has to move comes first, then a
+    /// rebalance, and only a cluster that is at rest moves shards by itself.
+    ///
+    /// While a cold start waits for nodes no shard has an epoch to move. A
+    /// rebalance waits as well, or it would be over before they are placed.
     pub(crate) fn start_moves(&mut self, slot: Slot, changes: &mut Changes) {
+        if self.placement_is_held() {
+            return;
+        }
         let settings = &self.cluster.settings;
         let mut free = self.handoffs().may_start(settings);
         if free == 0 || !can_place(&self.nodes, settings.replication) {
@@ -28,13 +47,99 @@ impl State {
             if !self.has_to_move(&self.shards[id.0 as usize]) {
                 continue;
             }
-            // Before the old epoch is closed, because there may be no number
-            // left for the new one.
-            if let Some(successor) = self.successor(slot, id, None) {
-                self.supersede(slot, id);
-                self.install(successor);
-                changes.shards.insert(id);
+            let seats = self.seats(id, self.last_epoch(id), None);
+            if seats.is_some_and(|seats| self.hand_off(slot, id, &seats, changes)) {
                 free -= 1;
+            }
+        }
+        if let Some(next) = self.cluster.rebalance.and_then(|last| last.next) {
+            self.rebalance_from(slot, next, free, changes);
+        } else {
+            self.trickle(slot, changes);
+        }
+    }
+
+    /// Has the next epoch of an open shard begin with `seats`. Returns
+    /// whether it did: there may be no number left for it.
+    fn hand_off(&mut self, slot: Slot, id: ShardId, seats: &Seats, changes: &mut Changes) -> bool {
+        let Some(successor) = self.successor(slot, id, seats) else {
+            return false;
+        };
+        self.supersede(slot, id);
+        self.install(successor);
+        changes.shards.insert(id);
+        true
+    }
+
+    /// Where a placement from nothing would put an open shard, if that is
+    /// elsewhere. A shard that was reseated lately stays where that put it:
+    /// it would go back to the node that caused it.
+    fn better_seats(&self, id: ShardId) -> Option<Seats> {
+        let shard = &self.shards[id.0 as usize];
+        let open = shard.open().filter(|_| shard.reseats.is_empty())?;
+        let members = open.members.iter().map(|member| member.replica.node);
+        self.seats(id, None, None).filter(|seats| {
+            seats.sequencer != open.sequencer.node || !members.eq(seats.replicas.iter().copied())
+        })
+    }
+
+    /// Goes on with a rebalance at `next`, with `free` moves to start. It
+    /// waits for a shard that is handed off or was reseated lately, because
+    /// that one lies elsewhere for now, but not for one that does not get on.
+    fn rebalance_from(&mut self, slot: Slot, next: ShardId, mut free: u32, changes: &mut Changes) {
+        let count = self.cluster.shard_count;
+        let end = count.min(next.0.saturating_add(COMPARED_PER_TICK));
+        let mut at = next.0;
+        while at < end && free > 0 {
+            let id = ShardId(at);
+            let shard = &self.shards[at as usize];
+            let last_ms = shard.last_transition_ms();
+            let waits = last_ms.map_or(!shard.reseats.is_empty(), |last_ms| {
+                !self.is_stalled_since(last_ms)
+            });
+            if waits {
+                break;
+            }
+            let better = last_ms.is_none().then(|| self.better_seats(id)).flatten();
+            if better.is_some_and(|seats| self.hand_off(slot, id, &seats, changes)) {
+                free -= 1;
+            }
+            at += 1;
+        }
+        if at != next.0
+            && let Some(rebalance) = &mut self.cluster.rebalance
+        {
+            rebalance.next = (at < count).then_some(ShardId(at));
+            changes.cluster = true;
+        }
+    }
+
+    /// Moves one shard to where a placement from nothing would put it, if
+    /// that is due and nothing else is going on. The failures and joins of
+    /// nodes leave shards elsewhere, and nobody has to ask for this.
+    fn trickle(&mut self, slot: Slot, changes: &mut Changes) {
+        let now = self.clock.time_ms;
+        let rate = u64::from(self.cluster.settings.trickle_rebalance_rate);
+        let waited_ms = now.saturating_sub(self.trickled_ms);
+        if rate == 0 || waited_ms < MINUTE_MS.div_ceil(rate) {
+            return;
+        }
+        let is_away = |node: &Node| node.keeps_seat(Roles::STORAGE) && (!node.up || node.full);
+        let mut shards = self.shards.iter();
+        if self.nodes.values().any(is_away) || shards.any(|shard| shard.chain.is_some()) {
+            return;
+        }
+        // The number of the tick says where to look, so nothing about that
+        // is on record.
+        let count = self.cluster.shard_count;
+        let part = self.clock.seq % u64::from(count.div_ceil(COMPARED_PER_TICK));
+        let looked_at = (0..count).skip(part as usize * COMPARED_PER_TICK as usize);
+        for id in looked_at.take(COMPARED_PER_TICK as usize).map(ShardId) {
+            if let Some(seats) = self.better_seats(id)
+                && self.hand_off(slot, id, &seats, changes)
+            {
+                self.trickled_ms = now;
+                return;
             }
         }
     }
@@ -47,10 +152,14 @@ impl State {
         let mut moves = Moves::default();
         for last_ms in self.shards.iter().filter_map(Shard::last_transition_ms) {
             moves.unresolved += 1;
-            let waited_ms = self.clock.time_ms.saturating_sub(last_ms);
-            moves.blocked += u32::from(waited_ms >= STALLED_AFTER_MS);
+            moves.blocked += u32::from(self.is_stalled_since(last_ms));
         }
         moves
+    }
+
+    /// Whether a handoff does not get on if its last step was at `last_ms`.
+    fn is_stalled_since(&self, last_ms: u64) -> bool {
+        self.clock.time_ms.saturating_sub(last_ms) >= STALLED_AFTER_MS
     }
 
     /// Whether the open epoch of `shard` has a seat that has to move, or
@@ -59,7 +168,7 @@ impl State {
     pub(crate) fn has_to_move(&self, shard: &Shard) -> bool {
         let keeps = |id: NodeId, role| {
             let node = self.nodes.get(&id);
-            node.is_some_and(|node| keeps_seat(node.state, node.roles, node.weight, role))
+            node.is_some_and(|node| node.keeps_seat(role))
         };
         let open = shard.open().filter(|_| shard.chain.is_none());
         open.is_some_and(|epoch| {

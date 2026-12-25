@@ -23,6 +23,10 @@ struct Post {
     round: u64,
     /// Which paths of which nodes let nothing through.
     dead: BTreeMap<u64, Paths>,
+    /// Which nodes let new connections come to nothing without a word.
+    mute: BTreeSet<u64>,
+    /// Where new connections reach another process of the node.
+    strange: BTreeSet<u64>,
     /// Whether anybody at all reaches node 1.
     connected: bool,
     /// How many new connections it asked for.
@@ -42,6 +46,8 @@ impl Post {
             now: MonoTime::from_millis(70_000),
             round: 0,
             dead: BTreeMap::new(),
+            mute: BTreeSet::new(),
+            strange: BTreeSet::new(),
             connected: true,
             dials: 0,
         }
@@ -87,10 +93,14 @@ impl Post {
             asked.push((id, *dials));
             *dials
         });
-        for (id, question) in asked.into_iter().filter(|_| self.connected) {
+        let is_mute = |id: &NodeId| !self.connected || self.mute.contains(&id.0);
+        let asked: Vec<_> = asked.into_iter().filter(|(id, _)| !is_mute(id)).collect();
+        for (id, question) in asked {
             let dead = self.dead.get(&id.0).copied().unwrap_or(Paths::NONE);
             let works = !dead.contains(Paths::FRESH_DIAL);
-            let boot = Some(self.rig.incarnation(id.0).boot_slot);
+            let boot = self.rig.incarnation(id.0).boot_slot;
+            let is_strange = self.strange.contains(&id.0);
+            let boot = Some(Slot(boot.0 + u64::from(is_strange)));
             let answer = works.then_some(PeerId { node: id, boot });
             self.liveness.dialed(question, answer);
         }
@@ -237,6 +247,35 @@ fn a_report_waits_for_a_new_connection_made_after_it() {
     post.dead.clear();
     let told: Vec<_> = (0..3).flat_map(|_| post.applied_second()).collect();
     assert_eq!(told, [post.unsuspect(4, 3)]);
+}
+
+/// Each of the two dials takes as long as it may, so the first one is older
+/// than the rounds that show silence.
+#[test]
+fn new_connections_that_come_to_nothing_without_a_word_are_reported() {
+    for (interval, timeout) in [(1_000, 5_000), (1_000, 3_000), (2_000, 30_000)] {
+        let mut post = Post::new(3, 4);
+        post.set(interval, timeout);
+        post.quiet_seconds(70);
+        post.mute.insert(4);
+        let mut told = Vec::new();
+        let mut waited = 0;
+        while told.is_empty() {
+            waited += 1;
+            assert!(
+                waited < 60 + 2 * timeout / 1_000,
+                "nothing after {waited} s"
+            );
+            told = post.applied_second();
+        }
+        assert_eq!(told, [post.suspect(4, 1, Paths::FRESH_DIAL)]);
+        post.quiet_seconds(120);
+        post.mute.clear();
+        // The one that is open has to be given up first.
+        let enough = 10 + timeout / 1_000;
+        let told: Vec<_> = (0..enough).flat_map(|_| post.applied_second()).collect();
+        assert_eq!(told, [post.unsuspect(4, 2)]);
+    }
 }
 
 #[test]
@@ -632,6 +671,67 @@ fn a_voter_that_starts_again_takes_nothing_back_unseen() {
     assert_eq!(post.applied_second(), [command]);
     post.dead.clear();
     assert_eq!(post.applied_second(), [post.unsuspect(4, 2)]);
+}
+
+/// The links work again before it is reached, so nothing fails any more. The
+/// report still stands, and that is reason enough.
+#[test]
+fn a_node_is_dialed_every_second_until_its_report_is_taken_back() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(1);
+    post.strange.insert(4);
+    post.dead.insert(4, BOTH);
+    post.quiet_seconds(4);
+    assert_eq!(post.applied_second(), [post.suspect(4, 1, BOTH)]);
+    post.dead.clear();
+    post.quiet_seconds(20);
+    post.strange.clear();
+    let told: Vec<_> = (0..3).flat_map(|_| post.applied_second()).collect();
+    assert_eq!(told, [post.unsuspect(4, 2)]);
+}
+
+/// What it reported before still stands, though nothing fails any more.
+#[test]
+fn a_voter_that_starts_again_soon_dials_whom_it_reported() {
+    let mut post = Post::new(3, 4);
+    post.quiet_seconds(1);
+    post.dead.insert(4, BOTH);
+    post.quiet_seconds(4);
+    assert_eq!(post.applied_second(), [post.suspect(4, 1, BOTH)]);
+    post.rig.boot(ME);
+    post.liveness = Liveness::default();
+    post.dead.clear();
+    let told: Vec<_> = (0..8).flat_map(|_| post.applied_second()).collect();
+    assert_eq!(told, [post.unsuspect(4, 1)]);
+}
+
+#[test]
+fn a_voter_wakes_up_for_every_round_and_every_dial_and_for_nothing_else() {
+    for still in [0, 60_000] {
+        let mut post = Post::new(3, 4);
+        post.quiet_seconds(10);
+        post.now = post.now + Duration::from_millis(still);
+        post.quiet_seconds(10);
+        let end = post.now + Duration::from_secs(60);
+        let (mut rounds, mut dials) = (0, 0);
+        loop {
+            let due = post.liveness.deadline().expect("it has company");
+            if due > end {
+                break;
+            }
+            assert!(due > post.now, "it does not sleep");
+            post.now = due;
+            let before = post.dials;
+            let is_round = post.liveness.next_round(due).is_some();
+            post.dial();
+            match (is_round, post.dials - before) {
+                (true, 0) => rounds += 1,
+                (false, 1) => dials += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((rounds, dials), (60, 3), "after {still} ms");
+    }
 }
 
 #[test]

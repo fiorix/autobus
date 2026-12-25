@@ -68,7 +68,7 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::Health;
 
 use crate::dials::Dials;
-use crate::view::{is_banned, is_shut_out};
+use crate::view::is_banned;
 use crate::voters::LEAD_TIME;
 
 /// The paths that have to work before a report is taken back.
@@ -571,5 +571,5 @@ fn votes(view: &RegistryView, node: NodeId) -> bool {
 /// The boot of `node`, if that has reason to answer.
 fn running(node: &NodeView) -> Option<Slot> {
     node.boot
-        .filter(|boot| !is_shut_out(node) && !node.stopped && !is_banned(node, *boot))
+        .filter(|boot| node.state.is_member() && !node.stopped && !is_banned(node, *boot))
 }

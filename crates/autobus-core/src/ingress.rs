@@ -517,8 +517,9 @@ pub enum AdminError {
     /// The command is larger than one registry entry. Nothing was
     /// proposed.
     TooLarge,
-    /// The command counts on this node, and it does not answer. Nothing was
-    /// proposed.
+    /// The command counts on this node, and it does not answer: not where it
+    /// is known to be, or not at the URL that the command gives it. Nothing
+    /// was proposed.
     NotReached {
         /// The node.
         node: NodeId,

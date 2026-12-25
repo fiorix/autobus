@@ -2,16 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use autobus_core::id::Epoch;
-use autobus_core::registry::{Concern, Moves, NodeView, Phase, STALLED_AFTER_MS, SettingsChange};
+use autobus_core::id::{Epoch, Permissions};
+use autobus_core::registry::{Concern, Moves, Phase, STALLED_AFTER_MS, SettingsChange};
 
 use super::canonical::Random;
-use super::leaving::demote;
-use super::shut_out::{block, remove, unblock};
-use super::voters::promote;
 use super::*;
 use crate::SnapshotError;
-use crate::view::is_shut_out;
 
 const SECOND_MS: u64 = 1_000;
 
@@ -54,6 +50,17 @@ impl Rig {
         self.restored = self.registry.clone();
     }
 
+    /// A key whose owner is an admin.
+    fn admin(&self) -> ClientKey {
+        let view = self.view();
+        let is_admin = |key: &&ClientKey| view.permissions(key).contains(Permissions::ADMIN);
+        *view
+            .keys
+            .keys()
+            .find(is_admin)
+            .expect("there always is one")
+    }
+
     /// The shards that are handed off.
     pub(super) fn unresolved(&self) -> Vec<ShardId> {
         let view = self.view();
@@ -88,7 +95,7 @@ impl Rig {
     }
 
     /// What comes next for `key`, of which no member ever got a record.
-    fn next_step(&self, key: EpochKey) -> Command {
+    pub(super) fn next_step(&self, key: EpochKey) -> Command {
         let epoch = self.epoch(key);
         match epoch.phase {
             Phase::Decided if epoch.stopped => self.recovered(key, &[]),
@@ -97,7 +104,7 @@ impl Rig {
                 key,
                 sequencer: epoch.sequencer,
                 evidence: StopEvidence::Operator {
-                    key: ADMIN,
+                    key: self.admin(),
                     reason: "nobody hears it".to_owned(),
                 },
             },
@@ -125,7 +132,7 @@ impl Rig {
         let epoch = self.epoch(key);
         Command::AbandonEpoch {
             request_id,
-            by: ADMIN,
+            by: self.admin(),
             key,
             sequencer: epoch.sequencer,
             members: epoch.replicas,
@@ -138,11 +145,11 @@ impl Rig {
     /// Whether what `boot` says counts.
     fn is_heard(&self, boot: Incarnation) -> bool {
         let node = &self.view().nodes[&boot.node];
-        !is_shut_out(node) && !node.banned.contains(&boot)
+        node.state.is_member() && !node.banned.contains(&boot)
     }
 
     /// The first node that runs.
-    fn speaker(&self) -> Option<Incarnation> {
+    pub(super) fn speaker(&self) -> Option<Incarnation> {
         let view = self.view();
         let up = view.nodes.iter().find(|(_, node)| node.up);
         up.map(|(id, _)| self.incarnation(id.0))
@@ -752,335 +759,6 @@ fn an_operator_reads_what_a_change_of_settings_leads_to() {
         ..SettingsChange::default()
     };
     rig.configure(longer, false).expect("no concern");
-}
-
-const NODES: u64 = 6;
-
-/// Many shards on a few nodes that come and go, drain and fill up, vote or
-/// not, are blocked, let in again and removed.
-struct Crowd {
-    rig: Rig,
-    random: Random,
-    /// What the schedule got to.
-    seen: BTreeSet<&'static str>,
-}
-
-impl Crowd {
-    fn new(seed: u64) -> Self {
-        let mut random = Random::new(seed);
-        let mut nodes = vec![plain_node(); NODES as usize - 1];
-        for node in &mut nodes {
-            node.weight = 1 + random.below(3) as u32;
-            node.zone = [None, Some("a"), Some("b")][random.below(3) as usize].map(str::to_owned);
-            node.roles =
-                [Roles::ALL, Roles::ALL, Roles::ALL, Roles::STORAGE][random.below(4) as usize];
-        }
-        let mut rig = Rig::cold(bootstrap(3, 10), nodes);
-        (1..=NODES).for_each(|node| {
-            rig.boot(node);
-        });
-        rig.hand_votes(&[1, 2, 3]);
-        Self {
-            rig,
-            random,
-            seen: BTreeSet::new(),
-        }
-    }
-
-    fn node(&self, id: u64) -> NodeView {
-        self.rig.view().nodes[&NodeId(id)].clone()
-    }
-
-    fn step(&mut self) {
-        let id = 1 + self.random.below(NODES);
-        let node = self.node(id);
-        let Some(from) = self.rig.speaker() else {
-            let members = (1..=NODES).find(|id| !is_shut_out(&self.node(*id)));
-            self.rig.boot(members.expect("most voters are"));
-            return;
-        };
-        let command = match self.random.below(22) {
-            0 => drain(id, node.changed, self.random.below(2) == 0),
-            1 => undrain(id, node.changed),
-            2 => {
-                let to = [1, 3][self.random.below(2) as usize];
-                set_config(self.rig.view().cluster.configured, replicas(to), true)
-            }
-            3 => {
-                let change = limits(self.random.below(4) as u32, self.random.below(3) as u32);
-                set_config(self.rig.view().cluster.configured, change, false)
-            }
-            4 if node.up => {
-                let full = self.random.below(3) == 0;
-                self.rig.capacity(id, full).expect("noted");
-                return;
-            }
-            5 if node.up => {
-                self.rig.down(id).expect("down");
-                return;
-            }
-            6 | 7 if !node.up && !is_shut_out(&node) => {
-                self.rig.boot(id);
-                return;
-            }
-            8 => {
-                let weight = [0, 1, 2][self.random.below(3) as usize];
-                self.rig.edit_node(id, |node| node.weight = weight);
-                return;
-            }
-            9..=11 => return self.tick(),
-            16 | 17 => block(id, node.changed, self.random.below(2) == 0),
-            18 => unblock(id, node.changed),
-            19 | 20 => remove(id, node.changed, self.random.below(2) == 0),
-            21 if self.random.below(4) == 0 => return self.elect(id),
-            _ => {
-                let shards = self.rig.unresolved();
-                if shards.is_empty() {
-                    return;
-                }
-                let at = self.random.below(shards.len() as u64) as usize;
-                let view = self.rig.view();
-                let shard = view.shard(shards[at]).expect("a shard");
-                let epoch = shard.unresolved().next().expect("unresolved");
-                self.rig.next_step(epoch.key)
-            }
-        };
-        let held = self.rig.held_by(id);
-        let outcome = self.rig.apply(Some(from), command);
-        let now = self.node(id);
-        let is_answer = match &outcome {
-            Ok(Applied::Block { .. }) => {
-                // Whatever the limits are.
-                let unresolved = self.rig.unresolved();
-                assert!(held.iter().all(|shard| unresolved.contains(shard)));
-                self.seen.insert("blocked");
-                now.state == NodeState::Blocked
-            }
-            Ok(Applied::Unblock { .. }) => {
-                self.seen.insert("let in");
-                now.state == NodeState::Active
-            }
-            Ok(Applied::Remove { .. }) => {
-                self.seen.insert("removed");
-                assert_eq!(held, []);
-                now.state == NodeState::Removed
-            }
-            Ok(_) | Err(Rejected::Unsafe { .. }) => true,
-            Err(Rejected::NodeIs { state }) => *state == node.state,
-            Err(Rejected::StillVotes) => {
-                let voters = &self.rig.view().cluster.voters;
-                voters.contains(&node.replica)
-            }
-            Err(Rejected::StillAssigned { .. }) => {
-                let shards = self.rig.view().shards.clone();
-                let mut epochs = shards.iter().flat_map(|shard| &shard.epochs);
-                let id = NodeId(id);
-                epochs.any(|epoch| {
-                    let is_named = epoch.sequencer.node == id || epoch.replica(id).is_some();
-                    epoch.phase != Phase::Recovered && is_named
-                })
-            }
-            Err(_) => false,
-        };
-        assert!(is_answer, "{outcome:?}");
-        if is_shut_out(&now) {
-            assert!(!now.up && self.rig.held_by(id).is_empty());
-        }
-    }
-
-    /// Has node `id` vote from now on, or no more.
-    fn elect(&mut self, id: u64) {
-        let cluster = self.rig.view().cluster.clone();
-        let votes = cluster.voters.contains(&self.node(id).replica);
-        let command = if votes {
-            demote(cluster.elected.0, id)
-        } else {
-            promote(cluster.elected.0, &[id])
-        };
-        let from = self.rig.speaker();
-        let voters = match self.rig.apply(from, command) {
-            Ok(Applied::Promote { voters } | Applied::Demote { voters }) => voters,
-            Err(Rejected::NotReady { .. } | Rejected::Unsafe { .. } | Rejected::Invalid) => return,
-            other => panic!("{other:?}"),
-        };
-        let blocked = self.rig.apply(from, block(1, self.node(1).changed, true));
-        let is_refused = matches!(
-            blocked,
-            Err(Rejected::ChangePending | Rejected::NodeIs { .. })
-        );
-        assert!(is_refused || self.node(1).state == NodeState::Blocked);
-        let voters: Vec<u32> = voters.iter().map(|voter| voter.0).collect();
-        self.rig.decide(&voters);
-        self.seen.insert(if votes {
-            "a voter less"
-        } else {
-            "a voter more"
-        });
-    }
-
-    /// Lets time pass, and holds what a tick starts to what it may start.
-    fn tick(&mut self) {
-        let before = self.rig.view();
-        let votes = |id: &u64| {
-            let node = &before.nodes[&NodeId(*id)];
-            node.up && before.cluster.voters.contains(&node.replica)
-        };
-        let Some(from) = (1..=NODES).find(votes) else {
-            return;
-        };
-        let delta_ms = [SECOND_MS, 20_000, 60_000][self.random.below(3) as usize];
-        let base_seq = before.tick_seq;
-        let tick = Command::Tick { base_seq, delta_ms };
-        self.rig.by(from, tick).expect("tick");
-        let after = self.rig.view();
-
-        let settings = &after.cluster.settings;
-        let (mut started, mut waited) = (Vec::new(), Vec::new());
-        let (mut unresolved, mut blocked) = (0, 0);
-        for (old, new) in before.shards.iter().zip(&after.shards) {
-            if old.current.is_some() && old.current != new.current {
-                started.push(new.shard);
-                self.check_move(old, new);
-                continue;
-            }
-            if after.has_to_move(new) && new.unresolved().next().is_none() {
-                waited.push(new.shard);
-            }
-            let last = new.unresolved().map(|epoch| epoch.last_transition_ms).max();
-            if let Some(last_ms) = last {
-                unresolved += 1;
-                blocked += u32::from(last_ms + STALLED_AFTER_MS <= after.time_ms);
-            }
-        }
-        let running = unresolved - blocked.min(settings.max_stalled_moves);
-        let may_start = settings.max_planned_moves.saturating_sub(running);
-        assert!(started.len() as u32 <= may_start, "{started:?}");
-        if after.has_place() && (started.len() as u32) < may_start {
-            assert_eq!(waited, [], "a slot is free");
-        }
-        if let (Some(last), Some(first)) = (started.last(), waited.first()) {
-            assert!(last < first, "out of turn");
-        }
-        let mut see = |is_seen: bool, what| {
-            if is_seen {
-                self.seen.insert(what);
-            }
-        };
-        see(!started.is_empty(), "moves");
-        see(started.len() > 1, "several moves at once");
-        see(!started.is_empty() && blocked > 0, "a move beside a stall");
-        let is_paused = settings.max_planned_moves == 0;
-        see(is_paused && !waited.is_empty(), "a pause");
-        see(!after.has_place() && !waited.is_empty(), "no place");
-        see(
-            may_start == 0 && !is_paused && !waited.is_empty(),
-            "no slot",
-        );
-    }
-
-    /// Holds a move to who may take a seat and who keeps one.
-    fn check_move(&self, old: &ShardView, new: &ShardView) {
-        let view = self.rig.view();
-        let (was, is) = (old.current().expect("open"), new.current().expect("moved"));
-        assert_eq!(new.epoch(was.key).expect("kept").phase, Phase::Closing);
-        assert_eq!(old.unresolved().next().map(|epoch| epoch.key), None);
-        let replication = usize::from(view.cluster.settings.replication);
-        assert_eq!(is.replicas.len(), replication);
-        let takes = |node: NodeId, role| view.nodes[&node].takes_seat(role);
-        assert!(takes(is.sequencer.node, Roles::SEQUENCER));
-        let mut members = is.replicas.iter();
-        assert!(members.all(|member| takes(member.node, Roles::STORAGE)));
-        let can_stay = |member: &&Incarnation| takes(member.node, Roles::STORAGE);
-        let stay = was.replicas.iter().filter(can_stay);
-        let stayed = stay.clone().filter(|member| is.replicas.contains(member));
-        assert_eq!(stayed.count(), stay.count().min(replication));
-    }
-
-    /// Everybody comes back and every handoff ends, until nothing moves any
-    /// more. Whoever drains is in no epoch then, if there is room elsewhere.
-    fn settle(&mut self) {
-        for id in 1..=NODES {
-            if !is_shut_out(&self.node(id)) {
-                self.rig.boot(id);
-            }
-        }
-        for id in 1..=NODES {
-            let node = self.node(id);
-            if node.state == NodeState::Blocked && self.random.below(2) == 0 {
-                let from = self.rig.speaker();
-                let outcome = self.rig.apply(from, unblock(id, node.changed));
-                outcome.expect("nothing speaks against it");
-                self.rig.boot(id);
-            }
-        }
-        let expect = self.rig.view().cluster.configured;
-        let from = self.rig.speaker();
-        let outcome = self
-            .rig
-            .apply(from, set_config(expect, limits(2, 0), false));
-        outcome.expect("may change");
-        for _ in 0..40 {
-            self.rig.finish_all();
-            self.tick();
-        }
-        let view = self.rig.view();
-        if !view.has_place() {
-            self.seen.insert("no place in the end");
-            return;
-        }
-        assert_eq!(view.moves(), Moves::default());
-        for shard in &view.shards {
-            let epoch = shard.current().expect("a writable epoch");
-            assert_eq!(
-                epoch.replicas.len(),
-                usize::from(view.cluster.settings.replication)
-            );
-        }
-        for (id, node) in view.nodes.iter() {
-            if node.state == NodeState::Draining {
-                assert_eq!(self.rig.held_by(id.0), []);
-                self.seen.insert("drained");
-            }
-        }
-    }
-}
-
-#[test]
-fn moves_stay_within_the_limits_whatever_happens() {
-    let batches: Vec<_> = (0..4_u64)
-        .map(|batch| {
-            std::thread::spawn(move || {
-                let mut seen = BTreeSet::new();
-                for seed in batch * 12 + 1..=batch * 12 + 12 {
-                    let mut crowd = Crowd::new(seed);
-                    (0..150).for_each(|_| crowd.step());
-                    crowd.settle();
-                    seen.extend(crowd.seen);
-                }
-                seen
-            })
-        })
-        .collect();
-    let mut seen = BTreeSet::new();
-    for batch in batches {
-        seen.extend(batch.join().expect("every schedule passes"));
-    }
-    let all = [
-        "a move beside a stall",
-        "a pause",
-        "a voter less",
-        "a voter more",
-        "blocked",
-        "drained",
-        "let in",
-        "moves",
-        "no place",
-        "no place in the end",
-        "no slot",
-        "removed",
-        "several moves at once",
-    ];
-    assert_eq!(seen, BTreeSet::from(all));
 }
 
 /// Runs one schedule with moves that go on and one in which they are paused
