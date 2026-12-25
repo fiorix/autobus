@@ -1454,6 +1454,9 @@ impl StubBackend {
             | Command::CancelVoters { .. }
             | Command::Drain { .. }
             | Command::Undrain { .. }
+            | Command::Block { .. }
+            | Command::Unblock { .. }
+            | Command::Remove { .. }
             | Command::SetConfig { .. }) => {
                 let is_admin = s
                     .keys
@@ -1705,7 +1708,7 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                     });
                 }
                 if nv.state != NodeState::Draining {
-                    return Err(Rejected::Invalid);
+                    return Err(Rejected::NodeIs { state: nv.state });
                 }
                 if expect != nv.changed {
                     return Err(Rejected::Changed {
@@ -1722,6 +1725,115 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 Ok(Applied::Undrain { changed: slot })
             } else {
                 Ok(Applied::Undrain { changed: expect })
+            }
+        }
+        Command::Block {
+            node,
+            expect,
+            force: _,
+            ..
+        } => {
+            if let Some(view_arc) = view_opt {
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if nv.state == NodeState::Blocked {
+                    return Ok(Applied::Block {
+                        changed: nv.changed,
+                    });
+                }
+                if !matches!(nv.state, NodeState::Active | NodeState::Draining) {
+                    return Err(Rejected::NodeIs { state: nv.state });
+                }
+                if expect != nv.changed {
+                    return Err(Rejected::Changed {
+                        current: nv.changed,
+                    });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let nodes = Arc::make_mut(&mut view.nodes);
+                let nv_mut = nodes.get_mut(&node).expect("checked");
+                nv_mut.state = NodeState::Blocked;
+                nv_mut.changed = slot;
+                Ok(Applied::Block { changed: slot })
+            } else {
+                Ok(Applied::Block { changed: expect })
+            }
+        }
+        Command::Unblock { node, expect, .. } => {
+            if let Some(view_arc) = view_opt {
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if nv.state == NodeState::Active {
+                    return Ok(Applied::Unblock {
+                        changed: nv.changed,
+                    });
+                }
+                if nv.state != NodeState::Blocked {
+                    return Err(Rejected::NodeIs { state: nv.state });
+                }
+                if expect != nv.changed {
+                    return Err(Rejected::Changed {
+                        current: nv.changed,
+                    });
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let nodes = Arc::make_mut(&mut view.nodes);
+                let nv_mut = nodes.get_mut(&node).expect("checked");
+                nv_mut.state = NodeState::Active;
+                nv_mut.changed = slot;
+                Ok(Applied::Unblock { changed: slot })
+            } else {
+                Ok(Applied::Unblock { changed: expect })
+            }
+        }
+        Command::Remove {
+            node,
+            expect,
+            force: _,
+            ..
+        } => {
+            if let Some(view_arc) = view_opt {
+                let Some(nv) = view_arc.nodes.get(&node) else {
+                    return Err(Rejected::UnknownNode);
+                };
+                if nv.state == NodeState::Removed {
+                    return Ok(Applied::Remove {
+                        changed: nv.changed,
+                    });
+                }
+                if !matches!(nv.state, NodeState::Draining | NodeState::Blocked) {
+                    return Err(Rejected::NodeIs { state: nv.state });
+                }
+                if expect != nv.changed {
+                    return Err(Rejected::Changed {
+                        current: nv.changed,
+                    });
+                }
+                if view_arc.cluster.voters.contains(&nv.replica)
+                    || view_arc
+                        .cluster
+                        .change
+                        .as_ref()
+                        .is_some_and(|c| c.voters.contains(&nv.replica))
+                {
+                    return Err(Rejected::StillVotes);
+                }
+                let view = Arc::make_mut(view_arc);
+                view.applied = Slot(view.applied.0 + 1);
+                let slot = view.applied;
+                let nodes = Arc::make_mut(&mut view.nodes);
+                let nv_mut = nodes.get_mut(&node).expect("checked");
+                nv_mut.state = NodeState::Removed;
+                nv_mut.changed = slot;
+                Ok(Applied::Remove { changed: slot })
+            } else {
+                Ok(Applied::Remove { changed: expect })
             }
         }
         Command::SetConfig {

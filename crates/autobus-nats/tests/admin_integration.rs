@@ -1,5 +1,5 @@
 //! Integration tests for `$AB.API.INFO`, `$AB.API.CONFIG.SET`,
-//! `$AB.API.NODE.{LIST,DRAIN,UNDRAIN,PROMOTE,DEMOTE}`,
+//! `$AB.API.NODE.{LIST,DRAIN,UNDRAIN,BLOCK,UNBLOCK,REMOVE,PROMOTE,DEMOTE}`,
 //! `$AB.API.CLUSTER.CANCEL_VOTERS`, `$AB.API.SHARD.{LIST,INFO,CONFIRM_STOP,FORCE_END,ABANDON_EPOCH}`,
 //! `$AB.API.TOKEN.LIST`, and `$AB.API.KEY.LIST` over the NATS WebSocket edge.
 
@@ -18,10 +18,10 @@ use autobus_core::ingress::{AdminError, Backend};
 use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::range::{LossRange, OffsetRange};
 use autobus_core::registry::{
-    Abandoned, Applied, ClusterView, Command, Decision, EpochEvidence, EpochView, FenceReceipt,
-    ForcedLoss, IdHold, Location, Mark, MemberEvidence, NodeState, NodeView, Phase, RegistryView,
-    Rejected, RepairReceipt, Settings, ShardView, StopEvidence, Suspicion, TailReport, TokenView,
-    VoterChange, WriteCap,
+    Abandoned, Applied, ClusterView, Command, Concern, Decision, EpochEvidence, EpochView,
+    FenceReceipt, ForcedLoss, IdHold, Location, Mark, MemberEvidence, NodeState, NodeView, Phase,
+    RegistryView, Rejected, RepairReceipt, Settings, ShardView, StopEvidence, Suspicion,
+    TailReport, TokenView, VoterChange, WriteCap,
 };
 use autobus_nats::envelope::{
     ERR_CODE_CONFLICT, ERR_CODE_HISTORY_UNAVAILABLE, ERR_CODE_INVALID_REQUEST,
@@ -33,11 +33,11 @@ use autobus_nats::proto::{
 };
 use autobus_nats::{
     Client, ClientConfig, ClientError, ClusterCancelVotersRequest, ConfigSetRequest, ErrorEnvelope,
-    KeyListRequest, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeDemoteRequest,
-    NodeDrainRequest, NodeListRequest, NodePromoteRequest, NodeUndrainRequest, OffsetRangeInfo,
-    ReviewedEndInfo, Server, ServerConfig, ShardAbandonEpochRequest, ShardConfirmStopRequest,
-    ShardForceEndRequest, ShardInfoResponse, ShardListRequest, TokenListRequest, encode_lower_hex,
-    encode_user_public_key,
+    KeyListRequest, LossRangeInfo, MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeBlockRequest,
+    NodeDemoteRequest, NodeDrainRequest, NodeListRequest, NodePromoteRequest, NodeRemoveRequest,
+    NodeUnblockRequest, NodeUndrainRequest, OffsetRangeInfo, ReviewedEndInfo, Server, ServerConfig,
+    ShardAbandonEpochRequest, ShardConfirmStopRequest, ShardForceEndRequest, ShardInfoResponse,
+    ShardListRequest, TokenListRequest, encode_lower_hex, encode_user_public_key,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -4438,6 +4438,515 @@ async fn ops_endpoints_enforce_permissions_expect_dry_run_concerns_and_all_setti
         .expect("named expect bypasses view read");
     assert_eq!(named_no_view.expect, 88);
     assert_eq!(named_no_view.changed_slot, Some(99));
+
+    admin_client.close().await;
+    read_client.close().await;
+    pub_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_concerns_and_refusals() {
+    let backend = StubBackend::new(CLUSTER, GEN2);
+    backend.set_registry_view(Some(Arc::new(build_ops_view())));
+
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    let pub_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+    backend.grant_key(pub_seed.client_key(), Permissions::PUBLISH);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let url = format!("ws://{addr}");
+    let connect = |seed: NKeySeed| {
+        let url = url.clone();
+        async move {
+            Client::connect(ClientConfig {
+                servers: vec![url],
+                seed,
+                ca_pem: None,
+                request_timeout: Duration::from_secs(3),
+                verbose: false,
+            })
+            .await
+            .expect("connect")
+        }
+    };
+    let admin_client = connect(admin_seed.clone()).await;
+    let read_client = connect(read_seed.clone()).await;
+    let pub_client = connect(pub_seed.clone()).await;
+
+    // 1. Non-admin keys are refused with 403 on NODE.{BLOCK,UNBLOCK,REMOVE}
+    //    for both real and dry_run calls, without touching the backend.
+    for client in [&read_client, &pub_client] {
+        for dry_run in [false, true] {
+            assert!(matches!(
+                client
+                    .block_node(&NodeBlockRequest {
+                        node: 4,
+                        expect: None,
+                        force: false,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .unblock_node(&NodeUnblockRequest {
+                        node: 4,
+                        expect: None,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+            assert!(matches!(
+                client
+                    .remove_node(&NodeRemoveRequest {
+                        node: 4,
+                        expect: None,
+                        force: false,
+                        dry_run,
+                    })
+                    .await,
+                Err(ClientError::Server(ref env))
+                    if env.error.code == 403 && env.error.err_code == ERR_CODE_PERMISSION_DENIED
+            ));
+        }
+    }
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert!(backend.recorded_rehearse_commands().is_empty());
+
+    // 2. Unknown fields (e.g. `force` on NODE.UNBLOCK) are rejected as 400.
+    {
+        let (mut ws, _) = connect_async(&url).await.expect("raw ws connect");
+        let mut parser = ServerParser::new(64 * 1024, 1 << 20);
+        let ServerOp::Info(wire_info) = next_op(&mut ws, &mut parser).await else {
+            panic!("expected INFO");
+        };
+        let nonce = wire_info.nonce.expect("nonce");
+        let conn = ConnectInfo {
+            verbose: false,
+            pedantic: false,
+            nkey: Some(admin_seed.public_key()),
+            sig: Some(admin_seed.sign_nonce(&nonce).expect("sig")),
+            protocol: Some(1),
+            headers: true,
+            ..ConnectInfo::default()
+        };
+        ws.send(Message::Binary(encode_connect(&conn)))
+            .await
+            .expect("connect");
+        ws.send(Message::Binary(encode_sub("_INBOX.unblock_bad", "1")))
+            .await
+            .expect("sub");
+        ws.send(Message::Binary(encode_pub(
+            "$AB.API.NODE.UNBLOCK",
+            Some("_INBOX.unblock_bad"),
+            br#"{"node":4,"force":true}"#,
+        )))
+        .await
+        .expect("pub");
+        let ServerOp::Msg { payload, .. } = next_op(&mut ws, &mut parser).await else {
+            panic!("expected MSG");
+        };
+        let env: ErrorEnvelope = serde_json::from_slice(&payload).expect("error envelope");
+        assert_eq!(env.error.code, 400);
+        assert_eq!(env.error.err_code, ERR_CODE_INVALID_REQUEST);
+        assert_eq!(env.error.reason, "invalid_request");
+    }
+
+    // 3. NODE.BLOCK: omitted expect resolves node 4's changed_slot (14),
+    //    dry_run uses rehearse and leaves state Active, real updates state to Blocked.
+    let dry_block = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 4,
+            expect: None,
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect("dry block");
+    assert!(dry_block.dry_run);
+    assert_eq!(dry_block.node, 4);
+    assert_eq!(dry_block.expect, 14);
+    assert_eq!(dry_block.changed_slot, None);
+    assert!(backend.recorded_admin_commands().is_empty());
+    assert_eq!(
+        backend.recorded_rehearse_commands(),
+        vec![(
+            admin_seed.client_key(),
+            Command::Block {
+                by: admin_seed.client_key(),
+                node: NodeId(4),
+                expect: Slot(14),
+                force: false,
+            }
+        )]
+    );
+    backend.clear_rehearse_commands();
+
+    // Stale expect -> 409 changed with current_slot = 14.
+    assert!(matches!(
+        admin_client
+            .block_node(&NodeBlockRequest {
+                node: 4,
+                expect: Some(9),
+                force: false,
+                dry_run: false,
+            })
+            .await,
+        Err(ClientError::Server(ref env))
+            if env.error.code == 409
+                && env.error.reason == "changed"
+                && env.error.current_slot == Some(14)
+    ));
+    backend.clear_admin_commands();
+
+    // Scripted Block concerns (Unfinished + HidesLastCopy) both yield to force.
+    backend.script_rehearse(Ok(Err(Rejected::Unsafe {
+        concerns: vec![
+            Concern::Unfinished { shards: 2 },
+            Concern::HidesLastCopy { shards: 1 },
+        ],
+    })));
+    let block_concerns = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 4,
+            expect: Some(14),
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect_err("block concerns");
+    let ClientError::Server(env) = block_concerns else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.code, 409);
+    assert_eq!(env.error.reason, "unsafe");
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns.len(), 2);
+    assert_eq!(concerns[0].kind, "unfinished");
+    assert!(concerns[0].forceable);
+    assert_eq!(concerns[0].shards, Some(2));
+    assert_eq!(concerns[1].kind, "hides_last_copy");
+    assert!(concerns[1].forceable);
+    assert_eq!(concerns[1].shards, Some(1));
+    backend.clear_rehearse_commands();
+
+    // Real NODE.BLOCK with force: true applies and transitions node 4 to Blocked.
+    let real_block = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 4,
+            expect: Some(14),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect("real block");
+    assert!(!real_block.dry_run);
+    assert_eq!(real_block.node, 4);
+    assert_eq!(real_block.expect, 14);
+    let block_slot = real_block.changed_slot.expect("changed_slot");
+    assert_eq!(
+        backend.recorded_admin_commands(),
+        vec![(
+            admin_seed.client_key(),
+            Command::Block {
+                by: admin_seed.client_key(),
+                node: NodeId(4),
+                expect: Slot(14),
+                force: true,
+            }
+        )]
+    );
+    backend.clear_admin_commands();
+
+    // 4. NODE.UNBLOCK: dry_run leaves Blocked, real restores Active.
+    let dry_unblock = admin_client
+        .unblock_node(&NodeUnblockRequest {
+            node: 4,
+            expect: None,
+            dry_run: true,
+        })
+        .await
+        .expect("dry unblock");
+    assert!(dry_unblock.dry_run);
+    assert_eq!(dry_unblock.node, 4);
+    assert_eq!(dry_unblock.expect, block_slot);
+    assert_eq!(dry_unblock.changed_slot, None);
+    assert_eq!(
+        backend.recorded_rehearse_commands(),
+        vec![(
+            admin_seed.client_key(),
+            Command::Unblock {
+                by: admin_seed.client_key(),
+                node: NodeId(4),
+                expect: Slot(block_slot),
+            }
+        )]
+    );
+    backend.clear_rehearse_commands();
+
+    let real_unblock = admin_client
+        .unblock_node(&NodeUnblockRequest {
+            node: 4,
+            expect: Some(block_slot),
+            dry_run: false,
+        })
+        .await
+        .expect("real unblock");
+    assert!(!real_unblock.dry_run);
+    assert_eq!(real_unblock.node, 4);
+    assert_eq!(real_unblock.expect, block_slot);
+    let unblock_slot = real_unblock.changed_slot.expect("unblock changed_slot");
+    backend.clear_admin_commands();
+
+    // 5. NODE.REMOVE refusals and concerns:
+    //    - Active node -> Rejected::NodeIs { state: Active }
+    let remove_active = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: None,
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect_err("remove active node must fail");
+    let ClientError::Server(env) = remove_active else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.code, 409);
+    assert_eq!(env.error.reason, "node_is");
+    assert_eq!(env.error.node_state.as_deref(), Some("active"));
+    assert!(env.error.description.contains("active"));
+    assert!(env.error.description.contains("drained or blocked"));
+
+    // Block node 4 again so remove proceeds past state check.
+    let reblock = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 4,
+            expect: Some(unblock_slot),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect("reblock 4");
+    let reblock_slot = reblock.changed_slot.expect("reblock slot");
+
+    //    - StillVotes (e.g., node 3 is a voter)
+    backend.script_rehearse(Ok(Err(Rejected::StillVotes)));
+    let still_votes = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 3,
+            expect: Some(13),
+            force: true,
+            dry_run: true,
+        })
+        .await
+        .expect_err("still votes");
+    let ClientError::Server(env) = still_votes else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.code, 409);
+    assert_eq!(env.error.reason, "still_votes");
+    assert!(env.error.description.contains("demote it first"));
+
+    //    - StillAssigned { shards }
+    backend.script_rehearse(Ok(Err(Rejected::StillAssigned { shards: 3 })));
+    let still_assigned = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: Some(reblock_slot),
+            force: true,
+            dry_run: true,
+        })
+        .await
+        .expect_err("still assigned");
+    let ClientError::Server(env) = still_assigned else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.code, 409);
+    assert_eq!(env.error.reason, "still_assigned");
+    assert_eq!(env.error.shards, Some(3));
+    assert!(env.error.description.contains("3 shards"));
+    assert!(env.error.description.contains("drain or block it and wait"));
+
+    //    - TakesLastCopy (forceable == false) + HasCopies (Some and None)
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![
+            Concern::TakesLastCopy { shards: 2 },
+            Concern::HasCopies {
+                shards: 5,
+                for_ms: Some(120_000),
+            },
+            Concern::HasCopies {
+                shards: 1,
+                for_ms: None,
+            },
+        ],
+    })));
+    let remove_concerns = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: Some(reblock_slot),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect_err("takes last copy cannot be forced");
+    let ClientError::Server(env) = remove_concerns else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.code, 409);
+    assert_eq!(env.error.reason, "unsafe");
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns.len(), 3);
+    assert_eq!(concerns[0].kind, "takes_last_copy");
+    assert!(!concerns[0].forceable);
+    assert_eq!(concerns[0].shards, Some(2));
+    assert!(concerns[0].description.contains("cannot be overridden"));
+    assert_eq!(concerns[1].kind, "has_copies");
+    assert!(concerns[1].forceable);
+    assert_eq!(concerns[1].shards, Some(5));
+    assert_eq!(concerns[1].for_ms, Some(120_000));
+    assert!(concerns[1].description.contains("120000 ms"));
+    assert_eq!(concerns[2].kind, "has_copies");
+    assert!(concerns[2].forceable);
+    assert_eq!(concerns[2].shards, Some(1));
+    assert_eq!(concerns[2].for_ms, None);
+    assert!(concerns[2].description.contains("no time is known"));
+    assert!(concerns[2].description.contains("no open epoch"));
+    assert!(
+        concerns[2]
+            .description
+            .contains("go only once the shard has one again")
+    );
+    backend.clear_admin_commands();
+    backend.clear_rehearse_commands();
+
+    // Real NODE.REMOVE on blocked non-voter node 4 succeeds (dry_run and real).
+    let dry_remove = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: None,
+            force: false,
+            dry_run: true,
+        })
+        .await
+        .expect("dry remove");
+    assert!(dry_remove.dry_run);
+    assert_eq!(dry_remove.node, 4);
+    assert_eq!(dry_remove.expect, reblock_slot);
+    assert_eq!(dry_remove.changed_slot, None);
+    backend.clear_rehearse_commands();
+
+    let real_remove = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 4,
+            expect: Some(reblock_slot),
+            force: true,
+            dry_run: false,
+        })
+        .await
+        .expect("real remove");
+    assert!(!real_remove.dry_run);
+    assert_eq!(real_remove.node, 4);
+    assert_eq!(real_remove.expect, reblock_slot);
+    assert!(real_remove.changed_slot.is_some());
+    assert_eq!(
+        backend.recorded_admin_commands(),
+        vec![(
+            admin_seed.client_key(),
+            Command::Remove {
+                by: admin_seed.client_key(),
+                node: NodeId(4),
+                expect: Slot(reblock_slot),
+                force: true,
+            }
+        )]
+    );
+
+    // Subsequent unblock on Removed node returns NodeIs { state: Removed }.
+    let unblock_removed = admin_client
+        .unblock_node(&NodeUnblockRequest {
+            node: 4,
+            expect: None,
+            dry_run: true,
+        })
+        .await
+        .expect_err("unblock removed node");
+    let ClientError::Server(env) = unblock_removed else {
+        panic!("expected server error");
+    };
+    assert_eq!(env.error.code, 409);
+    assert_eq!(env.error.reason, "node_is");
+    assert_eq!(env.error.node_state.as_deref(), Some("removed"));
+    assert!(env.error.description.contains("joining as a new node"));
+
+    // 6. Unavailable registry view: omitted expect returns 503 ingress_not_ready,
+    //    named expect bypasses view lookup and reaches Backend::admin.
+    backend.set_registry_view(None);
+    for res in [
+        admin_client
+            .block_node(&NodeBlockRequest {
+                node: 4,
+                expect: None,
+                force: false,
+                dry_run: false,
+            })
+            .await
+            .map(|_| ()),
+        admin_client
+            .unblock_node(&NodeUnblockRequest {
+                node: 4,
+                expect: None,
+                dry_run: false,
+            })
+            .await
+            .map(|_| ()),
+        admin_client
+            .remove_node(&NodeRemoveRequest {
+                node: 4,
+                expect: None,
+                force: false,
+                dry_run: false,
+            })
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(matches!(
+            res,
+            Err(ClientError::Server(ref env))
+                if env.error.code == 503
+                    && env.error.err_code == ERR_CODE_TEMPORARY_UNAVAILABLE
+                    && env.error.reason == "ingress_not_ready"
+        ));
+    }
+    backend.script_admin(Ok(Ok(Applied::Block { changed: Slot(90) })));
+    let named = admin_client
+        .block_node(&NodeBlockRequest {
+            node: 4,
+            expect: Some(80),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect("named expect bypasses view read");
+    assert_eq!(named.expect, 80);
+    assert_eq!(named.changed_slot, Some(90));
 
     admin_client.close().await;
     read_client.close().await;

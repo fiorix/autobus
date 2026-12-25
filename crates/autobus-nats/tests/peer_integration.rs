@@ -2917,3 +2917,400 @@ async fn ask_commit_and_commits_travel_on_data_link_and_are_refused_before_boot(
     n1.stop().await;
     n2.stop().await;
 }
+
+#[tokio::test]
+async fn blocked_and_unblocked_node_reconnects_both_directions_and_inflight_requests_fail() {
+    use std::collections::{HashMap, HashSet};
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let url1 = format!("ws://{}", l1.local_addr().expect("addr 1"));
+    let url2 = format!("ws://{}", l2.local_addr().expect("addr 2"));
+
+    let s1 = NodeSigner::generate();
+    let s2 = NodeSigner::generate();
+    let local1 = PeerId {
+        node: NodeId(1),
+        boot: Some(Slot(10)),
+    };
+    let local2 = PeerId {
+        node: NodeId(2),
+        boot: Some(Slot(12)),
+    };
+
+    let mut nodes_active = BTreeMap::new();
+    nodes_active.insert(
+        NodeId(1),
+        node_view(1, s1.node_key(), url1, NodeState::Active, Some(Slot(10))),
+    );
+    nodes_active.insert(
+        NodeId(2),
+        node_view(2, s2.node_key(), url2, NodeState::Active, Some(Slot(12))),
+    );
+    let view_initial = build_view(CLUSTER, GEN, Slot(15), nodes_active.clone());
+
+    let limits = PeerLimits {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(60),
+        ..Default::default()
+    };
+    let mut cfg1 = PeerConfig::new(s1, Arc::clone(&view_initial), local1);
+    cfg1.limits = limits.clone();
+    let mut cfg2 = PeerConfig::new(s2, Arc::clone(&view_initial), local2);
+    cfg2.limits = limits;
+
+    let mut n1 = spawn_peer_node(
+        l1,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg1,
+    )
+    .await;
+    let mut n2 = spawn_peer_node(
+        l2,
+        StubBackend::new(CLUSTER, GEN),
+        EdgeLimits::default(),
+        cfg2,
+    )
+    .await;
+
+    async fn wait_for_both_up(
+        rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+        peer: PeerId,
+    ) -> (Origin, Origin) {
+        let mut out_origin = None;
+        let mut in_origin = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while out_origin.is_none() || in_origin.is_none() {
+                let ev = rx.recv().await.expect("event channel open");
+                if let PeerEvent::Up { origin } = ev
+                    && origin.peer == peer
+                {
+                    if origin.dialed {
+                        out_origin = Some(origin);
+                    } else {
+                        in_origin = Some(origin);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for outbound and inbound Up");
+        (out_origin.expect("out"), in_origin.expect("in"))
+    }
+
+    async fn wait_for_links_down(
+        rx: &mut tokio::sync::mpsc::Receiver<PeerEvent>,
+        out_link: u64,
+        in_link: u64,
+    ) -> (DisconnectReason, DisconnectReason) {
+        let mut reasons: HashMap<u64, DisconnectReason> = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reasons.len() < 2 {
+                let ev = rx.recv().await.expect("event channel open");
+                match ev {
+                    PeerEvent::Message { origin, .. } if origin.link == out_link => {
+                        panic!("unexpected reply on blocked in-flight link {out_link}");
+                    }
+                    PeerEvent::Down { origin, reason }
+                        if origin.link == out_link || origin.link == in_link =>
+                    {
+                        reasons.insert(origin.link, reason);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("in-flight links hung instead of closing with an error");
+        (
+            reasons.remove(&out_link).expect("out down"),
+            reasons.remove(&in_link).expect("in down"),
+        )
+    }
+
+    // 1. Wait for Control, Data, and Bulk links in BOTH directions on BOTH nodes.
+    let (n1_ctrl_out, n1_ctrl_in) = wait_for_both_up(&mut n1.rx.control, local2).await;
+    let (n1_data_out, n1_data_in) = wait_for_both_up(&mut n1.rx.data, local2).await;
+    let (n1_bulk_out, n1_bulk_in) = wait_for_both_up(&mut n1.rx.bulk, local2).await;
+    let (n2_ctrl_out, n2_ctrl_in) = wait_for_both_up(&mut n2.rx.control, local1).await;
+    let (n2_data_out, n2_data_in) = wait_for_both_up(&mut n2.rx.data, local1).await;
+    let (n2_bulk_out, n2_bulk_in) = wait_for_both_up(&mut n2.rx.bulk, local1).await;
+
+    // 2. Start in-flight requests in BOTH directions on Control, Data, and Bulk
+    //    (each request is delivered to the peer and held without replying yet,
+    //    simulating in-flight RPCs underway when the block arrives).
+    let req_ctrl_12 = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(b"c12")));
+    let req_ctrl_21 = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from_static(b"c21")));
+    let req_data_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 101 });
+    let req_data_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 202 });
+    let req_bulk_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 303 });
+    let req_bulk_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 404 });
+
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Control, req_ctrl_12.clone()),
+        Ok(n1_ctrl_out)
+    );
+    assert_eq!(
+        n2.peers
+            .try_send(NodeId(1), LinkClass::Control, req_ctrl_21.clone()),
+        Ok(n2_ctrl_out)
+    );
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Data, req_data_12.clone()),
+        Ok(n1_data_out)
+    );
+    assert_eq!(
+        n2.peers
+            .try_send(NodeId(1), LinkClass::Data, req_data_21.clone()),
+        Ok(n2_data_out)
+    );
+    assert_eq!(
+        n1.peers
+            .try_send(NodeId(2), LinkClass::Bulk, req_bulk_12.clone()),
+        Ok(n1_bulk_out)
+    );
+    assert_eq!(
+        n2.peers
+            .try_send(NodeId(1), LinkClass::Bulk, req_bulk_21.clone()),
+        Ok(n2_bulk_out)
+    );
+
+    let (got_n2_ctrl_in, m) = wait_for_message(&mut n2.rx.control).await;
+    assert_eq!((got_n2_ctrl_in, m), (n2_ctrl_in, req_ctrl_12));
+    let (got_n1_ctrl_in, m) = wait_for_message(&mut n1.rx.control).await;
+    assert_eq!((got_n1_ctrl_in, m), (n1_ctrl_in, req_ctrl_21));
+    let (got_n2_data_in, m) = wait_for_message(&mut n2.rx.data).await;
+    assert_eq!((got_n2_data_in, m), (n2_data_in, req_data_12));
+    let (got_n1_data_in, m) = wait_for_message(&mut n1.rx.data).await;
+    assert_eq!((got_n1_data_in, m), (n1_data_in, req_data_21));
+    let (got_n2_bulk_in, m) = wait_for_message(&mut n2.rx.bulk).await;
+    assert_eq!((got_n2_bulk_in, m), (n2_bulk_in, req_bulk_12));
+    let (got_n1_bulk_in, m) = wait_for_message(&mut n1.rx.bulk).await;
+    assert_eq!((got_n1_bulk_in, m), (n1_bulk_in, req_bulk_21));
+
+    // Also queue a large chunked Bulk payload right before blocking so we check
+    // link close completes promptly and nothing leaks onto reconnected links.
+    let stale_bulk = PeerMessage::Registry(RegistryMessage::Consensus(Bytes::from(vec![
+        0x5a;
+        128 * 1024
+    ])));
+    let _ = n1.peers.try_send(NodeId(2), LinkClass::Bulk, stale_bulk);
+
+    // 3. Block node 2 on node 1. Every in-flight request link on BOTH nodes
+    //    across Control, Data, and Bulk must close promptly with an error
+    //    instead of hanging, and replies on old Origins must fail.
+    let mut nodes_blocked = nodes_active.clone();
+    nodes_blocked.get_mut(&NodeId(2)).expect("n2").state = NodeState::Blocked;
+    nodes_blocked.get_mut(&NodeId(2)).expect("n2").changed = Slot(20);
+    let view_blocked = build_view(CLUSTER, GEN, Slot(20), nodes_blocked);
+    n1.peers.update(Arc::clone(&view_blocked), local1);
+
+    assert_eq!(
+        wait_for_links_down(&mut n1.rx.control, n1_ctrl_out.link, n1_ctrl_in.link).await,
+        (DisconnectReason::Blocked, DisconnectReason::Blocked)
+    );
+    assert_eq!(
+        wait_for_links_down(&mut n1.rx.data, n1_data_out.link, n1_data_in.link).await,
+        (DisconnectReason::Blocked, DisconnectReason::Blocked)
+    );
+    assert_eq!(
+        wait_for_links_down(&mut n1.rx.bulk, n1_bulk_out.link, n1_bulk_in.link).await,
+        (DisconnectReason::Blocked, DisconnectReason::Blocked)
+    );
+
+    let (n2_ctrl_out_err, n2_ctrl_in_err) =
+        wait_for_links_down(&mut n2.rx.control, n2_ctrl_out.link, n2_ctrl_in.link).await;
+    let (n2_data_out_err, n2_data_in_err) =
+        wait_for_links_down(&mut n2.rx.data, n2_data_out.link, n2_data_in.link).await;
+    let (n2_bulk_out_err, n2_bulk_in_err) =
+        wait_for_links_down(&mut n2.rx.bulk, n2_bulk_out.link, n2_bulk_in.link).await;
+    for reason in [
+        n2_ctrl_out_err,
+        n2_ctrl_in_err,
+        n2_data_out_err,
+        n2_data_in_err,
+        n2_bulk_out_err,
+        n2_bulk_in_err,
+    ] {
+        assert!(
+            matches!(
+                reason,
+                DisconnectReason::PeerClosed | DisconnectReason::IoError(_)
+            ),
+            "unexpected node 2 disconnect reason: {reason:?}"
+        );
+    }
+
+    let dummy_reply = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 999 });
+    for old_origin in [n1_ctrl_in, n1_data_in, n1_bulk_in] {
+        assert_eq!(
+            n1.peers.reply(old_origin, dummy_reply.clone()),
+            Err(PeerSendError::Disconnected)
+        );
+    }
+    for old_origin in [n2_ctrl_in, n2_data_in, n2_bulk_in] {
+        assert_eq!(
+            n2.peers.reply(old_origin, dummy_reply.clone()),
+            Err(PeerSendError::Disconnected)
+        );
+    }
+    for class in [LinkClass::Control, LinkClass::Data, LinkClass::Bulk] {
+        assert_eq!(
+            n1.peers.try_send(NodeId(2), class, dummy_reply.clone()),
+            Err(PeerSendError::Disconnected)
+        );
+    }
+    assert!(
+        n1.peers.links_up().is_empty(),
+        "node 1 must hold no active link while node 2 is blocked"
+    );
+
+    // Wait for node 2's redial to observe RemoteReject(NodeNotAllowed) from node 1.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = n2.rx.control.recv().await.expect("n2 control open");
+            if let PeerEvent::HandshakeFailed {
+                node: Some(NodeId(1)),
+                dialed: true,
+                error: HandshakeError::Rejected(HandshakeReject::NodeNotAllowed),
+                ..
+            } = ev
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for node 2 redial refusal while blocked");
+
+    // Simulate node 2 also having applied its own block view before losing links;
+    // unblocking on node 1 must still reconnect both directions without restart.
+    n2.peers.update(view_blocked, local2);
+
+    // 4. Unblock node 2 on node 1 WITHOUT restarting either node (and before
+    //    node 2 even learns the unblock view). Both directions across Control,
+    //    Data, and Bulk must come back Up with fresh link IDs.
+    let mut nodes_unblocked = nodes_active;
+    nodes_unblocked.get_mut(&NodeId(2)).expect("n2").changed = Slot(25);
+    let view_unblocked = build_view(CLUSTER, GEN, Slot(25), nodes_unblocked);
+    n1.peers.update(Arc::clone(&view_unblocked), local1);
+
+    let (n1_ctrl_out2, n1_ctrl_in2) = wait_for_both_up(&mut n1.rx.control, local2).await;
+    let (n1_data_out2, n1_data_in2) = wait_for_both_up(&mut n1.rx.data, local2).await;
+    let (n1_bulk_out2, n1_bulk_in2) = wait_for_both_up(&mut n1.rx.bulk, local2).await;
+    let (n2_ctrl_out2, n2_ctrl_in2) = wait_for_both_up(&mut n2.rx.control, local1).await;
+    let (n2_data_out2, n2_data_in2) = wait_for_both_up(&mut n2.rx.data, local1).await;
+    let (n2_bulk_out2, n2_bulk_in2) = wait_for_both_up(&mut n2.rx.bulk, local1).await;
+
+    assert_ne!(n1_ctrl_out2.link, n1_ctrl_out.link);
+    assert_ne!(n1_ctrl_in2.link, n1_ctrl_in.link);
+    assert_ne!(n1_data_out2.link, n1_data_out.link);
+    assert_ne!(n1_data_in2.link, n1_data_in.link);
+    assert_ne!(n1_bulk_out2.link, n1_bulk_out.link);
+    assert_ne!(n1_bulk_in2.link, n1_bulk_in.link);
+
+    let expected_n1: HashSet<(PeerId, LinkClass, bool)> = [
+        (local2, LinkClass::Control, true),
+        (local2, LinkClass::Control, false),
+        (local2, LinkClass::Data, true),
+        (local2, LinkClass::Data, false),
+        (local2, LinkClass::Bulk, true),
+        (local2, LinkClass::Bulk, false),
+    ]
+    .into_iter()
+    .collect();
+    let got_n1: HashSet<_> = n1.peers.links_up().into_iter().collect();
+    assert_eq!(got_n1, expected_n1);
+
+    let expected_n2: HashSet<(PeerId, LinkClass, bool)> = [
+        (local1, LinkClass::Control, true),
+        (local1, LinkClass::Control, false),
+        (local1, LinkClass::Data, true),
+        (local1, LinkClass::Data, false),
+        (local1, LinkClass::Bulk, true),
+        (local1, LinkClass::Bulk, false),
+    ]
+    .into_iter()
+    .collect();
+    let got_n2: HashSet<_> = n2.peers.links_up().into_iter().collect();
+    assert_eq!(got_n2, expected_n2);
+
+    // Pre-block Origins must still be rejected even after fresh links are Up.
+    assert_eq!(
+        n1.peers.reply(n1_ctrl_in, dummy_reply.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+    assert_eq!(
+        n2.peers.reply(n2_ctrl_in, dummy_reply.clone()),
+        Err(PeerSendError::Disconnected)
+    );
+
+    // Deliver the unblock view to node 2 as well, then prove fresh request/reply
+    // exchanges work cleanly in BOTH directions on Control, Data, and Bulk
+    // (with no stale pre-block message replayed).
+    n2.peers.update(view_unblocked, local2);
+
+    let after_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1201 });
+    let reply_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 1202 });
+    let after_21 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 2101 });
+    let reply_12 = PeerMessage::Registry(RegistryMessage::SnapshotGone { read: 2102 });
+
+    for (class, n1_out, n2_in, n2_out, n1_in) in [
+        (
+            LinkClass::Control,
+            n1_ctrl_out2,
+            n2_ctrl_in2,
+            n2_ctrl_out2,
+            n1_ctrl_in2,
+        ),
+        (
+            LinkClass::Data,
+            n1_data_out2,
+            n2_data_in2,
+            n2_data_out2,
+            n1_data_in2,
+        ),
+        (
+            LinkClass::Bulk,
+            n1_bulk_out2,
+            n2_bulk_in2,
+            n2_bulk_out2,
+            n1_bulk_in2,
+        ),
+    ] {
+        let (rx1, rx2) = match class {
+            LinkClass::Control => (&mut n1.rx.control, &mut n2.rx.control),
+            LinkClass::Data => (&mut n1.rx.data, &mut n2.rx.data),
+            LinkClass::Bulk => (&mut n1.rx.bulk, &mut n2.rx.bulk),
+        };
+        assert_eq!(
+            n1.peers.try_send(NodeId(2), class, after_12.clone()),
+            Ok(n1_out)
+        );
+        let (got_in, msg) = wait_for_message(rx2).await;
+        assert_eq!((got_in, msg), (n2_in, after_12.clone()));
+        n2.peers
+            .reply(got_in, reply_21.clone())
+            .expect("reply 2->1 after unblock");
+        let (got_rep, msg) = wait_for_message(rx1).await;
+        assert_eq!((got_rep, msg), (n1_out, reply_21.clone()));
+
+        assert_eq!(
+            n2.peers.try_send(NodeId(1), class, after_21.clone()),
+            Ok(n2_out)
+        );
+        let (got_in, msg) = wait_for_message(rx1).await;
+        assert_eq!((got_in, msg), (n1_in, after_21.clone()));
+        n1.peers
+            .reply(got_in, reply_12.clone())
+            .expect("reply 1->2 after unblock");
+        let (got_rep, msg) = wait_for_message(rx2).await;
+        assert_eq!((got_rep, msg), (n2_out, reply_12.clone()));
+    }
+
+    n1.stop().await;
+    n2.stop().await;
+}
