@@ -882,3 +882,18 @@ fn a_hole_in_what_is_trimmed_whole_holds_no_file() {
     remove(&mut s);
     assert_eq!(parts(&d), []);
 }
+
+#[test]
+fn the_last_file_goes_when_it_is_old_though_nobody_writes() {
+    let (d, mut s) = two_files();
+    raise(&mut s, 9);
+    remove(&mut s);
+    assert_eq!(parts(&d), [2]);
+    s.advance(MonoTime::from_millis(3_599_999), 0);
+    remove(&mut s);
+    assert_eq!(parts(&d), [2]);
+    // The writer looks once a second, whatever else there is to do.
+    s.advance(MonoTime::from_millis(3_600_999), 0);
+    remove(&mut s);
+    assert_eq!(parts(&d), []);
+}
