@@ -61,7 +61,7 @@ impl Clock for TestClock {
     }
 
     fn wall_ms(&self) -> u64 {
-        WALL
+        WALL + self.0.0.get()
     }
 }
 

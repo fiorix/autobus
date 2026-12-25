@@ -1351,6 +1351,80 @@ mod tests {
     }
 
     #[test]
+    fn a_read_by_time_is_told_of_a_trim_only_if_it_can_have_missed_something() {
+        // Records are stamped base + offset, in both epochs.
+        let base = 1_800_000_000_000;
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let from = |view: &RegistryView, ms| delivered(view, ReadStart::Time(ms), 100);
+        for (epoch, floor, trim, newest, rest) in [
+            (1, 3, "1:3", 3, vec!["1:5", "2:1", "2:3"]),
+            (2, 0, "1:6", 6, vec![]),
+            (2, 4, "2:4", 6, vec![]),
+        ] {
+            let mut view = (*trimmed(&whole, epoch, floor, trim)).clone();
+            let mut shard = (*view.shards[0]).clone();
+            shard.trim_ms = base + newest;
+            view.shards[0] = Arc::new(shard);
+            // It asks for the time of the last that is gone, or before.
+            for ms in [0, base + 1, base + newest] {
+                let (items, next) = from(&view, ms);
+                assert_eq!(items[0], format!("gap>{trim}"), "{ms}");
+                assert_eq!(next, "2:4", "{ms}");
+            }
+            // One that starts later has missed nothing.
+            let after = from(&view, base + newest + 1);
+            let rest: Vec<String> = rest.into_iter().map(String::from).collect();
+            assert_eq!(after, (rest, "2:4".into()), "{trim}");
+        }
+        // Where nothing is trimmed there is nothing to tell.
+        assert_eq!(from(&whole, 0).0[0], "1:1");
+    }
+
+    #[test]
+    fn a_floor_that_passes_a_search_for_a_time_is_told_if_it_took_what_was_searched() {
+        let base = 1_800_000_000_000;
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        for (start, told) in [(base + 5, true), (base + 6, true), (base + 7, false)] {
+            let mut later = (*trimmed(&whole, 2, 0, "1:6")).clone();
+            let mut shard = (*later.shards[0]).clone();
+            shard.trim_ms = base + 6;
+            later.shards[0] = Arc::new(shard);
+            let (old, new) = (&whole.shards[0], &later.shards[0]);
+            let request = request(ReadStart::Time(start), 100);
+            let mut reader = Reader::new(request, &whole, old, offset(4)).expect("a read");
+            // The page is on its way when the floor rises, and is refused.
+            let Step::Read(_) = reader.step(old, offset(4), MonoTime::ZERO) else {
+                panic!("nothing to read");
+            };
+            let _ = reader.step(new, offset(4), MonoTime::ZERO);
+            let (items, _) = shape(&reader.finish().expect("batch"));
+            assert_eq!(items.first().is_some_and(|item| item == "gap>1:6"), told);
+        }
+    }
+
+    #[test]
+    fn the_tail_is_never_below_the_floor() {
+        // This node knows of the floor and not of the commit above it.
+        let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
+        let view = trimmed(&whole, 2, 3, "2:3");
+        for known in [0, 2] {
+            let request = request(ReadStart::Tail, 100);
+            let batch = run(&mut two_filled(), &view, known, request).expect("batch");
+            assert_eq!(shape(&batch), (vec![], "2:3".into()), "{known}");
+        }
+        // Nor in an epoch that is not recovered yet, where a loss that is
+        // trimmed holds nobody up either.
+        let hole = LossRange::bounded(OffsetRange::new(offset(2), offset(2)).expect("range"));
+        let whole = two_epochs(Phase::Decided, 6, Some((6, vec![hole])));
+        let view = trimmed(&whole, 1, 4, "1:4");
+        assert_eq!(
+            delivered(&view, ReadStart::Tail, 100),
+            (vec![], "1:6".into())
+        );
+        assert_eq!(delivered(&view, ReadStart::Oldest, 100).0, ["1:5"]);
+    }
+
+    #[test]
     fn a_shard_of_which_everything_is_trimmed_has_a_place_to_go_on_from() {
         let whole = two_epochs(Phase::Recovered, 6, Some((6, Vec::new())));
         let view = trimmed(&whole, 2, 4, "2:4");

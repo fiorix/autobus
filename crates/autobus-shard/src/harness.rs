@@ -288,9 +288,14 @@ impl World {
             }
         };
         if from_oldest {
-            let verdict =
-                self.oracle
-                    .read(shard, &queue(queue_name), None, committed, &batch, complete);
+            let verdict = self.oracle.read(
+                shard,
+                &queue(queue_name),
+                ReadStart::Oldest,
+                committed,
+                &batch,
+                complete,
+            );
             hold(verdict);
         }
         batch
