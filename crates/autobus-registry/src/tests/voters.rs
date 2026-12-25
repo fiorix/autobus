@@ -13,6 +13,7 @@ use autobus_core::wire::{Health, RegistryMessage};
 use super::admission::{admit, admit_until, decide, second, token};
 use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
+use super::inspect::open_as_seen;
 use super::leaving::{cancel, demote};
 use super::moves::{drain, limits, set_config};
 use super::network::Sent;
@@ -1055,7 +1056,7 @@ impl Lone {
             outbox: Box::new(sent.clone()),
             ..seat(seed)
         };
-        let mut engine = Engine::open(memory, seat)?;
+        let mut engine = open_as_seen(&memory, seat)?;
         engine.resume();
         Ok(Self { engine, sent })
     }
@@ -1238,7 +1239,7 @@ fn nobody_goes_on_with_other_voters_than_consensus() {
     assert_eq!(ran, Err(HaltReason::Corrupt { slot }));
     drop(engine);
     // Nothing of it was written.
-    let engine = Engine::open(memory, seat(3)).expect("opens");
+    let engine = open_as_seen(&memory, seat(3)).expect("opens");
     assert_eq!(engine.registry().next_slot(), slot);
 }
 

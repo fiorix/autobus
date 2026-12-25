@@ -124,7 +124,7 @@ impl<F: Files> Engine<F> {
         Ok(())
     }
 
-    fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
+    pub(super) fn own_digests(&self) -> impl Iterator<Item = Digest> + '_ {
         let digests = self.registry.digests();
         digests.filter_map(|digest| self.registry.to_tell(digest))
     }

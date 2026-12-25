@@ -26,7 +26,7 @@ use crate::consensus::{
 };
 use crate::events::join_applied;
 use crate::files::Files;
-use crate::log::{Log, MAX_RECORD, OpenError};
+use crate::log::{Contents, Log, MAX_RECORD, OpenError};
 use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
 use crate::peer::Outbox;
 use crate::record::{Fate, Settled};
@@ -377,7 +377,7 @@ impl<F: Files> Engine<F> {
 
     /// Starts from the snapshot of another replica. Nothing is written until
     /// the engine is told to go on.
-    fn receive(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
+    pub fn receive(files: F, seat: Seat, snapshot: Snapshot) -> Result<Self, OpenError> {
         if !fits_links(&seat.genesis) {
             return Err(OpenError::Unfit(TOO_LARGE));
         }
@@ -454,9 +454,18 @@ impl<F: Files> Engine<F> {
     /// or soon, also applies whatever else was decided. Any other registry
     /// can be behind the others until its first barrier completes.
     pub fn open(files: F, seat: Seat) -> Result<Self, OpenError> {
+        let (log, contents) = Log::open(files)?;
+        let mut engine = Self::read(log, &contents, seat)?;
+        engine.catch_up()?;
+        engine.go_on()?;
+        Ok(engine)
+    }
+
+    /// The first step of [`open`](Self::open): the state of the snapshot,
+    /// and a replica that knows what the log holds.
+    pub fn read(log: Log<F>, contents: &Contents, seat: Seat) -> Result<Self, OpenError> {
         check_limits(&seat.genesis)?;
         let garbled = |_| OpenError::Corrupt("the log does not decode");
-        let (log, contents) = Log::open(files)?;
         let checkpoint = Checkpoint::from_bytes(&contents.snapshot).map_err(garbled)?;
         let mut records = checkpoint.records;
         for batch in &contents.records {
@@ -481,28 +490,43 @@ impl<F: Files> Engine<F> {
             core: checkpoint.core,
         });
         engine.writes.records = records;
-        engine
-            .replay()
+        Ok(engine)
+    }
+
+    /// The second step: applies what the log proves to be decided. If that
+    /// fails, the registry is at the last slot before.
+    pub fn catch_up(&mut self) -> Result<(), OpenError> {
+        self.replay()
             .map_err(|reason| Failure::Halt(reason).refuses())?;
-        if engine.replica.emitted_index() != engine.registry.next_slot().0 {
-            return Err(OpenError::Corrupt("the log does not continue the snapshot"));
+        if self.replica.emitted_index() == self.registry.next_slot().0 {
+            Ok(())
+        } else {
+            Err(OpenError::Corrupt("the log does not continue the snapshot"))
         }
+    }
+
+    /// The last step, and the first that writes.
+    pub fn go_on(&mut self) -> Result<(), OpenError> {
         // A snapshot that waits for its lag is lost with the process. If
         // none ever lasted that long, the log would grow for ever.
-        let Pace { interval, lag } = engine.pace;
-        if engine.written.reaches(interval.and(lag)) {
-            engine.capture();
-            engine
-                .compact()
+        let Pace { interval, lag } = self.pace;
+        if self.written.reaches(interval.and(lag)) {
+            self.capture();
+            self.compact()
                 .map_err(|reason| Failure::Halt(reason).refuses())?;
         }
-        let settled = if engine.stays_alone() {
-            engine.settle()
+        let settled = if self.stays_alone() {
+            self.settle()
         } else {
-            engine.advance(&mut Vec::new())
+            self.advance(&mut Vec::new())
         };
-        settled.map_err(Failure::refuses)?;
-        Ok(engine)
+        settled.map_err(Failure::refuses)
+    }
+
+    /// Ends it. Leaves the registry, and what consensus needs to go on. That
+    /// is of a later slot if the registry could not apply one.
+    pub fn into_parts(self) -> (Registry, Bytes) {
+        (self.registry, self.replica.core_state())
     }
 
     /// An engine whose replica has never run before.
@@ -954,7 +978,7 @@ impl<F: Files> Engine<F> {
 
     /// Whether the registry and consensus name the same voters for the next
     /// slot. That tells something only while they are level.
-    fn agrees_on_voters(&self) -> bool {
+    pub fn agrees_on_voters(&self) -> bool {
         let Some(view) = self.registry.view() else {
             return false;
         };
@@ -1196,6 +1220,12 @@ impl<F: Files> Engine<F> {
         peers::latest(&self.registry, &self.replica).expect("something is applied")
     }
 
+    /// The digests that it compares with those of other nodes.
+    #[cfg(test)]
+    pub fn digests(&self) -> Vec<autobus_core::wire::Digest> {
+        self.own_digests().collect()
+    }
+
     /// Has the replica forget every slot that the snapshot covers.
     fn compact(&mut self) -> Result<(), HaltReason> {
         let Some(snapshot) = self.snapshot.take() else {
@@ -1282,7 +1312,7 @@ fn decided(from: quepaxa::Slot, members: &[quepaxa::NodeId]) -> Decided {
     }
 }
 
-fn restore(state: &[u8]) -> Result<Registry, OpenError> {
+pub(crate) fn restore(state: &[u8]) -> Result<Registry, OpenError> {
     Registry::from_snapshot(state).map_err(|error| match error {
         SnapshotError::Unsupported { needed } => OpenError::Unsupported { needed },
         _ => OpenError::Corrupt("the snapshot does not decode"),
