@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
-use std::ops::Bound::{Included, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -950,24 +950,26 @@ impl Store {
     fn is_any_missing(&mut self) -> bool {
         let floors = &self.pins.floors;
         // Of an epoch that is not clean there can be more than is on record.
-        let epochs = |from| {
-            let epochs = self.epochs.range((from, Unbounded));
-            let dirty = epochs.filter(|(key, e)| e.dirty && !floors.whole(**key));
+        let epochs = |from, to| {
+            let mut epochs = self.epochs.range((from, to));
+            let dirty = epochs.find(|(key, e)| e.dirty && !floors.whole(**key));
             dirty.map(|(key, _)| Missing::Epoch(*key))
         };
-        let copies = |from| {
-            let copies = self.lost.range((from, Unbounded));
-            let lost = copies.filter(|(key, lost)| !above(floors.of(**key), lost).is_empty());
+        let copies = |from, to| {
+            let mut copies = self.lost.range((from, to));
+            let lost = copies.find(|(key, lost)| !above(floors.of(**key), lost).is_empty());
             lost.map(|(key, _)| Missing::Copy(*key))
         };
-        let (epoch, copy) = match self.missing {
-            Some(Missing::Epoch(key)) => (Some(Included(key)), Unbounded),
-            Some(Missing::Copy(key)) => (None, Included(key)),
-            None => (Some(Unbounded), Unbounded),
+        // Once round, and nothing twice.
+        let found = match self.missing {
+            None => epochs(Unbounded, Unbounded).or_else(|| copies(Unbounded, Unbounded)),
+            Some(Missing::Epoch(key)) => epochs(Included(key), Unbounded)
+                .or_else(|| copies(Unbounded, Unbounded))
+                .or_else(|| epochs(Unbounded, Excluded(key))),
+            Some(Missing::Copy(key)) => copies(Included(key), Unbounded)
+                .or_else(|| epochs(Unbounded, Unbounded))
+                .or_else(|| copies(Unbounded, Excluded(key))),
         };
-        let ahead = epoch.into_iter().flat_map(epochs).chain(copies(copy));
-        let mut all = ahead.chain(epochs(Unbounded)).chain(copies(Unbounded));
-        let found = all.next();
         self.missing = found;
         found.is_some()
     }
