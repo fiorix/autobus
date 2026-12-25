@@ -28,8 +28,8 @@ use autobus_core::hash::takeover_rank;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Roles, Slot};
 use autobus_core::range::{OffsetRange, retained, union, without};
 use autobus_core::registry::{
-    Command, Decision, EpochView, FenceReceipt, NodeState, Phase, RegistryView, RepairReceipt,
-    SealAnswer, ShardView, StopEvidence,
+    Command, Decision, EpochView, FenceReceipt, NodeState, NodeView, Phase, RegistryView,
+    RepairReceipt, SealAnswer, ShardView, StopEvidence,
 };
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
@@ -135,9 +135,6 @@ struct Recovery {
     phase: Option<Phase>,
     // The latest answer of each original member, by node.
     answers: BTreeMap<NodeId, SealAnswer>,
-    // The boot each of them had when its answer came. One that has booted
-    // again may hold less than it said, and is asked once more.
-    answered_at_boot: BTreeMap<NodeId, Option<Slot>>,
     // What each holder said it lacks of a stretch, where that is a part of
     // it, and the places at which stretches are cut because of it: each is
     // the first offset of a piece.
@@ -228,14 +225,29 @@ struct Recovery {
 impl Recovery {
     // Whether it was this node that brought `epoch` to where it stands:
     // the phase is the one it had proposed, or nothing has happened since
-    // that was so.
+    // that was so. It can have proposed an end before its fence was on
+    // record.
     fn moved(&self, epoch: &EpochView) -> bool {
         let proposed = self.proposed.map(|(_, kind, _)| kind);
         let own = matches!(
             (proposed, epoch.phase),
-            (Some("fenced"), Phase::Fenced) | (Some("decided"), Phase::Decided)
+            (Some("fenced" | "decided"), Phase::Fenced) | (Some("decided"), Phase::Decided)
         );
         (self.phase != Some(epoch.phase) && own) || self.own_move == Some(epoch.last_transition_ms)
+    }
+
+    // Drops the answers that `holds` does not hold of.
+    fn keep_answers(&mut self, holds: impl Fn(&SealAnswer) -> bool) {
+        let held = self.answers.len();
+        self.answers.retain(|_, answer| holds(answer));
+        // With no answer left there is no first one either: the wait for
+        // the others starts with the next that comes, with a deadline of
+        // its own, and nothing is proposed on the strength of answers that
+        // are gone.
+        if held > 0 && self.answers.is_empty() {
+            self.first_receipt_at = None;
+            self.waited = false;
+        }
     }
 
     // Grows whenever new evidence arrives, so a proposal is repeated at
@@ -293,18 +305,7 @@ impl Coordinator {
     fn forget_banned(&mut self) {
         let view = &self.view;
         for recovery in self.recoveries.values_mut() {
-            let held = recovery.answers.len();
-            recovery
-                .answers
-                .retain(|_, answer| !view.is_banned(answer.fence.answered_by));
-            // With no answer left there is no first one either: the wait
-            // for the others starts with the next that comes, with a
-            // deadline of its own, and nothing is proposed on the
-            // strength of answers that are gone.
-            if held > 0 && recovery.answers.is_empty() {
-                recovery.first_receipt_at = None;
-                recovery.waited = false;
-            }
+            recovery.keep_answers(|answer| !view.is_banned(answer.fence.answered_by));
             recovery
                 .receipts
                 .retain(|receipt| !view.is_banned(receipt.holder));
@@ -323,13 +324,14 @@ impl Coordinator {
     }
 
     // Whether the registry would refuse `answer` for what it has on
-    // record of an epoch without an end. A member that reported dirty
-    // never becomes clean, for one: a clean report that comes after it
-    // was sent earlier, by a boot that has lost its tail since. One
-    // refused answer refuses every end that is proposed with it.
+    // record of the epoch. A member that reported dirty never becomes
+    // clean, for one: a clean report that comes after it was sent
+    // earlier, by a boot that has lost its tail since. One refused answer
+    // refuses all that is proposed with it, and while it is kept its
+    // member is not asked for one that holds.
     fn refuted(view: &RegistryView, answer: &SealAnswer) -> bool {
         view.epoch(answer.fence.key)
-            .is_some_and(|epoch| epoch.decision.is_none() && epoch.would_learn(answer).is_err())
+            .is_some_and(|epoch| epoch.would_learn(answer).is_err())
     }
 
     // Drops the answers that the record contradicts by now. Their members
@@ -337,9 +339,7 @@ impl Coordinator {
     fn forget_refuted(&mut self) {
         let view = &self.view;
         for recovery in self.recoveries.values_mut() {
-            recovery
-                .answers
-                .retain(|_, answer| !Self::refuted(view, answer));
+            recovery.keep_answers(|answer| !Self::refuted(view, answer));
         }
     }
 
@@ -377,21 +377,19 @@ impl Coordinator {
                 }
                 let node = answer.fence.member.node;
                 let refuted = Self::refuted(&self.view, &answer);
-                let boot = self.view.nodes.get(&node).and_then(|known| known.boot);
                 if let Some(recovery) = self.recoveries.get_mut(&answer.fence.key) {
-                    recovery.first_receipt_at.get_or_insert(now);
-                    // A member that reported dirty never becomes clean. A
-                    // clean report that arrives later was sent earlier.
-                    let known_dirty = recovery
-                        .answers
-                        .get(&node)
-                        .and_then(|known| known.tail.as_ref())
-                        .is_some_and(|tail| !tail.clean);
+                    // Answers can overtake each other. A later boot has seen
+                    // the store since, and a member that reported dirty
+                    // never becomes clean.
+                    let boot = answer.fence.answered_by.boot_slot;
                     let clean = answer.tail.as_ref().is_some_and(|tail| tail.clean);
-                    let earlier = known_dirty && clean;
+                    let earlier = recovery.answers.get(&node).is_some_and(|known| {
+                        let dirty = known.tail.as_ref().is_some_and(|tail| !tail.clean);
+                        boot < known.fence.answered_by.boot_slot || (dirty && clean)
+                    });
                     if !refuted && !earlier {
+                        recovery.first_receipt_at.get_or_insert(now);
                         recovery.answers.insert(node, answer);
-                        recovery.answered_at_boot.insert(node, boot);
                     }
                 }
             }
@@ -548,7 +546,18 @@ impl Coordinator {
                     // holds the store now is checked where receipts are
                     // counted.
                     Ok(RangeDone::Verified(receipt)) if proves(&receipt) => {
-                        if recovery.latest.get(&held) != Some(&call.id) {
+                        let counts = recovery.latest.get(&held) == Some(&call.id);
+                        // It goes on record also when it does not count here
+                        // any more, because its node went down or less is
+                        // left to verify. A holder that is listed in vain is
+                        // asked in vain. One that is not listed is not asked,
+                        // and its record given up.
+                        if (counts || !recovery.lacking.contains(&held))
+                            && recovery.untold.iter().all(|(_, known)| *known != receipt)
+                        {
+                            recovery.untold.push((now, receipt.clone()));
+                        }
+                        if !counts {
                             // An answer to an earlier call proves
                             // nothing by itself. For a holder that is
                             // noted as lacking the stretch it is a
@@ -566,9 +575,6 @@ impl Coordinator {
                                 self.drive(now, out);
                             }
                             return;
-                        }
-                        if recovery.untold.iter().all(|(_, known)| *known != receipt) {
-                            recovery.untold.push((now, receipt.clone()));
                         }
                         recovery.receipts.retain(|known| *known != receipt);
                         recovery.receipts.push(receipt);
@@ -668,14 +674,18 @@ impl Coordinator {
                     // It could not: behind, busy, or a copy that failed.
                     // It is asked again after a pause. A copy that was
                     // never started, because the holder was making
-                    // another or had no room for this one, names the
+                    // another, had no room for this one or was behind, names the
                     // same source again: several nodes that ask in turn
                     // would otherwise each move on from a source nobody
                     // had tried.
                     other => {
-                        if matches!(other, Err(RangeError::RepairBusy | RangeError::Busy))
-                            && let Some(source) = out_now.and_then(|asked| asked.source)
-                        {
+                        let unstarted = matches!(
+                            other,
+                            Err(RangeError::RepairBusy
+                                | RangeError::Busy
+                                | RangeError::Behind { .. })
+                        );
+                        if unstarted && let Some(source) = out_now.and_then(|asked| asked.source) {
                             recovery.same_source.insert(held, source.node);
                         }
                         recovery.verifying.remove(&held);
@@ -860,9 +870,10 @@ impl Coordinator {
     // those come first that hold the shard's current epoch, and then by
     // node, so that whoever coordinates next picks the same.
     //
-    // Where a stretch is `lost` to every member, all of these nodes are
-    // asked. One can have made a copy for somebody who coordinated before
-    // and is gone, and nothing on record says so.
+    // Where a stretch is `lost` to every member, all other nodes are asked,
+    // also those that are given nothing new. One can have made a copy for
+    // somebody who coordinated before and is gone, and nothing on record
+    // says so.
     // The number says how many of those returned stand in for a member, or
     // have made a copy: they come first.
     fn spares(
@@ -893,26 +904,28 @@ impl Coordinator {
             .view
             .shard(epoch.key.shard)
             .and_then(|shard| shard.current());
-        let mut others: Vec<(bool, bool, Incarnation)> = self
+        let mut others: Vec<(bool, bool, bool, Incarnation)> = self
             .view
             .nodes
             .keys()
             .filter(|node| epoch.replica(**node).is_none())
             .filter_map(here)
             .filter_map(|(boot, known)| {
-                let made = recovery.receipts.iter().any(|made| made.holder == boot);
+                let made = recovery.receipts.iter().any(|made| made.holder == boot)
+                    || epoch.locations.iter().any(|copy| copy.node == boot.node);
                 // A node on its way out keeps what it has and is given
                 // nothing new.
                 let free = known.state == NodeState::Active
                     && known.weight > 0
                     && known.roles.contains(Roles::STORAGE);
                 let near = current.is_some_and(|current| current.replica(boot.node).is_some());
-                (made || free).then_some((!made, !near, boot))
+                (made || free || lost).then_some((!made, !free, !near, boot))
             })
             .collect();
-        others.sort_by_key(|(new, far, boot)| (*new, *far, boot.node));
+        others.sort_by_key(|(new, full, far, boot)| (*new, *full, *far, boot.node));
         let made = others.iter().filter(|(new, ..)| !new).count();
-        let needed = away.max(made).min(others.len());
+        let able = others.iter().filter(|(new, full, ..)| !new || !full);
+        let needed = away.max(made).min(able.count());
         if !lost {
             others.truncate(needed);
         }
@@ -1015,6 +1028,14 @@ impl Coordinator {
         self.recoveries.retain(|key, _| live.contains(key));
     }
 
+    // Whether the boot that gave `answer` is the one its node runs as.
+    fn is_from_now(&self, answer: &SealAnswer) -> bool {
+        let by = answer.fence.answered_by;
+        // A view that does not know the node is a partial one.
+        let node = self.view.nodes.get(&by.node);
+        node.is_none_or(|node| node.boot == Some(by.boot_slot))
+    }
+
     // Asks the members for what they hold, except those that said so since
     // they booted last.
     fn ask_members(
@@ -1037,14 +1058,8 @@ impl Coordinator {
             let answered = recovery
                 .answers
                 .get(&replica.node)
-                .is_some_and(|answer| answer.tail.is_some());
-            let known = self
-                .view
-                .nodes
-                .get(&replica.node)
-                .and_then(|node| node.boot);
-            let same = recovery.answered_at_boot.get(&replica.node) == Some(&known);
-            if answered && same {
+                .is_some_and(|answer| answer.tail.is_some() && self.is_from_now(answer));
+            if answered {
                 recovery.behind.remove(&replica.node);
                 continue;
             }
@@ -1114,11 +1129,18 @@ impl Coordinator {
                 tails.iter().any(|tail| !tail.clean),
             )
         };
-        // The handoff in one step takes every member's own clean answer:
-        // the registry lets no earlier one stand in for it.
+        // The handoff in one step takes every member's own clean answer,
+        // and nobody verifies anything after it. One of a boot that is over
+        // says nothing of what the store has now, and what is on a node that
+        // was blocked or removed is no copy for anybody.
         let clean_here = answers
             .iter()
-            .filter(|answer| answer.tail.as_ref().is_some_and(|tail| tail.clean))
+            .filter(|answer| {
+                let node = self.view.nodes.get(&answer.fence.member.node);
+                answer.tail.as_ref().is_some_and(|tail| tail.clean)
+                    && self.is_from_now(answer)
+                    && !node.is_some_and(is_shut_out)
+            })
             .count();
         let command = if clean_here == epoch.replicas.len() {
             // Every member is clean: the handoff completes in one step, and
@@ -1243,21 +1265,20 @@ impl Coordinator {
             .collect();
         let nobody = |recovery: &Recovery, stretch: &OffsetRange| {
             let made = &recovery.receipts;
-            !here.is_empty()
-                && !made.iter().any(|by| holds(made, by.holder.node, stretch))
+            !made.iter().any(|by| holds(made, by.holder.node, stretch))
                 && here
                     .iter()
                     .all(|holder| recovery.lacking.contains(&(*holder, *stretch)))
         };
         // A stretch that nobody has whole can still be there in pieces:
-        // each member lacks another part of it. It is cut where their
+        // each holder lacks another part of it. It is cut where their
         // damage begins and ends, and each piece has its own holders.
         for stretch in &stretches {
             if recovery.cuts.len() >= MAX_CUTS || !nobody(recovery, stretch) {
                 continue;
             }
-            for holder in &here {
-                if let Some(hole) = recovery.holes.get(&(*holder, *stretch)) {
+            for ((_, of), hole) in &recovery.holes {
+                if of == stretch {
                     let ends = [Some(hole.first()), hole.last().next()];
                     let inside = ends.into_iter().flatten().map(Offset::get);
                     recovery.cuts.extend(
@@ -1346,7 +1367,7 @@ impl Coordinator {
                 && receipt
                     .ranges
                     .iter()
-                    .all(|range| stretches.iter().any(|stretch| stretch.covers(range)))
+                    .any(|range| stretches.iter().any(|stretch| overlaps(stretch, range)))
         });
         let current =
             |(holder, stretch): &Held| holders.contains(holder) && stretches.contains(stretch);
@@ -1432,9 +1453,6 @@ impl Coordinator {
                 {
                     continue;
                 }
-                if searched.contains(holder) && recovery.lacking.contains(&held) {
-                    continue;
-                }
                 // A holder that lacks the stretch copies it from one that
                 // has verified it, and from another one each time.
                 let source = if recovery.lacking.contains(&held) {
@@ -1452,6 +1470,9 @@ impl Coordinator {
                         })
                         .or_else(|| sources.next());
                     match next {
+                        // It is only looked through, and is given no copy
+                        // to make.
+                        Some(_) if searched.contains(holder) => continue,
                         Some(source) => {
                             recovery.look_again_at.remove(&held);
                             recovery.last_source.insert(held, source.node);
@@ -1533,15 +1554,14 @@ impl Coordinator {
             .look_again_at
             .retain(|held, _| lacking.contains(held) && !verifying.contains_key(held));
         // An attestation holds only while the boot that made it is the
-        // node's current one. The registry refuses it otherwise, so a stale
-        // one is dropped and asked for again.
+        // node's current one, and the node may take part. The registry
+        // refuses it otherwise, so such a one is dropped and asked for
+        // again.
         if let Some(StopEvidence::ProcessExited { attested_by }) = recovery.stop {
-            let superseded_boot = self
-                .view
-                .nodes
-                .get(&attested_by.node)
-                .is_some_and(|node| node.boot != Some(attested_by.boot_slot));
-            if superseded_boot {
+            let node = self.view.nodes.get(&attested_by.node);
+            let refused = node
+                .is_some_and(|node| node.boot != Some(attested_by.boot_slot) || is_shut_out(node));
+            if refused {
                 recovery.stop = None;
             }
         }
@@ -1733,6 +1753,10 @@ fn copy_over(
 
 // Takes back everything `holder` was counted for. No call to it counts
 // until it is asked anew.
+//
+// What is still to go on record stays. A doubt is no word that the copy is
+// gone, and a node that is not listed is not asked before its record is
+// given up.
 fn doubt_all(recovery: &mut Recovery, holder: Incarnation) {
     recovery.receipts.retain(|known| known.holder != holder);
     recovery.latest.retain(|(other, _), _| *other != holder);
@@ -1763,6 +1787,11 @@ fn pieces(whole: &[OffsetRange], cuts: &BTreeSet<u64>) -> Vec<OffsetRange> {
         pieces.extend(OffsetRange::new(first, stretch.last()));
     }
     pieces
+}
+
+// Whether the registry takes no word from `node`, whatever it runs as.
+fn is_shut_out(node: &NodeView) -> bool {
+    matches!(node.state, NodeState::Blocked | NodeState::Removed)
 }
 
 // Whether two stretches share an offset.
@@ -1815,7 +1844,7 @@ mod tests {
     use autobus_core::id::Offset;
     use autobus_core::range::LossRange;
     use autobus_core::registry::{
-        Decision, EpochEvidence, MemberEvidence, NodeView, Settings, TailReport,
+        Decision, EpochEvidence, Location, MemberEvidence, Settings, TailReport,
     };
 
     use super::*;
@@ -2923,7 +2952,8 @@ mod tests {
         }
         assert_eq!(repairs(&out).len(), 1, "{out:?}");
         // More of the epoch is proven, and the lower stretch begins two
-        // offsets later. Every call about it is made anew. The copy that
+        // offsets later. What the second member said covers what is left of
+        // it. The others are asked anew. The copy that
         // was out may have run, so the third member is also asked about
         // the upper stretch, which did not change, and so is the source
         // of the copy: what it found when it was asked may reach
@@ -2937,7 +2967,6 @@ mod tests {
         let lower = "13:19".to_owned();
         let expected = [
             (1, lower.clone()),
-            (2, lower.clone()),
             (3, lower),
             (1, "30:40".to_owned()),
             (3, "30:40".to_owned()),
@@ -4005,7 +4034,8 @@ mod tests {
     }
 
     // Three members are asked about the stretch after offset 38. The
-    // first two hold it and the third is told to copy it from the first.
+    // first holds it and the third is told to copy it from there. The
+    // second has yet to answer.
     // Then more of the epoch is proven, and what is left to verify is
     // the stretch after offset 39: every call is made anew for it.
     fn narrowed_with_a_copy_out() -> (Coordinator, RangeCall, Vec<RangeCall>) {
@@ -4016,7 +4046,6 @@ mod tests {
         let calls = verifications(&out);
         out.clear();
         coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
-        coordinator.on_reply(at(2), verified(calls[1], 23), &mut out);
         coordinator.on_reply(at(3), lacks(calls[2]), &mut out);
         let Some(Output::Send {
             request: Request::Repair(copy),
@@ -4848,6 +4877,38 @@ mod tests {
         assert!(proposals(&out).is_empty(), "{out:?}");
     }
 
+    #[test]
+    fn a_refuted_answer_does_not_keep_its_member_from_being_asked() {
+        // The end is fixed, and nobody has the last two records. That the
+        // first member lost its tail is on record.
+        let known = |applied, answers: Vec<SealAnswer>| {
+            handoff(3, Phase::Decided, applied, |epoch| {
+                on_record(answers)(epoch);
+                decided(40, Vec::new(), 38)(epoch);
+                epoch.durable = vec![offset(40); 3];
+            })
+        };
+        let record = || vec![answer(1, true, 40), answer(1, false, 39)];
+        let mut coordinator = Coordinator::new(me(), known(23, record()));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), known(23, record()), &mut out);
+        for call in verifications(&out) {
+            coordinator.on_reply(at(1), lacks(call), &mut out);
+        }
+        // What it said before that comes late.
+        coordinator.on_reply(at(2), Reply::Sealed(answer(1, true, 40)), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(600), &mut out);
+        assert!(seals(&out).iter().any(|(node, _)| *node == 1), "{out:?}");
+        // By now it has lost one more.
+        coordinator.on_reply(at(601), Reply::Sealed(answer(1, false, 38)), &mut out);
+        let told = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&told[..], [Command::Fenced { answers, .. }] if *answers == [answer(1, false, 38)]),
+            "{told:?}"
+        );
+    }
+
     // Node 2 as the registry shows it once the boot it was assigned with
     // is banned: at that boot still and counted down, or at `boot`.
     fn second_banned(boot: Option<u64>) -> NodeView {
@@ -5380,6 +5441,347 @@ mod tests {
         out.clear();
         coordinator.on_timeout(at(2_000), &mut out);
         assert!(!seals(&out).iter().any(|(node, _)| *node == 2), "{out:?}");
+    }
+
+    // The members and `others` more, with what `edit` makes of them.
+    fn among(
+        applied: u64,
+        others: u64,
+        on_record: &[(u64, u64, u64)],
+        edit: impl Fn(u64, &mut NodeView),
+    ) -> Arc<RegistryView> {
+        let nodes: Vec<(u64, NodeView)> = (1..=3 + others)
+            .map(|node| {
+                let mut view = node_view(true, 4 + node);
+                edit(node, &mut view);
+                (node, view)
+            })
+            .collect();
+        let build = handoff(3, Phase::Decided, applied, |epoch| {
+            decided(40, Vec::new(), 38)(epoch);
+            epoch.locations = on_record
+                .iter()
+                .map(|(node, first, last)| Location {
+                    node: NodeId(*node),
+                    range: OffsetRange::new(offset(*first), offset(*last)).expect("range"),
+                })
+                .collect();
+        });
+        with_nodes(build, &nodes)
+    }
+
+    #[test]
+    fn a_lost_stretch_is_looked_for_at_every_node_that_is_up() {
+        // Node 4 is on its way out, node 5 is given nothing new, and node 6
+        // is to hold no data. None of them makes a copy for anybody.
+        let view = || {
+            among(23, 3, &[], |node, view| match node {
+                4 => view.state = NodeState::Draining,
+                5 => view.weight = 0,
+                6 => view.roles = Roles::SEQUENCER,
+                _ => {}
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3]);
+        for call in verifications(&out) {
+            out.clear();
+            coordinator.on_reply(at(1), lacks(call), &mut out);
+        }
+        assert_eq!(asked_nodes(&out), [4, 5, 6]);
+        for call in verifications(&out) {
+            coordinator.on_reply(at(2), lacks(call), &mut out);
+        }
+        // Somebody else may have one of them make a copy, and be gone
+        // before anybody is told. So they are all asked once more, at the
+        // pace of the members.
+        out.clear();
+        coordinator.on_timeout(at(4_000), &mut out);
+        assert!(verifications(&out).is_empty(), "{out:?}");
+        coordinator.on_timeout(at(5_002), &mut out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3, 4, 5, 6]);
+        let calls = verifications(&out);
+        out.clear();
+        coordinator.on_reply(at(5_003), verified(calls[3], 23), &mut out);
+        for call in [calls[0], calls[1], calls[2], calls[4], calls[5]] {
+            coordinator.on_reply(at(5_004), lacks(call), &mut out);
+        }
+        assert_eq!(copies(&out), [(1, 4), (2, 4), (3, 4)]);
+    }
+
+    #[test]
+    fn a_node_that_is_on_record_is_asked_first() {
+        // Another coordinator had node 5 make the copy, and it is on its
+        // way out by now. It still has it.
+        let view = || {
+            among(23, 3, &[(5, 39, 40)], |node, view| match node {
+                3 => view.up = false,
+                5 => view.state = NodeState::Draining,
+                _ => {}
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        assert_eq!(asked_nodes(&out), [1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn with_every_member_away_the_others_are_looked_through() {
+        let view = || among(23, 5, &[], |node, view| view.up = node > 3);
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        // Three stand in for the members. The last two are asked as well:
+        // they may have copied it for somebody.
+        assert_eq!(asked_nodes(&out), [1, 2, 3, 4, 5, 6, 7, 8]);
+        // Between them the last two have it, and nobody has all of it.
+        let mut stores: BTreeMap<u64, BTreeSet<u64>> =
+            [(7, BTreeSet::from([40])), (8, BTreeSet::from([39]))].into();
+        let mut recovered = None;
+        for round in 1..20 {
+            let asked = std::mem::take(&mut out);
+            for output in asked {
+                let (call, source) = match output {
+                    Output::Send {
+                        request: Request::Verify(call),
+                        ..
+                    } => (call, None),
+                    Output::Send {
+                        request: Request::Repair(Repair { call, source }),
+                        ..
+                    } => (call, Some(source.node.0)),
+                    Output::Propose(commands) => {
+                        if let Some(Command::Recovered { receipts, .. }) = commands.last() {
+                            recovered = Some(receipts.clone());
+                        }
+                        continue;
+                    }
+                    Output::Send { .. } => continue,
+                };
+                // The members are down and say nothing.
+                let maker = call.to.node.0;
+                if maker <= 3 {
+                    continue;
+                }
+                let wanted = call.range.first().get()..=call.range.last().get();
+                if let Some(source) = source {
+                    let from = stores.get(&source).cloned().unwrap_or_default();
+                    let copied = from.into_iter().filter(|at| wanted.contains(at));
+                    stores.entry(maker).or_default().extend(copied);
+                }
+                let has = stores.entry(maker).or_default();
+                let answer = match wanted.into_iter().find(|at| !has.contains(at)) {
+                    None => verified(call, 23),
+                    Some(at) => Reply::Range(Box::new(RangeReply {
+                        call,
+                        result: Err(RangeError::Unavailable(
+                            OffsetRange::new(offset(at), offset(at)).expect("range"),
+                        )),
+                    })),
+                };
+                coordinator.on_reply(at(round * 10), answer, &mut out);
+            }
+        }
+        let receipts = recovered.expect("the epoch is recovered");
+        let whole = OffsetRange::new(offset(39), offset(40)).expect("range");
+        let holders: BTreeSet<u64> = receipts.iter().map(|r| r.holder.node.0).collect();
+        let full = holders
+            .iter()
+            .filter(|node| holds(&receipts, NodeId(**node), &whole));
+        assert_eq!(full.count(), 3, "{receipts:?}");
+    }
+
+    #[test]
+    fn a_clean_answer_of_a_boot_that_is_over_completes_no_handoff() {
+        let again: fn(&mut NodeView) = |node| node.boot = Some(Slot(30));
+        let blocked: fn(&mut NodeView) = |node| node.state = NodeState::Blocked;
+        for change in [again, blocked] {
+            let build = |applied, second: NodeView| {
+                with_nodes(
+                    handoff(3, Phase::Closing, applied, |_| {}),
+                    &[
+                        (1, node_view(true, 5)),
+                        (2, second),
+                        (3, node_view(true, 7)),
+                    ],
+                )
+            };
+            let view = build(22, node_view(true, 6));
+            let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+            let mut out = Vec::new();
+            coordinator.on_view(at(0), view, &mut out);
+            coordinator.on_reply(at(1), Reply::Sealed(answer(1, true, 40)), &mut out);
+            coordinator.on_reply(at(2), Reply::Sealed(answer(2, true, 40)), &mut out);
+            let mut second = node_view(true, 6);
+            change(&mut second);
+            coordinator.on_view(at(3), build(23, second), &mut out);
+            coordinator.on_reply(at(4), Reply::Sealed(answer(3, true, 40)), &mut out);
+            // The end is known, and what is on the stores is verified.
+            let commands = proposals(&out).pop().expect("a proposal");
+            assert!(
+                matches!(&commands[..], [Command::Decided { .. }]),
+                "{commands:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_was_overtaken_by_one_of_a_later_boot_is_dropped() {
+        let view = with_nodes(
+            handoff(3, Phase::Closing, 22, |_| {}),
+            &[
+                (1, node_view(true, 5)),
+                (2, node_view(true, 30)),
+                (3, node_view(false, 7)),
+            ],
+        );
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view, &mut out);
+        let mut shorter = answer(2, false, 40);
+        shorter.fence.answered_by = incarnation(2, 30);
+        coordinator.on_reply(at(1), Reply::Sealed(shorter.clone()), &mut out);
+        coordinator.on_reply(at(2), Reply::Sealed(answer(2, false, 50)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Fenced { answers, .. }] = &commands[..] else {
+            panic!("expected Fenced, got {commands:?}");
+        };
+        assert_eq!(answers[..], [shorter]);
+        // An answer of the boot before does not settle it either: the one
+        // that has the store now is asked.
+        let view = with_nodes(
+            handoff(3, Phase::Closing, 22, |_| {}),
+            &[(2, node_view(true, 30))],
+        );
+        let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+        coordinator.on_view(at(0), view, &mut out);
+        coordinator.on_reply(at(1), Reply::Sealed(answer(2, false, 50)), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(600), &mut out);
+        assert!(seals(&out).iter().any(|(node, _)| *node == 2), "{out:?}");
+    }
+
+    #[test]
+    fn an_attestation_by_a_node_that_was_shut_out_is_not_proposed() {
+        let loss = LossRange::unknown_tail(offset(41)).expect("tail");
+        let build = |applied, state| {
+            let mut node = node_view(true, 30);
+            node.state = state;
+            with_nodes(
+                handoff(1, Phase::Decided, applied, decided(40, vec![loss], 40)),
+                &[(1, node)],
+            )
+        };
+        for state in [NodeState::Blocked, NodeState::Removed] {
+            let view = build(23, NodeState::Active);
+            let mut coordinator = Coordinator::new(me(), Arc::clone(&view));
+            let mut out = Vec::new();
+            coordinator.on_view(at(0), view, &mut out);
+            let attested = Reply::Exited {
+                key: key(0, 1),
+                sequencer: old_sequencer(),
+                attested_by: incarnation(1, 30),
+            };
+            coordinator.on_reply(at(1), attested, &mut out);
+            assert_eq!(proposals(&out).len(), 1);
+            out.clear();
+            coordinator.on_view(at(2), build(24, state), &mut out);
+            for second in 1..5 {
+                coordinator.on_timeout(at(second * 1_000), &mut out);
+            }
+            assert!(proposals(&out).is_empty(), "{state:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_that_comes_after_its_node_went_down_goes_on_record() {
+        let down = |applied| {
+            others_with(applied, |nodes| {
+                nodes.get_mut(&NodeId(4)).expect("it is there").up = false;
+            })
+        };
+        let mut coordinator = Coordinator::new(me(), with_others(23, false));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), with_others(23, false), &mut out);
+        let fourth = verifications(&out)[3];
+        assert_eq!(fourth.to.node, NodeId(4));
+        coordinator.on_view(at(1), down(24), &mut out);
+        out.clear();
+        coordinator.on_reply(at(2), verified(fourth, 23), &mut out);
+        coordinator.on_timeout(at(1_002), &mut out);
+        assert_eq!(told(&out), Some((vec![4], Vec::new())));
+    }
+
+    #[test]
+    fn a_receipt_for_more_than_is_left_to_verify_counts() {
+        // The first member verifies everything and goes down. Nobody else
+        // can make a copy.
+        let build = |applied, first_up, proven| {
+            let view = handoff(3, Phase::Decided, applied, decided(40, Vec::new(), proven));
+            with_nodes(
+                view,
+                &[
+                    (1, node_view(first_up, 5)),
+                    (2, node_view(true, 6)),
+                    (3, node_view(true, 7)),
+                ],
+            )
+        };
+        let mut coordinator = Coordinator::new(me(), build(23, true, 30));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), build(23, true, 30), &mut out);
+        let calls = verifications(&out);
+        coordinator.on_reply(at(1), verified(calls[0], 23), &mut out);
+        // Then more of the epoch is proven.
+        out.clear();
+        coordinator.on_view(at(2), build(24, false, 35), &mut out);
+        assert_eq!(asked_nodes(&out), [2, 3]);
+        for call in verifications(&out) {
+            coordinator.on_reply(at(3), verified(call, 23), &mut out);
+        }
+        let commands = proposals(&out).pop().expect("a proposal");
+        assert!(
+            matches!(&commands[..], [Command::Recovered { receipts, .. }] if receipts.len() == 3),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn a_doubt_does_not_keep_a_copy_off_the_record() {
+        let mut recovery = Recovery::default();
+        let holder = incarnation(4, 8);
+        let range = OffsetRange::new(offset(39), offset(40)).expect("range");
+        let receipt = RepairReceipt {
+            key: key(0, 1),
+            decided_at: Slot(23),
+            holder,
+            ranges: vec![range],
+        };
+        recovery.receipts.push(receipt.clone());
+        recovery.untold.push((at(1), receipt));
+        doubt_all(&mut recovery, holder);
+        assert!(recovery.receipts.is_empty(), "it is verified again");
+        assert_eq!(recovery.untold.len(), 1);
+        // Its word that the copy is gone does.
+        distrust(&mut recovery, (holder, range));
+        assert!(recovery.untold.is_empty());
+    }
+
+    #[test]
+    fn a_node_that_proposed_an_end_goes_on_when_its_fence_applies() {
+        let recovery = |kind| Recovery {
+            phase: Some(Phase::Closing),
+            proposed: Some((at(1), kind, 2)),
+            ..Recovery::default()
+        };
+        let fenced = handoff(3, Phase::Fenced, 23, |_| {});
+        let fenced = &fenced.shards[0].epochs[0];
+        assert!(recovery("fenced").moved(fenced));
+        assert!(recovery("decided").moved(fenced));
+        assert!(!recovery("stop").moved(fenced));
     }
 
     #[test]
