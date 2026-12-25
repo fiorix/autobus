@@ -21,6 +21,7 @@ mod engine;
 mod events;
 mod files;
 mod holders;
+mod keys;
 mod liveness;
 mod log;
 mod machine;

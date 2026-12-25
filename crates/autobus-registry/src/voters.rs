@@ -11,7 +11,6 @@ use autobus_core::registry::{Applied, Outcome, RegistryView, Rejected};
 use crate::apply::Changes;
 use crate::machine::ApplyError;
 use crate::state::{Cluster, State};
-use crate::view::is_shut_out;
 
 /// How many voters consensus can count.
 const MAX_VOTERS: usize = 1_024;
@@ -42,7 +41,7 @@ pub(crate) fn most_hold_all(view: &RegistryView, applied: impl Fn(NodeId) -> Opt
         let first = view.cluster.elected.0;
         let holds_all = applied(**id).is_some_and(|applied| applied.0 + 1 >= first);
         // Nobody can ask one that is shut out for anything.
-        voters.contains(&node.replica) && !is_shut_out(node) && holds_all
+        voters.contains(&node.replica) && node.state.is_member() && holds_all
     });
     2 * holders.count() > voters.len()
 }

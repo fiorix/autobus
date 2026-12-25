@@ -107,6 +107,21 @@ impl State {
         Ok(Applied::TokenCreate)
     }
 
+    /// Leaves a token no uses. It stays until it expires, so that a late
+    /// copy of its creation makes no new one.
+    pub(crate) fn revoke_token(
+        &mut self,
+        by: &ClientKey,
+        id: TokenId,
+        changes: &mut Changes,
+    ) -> Outcome {
+        self.require_admin(by)?;
+        let token = self.tokens.get_mut(&id).ok_or(Rejected::TokenRefused)?;
+        changes.tokens |= token.uses_left > 0;
+        token.uses_left = 0;
+        Ok(Applied::RevokeToken)
+    }
+
     pub(crate) fn admit(
         &mut self,
         slot: Slot,

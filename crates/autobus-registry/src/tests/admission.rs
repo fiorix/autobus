@@ -1,6 +1,6 @@
 //! Join tokens, the identities they grant and the registry of a new node.
 
-use autobus_core::id::{Permissions, TokenId};
+use autobus_core::id::TokenId;
 use autobus_core::registry::{NodeState, RegistryEvent, TokenView};
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
@@ -9,6 +9,7 @@ use super::cluster::{Cluster, LONG, cluster};
 use super::durable::{create, seat, submit};
 use super::*;
 use crate::engine::{Engine, Seat};
+use crate::state::Key;
 use crate::testing::disk::{Memory, aftermaths};
 use crate::{Admitted, OpenError, PullError, Snapshot, Weather, token_hash};
 
@@ -103,6 +104,7 @@ fn a_token_is_created_once_by_an_admin() {
 
     assert_eq!(rig.run(good.clone()), Ok(Applied::TokenCreate));
     let view = TokenView {
+        by: ADMIN,
         secret_sha256: token_hash(rig.view().cluster.cluster_id, TOKEN, &SECRET),
         expires_ms: 5_000,
         uses_left: 2,
@@ -130,7 +132,7 @@ fn a_token_is_created_once_by_an_admin() {
         assert_eq!(rig.run(other), Err(Rejected::Invalid));
     }
     let admins = |state: &mut crate::state::State| {
-        state.keys.insert(stranger, Permissions::ALL);
+        state.keys.insert(stranger, Key::first(Slot(0)));
     };
     let mut registry = rig.registry.clone();
     registry.edit(admins);

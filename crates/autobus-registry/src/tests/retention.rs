@@ -346,6 +346,7 @@ fn nothing_is_readable_behind_an_unresolved_epoch() {
 #[test]
 fn a_quiet_shard_gets_rid_of_its_earlier_epochs() {
     let mut rig = short_lived(3, 1, 3);
+    rig.trickle(0);
     // Two epochs without a record leave no place that anybody can have read
     // up to.
     hand_over(&mut rig, 0);

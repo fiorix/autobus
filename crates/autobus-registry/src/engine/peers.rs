@@ -20,7 +20,6 @@ use crate::machine::{Registry, SnapshotError, decode_proposal};
 use crate::record::{Fate, Settled};
 use crate::relay::{Known, Name, Verdict, check_sender};
 use crate::transfer::{Snapshot, SnapshotPull, Wanted};
-use crate::view::is_shut_out;
 
 /// How long a change of the voters that could not be proposed waits.
 const DRIVE_AGAIN: Duration = Duration::from_secs(1);
@@ -497,7 +496,8 @@ impl<F: Files> Engine<F> {
             !nodes.any(|node| node.up && member(node.replica) == id)
         };
         let own = |node: &&NodeView| member(node.replica) == self.replica.id();
-        if view.nodes.values().find(own).is_some_and(is_shut_out) {
+        let own = view.nodes.values().find(own);
+        if own.is_some_and(|node| !node.state.is_member()) {
             return None;
         }
         let members = self.replica.members();
