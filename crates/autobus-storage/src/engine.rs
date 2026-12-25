@@ -445,10 +445,10 @@ impl Store {
             || m.replica.generation != m.key.generation
             || m.sequencer.generation != m.key.generation
             || m.key.shard.0 >= self.cfg.shards
-            // Registry slots are comparable only within a generation.
-            // Historical assignments are checked against the stored
-            // member below. Append and Commit require this exact boot.
-            || (m.replica.generation == b.generation && m.replica.boot_slot > b.boot_slot)
+            // The slots go on from one generation to the next. Historical
+            // assignments are checked against the stored member below.
+            // Append and Commit require this exact boot.
+            || m.replica.boot_slot > b.boot_slot
         {
             return Err(StoreError::Stale);
         }
@@ -1436,21 +1436,28 @@ impl Store {
             return Err(StoreError::Stale);
         }
         if let StoreOp::BeginBoot(b) = op {
+            let last = self.startup.last_boot;
             if self.boot.is_some()
                 || self.starting
                 || self.expected_node.is_some_and(|node| node != b.node)
-                || self.startup.last_boot.is_some_and(|prev| {
-                    prev.node != b.node
-                        || (prev.generation == b.generation && prev.boot_slot >= b.boot_slot)
-                })
+                || last.is_some_and(|last| last.node != b.node)
             {
                 return Err(StoreError::Stale);
             }
-            // The slots after a change of generation are given out anew. To a
-            // registry of the old one, what is on record here since then would
-            // mean something else.
+            // To a registry of the old generation, what is on record here
+            // since then would mean something else.
             if self.left.contains(&b.generation) {
                 return Err(StoreError::GenerationOver);
+            }
+            // The slots go on from where the generation before ended for the
+            // whole cluster. A store that has seen later ones knows of a
+            // history that is lost, and they are given out anew.
+            let seen = last.map(|last| match last.generation == b.generation {
+                true => last.boot_slot,
+                false => last.boot_slot.max(self.startup.highest_slot),
+            });
+            if seen.is_some_and(|seen| seen >= b.boot_slot) {
+                return Err(StoreError::Stale);
             }
             self.starting = true;
             self.changes.push((Entry::Boot(b), Some(t)));

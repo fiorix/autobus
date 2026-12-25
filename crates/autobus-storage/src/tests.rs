@@ -136,13 +136,16 @@ fn running(d: &Memory) -> Store {
     call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
     s
 }
-fn restart(s: Store, d: &Memory) -> Store {
+fn reopen(s: Store, d: &Memory) -> Store {
     drop(s);
     d.crash();
     if !d.is_armed() {
         inspect::foretells(d, config());
     }
-    let mut s = d.open(config()).unwrap();
+    d.open(config()).unwrap()
+}
+fn restart(s: Store, d: &Memory) -> Store {
+    let mut s = reopen(s, d);
     let n = s.startup().last_boot.unwrap().boot_slot.0 + 20;
     call(&mut s, StoreOp::BeginBoot(boot(n))).unwrap();
     s
@@ -2565,7 +2568,7 @@ fn append_checks_hot_retries_and_only_charges_new_records() {
 }
 
 #[test]
-fn historical_fences_use_the_member_even_when_boot_slots_restart() {
+fn historical_fences_use_the_member_in_another_generation_too() {
     let d = Memory::default();
     let mut s = running(&d);
     call(&mut s, append(1, 1)).unwrap();
@@ -2575,7 +2578,7 @@ fn historical_fences_use_the_member_even_when_boot_slots_restart() {
     let mut s = d.open(config()).unwrap();
     let new = Incarnation {
         generation: GenerationId([9; 16]),
-        ..boot(0)
+        ..boot(20)
     };
     call(&mut s, StoreOp::BeginBoot(new)).unwrap();
     assert_eq!(call(&mut s, append(2, 2)), Err(StoreError::Stale));
