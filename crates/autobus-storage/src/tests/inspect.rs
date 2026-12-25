@@ -282,6 +282,58 @@ fn a_look_names_what_is_there_instead_of_a_header() {
     assert_eq!(look(&|d| cut(d, 0)), (0, short, false));
 }
 
+#[test]
+fn a_look_reads_headers_of_more_than_one_sector() {
+    let image = Memory::default();
+    let cfg = Config {
+        max_payload: 65536,
+        buffer_bytes: 1 << 20,
+        segment_bytes: 1 << 18,
+        partition_bytes: 1 << 20,
+        index_bytes: 1 << 20,
+        ..config()
+    };
+    let mut s = image.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let StoreOp::Append(mut op) = append(1, 200) else {
+        unreachable!()
+    };
+    for (n, record) in op.records.iter_mut().enumerate() {
+        *record = Record::new(RecordFields {
+            position: record.position(),
+            queue: QueueName::new(&format!("queue-{n}")).unwrap(),
+            timestamp_ms: 1,
+            headers: Bytes::new(),
+            payload: Bytes::new(),
+            msg_id: None,
+        });
+    }
+    call(&mut s, StoreOp::Append(op)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    drop(s);
+    let bytes = image.bytes(FILE).unwrap();
+    let header = block::header_len(&bytes).unwrap();
+    assert!(header > 8192, "{header}");
+    let look = |harm: &dyn Fn(&Memory), trace: &Trace| {
+        let d = image.after_process_loss();
+        harm(&d);
+        let report = d.inspect_traced(Look::Headers, trace).unwrap();
+        (report.files[0].headers as usize, report.files[0].trouble)
+    };
+    let good = Trace::default();
+    assert_eq!(look(&|_| {}, &good), (bytes.len(), None));
+    let short = (0, Some(Trouble::CutShort));
+    assert_eq!(look(&|d| cut(d, 4096), &good), short);
+    assert_eq!(look(&|d| cut(d, header), &good), short);
+    let flip = |d: &Memory| d.corrupt(FILE, header - 1, 1).unwrap();
+    assert_eq!(look(&flip, &good), (0, Some(Trouble::BrokenHeader)));
+    let bad = Trace::default();
+    bad.inject_nth(2, Fault::ReadError(8191), |io| {
+        matches!(io.operation, Operation::Read(_))
+    });
+    assert_eq!(look(&|_| {}, &bad), (0, Some(Trouble::Unreadable)));
+}
+
 // Damage in a record is nothing that a quick look sees, and it does not say
 // that all is well.
 #[test]
@@ -373,6 +425,25 @@ fn a_look_tells_what_is_only_on_record() {
     assert_eq!((epoch.member, epoch.marker), (member(), Marker::Sealed));
     assert_eq!((epoch.fence, &epoch.sealed), (Some(fence), &Some(sealed)));
     assert_eq!((epoch.tail, epoch.dirty), (off(2), false));
+}
+
+#[test]
+fn a_look_tells_the_floors_of_the_files_that_went() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for first in [1, 4, 7] {
+        call(&mut s, append(first, first + 2)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    for trimmed in [Trimmed::Through(off(6)), Trimmed::Whole] {
+        // A file that is written to does not go.
+        s = restart(s, &d);
+        call(&mut s, floor(trimmed)).unwrap();
+        removal::remove(&mut s);
+        let report = foretells(&d.after_process_loss(), config()).unwrap();
+        let key = member().key;
+        assert_eq!(report.floors, [Floor { key, trimmed }]);
+    }
 }
 
 #[test]
