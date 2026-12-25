@@ -11,9 +11,9 @@ fn verify(first: u64, last: u64) -> StoreOp {
 }
 
 // One block: where it is, and what each of its chunks has.
-struct Written {
-    path: String,
-    at: usize,
+pub(super) struct Written {
+    pub(super) path: String,
+    pub(super) at: usize,
     // The offsets of each chunk, and where its bytes begin.
     chunks: Vec<(usize, Vec<u64>)>,
 }
@@ -24,7 +24,7 @@ impl Written {
     }
 }
 
-fn written(d: &Memory) -> Vec<Written> {
+pub(super) fn written(d: &Memory) -> Vec<Written> {
     let mut blocks = Vec::new();
     for part in 1.. {
         let path = partition::data_path(part);
@@ -87,7 +87,14 @@ struct Rig {
     // Whether the store can have met anything of that, or an error, and
     // whether it has named some of what the member had.
     doubted: bool,
-    told: bool,
+    told: BTreeSet<u64>,
+    // Everything through here is trimmed, in the schedules that do that.
+    floor: u64,
+    trims: bool,
+    // What a start found broken of the blocks of the member, and all that
+    // it reported so far.
+    holes: BTreeSet<u64>,
+    evidence: MemberEvidence,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -113,7 +120,11 @@ impl Rig {
             gone: BTreeSet::new(),
             live: BTreeSet::new(),
             doubted: false,
-            told: false,
+            told: BTreeSet::new(),
+            floor: 0,
+            trims: seed % 2 == 1,
+            holes: BTreeSet::new(),
+            evidence: MemberEvidence::default(),
             seen: BTreeMap::new(),
         };
         let mut first = 1;
@@ -131,6 +142,9 @@ impl Rig {
         }
         rig.take_over();
         rig.originals = rig.blocks.len();
+        if rig.dice.roll(2) == 0 {
+            rig.seal();
+        }
         rig
     }
 
@@ -147,8 +161,25 @@ impl Rig {
         }
         self.settle();
         self.live.clear();
-        (self.doubted, self.told) = (false, false);
+        self.doubted = false;
+        self.told.clear();
+        let own = self.bad.iter().filter(|(block, _)| *block < self.originals);
+        self.holes = own.map(|(_, n)| *n).collect();
+        raise(&mut self.s, self.floor);
         self
+    }
+
+    // A floor only ever rises, whatever the store is told.
+    fn trim(&mut self) {
+        let through = self.end.min(self.floor + self.dice.roll(4));
+        raise(&mut self.s, through);
+        self.floor = through;
+        raise(&mut self.s, self.dice.roll(through + 1));
+    }
+
+    fn trimmed(&self) -> StoreError {
+        let floor = off(self.floor);
+        StoreError::Trimmed { floor }
     }
 
     fn settle(&mut self) {
@@ -221,7 +252,15 @@ impl Rig {
         self.make(first, last);
     }
 
-    fn make(&mut self, first: u64, last: u64) {
+    fn make(&mut self, mut first: u64, last: u64) {
+        if first <= self.floor {
+            let page = self.install(first, last);
+            assert_eq!(call(&mut self.s, page), Err(self.trimmed()));
+            first = self.floor + 1;
+        }
+        if first > last {
+            return;
+        }
         let page = self.install(first, last);
         call(&mut self.s, page).unwrap();
         self.take_over();
@@ -265,11 +304,50 @@ impl Rig {
     // The report is about the member's own blocks. It stands until one of
     // them, or a copy in its place, was in doubt.
     fn seal(&mut self) {
-        match call(&mut self.s, seal()) {
-            Ok(StoreReply::Sealed(_)) => assert!(!self.told),
-            Err(StoreError::Corrupt(_)) => assert!(self.doubted),
+        let StoreReply::Fenced(fence) = call(&mut self.s, fence()).unwrap() else {
+            panic!()
+        };
+        let report = match call(&mut self.s, seal()) {
+            Ok(StoreReply::Sealed(report)) => report,
+            Err(StoreError::Corrupt(named)) => {
+                assert!(self.doubted && named.first().get() > self.floor);
+                return self.note("no seal");
+            }
             other => panic!("{other:?}"),
+        };
+        let told = self.told.range(self.floor + 1..);
+        assert_eq!(told.count(), 0, "{:?} over {}", self.told, self.floor);
+        let above = (self.floor + 1..=self.end).map(|n| (n, self.holes.contains(&n)));
+        let mut runs: Vec<(bool, OffsetRange)> = Vec::new();
+        for (n, hole) in above {
+            match runs.last_mut() {
+                Some((of, run)) if *of == hole => *run = range(run.first().get(), n),
+                _ => runs.push((hole, range(n, n))),
+            }
         }
+        let mut tail = off(self.floor);
+        if runs.first().is_some_and(|(hole, _)| !hole) {
+            tail = runs.remove(0).1.last();
+        }
+        let of = |hole| runs.iter().filter(move |run| run.0 == hole);
+        let of = |hole| of(hole).map(|run| run.1).collect::<Vec<_>>();
+        assert_eq!((report.floor, report.tail), (off(self.floor), tail));
+        assert_eq!(
+            (&report.beyond, &report.unavailable),
+            (&of(false), &of(true))
+        );
+        // The first start finds a member that was not closed.
+        let before = self.evidence.tail.as_ref().is_none_or(|tail| !tail.clean);
+        assert!(report.clean || before || self.doubted || !runs.is_empty());
+        if self.holes.range(..=self.floor).next().is_some() {
+            self.note("a hole is trimmed");
+        }
+        let answer = SealAnswer {
+            fence,
+            tail: Some(report),
+        };
+        let [floor, end] = [self.floor, self.end].map(off);
+        self.evidence = self.evidence.merged(floor, end, &answer).unwrap();
     }
 
     fn install(&self, first: u64, last: u64) -> StoreOp {
@@ -296,6 +374,7 @@ impl Rig {
             other => panic!("{other:?}"),
         };
         let (from, to) = (named.first().get(), named.last().get());
+        assert!(from > self.floor, "{named:?} over {}", self.floor);
         assert!(from <= first && first <= to, "{named:?} for {first}");
         assert!((from..=to).all(|n| !self.is_good(n)), "{named:?}");
         let live = (from..=to).any(|n| self.live.contains(&n));
@@ -305,6 +384,10 @@ impl Rig {
 
     fn check(&mut self, first: u64, last: u64) {
         let result = call(&mut self.s, verify(first, last));
+        if first <= self.floor {
+            assert_eq!(result, Err(self.trimmed()));
+            return self.note("trimmed");
+        }
         let Some(lacks) = (first..=last).find(|n| !self.is_good(*n)) else {
             let Ok(StoreReply::Verified(receipt)) = result else {
                 panic!("{result:?} for {first} to {last}")
@@ -320,9 +403,14 @@ impl Rig {
         if let StoreError::Corrupt(all) = error
             && self.live.contains(&lacks)
         {
-            self.told |= self.owner[&lacks] < self.originals;
             let block = self.beside(lacks);
-            let below = (1..lacks).rev().take_while(|n| block.contains(n)).last();
+            if self.owner[&lacks] < self.originals {
+                self.told.extend(&block);
+            }
+            let below = (self.floor + 1..lacks)
+                .rev()
+                .take_while(|n| block.contains(n))
+                .last();
             assert!(below.is_none_or(|n| all.first().get() <= n), "{all:?}");
             let above = (lacks..).take_while(|n| block.contains(n)).last();
             assert!(above.is_none_or(|n| all.last().get() >= n), "{all:?}");
@@ -350,6 +438,7 @@ impl Rig {
             ..read(last)
         };
         let page = match call(&mut self.s, StoreOp::Read(op)) {
+            Err(error) if first <= self.floor => return assert_eq!(error, self.trimmed()),
             Ok(StoreReply::Page(page)) => page,
             Err(error) => {
                 assert!(!self.is_good(first), "{error:?} at {first}");
@@ -358,6 +447,7 @@ impl Rig {
             }
             other => panic!("{other:?}"),
         };
+        assert!(first > self.floor);
         let through = page.scanned_through.get();
         assert!((first..=last).contains(&through), "no progress");
         // An index can tell that a queue has nothing in a block that is
@@ -410,6 +500,10 @@ impl Rig {
             self.s.step(worker);
         }
         let new = self.damage(true);
+        let rises = if self.trims { self.dice.roll(6) } else { 2 };
+        if rises == 0 {
+            self.trim();
+        }
         // Only one copy is made at a time.
         let kind = match making {
             true => 1 + self.dice.roll(2),
@@ -426,6 +520,9 @@ impl Rig {
             }),
         };
         let other = self.s.submit(other, NOW);
+        if rises == 1 {
+            self.trim();
+        }
         let mut results = Vec::new();
         if kind == 0 {
             // The writer goes first, unless the check is done reading.
@@ -474,7 +571,13 @@ impl Rig {
         known.retain(|n| self.gone.contains(n));
         let mut stretch = first..=last;
         match result {
+            // What began before the floor rose cannot vouch for it.
+            Err(error) if first <= self.floor => {
+                assert_eq!(error, self.trimmed());
+                self.note("trimmed on the way");
+            }
             Ok(_) => {
+                assert!(first > self.floor);
                 assert!(making || stretch.clone().all(|n| !gone.contains(&n)));
                 let vouched = stretch.find(|n| known.contains(n));
                 assert!(early || vouched.is_none(), "{vouched:?} of {known:?}");
@@ -507,48 +610,62 @@ impl Rig {
     }
 }
 
+fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
+    let mut rig = Rig::new(seed);
+    for _ in 0..rig.dice.roll(3) {
+        rig.damage(false);
+    }
+    rig = rig.restart();
+    call(&mut rig.s, fence()).unwrap();
+    rig.seal();
+    for _ in 0..32 {
+        let first = 1 + rig.dice.roll(rig.end + 1);
+        let last = first + rig.dice.roll(rig.end);
+        let end = rig.end;
+        let held = [first.min(end), last.min(end)];
+        match rig.dice.roll(if rig.trims { 26 } else { 24 }) {
+            24 => rig.trim(),
+            25 => {
+                rig.trim();
+                rig.seal();
+            }
+            0 => drop(rig.damage(true)),
+            1 => rig.copy(),
+            2 => rig.seal(),
+            3 => rig = rig.restart(),
+            4..=5 => {
+                rig.damage(false);
+                rig = rig.restart();
+                rig.seal();
+            }
+            6..=8 => rig.hiccup(held[0], held[1]),
+            9..=12 => rig.check(first, last),
+            13..=16 => rig.page(first, last),
+            _ => {
+                let from = 1 + rig.dice.roll(end);
+                let to = from + rig.dice.roll(6);
+                rig.overlap(held, [from, to]);
+            }
+        }
+    }
+    rig.seen
+}
+
 #[test]
 fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
     let mut seen: BTreeMap<_, u32> = BTreeMap::new();
-    for seed in 0..200 {
-        let mut rig = Rig::new(seed);
-        for _ in 0..rig.dice.roll(3) {
-            rig.damage(false);
-        }
-        rig = rig.restart();
-        call(&mut rig.s, fence()).unwrap();
-        rig.seal();
-        for _ in 0..32 {
-            let first = 1 + rig.dice.roll(rig.end + 1);
-            let last = first + rig.dice.roll(rig.end);
-            let end = rig.end;
-            let held = [first.min(end), last.min(end)];
-            match rig.dice.roll(24) {
-                0 => drop(rig.damage(true)),
-                1 => rig.copy(),
-                2 => rig.seal(),
-                3 => rig = rig.restart(),
-                4..=5 => {
-                    rig.damage(false);
-                    rig = rig.restart();
-                    rig.seal();
-                }
-                6..=8 => rig.hiccup(held[0], held[1]),
-                9..=12 => rig.check(first, last),
-                13..=16 => rig.page(first, last),
-                _ => {
-                    let from = 1 + rig.dice.roll(end);
-                    let to = from + rig.dice.roll(6);
-                    rig.overlap(held, [from, to]);
-                }
+    std::thread::scope(|scope| {
+        let part =
+            |first| scope.spawn(move || (first..400).step_by(4).map(schedule).collect::<Vec<_>>());
+        let parts = [0, 1, 2, 3].map(part);
+        for one in parts.into_iter().flat_map(|part| part.join().unwrap()) {
+            for (what, times) in one {
+                *seen.entry(what).or_default() += times;
             }
         }
-        for (what, times) in rig.seen {
-            *seen.entry(what).or_default() += times;
-        }
-    }
+    });
     println!("{seen:?}");
-    assert_eq!(seen.len(), 11, "{seen:?}");
+    assert_eq!(seen.len(), 15, "{seen:?}");
     assert!(seen.values().all(|times| *times > 10), "{seen:?}");
 }
 

@@ -395,8 +395,9 @@ impl Partitions {
 
 #[derive(Default)]
 pub(crate) struct Verified {
-    pub prefix_bytes: u64,
     pub spans: Vec<OffsetRange>,
+    /// The size of the records in each span.
+    pub sizes: Vec<u64>,
     pub commit: Offset,
 }
 
@@ -408,20 +409,16 @@ impl Verified {
             }
             if last.last().next() == Some(offset) {
                 *last = OffsetRange::new(last.first(), offset).expect("ascending offsets");
-            } else {
-                self.spans
-                    .push(OffsetRange::new(offset, offset).expect("record offset"));
+                let size = self.sizes.last_mut().expect("one for each span");
+                *size = size
+                    .checked_add(bytes as u64)
+                    .ok_or_else(|| invalid("retained size overflow"))?;
+                return Ok(());
             }
-        } else {
-            self.spans
-                .push(OffsetRange::new(offset, offset).expect("record offset"));
         }
-        if self.spans.len() == 1 && self.spans[0].first().get() == 1 {
-            self.prefix_bytes = self
-                .prefix_bytes
-                .checked_add(bytes as u64)
-                .ok_or_else(|| invalid("retained size overflow"))?;
-        }
+        self.spans
+            .push(OffsetRange::new(offset, offset).expect("record offset"));
+        self.sizes.push(bytes as u64);
         Ok(())
     }
 
