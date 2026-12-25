@@ -153,6 +153,20 @@ fn in_files(d: &Memory) -> BTreeSet<(EpochKey, u64)> {
     left
 }
 
+// The first file that a start reads at this place, and how long it is.
+fn read_first(d: &Memory, at: usize) -> Option<(String, usize)> {
+    let copy = d.after_process_loss();
+    copy.make_room();
+    let dropped = unreadable::on_record(&copy).dropped;
+    let parts = parts(d).into_iter().filter(|part| !dropped.contains(part));
+    let mut files = parts.map(|part| {
+        let path = partition::data_path(part);
+        let len = d.bytes(&path).unwrap().len();
+        (path, len)
+    });
+    files.find(|(_, len)| *len > at)
+}
+
 // Where another file has a record of one that is gone, that is the one to ask
 // for it from now on, also if it is damaged later.
 fn hand_over(d: &Memory, contents: &mut BTreeMap<u64, BTreeMap<EpochKey, u64>>) {
@@ -190,14 +204,18 @@ fn damage_any(
     true
 }
 
-// Somebody makes room if there is none.
-fn start(d: &Memory, seen: &mut BTreeMap<&'static str, u32>) -> Store {
+// Somebody makes room if there is none. The power can go before that.
+fn start(d: &Memory, dice: &mut Dice, seen: &mut BTreeMap<&'static str, u32>) -> Store {
     let error = match d.open(small()) {
         Ok(store) => return store,
         Err(error) => error,
     };
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     *seen.entry("a start had no room").or_default() += 1;
+    // It would take a failure along that is still to come.
+    if !d.is_armed() && dice.roll(2) == 0 {
+        d.crash();
+    }
     d.make_room();
     d.open(small()).unwrap()
 }
@@ -895,10 +913,17 @@ impl Rig {
                 self.d.inject(Fault::ReadError(*at as u64));
             }
         }
-        self.s = start(&self.d, &mut self.seen);
+        let unread = block.as_ref().filter(|_| !reads);
+        let unread = unread.and_then(|block| read_first(&self.d, block.at));
+        self.s = start(&self.d, &mut self.dice, &mut self.seen);
         if let Some(Written { path, at, .. }) = block {
-            if !reads && !self.d.is_armed() {
+            if let Some((path, len)) = unread
+                && !self.d.is_armed()
+            {
                 self.note("a block did not read");
+                // It can read again the next time.
+                let left = self.d.bytes(&path).map(|bytes| bytes.len());
+                assert_eq!(left, Some(len), "{path}");
             }
             self.d.disarm();
             self.run_without_it();
@@ -909,7 +934,7 @@ impl Rig {
             if reads && self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at) {
                 self.d.corrupt(&path, at, 0x40).unwrap();
             }
-            self.s = start(&self.d, &mut self.seen);
+            self.s = start(&self.d, &mut self.dice, &mut self.seen);
         }
         self.parts = parts(&self.d).into_iter().collect();
         let back = self.parts.intersection(&self.removed);
