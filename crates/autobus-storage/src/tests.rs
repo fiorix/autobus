@@ -8,6 +8,7 @@ use autobus_core::registry::{FenceReceipt, TailReport};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
+use std::collections::BTreeMap;
 
 const NOW: MonoTime = MonoTime::ZERO;
 const FILE: &str = "log/p-00000001.data";
@@ -22,6 +23,7 @@ fn config() -> Config {
         partition_bytes: 8192,
         index_bytes: 32768,
         allocation_step: 4096,
+        max_pinned_partition_bytes: Some(0),
         ..Config::default()
     }
 }
@@ -726,6 +728,32 @@ mod ext4 {
         }));
     }
 
+    // Others write to this disk while the test runs, so leave them a
+    // margin.
+    #[test]
+    fn the_headroom_ends_where_the_disk_counts_as_full() {
+        const MARGIN: u64 = 256 << 20;
+        let headroom = |reserve_pct, meta_reserve| {
+            let dir = Scratch::new();
+            let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+            let config = Config {
+                reserve_pct,
+                meta_reserve,
+                ..config()
+            };
+            let d = lock.device(config).unwrap();
+            let left = d.headroom().unwrap();
+            assert!(d.full(left.saturating_add(MARGIN), false).unwrap());
+            assert_eq!(
+                d.full(left.saturating_sub(MARGIN), false).unwrap(),
+                left == 0
+            );
+            left
+        };
+        assert!(headroom(0, 0) > 0);
+        assert_eq!(headroom(0, u64::MAX / 2), 0);
+    }
+
     #[test]
     fn drop_joins_pending_reads_and_restart_releases_unused_space() {
         use std::os::unix::fs::MetadataExt;
@@ -1267,6 +1295,181 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
     call(&mut s, StoreOp::Flush).unwrap();
     let data = image.bytes(&partition::data_path(2)).unwrap();
     assert_eq!(block::header(&data).unwrap().estimate, 16000);
+}
+
+// What every block on the disk is stamped with, in the order they were
+// written.
+fn stamps(image: &Memory) -> Vec<u64> {
+    let mut stamps = Vec::new();
+    for data in (1..).map_while(|part| image.bytes(&partition::data_path(part))) {
+        let mut at = 0;
+        while let Some(header) = data.get(at..).and_then(block::header) {
+            stamps.push(header.estimate);
+            at += header.address.len as usize;
+        }
+    }
+    stamps
+}
+
+#[test]
+fn a_tick_that_comes_late_moves_no_stamp_back() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    let store = |s: &mut Store, op, at, registry_ms| {
+        s.advance(MonoTime::from_millis(at), registry_ms);
+        call(s, op).unwrap();
+        call(s, StoreOp::Flush).unwrap();
+    };
+    store(&mut s, append(1, 1), 0, 100_000);
+    // A minute goes by without a word of the registry's time, and then
+    // comes a tick of one second.
+    store(&mut s, append(2, 2), 60_000, 100_000);
+    store(&mut s, append(3, 3), 60_000, 101_000);
+    store(&mut s, append(4, 4), 61_500, 101_000);
+    // One that is ahead of what was guessed counts.
+    store(&mut s, append(5, 5), 62_000, 170_000);
+    // The next process starts its clock anew, and may hear of an earlier
+    // time than the last one did.
+    let mut s = restart(s, &image);
+    let mut next = member();
+    next.key.epoch = Epoch::new(2).unwrap();
+    next.replica = boot(21);
+    let first = Record::new(RecordFields {
+        position: Position::new(next.key.generation, next.key.epoch, off(1)).unwrap(),
+        queue: QueueName::new("a").unwrap(),
+        timestamp_ms: 10,
+        headers: Bytes::new(),
+        payload: Bytes::new(),
+        msg_id: None,
+    });
+    let op = StoreOp::Append(Append {
+        member: next,
+        required_slot: Slot(40),
+        committed: Offset::ZERO,
+        records: vec![first],
+    });
+    store(&mut s, op, 500, 101_000);
+    assert_eq!(
+        stamps(&image),
+        [100_000, 160_000, 160_000, 161_500, 170_000, 170_500]
+    );
+}
+
+// Whoever asks goes up to the first record that is missing here, and to
+// another store for the rest.
+#[test]
+fn a_hole_is_named_before_the_damage_behind_it() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for n in 0..3 {
+        call(&mut s, append(4 * n + 1, 4 * n + 4)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    // The second block is gone when the store starts, and the third one
+    // is damaged while it runs.
+    d.corrupt(FILE, 4096, 0xff).unwrap();
+    let mut s = restart(s, &d);
+    let beyond = &s.startup().epochs[0].beyond;
+    assert_eq!(beyond, &[range(9, 12)]);
+    d.corrupt(&partition::data_path(2), 300, 0xff).unwrap();
+    call(&mut s, fence()).unwrap();
+    let verify = StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(1, 12),
+    };
+    let gap = Err(StoreError::Unavailable(range(5, 8)));
+    assert_eq!(call(&mut s, StoreOp::Read(read(12))), gap);
+    assert_eq!(call(&mut s, verify), gap);
+}
+
+#[test]
+fn a_start_takes_the_time_from_a_block_whose_journal_record_is_lost() {
+    let image = Memory::default();
+    let mut s = running(&image);
+    call(&mut s, append(1, 1)).unwrap();
+    s.advance(NOW, 100_000);
+    // The power goes after the block is on the disk and before the
+    // journal says so.
+    image.inject(Fault::MetaSync);
+    assert_eq!(call(&mut s, StoreOp::Flush), Err(StoreError::Io));
+    let mut s = restart(s, &image);
+    assert_eq!(s.startup().epochs[0].durable, off(1));
+    let first = Append {
+        member: Member {
+            key: EpochKey {
+                epoch: Epoch::new(2).unwrap(),
+                ..member().key
+            },
+            sequencer: boot(21),
+            replica: boot(21),
+        },
+        required_slot: Slot(40),
+        committed: Offset::ZERO,
+        records: vec![Record::new(RecordFields {
+            position: Position::new(member().key.generation, Epoch::new(2).unwrap(), off(1))
+                .unwrap(),
+            queue: QueueName::new("a").unwrap(),
+            timestamp_ms: 10,
+            headers: Bytes::new(),
+            payload: Bytes::new(),
+            msg_id: None,
+        })],
+    };
+    call(&mut s, StoreOp::Append(first)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    assert_eq!(stamps(&image), [100_000, 100_000]);
+}
+
+// The store alone knows of both: the check that found all intact, and the
+// read that found it damaged a moment later.
+#[test]
+fn damage_that_is_found_first_takes_a_waiting_receipt_back() {
+    // The writer is busy with something else, or at the receipt already.
+    for writer_is_busy in [true, false] {
+        let d = Memory::default();
+        let mut s = running(&d);
+        for n in [1, 5] {
+            call(&mut s, append(n, n + 3)).unwrap();
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+        call(&mut s, fence()).unwrap();
+        call(&mut s, seal()).unwrap();
+        if writer_is_busy {
+            s.advance(MonoTime::from_millis(5_000), 1);
+        }
+        let checks = [range(1, 4), range(5, 8)].map(|range| {
+            let op = StoreOp::Verify {
+                key: member().key,
+                decided_at: Slot(35),
+                range,
+            };
+            let Ok(Started::Pending(ticket)) = s.submit(op, NOW) else {
+                panic!()
+            };
+            ticket
+        });
+        while s.step(Worker::Cold(0)) || s.step(Worker::Cold(1)) {}
+        assert_eq!(s.poll(), None);
+        d.corrupt(FILE, 300, 0xff).unwrap();
+        let Ok(Started::Pending(found)) = s.submit(StoreOp::Read(read(4)), NOW) else {
+            panic!()
+        };
+        while s.step(Worker::Cold(0)) || s.step(Worker::Cold(1)) {}
+        let damaged = Err(StoreError::Corrupt(range(1, 1)));
+        let mut results: BTreeMap<_, _> = drive(&mut s)
+            .into_iter()
+            .filter_map(|event| match event {
+                StoreEvent::Complete { ticket, result } => Some((ticket, result)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.remove(&found), Some(damaged.clone()));
+        assert_eq!(results.remove(&checks[0]), Some(damaged));
+        // What the damage does not touch stands.
+        let other = results.remove(&checks[1]);
+        assert!(matches!(other, Some(Ok(StoreReply::Verified(_)))));
+    }
 }
 
 #[test]

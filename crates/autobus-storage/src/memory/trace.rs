@@ -87,6 +87,8 @@ pub enum Operation {
     SyncDir,
     /// Check the disk space reserve.
     Full,
+    /// Measure the free space above the reserve.
+    Headroom,
 }
 
 /// A request as seen before the disk acts on it.
@@ -383,5 +385,8 @@ impl Backend for Traced {
     }
     fn full(&self, growth: u64, recovering: bool) -> io::Result<bool> {
         self.run("log", Operation::Full, |d| d.full(growth, recovering))
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        self.run("log", Operation::Headroom, |d| d.headroom())
     }
 }

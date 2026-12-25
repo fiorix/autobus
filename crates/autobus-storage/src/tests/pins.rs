@@ -2,14 +2,18 @@ use super::*;
 
 const FILE_BUDGET: u64 = 8192 + 32768;
 
-fn open(d: &Memory, allowance: u64) -> Store {
+fn open(d: &Memory, allowance: impl Into<Option<u64>>) -> Store {
+    start(d, boot(1), allowance.into())
+}
+
+fn start(d: &Memory, boot: Incarnation, allowance: Option<u64>) -> Store {
     let mut s = d
         .open(Config {
             max_pinned_partition_bytes: allowance,
             ..config()
         })
         .unwrap();
-    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot)).unwrap();
     s
 }
 
@@ -101,7 +105,7 @@ fn shared_allocation_counts_once_until_the_last_shard_and_reader_leave() {
         .open(Config {
             shards: 2,
             allocation_step: 8192,
-            max_pinned_partition_bytes: FILE_BUDGET,
+            max_pinned_partition_bytes: Some(FILE_BUDGET),
             ..config()
         })
         .unwrap();
@@ -267,4 +271,77 @@ fn a_delayed_comparison_observes_the_new_budget_before_appending() {
         result: Err(StoreError::RecoveryStalled),
     }));
     assert_eq!(report(&mut s).tail, off(1));
+}
+
+#[test]
+fn without_a_budget_capped_writes_reserve_half_of_what_the_disk_has_left() {
+    let d = Memory::default();
+    let probed = |s: &mut Store, seconds: u64, headroom| {
+        d.set_headroom(headroom);
+        s.advance(MonoTime::from_millis(seconds * 1000), 0);
+        drive(s);
+    };
+    // What the disk has at the start counts at once.
+    d.set_headroom(2 * FILE_BUDGET - 1);
+    let mut s = open(&d, None);
+    s.set_pins(Slot(12), vec![], vec![member().key]).unwrap();
+    assert_eq!(call(&mut s, append(1, 1)), Err(StoreError::RecoveryStalled));
+    probed(&mut s, 1, 2 * FILE_BUDGET);
+    call(&mut s, append(1, 1)).unwrap();
+    assert!(!s.pin_usage().over_budget);
+    // Somebody else fills the disk. The file that is open can still grow
+    // by more than half of what is left.
+    probed(&mut s, 2, FILE_BUDGET);
+    assert!(s.pin_usage().over_budget);
+    assert_eq!(call(&mut s, append(2, 2)), Err(StoreError::RecoveryStalled));
+    probed(&mut s, 3, u64::MAX);
+    call(&mut s, append(2, 2)).unwrap();
+}
+
+#[test]
+fn only_a_budget_counts_the_files_that_are_held_already() {
+    // One epoch fills several partitions. Then a failover leaves it
+    // unrecovered, with a successor behind it.
+    let d = Memory::default();
+    let mut s = open(&d, None);
+    for n in 1..=7 {
+        call(&mut s, append(n, n)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    drop(s);
+    d.set_headroom(2 * FILE_BUDGET);
+    let old = member().key;
+    let stored = Ok(StoreReply::Stored { tail: off(1) });
+    for (n, allowance, reply) in [
+        (21, Some(2 * FILE_BUDGET), Err(StoreError::RecoveryStalled)),
+        (41, None, stored),
+    ] {
+        let mut s = start(&d, boot(n), allowance);
+        let key = EpochKey {
+            epoch: Epoch::new(2).unwrap(),
+            ..old
+        };
+        s.set_pins(Slot(60), vec![old], vec![key]).unwrap();
+        let usage = s.pin_usage();
+        assert!(usage.pinned_partition_bytes > FILE_BUDGET);
+        assert_eq!(usage.reserved_bytes, 0);
+        let first = StoreOp::Append(Append {
+            member: Member {
+                key,
+                sequencer: boot(n),
+                replica: boot(n),
+            },
+            required_slot: Slot(60),
+            committed: Offset::ZERO,
+            records: vec![Record::new(RecordFields {
+                position: Position::new(key.generation, key.epoch, off(1)).unwrap(),
+                queue: record(1).queue().clone(),
+                timestamp_ms: 10,
+                headers: Bytes::new(),
+                payload: Bytes::new(),
+                msg_id: None,
+            })],
+        });
+        assert_eq!(call(&mut s, first), reply, "{allowance:?}");
+    }
 }

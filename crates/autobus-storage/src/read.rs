@@ -277,8 +277,14 @@ impl Scan {
             if range.last() < self.range.first() || range.first() > self.range.last() {
                 continue;
             }
-            if copy && range.first().get() > out.next && out.used > 0 {
-                return Ok(out.page);
+            // Name the hole before a block behind it can turn out to be
+            // damaged. The caller goes up to the first offset that is
+            // missing here and asks another store for the rest.
+            if range.first().get() > out.next {
+                if copy && out.used > 0 {
+                    return Ok(out.page);
+                }
+                return Err(missing(self.range, out.next, Some(range.first())));
             }
             let addr = entry.addr;
             if let Purpose::Page(ReadOp {
@@ -314,9 +320,6 @@ impl Scan {
                     || matches!(&loaded, Some((_, Some(segment)))
                     if !segment.may_match(self.key, queue, addr, *start_ms))
                 {
-                    if out.next < range.first().get() {
-                        return Err(missing(self.range, out.next, Some(range.first())));
-                    }
                     let through = range.last().min(self.range.last());
                     out.page.as_mut().expect("page collector").scanned_through = through;
                     if through == self.range.last() {

@@ -50,6 +50,7 @@ struct Image {
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
+    headroom: Option<u64>,
     owner: Weak<()>,
 }
 
@@ -111,6 +112,10 @@ impl Memory {
     /// Simulates crossing the free space reserve.
     pub fn set_full(&self, full: bool) {
         self.image().full = full;
+    }
+    /// Sets the free space above the reserve. A new image has no end.
+    pub fn set_headroom(&self, bytes: u64) {
+        self.image().headroom = Some(bytes);
     }
     /// Discards unsynced writes and uncommitted checkpoint renames.
     pub fn crash(&self) {
@@ -325,5 +330,13 @@ impl Backend for Memory {
     }
     fn full(&self, _: u64, _: bool) -> io::Result<bool> {
         Ok(self.image().full)
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        let i = self.image();
+        Ok(if i.full {
+            0
+        } else {
+            i.headroom.unwrap_or(u64::MAX)
+        })
     }
 }

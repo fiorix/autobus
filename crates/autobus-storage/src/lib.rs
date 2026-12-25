@@ -84,7 +84,12 @@ pub struct Config {
     /// Node budget for files held by recovery, including reservations
     /// for growth. Zero disables capped writes. Recovery itself can
     /// always pin existing data and install copies.
-    pub max_pinned_partition_bytes: u64,
+    ///
+    /// Without a budget the disk sets the limit. Capped writes may
+    /// reserve half of what is free above the reserve at the time, and
+    /// files that are held already do not count, since the space they
+    /// take is not free any more.
+    pub max_pinned_partition_bytes: Option<u64>,
     /// Allocate disk space in increments of this size.
     pub allocation_step: u64,
     /// Journal size at which a checkpoint is installed.
@@ -114,7 +119,7 @@ impl Default for Config {
             segment_bytes: 64 << 20,
             partition_bytes: 8 << 30,
             index_bytes: 1 << 30,
-            max_pinned_partition_bytes: 0,
+            max_pinned_partition_bytes: None,
             allocation_step: 64 << 20,
             checkpoint_bytes: 16 << 20,
             flush_interval: Duration::from_secs(1),

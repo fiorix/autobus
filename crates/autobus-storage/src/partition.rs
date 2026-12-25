@@ -10,7 +10,7 @@ use crate::Config;
 use crate::block::{self, Address, Header, Keyed};
 use crate::io::{Device, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
-use crate::pins::{Files, Update, Window};
+use crate::pins::{self, Files, Update, Window};
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
@@ -98,12 +98,21 @@ impl Partitions {
         for (&part, file) in &mut files {
             file.measure(d, part).await;
         }
+        let headroom = if files.is_empty() {
+            None
+        } else {
+            Some(pins::headroom(d).await)
+        };
         let open = (!closing && self.offset > 0).then(|| Window {
             part: self.part,
             opened: self.opened,
             room: self.room(d.alignment()),
         });
-        Update { files, open }
+        Update {
+            files,
+            open,
+            headroom,
+        }
     }
 
     fn rotate(&mut self, now: MonoTime) -> io::Result<()> {
@@ -518,6 +527,7 @@ fn merge_copies(mut copies: Vec<CopyRange>) -> Vec<CopyRange> {
 pub(crate) struct Recovery {
     pub files: Partitions,
     pub allocations: Files,
+    pub headroom: u64,
     pub startup: Startup,
     pub blocks: Vec<Arc<Block>>,
     pub coverage: BTreeMap<EpochKey, Verified>,
@@ -742,6 +752,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     Ok(Recovery {
         files,
         allocations,
+        headroom: d.headroom()?,
         startup,
         blocks,
         coverage,
