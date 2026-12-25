@@ -11,7 +11,7 @@ use autobus_core::store::{StoreError, Ticket};
 use autobus_core::time::MonoTime;
 
 use crate::block::{self, Keyed};
-use crate::io::{Device, step};
+use crate::io::{Device, Reads, step};
 use crate::trim::Floors;
 use crate::{Config, index, partition};
 
@@ -81,8 +81,8 @@ impl File {
         self.needed.is_none()
     }
 
-    pub async fn measure(&mut self, d: &Device, part: u64) {
-        async fn bytes(d: &Device, path: String) -> u64 {
+    pub async fn measure(&mut self, d: &dyn Reads, part: u64) {
+        async fn bytes(d: &dyn Reads, path: String) -> u64 {
             step().await;
             match d.allocated(&path) {
                 Ok(bytes) => bytes,

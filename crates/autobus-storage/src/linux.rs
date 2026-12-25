@@ -20,7 +20,9 @@ use autobus_core::disk::{DiskCalls, StoreWork};
 use autobus_core::id::NodeId;
 use crc32c::crc32c;
 
-use crate::io::{AlignedBuf, Backend, Device, Directories, PAGE, Role, Transfer, context, invalid};
+use crate::io::{
+    AlignedBuf, Backend, Device, Directories, PAGE, Reads, Role, Transfer, context, invalid,
+};
 use crate::journal::Journal;
 use crate::threaded::Threaded;
 use crate::{Config, Store};
@@ -502,7 +504,7 @@ fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> 
     }
 }
 
-impl Backend for Linux {
+impl Reads for Linux {
     fn alignment(&self) -> usize {
         self.files.align
     }
@@ -549,6 +551,40 @@ impl Backend for Linux {
         let m = self.place(name).metadata()?;
         Ok(m.blocks().saturating_mul(512) > m.len())
     }
+    fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
+        let place = self.place(name);
+        // Several threads share this count. Memory answers all but the last
+        // step, which must not look like a disk that goes on.
+        let result = if matches!(self.role, Some(Role::Read)) {
+            let path = place.path.clone();
+            place.count(|| Place { path, calls: None }.read(offset, &mut buf))
+        } else {
+            place.read(offset, &mut buf)
+        };
+        (buf, result)
+    }
+    fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
+        let path = self.place(name).path;
+        fs::read(&path).at("read", &path)
+    }
+    fn capacity(&self) -> io::Result<u64> {
+        Ok(self.data(self.files.pair.data.clone()).sizes()?.0)
+    }
+    fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
+        let space = self.space()?;
+        let threshold = if recovering {
+            space.reserve.saturating_add(space.growth)
+        } else {
+            space.reserve
+        };
+        Ok(space.free.saturating_sub(extra) <= threshold || !space.metadata)
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        Ok(self.space()?.left())
+    }
+}
+
+impl Backend for Linux {
     fn truncate(&self, name: &str, len: u64) -> io::Result<()> {
         let place = self.place(name);
         let file = place.call("open", |path| {
@@ -564,18 +600,6 @@ impl Backend for Linux {
             .map_err(|_| Error::other("file table poisoned"))?
             .insert(name.into(), Arc::new(file));
         Ok(())
-    }
-    fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
-        let place = self.place(name);
-        // Several threads share this count. Memory answers all but the last
-        // step, which must not look like a disk that goes on.
-        let result = if matches!(self.role, Some(Role::Read)) {
-            let path = place.path.clone();
-            place.count(|| Place { path, calls: None }.read(offset, &mut buf))
-        } else {
-            place.read(offset, &mut buf)
-        };
-        (buf, result)
     }
     fn write_at(&self, name: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         let result = (|| {
@@ -601,10 +625,6 @@ impl Backend for Linux {
             Ok(())
         };
         retry_interrupted(|| place.count(preallocate)).at("preallocate", &place.path)
-    }
-    fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
-        let path = self.place(name).path;
-        fs::read(&path).at("read", &path)
     }
     fn write_meta(&self, name: &str, bytes: &[u8], append: bool) -> io::Result<()> {
         let place = self.place(name);
@@ -675,21 +695,6 @@ impl Backend for Linux {
         } else {
             self.meta(self.files.pair.meta.clone()).sync_dir()
         }
-    }
-    fn capacity(&self) -> io::Result<u64> {
-        Ok(self.data(self.files.pair.data.clone()).sizes()?.0)
-    }
-    fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
-        let space = self.space()?;
-        let threshold = if recovering {
-            space.reserve.saturating_add(space.growth)
-        } else {
-            space.reserve
-        };
-        Ok(space.free.saturating_sub(extra) <= threshold || !space.metadata)
-    }
-    fn headroom(&self) -> io::Result<u64> {
-        Ok(self.space()?.left())
     }
     fn disks(&self) -> StoreWork {
         StoreWork {

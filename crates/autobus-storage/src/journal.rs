@@ -11,7 +11,7 @@ use autobus_core::store::Marker;
 use autobus_core::{codec_enum, codec_struct};
 use crc32c::crc32c;
 
-use crate::io::{Device, context, finish, invalid, step};
+use crate::io::{Device, Reads, context, finish, invalid, step};
 use crate::partition;
 use crate::trim::{Floors, above};
 
@@ -371,6 +371,75 @@ pub(crate) struct Journal {
     pub poisoned: bool,
 }
 
+/// What the journal says, as a start finds it.
+pub(crate) struct Scan {
+    pub state: State,
+    seq: u64,
+    // The frames that are whole.
+    kept: Vec<u8>,
+    // What is given up for certain, also after a power cut.
+    safe: BTreeSet<u64>,
+}
+
+/// Reads the checkpoint and what was written after it.
+pub(crate) fn scan(d: &dyn Reads) -> io::Result<Scan> {
+    let (mut seq, mut state) = match d.read_meta(SNAP) {
+        Err(e) if e.kind() == ErrorKind::NotFound => (0, State::default()),
+        Err(e) => return Err(e),
+        Ok(buf) => {
+            let mut slice = buf.as_slice();
+            let (s, b) =
+                next(&mut slice, SNAP)?.ok_or_else(|| invalid("incomplete meta.checkpoint"))?;
+            if !slice.is_empty() {
+                return Err(invalid("trailing meta.checkpoint bytes"));
+            }
+            (
+                s,
+                State::from_slice(&b).map_err(|e| invalid(format!("decode {SNAP}: {e}")))?,
+            )
+        }
+    };
+    let data = d.read_meta(LOG)?;
+    let mut rest = data.as_slice();
+    let (mut last, base) =
+        next(&mut rest, LOG)?.ok_or_else(|| invalid("missing meta.journal base"))?;
+    if !base.is_empty() || last > seq {
+        return Err(invalid("meta.journal needs matching meta.checkpoint"));
+    }
+    // A frame is only written once the one before it is safe. The last
+    // one can be in the cache and nowhere else.
+    let mut safe = state.dropped.clone();
+    while let Some((s, b)) = next(&mut rest, LOG)? {
+        if Some(s) != last.checked_add(1) {
+            return Err(invalid("meta.journal sequence gap"));
+        }
+        last = s;
+        if s <= seq {
+            continue;
+        }
+        let batch =
+            Vec::<Entry>::from_slice(&b).map_err(|e| invalid(format!("decode {LOG}: {e}")))?;
+        safe.clone_from(&state.dropped);
+        for entry in batch {
+            state.apply(entry)?;
+        }
+        seq = s;
+    }
+    if last != seq {
+        return Err(invalid("meta.journal ends before checkpoint"));
+    }
+    state.mark_interrupted();
+    let bytes = data.len() - rest.len();
+    let mut kept = data;
+    kept.truncate(bytes);
+    Ok(Scan {
+        state,
+        seq,
+        kept,
+        safe,
+    })
+}
+
 impl Journal {
     // Provisioning may repeat a torn first write. Even one byte of a
     // later entry is evidence that somebody started using this store.
@@ -386,70 +455,28 @@ impl Journal {
     }
 
     pub fn recover(d: &Device, limit: usize) -> io::Result<Self> {
-        let (mut seq, mut state) = match d.read_meta(SNAP) {
-            Err(e) if e.kind() == ErrorKind::NotFound => (0, State::default()),
-            Err(e) => return Err(e),
-            Ok(buf) => {
-                let mut slice = buf.as_slice();
-                let (s, b) =
-                    next(&mut slice, SNAP)?.ok_or_else(|| invalid("incomplete meta.checkpoint"))?;
-                if !slice.is_empty() {
-                    return Err(invalid("trailing meta.checkpoint bytes"));
-                }
-                (
-                    s,
-                    State::from_slice(&b).map_err(|e| invalid(format!("decode {SNAP}: {e}")))?,
-                )
-            }
-        };
-        let data = d.read_meta(LOG)?;
-        let mut rest = data.as_slice();
-        let (mut last, base) =
-            next(&mut rest, LOG)?.ok_or_else(|| invalid("missing meta.journal base"))?;
-        if !base.is_empty() || last > seq {
-            return Err(invalid("meta.journal needs matching meta.checkpoint"));
-        }
-        // A frame is only written once the one before it is safe. The last
-        // one can be in the cache and nowhere else.
-        let mut safe = state.dropped.clone();
-        while let Some((s, b)) = next(&mut rest, LOG)? {
-            if Some(s) != last.checked_add(1) {
-                return Err(invalid("meta.journal sequence gap"));
-            }
-            last = s;
-            if s <= seq {
-                continue;
-            }
-            let batch =
-                Vec::<Entry>::from_slice(&b).map_err(|e| invalid(format!("decode {LOG}: {e}")))?;
-            safe.clone_from(&state.dropped);
-            for entry in batch {
-                state.apply(entry)?;
-            }
-            seq = s;
-        }
-        if last != seq {
-            return Err(invalid("meta.journal ends before checkpoint"));
-        }
-        let bytes = data.len() - rest.len();
+        let Scan {
+            state,
+            seq,
+            kept,
+            safe,
+        } = scan(d.reads())?;
         // Even a complete final frame could be in cache after a failed
         // sync. Persist the verified prefix on a fresh inode before use.
-        let kept = &data[..bytes];
-        if let Err(e) = finish(replace(d, LOG, kept)) {
+        if let Err(e) = finish(replace(d, LOG, &kept)) {
             if e.kind() != ErrorKind::StorageFull {
                 return Err(e);
             }
             finish(make_room(d, safe));
-            if let Err(e) = finish(replace(d, LOG, kept)) {
+            if let Err(e) = finish(replace(d, LOG, &kept)) {
                 finish(make_room(d, BTreeSet::new()));
                 return Err(e);
             }
         }
-        state.mark_interrupted();
         Ok(Self {
             state,
             seq,
-            bytes,
+            bytes: kept.len(),
             limit,
             poisoned: false,
         })

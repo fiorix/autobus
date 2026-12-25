@@ -1,6 +1,6 @@
 use super::schedules::{SHARDS, record_of, small};
 use super::*;
-use crate::io::{Backend, Device};
+use crate::io::{Device, Reads};
 use crate::journal::Journal;
 use crate::trace::{JournalKind, Operation, Trace};
 use std::collections::{BTreeMap, BTreeSet};

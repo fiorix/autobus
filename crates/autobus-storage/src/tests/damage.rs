@@ -1113,7 +1113,7 @@ fn a_read_goes_on_until_nothing_more_comes() {
     let bytes: Vec<u8> = (0..4 * 4096u32).map(|n| (n % 251) as u8).collect();
     device.write(FILE, 0, &bytes).unwrap();
     let asked = &bytes[4096..];
-    let probe = || device.probe(FILE, 4096, asked.len()).unwrap();
+    let probe = || device.reads().probe(FILE, 4096, asked.len()).unwrap();
     // One call brings a part, or each of them does.
     let once = [1, 512, 4095, 4096, 4097, 8192, asked.len() - 1].map(|most| (most, 1));
     let each = [4096, 4097, 8191, 8192].map(|most| (most, 9));

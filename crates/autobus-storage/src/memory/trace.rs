@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{Fault, Memory};
-use crate::io::{AlignedBuf, Backend, Device, Transfer};
+use crate::io::{AlignedBuf, Backend, Device, Reads, Transfer};
 use crate::journal::{self, Entry};
 use crate::{Config, Store};
 
@@ -329,7 +329,7 @@ impl Traced {
     }
 }
 
-impl Backend for Traced {
+impl Reads for Traced {
     fn alignment(&self) -> usize {
         self.disk.alignment()
     }
@@ -345,13 +345,28 @@ impl Backend for Traced {
     fn has_slack(&self, path: &str) -> io::Result<bool> {
         self.run(path, Operation::HasSlack, |d| d.has_slack(path))
     }
-    fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
-        self.run(path, Operation::Truncate(len), |d| d.truncate(path, len))
-    }
     fn read_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         self.transfer(path, Operation::Read(offset), buf, |b| {
             self.disk.read_at(path, offset, b)
         })
+    }
+    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.attempt(path, Operation::ReadMeta, |d| d.read_meta(path), Vec::len)
+    }
+    fn capacity(&self) -> io::Result<u64> {
+        self.run("log", Operation::Capacity, |d| d.capacity())
+    }
+    fn full(&self, growth: u64, recovering: bool) -> io::Result<bool> {
+        self.run("log", Operation::Full, |d| d.full(growth, recovering))
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        self.run("log", Operation::Headroom, |d| d.headroom())
+    }
+}
+
+impl Backend for Traced {
+    fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
+        self.run(path, Operation::Truncate(len), |d| d.truncate(path, len))
     }
     fn write_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         self.transfer(path, Operation::Write(offset), buf, |b| {
@@ -362,9 +377,6 @@ impl Backend for Traced {
         self.run(path, Operation::Preallocate(offset), |d| {
             d.preallocate(path, offset, len)
         })
-    }
-    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>> {
-        self.attempt(path, Operation::ReadMeta, |d| d.read_meta(path), Vec::len)
     }
     fn write_meta(&self, path: &str, bytes: &[u8], append: bool) -> io::Result<()> {
         if path == "meta.journal" && append {
@@ -395,14 +407,5 @@ impl Backend for Traced {
         self.run(if log { "log" } else { "." }, Operation::SyncDir, |d| {
             d.sync_dir(log)
         })
-    }
-    fn capacity(&self) -> io::Result<u64> {
-        self.run("log", Operation::Capacity, |d| d.capacity())
-    }
-    fn full(&self, growth: u64, recovering: bool) -> io::Result<bool> {
-        self.run("log", Operation::Full, |d| d.full(growth, recovering))
-    }
-    fn headroom(&self) -> io::Result<u64> {
-        self.run("log", Operation::Headroom, |d| d.headroom())
     }
 }
