@@ -296,13 +296,20 @@ impl Registry {
 
     /// What the only command of `proposal` would do in the next slot, with
     /// the slot that the state is of. Nothing changes.
+    ///
+    /// New voters begin there if that is their slot. Whether consensus
+    /// decides a change of the voters with it nobody can know yet, as little
+    /// as what other commands come first.
     pub(crate) fn rehearse(&self, proposal: &Proposal) -> Option<(Slot, Outcome)> {
         let [command] = proposal.commands.as_slice() else {
             return None;
         };
-        let mut state = self.state.clone();
+        let (mut state, slot) = (self.state.clone(), self.next_slot());
         let changes = &mut Changes::default();
-        let outcome = apply(&mut state, self.next_slot(), proposal, command, changes);
+        if let Some(state) = &mut state {
+            state.enter(slot, None, changes).ok()?;
+        }
+        let outcome = apply(&mut state, slot, proposal, command, changes);
         Some((self.applied?, outcome))
     }
 
