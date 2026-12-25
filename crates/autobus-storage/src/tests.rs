@@ -139,6 +139,9 @@ fn running(d: &Memory) -> Store {
 fn restart(s: Store, d: &Memory) -> Store {
     drop(s);
     d.crash();
+    if !d.is_armed() {
+        inspect::foretells(d, config());
+    }
     let mut s = d.open(config()).unwrap();
     let n = s.startup().last_boot.unwrap().boot_slot.0 + 20;
     call(&mut s, StoreOp::BeginBoot(boot(n))).unwrap();
@@ -569,6 +572,7 @@ fn capacity_and_cold_slot_pressure() {
 #[cfg(target_os = "linux")]
 mod ext4 {
     use super::*;
+    use crate::inspect::{Look, Repair, Report};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{
@@ -1223,6 +1227,148 @@ mod ext4 {
         drop(store);
         fs::write(data.join("store.id"), b"invalid").unwrap();
         assert!(StoreLock::open(&data, None, false).is_err());
+    }
+
+    // Every name below a directory, with its bytes and the time and place of
+    // its last change.
+    fn everything(dir: &std::path::Path) -> BTreeMap<PathBuf, (Vec<u8>, [i64; 4])> {
+        use std::os::unix::fs::MetadataExt;
+        let mut all = BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(path) = dirs.pop() {
+            let info = fs::symlink_metadata(&path).unwrap();
+            let bytes = if info.is_dir() {
+                let below = fs::read_dir(&path).unwrap();
+                dirs.extend(below.map(|below| below.unwrap().path()));
+                Vec::new()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            let change = [
+                info.ctime(),
+                info.ctime_nsec(),
+                info.ino() as i64,
+                info.blocks() as i64,
+            ];
+            all.insert(path, (bytes, change));
+        }
+        all
+    }
+
+    // Lets nobody write there, or lets them again.
+    fn allow_writes(dir: &std::path::Path, allow: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        for path in everything(dir).into_keys() {
+            let mode = match (path.is_dir(), allow) {
+                (true, true) => 0o700,
+                (true, false) => 0o500,
+                (false, true) => 0o600,
+                (false, false) => 0o400,
+            };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_look_into_directories_changes_nothing_and_foretells_the_start() {
+        let dir = Scratch::new();
+        let (data, meta) = (dir.0.join("data"), dir.0.join("metadata"));
+        let lock = StoreLock::create(&data, Some(&meta), NodeId(1), false).unwrap();
+        let id = lock.store_id();
+        let mut s = lock.start(NodeId(1), id, config(), waker()).unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        for n in 1..=3 {
+            wait(&mut s, append(n, n));
+            wait(&mut s, StoreOp::Flush);
+        }
+        drop((s, lock));
+        // As if the last write of each had not got to its end.
+        let journal = meta.join("meta.journal");
+        let mut bytes = fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"ABMETA01");
+        fs::write(&journal, bytes).unwrap();
+        let file = data.join("log/p-00000002.data");
+        let mut bytes = fs::read(&file).unwrap();
+        let len = bytes.len() as u64;
+        bytes.resize(bytes.len() + 4096, 0);
+        fs::write(&file, bytes).unwrap();
+
+        allow_writes(&dir.0, false);
+        let before = everything(&dir.0);
+        let look = |look| {
+            let lock = ReadLock::open(&data, None)?;
+            assert_eq!((lock.node_id(), lock.store_id()), (NodeId(1), id));
+            assert_eq!(lock.meta_dir(), meta.canonicalize()?);
+            lock.inspect(config(), look)
+        };
+        let quick = look(Look::Headers);
+        let full = look(Look::Records);
+        let after = everything(&dir.0);
+        allow_writes(&dir.0, true);
+        assert!(after == before);
+        let (quick, full) = (quick.unwrap(), full.unwrap());
+        let checked = full.checked.clone().unwrap();
+        let without = Report {
+            checked: None,
+            ..full
+        };
+        assert_eq!(quick, without);
+        assert_eq!(quick.journal_cut, 8);
+        let cut = Repair::CutFile {
+            part: 2,
+            from: len + 4096,
+            to: len,
+        };
+        assert!(checked.repairs.contains(&cut), "{:?}", checked.repairs);
+
+        let lock = StoreLock::open(&data, None, false).unwrap();
+        let s = lock.start(NodeId(1), id, config(), waker()).unwrap();
+        assert_eq!(s.startup(), &checked.startup);
+        assert_eq!(fs::metadata(&file).unwrap().len(), len);
+    }
+
+    #[test]
+    fn a_look_and_a_node_keep_out_of_the_way_of_each_other() {
+        let dir = Scratch::new();
+        let (data, meta) = (dir.0.join("data"), dir.0.join("metadata"));
+        let kind = |found: std::io::Result<ReadLock>| found.map(drop).map_err(|e| e.kind());
+        let busy = Err(std::io::ErrorKind::WouldBlock);
+        let lock = StoreLock::create(&data, Some(&meta), NodeId(1), false).unwrap();
+        assert_eq!(kind(ReadLock::open(&data, None)), busy);
+        drop(lock);
+        // Two can look, and as long as one does, no node starts.
+        let one = ReadLock::open(&data, Some(&meta)).unwrap();
+        let two = ReadLock::open(&data, None).unwrap();
+        drop(one);
+        assert!(StoreLock::open(&data, None, false).is_err());
+        two.inspect(config(), Look::Records).unwrap();
+        drop(two);
+        assert!(ReadLock::open(&data, Some(&data)).is_err());
+        // Each of the two directories is enough to keep one of them out.
+        for dir in [&data, &meta] {
+            let other = fs::File::open(dir.join("lock")).unwrap();
+            other.try_lock().unwrap();
+            assert_eq!(kind(ReadLock::open(&data, None)), busy);
+            drop(other);
+            let look = ReadLock::open(&data, None).unwrap();
+            let other = fs::File::open(dir.join("lock")).unwrap();
+            assert!(other.try_lock().is_err());
+            drop(look);
+        }
+
+        // It makes no lock file where one is missing, and then it can only
+        // say afterwards that a node has started.
+        for lock in [data.join("lock"), meta.join("lock")] {
+            fs::remove_file(&lock).unwrap();
+            let look = ReadLock::open(&data, None).unwrap();
+            look.inspect(config(), Look::Records).unwrap();
+            assert!(!lock.exists());
+            let owner = fs::File::create(&lock).unwrap();
+            owner.try_lock().unwrap();
+            let error = look.inspect(config(), Look::Records).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(error.to_string().starts_with("a node is running on "));
+        }
     }
 
     #[test]
@@ -2608,6 +2754,7 @@ mod crashes;
 mod damage;
 mod floors;
 mod generations;
+mod inspect;
 mod install;
 mod pages;
 mod pins;

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::io::{AlignedBuf, Backend, PAGE, Transfer, invalid};
+use crate::inspect::{Look, Report, inspect};
+use crate::io::{AlignedBuf, Backend, PAGE, Reads, Transfer, invalid};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod trace;
@@ -59,7 +60,8 @@ struct Image {
     allocated: BTreeMap<String, u64>,
     stable: BTreeMap<String, Vec<u8>>,
     log_names: BTreeSet<String>,
-    // Files that were removed since the last crash. Nobody may ask for one.
+    // Data files and indexes that were removed since the last crash. Nobody may
+    // ask for one: their names do not come back.
     removed: BTreeSet<String>,
     rename: Option<(String, String)>,
     fault: Option<Fault>,
@@ -134,6 +136,25 @@ impl Memory {
         let guard = Arc::new(());
         image.owner = Arc::downgrade(&guard);
         Ok(guard)
+    }
+
+    /// Looks into the store on this disk, without a change to it.
+    pub fn inspect(&self, look: Look) -> io::Result<Report> {
+        let _guard = self.lock_dir()?;
+        inspect(self, None, look)
+    }
+
+    // Every byte and every name, with what of it a crash would leave.
+    #[cfg(test)]
+    pub(crate) fn everything(&self) -> impl PartialEq + use<> {
+        let i = self.image();
+        let files = (i.current.clone(), i.stable.clone(), i.log_names.clone());
+        (
+            files,
+            i.allocated.clone(),
+            i.removed.clone(),
+            i.rename.clone(),
+        )
     }
 
     /// Replaces the pending fault. Other operations pass through normally.
@@ -211,7 +232,7 @@ impl Memory {
     }
 }
 
-impl Backend for Memory {
+impl Reads for Memory {
     fn alignment(&self) -> usize {
         PAGE
     }
@@ -244,15 +265,6 @@ impl Backend for Memory {
     }
     fn has_slack(&self, path: &str) -> io::Result<bool> {
         Ok(self.allocated(path)? > self.len(path)?)
-    }
-    fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
-        let mut i = self.image();
-        i.allocated.remove(path);
-        i.current
-            .entry(path.into())
-            .or_default()
-            .resize(len as usize, 0);
-        Ok(())
     }
     fn read_at(&self, path: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
         // Direct IO on a real disk refuses the same.
@@ -304,6 +316,36 @@ impl Backend for Memory {
         buf[..n].copy_from_slice(&slice[..n]);
         (buf, Ok(n))
     }
+    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.bytes(path).ok_or_else(|| missing(path))
+    }
+    fn capacity(&self) -> io::Result<u64> {
+        Ok(self.image().capacity.unwrap_or(u64::MAX))
+    }
+    fn full(&self, _: u64, _: bool) -> io::Result<bool> {
+        let i = self.image();
+        Ok(i.full || i.filled)
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        let i = self.image();
+        Ok(if i.full || i.filled {
+            0
+        } else {
+            i.headroom.unwrap_or(u64::MAX)
+        })
+    }
+}
+
+impl Backend for Memory {
+    fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
+        let mut i = self.image();
+        i.allocated.remove(path);
+        i.current
+            .entry(path.into())
+            .or_default()
+            .resize(len as usize, 0);
+        Ok(())
+    }
     fn write_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         let mut i = self.image();
         if path.ends_with(".data") {
@@ -349,9 +391,6 @@ impl Backend for Memory {
         let bytes = i.allocated.entry(path.into()).or_default();
         *bytes = (*bytes).max(offset + len);
         Ok(())
-    }
-    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>> {
-        self.bytes(path).ok_or_else(|| missing(path))
     }
     fn write_meta(&self, path: &str, bytes: &[u8], append: bool) -> io::Result<()> {
         let mut i = self.image();
@@ -409,7 +448,9 @@ impl Backend for Memory {
         }
         if i.current.remove(path).is_some() {
             i.allocated.remove(path);
-            i.removed.insert(path.into());
+            if path.starts_with("log/") {
+                i.removed.insert(path.into());
+            }
             i.filled &= !path.ends_with(".data");
         }
         Ok(())
@@ -432,20 +473,5 @@ impl Backend for Memory {
             i.stable.insert(to, data);
         }
         Ok(())
-    }
-    fn capacity(&self) -> io::Result<u64> {
-        Ok(self.image().capacity.unwrap_or(u64::MAX))
-    }
-    fn full(&self, _: u64, _: bool) -> io::Result<bool> {
-        let i = self.image();
-        Ok(i.full || i.filled)
-    }
-    fn headroom(&self) -> io::Result<u64> {
-        let i = self.image();
-        Ok(if i.full || i.filled {
-            0
-        } else {
-            i.headroom.unwrap_or(u64::MAX)
-        })
     }
 }

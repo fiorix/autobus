@@ -3,9 +3,9 @@
 mod provision;
 pub use provision::ProvisionLock;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
@@ -20,7 +20,10 @@ use autobus_core::disk::{DiskCalls, StoreWork};
 use autobus_core::id::NodeId;
 use crc32c::crc32c;
 
-use crate::io::{AlignedBuf, Backend, Device, Directories, PAGE, Role, Transfer, context, invalid};
+use crate::inspect::{Look, Report, inspect};
+use crate::io::{
+    AlignedBuf, Backend, Device, Directories, PAGE, Reads, Role, Transfer, context, invalid,
+};
 use crate::journal::Journal;
 use crate::threaded::Threaded;
 use crate::{Config, Store};
@@ -45,6 +48,15 @@ struct Pair {
 /// Keep the guard through shutdown. The worker threads also retain the
 /// locks until their last IO completes.
 pub struct StoreLock {
+    pair: Arc<Pair>,
+    node: NodeId,
+    id: [u8; 16],
+}
+
+/// DATA and META, held for somebody who only reads. Nothing in them changes,
+/// not even the lock files. Several can hold them at a time, but not while a
+/// node runs on them, and none can start until all are done.
+pub struct ReadLock {
     pair: Arc<Pair>,
     node: NodeId,
     id: [u8; 16],
@@ -120,6 +132,121 @@ impl Pair {
             running: AtomicBool::new(false),
         }))
     }
+
+    fn on_one_disk(&self) -> io::Result<bool> {
+        let data = self.data.metadata().at("stat", &self.data)?.dev();
+        let meta = self.meta.metadata().at("stat", &self.meta)?.dev();
+        Ok(data == meta)
+    }
+}
+
+// The metadata directory of a store that was there before.
+fn paired(data: &Path, meta: Option<&Path>) -> io::Result<PathBuf> {
+    let reference = data.join("meta.ref");
+    let paired = match fs::read(&reference) {
+        Ok(raw) => canonical(Path::new(OsStr::from_bytes(&raw)), false)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => data.to_path_buf(),
+        Err(e) => return Err(e).at("read", &reference),
+    };
+    if let Some(path) = meta
+        && canonical(path, false)? != paired
+    {
+        return Err(invalid(format!(
+            "metadata directory conflicts with {}",
+            reference.display()
+        )));
+    }
+    Ok(paired)
+}
+
+fn identity(data: &Path) -> io::Result<(NodeId, [u8; 16])> {
+    let path = data.join("store.id");
+    let bytes = fs::read(&path).at("read", &path)?;
+    if bytes.len() != 36 || !store_id_prefix(&bytes) {
+        return Err(invalid(format!("invalid {}", path.display())));
+    }
+    let node = NodeId(u64::from_le_bytes(
+        bytes[8..16].try_into().expect("checked node length"),
+    ));
+    let id = bytes[16..32].try_into().expect("checked store id length");
+    Ok((node, id))
+}
+
+// Shared, and by a file that is only read. One that is not there was never
+// locked by a node that still runs.
+fn lock_to_read(dir: &Path) -> io::Result<Option<File>> {
+    let path = dir.join("lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        file => file.at("open", &path)?,
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Err(Error::new(
+            ErrorKind::WouldBlock,
+            format!("a node is running on {}", dir.display()),
+        )),
+        Err(TryLockError::Error(e)) => Err(e).at("lock", &path),
+    }
+}
+
+impl ReadLock {
+    /// Holds the two directories of a store, without a change to them. Its
+    /// filesystems can be any.
+    ///
+    /// Fails with [`ErrorKind::WouldBlock`] while a node runs on it, or
+    /// anything else that writes there.
+    pub fn open(data: &Path, meta: Option<&Path>) -> io::Result<Self> {
+        let data = canonical(data, false)?;
+        let mut locks = Vec::from_iter(lock_to_read(&data)?);
+        let meta = paired(&data, meta)?;
+        if data != meta {
+            locks.extend(lock_to_read(&meta)?);
+        }
+        let (node, id) = identity(&data)?;
+        let running = AtomicBool::new(false);
+        let pair = Arc::new(Pair {
+            data,
+            meta,
+            locks,
+            running,
+        });
+        Ok(Self { pair, node, id })
+    }
+
+    /// Locally generated identity of this data directory.
+    pub fn store_id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    /// Node ID paired with this store.
+    pub fn node_id(&self) -> NodeId {
+        self.node
+    }
+
+    /// Canonical directory containing node.json and the registry.
+    pub fn meta_dir(&self) -> &Path {
+        &self.pair.meta
+    }
+
+    /// Looks into the store. It takes `config` for nothing but the limits
+    /// that say when the disk is full.
+    pub fn inspect(&self, config: Config, look: Look) -> io::Result<Report> {
+        let path = self.pair.data.join("store.id");
+        let align = alignment(&File::open(&path).at("open", &path)?)?;
+        let shared = self.pair.on_one_disk()?;
+        let files = Arc::new(Files::new(self.pair.clone(), align, shared, config));
+        let report = inspect(&Linux { files, role: None }, Some(self.node), look)?;
+        // Without a lock file nothing kept a node from starting meanwhile.
+        for dir in BTreeSet::from([&self.pair.data, &self.pair.meta]) {
+            lock_to_read(dir)?;
+        }
+        Ok(report)
+    }
 }
 
 impl StoreLock {
@@ -180,32 +307,8 @@ impl StoreLock {
     /// Locks a previously initialized store. An omitted metadata path is
     /// resolved from DATA/meta.ref. Check identity before registry use.
     pub fn open(data: &Path, meta: Option<&Path>, allow_unsafe_fs: bool) -> io::Result<Self> {
-        let pair = Pair::acquire(data, false, allow_unsafe_fs, |data| {
-            let reference = data.join("meta.ref");
-            let paired = match fs::read(&reference) {
-                Ok(raw) => canonical(Path::new(OsStr::from_bytes(&raw)), false)?,
-                Err(e) if e.kind() == ErrorKind::NotFound => data.to_path_buf(),
-                Err(e) => return Err(e).at("read", &reference),
-            };
-            if let Some(path) = meta
-                && canonical(path, false)? != paired
-            {
-                return Err(invalid(format!(
-                    "metadata directory conflicts with {}",
-                    reference.display()
-                )));
-            }
-            Ok(paired)
-        })?;
-        let path = pair.data.join("store.id");
-        let bytes = fs::read(&path).at("read", &path)?;
-        if bytes.len() != 36 || !store_id_prefix(&bytes) {
-            return Err(invalid(format!("invalid {}", path.display())));
-        }
-        let node = NodeId(u64::from_le_bytes(
-            bytes[8..16].try_into().expect("checked node length"),
-        ));
-        let id = bytes[16..32].try_into().expect("checked store id length");
+        let pair = Pair::acquire(data, false, allow_unsafe_fs, |data| paired(data, meta))?;
+        let (node, id) = identity(&pair.data)?;
         Ok(Self { pair, node, id })
     }
     /// Locally generated identity of this data directory.
@@ -223,25 +326,12 @@ impl StoreLock {
 
     pub(crate) fn device(&self, config: Config) -> io::Result<Device> {
         let align = alignment(&self.pair.locks[0])?;
-        let shared = self.pair.data.metadata().at("stat", &self.pair.data)?.dev()
-            == self.pair.meta.metadata().at("stat", &self.pair.meta)?.dev();
+        let shared = self.pair.on_one_disk()?;
         if self.pair.running.swap(true, Ordering::AcqRel) {
             return Err(Error::other("store already running"));
         }
-        Ok(Device(Arc::new(Linux {
-            files: Arc::new(Files {
-                pair: self.pair.clone(),
-                align,
-                config,
-                shared,
-                writing: Mutex::default(),
-                writes: DiskCalls::default(),
-                reads: DiskCalls::default(),
-                removals: DiskCalls::default(),
-                journal: DiskCalls::default(),
-            }),
-            role: None,
-        })))
+        let files = Arc::new(Files::new(self.pair.clone(), align, shared, config));
+        Ok(Device(Arc::new(Linux { files, role: None })))
     }
     /// Checks node.json identity, verifies history, then starts the
     /// flusher and readers. A wake means the host should drain poll().
@@ -281,6 +371,21 @@ struct Files {
     reads: DiskCalls,
     removals: DiskCalls,
     journal: DiskCalls,
+}
+impl Files {
+    fn new(pair: Arc<Pair>, align: usize, shared: bool, config: Config) -> Self {
+        Self {
+            pair,
+            align,
+            config,
+            shared,
+            writing: Mutex::default(),
+            writes: DiskCalls::default(),
+            reads: DiskCalls::default(),
+            removals: DiskCalls::default(),
+            journal: DiskCalls::default(),
+        }
+    }
 }
 impl Drop for Files {
     fn drop(&mut self) {
@@ -502,7 +607,7 @@ fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> 
     }
 }
 
-impl Backend for Linux {
+impl Reads for Linux {
     fn alignment(&self) -> usize {
         self.files.align
     }
@@ -549,6 +654,40 @@ impl Backend for Linux {
         let m = self.place(name).metadata()?;
         Ok(m.blocks().saturating_mul(512) > m.len())
     }
+    fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
+        let place = self.place(name);
+        // Several threads share this count. Memory answers all but the last
+        // step, which must not look like a disk that goes on.
+        let result = if matches!(self.role, Some(Role::Read)) {
+            let path = place.path.clone();
+            place.count(|| Place { path, calls: None }.read(offset, &mut buf))
+        } else {
+            place.read(offset, &mut buf)
+        };
+        (buf, result)
+    }
+    fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
+        let path = self.place(name).path;
+        fs::read(&path).at("read", &path)
+    }
+    fn capacity(&self) -> io::Result<u64> {
+        Ok(self.data(self.files.pair.data.clone()).sizes()?.0)
+    }
+    fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
+        let space = self.space()?;
+        let threshold = if recovering {
+            space.reserve.saturating_add(space.growth)
+        } else {
+            space.reserve
+        };
+        Ok(space.free.saturating_sub(extra) <= threshold || !space.metadata)
+    }
+    fn headroom(&self) -> io::Result<u64> {
+        Ok(self.space()?.left())
+    }
+}
+
+impl Backend for Linux {
     fn truncate(&self, name: &str, len: u64) -> io::Result<()> {
         let place = self.place(name);
         let file = place.call("open", |path| {
@@ -564,18 +703,6 @@ impl Backend for Linux {
             .map_err(|_| Error::other("file table poisoned"))?
             .insert(name.into(), Arc::new(file));
         Ok(())
-    }
-    fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
-        let place = self.place(name);
-        // Several threads share this count. Memory answers all but the last
-        // step, which must not look like a disk that goes on.
-        let result = if matches!(self.role, Some(Role::Read)) {
-            let path = place.path.clone();
-            place.count(|| Place { path, calls: None }.read(offset, &mut buf))
-        } else {
-            place.read(offset, &mut buf)
-        };
-        (buf, result)
     }
     fn write_at(&self, name: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         let result = (|| {
@@ -601,10 +728,6 @@ impl Backend for Linux {
             Ok(())
         };
         retry_interrupted(|| place.count(preallocate)).at("preallocate", &place.path)
-    }
-    fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
-        let path = self.place(name).path;
-        fs::read(&path).at("read", &path)
     }
     fn write_meta(&self, name: &str, bytes: &[u8], append: bool) -> io::Result<()> {
         let place = self.place(name);
@@ -675,21 +798,6 @@ impl Backend for Linux {
         } else {
             self.meta(self.files.pair.meta.clone()).sync_dir()
         }
-    }
-    fn capacity(&self) -> io::Result<u64> {
-        Ok(self.data(self.files.pair.data.clone()).sizes()?.0)
-    }
-    fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
-        let space = self.space()?;
-        let threshold = if recovering {
-            space.reserve.saturating_add(space.growth)
-        } else {
-            space.reserve
-        };
-        Ok(space.free.saturating_sub(extra) <= threshold || !space.metadata)
-    }
-    fn headroom(&self) -> io::Result<u64> {
-        Ok(self.space()?.left())
     }
     fn disks(&self) -> StoreWork {
         StoreWork {
@@ -780,18 +888,14 @@ mod tests {
             .join(format!("autobus-calls-{}", std::process::id()));
         let (data, meta) = (root.join("data"), root.join("meta"));
         let lock = StoreLock::create(&data, Some(&meta), NodeId(1), false).unwrap();
-        let files = Arc::new(Files {
-            pair: lock.pair.clone(),
-            align: PAGE,
-            config: Config::default(),
-            // As if the metadata had a disk of its own.
-            shared: false,
-            writing: Mutex::default(),
-            writes: DiskCalls::default(),
-            reads: DiskCalls::default(),
-            removals: DiskCalls::default(),
-            journal: DiskCalls::default(),
-        });
+        // As if the metadata had a disk of its own.
+        let shared = false;
+        let files = Arc::new(Files::new(
+            lock.pair.clone(),
+            PAGE,
+            shared,
+            Config::default(),
+        ));
         let d = Linux { files, role: None };
         let reader = d.only(Role::Read).unwrap();
         let remover = d.only(Role::Remove).unwrap();

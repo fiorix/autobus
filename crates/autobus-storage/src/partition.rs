@@ -1,19 +1,19 @@
 //! Payload allocation, sequential writes and restart verification.
 
 use crate::index::{self, Index, Pointer};
-use crate::io::finish;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
 use crate::Config;
-use crate::block::{self, Address, Header, Keyed};
+use crate::block::{self, Address, Decoded, Header, Keyed};
 use crate::blocks::{Blocks, Placed};
-use crate::io::{Device, invalid, step};
+use crate::inspect::Trouble;
+use crate::io::{Device, Reads, finish, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
 use crate::pins::{self, File, Files, Update, Window};
 use crate::trim::{Held, above};
-use autobus_core::id::{EpochKey, Offset, Slot};
+use autobus_core::id::{EpochKey, Member, Offset, Slot};
 use autobus_core::range::{OffsetRange, union, without};
 use autobus_core::record::Record;
 use autobus_core::registry::RepairReceipt;
@@ -167,7 +167,7 @@ impl Partitions {
     pub async fn changes(&mut self, d: &Device, closing: bool) -> Update {
         let mut files = std::mem::take(&mut self.changed);
         for (&part, file) in &mut files {
-            file.measure(d, part).await;
+            file.measure(d.reads(), part).await;
         }
         let headroom = if files.is_empty() {
             None
@@ -614,23 +614,178 @@ pub(crate) struct Recovery {
     pub left: Vec<u64>,
 }
 
-pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
-    let state = &journal.state;
-    // One of these can still be there, or be back after a crash.
-    let mut removed = Vec::new();
-    let mut left = Vec::new();
-    for &part in &state.dropped {
-        match finish(unlink(d, part)) {
-            Ok(()) => removed.push(part),
-            Err(e) => {
-                eprintln!("remove {}: {e}", data_path(part));
-                left.push(part);
-            }
+/// What the data files have, as a start finds it, and what is not on record.
+pub(crate) struct Scan {
+    pub startup: Startup,
+    pub files: Vec<Found>,
+    pub allocations: Files,
+    pub blocks: Blocks,
+    pub coverage: BTreeMap<EpochKey, Verified>,
+    /// The copies on record that are not there, or are broken.
+    pub lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    /// Those that are there and not on record.
+    pub news: BTreeMap<EpochKey, Vec<OffsetRange>>,
+    /// Epochs of which the journal has it differently.
+    pub tails: Vec<(Member, Offset, Offset)>,
+    /// Those that are trimmed whole.
+    pub retired: Vec<EpochKey>,
+    // Through where files are in use that the journal does not know of.
+    ends: Vec<(u64, u64)>,
+    estimate: u64,
+    // The highest number of a file that there ever was.
+    last: u64,
+}
+
+/// A data file, as far as it can be made out.
+pub(crate) struct Found {
+    pub part: u64,
+    pub len: u64,
+    /// Nothing behind this is a block.
+    pub end: u64,
+    pub cut: bool,
+    confirmed: u64,
+}
+
+/// What a start does while it has a block in memory anyway.
+pub(crate) trait OnTheWay {
+    fn block(&mut self, path: &str, block: &Arc<Block>, decoded: &Decoded);
+    fn end(&mut self, path: &str, file: &Found) -> io::Result<()>;
+}
+
+/// Somebody who only looks.
+impl OnTheWay for () {
+    fn block(&mut self, _: &str, _: &Arc<Block>, _: &Decoded) {}
+    fn end(&mut self, _: &str, _: &Found) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Every index is made again, and what is not in use of a file is cut off.
+struct Repair<'a> {
+    d: &'a Device,
+    config: &'a Config,
+    index: Option<Index>,
+}
+
+impl Repair<'_> {
+    fn give_up(&mut self, what: &str, path: &str, e: io::Error) {
+        eprintln!("{what} index for {path}: {e}");
+        self.d.discard_handles();
+        self.index = None;
+    }
+}
+
+impl OnTheWay for Repair<'_> {
+    fn block(&mut self, path: &str, block: &Arc<Block>, decoded: &Decoded) {
+        if let Some(index) = &mut self.index
+            && let Err(e) = finish(index.add(
+                self.d,
+                self.config,
+                MonoTime::ZERO,
+                block.clone(),
+                &decoded.header,
+                &decoded.records,
+            ))
+        {
+            self.give_up("rebuild", path, e);
         }
     }
-    if !removed.is_empty() {
-        d.sync_dir(true)?;
+
+    fn end(&mut self, path: &str, file: &Found) -> io::Result<()> {
+        // The limit is for files that still grow. This one may date from a
+        // time when it was higher.
+        if let Some(index) = &mut self.index
+            && let Err(e) = finish(index.close(self.d, u64::MAX))
+        {
+            self.give_up("close", path, e);
+        }
+        self.index = Some(Index::default());
+        if file.cut {
+            self.d.truncate(path, file.end)?;
+        }
+        if file.cut || file.len > file.confirmed {
+            self.d.sync_data(path)?;
+        }
+        Ok(())
     }
+}
+
+// Whether a header is that of a block which can be at this place.
+fn placed(a: &Address, part: u64, offset: u64, alignment: usize) -> bool {
+    a.part == part
+        && a.offset == offset
+        && a.len > 0
+        && (a.len as usize).is_multiple_of(alignment)
+        && a.len as usize <= crate::MAX_BLOCK
+}
+
+/// Goes from header to header, without a look at the records, as far as the
+/// file is confirmed. Returns through where they are whole, and what is there
+/// if that is not all. It does not look for blocks behind that: without the
+/// records nobody can tell whether one of them is what it says.
+pub(crate) fn walk(
+    d: &dyn Reads,
+    part: u64,
+    len: u64,
+    confirmed: u64,
+) -> io::Result<(u64, Option<Trouble>)> {
+    let path = data_path(part);
+    let alignment = d.alignment();
+    let mut offset = 0;
+    let mut seq = 0;
+    while offset < confirmed {
+        let left = len.saturating_sub(offset);
+        let ends = |trouble| Ok((offset, Some(trouble)));
+        if left < alignment as u64 {
+            return ends(Trouble::CutShort);
+        }
+        let Some(mut page) = d.probe(&path, offset, alignment)? else {
+            return ends(Trouble::Unreadable);
+        };
+        let Some(hlen) = block::header_len(&page) else {
+            return ends(Trouble::NoHeader);
+        };
+        if hlen > crate::MAX_BLOCK {
+            return ends(Trouble::BrokenHeader);
+        }
+        if hlen > alignment {
+            let n = hlen.next_multiple_of(alignment);
+            if n as u64 > left {
+                return ends(Trouble::CutShort);
+            }
+            page = match d.probe(&path, offset, n)? {
+                Some(page) => page,
+                None => return ends(Trouble::Unreadable),
+            };
+        }
+        let head = block::header(&page).map(|head| head.address);
+        let Some(a) = head.filter(|a| placed(a, part, offset, alignment)) else {
+            return ends(Trouble::BrokenHeader);
+        };
+        if a.seq != seq {
+            return ends(Trouble::Gap {
+                expected: seq,
+                found: a.seq,
+            });
+        }
+        if u64::from(a.len) > left {
+            return ends(Trouble::CutShort);
+        }
+        offset += u64::from(a.len);
+        seq += 1;
+    }
+    Ok((offset, None))
+}
+
+/// What a file and its index take, unless the disk does not tell.
+pub(crate) fn allocated(d: &dyn Reads, part: u64) -> Option<u64> {
+    let mut file = File::default();
+    finish(file.measure(d, part));
+    file.allocated()
+}
+
+/// Reads all blocks of all files but those that are given up.
+pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::Result<Scan> {
     let whole = |key: &EpochKey| state.floors.whole(*key);
     let mut ends = Vec::new();
     let mut estimate = state.estimate;
@@ -648,9 +803,10 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     last = last.max(state.last);
     let alignment = d.alignment();
     let mut allocations = Files::new();
+    let mut files = Vec::new();
     for part in d.partitions()? {
         last = last.max(part);
-        if left.contains(&part) {
+        if state.dropped.contains(&part) {
             let mut file = File::given_up();
             finish(file.measure(d, part));
             allocations.insert(part, file);
@@ -663,14 +819,15 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         let mut offset = 0;
         let mut seq = 0;
         let mut resync = false;
+        // Where the first block is that nobody can make out.
+        let mut unknown = None;
         let mut valid_end = 0;
         let mut unreadable = false;
-        let mut index = Index::default();
-        let mut indexed = true;
         while len - offset >= alignment as u64 {
             let Some(first) = d.probe(&path, offset, alignment)? else {
                 unreadable = true;
                 resync = true;
+                unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
@@ -678,6 +835,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                 .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
             else {
                 resync = true;
+                unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
@@ -689,6 +847,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                 let Some(page) = d.probe(&path, offset, n)? else {
                     unreadable = true;
                     resync = true;
+                    unknown.get_or_insert(offset);
                     offset += alignment as u64;
                     continue;
                 };
@@ -698,20 +857,16 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             };
             let head = block::header(&page).filter(|h| {
                 let a = h.address;
-                a.part == part
-                    && a.offset == offset
+                placed(&a, part, offset, alignment)
                     && (a.seq == seq || (resync && a.seq >= seq))
-                    && a.len > 0
-                    && (a.len as usize).is_multiple_of(alignment)
-                    && a.len as usize <= crate::MAX_BLOCK
                     && a.len as u64 <= len - offset
             });
             let Some(head) = head else {
                 resync = true;
+                unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
-            file.unknown |= resync;
             file.holds(
                 head.ranges
                     .iter()
@@ -779,20 +934,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             estimate = estimate.max(head.estimate);
             entry.intact = decoded.bad.is_empty();
             let entry = Arc::new(entry);
-            if indexed
-                && let Err(e) = finish(index.add(
-                    d,
-                    &config,
-                    MonoTime::ZERO,
-                    entry.clone(),
-                    &decoded.header,
-                    &decoded.records,
-                ))
-            {
-                eprintln!("rebuild index for {path}: {e}");
-                d.discard_handles();
-                indexed = false;
-            }
+            way.block(&path, &entry, &decoded);
             for (key, range) in held {
                 if state.floors.of(key) < range.last() {
                     blocks.add(key, range, &entry);
@@ -800,32 +942,28 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             }
             valid_end = offset;
         }
-        // The limit is for files that still grow. This one may date from a
-        // time when it was higher.
-        if indexed && let Err(e) = finish(index.close(d, u64::MAX)) {
-            eprintln!("close index for {path}: {e}");
-            d.discard_handles();
-        }
         // A read failure is not proof of a torn last write.
         let end = if unreadable {
             len
         } else {
             len.min(valid_end.max(confirmed))
         };
-        let trim = len > end || d.has_slack(&path)?;
-        if trim {
-            d.truncate(&path, end)?;
-        }
-        if trim || len > confirmed {
-            d.sync_data(&path)?;
-        }
+        let found = Found {
+            part,
+            len,
+            end,
+            // Bytes past the end are not cut off without what is allocated
+            // for them.
+            cut: len > end || d.has_slack(&path)?,
+            confirmed,
+        };
+        way.end(&path, &found)?;
+        files.push(found);
         if valid_end > confirmed {
             ends.push((part, valid_end));
         }
-        file.unknown |= resync && end > valid_end;
-        if file.unknown {
-            eprintln!("{path} has a block that nobody can make out");
-        }
+        // What is cut off was nothing that anybody was told of.
+        file.unknown = unknown.is_some_and(|at| at < end);
         finish(file.measure(d, part));
     }
     let copies = merge_copies(copies);
@@ -865,33 +1003,88 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             news.then_some((saved.member, epoch.durable, epoch.saved_commit))
         })
         .collect();
-    let mut changes = Vec::new();
-    if !removed.is_empty() {
-        changes.push(Entry::Removed(removed));
-    }
     let retired: Vec<_> = state
         .epochs
         .keys()
         .filter(|key| whole(key))
         .copied()
         .collect();
-    if !retired.is_empty() {
+    // By now a start has cut off what it can.
+    let startup = Startup {
+        last_boot: state.boot,
+        clean_shutdown: state.clean,
+        highest_slot: high,
+        full: d.full(0, false)?,
+        epochs,
+        copies,
+    };
+    Ok(Scan {
+        startup,
+        files,
+        allocations,
+        blocks,
+        coverage,
+        lost,
+        news,
+        tails,
+        retired,
+        ends,
+        estimate,
+        last,
+    })
+}
+
+pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
+    let state = &journal.state;
+    // One of these can still be there, or be back after a crash.
+    let mut removed = Vec::new();
+    let mut left = Vec::new();
+    for &part in &state.dropped {
+        match finish(unlink(d, part)) {
+            Ok(()) => removed.push(part),
+            Err(e) => {
+                eprintln!("remove {}: {e}", data_path(part));
+                left.push(part);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        d.sync_dir(true)?;
+    }
+    let mut repair = Repair {
+        d,
+        config: &config,
+        index: Some(Index::default()),
+    };
+    let found = scan(d.reads(), state, &mut repair)?;
+    for (part, file) in &found.allocations {
+        if file.unknown {
+            let path = data_path(*part);
+            eprintln!("{path} has a block that nobody can make out");
+        }
+    }
+    let mut changes = Vec::new();
+    if !removed.is_empty() {
+        changes.push(Entry::Removed(removed));
+    }
+    if !found.retired.is_empty() {
         changes.push(Entry::Dropped {
             applied: state.high,
             floors: Vec::new(),
             parts: Vec::new(),
-            retired,
+            retired: found.retired,
         });
     }
-    if !(ends.is_empty() && tails.is_empty() && news.is_empty()) || high > state.high {
+    let high = found.startup.highest_slot;
+    let nothing = found.ends.is_empty() && found.tails.is_empty() && found.news.is_empty();
+    if !nothing || high > state.high {
         // Do not let the next crash turn a prefix we advertised into
         // an unconfirmed write, or lose a copy that nobody misses. Every
         // contributing file was synced above.
-        let copies = news.into_iter().collect();
         changes.push(Entry::Rescanned {
-            tails,
-            copies,
-            ends,
+            tails: found.tails,
+            copies: found.news.into_iter().collect(),
+            ends: found.ends,
         });
         if high > state.high {
             changes.push(Entry::CopyScan(high));
@@ -900,17 +1093,10 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     if !changes.is_empty() {
         finish(journal.append(d, changes))?;
     }
-    let startup = Startup {
-        last_boot: journal.state.boot,
-        clean_shutdown: journal.state.clean,
-        highest_slot: journal.state.high,
-        full: d.full(0, false)?,
-        epochs,
-        copies,
-    };
     let files = Partitions {
         config,
-        part: last
+        part: found
+            .last
             .checked_add(1)
             .ok_or_else(|| invalid("partition ids exhausted"))?,
         seq: 0,
@@ -922,13 +1108,13 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     };
     Ok(Recovery {
         files,
-        allocations,
+        allocations: found.allocations,
         headroom: d.headroom()?,
-        startup,
-        blocks,
-        coverage,
-        lost,
-        estimate,
+        startup: found.startup,
+        blocks: found.blocks,
+        coverage: found.coverage,
+        lost: found.lost,
+        estimate: found.estimate,
         left,
     })
 }

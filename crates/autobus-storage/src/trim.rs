@@ -40,6 +40,20 @@ impl Floors {
         news
     }
 
+    /// The floor of each shard and generation that has one.
+    pub fn all(&self) -> impl Iterator<Item = (EpochKey, Offset)> {
+        self.shards
+            .iter()
+            .map(|(&(generation, shard), &(epoch, floor))| {
+                let key = EpochKey {
+                    generation,
+                    shard,
+                    epoch,
+                };
+                (key, floor)
+            })
+    }
+
     /// The floor of the shard that `key` is an epoch of.
     pub fn beside(&self, key: EpochKey) -> Option<(EpochKey, Offset)> {
         let (epoch, floor) = *self.shards.get(&(key.generation, key.shard))?;

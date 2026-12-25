@@ -57,7 +57,8 @@ impl DerefMut for AlignedBuf {
 
 pub(crate) type Transfer = (AlignedBuf, io::Result<usize>);
 
-pub(crate) trait Backend: Send + Sync {
+/// What changes nothing on the disks. Whoever has only this cannot write.
+pub(crate) trait Reads: Send + Sync {
     fn alignment(&self) -> usize;
     fn partitions(&self) -> io::Result<Vec<u64>>;
     fn len(&self, path: &str) -> io::Result<u64>;
@@ -66,11 +67,20 @@ pub(crate) trait Backend: Send + Sync {
     fn has_slack(&self, _path: &str) -> io::Result<bool> {
         Ok(false)
     }
-    fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
     fn read_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer;
+    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>>;
+    /// Size of the disk that holds the data.
+    fn capacity(&self) -> io::Result<u64>;
+    fn full(&self, growth: u64, recovering: bool) -> io::Result<bool>;
+    /// Bytes that can still be allocated before the disk counts as full,
+    /// with all accepted writes on it.
+    fn headroom(&self) -> io::Result<u64>;
+}
+
+pub(crate) trait Backend: Reads {
+    fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
     fn write_at(&self, path: &str, offset: u64, buf: AlignedBuf) -> Transfer;
     fn preallocate(&self, path: &str, offset: u64, len: u64) -> io::Result<()>;
-    fn read_meta(&self, path: &str) -> io::Result<Vec<u8>>;
     fn write_meta(&self, path: &str, bytes: &[u8], append: bool) -> io::Result<()>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     fn sync_data(&self, path: &str) -> io::Result<()>;
@@ -80,12 +90,6 @@ pub(crate) trait Backend: Send + Sync {
     fn discard_handles(&self) {}
     fn discard_index(&self, _path: &str) {}
     fn sync_dir(&self, log: bool) -> io::Result<()>;
-    /// Size of the disk that holds the data.
-    fn capacity(&self) -> io::Result<u64>;
-    fn full(&self, growth: u64, recovering: bool) -> io::Result<bool>;
-    /// Bytes that can still be allocated before the disk counts as full,
-    /// with all accepted writes on it.
-    fn headroom(&self) -> io::Result<u64>;
     /// What was asked of the disks. A device that cannot hang owes nothing.
     fn disks(&self) -> StoreWork {
         StoreWork::default()
@@ -121,10 +125,10 @@ pub(crate) struct ReadSlot(Option<AlignedBuf>);
 impl ReadSlot {
     pub fn read(&mut self, d: &Device, path: &str, offset: u64, len: usize) -> io::Result<&[u8]> {
         let buf = self.room(d, len)?;
-        Ok(self.0.insert(d.read_into(path, offset, buf)?))
+        Ok(self.0.insert(d.reads().read_into(path, offset, buf)?))
     }
 
-    /// Like [`Device::probe`]: `None` is a span the disk does not give back.
+    /// `None` is a span the disk does not give back.
     pub fn probe(
         &mut self,
         d: &Device,
@@ -133,7 +137,7 @@ impl ReadSlot {
         len: usize,
     ) -> io::Result<Option<&[u8]>> {
         let buf = self.room(d, len)?;
-        let bytes = d.probe_into(path, offset, buf)?;
+        let bytes = d.reads().probe_into(path, offset, buf)?;
         Ok(bytes.map(|buf| &**self.0.insert(buf)))
     }
 
@@ -153,6 +157,29 @@ impl Device {
         self.0.only(role).unwrap_or_else(|| self.clone())
     }
 
+    pub fn reads(&self) -> &dyn Reads {
+        self.0.as_ref()
+    }
+
+    pub fn read(&self, path: &str, offset: u64, len: usize) -> io::Result<AlignedBuf> {
+        self.reads().read(path, offset, len)
+    }
+
+    pub fn write(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut buf = AlignedBuf::new(bytes.len(), self.alignment())?;
+        buf.copy_from_slice(bytes);
+        let (_, n) = self.write_at(path, offset, buf);
+        if n.map_err(|e| context("write", path, e))? != bytes.len() {
+            return Err(Error::new(
+                ErrorKind::WriteZero,
+                format!("short write {path} at {offset}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl dyn Reads + '_ {
     pub fn read(&self, path: &str, offset: u64, len: usize) -> io::Result<AlignedBuf> {
         self.read_into(path, offset, AlignedBuf::new(len, self.alignment())?)
     }
@@ -229,19 +256,6 @@ impl Device {
             ));
         }
         Ok(buf)
-    }
-
-    pub fn write(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let mut buf = AlignedBuf::new(bytes.len(), self.alignment())?;
-        buf.copy_from_slice(bytes);
-        let (_, n) = self.write_at(path, offset, buf);
-        if n.map_err(|e| context("write", path, e))? != bytes.len() {
-            return Err(Error::new(
-                ErrorKind::WriteZero,
-                format!("short write {path} at {offset}"),
-            ));
-        }
-        Ok(())
     }
 }
 

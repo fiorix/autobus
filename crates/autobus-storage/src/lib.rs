@@ -15,6 +15,10 @@
 //! capped writes and update it even when no appends arrive.
 //! [`Store::pin_usage`] reports disk allocation and pending growth.
 //!
+//! To see what is in a store that is not running, and what a start would do
+//! to it, take a `ReadLock` instead. It writes nothing, and [`inspect`]
+//! describes what it reports.
+//!
 //! Poll until empty after submissions and on wakeup. Call advance even
 //! when idle. Drain closes admission. Shutdown needs outstanding reads
 //! to finish, then flushes and records the clean marker. Drop the store
@@ -46,6 +50,7 @@ mod block;
 mod blocks;
 mod engine;
 mod index;
+pub mod inspect;
 mod io;
 mod journal;
 mod memory;
@@ -211,4 +216,4 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod threaded;
 #[cfg(target_os = "linux")]
-pub use linux::{ProvisionLock, StoreLock};
+pub use linux::{ProvisionLock, ReadLock, StoreLock};

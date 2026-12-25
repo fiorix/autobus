@@ -11,7 +11,7 @@ use autobus_core::store::{StoreError, Ticket};
 use autobus_core::time::MonoTime;
 
 use crate::block::{self, Keyed};
-use crate::io::{Device, step};
+use crate::io::{Device, Reads, step};
 use crate::trim::Floors;
 use crate::{Config, index, partition};
 
@@ -69,6 +69,16 @@ impl File {
         }
     }
 
+    pub fn dropped(&self) -> bool {
+        self.dropped
+    }
+
+    /// What it and its index take, unless the disk did not tell.
+    pub fn allocated(&self) -> Option<u64> {
+        let known = self.data != u64::MAX && self.index != u64::MAX;
+        known.then(|| self.data.saturating_add(self.index))
+    }
+
     // Whether all of it is trimmed, as far as one can tell what it holds.
     fn trimmed(&mut self, floors: &Floors) -> bool {
         let mut rest = match self.needed {
@@ -81,8 +91,8 @@ impl File {
         self.needed.is_none()
     }
 
-    pub async fn measure(&mut self, d: &Device, part: u64) {
-        async fn bytes(d: &Device, path: String) -> u64 {
+    pub async fn measure(&mut self, d: &dyn Reads, part: u64) {
+        async fn bytes(d: &dyn Reads, path: String) -> u64 {
             step().await;
             match d.allocated(&path) {
                 Ok(bytes) => bytes,

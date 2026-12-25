@@ -206,6 +206,13 @@ fn damage_any(
 
 // Somebody makes room if there is none. The power can go before that.
 fn start(d: &Memory, dice: &mut Dice, seen: &mut BTreeMap<&'static str, u32>) -> Store {
+    // A read that fails once would fail for the look and not for the start.
+    if !d.is_armed() {
+        let report = inspect::foretells(d, small()).unwrap();
+        for repair in &report.checked.unwrap().repairs {
+            *seen.entry(inspect::kind(repair)).or_default() += 1;
+        }
+    }
     let error = match d.open(small()) {
         Ok(store) => return store,
         Err(error) => error,
@@ -1197,6 +1204,10 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 25, "{seen:?}");
-    assert!(seen.values().all(|times| *times > 50), "{seen:?}");
+    assert_eq!(seen.len(), 31, "{seen:?}");
+    let least = |what: &str| if what.starts_with("a start ") { 10 } else { 50 };
+    assert!(
+        seen.iter().all(|(what, times)| *times > least(what)),
+        "{seen:?}"
+    );
 }
