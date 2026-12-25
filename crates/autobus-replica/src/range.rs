@@ -78,13 +78,9 @@ impl Work {
     // A ban can come from another epoch while all three boots still
     // match this call. A later boot can serve the remaining history.
     fn banned(&self, view: &RegistryView) -> bool {
-        let banned = |boot: Incarnation| {
-            view.nodes
-                .get(&boot.node)
-                .is_some_and(|node| node.banned.contains(&boot))
-        };
         let requester = self.origin.peer.incarnation(self.call.to.generation);
-        banned(self.call.to) || requester.is_some_and(banned) || self.source.is_some_and(banned)
+        let boots = [Some(self.call.to), requester, self.source];
+        boots.into_iter().flatten().any(|boot| view.is_banned(boot))
     }
 
     fn verify(&mut self) -> StoreOp {
