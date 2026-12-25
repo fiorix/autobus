@@ -155,7 +155,7 @@ impl Memory {
 
     pub(crate) fn open_on(&self, config: Config, d: Device) -> io::Result<Store> {
         let guard = self.lock_dir()?;
-        config.validate(d.alignment())?;
+        let config = config.fit(&d)?;
         if self.bytes("meta.journal").is_none() {
             if !d.partitions()?.is_empty()
                 || self.bytes("meta.checkpoint").is_some()
@@ -178,7 +178,7 @@ impl Store {
         expected_node: Option<NodeId>,
         start: impl FnOnce(Writer) -> io::Result<Box<dyn Driver>>,
     ) -> io::Result<Self> {
-        cfg.validate(d.alignment())?;
+        let cfg = cfg.fit(&d)?;
         let mut journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
         if let (Some(node), Some(boot)) = (expected_node, journal.state.boot)
             && node != boot.node

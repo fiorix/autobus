@@ -682,7 +682,9 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             blocks.push(entry);
             valid_end = offset;
         }
-        if indexed && let Err(e) = finish(index.close(d, config.index_bytes)) {
+        // The limit is for files that still grow. This one may date from a
+        // time when it was higher.
+        if indexed && let Err(e) = finish(index.close(d, u64::MAX)) {
             eprintln!("close index for {path}: {e}");
             d.discard_handles();
         }

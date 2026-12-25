@@ -759,6 +759,62 @@ mod ext4 {
     }
 
     #[test]
+    fn a_partition_follows_the_real_disk_when_no_size_is_given() {
+        let dir = Scratch::new();
+        let out = std::process::Command::new("stat")
+            .args(["-f", "-c", "%b %S"])
+            .arg(&dir.0)
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let (blocks, size) = out.trim().split_once(' ').unwrap();
+        let disk = blocks.parse::<u64>().unwrap() * size.parse::<u64>().unwrap();
+        let partition = (disk / 64).clamp(4096, 8 << 30);
+        let index = (partition / 8).clamp(256 << 20, 1 << 30);
+
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let cfg = Config {
+            partition_bytes: 0,
+            index_bytes: 0,
+            ..config()
+        };
+        let mut s = lock
+            .start(NodeId(1), lock.store_id(), cfg, waker())
+            .unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        s.set_pins(Slot(12), vec![member().key], vec![]).unwrap();
+        wait(&mut s, append(1, 1));
+        assert_eq!(s.pin_usage().reserved_bytes, partition + index);
+    }
+
+    #[test]
+    fn a_partition_can_have_a_size_that_is_no_multiple_of_a_block() {
+        let dir = Scratch::new();
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let cfg = Config {
+            partition_bytes: 8192 + 100,
+            allocation_step: 16384,
+            ..config()
+        };
+        let mut s = lock
+            .start(NodeId(1), lock.store_id(), cfg, waker())
+            .unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        for n in 1..=3 {
+            wait(&mut s, append(n, n));
+            wait(&mut s, StoreOp::Flush);
+        }
+        let len = |part| {
+            dir.0
+                .join(partition::data_path(part))
+                .metadata()
+                .unwrap()
+                .len()
+        };
+        assert_eq!((len(1), len(2)), (8192, 4096));
+    }
+
+    #[test]
     fn drop_joins_pending_reads_and_restart_releases_unused_space() {
         use std::os::unix::fs::MetadataExt;
         let dir = Scratch::new();
@@ -2370,6 +2426,7 @@ mod crashes;
 mod damage;
 mod install;
 mod pins;
+mod sizes;
 
 // Five boots of one store under random operations, faults and damage.
 // Returns how many reports they gave, and how many boots reported other

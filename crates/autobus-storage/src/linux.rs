@@ -582,6 +582,9 @@ impl Backend for Linux {
             sync_dir(&self.pair.meta)
         }
     }
+    fn capacity(&self) -> io::Result<u64> {
+        Ok(sizes(&self.pair.data)?.0)
+    }
     fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
         let space = self.space()?;
         let threshold = if recovering {
@@ -592,16 +595,11 @@ impl Backend for Linux {
         Ok(space.free.saturating_sub(extra) <= threshold || !space.metadata)
     }
     fn headroom(&self) -> io::Result<u64> {
-        let space = self.space()?;
-        Ok(if space.metadata {
-            space.free.saturating_sub(space.reserve)
-        } else {
-            0
-        })
+        Ok(self.space()?.left())
     }
 }
 
-struct Space {
+pub(crate) struct Space {
     // Free once both buffers are on disk.
     free: u64,
     reserve: u64,
@@ -610,22 +608,22 @@ struct Space {
     metadata: bool,
 }
 
-impl Linux {
-    fn space(&self) -> io::Result<Space> {
-        let space = |path: &Path| -> io::Result<(u64, u64)> {
-            let (_, s) = statfs(path)?;
-            Ok((
-                s.f_blocks.saturating_mul(s.f_bsize as u64),
-                s.f_bavail.saturating_mul(s.f_bsize as u64),
-            ))
-        };
-        let cfg = &self.config;
-        let (capacity, free) = space(&self.pair.data)?;
+// Bytes in all, and those that are free.
+fn sizes(path: &Path) -> io::Result<(u64, u64)> {
+    let (_, s) = statfs(path)?;
+    Ok((
+        s.f_blocks.saturating_mul(s.f_bsize as u64),
+        s.f_bavail.saturating_mul(s.f_bsize as u64),
+    ))
+}
+
+impl Space {
+    pub fn new(cfg: &Config, shared: bool, (capacity, free): (u64, u64), metadata: bool) -> Self {
         let growth = cfg
             .allocation_step
             .saturating_mul(2)
             .saturating_add(cfg.segment_bytes as u64);
-        let meta = if self.shared { cfg.meta_reserve } else { 0 };
+        let meta = if shared { cfg.meta_reserve } else { 0 };
         let reserve =
             (capacity / 100 * u64::from(cfg.reserve_pct)).max(growth.saturating_add(meta));
         // A probe may finish after a whole swap, with the other buffer
@@ -633,12 +631,29 @@ impl Linux {
         let pending = (cfg.buffer_bytes as u64)
             .saturating_mul(2)
             .saturating_add(cfg.allocation_step);
-        Ok(Space {
+        Self {
             free: free.saturating_sub(pending),
             reserve,
             growth,
-            metadata: self.shared || space(&self.pair.meta)?.1 > cfg.meta_reserve,
-        })
+            metadata,
+        }
+    }
+
+    pub fn left(&self) -> u64 {
+        if self.metadata {
+            self.free.saturating_sub(self.reserve)
+        } else {
+            0
+        }
+    }
+}
+
+impl Linux {
+    fn space(&self) -> io::Result<Space> {
+        let (cfg, pair) = (&self.config, &self.pair);
+        let data = sizes(&pair.data)?;
+        let metadata = self.shared || sizes(&pair.meta)?.1 > cfg.meta_reserve;
+        Ok(Space::new(cfg, self.shared, data, metadata))
     }
 }
 

@@ -85,6 +85,8 @@ pub enum Operation {
     Sync,
     /// Sync a directory.
     SyncDir,
+    /// Measure the size of the disk.
+    Capacity,
     /// Check the disk space reserve.
     Full,
     /// Measure the free space above the reserve.
@@ -382,6 +384,9 @@ impl Backend for Traced {
         self.run(if log { "log" } else { "." }, Operation::SyncDir, |d| {
             d.sync_dir(log)
         })
+    }
+    fn capacity(&self) -> io::Result<u64> {
+        self.run("log", Operation::Capacity, |d| d.capacity())
     }
     fn full(&self, growth: u64, recovering: bool) -> io::Result<bool> {
         self.run("log", Operation::Full, |d| d.full(growth, recovering))

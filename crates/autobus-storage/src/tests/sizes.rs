@@ -1,0 +1,224 @@
+//! How large files get when no size is given.
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+// Everything else as a node has it.
+fn node(partition_bytes: u64, index_bytes: u64) -> Config {
+    Config {
+        shards: 1,
+        partition_bytes,
+        index_bytes,
+        ..Config::default()
+    }
+}
+
+fn small(partition_bytes: u64, index_bytes: u64) -> Config {
+    Config {
+        partition_bytes,
+        index_bytes,
+        ..config()
+    }
+}
+
+fn capped(d: &Memory, cfg: Config) -> Store {
+    let mut s = d.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    s.set_pins(Slot(12), vec![], vec![member().key]).unwrap();
+    s
+}
+
+// What a store on such a disk reserves for its first file.
+fn reserved(disk: u64, cfg: Config) -> u64 {
+    let d = Memory::default();
+    d.set_capacity(disk);
+    let mut s = capped(&d, cfg);
+    call(&mut s, append(1, 1)).unwrap();
+    s.pin_usage().reserved_bytes
+}
+
+#[test]
+fn a_size_that_is_not_given_follows_the_disk() {
+    for (disk, partition, index) in [
+        // The largest block has to fit, whatever the disk.
+        (0, 64 * MIB, 256 * MIB),
+        (4 * GIB - 64, 64 * MIB, 256 * MIB),
+        (8 * GIB, 128 * MIB, 256 * MIB),
+        (100 * GIB, 1600 * MIB, 256 * MIB),
+        (128 * GIB, 2 * GIB, 256 * MIB),
+        (200 * GIB, 3200 * MIB, 400 * MIB),
+        (511 * GIB, 8176 * MIB, 1022 * MIB),
+        (512 * GIB, 8 * GIB, GIB),
+        (513 * GIB, 8 * GIB, GIB),
+        (64 << 40, 8 * GIB, GIB),
+        (u64::MAX, 8 * GIB, GIB),
+    ] {
+        let d = Memory::default();
+        d.set_capacity(disk);
+        let cfg = node(0, 0).fit(&io::Device(std::sync::Arc::new(d))).unwrap();
+        assert_eq!(
+            (cfg.partition_bytes, cfg.index_bytes),
+            (partition, index),
+            "{disk}"
+        );
+        assert_eq!(reserved(disk, node(0, 0)), partition + index, "{disk}");
+    }
+}
+
+#[test]
+fn a_size_that_is_given_stands() {
+    let disk = 100 * GIB;
+    for (partition, index, both) in [
+        (8 * GIB, GIB, 9 * GIB),
+        (64 * MIB, 512 * MIB, 576 * MIB),
+        (0, 512 * MIB, 2112 * MIB),
+        // The index follows the partition that is used, up to what it has
+        // on a large disk.
+        (4 * GIB, 0, 4608 * MIB),
+        (64 * GIB, 0, 65 * GIB),
+        (64 * MIB, 0, 320 * MIB),
+    ] {
+        assert_eq!(reserved(disk, node(partition, index)), both);
+    }
+    for (partition, index, name) in [
+        (64 * MIB - 1, 0, "partition_bytes"),
+        (0, 256 * MIB - 1, "index_bytes"),
+    ] {
+        let e = Memory::default().open(node(partition, index)).err();
+        assert!(e.unwrap().to_string().contains(name));
+    }
+}
+
+#[test]
+fn a_disk_of_another_size_changes_only_the_files_to_come() {
+    let d = Memory::default();
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    let mut epochs = Vec::new();
+    // Each record takes a block of 4096 bytes. The odd size leaves a rest
+    // that no block fits.
+    for (start, partition, lens) in [
+        (1, 8192, vec![8192, 8192]),
+        (21, 16384 + 100, vec![16384]),
+        (41, 4096, vec![4096, 4096, 4096]),
+        (61, 8192, vec![8192]),
+    ] {
+        d.set_capacity(64 * partition);
+        let mut s = d.open(small(0, 0)).unwrap();
+        call(&mut s, StoreOp::BeginBoot(boot(start))).unwrap();
+        let member = Member {
+            key: EpochKey {
+                epoch: Epoch::new(epochs.len() as u32 + 1).unwrap(),
+                ..member().key
+            },
+            sequencer: boot(start),
+            replica: boot(start),
+        };
+        let records: Vec<_> = (1..=lens.iter().sum::<usize>() as u64 / 4096)
+            .map(|n| {
+                Record::new(RecordFields {
+                    position: Position::new(member.key.generation, member.key.epoch, off(n))
+                        .unwrap(),
+                    queue: record(1).queue().clone(),
+                    timestamp_ms: 10,
+                    headers: Bytes::new(),
+                    payload: Bytes::new(),
+                    msg_id: None,
+                })
+            })
+            .collect();
+        for record in &records {
+            let op = StoreOp::Append(Append {
+                member,
+                required_slot: Slot(start + 11),
+                committed: Offset::ZERO,
+                records: vec![record.clone()],
+            });
+            call(&mut s, op).unwrap();
+            call(&mut s, StoreOp::Flush).unwrap();
+        }
+        epochs.push((member.key, records));
+        let old = files.len();
+        files.extend((old as u64 + 1..).map_while(|part| d.bytes(&partition::data_path(part))));
+        assert_eq!(files[old..].iter().map(Vec::len).collect::<Vec<_>>(), lens);
+        for (part, bytes) in (1..).zip(&files) {
+            assert_eq!(&d.bytes(&partition::data_path(part)).unwrap(), bytes);
+        }
+        for (key, records) in &epochs {
+            let last = records.len() as u64;
+            let all = ReadOp {
+                key: *key,
+                select: Select::Copy,
+                ..read(last)
+            };
+            assert_eq!(
+                call(&mut s, StoreOp::Read(all)),
+                Ok(StoreReply::Page(ReadPage {
+                    items: ReadItems::Records(records.clone()),
+                    scanned_through: off(last),
+                }))
+            );
+        }
+        drop(s);
+        d.crash();
+    }
+}
+
+#[test]
+fn a_lower_limit_leaves_the_index_of_a_file_whole() {
+    let d = Memory::default();
+    let mut s = d.open(small(32768, 65536)).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for n in 1..=8 {
+        call(&mut s, append(n, n)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    drop(s);
+    let whole = d.bytes(&index::path(1)).unwrap();
+    assert!(whole.len() > 16384);
+    d.crash();
+    drop(d.open(small(8192, 16384)).unwrap());
+    assert!(d.bytes(&index::path(1)).unwrap() == whole);
+    // Nor does it take the end from one that has to be built again.
+    d.corrupt(&index::path(1), whole.len() - 4096, 0xff)
+        .unwrap();
+    drop(d.open(small(8192, 16384)).unwrap());
+    assert!(d.bytes(&index::path(1)).unwrap() == whole);
+}
+
+// `was` and `now` are the free space in MiB from which a node takes a write
+// behind an epoch that is not recovered, with files of full size and with
+// files that fit the disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_disk_takes_a_capped_write_with_less_free_space() {
+    let taken = |disk: u64, free: u64, cfg: Config| {
+        let d = Memory::default();
+        d.set_capacity(disk);
+        d.set_headroom(linux::Space::new(&cfg, true, (disk, free), true).left());
+        let mut s = capped(&d, cfg);
+        match call(&mut s, append(1, 1)) {
+            Ok(_) => true,
+            Err(e) => {
+                assert_eq!(e, StoreError::RecoveryStalled);
+                false
+            }
+        }
+    };
+    for (disk, was, now) in [
+        (8, 20224, 2560),
+        (40, 21056, 4416),
+        (100, 24128, 9408),
+        (200, 29248, 18016),
+        (500, 44608, 44176),
+        (512, 45223, 45223),
+    ] {
+        for (need, cfg) in [(was, node(8 * GIB, GIB)), (now, node(0, 0))] {
+            let disk = disk * GIB;
+            assert!(taken(disk, need * MIB, cfg.clone()), "{disk} {need}");
+            assert!(!taken(disk, (need - 1) * MIB, cfg), "{disk} {need}");
+        }
+    }
+}

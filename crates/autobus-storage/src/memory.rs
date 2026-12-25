@@ -58,6 +58,7 @@ struct Image {
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
+    capacity: Option<u64>,
     headroom: Option<u64>,
     owner: Weak<()>,
 }
@@ -120,6 +121,10 @@ impl Memory {
     /// Simulates crossing the free space reserve.
     pub fn set_full(&self, full: bool) {
         self.image().full = full;
+    }
+    /// Sets the size of the disk. A new image has no end.
+    pub fn set_capacity(&self, bytes: u64) {
+        self.image().capacity = Some(bytes);
     }
     /// Sets the free space above the reserve. A new image has no end.
     pub fn set_headroom(&self, bytes: u64) {
@@ -351,6 +356,9 @@ impl Backend for Memory {
             i.stable.insert(to, data);
         }
         Ok(())
+    }
+    fn capacity(&self) -> io::Result<u64> {
+        Ok(self.image().capacity.unwrap_or(u64::MAX))
     }
     fn full(&self, _: u64, _: bool) -> io::Result<bool> {
         Ok(self.image().full)
