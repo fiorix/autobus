@@ -2653,3 +2653,26 @@ fn two_clean_reports_that_differ_are_refused_in_either_order() {
         }
     }
 }
+
+#[test]
+fn an_answer_that_is_on_record_changes_nothing() {
+    let mut rig = Rig::new(3, 1, 3);
+    let key = rig.current();
+    rig.reseat(&[], 4).expect("reseat");
+    let tails = [(1, tail(false, 6, 4)), (2, tail(false, 5, 4))];
+    let from = Some(rig.incarnation(1));
+    let command = Command::Fenced {
+        key,
+        answers: rig.answers(key, &tails),
+    };
+    // Its time passes, but it is not told anew.
+    let told = rig.entry(from, vec![command.clone()]);
+    assert_eq!(told.changed.shards, [ShardId(0)]);
+    rig.tick(500).expect("ticks");
+    let (bytes, before) = (rig.state_bytes(), rig.view());
+    let again = rig.entry(from, vec![command]);
+    assert_eq!(again.outcomes, told.outcomes);
+    assert_eq!(again.changed, Default::default());
+    assert_eq!(rig.state_bytes(), bytes);
+    assert!(Arc::ptr_eq(&before.shards[0], &rig.view().shards[0]));
+}

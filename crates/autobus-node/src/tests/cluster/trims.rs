@@ -146,10 +146,12 @@ fn a_clock_that_is_set_back_hides_nothing_that_is_trimmed() {
     let members = cluster.oldest_epoch("orders").replicas;
     let mut others = members.iter().map(|member| member.node.0);
     let other = others.find(|node| *node != sequencer);
-    cluster.crash(other.expect("another member"));
+    cluster.leave(other.expect("another member"), &mut BTreeMap::new());
     while cluster.current("orders").is_none_or(|epoch| epoch == 1) {
         cluster.pass(500);
     }
+    // The first mark of that epoch is for what was before it.
+    cluster.pass(3_000);
     let later = cluster.publish(sequencer, "orders", None);
     assert_eq!(cluster.sequencer("orders"), Some(sequencer));
     cluster.trimmed_at("orders", cursor(1, 2));

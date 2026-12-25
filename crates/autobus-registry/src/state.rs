@@ -596,6 +596,16 @@ pub(crate) struct Copies {
 
 codec_struct!(Copies { node, range });
 
+impl Cluster {
+    /// The place of `generation` in the history of the cluster, which is the
+    /// only order that generations have.
+    pub fn place(&self, generation: GenerationId) -> Option<usize> {
+        self.generations
+            .iter()
+            .position(|known| *known == generation)
+    }
+}
+
 impl State {
     pub fn generation(&self) -> GenerationId {
         *self
@@ -865,7 +875,7 @@ impl State {
                 unresolved || shard.pending_loss_window_ms.is_none(),
                 "loss waits for nothing",
             )?;
-            shard.check_retention(self.clock.time_ms)?;
+            shard.check_retention(&self.cluster, self.clock.time_ms)?;
         }
         Ok(())
     }
