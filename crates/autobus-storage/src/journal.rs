@@ -12,6 +12,7 @@ use autobus_core::{codec_enum, codec_struct};
 use crc32c::crc32c;
 
 use crate::io::{Device, context, finish, invalid, step};
+use crate::partition;
 use crate::trim::{Floors, above};
 
 const LOG: &str = "meta.journal";
@@ -391,6 +392,9 @@ impl Journal {
         if !base.is_empty() || last > seq {
             return Err(invalid("meta.journal needs matching meta.checkpoint"));
         }
+        // A frame is only written once the one before it is safe. The last
+        // one can be in the cache and nowhere else.
+        let mut safe = state.dropped.clone();
         while let Some((s, b)) = next(&mut rest, LOG)? {
             if Some(s) != last.checked_add(1) {
                 return Err(invalid("meta.journal sequence gap"));
@@ -401,6 +405,7 @@ impl Journal {
             }
             let batch =
                 Vec::<Entry>::from_slice(&b).map_err(|e| invalid(format!("decode {LOG}: {e}")))?;
+            safe.clone_from(&state.dropped);
             for entry in batch {
                 state.apply(entry)?;
             }
@@ -412,7 +417,17 @@ impl Journal {
         let bytes = data.len() - rest.len();
         // Even a complete final frame could be in cache after a failed
         // sync. Persist the verified prefix on a fresh inode before use.
-        finish(replace(d, LOG, &data[..bytes]))?;
+        let kept = &data[..bytes];
+        if let Err(e) = finish(replace(d, LOG, kept)) {
+            if e.kind() != ErrorKind::StorageFull || safe.is_empty() {
+                return Err(e);
+            }
+            // What is on its way out can make the room that this takes.
+            for part in safe {
+                finish(partition::remove(d, part))?;
+            }
+            finish(replace(d, LOG, kept))?;
+        }
         state.mark_interrupted();
         Ok(Self {
             state,

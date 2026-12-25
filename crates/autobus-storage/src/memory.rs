@@ -39,8 +39,10 @@ pub enum Fault {
     ReadPanic,
     /// Panic in the next payload writer.
     WritePanic,
-    /// Fail to remove the next file, which stays.
-    Remove,
+    /// Fail to remove a file, which stays, after so many that go.
+    Remove(u32),
+    /// Panic in the next removal.
+    RemovePanic,
     /// Positional reads bring less than they were asked for.
     ShortReads {
         /// The most bytes that one of them brings.
@@ -62,6 +64,8 @@ struct Image {
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
+    // Not a byte is left, until a data file goes.
+    filled: bool,
     capacity: Option<u64>,
     headroom: Option<u64>,
     owner: Weak<()>,
@@ -78,6 +82,15 @@ impl Image {
 
     fn touch(&self, name: &str) {
         assert!(!self.removed.contains(name), "{name} was removed");
+    }
+
+    // Whether there is room for more in the file.
+    fn grow(&self, name: &str, end: usize) -> io::Result<()> {
+        let len = self.current.get(name).map_or(0, Vec::len);
+        if self.filled && end > len {
+            return Err(Error::new(ErrorKind::StorageFull, name.to_owned()));
+        }
+        Ok(())
     }
 
     fn write(&mut self, name: &str, at: usize, data: &[u8]) {
@@ -130,6 +143,11 @@ impl Memory {
     /// Simulates crossing the free space reserve.
     pub fn set_full(&self, full: bool) {
         self.image().full = full;
+    }
+    /// Leaves not a byte on the disk. The next data file that is removed
+    /// makes room again.
+    pub fn fill(&self) {
+        self.image().filled = true;
     }
     /// Sets the size of the disk. A new image has no end.
     pub fn set_capacity(&self, bytes: u64) {
@@ -302,6 +320,9 @@ impl Backend for Memory {
             return (buf, i.sync(path).map(|_| n));
         }
         let n = buf.len();
+        if let Err(e) = i.grow(path, offset as usize + n) {
+            return (buf, Err(e));
+        }
         i.write(path, offset as usize, &buf);
         (buf, Ok(n))
     }
@@ -311,6 +332,7 @@ impl Backend for Memory {
             return Err(Error::new(ErrorKind::StorageFull, path.to_string()));
         }
         i.touch(path);
+        i.grow(path, (offset + len) as usize)?;
         i.current.entry(path.into()).or_default();
         let bytes = i.allocated.entry(path.into()).or_default();
         *bytes = (*bytes).max(offset + len);
@@ -325,6 +347,7 @@ impl Backend for Memory {
             i.current.remove(path);
         }
         let at = i.current.get(path).map_or(0, Vec::len);
+        i.grow(path, at + bytes.len())?;
         if path == "meta.journal"
             && append
             && let Some(Fault::MetaZeros(n)) = i.fault
@@ -362,12 +385,20 @@ impl Backend for Memory {
     }
     fn remove(&self, path: &str) -> io::Result<()> {
         let mut i = self.image();
-        if i.take(Fault::Remove) {
+        if i.take(Fault::RemovePanic) {
+            drop(i);
+            panic!("injected removal panic");
+        }
+        if i.take(Fault::Remove(0)) {
             return Err(Error::other(format!("remove {path}")));
+        }
+        if let Some(Fault::Remove(left)) = &mut i.fault {
+            *left -= 1;
         }
         if i.current.remove(path).is_some() {
             i.allocated.remove(path);
             i.removed.insert(path.into());
+            i.filled &= !path.ends_with(".data");
         }
         Ok(())
     }
@@ -394,11 +425,12 @@ impl Backend for Memory {
         Ok(self.image().capacity.unwrap_or(u64::MAX))
     }
     fn full(&self, _: u64, _: bool) -> io::Result<bool> {
-        Ok(self.image().full)
+        let i = self.image();
+        Ok(i.full || i.filled)
     }
     fn headroom(&self) -> io::Result<u64> {
         let i = self.image();
-        Ok(if i.full {
+        Ok(if i.full || i.filled {
             0
         } else {
             i.headroom.unwrap_or(u64::MAX)

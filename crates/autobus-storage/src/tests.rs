@@ -2610,6 +2610,7 @@ mod install;
 mod pins;
 mod removal;
 mod sizes;
+mod unreadable;
 
 // Five boots of one store under random operations, faults, damage and
 // floors. Returns how many reports they gave, how many boots reported other

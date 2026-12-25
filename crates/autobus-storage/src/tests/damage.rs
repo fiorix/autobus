@@ -254,7 +254,7 @@ impl Rig {
     fn remove(&mut self) {
         let fails = self.dice.roll(6) == 0;
         if fails {
-            self.d.inject(Fault::Remove);
+            self.d.inject(Fault::Remove(0));
         }
         for _ in 0..self.dice.roll(8) {
             self.s.step(Worker::Remover);

@@ -35,7 +35,12 @@ pub(crate) enum Job {
     Journal(Vec<Entry>),
     Flush(Flush),
     Install(Box<Installation>),
-    Capacity(MonoTime),
+    Capacity {
+        now: MonoTime,
+        // Whether anything is left to keep in the file that is written to,
+        // or no reason to close it early.
+        needed: bool,
+    },
 }
 
 pub(crate) enum Output {
@@ -166,8 +171,8 @@ impl Writer {
                 }
                 Ok(blocks) => Ok(blocks),
             },
-            Job::Capacity(now) => {
-                if let Err(e) = self.files.tick(d, now).await {
+            Job::Capacity { now, needed } => {
+                if let Err(e) = self.files.tick(d, now, needed).await {
                     if let Err(error) = self.files.abandon(d, now).await {
                         return Output::Fatal(error);
                     }

@@ -10,7 +10,7 @@ use crate::Config;
 use crate::block::{self, Address, Header, Keyed};
 use crate::io::{Device, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
-use crate::pins::{self, Files, Update, Window};
+use crate::pins::{self, File, Files, Update, Window};
 use crate::trim::{Held, above};
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::{OffsetRange, union, without};
@@ -198,8 +198,10 @@ impl Partitions {
         Ok(())
     }
 
-    pub async fn tick(&mut self, d: &Device, now: MonoTime) -> io::Result<()> {
-        if self.offset > 0 && now.saturating_since(self.opened) >= self.config.partition_age {
+    /// Closes the file that is written to if it is old, or needed no more.
+    pub async fn tick(&mut self, d: &Device, now: MonoTime, needed: bool) -> io::Result<()> {
+        let is_old = now.saturating_since(self.opened) >= self.config.partition_age;
+        if self.offset > 0 && (is_old || !needed) {
             self.close(d).await?;
             self.rotate(now)?;
         } else if let Some(index) = &mut self.index
@@ -551,17 +553,22 @@ pub(crate) struct Recovery {
     /// The copies on record that are not there, or are broken.
     pub lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
     pub estimate: u64,
+    /// Files that are given up and could not be removed.
+    pub left: Vec<u64>,
 }
 
 pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::Result<Recovery> {
     let state = &journal.state;
-    // One of these can still be there, or be back after a crash. If it cannot
-    // be removed, it is one more file with nothing in it that is needed.
+    // One of these can still be there, or be back after a crash.
     let mut removed = Vec::new();
+    let mut left = Vec::new();
     for &part in &state.dropped {
         match finish(unlink(d, part)) {
             Ok(()) => removed.push(part),
-            Err(e) => eprintln!("remove {}: {e}", data_path(part)),
+            Err(e) => {
+                eprintln!("remove {}: {e}", data_path(part));
+                left.push(part);
+            }
         }
     }
     if !removed.is_empty() {
@@ -585,8 +592,14 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     let alignment = d.alignment();
     let mut allocations = Files::new();
     for part in d.partitions()? {
-        let file = allocations.entry(part).or_default();
         last = last.max(part);
+        if left.contains(&part) {
+            let mut file = File::given_up();
+            finish(file.measure(d, part));
+            allocations.insert(part, file);
+            continue;
+        }
+        let file = allocations.entry(part).or_default();
         let path = data_path(part);
         let len = d.len(&path)?;
         let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
@@ -672,6 +685,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             if let Some(stamp) = decoded.stamp {
                 let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
                 if whole(&key) {
+                    valid_end = offset;
                     continue;
                 }
                 if decisions
@@ -746,8 +760,6 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
             ends.push((part, valid_end));
         }
         file.unknown |= unreadable || (resync && end > valid_end);
-        // Nothing was needed any more of one that is given up.
-        file.unknown &= !state.dropped.contains(&part);
         if file.unknown {
             eprintln!("{path} has a block that nobody can make out");
         }
@@ -836,5 +848,6 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         coverage,
         lost,
         estimate,
+        left,
     })
 }

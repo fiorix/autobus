@@ -57,7 +57,9 @@ impl Threaded {
             .name("autobus-remove".into())
             .spawn(move || {
                 for part in parts {
-                    let result = finish(partition::remove(&files, part));
+                    let removal = || finish(partition::remove(&files, part));
+                    let result = catch_unwind(AssertUnwindSafe(removal))
+                        .unwrap_or_else(|_| Err(io::Error::other("remover panicked")));
                     if send.send((None, Output::Removed(part, result))).is_err() {
                         break;
                     }

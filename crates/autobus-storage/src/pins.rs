@@ -57,6 +57,16 @@ impl File {
             let known = self.keys.entry(key).or_insert(last);
             *known = last.max(*known);
         }
+        // The new ones can come before it.
+        self.needed = None;
+    }
+
+    /// One that a start could not remove. Nobody looks into it.
+    pub fn given_up() -> Self {
+        Self {
+            dropped: true,
+            ..Self::default()
+        }
     }
 
     // Whether all of it is trimmed, as far as one can tell what it holds.
@@ -260,6 +270,13 @@ impl Pins {
 
     pub fn is_due(&self) -> bool {
         self.due
+    }
+
+    /// Whether all is trimmed in the file that is written to.
+    pub fn is_open_trimmed(&mut self) -> bool {
+        let open = self.open.as_ref();
+        open.and_then(|window| self.files.get_mut(&window.part))
+            .is_some_and(|file| file.trimmed(&self.floors))
     }
 
     /// The closed files of which all is trimmed and that nobody reads. What
