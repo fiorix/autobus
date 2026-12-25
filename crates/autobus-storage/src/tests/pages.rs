@@ -407,3 +407,23 @@ fn a_store_knows_of_no_block_that_is_trimmed() {
     };
     assert_eq!(d.open(cfg).unwrap().listed(), (1, 3));
 }
+
+#[test]
+fn what_stays_of_a_batch_keeps_its_places_and_its_room() {
+    let mut batch = partition::Batch::new(1 << 20).unwrap();
+    let room = batch.records.capacity();
+    for n in 1..=6 {
+        for shard in 0..2 {
+            batch.extend(member_of(shard).key, [record_of(shard, n, 4)]);
+        }
+    }
+    let bytes = batch.bytes;
+    let (gone, kept) = (member_of(0).key, member_of(1).key);
+    batch.retain(|key| key == kept);
+    assert_eq!(batch.records.capacity(), room);
+    assert_eq!(batch.bytes, bytes / 2);
+    assert!(!batch.has(gone));
+    let of = batch.of(kept, off(3)).cloned();
+    let wanted: Vec<_> = (3..=6).map(|n| record_of(1, n, 4)).collect();
+    assert_eq!(of.collect::<Vec<_>>(), wanted);
+}

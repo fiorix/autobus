@@ -120,12 +120,13 @@ impl Batch {
     }
 
     pub fn retain(&mut self, keeps: impl Fn(EpochKey) -> bool) {
-        let records = std::mem::take(&mut self.records);
-        self.clear();
-        for (key, record) in records {
-            if keeps(key) {
-                self.extend(key, [record]);
-            }
+        // In place: the room for them is set aside once and for all.
+        self.records.retain(|(key, _)| keeps(*key));
+        self.places.clear();
+        self.bytes = 0;
+        for (at, (key, record)) in self.records.iter().enumerate() {
+            self.places.entry(*key).or_default().push(at as u32);
+            self.bytes += block::charge(record);
         }
     }
 
