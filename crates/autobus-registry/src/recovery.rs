@@ -320,16 +320,17 @@ impl State {
         Ok(Applied::StopSequencer)
     }
 
-    /// Puts copies on record while the epoch still waits for others. It
-    /// only ever adds, so neither the order nor the number of times that a
-    /// copy is told of makes a difference.
+    /// Puts copies on record, while the epoch still waits for others and
+    /// once it is recovered: a member that was away then can be back with
+    /// all it had. It only ever adds, so neither the order nor the number of
+    /// times that a copy is told of makes a difference.
     pub(crate) fn repaired(
         &mut self,
         key: EpochKey,
         receipts: &[RepairReceipt],
         changes: &mut Changes,
     ) -> Outcome {
-        let (at, mut epoch) = self.draft(key, &[Phase::Decided])?;
+        let (at, mut epoch) = self.draft(key, &[Phase::Decided, Phase::Recovered])?;
         let Some(decision) = &epoch.decision else {
             return Err(epoch.wrong_state());
         };
