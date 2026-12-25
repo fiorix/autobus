@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use autobus_core::disk::StoreWork;
 use autobus_core::hash::shard_of;
-use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
+use autobus_core::id::{EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
 use autobus_core::range::{OffsetRange, intersect, union, without};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport, Trimmed};
@@ -162,6 +162,8 @@ pub struct Store {
     driver: Box<dyn Driver>,
     startup: Startup,
     expected_node: Option<NodeId>,
+    // The generations in which the store ran before the one of its last boot.
+    left: BTreeSet<GenerationId>,
     boot: Option<Incarnation>,
     starting: bool,
     draining: bool,
@@ -263,6 +265,7 @@ impl Store {
             epochs.insert(s.key, e);
         }
         let floors = journal.state.floors.clone();
+        let left = journal.state.left.clone();
         let full = recovery.startup.full;
         let buffer = Batch::new(cfg.buffer_bytes)?;
         let spare = Some(Batch::new(cfg.buffer_bytes)?);
@@ -286,6 +289,7 @@ impl Store {
             installing: None,
             startup: recovery.startup,
             expected_node,
+            left,
             boot: None,
             starting: false,
             draining: false,
@@ -1410,6 +1414,12 @@ impl Store {
                         || (prev.generation == b.generation && prev.boot_slot >= b.boot_slot)
                 })
             {
+                return Err(StoreError::Stale);
+            }
+            // The slots after a change of generation are given out anew. To a
+            // registry of the old one, what is on record here since then would
+            // mean something else.
+            if self.left.contains(&b.generation) {
                 return Err(StoreError::Stale);
             }
             self.starting = true;
