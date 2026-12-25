@@ -516,6 +516,9 @@ pub enum AdminError {
     /// The command is larger than one registry entry. Nothing was
     /// proposed.
     TooLarge,
+    /// The command gives a node a URL, and the node was not reached there
+    /// under its own key. Nothing was proposed.
+    NotReached,
     /// The command was proposed and its outcome never arrived. It may
     /// have applied. Every admin command is safe to repeat: the registry
     /// rejects what no longer holds.
@@ -528,6 +531,7 @@ impl fmt::Display for AdminError {
             Self::NotReady => "node is not ready",
             Self::NotAdmin => "not an admin command of this client",
             Self::TooLarge => "command exceeds one registry entry",
+            Self::NotReached => "the node does not answer at that URL",
             Self::UnknownOutcome => "outcome unknown",
         })
     }
