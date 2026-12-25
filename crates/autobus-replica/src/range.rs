@@ -597,7 +597,7 @@ fn range_error(error: StoreError, work: &Work, now: MonoTime) -> RangeError {
                 RangeError::Busy
             }
         }
-        StoreError::Stale | StoreError::Fenced => RangeError::Stale,
+        StoreError::Stale | StoreError::GenerationOver | StoreError::Fenced => RangeError::Stale,
         StoreError::Dirty | StoreError::Hole { .. } => RangeError::Unavailable(work.call.range),
         StoreError::Trimmed { floor } => RangeError::Trimmed { floor },
         StoreError::Conflict => RangeError::Conflict,

@@ -66,6 +66,8 @@ pub trait LocalStore {
 pub enum StoreOp {
     /// Starts a journal generation for this process. It must complete
     /// before any other operation of the boot. Replies [`StoreReply::Done`].
+    /// A cluster generation that the store has left is refused with
+    /// [`StoreError::GenerationOver`].
     BeginBoot(Incarnation),
     /// Appends records to an open epoch. Replies [`StoreReply::Stored`]
     /// once every record is in memory and, for the first store of an epoch
@@ -295,6 +297,9 @@ pub enum StoreError {
     Fenced,
     /// The operation names a member or boot that is not the current one.
     Stale,
+    /// The boot is in a generation that the store has left for another one.
+    /// It takes none there again.
+    GenerationOver,
     /// The epoch is dirty and accepts nothing further.
     Dirty,
     /// The operation reaches below the trim floor.
