@@ -2637,6 +2637,26 @@ fn check_served(seed: u64, history: &History) {
     }
 }
 
+// Every acknowledged publish that is not trimmed at rest, with its place and
+// its queue.
+fn left_of(cluster: &Cluster, history: &History) -> Vec<String> {
+    let log = cluster.log.borrow();
+    let left = history.seen.iter().filter_map(|(token, outcome)| {
+        let Seen::Acked(ack, _) = outcome else {
+            return None;
+        };
+        let trim = history.view.shard(ack.shard).and_then(|shard| shard.trim);
+        if ack.duplicate || trim.is_some_and(|trim| ack.position.cursor() <= trim) {
+            return None;
+        }
+        let key = ack.position.epoch_key(ack.shard);
+        let record = log.oracle.record(key, ack.position.offset());
+        let queue = record.expect("it was acknowledged").queue();
+        Some(format!("{token} at {} of {queue:?}", ack.position))
+    });
+    left.collect()
+}
+
 // Holds what is on the disks at rest against what the registry says of it.
 // Only for schedules in which no disk is damaged.
 fn check_disks(seed: u64, cluster: &Cluster, history: &History) {
@@ -2803,7 +2823,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                 let is_quiet = trims && dice.roll(5) == 0;
                 // With time passing, an ID from some steps ago is near the
                 // end of its window.
-                let back = if trims { 6 } else { 2 };
+                let back = if trims && dice.roll(2) == 0 { 6 } else { 2 };
                 let id = (!is_quiet && dice.roll(10) < 3).then(|| {
                     ids += 1;
                     format!("id-{}", ids - dice.roll(back).min(ids - 1))
@@ -2972,6 +2992,14 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
         last,
         batch: batches.swap_remove(0),
     };
+    let left = left_of(&cluster, &history);
+    // The rest was far longer than the retention, so only the last publish
+    // is left, and nothing of the quiet queue.
+    let of_last = |left: &String| left.starts_with(&format!("{last} "));
+    assert!(
+        !trims || matches!(&left[..], [one] if of_last(one)),
+        "seed {seed}: not trimmed at rest: {left:?}"
+    );
     check_served(seed, &history);
     if !damage {
         check_disks(seed, &cluster, &history);
@@ -3012,21 +3040,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.trims_told = cluster.trims_told;
     covered.by_time = cluster.by_time;
     covered.behind = cluster.behind;
-    let shard = shard_of(&queue("orders"), SHARDS);
-    let trim = history.view.shard(shard).and_then(|shard| shard.trim);
-    let trimmed = seen.values().filter(|outcome| {
-        matches!(outcome, Seen::Acked(ack, _)
-            if !ack.duplicate && trim.is_some_and(|trim| ack.position.cursor() <= trim))
-    });
-    covered.trimmed = trimmed.count() as u64;
-    // The rest was far longer than the retention, so only the last publish
-    // is left.
-    assert!(
-        !trims || covered.trimmed + 1 == covered.acked,
-        "seed {seed}: {} of {} are trimmed, to {trim:?}",
-        covered.trimmed,
-        covered.acked
-    );
+    covered.trimmed = covered.acked - left.len() as u64;
     covered.gaps = batch
         .items
         .iter()
