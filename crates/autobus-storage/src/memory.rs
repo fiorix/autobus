@@ -39,6 +39,10 @@ pub enum Fault {
     ReadPanic,
     /// Panic in the next payload writer.
     WritePanic,
+    /// Fail to remove a file, which stays, after so many that go.
+    Remove(u32),
+    /// Panic in the next removal.
+    RemovePanic,
     /// Positional reads bring less than they were asked for.
     ShortReads {
         /// The most bytes that one of them brings.
@@ -55,9 +59,13 @@ struct Image {
     allocated: BTreeMap<String, u64>,
     stable: BTreeMap<String, Vec<u8>>,
     log_names: BTreeSet<String>,
+    // Files that were removed since the last crash. Nobody may ask for one.
+    removed: BTreeSet<String>,
     rename: Option<(String, String)>,
     fault: Option<Fault>,
     full: bool,
+    // Not a byte is left, until a data file goes.
+    filled: bool,
     capacity: Option<u64>,
     headroom: Option<u64>,
     owner: Weak<()>,
@@ -72,7 +80,21 @@ impl Image {
         true
     }
 
+    fn touch(&self, name: &str) {
+        assert!(!self.removed.contains(name), "{name} was removed");
+    }
+
+    // Whether there is room for more in the file.
+    fn grow(&self, name: &str, end: usize) -> io::Result<()> {
+        let len = self.current.get(name).map_or(0, Vec::len);
+        if self.filled && end > len {
+            return Err(Error::new(ErrorKind::StorageFull, name.to_owned()));
+        }
+        Ok(())
+    }
+
     fn write(&mut self, name: &str, at: usize, data: &[u8]) {
+        self.touch(name);
         let bytes = self.current.entry(name.into()).or_default();
         bytes.resize(bytes.len().max(at + data.len()), 0);
         bytes[at..][..data.len()].copy_from_slice(data);
@@ -118,9 +140,22 @@ impl Memory {
     pub fn inject(&self, fault: Fault) {
         self.image().fault = Some(fault);
     }
+    /// Whether the fault still waits for its operation.
+    pub fn is_armed(&self) -> bool {
+        self.image().fault.is_some()
+    }
+    /// Takes the pending fault back.
+    pub fn disarm(&self) {
+        self.image().fault = None;
+    }
     /// Simulates crossing the free space reserve.
     pub fn set_full(&self, full: bool) {
         self.image().full = full;
+    }
+    /// Leaves not a byte on the disk. The next data file that is removed
+    /// makes room again.
+    pub fn fill(&self) {
+        self.image().filled = true;
     }
     /// Sets the size of the disk. A new image has no end.
     pub fn set_capacity(&self, bytes: u64) {
@@ -138,8 +173,19 @@ impl Memory {
             .retain(|path, _| !path.starts_with("log/") || names.contains(path));
         i.current = i.stable.clone();
         i.allocated.clear();
+        i.removed.clear();
         i.rename = None;
         i.fault = None;
+    }
+    /// Has the disk keep some of the removals that nobody has synced yet. A
+    /// crash brings the other files back.
+    pub fn settle_removals(&self, mut keeps: impl FnMut(&str) -> bool) {
+        let mut i = self.image();
+        for path in i.removed.clone() {
+            if i.log_names.contains(&path) && keeps(&path) {
+                i.log_names.remove(&path);
+            }
+        }
     }
     /// Returns a copy of a file, relative to META or under log/ for DATA.
     pub fn bytes(&self, path: &str) -> Option<Vec<u8>> {
@@ -245,6 +291,7 @@ impl Backend for Memory {
             }
             _ => usize::MAX,
         };
+        i.touch(path);
         let Some(data) = i.current.get(path) else {
             return (buf, Err(missing(path)));
         };
@@ -281,6 +328,9 @@ impl Backend for Memory {
             return (buf, i.sync(path).map(|_| n));
         }
         let n = buf.len();
+        if let Err(e) = i.grow(path, offset as usize + n) {
+            return (buf, Err(e));
+        }
         i.write(path, offset as usize, &buf);
         (buf, Ok(n))
     }
@@ -289,6 +339,8 @@ impl Backend for Memory {
         if path.ends_with(".data") && i.take(Fault::NoSpace) {
             return Err(Error::new(ErrorKind::StorageFull, path.to_string()));
         }
+        i.touch(path);
+        i.grow(path, (offset + len) as usize)?;
         i.current.entry(path.into()).or_default();
         let bytes = i.allocated.entry(path.into()).or_default();
         *bytes = (*bytes).max(offset + len);
@@ -303,6 +355,7 @@ impl Backend for Memory {
             i.current.remove(path);
         }
         let at = i.current.get(path).map_or(0, Vec::len);
+        i.grow(path, at + bytes.len())?;
         if path == "meta.journal"
             && append
             && let Some(Fault::MetaZeros(n)) = i.fault
@@ -338,6 +391,25 @@ impl Backend for Memory {
         }
         i.sync(path)
     }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        let mut i = self.image();
+        if i.take(Fault::RemovePanic) {
+            drop(i);
+            panic!("injected removal panic");
+        }
+        if i.take(Fault::Remove(0)) {
+            return Err(Error::other(format!("remove {path}")));
+        }
+        if let Some(Fault::Remove(left)) = &mut i.fault {
+            *left -= 1;
+        }
+        if i.current.remove(path).is_some() {
+            i.allocated.remove(path);
+            i.removed.insert(path.into());
+            i.filled &= !path.ends_with(".data");
+        }
+        Ok(())
+    }
     fn sync_dir(&self, log: bool) -> io::Result<()> {
         let mut i = self.image();
         if i.take(Fault::DirectorySync) {
@@ -361,11 +433,12 @@ impl Backend for Memory {
         Ok(self.image().capacity.unwrap_or(u64::MAX))
     }
     fn full(&self, _: u64, _: bool) -> io::Result<bool> {
-        Ok(self.image().full)
+        let i = self.image();
+        Ok(i.full || i.filled)
     }
     fn headroom(&self) -> io::Result<u64> {
         let i = self.image();
-        Ok(if i.full {
+        Ok(if i.full || i.filled {
             0
         } else {
             i.headroom.unwrap_or(u64::MAX)

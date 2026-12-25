@@ -15,7 +15,9 @@ pub(super) struct Written {
     pub(super) path: String,
     pub(super) at: usize,
     // The offsets of each chunk, and where its bytes begin.
-    chunks: Vec<(usize, Vec<u64>)>,
+    pub(super) chunks: Vec<(usize, Vec<u64>)>,
+    // The epoch that each of them is of.
+    pub(super) keys: Vec<EpochKey>,
 }
 
 impl Written {
@@ -26,10 +28,11 @@ impl Written {
 
 pub(super) fn written(d: &Memory) -> Vec<Written> {
     let mut blocks = Vec::new();
-    for part in 1.. {
+    // Some can have been removed.
+    for part in 1..500 {
         let path = partition::data_path(part);
         let Some(bytes) = d.bytes(&path) else {
-            return blocks;
+            continue;
         };
         let mut at = 0;
         while at < bytes.len() {
@@ -49,17 +52,24 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
                 path: path.clone(),
                 at,
                 chunks,
+                keys: header.chunks.iter().map(|chunk| chunk.key).collect(),
             });
             at += header.address.len as usize;
         }
     }
-    unreachable!()
+    blocks
 }
 
-struct Dice(u64);
+// Nothing comes of it, and it takes the place of another.
+const NO_FAULT: Fault = Fault::ShortReads {
+    most: usize::MAX,
+    times: 1,
+};
+
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
+    pub(super) fn roll(&mut self, sides: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -91,10 +101,13 @@ struct Rig {
     // Everything through here is trimmed, in the schedules that do that.
     floor: u64,
     trims: bool,
+    removed: BTreeSet<String>,
+    // The floor that the last start knew of.
+    on_record: u64,
     // What a start found broken of the blocks of the member, and all that
     // it reported so far.
     holes: BTreeSet<u64>,
-    // Whether any start did.
+    // Whether any start did, or a report said that the member is not clean.
     found: bool,
     evidence: MemberEvidence,
     seen: BTreeMap<&'static str, u32>,
@@ -125,6 +138,8 @@ impl Rig {
             told: BTreeSet::new(),
             floor: 0,
             trims: seed % 2 == 1,
+            removed: BTreeSet::new(),
+            on_record: 0,
             holes: BTreeSet::new(),
             found: false,
             evidence: MemberEvidence::default(),
@@ -154,7 +169,12 @@ impl Rig {
     // Of a copy only what is good counts from the next start on. Where it
     // is broken, what it had replaced counts again.
     fn restart(mut self) -> Self {
+        let dice = &mut self.dice;
+        self.d.settle_removals(|_| dice.roll(2) == 0);
         self.s = restart(self.s, &self.d);
+        for path in &self.removed {
+            assert!(self.d.bytes(path).is_none(), "{path} is back");
+        }
         for (index, block) in self.blocks.iter().enumerate() {
             for offset in block.offsets() {
                 if index < self.originals || !self.bad.contains(&(index, offset)) {
@@ -166,10 +186,17 @@ impl Rig {
         self.live.clear();
         self.doubted = false;
         self.told.clear();
+        let found = self.s.startup().epochs[0].clone();
+        let floor = found.floor.get();
+        assert!(self.on_record <= floor && floor <= self.floor);
+        self.on_record = floor;
         let own = self.bad.iter().filter(|(block, _)| *block < self.originals);
-        self.holes = own.map(|(_, n)| *n).collect();
+        let own = own.map(|(_, n)| *n).filter(|n| *n > floor);
+        self.holes = own.collect();
         self.found |= !self.holes.is_empty();
-        assert!(!(self.found && self.s.startup().epochs[0].clean));
+        assert!(!(self.found && found.clean));
+        let there = (found.durable, found.beyond, found.unavailable);
+        assert_eq!(there, self.there(floor));
         raise(&mut self.s, self.floor);
         self
     }
@@ -214,6 +241,7 @@ impl Rig {
             if self.blocks.iter().any(known) {
                 continue;
             }
+            assert!(!self.removed.contains(&block.path), "{} twice", block.path);
             for offset in block.offsets() {
                 self.owner.insert(offset, self.blocks.len());
                 self.live.remove(&offset);
@@ -223,10 +251,53 @@ impl Rig {
         self.settle();
     }
 
+    // Lets the store remove some of what it gave up. A file may go only with
+    // nothing in it that is above the floor, as far as a start can make out
+    // what it has.
+    fn remove(&mut self) {
+        let fails = self.dice.roll(6) == 0;
+        if fails {
+            self.d.inject(Fault::Remove(0));
+        }
+        for _ in 0..self.dice.roll(8) {
+            self.s.step(Worker::Remover);
+            assert_eq!(self.s.poll(), None);
+        }
+        if fails {
+            self.d.inject(NO_FAULT);
+        }
+        self.look_what_went();
+    }
+
+    fn look_what_went(&mut self) {
+        for part in 1..500 {
+            let path = partition::data_path(part);
+            if self.removed.contains(&path) || self.d.bytes(&path).is_some() {
+                continue;
+            }
+            let blocks = self.blocks.iter().enumerate();
+            let blocks: Vec<_> = blocks.filter(|(_, block)| block.path == path).collect();
+            if blocks.is_empty() {
+                continue;
+            }
+            let floor = self.floor;
+            for (index, block) in blocks {
+                let trimmed = block.offsets().all(|n| n <= floor);
+                let broken = block.offsets().all(|n| self.bad.contains(&(index, n)));
+                assert!(trimmed || broken, "{path} over {floor}");
+            }
+            self.removed.insert(path);
+            self.note("removed");
+        }
+    }
+
     // Takes a chunk or a whole block from the disk. Returns what went.
     fn damage(&mut self, live: bool) -> Vec<u64> {
         let index = self.dice.roll(self.blocks.len() as u64) as usize;
         let block = &self.blocks[index];
+        if self.d.bytes(&block.path).is_none() {
+            return Vec::new();
+        }
         let (at, offsets) = match self.dice.roll(3) {
             0 => (block.at, block.offsets().collect()),
             _ => {
@@ -285,8 +356,9 @@ impl Rig {
     // The disk fails to read a block, and can read it the next time.
     fn hiccup(&mut self, first: u64, last: u64) {
         let hit = first + self.dice.roll(last - first + 1);
-        // One that a start could not make out is not read at all.
-        if !self.is_good(hit) {
+        // One that a start could not make out is not read at all, and one
+        // that is trimmed may not be.
+        if !self.is_good(hit) || hit <= self.floor {
             return;
         }
         let at = self.blocks[self.owner[&hit]].at as u64;
@@ -298,10 +370,7 @@ impl Rig {
             _ => drop(call(&mut self.s, install::copy(first, last))),
         }
         // Whoever stopped in front of that block has not met the error.
-        self.d.inject(Fault::ShortReads {
-            most: usize::MAX,
-            times: 1,
-        });
+        self.d.inject(NO_FAULT);
         self.note("after an error");
         self.check(first, last);
     }
@@ -322,29 +391,18 @@ impl Rig {
         };
         let told = self.told.range(self.floor + 1..);
         assert_eq!(told.count(), 0, "{:?} over {}", self.told, self.floor);
-        let above = (self.floor + 1..=self.end).map(|n| (n, self.holes.contains(&n)));
-        let mut runs: Vec<(bool, OffsetRange)> = Vec::new();
-        for (n, hole) in above {
-            match runs.last_mut() {
-                Some((of, run)) if *of == hole => *run = range(run.first().get(), n),
-                _ => runs.push((hole, range(n, n))),
-            }
-        }
-        let mut tail = off(self.floor);
-        if runs.first().is_some_and(|(hole, _)| !hole) {
-            tail = runs.remove(0).1.last();
-        }
-        let of = |hole| runs.iter().filter(move |run| run.0 == hole);
-        let of = |hole| of(hole).map(|run| run.1).collect::<Vec<_>>();
-        assert_eq!((report.floor, report.tail), (off(self.floor), tail));
-        assert_eq!(
-            (&report.beyond, &report.unavailable),
-            (&of(false), &of(true))
+        assert_eq!(report.floor, off(self.floor));
+        let there = (
+            report.tail,
+            report.beyond.clone(),
+            report.unavailable.clone(),
         );
+        assert_eq!(there, self.there(self.floor));
         // The first start finds a member that was not closed.
         let before = self.evidence.tail.as_ref().is_none_or(|tail| !tail.clean);
         assert!(report.clean || before || self.doubted || self.found);
         assert!(!(report.clean && self.found));
+        self.found |= !report.clean;
         if self.holes.range(..=self.floor).next().is_some() {
             self.note("a hole is trimmed");
         }
@@ -354,6 +412,26 @@ impl Rig {
         };
         let [floor, end] = [self.floor, self.end].map(off);
         self.evidence = self.evidence.merged(floor, end, &answer).unwrap();
+    }
+
+    // How far the blocks of the member reach from `floor` on, and what is
+    // there and what is not behind the first hole.
+    fn there(&self, floor: u64) -> (Offset, Vec<OffsetRange>, Vec<OffsetRange>) {
+        let above = (floor + 1..=self.end).map(|n| (n, self.holes.contains(&n)));
+        let mut runs: Vec<(bool, OffsetRange)> = Vec::new();
+        for (n, hole) in above {
+            match runs.last_mut() {
+                Some((of, run)) if *of == hole => *run = range(run.first().get(), n),
+                _ => runs.push((hole, range(n, n))),
+            }
+        }
+        let mut tail = off(floor);
+        if runs.first().is_some_and(|(hole, _)| !hole) {
+            tail = runs.remove(0).1.last();
+        }
+        let of = |hole| runs.iter().filter(move |run| run.0 == hole);
+        let of = |hole| of(hole).map(|run| run.1).collect::<Vec<_>>();
+        (tail, of(false), of(true))
     }
 
     fn install(&self, first: u64, last: u64) -> StoreOp {
@@ -530,6 +608,15 @@ impl Rig {
             self.trim();
         }
         let mut results = Vec::new();
+        if rises < 2 && !making && self.dice.roll(2) == 0 {
+            // What they still read has to stay.
+            for _ in 0..20 {
+                results.extend(ended(&mut self.s));
+                self.s.step(Worker::Flusher);
+                self.s.step(Worker::Remover);
+            }
+            self.look_what_went();
+        }
         if kind == 0 {
             // The writer goes first, unless the check is done reading.
             for _ in 0..20 {
@@ -629,8 +716,9 @@ fn schedule(seed: u64) -> BTreeMap<&'static str, u32> {
         let last = first + rig.dice.roll(rig.end);
         let end = rig.end;
         let held = [first.min(end), last.min(end)];
-        match rig.dice.roll(if rig.trims { 26 } else { 24 }) {
+        match rig.dice.roll(if rig.trims { 28 } else { 24 }) {
             24 => rig.trim(),
+            26..=27 => rig.remove(),
             25 => {
                 rig.trim();
                 rig.seal();
@@ -671,7 +759,7 @@ fn every_answer_names_all_that_is_missing_and_serves_what_is_in_front_of_it() {
         }
     });
     println!("{seen:?}");
-    assert_eq!(seen.len(), 15, "{seen:?}");
+    assert_eq!(seen.len(), 16, "{seen:?}");
     assert!(seen.values().all(|times| *times > 10), "{seen:?}");
 }
 

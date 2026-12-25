@@ -1,16 +1,19 @@
 //! CRC-framed, sequenced metadata batches and the compacted replay base.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{EpochKey, Incarnation, Member, Offset, Slot};
+use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::Marker;
 use autobus_core::{codec_enum, codec_struct};
 use crc32c::crc32c;
 
 use crate::io::{Device, context, finish, invalid, step};
+use crate::partition;
+use crate::trim::{Floors, above};
 
 const LOG: &str = "meta.journal";
 const SNAP: &str = "meta.checkpoint";
@@ -66,7 +69,18 @@ pub(crate) struct State {
     pub high: Slot,
     pub estimate: u64,
     pub epochs: BTreeMap<EpochKey, Saved>,
+    // What was vouched for of epochs that others wrote. A start knows by it
+    // which copies it did not find.
+    pub copies: BTreeMap<EpochKey, Vec<OffsetRange>>,
     pub confirmed: BTreeMap<u64, u64>,
+    // Of those shards of which files went.
+    pub floors: Floors,
+    // Files that are given up and can still be there, or come back with a
+    // crash. A start removes them first.
+    pub dropped: BTreeSet<u64>,
+    // The highest number of a file that is given up. None is used twice, or
+    // a block of the one could be taken for one of the other.
+    pub last: u64,
 }
 codec_struct!(State {
     boot,
@@ -74,7 +88,11 @@ codec_struct!(State {
     high,
     estimate,
     epochs,
-    confirmed
+    copies,
+    confirmed,
+    floors,
+    dropped,
+    last
 });
 
 #[derive(Clone, Debug)]
@@ -103,6 +121,17 @@ pub(crate) enum Entry {
         tails: Vec<(Member, Offset, Offset)>,
         ends: Vec<(u64, u64)>,
     },
+    // Synced before any of the files goes, with all that a start would miss
+    // in them otherwise.
+    Dropped {
+        applied: Slot,
+        floors: Vec<(EpochKey, Offset)>,
+        parts: Vec<u64>,
+        // Trimmed whole. What is left of them in other files is passed over.
+        retired: Vec<EpochKey>,
+    },
+    // These cannot come back.
+    Removed(Vec<u64>),
 }
 codec_enum!(Entry {
     0=>Boot(boot), 1=>Open(member,slot), 2=>Progress {tails,ends,estimate},
@@ -110,6 +139,7 @@ codec_enum!(Entry {
     6=>Verified(receipt),7=>Clean(boot,commits),
     8=>Rescanned {tails,ends},
     9=>Installed {receipt,required_slot,ends},10=>CopyScan(slot),
+    11=>Dropped {applied,floors,parts,retired},12=>Removed(parts),
 });
 
 impl State {
@@ -204,6 +234,9 @@ impl State {
                 }
                 self.high = self.high.max(required_slot);
                 self.confirmed.extend(ends);
+                let known = self.copies.entry(receipt.key).or_default();
+                known.extend(receipt.ranges);
+                *known = union(std::mem::take(known));
             }
             Entry::Verified(receipt) => {
                 self.high = self.high.max(receipt.decided_at);
@@ -213,6 +246,37 @@ impl State {
                     .ok_or_else(|| invalid("meta.journal: orphan receipt"))?;
                 if !e.receipts.contains(&receipt) {
                     e.receipts.push(receipt);
+                }
+            }
+            Entry::Dropped {
+                applied,
+                floors,
+                parts,
+                retired,
+            } => {
+                self.high = self.high.max(applied);
+                for (key, floor) in floors {
+                    self.floors.rise(key, floor);
+                }
+                self.copies.retain(|key, ranges| {
+                    *ranges = above(self.floors.of(*key), ranges);
+                    !ranges.is_empty()
+                });
+                for part in parts {
+                    self.confirmed.remove(&part);
+                    self.last = self.last.max(part);
+                    self.dropped.insert(part);
+                }
+                for key in retired {
+                    if !self.floors.whole(key) {
+                        return Err(invalid("meta.journal: retired epoch is still needed"));
+                    }
+                    self.epochs.remove(&key);
+                }
+            }
+            Entry::Removed(parts) => {
+                for part in parts {
+                    self.dropped.remove(&part);
                 }
             }
             Entry::Clean(boot, commits) => {
@@ -328,6 +392,9 @@ impl Journal {
         if !base.is_empty() || last > seq {
             return Err(invalid("meta.journal needs matching meta.checkpoint"));
         }
+        // A frame is only written once the one before it is safe. The last
+        // one can be in the cache and nowhere else.
+        let mut safe = state.dropped.clone();
         while let Some((s, b)) = next(&mut rest, LOG)? {
             if Some(s) != last.checked_add(1) {
                 return Err(invalid("meta.journal sequence gap"));
@@ -338,6 +405,7 @@ impl Journal {
             }
             let batch =
                 Vec::<Entry>::from_slice(&b).map_err(|e| invalid(format!("decode {LOG}: {e}")))?;
+            safe.clone_from(&state.dropped);
             for entry in batch {
                 state.apply(entry)?;
             }
@@ -349,7 +417,17 @@ impl Journal {
         let bytes = data.len() - rest.len();
         // Even a complete final frame could be in cache after a failed
         // sync. Persist the verified prefix on a fresh inode before use.
-        finish(replace(d, LOG, &data[..bytes]))?;
+        let kept = &data[..bytes];
+        if let Err(e) = finish(replace(d, LOG, kept)) {
+            if e.kind() != ErrorKind::StorageFull || safe.is_empty() {
+                return Err(e);
+            }
+            // What is on its way out can make the room that this takes.
+            for part in safe {
+                finish(partition::remove(d, part))?;
+            }
+            finish(replace(d, LOG, kept))?;
+        }
         state.mark_interrupted();
         Ok(Self {
             state,

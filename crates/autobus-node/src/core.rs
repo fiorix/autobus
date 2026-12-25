@@ -498,7 +498,7 @@ pub struct Core<S, R, C> {
     failing: Option<MonoTime>,
     // Writes of records, reads of them, the store's journal and the
     // registry's log.
-    disks: [Watch; 4],
+    disks: [Watch; 5],
     // Whether this node's voter is the one that proposes for all. A
     // registry with one voter never says: that voter leads.
     leads: bool,
@@ -871,6 +871,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let work = [
             (Disk::Records, store.writes),
             (Disk::Records, store.reads),
+            (Disk::Records, store.removals),
             (Disk::Journal, store.journal),
             (Disk::Registry, self.registry.disk()),
         ];
