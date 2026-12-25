@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, PAGE, Reads, Transfer, invalid};
 
 #[cfg(any(test, feature = "testing"))]
@@ -134,6 +135,25 @@ impl Memory {
         let guard = Arc::new(());
         image.owner = Arc::downgrade(&guard);
         Ok(guard)
+    }
+
+    /// Looks into the store on this disk, without a change to it.
+    pub fn inspect(&self, look: Look) -> io::Result<Report> {
+        let _guard = self.lock_dir()?;
+        inspect(self, None, look)
+    }
+
+    // Every byte and every name, with what of it a crash would leave.
+    #[cfg(test)]
+    pub(crate) fn everything(&self) -> impl PartialEq + use<> {
+        let i = self.image();
+        let files = (i.current.clone(), i.stable.clone(), i.log_names.clone());
+        (
+            files,
+            i.allocated.clone(),
+            i.removed.clone(),
+            i.rename.clone(),
+        )
     }
 
     /// Replaces the pending fault. Other operations pass through normally.

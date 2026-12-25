@@ -69,6 +69,16 @@ impl File {
         }
     }
 
+    pub fn dropped(&self) -> bool {
+        self.dropped
+    }
+
+    /// What it and its index take, unless the disk did not tell.
+    pub fn allocated(&self) -> Option<u64> {
+        let known = self.data != u64::MAX && self.index != u64::MAX;
+        known.then(|| self.data.saturating_add(self.index))
+    }
+
     // Whether all of it is trimmed, as far as one can tell what it holds.
     fn trimmed(&mut self, floors: &Floors) -> bool {
         let mut rest = match self.needed {

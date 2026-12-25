@@ -374,6 +374,8 @@ pub(crate) struct Journal {
 /// What the journal says, as a start finds it.
 pub(crate) struct Scan {
     pub state: State,
+    /// Bytes of an entry that did not get to its end.
+    pub cut: usize,
     seq: u64,
     // The frames that are whole.
     kept: Vec<u8>,
@@ -429,11 +431,12 @@ pub(crate) fn scan(d: &dyn Reads) -> io::Result<Scan> {
         return Err(invalid("meta.journal ends before checkpoint"));
     }
     state.mark_interrupted();
-    let bytes = data.len() - rest.len();
+    let cut = rest.len();
     let mut kept = data;
-    kept.truncate(bytes);
+    kept.truncate(kept.len() - cut);
     Ok(Scan {
         state,
+        cut,
         seq,
         kept,
         safe,
@@ -460,6 +463,7 @@ impl Journal {
             seq,
             kept,
             safe,
+            ..
         } = scan(d.reads())?;
         // Even a complete final frame could be in cache after a failed
         // sync. Persist the verified prefix on a fresh inode before use.

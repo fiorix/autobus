@@ -7,6 +7,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{Fault, Memory};
+#[cfg(test)]
+use crate::inspect::{Look, Report, inspect};
 use crate::io::{AlignedBuf, Backend, Device, Reads, Transfer};
 use crate::journal::{self, Entry};
 use crate::{Config, Store};
@@ -214,6 +216,19 @@ impl Memory {
         operations: usize,
     ) -> io::Result<Store> {
         self.open_with_trace(config, trace, Some(operations))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inspect_traced(&self, look: Look, trace: &Trace) -> io::Result<Report> {
+        let device = Traced {
+            disk: self.clone(),
+            trace: trace.clone(),
+            state: Mutex::new(State {
+                journal: Vec::new(),
+                remaining: None,
+            }),
+        };
+        inspect(&device, None, look)
     }
 
     fn open_with_trace(

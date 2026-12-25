@@ -14,6 +14,7 @@ use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 
 use crate::blocks::{Blocks, Placed};
+use crate::inspect::check_node;
 use crate::io::{Device, finish, invalid};
 use crate::journal::{Entry, Journal, Status};
 use crate::partition::{self, Batch, Flush};
@@ -239,11 +240,7 @@ impl Store {
     ) -> io::Result<Self> {
         let cfg = cfg.fit(&d)?;
         let mut journal = Journal::recover(&d, cfg.checkpoint_bytes)?;
-        if let (Some(node), Some(boot)) = (expected_node, journal.state.boot)
-            && node != boot.node
-        {
-            return Err(invalid("meta.journal boot does not match DATA/store.id"));
-        }
+        check_node(&journal.state, expected_node)?;
         let recovery = partition::recover(&d, cfg.clone(), &mut journal)?;
         let mut epochs = BTreeMap::new();
         for s in &recovery.startup.epochs {

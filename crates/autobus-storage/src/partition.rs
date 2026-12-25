@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use crate::Config;
 use crate::block::{self, Address, Decoded, Header, Keyed};
 use crate::blocks::{Blocks, Placed};
+use crate::inspect::Trouble;
 use crate::io::{Device, Reads, finish, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
 use crate::pins::{self, File, Files, Update, Window};
@@ -616,6 +617,7 @@ pub(crate) struct Recovery {
 /// What the data files have, as a start finds it, and what is not on record.
 pub(crate) struct Scan {
     pub startup: Startup,
+    pub files: Vec<Found>,
     pub allocations: Files,
     pub blocks: Blocks,
     pub coverage: BTreeMap<EpochKey, Verified>,
@@ -636,6 +638,7 @@ pub(crate) struct Scan {
 
 /// A data file, as far as it can be made out.
 pub(crate) struct Found {
+    pub part: u64,
     pub len: u64,
     /// Nothing behind this is a block.
     pub end: u64,
@@ -707,6 +710,80 @@ impl OnTheWay for Repair<'_> {
     }
 }
 
+// Whether a header is that of a block which can be at this place.
+fn placed(a: &Address, part: u64, offset: u64, alignment: usize) -> bool {
+    a.part == part
+        && a.offset == offset
+        && a.len > 0
+        && (a.len as usize).is_multiple_of(alignment)
+        && a.len as usize <= crate::MAX_BLOCK
+}
+
+/// Goes from header to header, without a look at the records, as far as the
+/// file is confirmed. Returns through where they are whole, and what is there
+/// if that is not all. It does not look for blocks behind that: without the
+/// records nobody can tell whether one of them is what it says.
+pub(crate) fn walk(
+    d: &dyn Reads,
+    part: u64,
+    len: u64,
+    confirmed: u64,
+) -> io::Result<(u64, Option<Trouble>)> {
+    let path = data_path(part);
+    let alignment = d.alignment();
+    let mut offset = 0;
+    let mut seq = 0;
+    while offset < confirmed {
+        let left = len.saturating_sub(offset);
+        let ends = |trouble| Ok((offset, Some(trouble)));
+        if left < alignment as u64 {
+            return ends(Trouble::CutShort);
+        }
+        let Some(mut page) = d.probe(&path, offset, alignment)? else {
+            return ends(Trouble::Unreadable);
+        };
+        let Some(hlen) = block::header_len(&page) else {
+            return ends(Trouble::NoHeader);
+        };
+        if hlen > crate::MAX_BLOCK {
+            return ends(Trouble::BrokenHeader);
+        }
+        if hlen > alignment {
+            let n = hlen.next_multiple_of(alignment);
+            if n as u64 > left {
+                return ends(Trouble::CutShort);
+            }
+            page = match d.probe(&path, offset, n)? {
+                Some(page) => page,
+                None => return ends(Trouble::Unreadable),
+            };
+        }
+        let head = block::header(&page).map(|head| head.address);
+        let Some(a) = head.filter(|a| placed(a, part, offset, alignment)) else {
+            return ends(Trouble::BrokenHeader);
+        };
+        if a.seq != seq {
+            return ends(Trouble::Gap {
+                expected: seq,
+                found: a.seq,
+            });
+        }
+        if u64::from(a.len) > left {
+            return ends(Trouble::CutShort);
+        }
+        offset += u64::from(a.len);
+        seq += 1;
+    }
+    Ok((offset, None))
+}
+
+/// What a file and its index take, unless the disk does not tell.
+pub(crate) fn allocated(d: &dyn Reads, part: u64) -> Option<u64> {
+    let mut file = File::default();
+    finish(file.measure(d, part));
+    file.allocated()
+}
+
 /// Reads all blocks of all files but those that are given up.
 pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::Result<Scan> {
     let whole = |key: &EpochKey| state.floors.whole(*key);
@@ -726,6 +803,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
     last = last.max(state.last);
     let alignment = d.alignment();
     let mut allocations = Files::new();
+    let mut files = Vec::new();
     for part in d.partitions()? {
         last = last.max(part);
         if state.dropped.contains(&part) {
@@ -774,12 +852,8 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             };
             let head = block::header(&page).filter(|h| {
                 let a = h.address;
-                a.part == part
-                    && a.offset == offset
+                placed(&a, part, offset, alignment)
                     && (a.seq == seq || (resync && a.seq >= seq))
-                    && a.len > 0
-                    && (a.len as usize).is_multiple_of(alignment)
-                    && a.len as usize <= crate::MAX_BLOCK
                     && a.len as u64 <= len - offset
             });
             let Some(head) = head else {
@@ -870,6 +944,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             len.min(valid_end.max(confirmed))
         };
         let found = Found {
+            part,
             len,
             end,
             // Bytes past the end are not cut off without what is allocated
@@ -878,6 +953,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
             confirmed,
         };
         way.end(&path, &found)?;
+        files.push(found);
         if valid_end > confirmed {
             ends.push((part, valid_end));
         }
@@ -937,6 +1013,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
     };
     Ok(Scan {
         startup,
+        files,
         allocations,
         blocks,
         coverage,
