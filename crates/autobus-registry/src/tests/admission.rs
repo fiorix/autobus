@@ -153,9 +153,11 @@ fn a_token_admits_as_many_nodes_as_it_says_until_it_expires() {
     rig.run(token(5_000, 2, Roles::STORAGE)).expect("created");
     assert_eq!(rig.run(admit(2, Roles::ALL)), refused, "too many roles");
     assert_eq!(rig.run(admit(2, Roles::SEQUENCER)), refused, "another role");
+    let slot = rig.registry.next_slot();
     assert_eq!(rig.run(admit(2, Roles::STORAGE)), identity(2));
     let view = rig.view();
     let node = &view.nodes[&NodeId(2)];
+    assert_eq!((node.changed, node.full), (slot, false));
     assert_eq!(node.key, NodeKey([2; 32]));
     assert_eq!(node.url, "https://key-2.test");
     assert_eq!(node.zone.as_deref(), Some("z1"));

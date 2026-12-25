@@ -75,6 +75,7 @@ fn request_of(event: &RegistryEvent) -> Option<RequestId> {
     match event {
         RegistryEvent::Completed { request, .. }
         | RegistryEvent::Barrier { request, .. }
+        | RegistryEvent::Rehearsed { request, .. }
         | RegistryEvent::Unknown { request }
         | RegistryEvent::Refused { request, .. } => Some(*request),
         _ => None,

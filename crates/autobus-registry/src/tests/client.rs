@@ -60,6 +60,7 @@ fn answer(registry: &mut LocalRegistry, request: RequestId) -> RegistryEvent {
         match &event {
             RegistryEvent::Completed { request: id, .. }
             | RegistryEvent::Barrier { request: id, .. }
+            | RegistryEvent::Rehearsed { request: id, .. }
             | RegistryEvent::Unknown { request: id }
             | RegistryEvent::Refused { request: id, .. }
                 if *id == request =>
@@ -292,11 +293,94 @@ fn a_proposal_is_named_by_the_boot_that_submits_it() {
         answer(&mut registry, barrier);
         let nothing = registry.submit(vec![tick(&registry); MAX_PAYLOAD as usize / 17 + 1]);
         answer(&mut registry, nothing);
+        let rehearsal = registry.rehearse(tick(&registry));
+        answer(&mut registry, rehearsal);
     }
     let tick = registry.submit(vec![tick(&registry)]);
     answer(&mut registry, tick);
     assert!(named(7, 0) && named(7, 1));
     assert!(!named(7, 2) && tick.0 > 2);
+}
+
+#[test]
+fn a_rehearsal_tells_what_a_command_would_do_and_does_nothing() {
+    let memory = Memory::default();
+    let mut registry = started(&memory);
+    let drain = |registry: &LocalRegistry, force| Command::Drain {
+        by: ADMIN,
+        node: NodeId(1),
+        expect: registry.view().nodes[&NodeId(1)].changed,
+        force,
+    };
+    let rehearsed = |registry: &mut LocalRegistry, command| {
+        let (written, before) = (memory.content("log"), registry.view());
+        let request = registry.rehearse(command);
+        let RegistryEvent::Rehearsed { slot, outcome, .. } = answer(registry, request) else {
+            panic!("rehearsed");
+        };
+        assert_eq!(slot, before.applied);
+        assert!(Arc::ptr_eq(&registry.view(), &before));
+        assert_eq!(memory.content("log"), written);
+        outcome
+    };
+    let submitted = |registry: &mut LocalRegistry, command| {
+        let request = registry.submit(vec![command]);
+        let RegistryEvent::Completed { outcomes, .. } = answer(registry, request) else {
+            panic!("completed");
+        };
+        outcomes[0].clone()
+    };
+
+    // Before its boot a node submits nothing, so there is nothing to tell.
+    let request = registry.rehearse(drain(&registry, true));
+    assert!(matches!(
+        answer(&mut registry, request),
+        RegistryEvent::Refused {
+            reason: SubmitError::NotBooted,
+            ..
+        }
+    ));
+    booted(&mut registry, 1);
+
+    let command = drain(&registry, false);
+    let outcome = rehearsed(&mut registry, command.clone());
+    let Err(Rejected::Unsafe { concerns }) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(concerns.len(), 2);
+    assert_eq!(outcome, submitted(&mut registry, command));
+
+    let command = drain(&registry, true);
+    let next = Slot(registry.view().applied.0 + 1);
+    let outcome = rehearsed(&mut registry, command.clone());
+    assert_eq!(outcome, Ok(Applied::Drain { changed: next }));
+    let state = registry.view().nodes[&NodeId(1)].state;
+    assert_eq!(state, NodeState::Active);
+    assert_eq!(outcome, submitted(&mut registry, command));
+    let state = registry.view().nodes[&NodeId(1)].state;
+    assert_eq!(state, NodeState::Draining);
+
+    // One that comes at the end or after it is refused, and nobody waits
+    // for its answer.
+    let last = tick(&registry);
+    hang(&memory, &mut registry, last);
+    let request = registry.rehearse(tick(&registry));
+    memory.fail_next();
+    memory.pause(false);
+    let events = until_halted(&mut registry);
+    let refused = RegistryEvent::Refused {
+        request,
+        reason: SubmitError::Halted,
+    };
+    assert!(events.contains(&format!("{refused:?}")), "{events:?}");
+    let request = registry.rehearse(tick(&registry));
+    assert!(matches!(
+        answer(&mut registry, request),
+        RegistryEvent::Refused {
+            reason: SubmitError::Halted,
+            ..
+        }
+    ));
 }
 
 #[test]

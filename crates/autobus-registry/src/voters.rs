@@ -69,7 +69,7 @@ impl State {
         &mut self,
         slot: Slot,
         by: &ClientKey,
-        expect: &[ReplicaId],
+        expect: Slot,
         nodes: &[NodeId],
         changes: &mut Changes,
     ) -> Outcome {
@@ -77,10 +77,11 @@ impl State {
         if self.cluster.change.is_some() {
             return Err(Rejected::ChangePending);
         }
-        let mut voters = self.cluster.voters.clone();
-        if expect != voters {
-            return Err(Rejected::VotersChanged { voters });
+        let current = self.cluster.elected;
+        if expect != current {
+            return Err(Rejected::Changed { current });
         }
+        let mut voters = self.cluster.voters.clone();
         // Consensus would never accept more, and a recorded change blocks
         // all others.
         let is_possible = voters.len() + nodes.len() <= MAX_VOTERS;
@@ -148,12 +149,12 @@ impl Cluster {
             changes.cluster = true;
         }
         let due = |change: &mut Change| change.effective.is_some_and(|from| from <= slot);
-        let begins = self.change.take_if(due);
-        let begin = begins.is_some();
-        if let Some(change) = begins {
-            self.voters = change.voters;
-            changes.cluster = true;
-        }
-        Ok(begin)
+        let Some(change) = self.change.take_if(due) else {
+            return Ok(false);
+        };
+        self.voters = change.voters;
+        self.elected = slot;
+        changes.cluster = true;
+        Ok(true)
     }
 }
