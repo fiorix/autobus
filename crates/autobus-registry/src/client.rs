@@ -38,6 +38,9 @@ use crate::transfer::Snapshot;
 /// a payload of up to half a mebibyte while the disk is slow, and each
 /// answer can hold a view while the host is.
 pub(crate) const MAX_OPEN: usize = 256;
+/// The same for commands that are only tried out. One can take longer than a
+/// sync, and nothing else is done meanwhile.
+pub(crate) const MAX_REHEARSALS: usize = 4;
 /// Inputs taken in before the disk is asked again.
 const MAX_TURN: usize = 1_024;
 
@@ -61,6 +64,10 @@ const MAX_TURN: usize = 1_024;
 ///
 /// A request counts as open until its answer has been polled. With 256 open
 /// requests the next one is refused as busy.
+///
+/// Commands that are only rehearsed do not count there. They are tried out
+/// one at a time, with everything else that waits in between, and with four
+/// of them open the next one is refused as busy.
 ///
 /// Dropping the handle finishes what can be finished without another node,
 /// then waits for the thread, so that the directory is no longer in use
@@ -235,6 +242,8 @@ impl Drop for LocalRegistry {
 #[derive(Debug)]
 pub(crate) enum Input {
     Request(Request),
+    /// Asks what the only command of the proposal would do.
+    Rehearse(RequestId, Proposal),
     Peer(Origin, RegistryMessage),
     Probed(u64, Option<PeerId>),
     /// Nothing that follows counts.
@@ -270,6 +279,8 @@ pub(crate) struct Worker<F> {
     inputs: Receiver<Input>,
     waiting: Waiting,
     shared: Arc<Shared>,
+    /// What is still to be tried out, the oldest first.
+    rehearsals: VecDeque<(RequestId, Proposal)>,
     /// Only a turn changes it.
     deadline: Option<MonoTime>,
 }
@@ -294,6 +305,7 @@ pub(crate) fn connect<F: Files>(
         inputs,
         waiting: handle.waiting.clone(),
         shared: handle.shared.clone(),
+        rehearsals: VecDeque::new(),
     };
     Ok((handle, worker))
 }
@@ -313,6 +325,8 @@ struct Published {
     pending: BTreeSet<RequestId>,
     /// Admitted, answered and not polled.
     unread: usize,
+    /// Those of both that only try a command out.
+    rehearsals: BTreeSet<RequestId>,
     halted: bool,
 }
 
@@ -332,6 +346,7 @@ impl Handle {
                 events: VecDeque::new(),
                 pending: BTreeSet::new(),
                 unread: 0,
+                rehearsals: BTreeSet::new(),
                 halted: false,
             }),
             waker,
@@ -387,11 +402,11 @@ impl Handle {
         id
     }
 
-    /// Hands an admitted `request` to the thread.
-    fn send(&self, request: Request) {
+    /// Hands an admitted request to the thread.
+    fn send(&self, request: Input) {
         // The worker stops receiving only after it has answered every
         // admitted request, this one included.
-        let _ = self.inputs.send(Input::Request(request));
+        let _ = self.inputs.send(request);
     }
 
     /// The proposal of `commands` within the limits, so that nothing
@@ -428,23 +443,23 @@ impl Handle {
     /// Hands over `commands` to be put to consensus.
     fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
         let mut proposal = self.proposal(commands)?;
-        self.shared.admit(id)?;
+        self.shared.lock().admit(id)?;
         proposal.id.seq = self.next_proposal.fetch_add(1, Ordering::Relaxed);
-        self.send(Request::Submit {
+        self.send(Input::Request(Request::Submit {
             id,
             proposal: proposal.id,
             payload: Bytes::from(proposal.to_bytes()),
             // Only a boot speaks for nobody.
             boots: proposal.from.is_none(),
-        });
+        }));
         Ok(())
     }
 
     /// Hands over `command` to be tried out.
     fn try_rehearse(&self, id: RequestId, command: Command) -> Result<(), SubmitError> {
         let proposal = self.proposal(vec![command])?;
-        self.shared.admit(id)?;
-        self.send(Request::Rehearse { id, proposal });
+        self.shared.lock().admit_rehearsal(id)?;
+        self.send(Input::Rehearse(id, proposal));
         Ok(())
     }
 
@@ -484,9 +499,9 @@ impl RegistryClient for Handle {
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         let id = self.next_id();
-        let admitted = self.shared.admit(id);
+        let admitted = self.shared.lock().admit(id);
         if admitted.is_ok() {
-            self.send(Request::Barrier { id, started: now });
+            self.send(Input::Request(Request::Barrier { id, started: now }));
         }
         self.report(id, admitted);
         id
@@ -496,7 +511,10 @@ impl RegistryClient for Handle {
         let event = {
             let mut published = self.shared.lock();
             let event = published.events.pop_front()?;
-            published.unread -= usize::from(is_answer(&event));
+            if let Some(request) = answered(&event) {
+                published.unread -= 1;
+                published.rehearsals.remove(&request);
+            }
             event
         };
         if let RegistryEvent::Completed { outcomes, .. } = &event {
@@ -533,17 +551,6 @@ impl Shared {
     /// Refuses everything once the registry has halted.
     fn check(&self) -> Result<(), SubmitError> {
         self.lock().check()
-    }
-
-    /// Makes `id` a request that is owed an answer.
-    fn admit(&self, id: RequestId) -> Result<(), SubmitError> {
-        let mut published = self.lock();
-        published.check()?;
-        if published.pending.len() + published.unread >= MAX_OPEN {
-            return Err(SubmitError::Busy);
-        }
-        published.pending.insert(id);
-        Ok(())
     }
 
     pub fn publish(&self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
@@ -585,6 +592,28 @@ impl Published {
         }
     }
 
+    /// Makes `id` a request that is owed an answer.
+    fn admit(&mut self, id: RequestId) -> Result<(), SubmitError> {
+        self.check()?;
+        if self.pending.len() + self.unread - self.rehearsals.len() >= MAX_OPEN {
+            return Err(SubmitError::Busy);
+        }
+        self.pending.insert(id);
+        Ok(())
+    }
+
+    /// The same for one that only tries a command out. Neither kind takes
+    /// room from the other.
+    fn admit_rehearsal(&mut self, id: RequestId) -> Result<(), SubmitError> {
+        self.check()?;
+        if self.rehearsals.len() >= MAX_REHEARSALS {
+            return Err(SubmitError::Busy);
+        }
+        self.pending.insert(id);
+        self.rehearsals.insert(id);
+        Ok(())
+    }
+
     fn push(&mut self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
         if let Some(view) = view {
             self.view = view;
@@ -600,31 +629,29 @@ impl Published {
                 }
                 event => event,
             };
-            if let RegistryEvent::Completed { request, .. }
-            | RegistryEvent::Rehearsed { request, .. }
-            | RegistryEvent::Barrier { request, .. }
-            | RegistryEvent::Unknown { request }
-            | RegistryEvent::Refused { request, .. } = &event
-            {
+            if let Some(request) = answered(&event) {
+                self.pending.remove(&request);
+                self.unread += 1;
+            } else if let RegistryEvent::Refused { request, .. } = &event {
                 self.pending.remove(request);
+                self.rehearsals.remove(request);
             }
-            self.unread += usize::from(is_answer(&event));
             self.events.push_back(event);
         }
     }
 }
 
-/// Whether `event` answers a request that was admitted. A refusal does not
-/// count: it holds nothing, and it has to get through when no more requests
-/// are admitted.
-fn is_answer(event: &RegistryEvent) -> bool {
-    matches!(
-        event,
-        RegistryEvent::Completed { .. }
-            | RegistryEvent::Rehearsed { .. }
-            | RegistryEvent::Barrier { .. }
-            | RegistryEvent::Unknown { .. }
-    )
+/// The admitted request that `event` answers. A refusal does not count: it
+/// holds nothing, and it has to get through when no more requests are
+/// admitted.
+fn answered(event: &RegistryEvent) -> Option<RequestId> {
+    match event {
+        RegistryEvent::Completed { request, .. }
+        | RegistryEvent::Rehearsed { request, .. }
+        | RegistryEvent::Barrier { request, .. }
+        | RegistryEvent::Unknown { request } => Some(*request),
+        _ => None,
+    }
 }
 
 impl<F: Files> Worker<F> {
@@ -671,6 +698,9 @@ impl<F: Files> Worker<F> {
             taken += 1;
             match input {
                 Input::Request(request) => self.engine.request(now, request, &mut events),
+                Input::Rehearse(request, proposal) => {
+                    self.rehearsals.push_back((request, proposal));
+                }
                 Input::Peer(origin, message) => {
                     self.waiting.took(&message);
                     self.engine.deliver(now, origin, message);
@@ -699,9 +729,30 @@ impl<F: Files> Worker<F> {
             self.shared.halt(reason, events, rest);
             return false;
         }
+        self.rehearse(stops, &mut events);
         let view = self.engine.registry().view();
         self.shared.publish(view, events);
         !stops
+    }
+
+    /// Tries out the command that waits longest, or `all` of them if there is
+    /// no other turn. What arrives meanwhile gets one before the next.
+    fn rehearse(&mut self, all: bool, events: &mut Vec<RegistryEvent>) {
+        let count = if all { self.rehearsals.len() } else { 1 };
+        let count = count.min(self.rehearsals.len());
+        for (request, proposal) in self.rehearsals.drain(..count) {
+            events.push(match self.engine.registry().rehearse(&proposal) {
+                Some((slot, outcome)) => RegistryEvent::Rehearsed {
+                    request,
+                    slot,
+                    outcome,
+                },
+                None => RegistryEvent::Unknown { request },
+            });
+        }
+        if !self.rehearsals.is_empty() {
+            self.deadline = Some(self.engine.now());
+        }
     }
 
     /// Waits for something to take in, or until something is due.

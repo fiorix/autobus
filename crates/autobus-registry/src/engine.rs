@@ -87,11 +87,6 @@ pub(crate) enum Request {
         /// Whether it asks for the boot of this node.
         boots: bool,
     },
-    /// Asks what the only command of `proposal` would do.
-    Rehearse {
-        id: RequestId,
-        proposal: Proposal,
-    },
     Barrier {
         id: RequestId,
         started: MonoTime,
@@ -660,16 +655,6 @@ impl<F: Files> Engine<F> {
                     payload,
                     boots,
                     sender: None,
-                });
-            }
-            Request::Rehearse { id, proposal } => {
-                events.push(match self.registry.rehearse(&proposal) {
-                    Some((slot, outcome)) => RegistryEvent::Rehearsed {
-                        request: id,
-                        slot,
-                        outcome,
-                    },
-                    None => RegistryEvent::Unknown { request: id },
                 });
             }
             Request::Barrier { id, started } => {
