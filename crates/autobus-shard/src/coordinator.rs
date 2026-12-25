@@ -5785,6 +5785,52 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_of_an_earlier_boot_is_not_taken_for_that_of_the_present_one() {
+        let shown = |applied, second: u64| {
+            with_nodes(
+                handoff(3, Phase::Closing, applied, |_| {}),
+                &[
+                    (1, node_view(true, 20)),
+                    (2, node_view(true, second)),
+                    (3, node_view(true, 7)),
+                ],
+            )
+        };
+        let said = |boot: u64, tail: u64| {
+            let mut said = answer(2, false, tail);
+            said.fence.answered_by = incarnation(2, boot);
+            Reply::Sealed(said)
+        };
+        // The second booted again. What its earlier boot had said was held
+        // up, and comes when the view shows the new one.
+        let mut coordinator = Coordinator::new(me(), shown(23, 6));
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), shown(23, 6), &mut out);
+        coordinator.on_view(at(100), shown(24, 30), &mut out);
+        coordinator.on_reply(at(101), said(6, 50), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(600), &mut out);
+        assert!(seals(&out).contains(&(2, 9)), "{out:?}");
+        // The new one holds less. A repeat of the old answer after that
+        // does not take its place, and it is not asked any more.
+        coordinator.on_reply(at(601), said(30, 40), &mut out);
+        coordinator.on_reply(at(602), said(6, 50), &mut out);
+        out.clear();
+        coordinator.on_timeout(at(1_200), &mut out);
+        assert!(!seals(&out).iter().any(|(node, _)| *node == 2), "{out:?}");
+        out.clear();
+        coordinator.on_reply(at(1_201), Reply::Sealed(answer(1, false, 30)), &mut out);
+        coordinator.on_reply(at(1_202), Reply::Sealed(answer(3, false, 30)), &mut out);
+        let commands = proposals(&out).pop().expect("a proposal");
+        let [Command::Decided { answers, .. }] = &commands[..] else {
+            panic!("expected Decided, got {commands:?}");
+        };
+        let second = answers.iter().find(|a| a.fence.member.node == NodeId(2));
+        let tail = second.and_then(|answer| answer.tail.as_ref());
+        assert_eq!(tail.map(|tail| tail.tail), Some(offset(40)));
+    }
+
+    #[test]
     fn only_a_node_that_can_keep_a_copy_is_a_spare() {
         // Node 4 holds no data by its roles, node 5 is on its way out, and
         // node 6 is down. Nobody can stand in for node 3.

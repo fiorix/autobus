@@ -3347,6 +3347,81 @@ fn another_node_makes_the_copies_of_one_that_never_returns() {
 }
 
 #[test]
+fn a_member_that_comes_back_with_its_records_goes_on_record() {
+    // It was only cut off and never restarted, or its process ended.
+    for crashes in [false, true] {
+        let mut cluster = Cluster::strict(4);
+        let old = cluster.sequencer("orders").expect("an epoch");
+        for _ in 0..3 {
+            cluster.publish(old, "orders", None).expect("acknowledged");
+        }
+        let shard = shard_of(&queue("orders"), SHARDS);
+        let epoch = |cluster: &Cluster| {
+            let view = cluster.view();
+            (*view.shard(shard).expect("known").epochs[0]).clone()
+        };
+        let away = epoch(&cluster)
+            .replicas
+            .iter()
+            .map(|member| member.node.0)
+            .find(|node| *node != old)
+            .expect("another member");
+        let others: Vec<u64> = cluster.nodes().filter(|node| *node != away).collect();
+        // Before it has said that the records are on its disk.
+        for other in &others {
+            cluster.cut(away, *other);
+        }
+        if crashes {
+            cluster.pass(1_000);
+            cluster.crash(away);
+        }
+        for _ in 0..20 {
+            cluster.pass(1_000);
+        }
+        // It is recovered without it: nobody is waited for that is not
+        // needed, and nobody knows what the member has.
+        let listed = |cluster: &Cluster| {
+            let epoch = epoch(cluster);
+            assert_eq!(epoch.phase, Phase::Recovered, "{crashes}");
+            let own = epoch.locations.iter().filter(|copy| copy.node.0 == away);
+            own.map(|copy| (copy.range.first().get(), copy.range.last().get()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&cluster), [], "{crashes}");
+        let told = |cluster: &Cluster| {
+            let log = cluster.log.borrow();
+            let told = log.applied.iter().filter_map(|(command, outcome)| {
+                matches!(command, Command::Repaired { .. }).then_some(outcome.is_ok())
+            });
+            told.collect::<Vec<_>>()
+        };
+        let before = told(&cluster).len();
+        for other in &others {
+            cluster.heal(away, *other);
+        }
+        if crashes {
+            cluster.start(away);
+        }
+        for _ in 0..5 {
+            cluster.pass(1_000);
+        }
+        assert_eq!(listed(&cluster), [(1, 3)], "{crashes}");
+        // Each epoch it was away for is told once, and after another start
+        // there is nothing left to tell.
+        let after = told(&cluster);
+        assert!(after[before..].iter().all(|taken| *taken), "{after:?}");
+        assert!(after.len() - before <= SHARDS as usize, "{after:?}");
+        cluster.crash(away);
+        cluster.start(away);
+        for _ in 0..20 {
+            cluster.pass(1_000);
+        }
+        let own = told(&cluster).len();
+        assert_eq!(own, after.len(), "{crashes}");
+    }
+}
+
+#[test]
 fn a_node_that_is_behind_catches_up_before_it_turns_a_cursor_away() {
     let mut cluster = Cluster::of(4);
     let old = cluster.sequencer("orders").expect("an epoch");
