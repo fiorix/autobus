@@ -822,7 +822,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         if valid_end > confirmed {
             ends.push((part, valid_end));
         }
-        file.unknown |= unreadable || (resync && end > valid_end);
+        file.unknown |= resync && end > valid_end;
         if file.unknown {
             eprintln!("{path} has a block that nobody can make out");
         }

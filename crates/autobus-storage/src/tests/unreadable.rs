@@ -337,6 +337,47 @@ pub(super) fn on_record(d: &Memory) -> State {
     journal.unwrap().state
 }
 
+// The header says what the block has, also where the disk does not give the
+// records back.
+#[test]
+fn a_file_goes_with_the_records_that_did_not_read() {
+    let cfg = Config {
+        max_payload: 8192,
+        buffer_bytes: 1 << 16,
+        segment_bytes: 1 << 15,
+        partition_bytes: 1 << 15,
+        index_bytes: 1 << 17,
+        ..config()
+    };
+    let d = Memory::default();
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    let StoreOp::Append(mut op) = append(1, 1) else {
+        unreachable!()
+    };
+    op.records = vec![Record::new(RecordFields {
+        position: record(1).position(),
+        queue: record(1).queue().clone(),
+        timestamp_ms: 10,
+        headers: Bytes::new(),
+        payload: vec![1; 8000].into(),
+        msg_id: None,
+    })];
+    call(&mut s, StoreOp::Append(op)).unwrap();
+    call(&mut s, StoreOp::Flush).unwrap();
+    drop(s);
+    d.inject(Fault::ReadError(8000));
+    let mut s = d.open(cfg).unwrap();
+    assert_eq!(s.startup().epochs[0].unavailable, [range(1, 1)]);
+    assert_eq!(s.pin_usage().unreadable_bytes, 0);
+    call(&mut s, StoreOp::BeginBoot(boot(20))).unwrap();
+    remove(&mut s);
+    assert_eq!(parts(&d), [1]);
+    raise(&mut s, 1);
+    remove(&mut s);
+    assert_eq!(parts(&d), []);
+}
+
 // Nothing else is in the file, and nobody tells of any floor.
 #[test]
 fn a_file_of_which_nothing_reads_does_not_go_with_the_boot() {
