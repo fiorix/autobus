@@ -164,14 +164,17 @@ fn it_tells_a_client_what_a_real_registry_tells_it() {
                 if !flying.is_empty() {
                     registry.land(&flying.iter().map(|flight| flight.id).collect::<Vec<_>>());
                 }
+                // Nobody votes but the node itself, and it says so when it
+                // first runs, before any barrier.
+                if !barriers.is_empty() {
+                    registry.set_voters_hold_all(N1, true);
+                }
                 // What was asked for before the slot was decided needs no
                 // more than what was there.
                 for barrier in barriers {
                     assert!(registry.pass_barrier(barrier));
                 }
                 registry.advance(N1, u64::MAX);
-                // Nobody votes but the node itself, and it says so when it
-                // first runs.
                 registry.set_voters_hold_all(N1, true);
             };
             match random.below(13) {

@@ -778,7 +778,12 @@ impl<F: Files> Engine<F> {
         let holds_all = self.voters_hold_all();
         if holds_all != self.holds_all {
             self.holds_all = holds_all;
-            events.push(RegistryEvent::VotersHoldAll(holds_all));
+            // Whoever waits for a barrier goes by it from then on, and other
+            // voters may have begun in this very turn.
+            let is_barrier = |event: &_| matches!(event, RegistryEvent::Barrier { .. });
+            let first = events.iter().position(is_barrier);
+            let at = first.unwrap_or(events.len());
+            events.insert(at, RegistryEvent::VotersHoldAll(holds_all));
         }
         Ok(())
     }
