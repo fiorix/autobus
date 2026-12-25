@@ -3291,6 +3291,9 @@ fn write_shard_info_text(out: &mut impl Write, info: &ShardInfoResponse) -> io::
                     "    tail: clean={} floor={} tail={} committed={} retained_bytes={}",
                     t.clean, t.floor, t.tail, t.committed, t.retained_bytes
                 )?;
+                if let Some(boot) = me.reported_by {
+                    write!(out, " reported_by={boot}")?;
+                }
                 if !t.beyond.is_empty() {
                     let ranges: Vec<String> = t
                         .beyond

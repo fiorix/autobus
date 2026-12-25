@@ -3041,6 +3041,7 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
                                 committed: off(40),
                                 retained_bytes: 4_096,
                             }),
+                            reported_by: Some(Slot(27)),
                         },
                         MemberEvidence::default(),
                         MemberEvidence::default(),
@@ -3192,6 +3193,10 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         .find(|line| line.trim_start().starts_with("tail:"))
         .expect("separate tail line");
     assert!(tail_line.contains("clean=true"));
+    assert!(
+        tail_line.contains("reported_by=27"),
+        "tail_line={tail_line}"
+    );
     assert!(!tail_line.contains("fenced_by"));
     assert!(!tail_line.contains("answered_by"));
     assert!(read_stdout.contains("receipt: holder="));
@@ -3216,6 +3221,11 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     let read_info: ShardInfoResponse =
         serde_json::from_slice(&read_json_out.stdout).expect("read shard info json");
     assert_eq!(read_info.epochs[0].final_commit, Some(40));
+    assert_eq!(read_info.epochs[0].member_evidence[0].reported_by, Some(27));
+    assert!(
+        read_json_str.contains(r#""reported_by":27"#),
+        "json={read_json_str}"
+    );
 
     // 2. Admin `shard info` (text & JSON) includes operator keys and reasons.
     let admin_text = run_cli(
@@ -4105,6 +4115,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                             committed: off(100),
                             retained_bytes: 4_096,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -4122,6 +4133,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                             committed: off(80),
                             retained_bytes: 2_048,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence::default(),
                 ],
@@ -4183,6 +4195,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                             committed: off(5),
                             retained_bytes: 256,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: None,
@@ -4195,6 +4208,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                             committed: off(60),
                             retained_bytes: 2_048,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: None,
@@ -4207,6 +4221,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                             committed: off(5),
                             retained_bytes: 256,
                         }),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()
@@ -4943,6 +4958,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
                         committed: off(4),
                         retained_bytes: 400,
                     }),
+                    ..MemberEvidence::default()
                 },
                 MemberEvidence {
                     fence: None,
@@ -4955,6 +4971,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
                         committed: off(4),
                         retained_bytes: 400,
                     }),
+                    ..MemberEvidence::default()
                 },
                 MemberEvidence {
                     fence: None,
@@ -4967,6 +4984,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
                         committed: off(4),
                         retained_bytes: 400,
                     }),
+                    ..MemberEvidence::default()
                 },
             ],
             ..EpochEvidence::default()
@@ -5459,10 +5477,12 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                     MemberEvidence {
                         fence: Some(mk_fence(k1, inc(1, 11))),
                         tail: Some(mk_tail(false, 80)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k1, inc(2, 12))),
                         tail: Some(mk_tail(false, 60)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence::default(),
                 ],
@@ -5523,14 +5543,17 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                     MemberEvidence {
                         fence: Some(mk_fence(k2, inc(1, 11))),
                         tail: Some(mk_tail(true, 100)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k2, inc(2, 12))),
                         tail: Some(mk_tail(true, 100)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k2, inc(3, 13))),
                         tail: Some(mk_tail(false, 100)),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()
@@ -5589,14 +5612,17 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                     MemberEvidence {
                         fence: Some(mk_fence(k3, inc(1, 11))),
                         tail: Some(mk_tail(false, 70)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k3, inc(2, 12))),
                         tail: Some(mk_tail(false, 70)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k3, inc(3, 13))),
                         tail: Some(mk_tail(false, 100)),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()
@@ -5655,14 +5681,17 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                     MemberEvidence {
                         fence: Some(mk_fence(k4, inc(1, 11))),
                         tail: Some(mk_tail(false, 40)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k4, inc(2, 12))),
                         tail: Some(mk_tail(false, 40)),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(mk_fence(k4, inc(3, 13))),
                         tail: Some(mk_tail(false, 60)),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()

@@ -3142,6 +3142,9 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 // A read that may wait stays until it has something to
                 // deliver or its time is up.
                 Step::Idle if !read.reader.has_items() && now < read.deadline => {
+                    // Who could not serve a stretch may have it by the time
+                    // the read goes on.
+                    read.failed = (None, BTreeSet::new());
                     // Nobody tells this node of a commit in an epoch it
                     // has no part in, so it asks for as long as it waits.
                     match read.ask {

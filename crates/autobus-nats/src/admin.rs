@@ -2843,6 +2843,9 @@ pub struct MemberEvidenceInfo {
     /// Flushed tail report, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<TailReportInfo>,
+    /// Boot slot that gave `tail`, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by: Option<u64>,
 }
 
 /// Recorded proof that a superseded sequencer stopped advancing commit.
@@ -3327,7 +3330,7 @@ fn build_epoch_info(
         .iter()
         .filter_map(|inc| {
             let me = epoch.evidence_of(inc.node)?;
-            if me.fence.is_none() && me.tail.is_none() {
+            if me.fence.is_none() && me.tail.is_none() && me.reported_by.is_none() {
                 return None;
             }
             Some(MemberEvidenceInfo {
@@ -3335,6 +3338,7 @@ fn build_epoch_info(
                 incarnation: inc.to_string(),
                 fence: me.fence.as_ref().map(FenceReceiptInfo::from),
                 tail: me.tail.as_ref().map(TailReportInfo::from),
+                reported_by: me.reported_by.map(|s| s.0),
             })
         })
         .collect();
@@ -4551,6 +4555,7 @@ mod tests {
                         committed: off(100),
                         retained_bytes: 8_192,
                     }),
+                    reported_by: Some(Slot(19)),
                 },
                 MemberEvidence {
                     fence: Some(FenceReceipt {
@@ -4560,6 +4565,7 @@ mod tests {
                         applied: Slot(21),
                     }),
                     tail: None,
+                    ..MemberEvidence::default()
                 },
                 MemberEvidence::default(),
             ],
@@ -4632,10 +4638,16 @@ mod tests {
         let tail_json = serde_json::to_string(t0).expect("tail json");
         assert!(!tail_json.contains("fenced_by"));
         assert!(!tail_json.contains("answered_by"));
+        assert_eq!(read_ep.member_evidence[0].reported_by, Some(19));
+        let me0_json = serde_json::to_string(&read_ep.member_evidence[0]).expect("me0 json");
+        assert!(me0_json.contains(r#""reported_by":19"#));
         assert_eq!(read_ep.member_evidence[1].node_id, 2);
         let f1 = read_ep.member_evidence[1].fence.as_ref().expect("fence 2");
         assert_eq!(f1.fenced_by, inc(2, 19).to_string());
         assert!(read_ep.member_evidence[1].tail.is_none());
+        assert_eq!(read_ep.member_evidence[1].reported_by, None);
+        let me1_json = serde_json::to_string(&read_ep.member_evidence[1]).expect("me1 json");
+        assert!(!me1_json.contains("reported_by"));
 
         let read_stop = read_ep.stop_evidence.as_ref().expect("stop");
         assert_eq!(read_stop.kind, "operator");
@@ -5108,6 +5120,7 @@ mod tests {
                             committed: off(100),
                             retained_bytes: 4_096,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: Some(FenceReceipt {
@@ -5125,6 +5138,7 @@ mod tests {
                             committed: off(80),
                             retained_bytes: 2_048,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence::default(),
                 ],
@@ -5556,6 +5570,7 @@ mod tests {
                         MemberEvidence {
                             fence: Some(mk_fence(k1, inc(1, 11))),
                             tail: Some(mk_tail(true, 90)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence::default(),
                         MemberEvidence::default(),
@@ -5597,6 +5612,7 @@ mod tests {
                         MemberEvidence {
                             fence: Some(mk_fence(k2, inc(1, 11))),
                             tail: Some(mk_tail(false, 40)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence::default(),
                         MemberEvidence::default(),
@@ -5637,10 +5653,12 @@ mod tests {
                         MemberEvidence {
                             fence: Some(mk_fence(k3, inc(1, 11))),
                             tail: Some(mk_tail(false, 80)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: Some(mk_fence(k3, inc(2, 12))),
                             tail: Some(mk_tail(false, 60)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence::default(),
                     ],
@@ -5701,14 +5719,17 @@ mod tests {
                         MemberEvidence {
                             fence: Some(mk_fence(k4, inc(1, 11))),
                             tail: Some(mk_tail(true, 100)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: Some(mk_fence(k4, inc(2, 12))),
                             tail: Some(mk_tail(true, 100)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: Some(mk_fence(k4, inc(3, 13))),
                             tail: Some(mk_tail(false, 100)),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -5772,6 +5793,7 @@ mod tests {
                         MemberEvidence {
                             fence: Some(mk_fence(k5, inc(1, 11))),
                             tail: Some(mk_tail(false, 20)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: Some(mk_fence(k5, inc(2, 12))),
@@ -5779,10 +5801,12 @@ mod tests {
                                 beyond: vec![range(31, 50)],
                                 ..mk_tail(false, 20)
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: Some(mk_fence(k5, inc(3, 13))),
                             tail: Some(mk_tail(false, 60)),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -6156,6 +6180,7 @@ mod tests {
                     members: vec![MemberEvidence {
                         fence: None,
                         tail: Some(mk_tail(false, 50)),
+                        ..MemberEvidence::default()
                     }],
                     ..EpochEvidence::default()
                 }),
@@ -6210,10 +6235,12 @@ mod tests {
                         MemberEvidence {
                             fence: None,
                             tail: Some(mk_tail(false, 20)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
                             tail: Some(mk_tail(false, 20)),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -6269,10 +6296,12 @@ mod tests {
                         MemberEvidence {
                             fence: None,
                             tail: Some(mk_tail(false, 20)),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
                             tail: Some(mk_tail(false, 40)),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -6520,6 +6549,7 @@ mod tests {
                             committed: off(4),
                             retained_bytes: 400,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: None,
@@ -6532,6 +6562,7 @@ mod tests {
                             committed: off(4),
                             retained_bytes: 400,
                         }),
+                        ..MemberEvidence::default()
                     },
                     MemberEvidence {
                         fence: None,
@@ -6544,6 +6575,7 @@ mod tests {
                             committed: off(4),
                             retained_bytes: 400,
                         }),
+                        ..MemberEvidence::default()
                     },
                 ],
                 ..EpochEvidence::default()
@@ -6910,6 +6942,7 @@ mod tests {
                                 committed: off(4),
                                 retained_bytes: 400,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -6922,6 +6955,7 @@ mod tests {
                                 committed: off(4),
                                 retained_bytes: 400,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -6934,6 +6968,7 @@ mod tests {
                                 committed: off(4),
                                 retained_bytes: 400,
                             }),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -6989,6 +7024,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -7001,6 +7037,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -7013,6 +7050,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 2_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -7068,6 +7106,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -7080,6 +7119,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -7092,6 +7132,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 2_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()
@@ -7138,6 +7179,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -7150,6 +7192,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                         MemberEvidence {
                             fence: None,
@@ -7162,6 +7205,7 @@ mod tests {
                                 committed: off(10),
                                 retained_bytes: 1_000,
                             }),
+                            ..MemberEvidence::default()
                         },
                     ],
                     ..EpochEvidence::default()

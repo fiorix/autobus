@@ -96,7 +96,8 @@ impl MemberEvidence {
             .is_none_or(|known| match boot.cmp(&self.reported_by) {
                 Ordering::Greater => can_follow(known, &said),
                 Ordering::Less => can_follow(&said, known),
-                Ordering::Equal => true,
+                // Nothing says in which order one boot gave them.
+                Ordering::Equal => can_follow(known, &said) || can_follow(&said, known),
             });
         if !agree {
             return Err(refused);
@@ -266,8 +267,8 @@ fn sound(durable: Offset, said: &TailReport) -> Option<TailReport> {
     })
 }
 
-// Whether a later boot of the member that reported `known` can report
-// `said`. A fenced member accepts nothing more: nothing joins a clean tail,
+// Whether the member that reported `known` can report `said` later. A fenced
+// member accepts nothing more: nothing joins a clean tail,
 // it stays or damage takes from it, and nothing makes a dirty one clean.
 fn can_follow(known: &TailReport, said: &TailReport) -> bool {
     match (known.clean, said.clean) {
@@ -537,6 +538,15 @@ mod tests {
             report(true, 6)
         );
         assert_eq!(after(report(false, 9), 4, report(true, 8)), refused);
+        // Two reports of one boot may have been given in either order. The
+        // first that came stays, and no order makes these two true.
+        for said in [report(true, 9), report(true, 7), report(false, 9)] {
+            assert_eq!(after(report(true, 8), 5, said.clone()), refused);
+            assert_eq!(after(said, 5, report(true, 8)), refused);
+        }
+        let (whole, damaged) = (report(true, 8), report(false, 6));
+        assert_eq!(tail(after(whole.clone(), 5, damaged.clone())), whole);
+        assert_eq!(tail(after(damaged.clone(), 5, whole)), damaged);
         // A clean tail below what the member proved durable is none.
         let short = answer(1, Some(report(true, 3)));
         assert_eq!(MemberEvidence::default().merged(offset(4), &short), refused);

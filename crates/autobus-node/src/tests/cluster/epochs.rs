@@ -1,7 +1,9 @@
 //! Epochs that end in every way one can: what is kept, what is given up,
 //! and who is told.
 
+use autobus_core::id::Epoch;
 use autobus_core::range::LossRange;
+use autobus_core::record::RecordFields;
 use autobus_core::registry::{
     CommitReport, DurableReport, EpochView, ExpectedState, Rejected, ReviewedEnd, StopEvidence,
 };
@@ -2840,4 +2842,261 @@ fn a_shard_takes_writes_with_one_member_down_and_the_disk_of_another_stuck() {
 #[test]
 fn a_shard_takes_writes_with_one_member_down_and_the_disk_of_its_stand_in_stuck() {
     writes_go_on_with_a_stuck_disk(Stuck::StandIn, true);
+}
+
+// What a message without an ID counts for against the limit on writes
+// behind an epoch that is not recovered. From token 100 on, where these
+// tests begin, all are of one size.
+fn charged(token: u64) -> u64 {
+    let record = Record::new(RecordFields {
+        position: Position::new(GENERATION, Epoch::FIRST, just(1).first()).expect("the first"),
+        queue: queue("orders"),
+        timestamp_ms: 0,
+        msg_id: None,
+        headers: Bytes::new(),
+        payload: Bytes::from(format!("payload-{token}")),
+    });
+    record.encoded_len() as u64
+}
+
+impl Cluster {
+    // The first sequencer died. Its epoch has an end, and for now nobody
+    // gets to make the copy that is missing. The epochs after it may take
+    // five messages together, and lack one byte for a sixth.
+    fn with_room_for_five() -> Self {
+        let (mut cluster, [old, ..]) = Self::with_records(2);
+        cluster.token = 99;
+        let cap = 6 * charged(100) - 1;
+        let low = |settings: &mut Settings| settings.unrecovered_write_cap_bytes = cap;
+        let changed = cluster.log.borrow_mut().registry.change_settings(low);
+        changed.expect("a valid limit");
+        cluster.lost.extend(["Verify", "Repair"]);
+        cluster.crash(old);
+        cluster.seconds(10);
+        assert_eq!(cluster.phases(), [Phase::Decided, Phase::Open]);
+        cluster
+    }
+
+    fn phases(&self) -> Vec<Phase> {
+        let epochs = self.epochs("orders");
+        epochs.iter().map(|epoch| epoch.phase).collect()
+    }
+
+    // Publishes to whoever sequences, a message a second.
+    fn one_by_one(&mut self, count: u64) -> Vec<Acked> {
+        let publish = |_| {
+            let sequencer = self.sequencer("orders").expect("an epoch");
+            let outcome = self.publish(sequencer, "orders", None);
+            self.pass(1_000);
+            outcome
+        };
+        (0..count).map(publish).collect()
+    }
+
+    // The messages since token 100 that are on any disk, also on one of a
+    // node that is down, with the nodes that have them.
+    fn since_100(&self) -> BTreeMap<u64, Vec<u64>> {
+        let with = |token: u64| {
+            let on = |node: &u64| self.on_disk(*node, token).is_some();
+            (token, self.nodes().filter(on).collect::<Vec<_>>())
+        };
+        let all = (100..=self.token).map(with);
+        all.filter(|(_, nodes)| !nodes.is_empty()).collect()
+    }
+}
+
+#[test]
+fn a_reseat_behind_an_unrepaired_epoch_leaves_what_is_left_of_the_room() {
+    let full = Err(PublishError::WriteCapReached);
+    let mut cluster = Cluster::with_room_for_five();
+    assert_eq!(
+        cluster.one_by_one(2),
+        [Ok((2, 1, false)), Ok((2, 2, false))]
+    );
+    // One member is out of reach of the sequencer. The third message is
+    // stored by the two others, and the shard gets a new epoch. Nothing is
+    // stored in that before the one between has an end as well.
+    let [next, other, third] = cluster.copies("orders");
+    cluster.cut(next, other);
+    let members = cluster.reseated();
+    assert!(!members.contains(&other));
+    assert_eq!(
+        cluster.phases(),
+        [Phase::Decided, Phase::Closing, Phase::Open]
+    );
+    let too_early = Err(PublishError::RecoveryInProgress);
+    assert_eq!(cluster.one_by_one(1), [too_early]);
+    let between = cluster.epochs("orders").swap_remove(1);
+    let end = between.decision.expect("an end").end;
+    assert_eq!((between.phase, end.get()), (Phase::Decided, 3));
+    // Three of the five are used, and two are left.
+    let taken = cluster.one_by_one(5);
+    let two = [Ok((3, 1, false)), Ok((3, 2, false))];
+    assert_eq!(taken[..2], two);
+    assert_eq!(taken[2..], [full; 3]);
+    let stored = cluster.since_100();
+    let tokens: Vec<u64> = stored.keys().copied().collect();
+    assert_eq!(tokens, [100, 101, 102, 104, 105]);
+    for token in [104, 105] {
+        let mut members = members.to_vec();
+        members.sort_unstable();
+        assert_eq!(stored[&token], members);
+    }
+    // One more epoch leaves nothing, also where its sequencer died and
+    // did not say what it had taken.
+    cluster.crash(members[0]);
+    cluster.seconds(20);
+    assert_eq!(
+        cluster.phases()[1..],
+        [Phase::Decided, Phase::Decided, Phase::Open]
+    );
+    assert_eq!(cluster.one_by_one(3), [full; 3]);
+    assert_eq!(cluster.since_100(), stored);
+    // With the copies made there is no limit any more.
+    cluster.lost.clear();
+    cluster.seconds(60);
+    assert_eq!(cluster.phases()[..3], [Phase::Recovered; 3]);
+    let taken = cluster.one_by_one(8);
+    let all = (1..=8).map(|offset| Ok((4, offset, false)));
+    assert_eq!(taken, all.collect::<Vec<_>>());
+    let read = cluster.read(third, "orders");
+    let before = ["1:1", "1:2", "2:1", "2:2", "2:3", "3:1", "3:2"];
+    assert_eq!(read[..7], before);
+    assert_eq!(read.len(), 15);
+}
+
+#[test]
+fn what_a_dead_sequencer_took_leaves_no_room_until_its_epoch_has_an_end() {
+    let full = Err(PublishError::WriteCapReached);
+    let mut cluster = Cluster::with_room_for_five();
+    assert_eq!(
+        cluster.one_by_one(2),
+        [Ok((2, 1, false)), Ok((2, 2, false))]
+    );
+    // A third message gets to one member. Then the sequencer dies, and
+    // nobody knows how much it took. For now its epoch gets no end.
+    let [next, other, third] = cluster.copies("orders");
+    cluster.log.borrow_mut().loses_seals = true;
+    cluster.submit(next, "orders", None);
+    let kept = cluster.hold_back(next, |sent| store_to(sent) == Some(third));
+    assert_eq!(kept.len(), 1);
+    cluster.crash(next);
+    cluster.seconds(8);
+    assert_eq!(
+        cluster.phases(),
+        [Phase::Decided, Phase::Closing, Phase::Open]
+    );
+    let too_early = Err(PublishError::RecoveryInProgress);
+    assert_eq!(cluster.one_by_one(8), [too_early; 8]);
+    let before = cluster.since_100();
+    assert_eq!(before.keys().copied().collect::<Vec<_>>(), [100, 101, 102]);
+    assert_eq!(before[&102], [other]);
+    // It ends where both that are left are. The third message is not kept
+    // and takes no room.
+    cluster.log.borrow_mut().loses_seals = false;
+    cluster.seconds(5);
+    let between = cluster.epochs("orders").swap_remove(1);
+    let end = between.decision.expect("an end").end;
+    assert_eq!((between.phase, end.get()), (Phase::Decided, 2));
+    let taken = cluster.one_by_one(6);
+    let three = [1, 2, 3].map(|offset| Ok((3, offset, false)));
+    assert_eq!(taken[..3], three);
+    assert_eq!(taken[3..], [full; 3]);
+    let since: Vec<u64> = cluster.since_100().into_keys().skip(3).collect();
+    assert_eq!(since, [111, 112, 113]);
+    cluster.lost.clear();
+    cluster.seconds(60);
+    let read = cluster.read(third, "orders");
+    assert_eq!(read, ["1:1", "1:2", "2:1", "2:2", "3:1", "3:2", "3:3"]);
+}
+
+#[test]
+fn what_a_clean_end_drops_takes_no_room() {
+    let mut cluster = Cluster::with_room_for_five();
+    let [next, others @ ..] = cluster.copies("orders");
+    // Records do not get from the sequencer to the others, so all that it
+    // takes is on its own disk alone.
+    for other in others {
+        cluster.full.insert((next, other, LinkClass::Data));
+    }
+    for _ in 0..7 {
+        cluster.submit(next, "orders", None);
+    }
+    cluster.seconds(10);
+    cluster.full.clear();
+    cluster.seconds(5);
+    let outcomes = cluster.acks(next).into_iter().map(|(_, outcome)| outcome);
+    let (full, unknown) = (PublishError::WriteCapReached, PublishError::UnknownOutcome);
+    let told: Vec<_> = outcomes
+        .map(|outcome| outcome.expect_err("one copy"))
+        .collect();
+    assert_eq!(told, [[full; 2].as_slice(), &[unknown; 5]].concat());
+    let end = cluster.epochs("orders").swap_remove(1).decision;
+    assert_eq!(end.expect("an end").end, Offset::ZERO);
+    // The others had nothing, and that is where the epoch ended. The next
+    // one has the whole room, though the five are on that disk for now.
+    let taken = cluster.one_by_one(6);
+    let five = (1..=5).map(|offset| Ok((3, offset, false)));
+    assert_eq!(taken[..5], five.collect::<Vec<_>>());
+    assert_eq!(taken[5], Err(full));
+    let stored = cluster.since_100();
+    let dropped = stored.values().filter(|nodes| **nodes == [next]).count();
+    assert_eq!((stored.len(), dropped), (10, 5));
+}
+
+// Three messages behind an epoch that is not repaired, and each of the
+// three disks loses another one of them. All three can be put together,
+// but nobody's own tail says how many bytes that is. Returns what the next
+// sequencer then says to six more, before and after the copies are made.
+fn behind_an_end_that_nobody_has_alone(reported: bool) -> [Vec<Acked>; 2] {
+    let mut cluster = Cluster::with_room_for_five();
+    let [next, other, third] = cluster.copies("orders");
+    cluster.log.borrow_mut().loses_seals = true;
+    if reported {
+        cluster.one_by_one(2);
+        cluster.cut(next, other);
+        cluster.reseated();
+        cluster.heal(next, other);
+    } else {
+        cluster.one_by_one(3);
+    }
+    for (node, token) in [(next, 100), (other, 101), (third, 102)] {
+        cluster.crash(node);
+        cluster.damage(node, token);
+        cluster.start(node);
+        cluster.seconds(1);
+    }
+    cluster.log.borrow_mut().loses_seals = false;
+    cluster.seconds(20);
+    let between = cluster.epochs("orders").swap_remove(1);
+    let decision = between.decision.expect("an end");
+    assert_eq!((between.phase, decision.end.get()), (Phase::Decided, 3));
+    // Nobody can say that there was no fourth.
+    let losses: Vec<_> = decision
+        .losses
+        .iter()
+        .map(|lost| (lost.first().get(), lost.last()))
+        .collect();
+    assert_eq!(losses, [(4, None)]);
+    let before = cluster.one_by_one(6);
+    cluster.lost.clear();
+    cluster.seconds(60);
+    [before, cluster.one_by_one(6)]
+}
+
+#[test]
+fn what_a_sequencer_said_it_took_counts_where_no_tail_says_it() {
+    let full = Err(PublishError::WriteCapReached);
+    let [before, after] = behind_an_end_that_nobody_has_alone(true);
+    assert!(before[..2].iter().all(Result::is_ok), "{before:?}");
+    assert_eq!(before[2..], [full; 4]);
+    assert!(after.iter().all(Result::is_ok), "{after:?}");
+}
+
+#[test]
+fn with_neither_a_word_nor_a_tail_there_is_no_room_before_the_repair() {
+    let full = Err(PublishError::WriteCapReached);
+    let [before, after] = behind_an_end_that_nobody_has_alone(false);
+    assert_eq!(before, [full; 6]);
+    assert!(after.iter().all(Result::is_ok), "{after:?}");
 }

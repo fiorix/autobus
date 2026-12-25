@@ -71,11 +71,12 @@ pub(crate) struct Holdings {
     // What the store said it does not have. It is not asked for that again
     // in this process, unless a copy was made since.
     absent: BTreeMap<EpochKey, Vec<OffsetRange>>,
-    // The number of the first call after the store last said that it lacks
-    // something, and after a copy was last made. What an earlier one brings
-    // can be older than that.
-    denied: BTreeMap<EpochKey, u64>,
+    // The number of the first call after a copy was last made. What an
+    // earlier one says is there or lacking can be older than that. And of
+    // the first after the store last said that it lacks something: what an
+    // earlier one says is there can be older than that as well.
     filled: BTreeMap<EpochKey, u64>,
+    denied: BTreeMap<EpochKey, u64>,
     // What the store has and the registry does not list yet, and which of
     // it was told.
     found: BTreeMap<EpochKey, RepairReceipt>,
@@ -209,15 +210,17 @@ impl Holdings {
                 found.ranges.push(call.range);
                 found.ranges = union(std::mem::take(&mut found.ranges));
             }
-            // This counts whenever it comes. What was found in the stretch
-            // before is looked at again.
+            // This counts whenever it comes, and as far as it goes: a block
+            // that is damaged can have some of the piece before.
             Err(RangeError::Unavailable(gap) | RangeError::Corrupt(gap)) if after(&self.filled) => {
                 self.denied.insert(call.key, FIRST_CALL + self.calls);
                 let absent = self.absent.entry(call.key).or_default();
                 // A gap elsewhere says nothing of the stretch, and asking
                 // the same again would bring the same.
-                absent.push(intersect(gap, call.range).unwrap_or(call.range));
+                let there = intersect(gap, call.range).is_some();
+                absent.push(if there { gap } else { call.range });
                 *absent = union(std::mem::take(absent));
+                // What was found in the stretch before is looked at again.
                 if let Some(found) = self.found.get_mut(&call.key) {
                     found.ranges = without(&found.ranges, &[call.range]);
                 }
@@ -245,7 +248,8 @@ impl Holdings {
         self.step(now, view, out);
     }
 
-    /// The store made a copy of a stretch of `key` for somebody.
+    /// The store made a copy of a stretch of `key` for somebody. All that was
+    /// said of the epoch before counts no more, either way.
     pub(crate) fn copied(
         &mut self,
         now: MonoTime,
@@ -255,7 +259,9 @@ impl Holdings {
     ) {
         self.copied.insert(key);
         self.absent.remove(&key);
+        self.found.remove(&key);
         self.filled.insert(key, FIRST_CALL + self.calls);
+        self.denied.insert(key, FIRST_CALL + self.calls);
         if let Some(epoch) = view.epoch(key) {
             self.look(epoch);
         }
@@ -846,6 +852,69 @@ mod tests {
             rig.wait(1_000);
         }
         assert_eq!(held, [(1, vec![range(1, 1_024)])]);
+    }
+
+    #[test]
+    fn a_damaged_block_takes_back_what_it_has_of_the_piece_before() {
+        // The last of these offsets are in one block with the first of the
+        // next piece. It read well the first time.
+        let mut rig = Rig::new(&[], view(vec![long(1, 4_096)]));
+        let mut told = Vec::new();
+        for _ in 0..200 {
+            for output in std::mem::take(&mut rig.out) {
+                match output {
+                    Output::Verify(call) if call.range.first() == offset(1_025) => {
+                        rig.reply(call, Err(RangeError::Corrupt(range(1_000, 1_030))));
+                    }
+                    Output::Verify(call) => rig.verified(call),
+                    Output::Tell(_) => {
+                        rig.out = vec![output];
+                        told = rig.told();
+                    }
+                }
+            }
+            rig.wait(1_000);
+        }
+        assert_eq!(told, [(1, vec![range(1, 999), range(1_031, 4_096)])]);
+    }
+
+    #[test]
+    fn what_the_store_lacks_counts_also_when_a_copy_was_made_meanwhile() {
+        // The first check is given up, and those after it find all intact.
+        let mut rig = Rig::new(&[], view(vec![long(1, 1_024)]));
+        let first = rig.call().expect("a call");
+        rig.wait(60_000);
+        rig.wait(60_000);
+        let lower = rig.call().expect("a call");
+        rig.told();
+        // It finds a damaged record at last, and somebody else has the store
+        // copy another one before that is heard.
+        rig.verified(lower);
+        rig.holdings
+            .copied(at(rig.now), &rig.view, key(1), &mut rig.out);
+        rig.reply(first, Err(RangeError::Corrupt(range(100, 100))));
+        rig.out.retain(|output| matches!(output, Output::Verify(_)));
+        let mut told = Vec::new();
+        for _ in 0..200 {
+            for output in std::mem::take(&mut rig.out) {
+                match output {
+                    Output::Verify(call) if call.range.contains(offset(100)) => {
+                        rig.reply(call, Err(RangeError::Corrupt(range(100, 100))));
+                    }
+                    Output::Verify(call) => rig.verified(call),
+                    Output::Tell(_) => {
+                        rig.out = vec![output];
+                        told.extend(rig.told());
+                    }
+                }
+            }
+            rig.wait(1_000);
+        }
+        assert!(!told.is_empty());
+        for (_, ranges) in told {
+            let gone = ranges.iter().any(|range| range.contains(offset(100)));
+            assert!(!gone, "{ranges:?}");
+        }
     }
 
     #[test]
