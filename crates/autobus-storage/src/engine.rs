@@ -20,7 +20,7 @@ use crate::partition::{self, Batch, Flush};
 use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Collector, Purpose, Scan};
 use crate::recent::Recent;
-use crate::trim::{Held, above, part_above};
+use crate::trim::{Floors, Held, above, part_above};
 use crate::worker::{Driver, Installation, Job, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
 
@@ -974,15 +974,25 @@ impl Store {
         found.is_some()
     }
 
-    fn given_up(&mut self, parts: Vec<u64>, retired: Vec<EpochKey>) {
+    fn given_up(
+        &mut self,
+        floors: Vec<(EpochKey, Offset)>,
+        parts: Vec<u64>,
+        retired: Vec<EpochKey>,
+    ) {
         self.pins.drop_files(&parts);
         for key in retired {
             self.epochs.remove(&key);
         }
         self.copies.retain(|key, _| !self.pins.floors.whole(*key));
-        let floors = &self.pins.floors;
+        // By what is on record: a floor that came since has still to get there
+        // before a file goes that these can be in.
+        let mut written = Floors::default();
+        for (key, floor) in floors {
+            written.rise(key, floor);
+        }
         self.lost
-            .retain(|key, lost| !above(floors.of(*key), lost).is_empty());
+            .retain(|key, lost| !above(written.of(*key), lost).is_empty());
         self.leave(parts);
     }
 
@@ -1143,8 +1153,13 @@ impl Store {
                     self.is_here(&receipt);
                     StoreReply::Verified(receipt)
                 }
-                Entry::Dropped { parts, retired, .. } => {
-                    self.given_up(parts, retired);
+                Entry::Dropped {
+                    floors,
+                    parts,
+                    retired,
+                    ..
+                } => {
+                    self.given_up(floors, parts, retired);
                     StoreReply::Done
                 }
                 Entry::CopyScan(_)
