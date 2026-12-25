@@ -36,8 +36,11 @@ pub(super) fn written(d: &Memory) -> Vec<Written> {
         };
         let mut at = 0;
         while at < bytes.len() {
-            // Blocks begin at sectors. One can be damaged, or not used yet.
-            let Some(header) = block::header(&bytes[at..]) else {
+            // Blocks begin at sectors. One can be damaged, cut off, or not used
+            // yet.
+            let header = block::header(&bytes[at..]);
+            let whole = |of: &block::Header| of.address.len as usize <= bytes.len() - at;
+            let Some(header) = header.filter(whole) else {
                 at += 4096;
                 continue;
             };

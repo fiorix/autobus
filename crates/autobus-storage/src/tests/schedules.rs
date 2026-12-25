@@ -138,7 +138,10 @@ fn lose(d: Memory, power: bool, dice: &mut Dice) -> Memory {
 }
 
 fn any_block(d: &Memory, dice: &mut Dice) -> Option<Written> {
-    let mut blocks = damage::written(d);
+    any_of(damage::written(d), dice)
+}
+
+fn any_of(mut blocks: Vec<Written>, dice: &mut Dice) -> Option<Written> {
     let at = dice.roll(blocks.len().max(1) as u64) as usize;
     (at < blocks.len()).then(|| blocks.swap_remove(at))
 }
@@ -164,7 +167,7 @@ fn read_first(d: &Memory, at: usize) -> Option<(String, usize)> {
         let len = d.bytes(&path).unwrap().len();
         (path, len)
     });
-    files.find(|(_, len)| *len > at)
+    files.find(|(_, len)| *len >= at + 4096)
 }
 
 // Where another file has a record of one that is gone, that is the one to ask
@@ -175,6 +178,21 @@ fn hand_over(d: &Memory, contents: &mut BTreeMap<u64, BTreeMap<EpochKey, u64>>) 
     let gone = contents.iter_mut();
     for (_, of) in gone.filter(|(part, _)| !parts.contains(part)) {
         of.retain(|key, last| !left.contains(&(*key, *last)));
+    }
+}
+
+// Whether the last write to the file was cut off within a page.
+fn is_torn(d: &Memory, path: &str) -> bool {
+    !d.bytes(path).unwrap().len().is_multiple_of(4096)
+}
+
+// The bits that make the header of a block one that nobody can make out. They
+// can be of its length, which then goes on until the last page of the file.
+fn spoil(d: &Memory, block: &Written, dice: &mut Dice) -> (usize, u8) {
+    let pages = (d.bytes(&block.path).unwrap().len() - block.at) / 4096;
+    match u8::try_from(pages << 4) {
+        Ok(bits) if is_torn(d, &block.path) || dice.roll(2) == 0 => (block.at + 9, bits),
+        _ => (block.at, 0x40),
     }
 }
 
@@ -189,15 +207,15 @@ fn damage_any(
         return false;
     };
     let chunk = dice.roll(block.chunks.len() as u64 + 1) as usize;
-    let (at, gone) = match block.chunks.get(chunk) {
-        Some((start, _)) => (start + 6, chunk..chunk + 1),
-        None => (block.at, 0..block.chunks.len()),
+    let ((at, bits), gone) = match block.chunks.get(chunk) {
+        Some((start, _)) => ((start + 6, 0x80), chunk..chunk + 1),
+        None => (spoil(d, &block, dice), 0..block.chunks.len()),
     };
     // Twice would make it good again.
     if !broken.insert((block.path.clone(), at)) {
         return false;
     }
-    d.corrupt(&block.path, at, 0x80).unwrap();
+    d.corrupt(&block.path, at, bits).unwrap();
     for (key, (_, offsets)) in block.keys[gone.clone()].iter().zip(&block.chunks[gone]) {
         kept.get_mut(key).unwrap().hit.extend(offsets);
     }
@@ -680,7 +698,7 @@ impl Rig {
 
     // Something is about to go wrong once.
     fn arm(&mut self) {
-        let (what, fault) = match self.dice.roll(10) {
+        let (what, fault) = match self.dice.roll(11) {
             0..=4 => {
                 let after = self.dice.roll(3) as u32;
                 ("a removal failed", Fault::Remove(after))
@@ -688,7 +706,10 @@ impl Rig {
             5 => ("a directory did not sync", Fault::DirectorySync),
             6 => ("a file did not grow", Fault::NoSpace),
             7 => ("a block did not sync", Fault::DataSync),
-            8 => ("a block was torn", Fault::Tear(0)),
+            8..=9 => {
+                let left = self.dice.roll(6_000) as usize;
+                ("a block was torn", Fault::Tear(left))
+            }
             _ => ("the journal did not sync", Fault::MetaSync),
         };
         self.d.inject(fault);
@@ -910,20 +931,33 @@ impl Rig {
         }
         // Sometimes there is a block that the next start cannot make out, or
         // that the disk does not read.
-        let block = any_block(&self.d, &mut self.dice);
-        let block = block.filter(|_| self.dice.roll(3) == 0);
+        let mut blocks = damage::written(&self.d);
+        let in_torn = |block: &Written| is_torn(&self.d, &block.path);
+        let torn = blocks.iter().any(in_torn);
+        if torn {
+            blocks.retain(in_torn);
+        }
+        let block = any_of(blocks, &mut self.dice);
+        let block = block.filter(|_| torn || self.dice.roll(3) == 0);
         let reads = self.dice.roll(2) == 0;
-        if let Some(Written { path, at, .. }) = &block {
+        let mut spoiled = None;
+        if let Some(block) = &block {
             if reads {
-                self.d.corrupt(path, *at, 0x40).unwrap();
+                let (at, bits) = spoil(&self.d, block, &mut self.dice);
+                if torn {
+                    let what = "a start met a header that ends in a torn page";
+                    *self.seen.entry(what).or_default() += 1;
+                }
+                self.d.corrupt(&block.path, at, bits).unwrap();
+                spoiled = Some((at, bits));
             } else {
-                self.d.inject(Fault::ReadError(*at as u64));
+                self.d.inject(Fault::ReadError(block.at as u64));
             }
         }
         let unread = block.as_ref().filter(|_| !reads);
         let unread = unread.and_then(|block| read_first(&self.d, block.at));
         self.s = start(&self.d, &mut self.dice, &mut self.seen);
-        if let Some(Written { path, at, .. }) = block {
+        if let Some(Written { path, .. }) = block {
             if let Some((path, len)) = unread
                 && !self.d.is_armed()
             {
@@ -938,8 +972,10 @@ impl Rig {
             drop(self.s);
             self.d = lose(self.d, power, &mut self.dice);
             // The next one can make it out again.
-            if reads && self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at) {
-                self.d.corrupt(&path, at, 0x40).unwrap();
+            if let Some((at, bits)) = spoiled
+                && self.d.bytes(&path).is_some_and(|bytes| bytes.len() > at)
+            {
+                self.d.corrupt(&path, at, bits).unwrap();
             }
             self.s = start(&self.d, &mut self.dice, &mut self.seen);
         }
@@ -1204,8 +1240,12 @@ fn nothing_goes_that_is_still_needed_and_all_that_is_not_goes() {
     });
     println!("{seen:?}");
     // A run in which hardly anything went proves nothing.
-    assert_eq!(seen.len(), 31, "{seen:?}");
-    let least = |what: &str| if what.starts_with("a start ") { 10 } else { 50 };
+    assert_eq!(seen.len(), 32, "{seen:?}");
+    let least = |what: &str| match what {
+        "a start met a header that ends in a torn page" => 5,
+        _ if what.starts_with("a start ") => 10,
+        _ => 50,
+    };
     assert!(
         seen.iter().all(|(what, times)| *times > least(what)),
         "{seen:?}"
