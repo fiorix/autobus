@@ -69,10 +69,6 @@ impl File {
         }
     }
 
-    pub fn dropped(&self) -> bool {
-        self.dropped
-    }
-
     /// What it and its index take, unless the disk did not tell.
     pub fn allocated(&self) -> Option<u64> {
         let known = self.data != u64::MAX && self.index != u64::MAX;

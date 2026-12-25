@@ -75,12 +75,15 @@ pub(super) fn foretells(d: &Memory, cfg: Config) -> Option<Report> {
     left.repairs.clear();
     expected.highest_slot = startup.highest_slot;
     expected.journal_cut = 0;
-    let gone = |part: u64| d.bytes(&partition::data_path(part)).is_some();
+    let was_there = |part: u64| {
+        let files = [partition::data_path(part), crate::index::path(part)];
+        files.iter().any(|path| d.bytes(path).is_some())
+    };
     for repair in &checked.repairs {
         match repair {
             Repair::CutJournal { bytes } => assert_eq!(*bytes, full.journal_cut),
             Repair::RemoveFile { part } => {
-                assert!(gone(*part));
+                assert!(was_there(*part));
                 expected.files.retain(|file| file.part != *part);
             }
             Repair::CutFile { part, from, to } => {
@@ -323,6 +326,8 @@ fn a_look_names_what_is_there_instead_of_a_header() {
     // The length of the header is not in its own checksum.
     let long = |d: &Memory| d.corrupt(FILE, at[2] + 11, 0x40).unwrap();
     assert_eq!(look(&long), (at[2], broken, true));
+    let longer_than_the_file = |d: &Memory| d.corrupt(FILE, at[2] + 10, 1).unwrap();
+    assert_eq!(look(&longer_than_the_file), (at[2], broken, true));
     let gap = |found| Some(Trouble::Gap { expected: 1, found });
     assert_eq!(look(&|d| renumber(d, at[1], 5)), (at[1], gap(5), true));
     assert_eq!(look(&|d| renumber(d, at[1], 0)), (at[1], gap(0), true));

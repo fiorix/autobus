@@ -147,7 +147,8 @@ pub enum Repair {
         /// The bytes that go.
         bytes: u64,
     },
-    /// Removes a file that is given up, and its index.
+    /// Removes a file that is given up, and its index. One of the two can be
+    /// gone already.
     RemoveFile {
         /// The number of the file.
         part: u64,
@@ -272,8 +273,9 @@ fn check(d: &dyn Reads, journal: &journal::Scan) -> io::Result<Checked> {
         let bytes = journal.cut as u64;
         repairs.push(Repair::CutJournal { bytes });
     }
-    let given_up = found.allocations.iter().filter(|(_, file)| file.dropped());
-    repairs.extend(given_up.map(|(&part, _)| Repair::RemoveFile { part }));
+    let given_up = journal.state.dropped.iter().copied();
+    let left = given_up.filter(|&part| partition::is_left(d, part));
+    repairs.extend(left.map(|part| Repair::RemoveFile { part }));
     let cut = found.files.iter().filter(|file| file.cut);
     repairs.extend(cut.map(|file| Repair::CutFile {
         part: file.part,
