@@ -452,6 +452,9 @@ impl Store {
         {
             return Err(StoreError::Stale);
         }
+        // One that is trimmed whole can be forgotten while a copy of it is
+        // still on its way to the disk.
+        self.retained(m.key)?;
         let e = self.epochs.get(&m.key);
         if e.is_none()
             && (self.copies.contains_key(&m.key)
@@ -471,7 +474,6 @@ impl Store {
 
     fn writable(&self, m: Member) -> Result<(Offset, u64)> {
         let epoch = self.member(m)?;
-        self.retained(m.key)?;
         if epoch.is_some_and(|e| e.fence.is_some() || e.fencing) {
             return Err(StoreError::Fenced);
         }
@@ -1448,7 +1450,6 @@ impl Store {
             StoreOp::Append(a) => return self.append(a, t),
             StoreOp::Commit { member, committed } => {
                 self.member(member)?;
-                self.retained(member.key)?;
                 let e = self.epochs.get_mut(&member.key);
                 let e = e.ok_or(StoreError::Invalid)?;
                 if member.replica != boot {
@@ -1462,7 +1463,6 @@ impl Store {
             }
             StoreOp::Fence { member, applied } => {
                 let known = self.member(member)?;
-                self.retained(member.key)?;
                 if let Some(e) = known {
                     if let Some(synced) = e.fence {
                         // The refusal belongs to the store and outlives the
@@ -1493,7 +1493,6 @@ impl Store {
             }
             StoreOp::Seal { member } => {
                 let known = self.member(member)?;
-                self.retained(member.key)?;
                 let e = known.ok_or(StoreError::Invalid)?;
                 if e.fence.is_none() {
                     return Err(StoreError::Invalid);
