@@ -203,7 +203,8 @@ struct Recovery {
     last_source: BTreeMap<Held, NodeId>,
     // Since when each holder that was asked has not said what its store
     // has of a stretch that is still wanted, and whether it was asked for a
-    // copy then.
+    // copy. Then it is since when it has not made it, whatever it says: one
+    // that fails each time is of no more use than one that hangs.
     silent: BTreeMap<Held, (MonoTime, bool)>,
     // When the next of them has said nothing for too long, or for twice as
     // long as that, and so on.
@@ -254,15 +255,16 @@ impl Recovery {
         Some(now.saturating_since(since)).filter(|time| *time >= STUCK)
     }
 
-    // `call` was answered in a way that shows that its holder's disk works.
-    // Its stretch can have been cut since, and the parts asked for anew.
-    fn heard(&mut self, call: &RangeCall, copied: bool) {
+    // `call` was answered with what the store has: its stretch, or not all of
+    // it. That can have been cut since, and the parts asked for anew.
+    fn heard(&mut self, call: &RangeCall, held: bool) {
         let verifying = &self.verifying;
-        self.silent.retain(|held, (since, copy)| {
-            if held.0 != call.to || !overlaps(&held.1, &call.range) || (*copy && !copied) {
+        self.silent.retain(|(holder, of), (since, copy)| {
+            if *holder != call.to || !overlaps(of, &call.range) || (*copy && !held) {
                 return true;
             }
-            let later = verifying.get(held).filter(|asked| asked.call != *call);
+            let later = verifying.get(&(*holder, *of));
+            let later = later.filter(|asked| asked.call != *call);
             if let Some(asked) = later {
                 (*since, *copy) = (asked.at, asked.source.is_some());
             }
@@ -497,12 +499,10 @@ impl Coordinator {
                     true => None,
                     false => recovery.retired.remove(&call.id),
                 };
-                // That it lacks a stretch a store can say without its disk.
-                // It is no sign that a copy it was asked for goes on.
                 match result {
                     Ok(_) => recovery.heard(&call, true),
                     Err(RangeError::Unavailable(_) | RangeError::Corrupt(_)) => {
-                        recovery.heard(&call, call.id % 2 == 1);
+                        recovery.heard(&call, false);
                     }
                     Err(_) => {}
                 }
@@ -1409,7 +1409,9 @@ impl Coordinator {
             recovery.lacking.insert(held);
             recovery.holes.insert(held, held.1);
         }
-        let lost = stretches.iter().any(|stretch| nobody(recovery, stretch));
+        let nowhere = stretches.iter().copied();
+        let nowhere: Vec<_> = nowhere.filter(|of| nobody(recovery, of)).collect();
+        let lost = !nowhere.is_empty();
         // The end stands, and it can rest on a record that its source has
         // lost since, with its power or with its disk. Only the member can
         // say so, and the record has to say it: whoever may declare a
@@ -1512,12 +1514,14 @@ impl Coordinator {
         recovery.expired.retain(|held, _| current(held));
         recovery.lacking.retain(current);
         recovery.holes.retain(|held, _| current(held));
-        // A holder is no less silent for a stretch that was cut. Of one that
-        // is given no copy to make any more none is waited for.
+        // A holder is no less silent for a stretch that was cut. But no copy
+        // is waited for where there is nothing to copy from, or of one that
+        // is given none to make any more.
         for ((holder, of), (since, copy)) in std::mem::take(&mut recovery.silent) {
             if holders.contains(&holder) {
                 let copy = copy && !searched.contains(&holder);
-                for part in stretches.iter().filter(|part| overlaps(part, &of)) {
+                let parts = stretches.iter().filter(|part| overlaps(part, &of));
+                for part in parts.filter(|part| !copy || !nowhere.contains(part)) {
                     let known = recovery.silent.entry((holder, *part));
                     let known = known.or_insert((since, copy));
                     *known = (known.0.min(since), known.1 || copy);
@@ -6474,6 +6478,42 @@ mod tests {
     }
 
     #[test]
+    fn a_node_whose_copies_all_fail_is_replaced_after_a_while() {
+        // Node 3 is away. What nodes 4 and 5 are given they cannot read
+        // back, and say so at once or after they were given up on.
+        for late in [false, true] {
+            let view = || {
+                let held = [(1, 39, 40), (2, 39, 40)];
+                among(23, 3, &held, |node, view| view.up = node != 3)
+            };
+            let mut coordinator = Coordinator::new(me(), view());
+            let mut out = Vec::new();
+            coordinator.on_view(at(0), view(), &mut out);
+            let mut before = BTreeMap::new();
+            let mut third = None;
+            run(&mut coordinator, out, 600_000, |now, call, source| {
+                let fails = |call: RangeCall| {
+                    let result = Err(RangeError::Corrupt(call.range));
+                    Some(Reply::Range(Box::new(RangeReply { call, result })))
+                };
+                match call.to.node.0 {
+                    1 | 2 => Some(verified(call, 23)),
+                    3 => None,
+                    6 if source.is_some() => {
+                        third = third.or(Some(now));
+                        None
+                    }
+                    node if source.is_some() && late => before.insert(node, call).and_then(fails),
+                    _ if source.is_some() => fails(call),
+                    _ => Some(lacks(call)),
+                }
+            });
+            let third = third.expect("the third is asked for a copy");
+            assert!((60_000..300_000).contains(&third), "{third} {late}");
+        }
+    }
+
+    #[test]
     fn a_node_that_was_given_more_time_is_replaced_no_later() {
         // Node 3 uses up its time over and over, and is given more each time.
         // What the others have is on record, so that nothing else is due.
@@ -6525,8 +6565,10 @@ mod tests {
         boot: BTreeMap<u64, u64>,
         // Nodes that are given nothing new.
         full: BTreeSet<u64>,
-        // The one whose disk completes nothing at the time.
+        // The one whose disk completes nothing at the time, and the one that
+        // cannot read back what it is given.
         stuck: Option<u64>,
+        spoils: Option<u64>,
         // Where each copy that was asked for comes from.
         sources: BTreeMap<u64, Incarnation>,
         // Whether something went on record that was not shown yet.
@@ -6589,6 +6631,7 @@ mod tests {
                 boot: (1..=6).map(|node| (node, 4 + node)).collect(),
                 full,
                 stuck: None,
+                spoils: None,
                 sources: BTreeMap::new(),
                 news: false,
                 on_record: Vec::new(),
@@ -6646,6 +6689,9 @@ mod tests {
                     0 => fails(RangeError::Unavailable(gap)),
                     _ => fails(RangeError::Corrupt(gap)),
                 };
+            }
+            if source.is_some() && self.spoils == Some(node) {
+                return fails(RangeError::Corrupt(call.range));
             }
             self.held.get_mut(&node).expect("a node").extend(wanted);
             Some(verified(call, 23))
@@ -6786,6 +6832,7 @@ mod tests {
             let node = 1 + self.dice.below(6);
             match self.dice.below(7) {
                 5 => self.stuck = Some(node).filter(|_| self.dice.below(3) > 0),
+                6 => self.spoils = Some(node).filter(|_| self.dice.below(3) > 0),
                 0 => {
                     let lost = 39 + self.dice.below(2);
                     self.held.get_mut(&node).expect("a node").remove(&lost);
@@ -6822,7 +6869,7 @@ mod tests {
             stores.go_on();
         }
         // Everybody is back but for one at times, and nothing breaks any
-        // more. A disk that is stuck stays so.
+        // more. A disk that is stuck or spoils its copies stays so.
         let gone = stores.dice.below(12);
         for node in 1..=6 {
             if node == gone {
@@ -6839,9 +6886,10 @@ mod tests {
             .collect();
         let has = |node: &u64, at: u64| stores.held[node].contains(&at);
         let there = |at: u64| working.iter().any(|node| has(node, at));
-        // A node that is given nothing new counts if it has all of it.
+        // A node that can be given nothing new counts if it has all of it.
         let whole = |node: &u64| has(node, 39) && has(node, 40);
-        let can = |node: &&u64| **node <= 3 || !stores.full.contains(*node) || whole(node);
+        let given = |node: &u64| stores.spoils != Some(*node) && !stores.full.contains(node);
+        let can = |node: &&u64| given(node) || whole(node);
         let all = there(39) && there(40) && working.iter().filter(can).count() >= 3;
         let until = stores.now + 600_000;
         while stores.now < until && !stores.recovered {
@@ -6851,9 +6899,10 @@ mod tests {
         let recovered = stores.recovered;
         assert!(
             recovered || !all,
-            "seed {seed}: {:?}, {:?} is stuck, {gone} is gone",
+            "seed {seed}: {:?}, {:?} is stuck, {:?} spoils its copies, {gone} is gone",
             stores.held,
-            stores.stuck
+            stores.stuck,
+            stores.spoils
         );
         recovered
     }
