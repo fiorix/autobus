@@ -80,6 +80,28 @@ pub struct Settings {
     pub unrecovered_write_cap_age_ms: u64,
 }
 
+impl Settings {
+    /// The age, in registry time, at which a mark is trimmed: the retention,
+    /// and never before the longest window of message IDs is over.
+    pub fn trim_after_ms(&self, max_dedup_window_ms: u64) -> u64 {
+        self.retention_ms.max(window_over_ms(max_dedup_window_ms))
+    }
+
+    /// The least time, in registry time, between two marks of a shard. What
+    /// is trimmed goes by so much later than it could, and a shard has no
+    /// more than seventeen marks.
+    pub fn mark_every_ms(&self, max_dedup_window_ms: u64) -> u64 {
+        (self.trim_after_ms(max_dedup_window_ms) / 16).max(self.tick_interval_ms)
+    }
+}
+
+/// The age, in registry time, at which a deduplication window of `window_ms`
+/// is over for certain. Windows run on the clocks of sequencers, which may
+/// be slower than the registry's by the small margin that is added.
+pub fn window_over_ms(window_ms: u64) -> u64 {
+    window_ms.saturating_add(window_ms / 64)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -2375,6 +2397,18 @@ mod tests {
         assert!(settings.store_timeout_ms < settings.node_timeout_ms);
         assert!(settings.retention_ms > settings.dedup_window_ms);
         assert_eq!(settings.unrecovered_write_cap_bytes, 67_108_864);
+        // A mark every four and a half hours, and short times are bounded.
+        assert_eq!(settings.mark_every_ms(120_000), 16_200_000);
+        assert_eq!(settings.trim_after_ms(120_000), 259_200_000);
+        let short = Settings {
+            retention_ms: 12_001,
+            ..settings.clone()
+        };
+        assert_eq!(short.mark_every_ms(12_000), 1_000);
+        assert_eq!(short.trim_after_ms(12_000), 12_187);
+        // The marks stay few where the window is what keeps the records.
+        assert_eq!(short.trim_after_ms(3_600_000), 3_656_250);
+        assert_eq!(short.mark_every_ms(3_600_000), 228_515);
         assert_eq!(Settings::from_slice(&settings.to_bytes()), Ok(settings));
     }
 
