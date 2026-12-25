@@ -757,7 +757,8 @@ pub enum Command {
     /// Apply notes each as a [`Mark`]. It passes over an epoch that is not
     /// open, one behind an unresolved epoch, a commit that is on record
     /// already and one that comes too soon after the last mark; the others
-    /// count all the same.
+    /// count all the same. When the floor rises, so do the commit and what
+    /// each member is proven to hold.
     Released {
         /// The commits, all of one sequencer: the proposer.
         commits: Vec<CommitReport>,
@@ -1378,8 +1379,8 @@ impl ShardView {
         self.epoch(self.current?)
     }
 
-    /// How far the shard is trimmed, or `None` before its first epoch. The
-    /// start of the first epoch means that nothing is.
+    /// Where what is retained of the shard begins, or `None` before its first
+    /// epoch. Whether anything came before that, [`ShardView::trim`] tells.
     pub fn floor(&self) -> Option<LogPoint> {
         let first = self.epochs.first()?;
         Some(LogPoint {
@@ -1413,7 +1414,8 @@ pub struct Mark {
 
 codec_struct!(Mark { through, since_ms });
 
-/// What is left of an epoch.
+/// How much of an epoch the stores are done with. It is not what a reader is
+/// told: see [`ShardView::trim`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Trimmed {
     /// Nothing of it is trimmed.
@@ -1421,8 +1423,9 @@ pub enum Trimmed {
     /// Everything through this offset is trimmed. More may follow it, also
     /// where all that is committed so far is trimmed.
     Through(Offset),
-    /// All of it is trimmed, and nothing more can follow. What a store has
-    /// of it past its end was never part of it.
+    /// No record of it is left and none can follow: all are trimmed, or it
+    /// ended without any. What a store has of it past its end was never
+    /// part of it. A loss at its end can still be there to be told of.
     Whole,
 }
 
@@ -1606,7 +1609,7 @@ impl EpochView {
             .max(self.floor)
     }
 
-    /// What of it is trimmed.
+    /// How much of it the stores are done with.
     pub fn trimmed(&self) -> Trimmed {
         let end = match self.phase {
             Phase::Recovered => self.decision.as_ref().map(|decision| decision.end),

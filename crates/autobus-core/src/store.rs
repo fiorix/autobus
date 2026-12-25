@@ -161,7 +161,9 @@ pub enum StoreOp {
     Shutdown,
 }
 
-/// How far one shard is trimmed, as its stores are told.
+/// How far one shard is trimmed, as its stores are told. Where all of an
+/// epoch is trimmed, or it ended with no record, [`StoreError::Trimmed`]
+/// names [`Offset::MAX`] as its floor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Floor {
     /// The oldest epoch of which something may be left. Every lower epoch of
@@ -488,7 +490,10 @@ pub struct Survivor {
     pub member: Option<Member>,
     /// Its last durable marker.
     pub marker: Marker,
-    /// Whether the journal proves the tail holds every accepted record.
+    /// Whether the journal proves the tail holds every accepted record. An
+    /// epoch that was not clean at one start is not at any later one, also
+    /// when what was damaged is trimmed by then: nobody believes a member
+    /// that takes back such a report.
     pub clean: bool,
     /// Whether a fence is recorded.
     pub fenced: bool,
