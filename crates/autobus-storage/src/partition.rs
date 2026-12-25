@@ -831,19 +831,18 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
                 offset += alignment as u64;
                 continue;
             };
-            let Some(hlen) = block::header_len(&first)
-                .filter(|&n| n <= crate::MAX_BLOCK && n as u64 <= len - offset)
+            // The pages that its header takes.
+            let Some(n) = block::header_len(&first)
+                .filter(|&n| n <= crate::MAX_BLOCK)
+                .map(|n| n.next_multiple_of(alignment))
+                .filter(|&n| n as u64 <= len - offset)
             else {
                 resync = true;
                 unknown.get_or_insert(offset);
                 offset += alignment as u64;
                 continue;
             };
-            let page = if hlen > alignment {
-                let n = hlen.next_multiple_of(alignment);
-                if n as u64 > len - offset {
-                    break;
-                }
+            let page = if n > alignment {
                 let Some(page) = d.probe(&path, offset, n)? else {
                     unreadable = true;
                     resync = true;
