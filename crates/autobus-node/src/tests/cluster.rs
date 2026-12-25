@@ -267,9 +267,10 @@ struct Cluster {
     trims_told: u64,
     // How many reads by time had missed nothing of it, and how many had.
     by_time: [u64; 2],
-    // Where a reader stands that takes little at a time, and so falls behind
-    // what is retained.
-    slow: Option<Cursor>,
+    // How many reads went on from a place that was trimmed by then.
+    behind: u64,
+    // The cursors that readers were given to go on from.
+    handed: Vec<Cursor>,
     // Node `n` is `members[n - 1]`.
     members: Vec<Process>,
     // The connection each node has dialed to each other node, by class.
@@ -383,7 +384,8 @@ impl Cluster {
             failed_reads: 0,
             trims_told: 0,
             by_time: [0; 2],
-            slow: None,
+            behind: 0,
+            handed: Vec::new(),
             commits: BTreeMap::new(),
             members: (0..count)
                 .map(|_| Process {
@@ -870,7 +872,7 @@ impl Cluster {
                 }
                 Traced::Read {
                     request,
-                    trim,
+                    trim: (trim, trim_ms),
                     batch,
                     view,
                     sequences,
@@ -905,6 +907,11 @@ impl Cluster {
                     );
                     let told = trims.count() as u64;
                     self.trims_told += told;
+                    if let ReadStart::After(cursor) = request.start
+                        && trim.is_some_and(|trim| cursor < trim)
+                    {
+                        self.behind += 1;
+                    }
                     if let ReadStart::Time(_) = request.start
                         && shard.trim.is_some()
                     {
@@ -913,9 +920,10 @@ impl Cluster {
                     let began = Began {
                         start: request.start,
                         trim,
+                        trim_ms,
                     };
-                    if request.max_items == SLOW_ITEMS {
-                        self.slow = Some(batch.next_after);
+                    if self.handed.last() != Some(&batch.next_after) {
+                        self.handed.push(batch.next_after);
                     }
                     hold(log.oracle.read(
                         shard,
@@ -2415,11 +2423,8 @@ struct Covered {
     trimmed: u64,
     trims_told: u64,
     by_time: [u64; 2],
+    behind: u64,
 }
-
-// How much the slow reader of a schedule takes at a time. No other read of
-// a schedule asks for as little.
-const SLOW_ITEMS: u32 = 2;
 
 // Where a record sits in its shard: epoch and offset.
 type Place = (u32, u64);
@@ -2772,11 +2777,15 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
                 wait_ms,
             };
             let orders = || queue("orders");
-            // Another goes on from where it was, wherever it is served, and
-            // one of the quiet queue goes on from there too.
-            let start = cluster.slow.map_or(ReadStart::Oldest, ReadStart::After);
-            let slow = request(orders(), start, SLOW_ITEMS, step % 3 * 1_500);
-            cluster.core(reader).read(500 + step, slow);
+            // Another comes back with any cursor that somebody was given
+            // before, and one of the quiet queue too.
+            let before = cluster.handed.len() as u64;
+            let start = match before {
+                0 => ReadStart::Oldest,
+                _ => ReadStart::After(cluster.handed[dice.roll(before) as usize]),
+            };
+            let few = request(orders(), start, 2, step % 3 * 1_500);
+            cluster.core(reader).read(500 + step, few);
             let other = request(quiet.clone(), start, 100, step % 4 * 1_000);
             cluster.core(reader).read(600 + step, other);
             // One asks for the last seconds, or for more than is retained,
@@ -3002,6 +3011,7 @@ fn run_schedule_of(count: usize, seed: u64, setting: Setting) -> (Covered, Histo
     covered.taken_down = cluster.taken_down;
     covered.trims_told = cluster.trims_told;
     covered.by_time = cluster.by_time;
+    covered.behind = cluster.behind;
     let shard = shard_of(&queue("orders"), SHARDS);
     let trim = history.view.shard(shard).and_then(|shard| shard.trim);
     let trimmed = seen.values().filter(|outcome| {
@@ -4191,7 +4201,7 @@ fn a_read_of_the_sequencer_that_leaves_something_out_is_refused() {
         &mut cluster,
         Traced::Read {
             request,
-            trim: None,
+            trim: (None, 0),
             batch,
             view,
             sequences: true,
@@ -4584,6 +4594,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
         total.failed += covered.failed;
         total.trimmed += covered.trimmed;
         total.trims_told += covered.trims_told;
+        total.behind += covered.behind;
         for (total, covered) in total.by_time.iter_mut().zip(covered.by_time) {
             *total += covered;
         }
@@ -4610,7 +4621,7 @@ fn random_schedules(count: usize, runs: u64, setting: Setting) {
     let gaps = setting.power && !setting.trims;
     assert!(!gaps || total.gaps >= runs / 10, "{total:?}");
     assert!(!setting.trims || total.trimmed >= 2 * runs, "{total:?}");
-    assert!(!setting.trims || total.trims_told >= runs / 4, "{total:?}");
+    assert!(!setting.trims || total.behind >= 5 * runs, "{total:?}");
     let by_time = total.by_time.iter().all(|reads| *reads >= runs);
     assert!(!setting.trims || by_time, "{total:?}");
     assert!(!setting.apart || total.apart >= runs / 4, "{total:?}");

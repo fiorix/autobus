@@ -490,6 +490,9 @@ pub struct Core<S, R, C> {
     saved_commits: BTreeMap<EpochKey, Offset>,
     now: MonoTime,
     wall_ms: u64,
+    // The newest timestamp that a sequencer of this process gave a record.
+    // The clock can have been set back since.
+    stamped_ms: u64,
     // Where a harness is shown what this node's sequencers do, and the
     // commit of each that it was last shown.
     #[cfg(test)]
@@ -497,7 +500,7 @@ pub struct Core<S, R, C> {
     #[cfg(test)]
     noted: BTreeMap<EpochKey, Offset>,
     #[cfg(test)]
-    asked: BTreeMap<ReadId, (ReadRequest, Option<Cursor>)>,
+    asked: BTreeMap<ReadId, (ReadRequest, (Option<Cursor>, u64))>,
     #[cfg(test)]
     shorts: BTreeSet<ReadId>,
 }
@@ -563,8 +566,9 @@ pub(crate) enum Traced {
     Read {
         /// What was asked for.
         request: ReadRequest,
-        /// Where what was trimmed of the shard ended when it began.
-        trim: Option<Cursor>,
+        /// Where what was trimmed of the shard ended when it began, and the
+        /// newest timestamp of it.
+        trim: (Option<Cursor>, u64),
         /// What it gives.
         batch: ReadBatch,
         /// The state the node had applied.
@@ -660,6 +664,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             saved_commits,
             now,
             wall_ms: 0,
+            stamped_ms: 0,
             #[cfg(test)]
             trace: None,
             #[cfg(test)]
@@ -974,6 +979,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             let mut out = Vec::new();
             let key = sequencer.key();
             sequencer.publish(now, wall_ms, token, publish, &mut out);
+            self.stamped_ms = self.stamped_ms.max(sequencer.newest_ms());
             self.route_sequencer(key, out);
             return;
         }
@@ -1697,7 +1703,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         }
         let deadline = self.now + Duration::from_millis(request.wait_ms);
         #[cfg(test)]
-        self.asked.insert(id, (request.clone(), None));
+        self.asked.insert(id, (request.clone(), (None, 0)));
         let opening = Opening {
             request,
             deadline,
@@ -1743,7 +1749,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         let committed = self.committed_for(shard_id, reported);
         #[cfg(test)]
         if let Some((_, trim)) = self.asked.get_mut(&id) {
-            *trim = shard.trim;
+            *trim = (shard.trim, shard.trim_ms);
         }
         match Reader::new(request.clone(), &self.view, shard, committed) {
             Ok(reader) => {
@@ -3005,7 +3011,8 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     },
                     newest_ms: run.newest_ms(),
                 });
-                let released = process.reports.due(now, self.wall_ms, &self.view, commits);
+                let latest_ms = self.wall_ms.max(self.stamped_ms);
+                let released = process.reports.due(now, latest_ms, &self.view, commits);
                 if let Some(released) = released {
                     self.work.push_back(Work::Propose(vec![released]));
                 }
