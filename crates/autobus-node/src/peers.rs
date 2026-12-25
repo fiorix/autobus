@@ -40,6 +40,10 @@ const ADMIT_WAIT: Duration = Duration::from_secs(20);
 /// How many admissions run at once. One more is told to ask again.
 const ADMISSIONS: usize = 8;
 
+/// How long an answer that found its queue full waits before it is tried
+/// again.
+const ROOM_WAIT: Duration = Duration::from_millis(50);
+
 /// How many events of one class wait for the host loop. The transport
 /// holds back what does not fit, and its queues are bounded in bytes.
 const EVENTS: usize = 64;
@@ -99,7 +103,13 @@ impl Links for NodeLinks {
     }
 
     fn reply(&self, origin: Origin, message: PeerMessage) {
-        send_back(message, |message| self.peer.reply(origin, message));
+        let Some(refusal) = send_back(message, |message| self.peer.reply(origin, message)) else {
+            return;
+        };
+        let peer = self.peer.clone();
+        tokio::spawn(send_later(refusal, move |message| {
+            peer.reply(origin, message)
+        }));
     }
 
     fn update(&self, view: Arc<RegistryView>, local: PeerId) {
@@ -131,20 +141,37 @@ impl Links for NodeLinks {
 //
 // A few pages fill the queue of a link. Who waits for one that found no room
 // would wait as long as a whole copy may take, and give the next one twice
-// that. It is told that this node is busy, which is small enough to fit.
-fn send_back(message: PeerMessage, send: impl Fn(PeerMessage) -> Result<(), PeerSendError>) {
+// that. It is told that this node is busy. That is small, and is returned
+// when the pages in front of it leave no room even for that.
+fn send_back(
+    message: PeerMessage,
+    send: impl Fn(PeerMessage) -> Result<(), PeerSendError>,
+) -> Option<PeerMessage> {
     let refusal = match &message {
         PeerMessage::Reply(Reply::Range(reply))
             if matches!(reply.result, Ok(RangeDone::Page(_))) =>
         {
             let call = reply.call;
             let result = Err(RangeError::Busy);
-            Some(Reply::Range(Box::new(RangeReply { call, result })))
+            PeerMessage::Reply(Reply::Range(Box::new(RangeReply { call, result })))
         }
-        _ => None,
+        _ => {
+            let _ = send(message);
+            return None;
+        }
     };
-    if let (Err(PeerSendError::Full { .. }), Some(refusal)) = (send(message), refusal) {
-        let _ = send(PeerMessage::Reply(refusal));
+    let full = |sent| matches!(sent, Err(PeerSendError::Full { .. }));
+    (full(send(message)) && full(send(refusal.clone()))).then_some(refusal)
+}
+
+// Tries until the queue has room for `message` or the link is gone. One of
+// the two comes: a link that takes nothing for a few seconds is closed.
+async fn send_later(message: PeerMessage, send: impl Fn(PeerMessage) -> Result<(), PeerSendError>) {
+    loop {
+        tokio::time::sleep(ROOM_WAIT).await;
+        if !matches!(send(message.clone()), Err(PeerSendError::Full { .. })) {
+            return;
+        }
     }
 }
 
@@ -618,7 +645,7 @@ mod tests {
     // What a link takes of an answer when it refuses pages for `reason`.
     fn taken(message: PeerMessage, reason: &PeerSendError) -> Vec<PeerMessage> {
         let taken = RefCell::new(Vec::new());
-        send_back(message, |message| {
+        let left = send_back(message, |message| {
             if let PeerMessage::Reply(Reply::Range(reply)) = &message
                 && let Ok(RangeDone::Page(_)) = reply.result
             {
@@ -627,11 +654,11 @@ mod tests {
             taken.borrow_mut().push(message);
             Ok(())
         });
+        assert_eq!(left, None);
         taken.into_inner()
     }
 
-    #[test]
-    fn who_waits_for_a_page_hears_that_the_queue_had_no_room_for_it() {
+    fn answer(result: Result<RangeDone, RangeError>) -> PeerMessage {
         let offset = |at| Offset::new(at).expect("offset");
         let generation = GenerationId([1; 16]);
         let call = RangeCall {
@@ -651,25 +678,47 @@ mod tests {
             range: OffsetRange::new(offset(1), offset(100_000)).expect("range"),
             timeout_ms: 60_000,
         };
-        let answer = |result| {
-            let reply = RangeReply { call, result };
-            PeerMessage::Reply(Reply::Range(Box::new(reply)))
-        };
-        let page = answer(Ok(RangeDone::Page(ReadPage {
+        PeerMessage::Reply(Reply::Range(Box::new(RangeReply { call, result })))
+    }
+
+    fn page() -> PeerMessage {
+        answer(Ok(RangeDone::Page(ReadPage {
             items: ReadItems::Records(Vec::new()),
-            scanned_through: offset(1_000),
-        })));
-        let full = PeerSendError::Full {
-            class: Bulk,
-            queued_bytes: 8 << 20,
-        };
-        let busy = answer(Err(RangeError::Busy));
-        assert_eq!(taken(page.clone(), &full), [busy]);
+            scanned_through: Offset::new(1_000).expect("offset"),
+        })))
+    }
+
+    const FULL: PeerSendError = PeerSendError::Full {
+        class: Bulk,
+        queued_bytes: 8 << 20,
+    };
+
+    #[test]
+    fn who_waits_for_a_page_hears_that_the_queue_had_no_room_for_it() {
+        assert_eq!(taken(page(), &FULL), [answer(Err(RangeError::Busy))]);
         // Nothing more is said on a connection that is gone.
-        assert!(taken(page, &PeerSendError::Disconnected).is_empty());
+        assert!(taken(page(), &PeerSendError::Disconnected).is_empty());
         // Any other answer is sent as it is, once.
         let late = answer(Err(RangeError::OutOfTime));
-        assert_eq!(taken(late.clone(), &full), [late]);
+        assert_eq!(taken(late.clone(), &FULL), [late]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_finds_no_room_either_is_sent_when_there_is_some() {
+        let busy = answer(Err(RangeError::Busy));
+        assert_eq!(send_back(page(), |_| Err(FULL)), Some(busy.clone()));
+        for end in [Ok(()), Err(PeerSendError::Disconnected)] {
+            let tried = RefCell::new(Vec::new());
+            send_later(busy.clone(), |message| {
+                tried.borrow_mut().push(message);
+                if tried.borrow().len() < 3 {
+                    return Err(FULL);
+                }
+                end
+            })
+            .await;
+            assert_eq!(tried.into_inner(), vec![busy.clone(); 3]);
+        }
     }
 
     #[test]
