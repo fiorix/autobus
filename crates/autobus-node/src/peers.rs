@@ -18,8 +18,10 @@ use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
 use autobus_core::time::MonoTime;
-use autobus_core::wire::{JoinAnswer, JoinRefusal, JoinRequest, RegistryMessage};
-use autobus_nats::peer::{HandshakeError, PeerEvent, PeerHandle, PeerReceivers};
+use autobus_core::wire::{
+    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage, Reply,
+};
+use autobus_nats::peer::{HandshakeError, PeerEvent, PeerHandle, PeerReceivers, PeerSendError};
 use autobus_registry::{Inbox, Outbox, token_hash};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -97,8 +99,7 @@ impl Links for NodeLinks {
     }
 
     fn reply(&self, origin: Origin, message: PeerMessage) {
-        // The connection may be gone. Whoever asked on it asks again.
-        let _ = self.peer.reply(origin, message);
+        send_back(message, |message| self.peer.reply(origin, message));
     }
 
     fn update(&self, view: Arc<RegistryView>, local: PeerId) {
@@ -122,6 +123,28 @@ impl Links for NodeLinks {
             let _ = answers.send(LinkEvent::Probed(probe.probe, answer)).await;
         });
         true
+    }
+}
+
+// Answers on the connection of the request. When that is gone, whoever asked
+// on it asks again.
+//
+// A few pages fill the queue of a link. Who waits for one that found no room
+// would wait as long as a whole copy may take, and give the next one twice
+// that. It is told that this node is busy, which is small enough to fit.
+fn send_back(message: PeerMessage, send: impl Fn(PeerMessage) -> Result<(), PeerSendError>) {
+    let refusal = match &message {
+        PeerMessage::Reply(Reply::Range(reply))
+            if matches!(reply.result, Ok(RangeDone::Page(_))) =>
+        {
+            let call = reply.call;
+            let result = Err(RangeError::Busy);
+            Some(Reply::Range(Box::new(RangeReply { call, result })))
+        }
+        _ => None,
+    };
+    if let (Err(PeerSendError::Full { .. }), Some(refusal)) = (send(message), refusal) {
+        let _ = send(PeerMessage::Reply(refusal));
     }
 }
 
@@ -555,6 +578,13 @@ async fn pump(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use autobus_core::id::{Epoch, EpochKey, GenerationId, Incarnation, Offset, ShardId, Slot};
+    use autobus_core::range::OffsetRange;
+    use autobus_core::store::{ReadItems, ReadPage};
+    use autobus_core::wire::RangeCall;
+
     use super::*;
     use LinkClass::{Bulk, Control, Data};
 
@@ -583,6 +613,63 @@ mod tests {
             links.insert((NodeId(3), class, false), LinkState::Between);
         }
         links
+    }
+
+    // What a link takes of an answer when it refuses pages for `reason`.
+    fn taken(message: PeerMessage, reason: &PeerSendError) -> Vec<PeerMessage> {
+        let taken = RefCell::new(Vec::new());
+        send_back(message, |message| {
+            if let PeerMessage::Reply(Reply::Range(reply)) = &message
+                && let Ok(RangeDone::Page(_)) = reply.result
+            {
+                return Err(*reason);
+            }
+            taken.borrow_mut().push(message);
+            Ok(())
+        });
+        taken.into_inner()
+    }
+
+    #[test]
+    fn who_waits_for_a_page_hears_that_the_queue_had_no_room_for_it() {
+        let offset = |at| Offset::new(at).expect("offset");
+        let generation = GenerationId([1; 16]);
+        let call = RangeCall {
+            id: 7,
+            to: Incarnation {
+                generation,
+                node: NodeId(1),
+                boot_slot: Slot(3),
+            },
+            key: EpochKey {
+                generation,
+                shard: ShardId(0),
+                epoch: Epoch::FIRST,
+            },
+            required_slot: Slot(9),
+            decision: None,
+            range: OffsetRange::new(offset(1), offset(100_000)).expect("range"),
+            timeout_ms: 60_000,
+        };
+        let answer = |result| {
+            let reply = RangeReply { call, result };
+            PeerMessage::Reply(Reply::Range(Box::new(reply)))
+        };
+        let page = answer(Ok(RangeDone::Page(ReadPage {
+            items: ReadItems::Records(Vec::new()),
+            scanned_through: offset(1_000),
+        })));
+        let full = PeerSendError::Full {
+            class: Bulk,
+            queued_bytes: 8 << 20,
+        };
+        let busy = answer(Err(RangeError::Busy));
+        assert_eq!(taken(page.clone(), &full), [busy]);
+        // Nothing more is said on a connection that is gone.
+        assert!(taken(page, &PeerSendError::Disconnected).is_empty());
+        // Any other answer is sent as it is, once.
+        let late = answer(Err(RangeError::OutOfTime));
+        assert_eq!(taken(late.clone(), &full), [late]);
     }
 
     #[test]
