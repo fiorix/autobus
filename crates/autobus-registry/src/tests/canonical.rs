@@ -935,6 +935,7 @@ fn unchanged_parts_of_the_view_are_shared() {
 
 #[test]
 fn a_report_is_restored_only_with_a_boot_of_its_member() {
+    type Edit<'a> = &'a dyn Fn(&mut crate::state::MemberState);
     let mut rig = Rig::new(3, 1, 3);
     let key = rig.current();
     let member = rig.epoch(key).replicas[1];
@@ -946,7 +947,7 @@ fn a_report_is_restored_only_with_a_boot_of_its_member() {
     rig.run(Command::Fenced { key, answers }).expect("fenced");
     let runs = rig.boot(node);
     let state = rig.registry.state().expect("state");
-    let with = |edit: &dyn Fn(&mut crate::state::MemberState)| {
+    let with = |edit: Edit<'_>| {
         let mut state = state.clone();
         let epoch = Arc::make_mut(&mut state.shards[0].epochs[0]);
         edit(&mut epoch.members[1]);
@@ -960,7 +961,7 @@ fn a_report_is_restored_only_with_a_boot_of_its_member() {
     assert_eq!(with(&|m| (m.tail, m.reported_by) = (None, None)), Ok(()));
     let before = Slot(member.boot_slot.0 - 1);
     let after = Slot(runs.boot_slot.0 + 1);
-    let edits: [(&str, &dyn Fn(&mut crate::state::MemberState)); 4] = [
+    let edits: [(&str, Edit<'_>); 4] = [
         ("nobody reported it", &|m| m.reported_by = None),
         ("a boot and no report", &|m| m.tail = None),
         ("before it was assigned", &|m| m.reported_by = Some(before)),
