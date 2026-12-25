@@ -8,6 +8,9 @@ use std::collections::btree_map::Entry;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use autobus_core::disk::DiskCalls;
 
 /// Files of one directory. Nothing is durable before the sync that covers
 /// it: [`sync`](Self::sync) for content, [`sync_dir`](Self::sync_dir) for
@@ -28,34 +31,46 @@ pub(crate) trait Files {
 }
 
 /// A directory of the local filesystem.
+///
+/// It counts its calls into the kernel, each on its own, because any of them
+/// can wait for a disk that no longer answers. Reads are left out: they only
+/// happen while a registry is opened, when nobody looks at the count.
 #[derive(Debug)]
 pub(crate) struct Directory {
     path: PathBuf,
+    calls: Arc<DiskCalls>,
     /// Files written before. Every slot writes to the same two.
-    open: BTreeMap<&'static str, File>,
+    open: BTreeMap<&'static str, OpenFile>,
 }
 
 impl Directory {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            calls: Arc::default(),
             open: BTreeMap::new(),
         }
     }
 
-    fn file(&mut self, name: &'static str) -> io::Result<&mut File> {
+    /// The count of the calls. It can be read while one of them waits.
+    pub fn calls(&self) -> Arc<DiskCalls> {
+        self.calls.clone()
+    }
+
+    fn file(&mut self, name: &'static str) -> io::Result<&mut OpenFile> {
         Ok(match self.open.entry(name) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let path = self.path.join(name);
-                entry.insert(OpenOptions::new().write(true).open(path)?)
+                let open = || OpenOptions::new().write(true).open(path);
+                entry.insert(OpenFile::new(&self.calls, open)?)
             }
         })
     }
 
     fn write(&mut self, name: &'static str, at: SeekFrom, bytes: &[u8]) -> io::Result<()> {
         let file = self.file(name)?;
-        file.seek(at)?;
+        file.call(|mut file| file.seek(at))?;
         file.write_all(bytes)
     }
 }
@@ -70,7 +85,8 @@ impl Files for Directory {
     }
 
     fn create(&mut self, name: &'static str, parts: &[&[u8]]) -> io::Result<()> {
-        let mut file = File::create(self.path.join(name))?;
+        let path = self.path.join(name);
+        let mut file = OpenFile::new(&self.calls, || File::create(path))?;
         for part in parts {
             file.write_all(part)?;
         }
@@ -87,16 +103,60 @@ impl Files for Directory {
     }
 
     fn sync(&mut self, name: &'static str) -> io::Result<()> {
-        self.file(name)?.sync_data()
+        self.file(name)?.call(File::sync_data)
     }
 
     fn rename(&mut self, from: &'static str, to: &'static str) -> io::Result<()> {
         self.open.remove(from);
         self.open.remove(to);
-        fs::rename(self.path.join(from), self.path.join(to))
+        let (from, to) = (self.path.join(from), self.path.join(to));
+        self.calls.count(|| fs::rename(from, to))
     }
 
     fn sync_dir(&mut self) -> io::Result<()> {
-        File::open(&self.path)?.sync_all()
+        OpenFile::new(&self.calls, || File::open(&self.path))?.call(File::sync_all)
+    }
+}
+
+/// An open file, all of whose calls into the kernel are counted.
+#[derive(Debug)]
+struct OpenFile {
+    calls: Arc<DiskCalls>,
+    /// Gone only once it is being dropped.
+    file: Option<File>,
+}
+
+impl OpenFile {
+    fn new(calls: &Arc<DiskCalls>, open: impl FnOnce() -> io::Result<File>) -> io::Result<Self> {
+        let file = calls.count(open)?;
+        Ok(Self {
+            calls: calls.clone(),
+            file: Some(file),
+        })
+    }
+
+    /// `call` makes one call into the kernel.
+    fn call<T>(&self, call: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        let file = self.file.as_ref().expect("only its drop closes the file");
+        self.calls.count(|| call(file))
+    }
+}
+
+impl Write for OpenFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.call(|mut file| file.write(bytes))
+    }
+
+    /// Nothing is held back here.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A filesystem may have to write when a file is closed.
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let file = self.file.take();
+        self.calls.count(|| drop(file));
     }
 }

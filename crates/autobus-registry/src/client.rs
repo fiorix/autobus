@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use autobus_core::codec::Encode;
+use autobus_core::disk::{DiskCalls, DiskWork};
 #[cfg(any(test, feature = "testing"))]
 use autobus_core::id::Slot;
 use autobus_core::id::{Incarnation, NodeId, ReplicaId};
@@ -70,6 +71,9 @@ const MAX_TURN: usize = 1_024;
 pub struct LocalRegistry {
     handle: Handle,
     worker: Option<JoinHandle<()>>,
+    /// Counted by the thread, which cannot say so itself while a file
+    /// operation keeps it.
+    disk: Arc<DiskCalls>,
 }
 
 impl LocalRegistry {
@@ -94,10 +98,7 @@ impl LocalRegistry {
             .first()
             .ok_or(OpenError::Rejected(Rejected::Invalid))?;
         let seat = seat(genesis, first, outbox)?;
-        Self::start(
-            Engine::create(Directory::new(dir.into()), seat, bootstrap)?,
-            waker,
-        )
+        Self::start_in(dir, waker, |files| Engine::create(files, seat, bootstrap))
     }
 
     /// Opens the registry in `dir`, which must be locked by the caller, and
@@ -118,7 +119,7 @@ impl LocalRegistry {
         waker: Waker,
     ) -> Result<Self, OpenError> {
         let seat = seat(genesis, replica, outbox)?;
-        Self::start(Engine::open(Directory::new(dir.into()), seat)?, waker)
+        Self::start_in(dir, waker, |files| Engine::open(files, seat))
     }
 
     /// Creates the registry of a node that another one has just admitted, in
@@ -141,6 +142,20 @@ impl LocalRegistry {
         Engine::join(files, admitted, random_seed()?, snapshot).map(drop)
     }
 
+    /// Starts the engine that `open` makes of the files in `dir`.
+    fn start_in(
+        dir: &Path,
+        waker: Waker,
+        open: impl FnOnce(Directory) -> Result<Engine<Directory>, OpenError>,
+    ) -> Result<Self, OpenError> {
+        let files = Directory::new(dir.into());
+        let calls = files.calls();
+        let mut registry = Self::start(open(files)?, waker)?;
+        registry.disk = calls;
+        Ok(registry)
+    }
+
+    /// Starts `engine`, and shows a disk that owes nothing.
     pub(crate) fn start<F>(engine: Engine<F>, waker: Waker) -> Result<Self, OpenError>
     where
         F: Files + Send + 'static,
@@ -152,6 +167,7 @@ impl LocalRegistry {
         Ok(Self {
             handle,
             worker: Some(worker),
+            disk: Arc::default(),
         })
     }
 
@@ -198,6 +214,10 @@ impl RegistryClient for LocalRegistry {
             // A panic there has been reported as a halt already.
             let _ = worker.join();
         }
+    }
+
+    fn disk(&self) -> DiskWork {
+        self.disk.work()
     }
 }
 
