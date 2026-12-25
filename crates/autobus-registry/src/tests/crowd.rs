@@ -192,14 +192,40 @@ impl Crowd {
         self.check_keys();
     }
 
+    /// The slot of the last change that somebody goes by who has not seen
+    /// what came later, or `None` for all who have.
+    fn outdated(&mut self) -> Option<Slot> {
+        let next = self.rig.registry.next_slot();
+        (self.random.below(8) == 0).then(|| Slot(self.random.below(next.0)))
+    }
+
+    /// Settings that go by the clock, which need not fit each other.
+    fn timing(&mut self) -> SettingsChange {
+        let hour_ms = 60 * MINUTE_MS;
+        let mut change = SettingsChange::default();
+        let which = self.random.below(4);
+        if which != 0 {
+            change.node_timeout_ms = Some(self.one_of(&[2_000, 5_000, 20_000]));
+            change.liveness_interval_ms = Some(self.one_of(&[500, 1_000, 2_000]));
+            change.store_timeout_ms = Some(self.one_of(&[1_000, 3_000]));
+        }
+        if which != 1 {
+            change.tick_interval_ms = Some(self.one_of(&[500, 1_000, 10_000]));
+            change.retention_ms = Some(self.one_of(&[2 * MINUTE_MS, hour_ms, 72 * hour_ms]));
+        }
+        change
+    }
+
     /// Something that `by` can ask for, whether it may or not. It goes by
-    /// what the cluster is now.
+    /// what the cluster is now, or once was.
     fn ask(&mut self, by: ClientKey, id: u64) -> Command {
         let view = self.rig.view();
-        let changed = self.node(id).changed;
-        let configured = view.cluster.configured;
+        let outdated = self.outdated();
+        let seen = |last: Slot| outdated.unwrap_or(last);
+        let changed = seen(self.node(id).changed);
+        let configured = seen(view.cluster.configured);
         let force = self.random.below(2) == 0;
-        let command = match self.random.below(20) {
+        let command = match self.random.below(22) {
             0 | 1 => drain(id, changed, force),
             2 | 3 => undrain(id, changed),
             4 => set_config(configured, replicas(self.one_of(&[1, 3])), true),
@@ -223,12 +249,13 @@ impl Crowd {
                 // Seldom one that is ready for it otherwise.
                 let mut nodes = (1..=NODES).map(|id| (id, self.node(id)));
                 let blocked = nodes.find(|(_, node)| node.state == NodeState::Blocked);
-                let (id, changed) = blocked.map_or((id, changed), |(id, node)| (id, node.changed));
+                let blocked = blocked.map(|(id, node)| (id, seen(node.changed)));
+                let (id, changed) = blocked.unwrap_or((id, changed));
                 remove(id, changed, force)
             }
             14 | 15 => {
                 let last = view.cluster.rebalance;
-                rebalance(last.map_or(Slot(0), |last| last.started))
+                rebalance(seen(last.map_or(Slot(0), |last| last.started)))
             }
             16 => {
                 self.tokens += 1;
@@ -245,10 +272,11 @@ impl Crowd {
                 by,
                 token: TokenId([1 + self.random.below(1 + u64::from(self.tokens)) as u8; 16]),
             },
+            18 | 19 => set_config(configured, self.timing(), force),
             _ => {
                 let key = self.one_of(&KEYS);
                 let known = view.keys.get(&key);
-                let expect = known.map_or(Slot(0), |known| known.changed);
+                let expect = seen(known.map_or(Slot(0), |known| known.changed));
                 let all = Permissions::ALL;
                 let may = self.one_of(&[all, all, Permissions::ADMIN, Permissions::READ]);
                 set_key(by, key, expect, may, None)
@@ -332,6 +360,19 @@ impl Crowd {
                 let last = now.cluster.rebalance.expect("begun");
                 assert!(!is_changed || last.next == Some(ShardId(0)));
                 (last.by, last.expected, last.started) == (by, *expect, *started)
+            }
+            (Ok(Applied::SetConfig { .. }), Command::SetConfig { change, .. }) => {
+                if is_changed && change.retention_ms.is_some() {
+                    self.seen.insert("other times");
+                }
+                now.cluster.settings == before.cluster.settings.with(change)
+            }
+            (Err(Rejected::Invalid), Command::SetConfig { change, .. }) => {
+                self.seen.insert("times that do not fit");
+                let settings = before.cluster.settings.with(change);
+                settings.liveness_interval_ms * 3 > settings.node_timeout_ms
+                    || settings.store_timeout_ms >= settings.node_timeout_ms
+                    || settings.retention_ms <= before.cluster.max_dedup_window_ms
             }
             (Ok(Applied::RevokeToken), Command::RevokeToken { token, .. }) => {
                 now.tokens[token].uses_left == 0
@@ -437,17 +478,24 @@ impl Crowd {
         let by = self.admins()[0];
         let cluster = self.rig.view().cluster.clone();
         let votes = cluster.voters.contains(&self.node(id).replica);
+        let expect = self.outdated().unwrap_or(cluster.elected);
         let command = if votes {
-            demote(cluster.elected.0, id)
+            demote(expect.0, id)
         } else {
-            promote(cluster.elected.0, &[id])
+            promote(expect.0, &[id])
         };
         let from = self.rig.speaker();
         let voters = match self.rig.apply(from, signed(by, command)) {
             Ok(Applied::Promote { voters } | Applied::Demote { voters }) => voters,
             Err(Rejected::NotReady { .. } | Rejected::Unsafe { .. } | Rejected::Invalid) => return,
+            Err(Rejected::Changed { current }) => {
+                assert!(expect != current && current == cluster.elected);
+                self.seen.insert("a late request for voters");
+                return;
+            }
             other => panic!("{other:?}"),
         };
+        assert_eq!(expect, cluster.elected);
         let blocked = block(1, self.node(1).changed, true);
         let blocked = self.rig.apply(from, signed(by, blocked));
         let is_refused = matches!(
@@ -741,6 +789,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
     }
     let all = [
         "a late copy",
+        "a late request for voters",
         "a move beside a stall",
         "a pause",
         "a rebalance",
@@ -759,13 +808,16 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "moves",
         "no place",
         "no slot",
+        "other times",
         "removed",
         "revoked on the way",
         "several moves at once",
         "the last admin",
+        "times that do not fit",
     ];
     let known: Vec<_> = seen.keys().copied().collect();
     assert_eq!(known, all);
     // Seldom would say little.
+    println!("{seen:?}");
     assert!(seen.values().all(|count| *count >= 2), "{seen:?}");
 }
