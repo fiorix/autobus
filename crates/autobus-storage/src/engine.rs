@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::time::Duration;
 
+use autobus_core::disk::StoreWork;
 use autobus_core::hash::shard_of;
 use autobus_core::id::{EpochKey, Incarnation, Member, NodeId, Offset, Slot};
 use autobus_core::ingress::MAX_MSG_ID_BYTES;
@@ -1179,6 +1180,7 @@ impl Store {
                 self.set_pins(applied, unresolved, capped)?;
                 return Ok(Started::Ready(StoreReply::Done));
             }
+            StoreOp::SetFloors { .. } => return Ok(Started::Ready(StoreReply::Done)),
             StoreOp::Drain => {
                 self.draining = true;
                 return Ok(Started::Ready(StoreReply::Done));
@@ -1202,6 +1204,9 @@ impl Store {
 impl LocalStore for Store {
     fn startup(&self) -> &Startup {
         &self.startup
+    }
+    fn disks(&self) -> StoreWork {
+        self.d.disks()
     }
     fn submit(&mut self, op: StoreOp, now: MonoTime) -> Result<Started> {
         self.now = self.now.max(now);

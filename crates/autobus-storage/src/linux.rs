@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 
+use autobus_core::disk::{DiskCalls, StoreWork};
 use autobus_core::id::NodeId;
 use crc32c::crc32c;
 
@@ -228,11 +229,17 @@ impl StoreLock {
             return Err(Error::other("store already running"));
         }
         Ok(Device(Arc::new(Linux {
-            pair: self.pair.clone(),
-            align,
-            config,
-            shared,
-            writing: Mutex::default(),
+            files: Arc::new(Files {
+                pair: self.pair.clone(),
+                align,
+                config,
+                shared,
+                writing: Mutex::default(),
+                writes: DiskCalls::default(),
+                reads: DiskCalls::default(),
+                journal: DiskCalls::default(),
+            }),
+            reader: false,
         })))
     }
     /// Checks node.json identity, verifies history, then starts the
@@ -255,6 +262,12 @@ impl StoreLock {
 }
 
 struct Linux {
+    files: Arc<Files>,
+    // Whether this is what the threads have that only read.
+    reader: bool,
+}
+
+struct Files {
     pair: Arc<Pair>,
     align: usize,
     config: Config,
@@ -262,22 +275,25 @@ struct Linux {
     // Sync the same open file description that performed the writes,
     // including metadata appends, to observe deferred writeback errors.
     writing: Mutex<BTreeMap<String, Arc<File>>>,
+    // By who asks and what for, also where one disk has it all.
+    writes: DiskCalls,
+    reads: DiskCalls,
+    journal: DiskCalls,
 }
-impl Drop for Linux {
+impl Drop for Files {
     fn drop(&mut self) {
         self.pair.running.store(false, Ordering::Release);
     }
 }
 
-fn statfs(path: &Path) -> io::Result<(File, libc::statfs)> {
-    let f = File::open(path).at("open directory", path)?;
+pub(super) fn fstatfs(f: &File) -> io::Result<libc::statfs> {
     let mut stats = MaybeUninit::uninit();
     // SAFETY: f stays open and the kernel initializes the entire statfs on success.
     if unsafe { libc::fstatfs(f.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
-        return Err(Error::last_os_error()).at("fstatfs", path);
+        return Err(Error::last_os_error());
     }
     // SAFETY: fstatfs succeeded.
-    Ok((f, unsafe { stats.assume_init() }))
+    Ok(unsafe { stats.assume_init() })
 }
 
 // Mountinfo can omit data= when the mode matches the superblock default,
@@ -339,7 +355,8 @@ fn alignment(file: &File) -> io::Result<usize> {
 impl Directories for Linux {
     type Guard = File;
     fn detect_fs(path: &Path) -> io::Result<bool> {
-        let (dir, stats) = statfs(path)?;
+        let dir = File::open(path).at("open directory", path)?;
+        let stats = fstatfs(&dir).at("fstatfs", path)?;
         match stats.f_type {
             libc::EXT4_SUPER_MAGIC => {
                 let dev = dir.metadata().at("read device of", path)?.dev();
@@ -370,38 +387,37 @@ impl Directories for Linux {
     }
 }
 
-impl Linux {
-    fn path(&self, name: &str) -> PathBuf {
-        if name.starts_with("log/") {
-            self.pair.data.join(name)
-        } else {
-            self.pair.meta.join(name)
-        }
+// A file or directory, and the count of what it is for.
+struct Place<'a> {
+    path: PathBuf,
+    calls: &'a DiskCalls,
+}
+
+impl Place<'_> {
+    // One call into the kernel. Each is counted by itself, so that a disk
+    // that is only slow is seen to answer.
+    fn call<T>(&self, action: &str, call: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        let result = self.calls.count(|| call(&self.path));
+        result.at(action, &self.path)
     }
-    fn writer(&self, name: &str) -> io::Result<Arc<File>> {
-        let mut writing = self
-            .writing
-            .lock()
-            .map_err(|_| Error::other("file table poisoned"))?;
-        if let Some(f) = writing.get(name) {
-            return Ok(f.clone());
-        }
-        let path = self.path(name);
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECT)
-            .open(&path)
-            .at("open for direct IO", &path)?;
-        let file = Arc::new(f);
-        writing.insert(name.to_owned(), file.clone());
-        Ok(file)
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.call("stat", Path::metadata)
+    }
+    fn sync_dir(&self) -> io::Result<()> {
+        let dir = self.call("open directory", |path| File::open(path))?;
+        self.call("sync directory", |_| dir.sync_all())
+    }
+    // Bytes in all, and those that are free.
+    fn sizes(&self) -> io::Result<(u64, u64)> {
+        let dir = self.call("open directory", |path| File::open(path))?;
+        let s = self.call("fstatfs", |_| fstatfs(&dir))?;
+        Ok((
+            s.f_blocks.saturating_mul(s.f_bsize as u64),
+            s.f_bavail.saturating_mul(s.f_bsize as u64),
+        ))
     }
     fn validate_io(&self, f: &File, offset: u64, buf: &AlignedBuf) -> io::Result<()> {
-        let align = alignment(f)?;
+        let align = self.calls.count(|| alignment(f))?;
         if !offset.is_multiple_of(align as u64)
             || !buf.len().is_multiple_of(align)
             || !(buf.as_ptr() as usize).is_multiple_of(align)
@@ -409,6 +425,50 @@ impl Linux {
             return Err(invalid("misaligned direct IO"));
         }
         Ok(())
+    }
+}
+
+impl Linux {
+    fn data(&self, path: PathBuf) -> Place<'_> {
+        let calls = match self.reader {
+            true => &self.files.reads,
+            false => &self.files.writes,
+        };
+        Place { path, calls }
+    }
+    fn meta(&self, path: PathBuf) -> Place<'_> {
+        let calls = &self.files.journal;
+        Place { path, calls }
+    }
+    fn place(&self, name: &str) -> Place<'_> {
+        if name.starts_with("log/") {
+            self.data(self.files.pair.data.join(name))
+        } else {
+            self.meta(self.files.pair.meta.join(name))
+        }
+    }
+    fn writer(&self, name: &str) -> io::Result<Arc<File>> {
+        let mut writing = self
+            .files
+            .writing
+            .lock()
+            .map_err(|_| Error::other("file table poisoned"))?;
+        if let Some(f) = writing.get(name) {
+            return Ok(f.clone());
+        }
+        let f = self.place(name).call("open for direct IO", |path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECT)
+                .open(path)
+        })?;
+        let file = Arc::new(f);
+        writing.insert(name.to_owned(), file.clone());
+        Ok(file)
     }
 }
 
@@ -423,10 +483,12 @@ fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> 
 
 impl Backend for Linux {
     fn alignment(&self) -> usize {
-        self.align
+        self.files.align
     }
+    // This and the reading of metadata are for a store that opens. Nobody
+    // looks at the counts by then.
     fn partitions(&self) -> io::Result<Vec<u64>> {
-        let path = self.pair.data.join("log");
+        let path = self.files.pair.data.join("log");
         let mut parts = Vec::new();
         for item in fs::read_dir(&path).at("list", &path)? {
             let item = item.at("list", &path)?;
@@ -456,31 +518,27 @@ impl Backend for Linux {
         Ok(parts)
     }
     fn len(&self, name: &str) -> io::Result<u64> {
-        let path = self.path(name);
-        Ok(path.metadata().at("stat", &path)?.len())
+        Ok(self.place(name).metadata()?.len())
     }
     fn allocated(&self, name: &str) -> io::Result<u64> {
-        let path = self.path(name);
-        Ok(path
-            .metadata()
-            .at("stat", &path)?
-            .blocks()
-            .saturating_mul(512))
+        let m = self.place(name).metadata()?;
+        Ok(m.blocks().saturating_mul(512))
     }
     fn has_slack(&self, name: &str) -> io::Result<bool> {
-        let path = self.path(name);
-        let m = path.metadata().at("stat", &path)?;
+        let m = self.place(name).metadata()?;
         Ok(m.blocks().saturating_mul(512) > m.len())
     }
     fn truncate(&self, name: &str, len: u64) -> io::Result<()> {
-        let path = self.path(name);
-        let file = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .at("open", &path)?;
-        file.set_len(len).at("truncate", &path)?;
-        self.writing
+        let place = self.place(name);
+        let file = place.call("open", |path| {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })?;
+        place.call("truncate", |_| file.set_len(len))?;
+        self.files
+            .writing
             .lock()
             .map_err(|_| Error::other("file table poisoned"))?
             .insert(name.into(), Arc::new(file));
@@ -488,22 +546,24 @@ impl Backend for Linux {
     }
     fn read_at(&self, name: &str, offset: u64, mut buf: AlignedBuf) -> Transfer {
         let result = (|| {
-            let path = self.path(name);
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
-                .open(&path)
-                .at("open for direct IO", &path)?;
-            self.validate_io(&file, offset, &buf)?;
-            retry_interrupted(|| file.read_at(&mut buf, offset))
+            let place = self.place(name);
+            let file = place.call("open for direct IO", |path| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
+                    .open(path)
+            })?;
+            place.validate_io(&file, offset, &buf)?;
+            retry_interrupted(|| place.calls.count(|| file.read_at(&mut buf, offset)))
         })();
         (buf, result)
     }
     fn write_at(&self, name: &str, offset: u64, buf: AlignedBuf) -> Transfer {
         let result = (|| {
             let file = self.writer(name)?;
-            self.validate_io(&file, offset, &buf)?;
-            retry_interrupted(|| file.write_at(&buf, offset))
+            let place = self.place(name);
+            place.validate_io(&file, offset, &buf)?;
+            retry_interrupted(|| place.calls.count(|| file.write_at(&buf, offset)))
         })();
         (buf, result)
     }
@@ -511,7 +571,8 @@ impl Backend for Linux {
         let f = self.writer(name)?;
         let offset = i64::try_from(offset).map_err(|_| invalid("allocation offset overflow"))?;
         let len = i64::try_from(len).map_err(|_| invalid("allocation length overflow"))?;
-        retry_interrupted(|| {
+        let place = self.place(name);
+        let preallocate = || {
             // SAFETY: the file remains open and the offsets fit the kernel ABI.
             if unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, offset, len) }
                 != 0
@@ -519,71 +580,76 @@ impl Backend for Linux {
                 return Err(Error::last_os_error());
             }
             Ok(())
-        })
-        .at("preallocate", &self.path(name))
+        };
+        retry_interrupted(|| place.calls.count(preallocate)).at("preallocate", &place.path)
     }
     fn read_meta(&self, name: &str) -> io::Result<Vec<u8>> {
-        let path = self.path(name);
+        let path = self.place(name).path;
         fs::read(&path).at("read", &path)
     }
     fn write_meta(&self, name: &str, bytes: &[u8], append: bool) -> io::Result<()> {
-        let path = self.path(name);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .append(append)
-            .create(!append)
-            .truncate(!append)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .at("open", &path)?;
-        f.write_all(bytes).at("write", &path)?;
-        self.writing
+        let place = self.place(name);
+        let mut f = place.call("open", |path| {
+            OpenOptions::new()
+                .write(true)
+                .append(append)
+                .create(!append)
+                .truncate(!append)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })?;
+        place.call("write", |_| f.write_all(bytes))?;
+        self.files
+            .writing
             .lock()
             .map_err(|_| Error::other("file table poisoned"))?
             .insert(name.into(), Arc::new(f));
         Ok(())
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        fs::rename(self.path(from), self.path(to)).at("install", &self.path(to))
+        let from = self.place(from).path;
+        self.place(to).call("install", |to| fs::rename(from, to))
     }
     fn sync_data(&self, name: &str) -> io::Result<()> {
-        let path = self.path(name);
+        let place = self.place(name);
         let file = self
+            .files
             .writing
             .lock()
             .map_err(|_| Error::other("file table poisoned"))?
             .remove(name);
         let f = match file {
             Some(f) => f,
-            None => Arc::new(File::open(&path).at("open for sync", &path)?),
+            None => Arc::new(place.call("open for sync", |path| File::open(path))?),
         };
-        if name.starts_with("log/") || name == "meta.journal" {
-            f.sync_data()
-        } else {
-            f.sync_all()
-        }
-        .at("sync", &path)
+        place.call("sync", |_| {
+            if name.starts_with("log/") || name == "meta.journal" {
+                f.sync_data()
+            } else {
+                f.sync_all()
+            }
+        })
     }
     fn discard_index(&self, path: &str) {
-        if let Ok(mut files) = self.writing.lock() {
+        if let Ok(mut files) = self.files.writing.lock() {
             files.remove(path);
         }
     }
     fn discard_handles(&self) {
-        if let Ok(mut files) = self.writing.lock() {
+        if let Ok(mut files) = self.files.writing.lock() {
             files.clear();
         }
     }
     fn sync_dir(&self, log: bool) -> io::Result<()> {
         if log {
-            sync_dir(&self.pair.data.join("log"))
+            self.data(self.files.pair.data.join("log")).sync_dir()
         } else {
-            sync_dir(&self.pair.meta)
+            self.meta(self.files.pair.meta.clone()).sync_dir()
         }
     }
     fn capacity(&self) -> io::Result<u64> {
-        Ok(sizes(&self.pair.data)?.0)
+        Ok(self.data(self.files.pair.data.clone()).sizes()?.0)
     }
     fn full(&self, extra: u64, recovering: bool) -> io::Result<bool> {
         let space = self.space()?;
@@ -597,6 +663,20 @@ impl Backend for Linux {
     fn headroom(&self) -> io::Result<u64> {
         Ok(self.space()?.left())
     }
+    fn disks(&self) -> StoreWork {
+        StoreWork {
+            writes: self.files.writes.work(),
+            reads: self.files.reads.work(),
+            journal: self.files.journal.work(),
+        }
+    }
+    fn for_readers(&self) -> Option<Device> {
+        let files = self.files.clone();
+        Some(Device(Arc::new(Self {
+            files,
+            reader: true,
+        })))
+    }
 }
 
 pub(crate) struct Space {
@@ -606,15 +686,6 @@ pub(crate) struct Space {
     growth: u64,
     // A metadata device of its own has room.
     metadata: bool,
-}
-
-// Bytes in all, and those that are free.
-fn sizes(path: &Path) -> io::Result<(u64, u64)> {
-    let (_, s) = statfs(path)?;
-    Ok((
-        s.f_blocks.saturating_mul(s.f_bsize as u64),
-        s.f_bavail.saturating_mul(s.f_bsize as u64),
-    ))
 }
 
 impl Space {
@@ -650,16 +721,118 @@ impl Space {
 
 impl Linux {
     fn space(&self) -> io::Result<Space> {
-        let (cfg, pair) = (&self.config, &self.pair);
-        let data = sizes(&pair.data)?;
-        let metadata = self.shared || sizes(&pair.meta)?.1 > cfg.meta_reserve;
-        Ok(Space::new(cfg, self.shared, data, metadata))
+        let (cfg, pair, shared) = (&self.files.config, &self.files.pair, self.files.shared);
+        let data = self.data(pair.data.clone()).sizes()?;
+        let metadata = shared || self.meta(pair.meta.clone()).sizes()?.1 > cfg.meta_reserve;
+        Ok(Space::new(cfg, shared, data, metadata))
     }
+}
+
+// Made without a program: until it runs, its process holds the locks of
+// all tests that go on beside this one.
+#[cfg(test)]
+pub(crate) fn mkfifo(path: &Path) -> io::Result<()> {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: the name is terminated and lives until the call returns.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(Error::last_os_error()).at("make a pipe", path);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Calls that are made uncounted, or for the other disk, change the
+    // numbers.
+    #[test]
+    fn each_call_to_a_disk_is_counted_for_what_it_is_for() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("autobus-calls-{}", std::process::id()));
+        let (data, meta) = (root.join("data"), root.join("meta"));
+        let lock = StoreLock::create(&data, Some(&meta), NodeId(1), false).unwrap();
+        let files = Arc::new(Files {
+            pair: lock.pair.clone(),
+            align: PAGE,
+            config: Config::default(),
+            // As if the metadata had a disk of its own.
+            shared: false,
+            writing: Mutex::default(),
+            writes: DiskCalls::default(),
+            reads: DiskCalls::default(),
+            journal: DiskCalls::default(),
+        });
+        let d = Linux {
+            files,
+            reader: false,
+        };
+        let reader = d.for_readers().unwrap();
+        let page = || AlignedBuf::new(PAGE, PAGE).unwrap();
+        let (one, two) = ("log/p-00000001.data", "log/p-00000002.data");
+        let mut last = [0; 3];
+        let mut counts = |what: &str, expected: [u64; 3], call: &dyn Fn() -> io::Result<()>| {
+            call().unwrap();
+            let work = d.disks();
+            let work = [work.writes, work.reads, work.journal];
+            assert!(work.iter().all(|work| !work.owes()), "{what}");
+            let now = work.map(|work| work.started);
+            let made = std::array::from_fn(|at| now[at] - last[at]);
+            assert_eq!(made, expected, "{what}");
+            last = now;
+        };
+        let writes = |calls| [calls, 0, 0];
+        let journal = |calls| [0, 0, calls];
+        // Direct IO also asks how it has to be aligned.
+        counts("open and write", writes(3), &|| {
+            d.write_at(one, 0, page()).1.map(drop)
+        });
+        counts("write", writes(2), &|| {
+            d.write_at(one, 4096, page()).1.map(drop)
+        });
+        counts("preallocate", writes(1), &|| d.preallocate(one, 0, 16384));
+        counts("open and preallocate", writes(2), &|| {
+            d.preallocate(two, 0, 4096)
+        });
+        counts("open and read", writes(3), &|| {
+            d.read_at(one, 0, page()).1.map(drop)
+        });
+        counts("open and read for a reader", [0, 3, 0], &|| {
+            reader.read_at(one, 0, page()).1.map(drop)
+        });
+        counts("length", writes(1), &|| d.len(one).map(drop));
+        counts("allocation", writes(1), &|| d.allocated(one).map(drop));
+        counts("slack", writes(1), &|| d.has_slack(one).map(drop));
+        counts("open and truncate", writes(2), &|| d.truncate(one, 4096));
+        counts("sync", writes(1), &|| d.sync_data(one));
+        counts("open and sync", writes(2), &|| d.sync_data(one));
+        counts("open and sync the files", writes(2), &|| d.sync_dir(true));
+        counts("size", writes(2), &|| d.capacity().map(drop));
+        counts("space", [2, 0, 2], &|| d.full(0, false).map(drop));
+        counts("room", [2, 0, 2], &|| d.headroom().map(drop));
+        counts("open and append", journal(2), &|| {
+            d.write_meta("meta.journal", b"", true)
+        });
+        counts("sync the journal", journal(1), &|| {
+            d.sync_data("meta.journal")
+        });
+        counts("open and write metadata", journal(2), &|| {
+            d.write_meta("a.tmp", b"a", false)
+        });
+        counts("open and sync metadata", journal(3), &|| {
+            d.sync_data("a.tmp")?;
+            d.sync_data("a.tmp")
+        });
+        counts("rename", journal(1), &|| d.rename("a.tmp", "a"));
+        counts("open and sync the metadata directory", journal(2), &|| {
+            d.sync_dir(false)
+        });
+        drop(reader);
+        drop(d);
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn retry_only_interrupted_calls() {

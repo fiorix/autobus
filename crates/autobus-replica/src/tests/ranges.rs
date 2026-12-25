@@ -369,10 +369,11 @@ fn rechecks_version_trim_and_deadline_before_returning_a_cold_page() {
     assert!(matches!(host.receive(link, call), Ok(RangeDone::Page(_))));
     host.out.clear();
     host.send(link, Request::Fetch(fetch(call)));
-    let mut trimmed = view(recovered(), 12);
-    Arc::make_mut(&mut Arc::make_mut(&mut trimmed).shards[0]).trim =
-        Position::new(GENERATION, Epoch::FIRST, offset(1));
-    host.replica.on_view(trimmed);
+    let trimmed = EpochView {
+        floor: offset(1),
+        ..recovered()
+    };
+    host.replica.on_view(view(trimmed, 12));
     assert_eq!(
         host.receive(link, call),
         Err(RangeError::Trimmed { floor: offset(1) })
