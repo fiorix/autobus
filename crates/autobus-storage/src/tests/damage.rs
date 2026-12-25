@@ -427,3 +427,50 @@ fn a_sector_that_does_not_read_is_damage_while_the_store_runs() {
     call(&mut s, StoreOp::Install(page)).unwrap();
     call(&mut s, verify(1, 12)).unwrap();
 }
+
+// Both cold readers are at work, and only the second one meets the damage:
+// the first was past it already.
+#[test]
+fn damage_that_is_found_takes_back_a_check_that_still_reads() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    for first in [1, 5] {
+        call(&mut s, append(first, first + 3)).unwrap();
+        call(&mut s, StoreOp::Flush).unwrap();
+    }
+    call(&mut s, fence()).unwrap();
+    call(&mut s, seal()).unwrap();
+    let start = |s: &mut Store, op| {
+        let Ok(Started::Pending(ticket)) = s.submit(op, NOW) else {
+            panic!()
+        };
+        ticket
+    };
+    let check = start(&mut s, verify(1, 8));
+    // It has read the first block, and waits to read the second.
+    assert!(s.step(Worker::Cold(0)));
+    assert!(s.step(Worker::Cold(0)));
+    d.corrupt(FILE, 300, 0xff).unwrap();
+    let found = start(&mut s, StoreOp::Read(read(4)));
+    while s.step(Worker::Cold(1)) {}
+    let mut results = BTreeMap::new();
+    let mut take = |s: &mut Store| {
+        while let Some(event) = s.poll() {
+            if let StoreEvent::Complete { ticket, result } = event {
+                results.insert(ticket, result);
+            }
+        }
+    };
+    take(&mut s);
+    while s.step(Worker::Cold(0)) {}
+    for _ in 0..20 {
+        take(&mut s);
+        s.step(Worker::Flusher);
+    }
+    take(&mut s);
+    let first = Err(StoreError::Corrupt(range(1, 1)));
+    assert_eq!(results[&found], first);
+    assert_eq!(results[&check], first);
+    // What it has not to do with stands.
+    call(&mut s, verify(5, 8)).unwrap();
+}

@@ -113,8 +113,8 @@ pub struct Store {
     events: VecDeque<StoreEvent>,
     epochs: BTreeMap<EpochKey, Epoch>,
     changes: Vec<Change>,
-    // Checks whose stretch was found damaged after they had read it. The
-    // receipt waits for its sync by then.
+    // Checks whose stretch was found damaged after they had read it. They
+    // read on elsewhere, or their receipt waits for its sync.
     refuted: BTreeMap<Ticket, OffsetRange>,
     installing: Option<(Ticket, Box<Installation>)>,
     copies: BTreeMap<EpochKey, Slot>,
@@ -580,6 +580,10 @@ impl Store {
             }
             self.refute(key, bad);
         }
+        let result = match self.refuted.remove(&ticket) {
+            Some(bad) if result.is_ok() => Err(StoreError::Corrupt(bad)),
+            _ => result,
+        };
         let reply = match (result, after) {
             (Err(error), _) => Err(error),
             (Ok(Some(page)), AfterRead::Page(_, deadline)) => {
@@ -618,21 +622,30 @@ impl Store {
         self.complete(ticket, reply);
     }
 
-    // Nobody else learns that a stretch is damaged that a waiting receipt
-    // vouches for: what found it may be the read of a client. One that is
+    // Nobody else learns that a stretch is damaged that a check is about to
+    // vouch for: what found it may be the read of a client. One that is
     // refused in vain, because a new copy was checked, costs a check.
     fn refute(&mut self, key: EpochKey, bad: OffsetRange) {
         let syncing = match &self.active {
             Some(Active::Journal(changes)) => changes.as_slice(),
             _ => &[],
         };
-        for (entry, ticket) in self.changes.iter().chain(syncing) {
-            if let Entry::Verified(receipt) | Entry::Installed { receipt, .. } = entry
-                && receipt.key == key
-                && receipt.ranges.iter().any(|r| intersect(*r, bad).is_some())
-                && let Some(ticket) = ticket
-            {
-                self.refuted.insert(*ticket, bad);
+        let waiting = self.changes.iter().chain(syncing);
+        let waiting = waiting.filter_map(|(entry, ticket)| match entry {
+            Entry::Verified(receipt) | Entry::Installed { receipt, .. } => {
+                Some((receipt, (*ticket)?))
+            }
+            _ => None,
+        });
+        let reading = self.reads.iter().filter_map(|(ticket, after)| match after {
+            AfterRead::Verify(receipt) => Some((receipt, *ticket)),
+            _ => None,
+        });
+        for (receipt, ticket) in waiting.chain(reading) {
+            if receipt.key == key && receipt.ranges.iter().any(|r| intersect(*r, bad).is_some()) {
+                // The first of what is damaged is named.
+                let known = self.refuted.entry(ticket).or_insert(bad);
+                *known = bad.min(*known);
             }
         }
     }
