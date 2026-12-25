@@ -1,6 +1,6 @@
 use super::*;
 use crate::inspect::{DataFile, Look, Repair, Report, Trouble};
-use crate::io::Backend;
+use crate::io::{AlignedBuf, Backend};
 use crate::trace::{Event, Operation, Trace};
 use crate::{block, partition};
 use autobus_core::codec::Encode;
@@ -463,6 +463,9 @@ fn a_start_measures_the_disk_after_its_repairs() {
     call(&mut s, append(1, 3)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
     drop(s);
+    // The begin of a write that did not get to its end.
+    let page = AlignedBuf::new(4096, 4096).unwrap();
+    d.write_at(FILE, 4096, page).1.unwrap();
     let trace = Trace::default();
     d.open_traced(config(), &trace).unwrap();
     let events = trace.take();

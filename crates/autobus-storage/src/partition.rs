@@ -1003,6 +1003,7 @@ pub(crate) fn scan(d: &dyn Reads, state: &State, way: &mut dyn OnTheWay) -> io::
         .filter(|key| whole(key))
         .copied()
         .collect();
+    // By now a start has cut off what it can.
     let startup = Startup {
         last_boot: state.boot,
         clean_shutdown: state.clean,
@@ -1049,7 +1050,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         config: &config,
         index: Some(Index::default()),
     };
-    let mut found = scan(d.reads(), state, &mut repair)?;
+    let found = scan(d.reads(), state, &mut repair)?;
     for (part, file) in &found.allocations {
         if file.unknown {
             let path = data_path(*part);
@@ -1086,8 +1087,6 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
     if !changes.is_empty() {
         finish(journal.append(d, changes))?;
     }
-    // What was cut off can have made room.
-    found.startup.full = d.full(0, false)?;
     let files = Partitions {
         config,
         part: found
