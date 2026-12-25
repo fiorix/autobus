@@ -1344,6 +1344,17 @@ mod ext4 {
         two.inspect(config(), Look::Records).unwrap();
         drop(two);
         assert!(ReadLock::open(&data, Some(&data)).is_err());
+        // Each of the two directories is enough to keep one of them out.
+        for dir in [&data, &meta] {
+            let other = fs::File::open(dir.join("lock")).unwrap();
+            other.try_lock().unwrap();
+            assert_eq!(kind(ReadLock::open(&data, None)), busy);
+            drop(other);
+            let look = ReadLock::open(&data, None).unwrap();
+            let other = fs::File::open(dir.join("lock")).unwrap();
+            assert!(other.try_lock().is_err());
+            drop(look);
+        }
 
         // It makes no lock file where one is missing, and then it can only
         // say afterwards that a node has started.
