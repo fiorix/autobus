@@ -37,7 +37,8 @@ pub use crate::peer::link::{
 };
 pub use crate::peer::manager::PeerRunner as PeerTransportRunner;
 pub use crate::peer::proto::{
-    HandshakeReject, MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, peer_endpoint_url,
+    HandshakeReject, MAX_DIALED_URL_BYTES, MAX_HANDSHAKE_FRAME_BYTES, NodeRemovedTranscriptInput,
+    build_node_removed_transcript, peer_endpoint_url,
 };
 pub use crate::peer::signer::{NodeSigner, verify_node_signature};
 
@@ -309,10 +310,20 @@ pub enum PeerEvent {
     },
     /// A peer link handshake failed before reaching [`PeerEvent::Up`].
     ///
-    /// Delivered best-effort without blocking on [`PeerReceivers::control`] so
-    /// operators and host loops can observe rejections (including both
-    /// recovery generations on mismatch) without allowing unauthenticated
-    /// floods to backpressure live traffic.
+    /// Delivered on [`PeerReceivers::control`] via non-blocking `try_send` so
+    /// unauthenticated floods can never backpressure live traffic.
+    ///
+    /// - Ordinary failures are deduplicated per `(node, class, dialed)` while
+    ///   the failure kind stays unchanged and are best-effort if the control
+    ///   queue is full.
+    /// - A verified outbound removal (`dialed == true` and
+    ///   `HandshakeError::Rejected(HandshakeReject::NodeRemoved { slot, .. })`)
+    ///   is emitted only after verifying the acceptor's Ed25519 signature over
+    ///   [`build_node_removed_transcript`] against the acceptor's pinned key
+    ///   in the local registry view, and is retried on every subsequent
+    ///   refusal until [`PeerReceivers::control`] accepts it. A full control
+    ///   queue therefore delays delivery until the next refusal after space
+    ///   opens rather than losing the removal event.
     HandshakeFailed {
         /// Remote node ID when known.
         node: Option<NodeId>,
@@ -649,7 +660,7 @@ mod tests {
         let node = NodeId(2);
         let class = LinkClass::Control;
         let out_err = HandshakeError::Transport("Connection refused".into());
-        let in_err = HandshakeError::LocalReject(HandshakeReject::NodeNotAllowed);
+        let in_err = HandshakeError::LocalReject(HandshakeReject::NodeBlocked);
 
         assert_eq!(handle.last_handshake_error_in(node, class, true), None);
         assert_eq!(handle.last_handshake_error_in(node, class, false), None);
