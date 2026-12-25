@@ -311,6 +311,9 @@ impl Network {
         host.stop();
         let (replica, disk, shown) = (host.replica, host.disk.clone(), host.shown);
         let (seat, outbox) = self.seat(replica);
+        #[cfg(test)]
+        let engine = crate::tests::inspect::open_as_seen(&disk, seat)?;
+        #[cfg(not(test))]
         let engine = Engine::open(disk, seat)?;
         let applied = engine.registry().applied();
         assert!(

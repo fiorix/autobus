@@ -143,6 +143,59 @@ impl Files for Directory {
     }
 }
 
+/// A directory that is only looked at. Nothing here can change it.
+#[derive(Debug)]
+pub(crate) struct Untouched(pub PathBuf);
+
+impl Reads for Untouched {
+    fn read(&mut self, name: &'static str) -> Option<Content> {
+        Content::of(&self.0.join(name))
+    }
+}
+
+/// A directory with nothing in it.
+impl Reads for () {
+    fn read(&mut self, _: &'static str) -> Option<Content> {
+        None
+    }
+}
+
+/// Files that take every change for made and throw it away, for a start that
+/// is to leave nothing behind. A start reads nothing that it wrote.
+pub(crate) struct Discarding<F>(pub F);
+
+impl<F: Reads> Reads for Discarding<F> {
+    fn read(&mut self, name: &'static str) -> Option<Content> {
+        self.0.read(name)
+    }
+}
+
+impl<F: Reads> Files for Discarding<F> {
+    fn create(&mut self, _: &'static str, _: &[&[u8]]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn append(&mut self, _: &'static str, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn write_at(&mut self, _: &'static str, _: u64, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&mut self, _: &'static str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn rename(&mut self, _: &'static str, _: &'static str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_dir(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// An open file, all of whose calls into the kernel are counted.
 #[derive(Debug)]
 struct OpenFile {

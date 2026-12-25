@@ -15,6 +15,7 @@ use bytes::Bytes;
 
 use super::cluster::{Cluster, LONG, cluster, cluster_of, order};
 use super::durable::create;
+use super::inspect::open_as_seen;
 use super::moves::set_config;
 use super::*;
 use crate::consensus::max_payload;
@@ -1176,7 +1177,7 @@ fn what_an_earlier_start_proposed_is_not_taken_for_a_new_proposal() {
     drop(first);
     sent.0.lock().expect("sent").clear();
 
-    let mut first = Engine::open(disk, seat(1, 3)).expect("opens");
+    let mut first = open_as_seen(&disk, seat(1, 3)).expect("opens");
     first.request(first.now(), direct(2, &proposal_of(300, 2)), &mut events);
     let mut told = Vec::new();
     for tenth in 0..40 {
@@ -1305,7 +1306,7 @@ fn a_voter_that_restarts_still_knows_what_it_was_handed() {
     drop(voter);
     let (group, _) = Group::found(bootstrap(3, 1), Vec::new(), others()).expect("valid");
     let seat = Seat::new(group.genesis, ReplicaId(1), [9; 32], Box::new(sent.clone()));
-    let mut voter = Engine::open(disk, seat).expect("opens");
+    let mut voter = open_as_seen(&disk, seat).expect("opens");
     assert_eq!(relay(&mut voter, &tick), Some(Ok(Slot(2))));
     assert_eq!(voter.registry().snapshot(), snapshot);
 }
@@ -1415,7 +1416,7 @@ fn a_registry_that_halts_in_mid_turn_shows_only_what_it_still_has() {
     )
     .expect("valid");
     let seat = Seat::new(group.genesis, ReplicaId(2), [9; 32], Box::new(()));
-    let again = Engine::open(disk, seat).expect("opens");
+    let again = open_as_seen(&disk, seat).expect("opens");
     assert_eq!(again.registry().applied(), known);
 }
 

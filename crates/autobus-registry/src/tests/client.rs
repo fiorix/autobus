@@ -17,10 +17,11 @@ use autobus_core::time::MonoTime;
 use autobus_core::wire::{Digest, Health, RegistryMessage};
 
 use super::durable::{create, seat};
+use super::inspect::open_as_seen;
 use super::voters::lone_voter;
 use super::*;
 use crate::client::{Handle, MAX_OPEN, MAX_REHEARSALS, connect};
-use crate::engine::{Engine, Seat};
+use crate::engine::Seat;
 use crate::testing::disk::Memory;
 use crate::testing::network::Group;
 use crate::{Inbox, LocalRegistry, OpenError, Outbox};
@@ -131,12 +132,12 @@ impl Drop for Scratch {
     }
 }
 
-fn create_in(dir: &Scratch) -> Result<LocalRegistry, OpenError> {
+pub(super) fn create_in(dir: &Scratch) -> Result<LocalRegistry, OpenError> {
     let genesis = crate::genesis(GENERATION, ReplicaId(1));
     LocalRegistry::create(&dir.0, genesis, bootstrap(1, 4), Box::new(()), waker())
 }
 
-fn open_in(dir: &Scratch) -> Result<LocalRegistry, OpenError> {
+pub(super) fn open_in(dir: &Scratch) -> Result<LocalRegistry, OpenError> {
     let genesis = crate::genesis(GENERATION, ReplicaId(1));
     LocalRegistry::open(&dir.0, genesis, ReplicaId(1), Box::new(()), waker())
 }
@@ -620,7 +621,7 @@ fn a_panic_leaves_no_request_open() {
 #[test]
 fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
     let (memory, rig) = lone_voter();
-    let engine = Engine::open(memory.clone(), seat(2)).expect("opens");
+    let engine = open_as_seen(&memory, seat(2)).expect("opens");
     let mut registry = LocalRegistry::start(engine, waker()).expect("started");
     booted(&mut registry, 9);
     while registry.view().applied < Slot(1_023) {
@@ -684,7 +685,7 @@ fn what_the_thread_finds_last_can_be_polled_once_it_has_ended() {
     registry.close();
     assert!(poll(&mut registry).is_none());
     drop(registry);
-    let engine = Engine::open(memory, seat(3)).expect("opens");
+    let engine = open_as_seen(&memory, seat(3)).expect("opens");
     assert!(engine.registry().applied() >= Some(Slot(1_024)));
 }
 

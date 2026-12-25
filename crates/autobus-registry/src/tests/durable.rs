@@ -8,6 +8,7 @@ use autobus_core::codec::Encode;
 use autobus_core::registry::{HaltReason, RegistryEvent, RequestId};
 use autobus_core::time::MonoTime;
 
+use super::inspect::open_as_seen;
 use super::network::proposal_of;
 use super::*;
 use crate::OpenError;
@@ -28,12 +29,12 @@ pub(super) fn create(memory: &Memory, bootstrap: Bootstrap) -> Result<Engine<Mem
 }
 
 fn open(memory: &Memory) -> Result<Engine<Memory>, OpenError> {
-    Engine::open(memory.clone(), seat(2))
+    open_as_seen(memory, seat(2))
 }
 
 /// The proposal of each slot after the first, chosen so that every slot
 /// changes the state.
-fn proposals() -> Vec<Proposal> {
+pub(super) fn proposals() -> Vec<Proposal> {
     let mut rig = Rig::cold(bootstrap(1, 2), Vec::new());
     let propose = |index| {
         let (from, command) = if index % 5 == 0 {
@@ -61,7 +62,7 @@ fn proposals() -> Vec<Proposal> {
 }
 
 /// The snapshot after each slot of an undisturbed run.
-fn snapshots(proposals: &[Proposal]) -> Vec<Vec<u8>> {
+pub(super) fn snapshots(proposals: &[Proposal]) -> Vec<Vec<u8>> {
     let mut registry = Registry::with_nodes(bootstrap(1, 2), Vec::new()).expect("valid");
     let mut snapshots = vec![registry.snapshot()];
     for proposal in proposals {
@@ -76,7 +77,10 @@ fn snapshots(proposals: &[Proposal]) -> Vec<Vec<u8>> {
 /// Submits what the registry has not applied yet, one proposal per slot,
 /// until something fails. Returns the last slot whose completion was
 /// reported, if any was, and whether a request ended as unknown.
-fn continue_run(engine: &mut Engine<Memory>, proposals: &[Proposal]) -> (Option<u64>, bool) {
+pub(super) fn continue_run(
+    engine: &mut Engine<Memory>,
+    proposals: &[Proposal],
+) -> (Option<u64>, bool) {
     engine.set_pace(Pace::of_slots(4, 0));
     let mut completed = None;
     loop {
@@ -273,7 +277,7 @@ fn a_registry_is_created_once_and_only_from_a_valid_bootstrap() {
     let before = memory.disk().operations;
     for seat in seats {
         assert!(matches!(
-            Engine::open(memory.clone(), seat),
+            open_as_seen(&memory, seat),
             Err(OpenError::Corrupt(_))
         ));
     }
@@ -350,7 +354,7 @@ fn a_log_never_applies_behind_the_snapshot_of_another_registry() {
         let mut engine = Engine::create(memory.clone(), seat, bootstrap).expect("created");
         if reopened {
             let seat = Seat::new(genesis.clone(), ReplicaId(1), [2; 32], Box::new(()));
-            engine = Engine::open(memory.clone(), seat).expect("opens");
+            engine = open_as_seen(&memory, seat).expect("opens");
         }
         (memory, engine, genesis)
     };
@@ -367,7 +371,7 @@ fn a_log_never_applies_behind_the_snapshot_of_another_registry() {
             mixed = mixed.with_file(name, theirs.disk().file(name));
         }
         let seat = Seat::new(genesis, ReplicaId(1), [3; 32], Box::new(()));
-        let opened = Engine::open(Memory::new(mixed), seat).err();
+        let opened = open_as_seen(&Memory::new(mixed), seat).err();
         assert!(matches!(opened, Some(OpenError::Corrupt(_))), "{opened:?}");
     }
 }
@@ -389,7 +393,7 @@ fn the_log_is_replaced_however_short_each_run_is() {
         let mut seat = seat(run);
         // No run is as long as either of the two.
         seat.pace = Pace::of_slots(10, 5);
-        let mut engine = Engine::open(memory.clone(), seat).expect("opens");
+        let mut engine = open_as_seen(&memory, seat).expect("opens");
         assert_eq!(engine.registry().applied(), Some(Slot(slot)));
         let behind = slot - floor(&memory);
         assert!(behind < 10 + 5, "run {run}: {behind} slots are kept");
@@ -458,7 +462,7 @@ fn a_write_of_several_records_can_stop_after_each() {
                     let (memory, told, _) = run(Some(fail_at));
                     let left = aftermaths(&memory.disk());
                     for (what, disk) in left {
-                        let opened = Engine::open(Memory::new(disk), seat(2));
+                        let opened = open_as_seen(&Memory::new(disk), seat(2));
                         let engine = opened.unwrap_or_else(|e| panic!("{fail_at}, {what}: {e}"));
                         let applied = engine.registry().applied().expect("a slot").0;
                         assert!(applied >= told, "{fail_at}, {what}: {applied} of {told}");

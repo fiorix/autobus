@@ -12,6 +12,7 @@ mod digests;
 mod durable;
 mod files;
 mod health;
+pub(crate) mod inspect;
 mod keys;
 mod leaving;
 mod liveness;

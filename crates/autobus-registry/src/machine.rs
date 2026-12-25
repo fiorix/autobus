@@ -239,20 +239,21 @@ impl Registry {
 
     /// Applies slots that nobody follows and builds the view once, after
     /// the last. A view per slot would cost a pointer per shard each time.
+    /// If one cannot be applied, the view is of the slot before.
     pub(crate) fn replay(
         &mut self,
-        slots: impl Iterator<Item = Result<ReplayedSlot, HaltReason>>,
+        mut slots: impl Iterator<Item = Result<ReplayedSlot, HaltReason>>,
     ) -> Result<(), HaltReason> {
-        for entry in slots {
+        let replayed = slots.try_for_each(|entry| {
             let (slot, voters, proposals) = entry?;
-            self.advance(slot, voters.as_ref(), &proposals)
-                .map_err(|error| error.halts(slot))?;
-        }
+            let advanced = self.advance(slot, voters.as_ref(), &proposals);
+            advanced.map(drop).map_err(|error| error.halts(slot))
+        });
         self.view = self
             .applied
             .zip(self.state.as_ref())
             .map(|(applied, state)| ViewCache::build(applied, state));
-        Ok(())
+        replayed
     }
 
     /// Applies a slot to everything but the view.
@@ -359,6 +360,16 @@ impl Registry {
             view,
             digests: VecDeque::new(),
         })
+    }
+
+    /// The version of the schema that `snapshot` is written in, and its slot
+    /// if this binary knows that schema.
+    pub(crate) fn heading(snapshot: &[u8]) -> (Option<u32>, Option<Slot>) {
+        let mut reader = Reader::new(snapshot);
+        let schema = u32::decode(&mut reader).ok();
+        let known = schema.is_some_and(|schema| check_version(schema).is_ok());
+        let slot = known.then(|| Decode::decode(&mut reader).ok().flatten());
+        (schema, slot.flatten())
     }
 
     /// Changes the state behind the back of the log, for states no command
