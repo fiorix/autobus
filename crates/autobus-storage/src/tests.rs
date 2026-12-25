@@ -4,6 +4,7 @@ use autobus_core::position::Position;
 use autobus_core::queue::QueueName;
 use autobus_core::range::OffsetRange;
 use autobus_core::record::{Record, RecordFields};
+use autobus_core::registry::{FenceReceipt, TailReport};
 use autobus_core::store::*;
 use autobus_core::time::MonoTime;
 use bytes::Bytes;
@@ -128,7 +129,7 @@ fn restart(s: Store, d: &Memory) -> Store {
     call(&mut s, StoreOp::BeginBoot(boot(n))).unwrap();
     s
 }
-fn report(s: &mut Store) -> autobus_core::registry::TailReport {
+fn report(s: &mut Store) -> TailReport {
     call(s, fence()).unwrap();
     let StoreReply::Sealed(r) = call(s, seal()).unwrap() else {
         panic!()
@@ -199,14 +200,13 @@ fn clean_shutdown_fence_and_verification_survive_restart() {
     let mut s = restart(s, &d);
     assert!(s.startup().clean_shutdown);
     assert_eq!(s.startup().epochs[0].marker, Marker::Clean { tail: off(3) });
-    let original = call(&mut s, fence()).unwrap();
-    let StoreReply::Fenced(r) = original else {
-        panic!()
+    let synced = FenceReceipt {
+        key: member().key,
+        member: boot(1),
+        answered_by: boot(21),
+        applied: Slot(30),
     };
-    assert_eq!(
-        (r.member, r.answered_by, r.applied),
-        (boot(1), boot(21), Slot(30))
-    );
+    assert_eq!(call(&mut s, fence()), Ok(StoreReply::Fenced(synced)));
     let report1 = report(&mut s);
     assert!(report1.clean);
     assert_eq!(report1.committed, off(3));
@@ -232,7 +232,17 @@ fn clean_shutdown_fence_and_verification_survive_restart() {
     // The verified decision is later than the persisted fence.
     assert_eq!(s.startup().highest_slot, receipt.decided_at);
     assert_eq!(s.startup().epochs[0].marker, Marker::Sealed);
-    assert_eq!(call(&mut s, fence()), Ok(original));
+    // The next boot answers for the fence it finds, in its own name and
+    // with the slot of the sync, whatever slot it is asked with.
+    let later = StoreOp::Fence {
+        member: member(),
+        applied: Slot(40),
+    };
+    let repeated = FenceReceipt {
+        answered_by: boot(41),
+        ..synced
+    };
+    assert_eq!(call(&mut s, later), Ok(StoreReply::Fenced(repeated)));
     assert_eq!(report(&mut s), report1);
 }
 
@@ -2127,3 +2137,141 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
 mod crashes;
 mod install;
 mod pins;
+
+// Five boots of one store under random operations, faults and damage.
+// Returns how many reports they gave, and how many boots reported other
+// than the one before.
+fn answers_of_five_boots(seed: u64) -> (u32, u32) {
+    let mut reports = 0;
+    let mut changed = 0;
+    let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut pick = |n: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % n
+    };
+    let d = Memory::default();
+    let mut s = running(&d);
+    let mut now = NOW;
+    let mut synced = None;
+    let mut before: Option<TailReport> = None;
+    for turn in 0..5 {
+        let me = boot(1 + 20 * turn);
+        let mut said: Option<TailReport> = None;
+        for _ in 0..40 {
+            let first = 1 + pick(12);
+            let stretch = range(first, first + pick(3));
+            let fault = match pick(6) {
+                0 => Fault::DataSync,
+                1 => Fault::NoSpace,
+                2 => Fault::MetaSync,
+                _ => Fault::ReadError(4096 * pick(4)),
+            };
+            let op = match pick(16) {
+                0..=4 => append(first, stretch.last().get()),
+                5 => StoreOp::Commit {
+                    member: member(),
+                    committed: off(first),
+                },
+                6 => StoreOp::Flush,
+                7 => StoreOp::Fence {
+                    member: member(),
+                    applied: Slot(200 + pick(100)),
+                },
+                8..=10 => seal(),
+                11 => verify(first, stretch.last().get()),
+                12 => StoreOp::Read(read(first)),
+                13 => StoreOp::Install(Install {
+                    key: member().key,
+                    decided_at: Slot(35),
+                    required_slot: Slot(35),
+                    original: Some(member()),
+                    range: stretch,
+                    records: (first..=stretch.last().get()).map(record).collect(),
+                }),
+                14 => {
+                    d.inject(fault);
+                    continue;
+                }
+                _ => {
+                    if let Some(bytes) = d.bytes(FILE).filter(|bytes| !bytes.is_empty()) {
+                        let at = pick(bytes.len() as u64) as usize;
+                        d.corrupt(FILE, at, 1).unwrap();
+                    }
+                    continue;
+                }
+            };
+            let mut replies = Vec::new();
+            if let Ok(Started::Ready(reply)) = s.submit(op, now) {
+                replies.push(reply);
+            }
+            // Mostly some of the work is left for later operations.
+            for _ in 0..pick(8) {
+                s.step(Worker::Flusher);
+                s.step(Worker::Cold(pick(2) as usize));
+            }
+            now = now + std::time::Duration::from_millis(pick(400));
+            s.advance(now, 0);
+            while let Some(event) = s.poll() {
+                if let StoreEvent::Complete { result: Ok(r), .. } = event {
+                    replies.push(r);
+                }
+            }
+            for reply in replies {
+                match reply {
+                    StoreReply::Fenced(fence) => {
+                        let applied = *synced.get_or_insert(fence.applied);
+                        let expected = FenceReceipt {
+                            key: member().key,
+                            member: boot(1),
+                            answered_by: me,
+                            applied,
+                        };
+                        assert_eq!(fence, expected, "seed {seed}");
+                    }
+                    StoreReply::Verified(receipt) => assert_eq!(receipt.holder, me),
+                    StoreReply::Sealed(report) => {
+                        reports += 1;
+                        let first = said.get_or_insert_with(|| report.clone());
+                        assert_eq!(*first, report, "seed {seed}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(said) = said {
+            if let Some(before) = before {
+                assert!(before.committed <= said.committed, "seed {seed}");
+                changed += u32::from(before != said);
+            }
+            before = Some(said);
+        }
+        drop(s);
+        d.crash();
+        if pick(4) == 0 {
+            d.inject(Fault::ReadError(4096 * pick(4)));
+        }
+        s = d.open(config()).unwrap();
+        now = NOW;
+        call(&mut s, StoreOp::BeginBoot(boot(21 + 20 * turn))).unwrap();
+    }
+    (reports, changed)
+}
+
+// Whoever collects the answers of a member puts them in order by the boot
+// they name, and refuses those of a banned one.
+#[test]
+fn a_boot_answers_in_its_own_name_and_reports_one_tail() {
+    let add = |a: (u32, u32), b: (u32, u32)| (a.0 + b.0, a.1 + b.1);
+    let run = |first: u64| (first..=80).step_by(4).map(answers_of_five_boots);
+    let (reports, changed) = std::thread::scope(|scope| {
+        let parts: Vec<_> = (1..=4)
+            .map(|first| scope.spawn(move || run(first).fold((0, 0), add)))
+            .collect();
+        let parts = parts.into_iter().map(|part| part.join().unwrap());
+        parts.fold((0, 0), add)
+    });
+    // The schedules do reach repeats, and boots that differ.
+    assert!(reports > 1_000 && changed > 5, "{reports} {changed}");
+}

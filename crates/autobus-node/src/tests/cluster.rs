@@ -60,6 +60,9 @@ struct Log {
     clock: TestClock,
     // The log of the run, which the nodes write too.
     trace: Trace,
+    // While set, whatever is proposed on a member's answer to a seal is
+    // lost on its way to the registry.
+    loses_seals: bool,
     applied: Vec<(Command, Outcome)>,
     // How often a node asked for a barrier, in all and by process.
     barriers: u64,
@@ -142,6 +145,17 @@ impl Log {
         if let Some(leads) = self.leads {
             self.registry
                 .set_leads(node, leads && node.0 <= VOTERS as u64);
+        }
+        for flight in self.registry.flights() {
+            let seals = |command: &Command| {
+                matches!(
+                    command,
+                    Command::Fenced { .. } | Command::SealClean { .. } | Command::Decided { .. }
+                )
+            };
+            if self.loses_seals && flight.commands.iter().any(seals) {
+                self.registry.discard(flight.id);
+            }
         }
         let flights = self.registry.flights();
         if let Some(flight) = flights.iter().find(|flight| flight.node == node) {
@@ -330,6 +344,7 @@ impl Cluster {
                 oracle,
                 clock: clock.clone(),
                 trace: Arc::clone(&trace),
+                loses_seals: false,
                 applied: Vec::new(),
                 barriers: 0,
                 barriers_by: BTreeMap::new(),
@@ -2859,6 +2874,73 @@ fn nothing_is_taken_from_a_boot_that_was_banned_with_its_epoch() {
 }
 
 #[test]
+fn a_node_can_still_fence_an_epoch_after_the_boot_that_first_did_was_banned() {
+    let mut cluster = Cluster::of(4);
+    let view = cluster.view();
+    let epochs: Vec<_> = view
+        .shards
+        .iter()
+        .filter_map(|shard| shard.current().cloned())
+        .collect();
+    // Two epochs with the same owners, and a node that has no part in
+    // them.
+    let (given_up, kept) = epochs
+        .iter()
+        .flat_map(|a| epochs.iter().map(move |b| (a, b)))
+        .find(|(a, b)| a.key != b.key && a.replicas == b.replicas && a.sequencer == b.sequencer)
+        .expect("two epochs with the same owners");
+    let owners: Vec<u64> = kept.replicas.iter().map(|member| member.node.0).collect();
+    let outsider = cluster
+        .nodes()
+        .find(|node| !owners.contains(node))
+        .expect("a node without a copy");
+    // Both are closed. Every member syncs its fence, and nothing that is
+    // proposed on it comes on record.
+    cluster.log.borrow_mut().loses_seals = true;
+    let all: Vec<NodeId> = cluster.nodes().map(NodeId).collect();
+    let owner = kept.sequencer.node;
+    assert!(cluster.log.borrow_mut().registry.suspect(&all, owner));
+    cluster.settle();
+    cluster.pass(1_000);
+    let phase = |cluster: &Cluster, key| cluster.view().epoch(key).expect("known").phase;
+    assert_eq!(phase(&cluster, given_up.key), Phase::Closing);
+    assert_eq!(phase(&cluster, kept.key), Phase::Closing);
+    // One is given up, and with it the boots of all three are banned.
+    let abandon = Command::AbandonEpoch {
+        request_id: [5; 16],
+        by: ADMIN,
+        key: given_up.key,
+        sequencer: given_up.sequencer,
+        members: given_up.replicas.clone(),
+        waive_order: true,
+        accept_loss: true,
+        reason: String::new(),
+    };
+    cluster
+        .log
+        .borrow_mut()
+        .registry
+        .propose(NodeId(outsider), vec![abandon])
+        .expect("a process that may propose");
+    cluster.settle();
+    assert_eq!(phase(&cluster, given_up.key), Phase::Recovered);
+    assert_eq!(phase(&cluster, kept.key), Phase::Closing);
+    // The three start again on the stores they had, with the other
+    // epoch's fence on each. They answer for it, and it is closed.
+    cluster.log.borrow_mut().loses_seals = false;
+    for node in &owners {
+        cluster.crash(*node);
+    }
+    for node in &owners {
+        cluster.start(*node);
+    }
+    for _ in 0..20 {
+        cluster.pass(500);
+    }
+    assert_eq!(phase(&cluster, kept.key), Phase::Recovered);
+}
+
+#[test]
 fn an_answer_that_waited_while_its_member_was_banned_commits_nothing() {
     let mut cluster = Cluster::of(4);
     let view = cluster.view();
@@ -4025,6 +4107,7 @@ mod hosts {
             oracle: Oracle::new(120_000),
             clock: TestClock::default(),
             trace: Trace::default(),
+            loses_seals: false,
             applied: Vec::new(),
             barriers: 0,
             barriers_by: BTreeMap::new(),
