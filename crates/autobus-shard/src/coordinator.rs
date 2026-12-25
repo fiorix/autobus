@@ -201,8 +201,10 @@ struct Recovery {
     // had it copy the stretch since: what is noted here of it is then
     // old, and nothing else would ever say so.
     look_again_at: BTreeMap<Held, MonoTime>,
-    // Since when each copy that is still wanted fails.
-    failing: BTreeMap<Held, MonoTime>,
+    // How long the attempts at each copy that is still wanted have taken in
+    // vain, with the pauses after them. What it waited for others is not in
+    // it.
+    failing: BTreeMap<Held, Duration>,
     // The holder each copy was last asked to copy from. The next attempt
     // tries another, so that one unreachable source does not stand in the
     // way of the others.
@@ -278,20 +280,22 @@ impl Recovery {
         });
     }
 
-    // How long to wait before a copy by `held` from `source` that failed is
-    // tried again. Both read anew all that they were counted for each time,
-    // and count for nobody until then, so one that keeps failing is tried
-    // less and less often. In the end that is seldom enough for the longest
-    // that either was given to read something.
-    fn pause(&mut self, now: MonoTime, held: Held, source: Incarnation) -> Duration {
-        let since = *self.failing.entry(held).or_insert(now);
+    // How long to wait before a copy by `held` from `source` is tried again
+    // that failed after `took`. Both read anew all that they were counted for
+    // each time, and count for nobody until then, so one that keeps failing
+    // is tried less and less often. In the end that is seldom enough for the
+    // longest that either was given to read something.
+    fn pause(&mut self, held: Held, source: Incarnation, took: Duration) -> Duration {
         let given = self
             .patience
             .iter()
             .filter(|((holder, _), _)| *holder == held.0 || *holder == source);
         let longest = given.map(|(_, given)| *given * 2).max();
         let most = longest.unwrap_or_default().max(STUCK);
-        (now.saturating_since(since) / 8).clamp(ASK_AGAIN, most)
+        let failed = self.failing.entry(held).or_default();
+        let pause = (*failed / 8).clamp(ASK_AGAIN, most);
+        *failed = failed.saturating_add(took).saturating_add(pause);
+        pause
     }
 
     // Whether it was this node that brought `epoch` to where it stands:
@@ -756,7 +760,9 @@ impl Coordinator {
                             Some(source) => {
                                 distrust(recovery, (source, call.range), made);
                                 distrust(recovery, (source, found), made);
-                                let again = now + recovery.pause(now, held, source);
+                                let took = out_now.map(|asked| now.saturating_since(asked.at));
+                                let took = took.unwrap_or_default();
+                                let again = now + recovery.pause(held, source, took);
                                 recovery.verify_again_at.insert(held, again);
                             }
                         }
@@ -789,11 +795,17 @@ impl Coordinator {
                                 | RangeError::Behind { .. })
                         );
                         let mut pause = ASK_AGAIN;
-                        if let Some(source) = out_now.and_then(|asked| asked.source) {
+                        if let Some(Asked {
+                            source: Some(source),
+                            at,
+                            ..
+                        }) = out_now
+                        {
                             if unstarted {
                                 recovery.same_source.insert(held, source.node);
                             } else {
-                                pause = recovery.pause(now, held, source);
+                                let took = now.saturating_since(at);
+                                pause = recovery.pause(held, source, took);
                             }
                         }
                         recovery.verifying.remove(&held);
@@ -1423,7 +1435,7 @@ impl Coordinator {
         // as its link for that is down. Then it is worth a look elsewhere.
         let fails = |recovery: &Recovery, stretch: &OffsetRange| {
             let mut failing = recovery.failing.iter();
-            failing.any(|((_, of), since)| of == stretch && now >= *since + STUCK)
+            failing.any(|((_, of), time)| of == stretch && *time >= STUCK)
         };
         // A stretch that nobody has whole can still be there in pieces:
         // each holder lacks another part of it. It is cut where their
@@ -1627,7 +1639,8 @@ impl Coordinator {
                 Some(source) => {
                     recovery.lacking.remove(&held);
                     copy_over(recovery, held.0, held.1, Some(source));
-                    let pause = recovery.pause(now, held, source);
+                    let took = now.saturating_since(asked.at);
+                    let pause = recovery.pause(held, source, took);
                     if pause > ASK_AGAIN {
                         recovery.verify_again_at.insert(held, now + pause);
                     }
@@ -6862,6 +6875,38 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_only_had_to_wait_has_not_failed_meanwhile() {
+        // It fails once, waits for others for an hour, and fails once more.
+        // The other source could give it the stretch.
+        let view = || among(23, 0, &[], |_, _| {});
+        let mut coordinator = Coordinator::new(me(), view());
+        let mut out = Vec::new();
+        coordinator.on_view(at(0), view(), &mut out);
+        let (mut failed, mut made) = (Vec::new(), None);
+        run(&mut coordinator, out, 4_000_000, |now, call, source| {
+            let fails = |reason| {
+                let result = Err(reason);
+                Some(Reply::Range(Box::new(RangeReply { call, result })))
+            };
+            match (call.to.node.0, source) {
+                (3, None) if made.is_none() => Some(lacks(call)),
+                (3, Some(_)) if failed.is_empty() || now >= 3_600_000 && failed.len() < 2 => {
+                    failed.push(now);
+                    fails(RangeError::Unfinished)
+                }
+                (3, Some(_)) if now < 3_600_000 => fails(RangeError::RepairBusy),
+                (3, Some(_)) => {
+                    made = made.or(Some(now));
+                    Some(verified(call, 23))
+                }
+                _ => Some(verified(call, 23)),
+            }
+        });
+        let took = made.expect("a copy") - failed[1];
+        assert!(took <= 1_000, "after {took} ms");
+    }
+
+    #[test]
     fn a_copy_that_ends_well_after_all_is_looked_at_without_a_pause() {
         // Each copy takes a little longer than it is given. The second ends
         // while the third member is left alone for a while.
@@ -6910,7 +6955,7 @@ mod tests {
         };
         let recovery = coordinator.recoveries.get_mut(&first.key).expect("one");
         recovery.receipts.push(receipt);
-        recovery.failing.insert((third.to, third.range), at(0));
+        recovery.failing.insert((third.to, third.range), STUCK);
         coordinator.on_reply(at(1), verified(first, 23), &mut out);
         assert_eq!(coordinator.recoveries[&first.key].failing.len(), 1);
         coordinator.on_reply(at(2), verified(second, 23), &mut out);
