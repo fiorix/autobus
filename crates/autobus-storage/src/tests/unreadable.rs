@@ -157,6 +157,40 @@ fn a_file_that_nobody_can_make_out_goes_once_its_copy_was_made_again() {
     }
 }
 
+// The last write was cut off within a page, and the header of an earlier block
+// claims to go on until there.
+#[test]
+fn a_header_that_reaches_into_a_torn_end_does_not_hide_what_follows() {
+    let cfg = Config {
+        partition_bytes: 1 << 14,
+        ..config()
+    };
+    let d = Memory::default();
+    let mut s = d.open(cfg.clone()).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(1))).unwrap();
+    for first in [1, 4, 7] {
+        let copy = install::page(first, first + 2, None);
+        call(&mut s, StoreOp::Install(copy)).unwrap();
+    }
+    d.inject(Fault::Tear(2048));
+    let copy = StoreOp::Install(install::page(10, 12, None));
+    assert!(call(&mut s, copy).is_err());
+    drop(s);
+    d.crash();
+    let len = d.bytes(FILE).unwrap().len();
+    assert_eq!((parts(&d), len), (vec![1], 3 * 4096 + 2048));
+    // Two pages more than it has.
+    d.corrupt(FILE, 4096 + 9, 0x20).unwrap();
+
+    let mut s = d.open(cfg).unwrap();
+    call(&mut s, StoreOp::BeginBoot(boot(21))).unwrap();
+    assert_eq!(left_above(&d, &mut s, 3), [1]);
+    assert!(s.pin_usage().unreadable_bytes > 0);
+    let there: Vec<_> = s.startup().copies.iter().map(|c| c.range).collect();
+    assert_eq!(there, [range(1, 3), range(7, 9)]);
+    assert_eq!(left_above(&d, &mut s, 9), []);
+}
+
 // The second copy was made twice, the first time in the file that nobody can
 // make out now. Returns where the good one is.
 fn copied_twice() -> (Memory, Store, damage::Written) {
