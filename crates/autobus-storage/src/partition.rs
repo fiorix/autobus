@@ -8,12 +8,14 @@ use std::sync::{Arc, OnceLock};
 
 use crate::Config;
 use crate::block::{self, Address, Header, Keyed};
+use crate::blocks::{Blocks, Placed};
 use crate::io::{Device, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
 use crate::pins::{self, File, Files, Update, Window};
 use crate::trim::{Held, above};
 use autobus_core::id::{EpochKey, Offset, Slot};
 use autobus_core::range::{OffsetRange, union, without};
+use autobus_core::record::Record;
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{CopyRange, Startup, Survivor};
 use autobus_core::time::MonoTime;
@@ -45,29 +47,27 @@ pub(crate) struct Block {
     pub intact: bool,
     pub count: usize,
     pub stamp: Option<block::Stamp>,
-    // Intact parts of a copied block, possibly split by damaged chunks.
-    pub copies: Vec<OffsetRange>,
-    pub ranges: BTreeMap<EpochKey, OffsetRange>,
 }
 impl Block {
-    fn new(h: &Header, stamp: Option<block::Stamp>) -> Self {
+    pub fn new(h: &Header, stamp: Option<block::Stamp>) -> Self {
         Self {
             addr: h.address,
             index: OnceLock::new(),
             footer: OnceLock::new(),
             intact: true,
             stamp,
-            copies: Vec::new(),
             count: h.chunks.iter().map(|c| c.offsets.len()).sum(),
-            ranges: h.ranges.iter().map(|(k, (span, _))| (*k, *span)).collect(),
         }
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Batch {
     pub records: Vec<Keyed>,
     pub bytes: usize,
+    // Where the records of each epoch are, in their order. Every read looks
+    // here, and there can be a great many records.
+    places: BTreeMap<EpochKey, Vec<u32>>,
 }
 
 impl Batch {
@@ -78,7 +78,61 @@ impl Batch {
         records
             .try_reserve_exact(budget / block::OVERHEAD)
             .map_err(io::Error::other)?;
-        Ok(Self { records, bytes: 0 })
+        Ok(Self {
+            records,
+            ..Self::default()
+        })
+    }
+
+    /// Records that are only written, and that nobody looks for in here.
+    pub fn of_copy(records: Vec<Keyed>) -> Self {
+        Self {
+            records,
+            ..Self::default()
+        }
+    }
+
+    /// Takes further records of an epoch, in their order.
+    pub fn extend(&mut self, key: EpochKey, records: impl IntoIterator<Item = Record>) {
+        let places = self.places.entry(key).or_default();
+        for record in records {
+            places.push(self.records.len() as u32);
+            self.bytes += block::charge(&record);
+            self.records.push((key, record));
+        }
+    }
+
+    /// The epochs of which something is in here.
+    pub fn keys(&self) -> impl Iterator<Item = EpochKey> {
+        self.places.keys().copied()
+    }
+
+    pub fn has(&self, key: EpochKey) -> bool {
+        self.places.contains_key(&key)
+    }
+
+    /// What is here of an epoch, from `first` on.
+    pub fn of(&self, key: EpochKey, first: Offset) -> impl Iterator<Item = &Record> {
+        let record = |at: &u32| &self.records[*at as usize].1;
+        let places = self.places.get(&key).map_or(&[][..], Vec::as_slice);
+        let from = places.partition_point(|at| record(at).position().offset() < first);
+        places[from..].iter().map(record)
+    }
+
+    pub fn retain(&mut self, keeps: impl Fn(EpochKey) -> bool) {
+        let records = std::mem::take(&mut self.records);
+        self.clear();
+        for (key, record) in records {
+            if keeps(key) {
+                self.extend(key, [record]);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.places.clear();
+        self.bytes = 0;
     }
 }
 
@@ -230,7 +284,7 @@ impl Partitions {
         journal: &mut Journal,
         flush: &Flush,
         full: &mut bool,
-    ) -> io::Result<Vec<Arc<Block>>> {
+    ) -> io::Result<Vec<Placed>> {
         if flush.batch.records.is_empty() {
             let (receipt, required_slot) =
                 flush.copy.as_ref().expect("empty batch is a copy retry");
@@ -341,16 +395,15 @@ impl Partitions {
             self.offset = end;
             self.seq += 1;
             ends.insert(self.part, end);
-            let mut entry = Block::new(&block.header, stamp);
+            let mut held = Vec::with_capacity(block.header.ranges.len());
             for (&key, (span, commit)) in &block.header.ranges {
-                if stamp.is_some() {
-                    entry.copies.push(*span);
-                } else {
+                held.push((key, *span));
+                if stamp.is_none() {
                     let m = journal.state.epochs[&key].member;
                     tails.insert(key, (m, span.last(), *commit));
                 }
             }
-            let entry = Arc::new(entry);
+            let entry = Arc::new(Block::new(&block.header, stamp));
             if let Some(index) = &mut self.index
                 && let Err(e) = index
                     .add(
@@ -365,14 +418,14 @@ impl Partitions {
             {
                 self.disable_index(d, e);
             }
-            blocks.push(entry);
+            blocks.push((entry, held));
         }
         step().await;
         d.sync_data(&data_path(self.part))?;
         let ends = ends.into_iter().collect();
         let completion = if let Some((receipt, required_slot)) = &flush.copy {
             let mut expected = flush.batch.records.iter();
-            for entry in &blocks {
+            for (entry, _) in &blocks {
                 let addr = entry.addr;
                 let path = data_path(addr.part);
                 step().await;
@@ -551,7 +604,7 @@ pub(crate) struct Recovery {
     pub allocations: Files,
     pub headroom: u64,
     pub startup: Startup,
-    pub blocks: Vec<Arc<Block>>,
+    pub blocks: Blocks,
     pub coverage: BTreeMap<EpochKey, Verified>,
     /// The copies on record that are not there, or are broken.
     pub lost: BTreeMap<EpochKey, Vec<OffsetRange>>,
@@ -589,7 +642,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
         .filter(|key| !whole(key))
         .map(|k| (*k, Verified::default()))
         .collect();
-    let mut blocks = Vec::new();
+    let mut blocks = Blocks::default();
     let mut last = state.confirmed.keys().next_back().copied().unwrap_or(0);
     last = last.max(state.last);
     let alignment = d.alignment();
@@ -685,6 +738,7 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                 eprintln!("reconstructed message IDs in {path} at {}", addr.offset);
             }
             let mut entry = Block::new(&decoded.header, decoded.stamp);
+            let mut held: Vec<_> = head.ranges.iter().map(|(k, (of, _))| (*k, *of)).collect();
             if let Some(stamp) = decoded.stamp {
                 let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
                 if whole(&key) {
@@ -704,12 +758,13 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                     good.add(record.position().offset(), record.encoded_len())?;
                 }
                 high = high.max(stamp.required_slot);
-                entry.copies = good.spans;
-                copies.extend(entry.copies.iter().map(|&range| CopyRange {
+                copies.extend(good.spans.iter().map(|&range| CopyRange {
                     key,
                     decided_at: stamp.decided_at,
                     range,
                 }));
+                // Whatever was there before counts where this is damaged.
+                held = good.spans.into_iter().map(|range| (key, range)).collect();
             } else {
                 for (key, record) in decoded.records.iter().filter(|(key, _)| !whole(key)) {
                     let v = coverage
@@ -737,7 +792,11 @@ pub(crate) fn recover(d: &Device, config: Config, journal: &mut Journal) -> io::
                 d.discard_handles();
                 indexed = false;
             }
-            blocks.push(entry);
+            for (key, range) in held {
+                if state.floors.of(key) < range.last() {
+                    blocks.add(key, range, &entry);
+                }
+            }
             valid_end = offset;
         }
         // The limit is for files that still grow. This one may date from a

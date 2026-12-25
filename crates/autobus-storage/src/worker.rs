@@ -13,6 +13,7 @@ use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{Install, StoreError, Ticket};
 
 use crate::block;
+use crate::blocks::Placed;
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
 use crate::partition::{self, Batch, Block, Flush, Partitions, data_path};
@@ -44,7 +45,7 @@ pub(crate) enum Job {
 }
 
 pub(crate) enum Output {
-    Written(io::Result<Vec<Arc<Block>>>, bool, Update, Vec<Broken>),
+    Written(io::Result<Vec<Placed>>, bool, Update, Vec<Broken>),
     Rejected(StoreError, Vec<Broken>),
     Fatal(io::Error),
     Read(Ticket, read::Outcome),
@@ -119,7 +120,7 @@ impl Installation {
             .map(|(r, _)| (page.key, r))
             .collect();
         Ok(Flush {
-            batch: Arc::new(Batch { records, bytes: 0 }),
+            batch: Arc::new(Batch::of_copy(records)),
             commits: BTreeMap::from([(page.key, Offset::ZERO)]),
             copy: Some((self.receipt, page.required_slot)),
             now: self.now,

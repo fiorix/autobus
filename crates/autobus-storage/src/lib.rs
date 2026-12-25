@@ -43,6 +43,7 @@
 #![warn(missing_docs)]
 
 mod block;
+mod blocks;
 mod engine;
 mod index;
 mod io;
@@ -51,6 +52,7 @@ mod memory;
 mod partition;
 mod pins;
 mod read;
+mod recent;
 mod trim;
 mod worker;
 

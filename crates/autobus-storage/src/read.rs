@@ -1,6 +1,5 @@
 //! A bounded scan of one contiguous interval, shared by hot and cold reads.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
@@ -9,6 +8,7 @@ use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
 use crate::block;
+use crate::blocks::Part;
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
 
@@ -22,9 +22,14 @@ pub(crate) struct Scan {
     pub key: EpochKey,
     pub range: OffsetRange,
     /// Which block has which part of the range, in order.
-    pub blocks: Vec<(Arc<Block>, OffsetRange)>,
+    pub blocks: Vec<Part>,
+    /// Whether there are blocks behind these. A page that gets that far
+    /// goes on with a further scan.
+    pub more: bool,
     pub hot: Hot,
     pub purpose: Purpose,
+    /// What the scans before this one have of the page.
+    pub begun: Option<Collector>,
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -34,6 +39,8 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub(crate) struct Outcome {
     pub result: Result<Option<ReadPage>>,
     pub broken: Vec<Broken>,
+    /// A page that is not through, which takes the place of the result.
+    pub rest: Option<Box<(ReadOp, Collector)>>,
 }
 
 /// A block that does not give everything back. That concerns whoever relies
@@ -69,6 +76,7 @@ impl From<StoreError> for Outcome {
         Self {
             result: Err(error),
             broken: Vec::new(),
+            rest: None,
         }
     }
 }
@@ -163,8 +171,8 @@ impl Hot {
     }
 }
 
-struct Collector {
-    next: u64,
+pub(crate) struct Collector {
+    pub next: u64,
     used: u64,
     page: Option<ReadPage>,
     // The offsets in a row that are not here, once the first of them was
@@ -221,6 +229,7 @@ impl Collector {
         Outcome {
             result,
             broken: self.broken,
+            rest: None,
         }
     }
 
@@ -294,48 +303,6 @@ pub(crate) fn empty(op: &ReadOp) -> ReadPage {
     }
 }
 
-// Apply newer verified copies over the corresponding offsets of older
-// blocks. An intact suffix of the original can still follow the copy.
-pub(crate) fn plan(key: EpochKey, blocks: Vec<Arc<Block>>) -> Vec<(Arc<Block>, OffsetRange)> {
-    if blocks.iter().all(|b| b.stamp.is_none()) {
-        return blocks
-            .into_iter()
-            .map(|b| {
-                let range = b.ranges[&key];
-                (b, range)
-            })
-            .collect();
-    }
-    let mut by_start: BTreeMap<Offset, (Arc<Block>, OffsetRange)> = BTreeMap::new();
-    for block in blocks {
-        let spans = if block.stamp.is_some() {
-            block.copies.as_slice()
-        } else {
-            std::slice::from_ref(&block.ranges[&key])
-        };
-        for &range in spans {
-            while let Some((&start, (_, old))) = by_start.range(..=range.last()).next_back() {
-                if old.last() < range.first() {
-                    break;
-                }
-                let (prior, old) = by_start.remove(&start).expect("selected span");
-                if old.first() < range.first() {
-                    let last = Offset::new(range.first().get() - 1).expect("positive offset");
-                    let left = OffsetRange::new(old.first(), last).expect("nonempty left");
-                    by_start.insert(left.first(), (prior.clone(), left));
-                }
-                if old.last() > range.last() {
-                    let first = range.last().next().expect("higher offset exists");
-                    let right = OffsetRange::new(first, old.last()).expect("nonempty right");
-                    by_start.insert(first, (prior, right));
-                }
-            }
-            by_start.insert(range.first(), (block.clone(), range));
-        }
-    }
-    by_start.into_values().collect()
-}
-
 impl Scan {
     /// A page ends in front of the first offset that is not here. Where
     /// nothing is in front of it, and for everything else, the answer names
@@ -346,14 +313,30 @@ impl Scan {
     /// more call. It never reads more for that than it does of a stretch
     /// that is intact, and stops at the first record that is good. The
     /// others name what the block or the gap has that stopped them.
-    pub async fn run_on(self, d: &Device, slot: &mut ReadSlot) -> Outcome {
-        let mut out = Collector::new(&self);
+    pub async fn run_on(mut self, d: &Device, slot: &mut ReadSlot) -> Outcome {
+        let begun = self.begun.take();
+        let mut out = begun.unwrap_or_else(|| Collector::new(&self));
         let first = self.range.first();
-        let result = self.walk(d, slot, &mut out).await;
+        let result = match self.walk(d, slot, &mut out).await {
+            Ok(true) if self.more => {
+                let Purpose::Page(op) = self.purpose else {
+                    unreachable!("only a page is made in several scans");
+                };
+                return Outcome {
+                    result: Ok(None),
+                    broken: std::mem::take(&mut out.broken),
+                    rest: Some(Box::new((op, out))),
+                };
+            }
+            Ok(true) => self.recall(&mut out),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
         out.end(first, result)
     }
 
-    async fn walk(self, d: &Device, slot: &mut ReadSlot, out: &mut Collector) -> Result<()> {
+    // Goes through the blocks. Returns whether it got past the last one.
+    async fn walk(&self, d: &Device, slot: &mut ReadSlot, out: &mut Collector) -> Result<bool> {
         let mut loaded = None;
         let mut partition = None;
         let reads_on = matches!(self.purpose, Purpose::Verify);
@@ -364,7 +347,7 @@ impl Scan {
             if range.first().get() > out.next {
                 out.lack_through(range.first().get() - 1);
                 if !reads_on {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             let addr = entry.addr;
@@ -404,7 +387,7 @@ impl Scan {
                     let through = range.last();
                     out.page.as_mut().expect("page collector").scanned_through = through;
                     if through == self.range.last() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     out.next = through.get() + 1;
                     continue;
@@ -424,7 +407,7 @@ impl Scan {
                     // A check that got here has proven nothing.
                     let paged = out.page.is_some() && out.next > self.range.first().get();
                     if paged || out.lacking.is_some() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     return Err(StoreError::Io);
                 }
@@ -442,7 +425,7 @@ impl Scan {
                     });
                     out.damage(*range);
                     if !reads_on {
-                        return Ok(());
+                        return Ok(false);
                     }
                     continue;
                 }
@@ -466,17 +449,22 @@ impl Scan {
             while out.next <= last {
                 let at = Offset::new(out.next).expect("within the block");
                 if let Some(r) = records.next_if(|r| r.position().offset() == at) {
-                    if out.lacking.is_some() || out.push(&self, r)? {
-                        return Ok(());
+                    if out.lacking.is_some() || out.push(self, r)? {
+                        return Ok(false);
                     }
                 } else {
                     out.damage(OffsetRange::new(at, at).expect("record offset"));
                 }
             }
             if out.lacking.is_some() && !reads_on {
-                return Ok(());
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    // Goes on with what is in memory.
+    fn recall(self, out: &mut Collector) -> Result<()> {
         let last = self.range.last();
         if self.hot.first.map(Offset::get) != Some(out.next) {
             let hot = self.hot.first.map_or(u64::MAX, |first| first.get() - 1);

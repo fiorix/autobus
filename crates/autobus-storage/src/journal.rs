@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use autobus_core::codec::{Decode, Encode};
-use autobus_core::id::{EpochKey, Incarnation, Member, Offset, Slot};
+use autobus_core::id::{EpochKey, GenerationId, Incarnation, Member, Offset, Slot};
 use autobus_core::range::{OffsetRange, union};
 use autobus_core::registry::{FenceReceipt, RepairReceipt, TailReport};
 use autobus_core::store::Marker;
@@ -65,6 +65,9 @@ impl Saved {
 #[derive(Default)]
 pub(crate) struct State {
     pub boot: Option<Incarnation>,
+    // The generations before that of the boot. An ID does not say which of
+    // two came first.
+    pub left: BTreeSet<GenerationId>,
     pub clean: bool,
     pub high: Slot,
     pub estimate: u64,
@@ -84,6 +87,7 @@ pub(crate) struct State {
 }
 codec_struct!(State {
     boot,
+    left,
     clean,
     high,
     estimate,
@@ -169,7 +173,8 @@ impl State {
         match entry {
             Entry::Boot(boot) => {
                 self.mark_interrupted();
-                self.boot = Some(boot);
+                let before = self.boot.replace(boot).map(|boot| boot.generation);
+                self.left.extend(before.filter(|of| *of != boot.generation));
                 self.clean = false;
             }
             Entry::Open(member, slot) => {
