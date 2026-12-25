@@ -550,8 +550,12 @@ fn a_mark_covers_the_timestamps_of_all_before_it() {
     rig.elapse(SPACE_MS);
     release_at(&mut rig, key, &[(10, 1_000)]).expect("marked");
     assert_eq!(newest(&rig), [900, 900, 1_000]);
+    // One tick can find all of them old, and the latest that it trims
+    // through covers the others.
     rig.tick(1).expect("ticks");
-    rig.elapse(AGE_MS);
+    rig.elapse(AGE_MS - 3 * SPACE_MS);
+    assert_eq!(rig.shard().marks.len(), 3);
+    rig.tick(3 * SPACE_MS).expect("ticks");
     let shard = rig.shard();
     assert_eq!((shard.marks.len(), shard.trim_ms), (0, 1_000));
     // No mark is left to compare with, but the time of what is trimmed is.
