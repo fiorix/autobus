@@ -24,6 +24,7 @@ mod nodes;
 mod peers;
 mod placement;
 mod rebalance;
+mod rebind;
 mod recovery;
 mod reports;
 mod retention;

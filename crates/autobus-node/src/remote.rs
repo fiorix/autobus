@@ -163,6 +163,7 @@ mod tests {
             let id = at as u64 + 1;
             let view = NodeView {
                 replica: ReplicaId(id as u32),
+                rebind: None,
                 key: NodeKey([id as u8; 32]),
                 url: String::new(),
                 zone: Some(zone.to_string()),

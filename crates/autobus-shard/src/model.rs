@@ -687,6 +687,7 @@ pub(crate) fn with_node(view: &RegistryView, node: u64, boot: u64) -> Arc<Regist
         NodeId(node),
         autobus_core::registry::NodeView {
             replica: ReplicaId(node as u32),
+            rebind: None,
             key: autobus_core::id::NodeKey([0; 32]),
             url: String::new(),
             zone: None,

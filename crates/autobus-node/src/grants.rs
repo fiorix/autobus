@@ -11,13 +11,15 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use autobus_core::id::{ClientKey, ClusterId, GenerationId, NodeId};
+use autobus_core::registry::Rejected;
 use autobus_nats::nkey::{decode_user_public_key, encode_user_public_key};
 use autobus_nats::peer::{NodeSigner, verify_node_signature};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, failed, hex, random, replace, sync_dir};
+use crate::daemon::{Error, Notice, failed, hex, random, replace, sync_dir, unhex};
 
 const GRANTS_DIR: &str = "grants";
 const SUFFIX: &str = "json";
@@ -26,12 +28,74 @@ const STAGED: &str = "grant.tmp";
 const FORMAT: u32 = 1;
 const DOMAIN: &[u8] = b"autobus-grant-v1\0";
 
+// How soon a grant is tried again, and how slowly in the end: a cluster can
+// take long to have its majority back.
+const FIRST_PAUSE: Duration = Duration::from_millis(200);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
+
 /// An admin key that waits for the next start of a voter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Grant {
     pub(crate) id: [u8; 16],
     pub(crate) key: ClientKey,
     pub(crate) path: PathBuf,
+}
+
+/// What the registry made of a grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Fate {
+    /// It is on record, from now on or from an earlier try.
+    Used,
+    /// Nobody knows yet. It is safe to try again.
+    Open,
+    /// It does not count as things are, for this reason.
+    Refused(Rejected),
+}
+
+/// Proposes each grant until there is an answer. The file goes once its grant
+/// is on record and not before: a node that ends in between proposes it again,
+/// and the registry takes none twice.
+pub(crate) async fn hand_in<W>(
+    grants: Vec<Grant>,
+    propose: impl Fn([u8; 16], ClientKey) -> W,
+    tell: impl Fn(Notice),
+) where
+    W: Future<Output = Fate>,
+{
+    for grant in grants {
+        let key = grant.key;
+        let mut pause = FIRST_PAUSE;
+        let fate = loop {
+            match propose(grant.id, key).await {
+                Fate::Open => tokio::time::sleep(pause).await,
+                fate => break fate,
+            }
+            pause = (2 * pause).min(LONGEST_PAUSE);
+        };
+        if let Fate::Refused(reason) = fate {
+            tell(Notice::KeyWaits { key, reason });
+            continue;
+        }
+        // A disk that hangs holds up this and nothing else.
+        let removed = tokio::task::spawn_blocking(move || grant.remove()).await;
+        let error = match removed {
+            Ok(removed) => removed.err().map(|error| error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        tell(Notice::KeyTaken { key, error });
+    }
+}
+
+impl Grant {
+    // Removes the file, for good.
+    fn remove(&self) -> Result<(), Error> {
+        match fs::remove_file(&self.path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(failed("remove", &self.path, error))
+            }
+            _ => self.path.parent().map_or(Ok(()), sync_dir),
+        }
+    }
 }
 
 /// The node that vouches for a grant.
@@ -132,21 +196,10 @@ impl Voucher<'_> {
     }
 }
 
-fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let digits = text.as_bytes();
-    if digits.len() != 2 * N {
-        return None;
-    }
-    let mut bytes = [0; N];
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        let digit = |at: usize| char::from(pair[at]).to_digit(16);
-        *byte = u8::try_from(digit(0)? << 4 | digit(1)?).ok()?;
-    }
-    Some(bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::path::Path;
 
     use autobus_nats::nkey::NKeySeed;
@@ -267,5 +320,82 @@ mod tests {
         assert_eq!((waiting, wrong.len()), (vec![grant], 1));
         let next = voucher(7, 1, 3, &signer).write(&meta.0, some_key());
         next.expect("written");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_goes_once_its_key_is_on_record_and_not_before() {
+        let meta = Scratch::new("handed");
+        let signer = NodeSigner::generate();
+        let voucher = Voucher {
+            cluster: ClusterId([7; 16]),
+            generation: GenerationId([1; 16]),
+            node: NodeId(3),
+            signer: &signer,
+        };
+        let write = || voucher.write(&meta.0, some_key()).expect("written");
+        let grants = [write(), write(), write()];
+        // The first has to be tried often, the second does not count, and
+        // the file of the third is gone when it is to be removed.
+        let open = std::iter::repeat_n(Fate::Open, 8);
+        let answers = open.chain([Fate::Used, Fate::Refused(Rejected::NotVoter), Fate::Used]);
+        let answers = RefCell::new(answers.collect::<VecDeque<_>>());
+        let (tried, told) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let started = tokio::time::Instant::now();
+        let propose = async |id, key| {
+            tried.borrow_mut().push((started.elapsed(), id, key));
+            // Nothing is removed as long as there is no answer.
+            assert_eq!(grants[0].path.exists(), told.borrow().is_empty());
+            if id == grants[2].id {
+                fs::remove_file(&grants[2].path).expect("removed");
+            }
+            answers.borrow_mut().pop_front().expect("no more tries")
+        };
+        let tell = |notice| told.borrow_mut().push(notice);
+        hand_in(grants.to_vec(), propose, tell).await;
+
+        let tried = tried.into_inner();
+        let ids = tried.iter().map(|(_, id, key)| (*id, *key));
+        let [first, second, third] = grants.each_ref().map(|grant| (grant.id, grant.key));
+        let expected = std::iter::repeat_n(first, 9).chain([second, third]);
+        assert!(ids.eq(expected), "{tried:?}");
+        let at = tried.iter().map(|(at, ..)| at.as_millis());
+        let at = at.take(9).collect::<Vec<_>>();
+        assert_eq!(at, [0, 200, 600, 1400, 3000, 6200, 11200, 16200, 21200]);
+        let told = told.into_inner();
+        let taken = |notice: &Notice, of: ClientKey| matches!(notice, Notice::KeyTaken { key, error: None } if *key == of);
+        assert!(
+            taken(&told[0], first.1) && taken(&told[2], third.1),
+            "{told:?}"
+        );
+        assert!(
+            matches!(&told[1], Notice::KeyWaits { key, reason } if *key == second.1 && *reason == Rejected::NotVoter),
+            "{told:?}"
+        );
+        assert_eq!(told.len(), 3);
+        assert_eq!(voucher.read(&meta.0).expect("read").0, [grants[1].clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_removed_is_told() {
+        let meta = Scratch::new("stuck");
+        let grant = Grant {
+            id: [1; 16],
+            key: some_key(),
+            path: meta.0.join("a-directory"),
+        };
+        fs::create_dir(&grant.path).expect("a directory");
+        let told = RefCell::new(Vec::new());
+        let tell = |notice| told.borrow_mut().push(notice);
+        hand_in(vec![grant], async |_, _| Fate::Used, tell).await;
+        let told = told.into_inner();
+        let [
+            Notice::KeyTaken {
+                error: Some(error), ..
+            },
+        ] = &told[..]
+        else {
+            panic!("{told:?}")
+        };
+        assert!(error.contains("a-directory"), "{error}");
     }
 }

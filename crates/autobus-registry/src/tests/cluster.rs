@@ -161,9 +161,12 @@ impl Cluster {
             if !self.holds_all(node) || self.deaf.contains(&node) {
                 continue;
             }
-            let cluster = self.view(node).cluster.clone();
+            let view = self.view(node);
+            let cluster = view.cluster.clone();
             let holds = |voter: &&ReplicaId| {
-                let applied = self.applied.get(&NodeId(voter.0.into()));
+                let mut nodes = view.nodes.iter();
+                let node = nodes.find(|(_, node)| node.replica == **voter);
+                let applied = node.and_then(|(node, _)| self.applied.get(node));
                 applied.is_some_and(|applied| applied.0 + 1 >= cluster.elected.0)
             };
             let count = cluster.voters.iter().filter(holds).count();

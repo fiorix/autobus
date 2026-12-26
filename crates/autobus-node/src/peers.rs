@@ -16,11 +16,13 @@ use std::time::Duration;
 use autobus_core::id::{ClusterId, NodeId, NodeKey, Roles};
 use autobus_core::ingress::Backend;
 use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
-use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected, TokenView};
+use autobus_core::registry::{
+    Applied, Genesis, NodeState, Rebind, RegistryView, Rejected, TokenView,
+};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage,
-    Reply, SeedRequest,
+    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RebindRequest,
+    RegistryMessage, Reply, SeedRequest,
 };
 use autobus_nats::peer::{
     HandshakeError, HandshakeReject, PeerEvent, PeerHandle, PeerReceivers, PeerSendError,
@@ -243,8 +245,62 @@ impl Desk {
     async fn answer(&self, key: NodeKey, request: SeedRequest) -> JoinAnswer {
         match request {
             SeedRequest::Join(request) => self.admit(key, request).await,
-            // The registry has no command for it.
-            SeedRequest::Rebind(_) => JoinAnswer::Refused(JoinRefusal::Retry),
+            SeedRequest::Rebind(request) => self.rebind(key, request).await,
+        }
+    }
+
+    // A node of the cluster has lost its registry and asks for a new member
+    // ID. The registry has no key of whoever asks, so that is checked here.
+    async fn rebind(&self, key: NodeKey, request: RebindRequest) -> JoinAnswer {
+        let refused = JoinAnswer::Refused;
+        if request.cluster != self.cluster {
+            return refused(JoinRefusal::WrongCluster);
+        }
+        let Ok(mut view) = self.handle.registry().await else {
+            return refused(JoinRefusal::Retry);
+        };
+        if view.active_generation() != Some(request.generation) {
+            return refused(JoinRefusal::OtherGeneration);
+        }
+        let node = request.node;
+        let itself = |view: &RegistryView| {
+            let known = view.nodes.get(&node).filter(|known| known.key == key)?;
+            let made = Rebind {
+                operation: request.operation,
+                previous: request.previous,
+            };
+            Some((known.replica, known.rebind == Some(made), known.url.clone()))
+        };
+        let Some((mut replica, is_made, url)) = itself(&view) else {
+            return refused(JoinRefusal::Unknown);
+        };
+        // The answer to an operation that went through can have been lost.
+        if !is_made {
+            // Whoever asks does not run. If somebody answers where the node
+            // is known to be, that is the node, and this one is a copy.
+            let found = self.peer.probe(&url, Some(key), PROBE_WAIT).await;
+            if found.is_ok_and(|found| found.key == key) {
+                return refused(JoinRefusal::StillRuns);
+            }
+            match self.handle.rebind(request.clone()).await {
+                Ok(Ok(Applied::Rebind { .. })) => {}
+                Ok(Err(why)) => return refused(no_new_id(why)),
+                _ => return refused(JoinRefusal::Retry),
+            }
+            let Ok(current) = self.handle.registry().await else {
+                return refused(JoinRefusal::Retry);
+            };
+            view = current;
+            match itself(&view) {
+                Some((id, true, _)) => replica = id,
+                _ => return refused(JoinRefusal::Retry),
+            }
+        }
+        JoinAnswer::Admitted {
+            node,
+            replica,
+            genesis: self.genesis.clone(),
+            through: view.applied,
         }
     }
 
@@ -332,6 +388,21 @@ impl Desk {
             },
             None => refused(JoinRefusal::Retry),
         }
+    }
+}
+
+// What a node is told that gets no new member ID.
+fn no_new_id(why: Rejected) -> JoinRefusal {
+    match why {
+        Rejected::Invalid => JoinRefusal::OtherGeneration,
+        Rejected::UnknownNode => JoinRefusal::Unknown,
+        Rejected::NodeIs { .. } => JoinRefusal::Blocked,
+        Rejected::StaleBoot { .. } => JoinRefusal::OtherBoot,
+        Rejected::StillVotes => JoinRefusal::StillVotes,
+        Rejected::StillRuns => JoinRefusal::StillRuns,
+        Rejected::Rebound { replica, operation } => JoinRefusal::Rebound { replica, operation },
+        // Nothing against the node: this one cannot vouch for it now.
+        _ => JoinRefusal::Retry,
     }
 }
 

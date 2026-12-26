@@ -16,7 +16,8 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::range::{LossRange, OffsetRange, retained};
 use autobus_core::registry::{
-    Applied, Mark, NodeState, Phase, Settings, StopEvidence, TailReport, keeps_seat,
+    Applied, KeyAuthor, Mark, NodeState, Phase, Rebind, Settings, StopEvidence, TailReport,
+    keeps_seat,
 };
 
 use crate::apply::settings_are_valid;
@@ -79,7 +80,7 @@ pub(crate) struct Key {
     pub permissions: Permissions,
     pub name: Option<String>,
     /// Who set it last. Nobody set the first one.
-    pub by: Option<ClientKey>,
+    pub by: Option<KeyAuthor>,
     pub changed: Slot,
 }
 
@@ -225,6 +226,8 @@ codec_struct!(Clock { time_ms, seq });
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Node {
     pub replica: ReplicaId,
+    /// The last time that it got another [`replica`](Self::replica).
+    pub rebind: Option<Rebind>,
     pub key: NodeKey,
     pub url: String,
     pub zone: Option<String>,
@@ -246,6 +249,9 @@ pub(crate) struct Node {
     /// The nonces of all earlier boots. A nonce names one process, so none
     /// may come back.
     pub used_nonces: BTreeSet<[u8; 16]>,
+    /// The admin keys it brought in, by the IDs of their grants. They stay for
+    /// good, or a revoked key could come back from its disk.
+    pub used_grants: BTreeSet<[u8; 16]>,
     /// The boots that were given up together with an epoch they held, all of
     /// the active generation. The next one can use the slot of a boot again,
     /// so before a ban may outlive its generation, whatever compares the
@@ -258,6 +264,7 @@ pub(crate) struct Node {
 
 codec_struct!(Node {
     replica,
+    rebind,
     key,
     url,
     zone,
@@ -271,6 +278,7 @@ codec_struct!(Node {
     stopped,
     reports,
     used_nonces,
+    used_grants,
     banned,
     record
 });
@@ -288,6 +296,7 @@ impl Node {
     ) -> Self {
         Self {
             replica,
+            rebind: None,
             key,
             url,
             zone,
@@ -301,6 +310,7 @@ impl Node {
             stopped: false,
             reports: BTreeMap::new(),
             used_nonces: BTreeSet::new(),
+            used_grants: BTreeSet::new(),
             banned: BTreeSet::new(),
             record: Record::default(),
         }
@@ -797,6 +807,15 @@ impl State {
         node.is_some_and(|node| !node.is_member()) || self.is_banned(incarnation)
     }
 
+    /// Whether `replica` votes, or would after the change that is on its way.
+    pub fn is_elected(&self, replica: ReplicaId) -> bool {
+        let change = self.cluster.change.iter();
+        let voters = change.flat_map(|change| &change.voters);
+        voters
+            .chain(&self.cluster.voters)
+            .any(|voter| *voter == replica)
+    }
+
     pub fn shard(&self, shard: ShardId) -> Option<&Shard> {
         self.shards.get(shard.0 as usize)
     }
@@ -933,6 +952,15 @@ impl State {
             keys.collect::<BTreeSet<_>>().len() == self.nodes.len()
                 && known.len() == self.nodes.len(),
             "two nodes with one identity",
+        )?;
+        // One that a node had is given to nobody again.
+        let mut given: BTreeSet<_> = known.clone();
+        ensure(
+            self.nodes.values().all(|node| {
+                node.rebind
+                    .is_none_or(|last| last.previous < node.replica && given.insert(last.previous))
+            }),
+            "a member ID that another node had",
         )?;
         ensure(
             self.nodes.values().all(Node::is_described),

@@ -2268,6 +2268,7 @@ mod tests {
     fn node_view(up: bool, boot: u64) -> NodeView {
         NodeView {
             replica: autobus_core::id::ReplicaId(1),
+            rebind: None,
             key: autobus_core::id::NodeKey([0; 32]),
             url: String::new(),
             zone: None,
