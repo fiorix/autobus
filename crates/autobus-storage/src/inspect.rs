@@ -1,5 +1,6 @@
 //! A look into a store that nobody has open, without a change to it.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use autobus_core::id::{EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot};
@@ -9,14 +10,15 @@ use autobus_core::store::{Floor, Marker, Startup};
 
 use crate::io::{Reads, invalid};
 use crate::journal::{self, State, Status};
-use crate::partition;
+use crate::partition::{self, Heads};
 pub use crate::surplus::{Count, EpochSurplus, Surplus, Why};
 
 /// How much of a store to read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Look {
     /// The journal in full, and of the files with the records only the
-    /// headers of the blocks. How long it takes goes by the number of blocks.
+    /// headers of the blocks. How long it takes goes by the number of blocks,
+    /// and by how much there is where none can be made out.
     Headers,
     /// Every record as well, each with its checksum, as a start does it.
     Records,
@@ -99,8 +101,8 @@ pub struct DataFile {
     /// Through where each block has a header that is whole. No further than
     /// it is confirmed: what follows was not checked for this.
     pub headers: u64,
-    /// Why the headers end before what is confirmed does. Nobody looked at
-    /// the rest for this.
+    /// Why the headers end before what is confirmed does. This does not tell
+    /// what the rest is like.
     pub trouble: Option<Trouble>,
 }
 
@@ -202,9 +204,10 @@ pub(crate) fn inspect(d: &dyn Reads, node: Option<NodeId>, look: Look) -> io::Re
     let journal = journal::scan(d)?;
     let state = &journal.state;
     check_node(state, node)?;
+    let heads = partition::heads(d, state)?;
     let mut files = Vec::new();
     for part in d.partitions()? {
-        files.push(file(d, state, part)?);
+        files.push(file(d, part, heads.get(&part))?);
     }
     let vouched = state.confirmed.keys().copied();
     let is_there = |part: &u64| files.binary_search_by_key(part, |file| file.part).is_ok();
@@ -233,7 +236,7 @@ pub(crate) fn inspect(d: &dyn Reads, node: Option<NodeId>, look: Look) -> io::Re
     });
     let checked = match look {
         Look::Headers => None,
-        Look::Records => Some(check(d, &journal)?),
+        Look::Records => Some(check(d, &journal, heads)?),
     };
     Ok(Report {
         last_boot: state.boot,
@@ -250,25 +253,28 @@ pub(crate) fn inspect(d: &dyn Reads, node: Option<NodeId>, look: Look) -> io::Re
     })
 }
 
-fn file(d: &dyn Reads, state: &State, part: u64) -> io::Result<DataFile> {
-    let bytes = d.len(&partition::data_path(part))?;
-    // Nothing of one that is given up is vouched for any more.
-    let given_up = state.dropped.contains(&part);
-    let confirmed = state.confirmed.get(&part).copied().unwrap_or(0);
-    let (headers, trouble) = partition::walk(d, part, bytes, confirmed)?;
+// One without heads is given up, and nothing of it is vouched for any more.
+fn file(d: &dyn Reads, part: u64, heads: Option<&Heads>) -> io::Result<DataFile> {
     Ok(DataFile {
         part,
-        bytes,
+        bytes: match heads {
+            Some(heads) => heads.len,
+            None => d.len(&partition::data_path(part))?,
+        },
         allocated: partition::allocated(d, part),
-        given_up,
-        confirmed,
-        headers,
-        trouble,
+        given_up: heads.is_none(),
+        confirmed: heads.map_or(0, |heads| heads.confirmed),
+        headers: heads.map_or(0, |heads| heads.whole),
+        trouble: heads.and_then(|heads| heads.trouble),
     })
 }
 
-fn check(d: &dyn Reads, journal: &journal::Scan) -> io::Result<Checked> {
-    let found = partition::scan(d, &journal.state, &mut ())?;
+fn check(
+    d: &dyn Reads,
+    journal: &journal::Scan,
+    heads: BTreeMap<u64, Heads>,
+) -> io::Result<Checked> {
+    let found = partition::scan(d, &journal.state, heads, &mut ())?;
     let mut repairs = Vec::new();
     if journal.cut > 0 {
         let bytes = journal.cut as u64;

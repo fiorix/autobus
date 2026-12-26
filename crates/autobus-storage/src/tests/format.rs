@@ -2,6 +2,7 @@
 //! something else.
 
 use super::*;
+use crate::inspect::Look;
 use crate::io::Backend;
 use crate::journal::{Entry, MAGIC, State, Status};
 use crate::trim::Floors;
@@ -72,7 +73,7 @@ fn a_store_of_another_format_is_refused_by_name() {
         for error in [start, look] {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             let said = error.to_string();
-            for name in [file, "ABMETA01", "ABMETA03"] {
+            for name in [file, "ABMETA01", "ABMETA04"] {
                 assert!(said.contains(name), "{said}");
             }
         }
@@ -191,8 +192,9 @@ fn samples() -> (State, Vec<Entry>) {
 }
 
 /// If this fails, a store that is there would be read as something else: count
-/// the number in `MAGIC` up, and only then put the new sums here. An entry of a
-/// new kind only needs a sample and its sum.
+/// the number in `MAGIC` up, and only then put the new sums here. That goes for
+/// an entry of a new kind as well, and it needs a sample. Until there was a
+/// release, one number can take in several changes.
 #[test]
 fn a_change_of_the_format_has_a_new_number() {
     let (state, entries) = samples();
@@ -212,7 +214,7 @@ fn a_change_of_the_format_has_a_new_number() {
         0x8f24_2143,
     ];
     let sums: Vec<_> = entries.iter().map(|e| crc32c(&e.to_bytes())).collect();
-    assert_eq!(MAGIC, *b"ABMETA03");
+    assert_eq!(MAGIC, *b"ABMETA04");
     assert_eq!(crc32c(&state.to_bytes()), 0x412e_4adf);
     assert_eq!(sums, expected);
     // One of each kind, in the order of their numbers.
@@ -220,4 +222,314 @@ fn a_change_of_the_format_has_a_new_number() {
     assert!(numbers.eq(0..entries.len() as u8));
     let next = Entry::from_slice(&[entries.len() as u8]);
     assert!(matches!(next, Err(DecodeError::InvalidTag { .. })));
+}
+
+/// Changes a head, and makes it whole again. This knows only what the heads of
+/// all versions have to have in common.
+pub(super) fn reseal(block: &mut [u8], change: impl FnOnce(&mut [u8])) {
+    let len = u32::from_le_bytes(block[8..12].try_into().unwrap()) as usize;
+    let head = &mut block[..16 + len];
+    change(head);
+    let covered = [&head[..12], &head[16..]].concat();
+    head[12..16].copy_from_slice(&crc32c(&covered).to_le_bytes());
+}
+
+pub(super) fn rewrite(d: &Memory, path: &str, at: usize, change: impl FnOnce(&mut [u8])) {
+    let before = d.bytes(path).unwrap();
+    let mut after = before.clone();
+    reseal(&mut after[at..], change);
+    for (at, (old, new)) in before.iter().zip(after).enumerate() {
+        if *old != new {
+            d.corrupt(path, at, old ^ new).unwrap();
+        }
+    }
+}
+
+fn set_format(d: &Memory, path: &str, at: usize, format: &[u8; 8]) {
+    rewrite(d, path, at, |head| head[..8].copy_from_slice(format));
+}
+
+// Starts and looks, and holds that nothing changes. Returns what all of them
+// say.
+fn refused(d: &Memory) -> String {
+    let before = d.everything();
+    let start = d.open(config()).map(drop).unwrap_err();
+    assert!(d.everything() == before, "{start}");
+    assert_eq!(start.kind(), std::io::ErrorKind::InvalidData);
+    let said = start.to_string();
+    for look in [Look::Headers, Look::Records] {
+        assert_eq!(d.inspect(look).unwrap_err().to_string(), said);
+    }
+    said
+}
+
+// Two blocks in the first file and one in the second, with three records each.
+fn stopped() -> (Memory, Vec<damage::Written>) {
+    let (d, mut s) = removal::two_files();
+    call(&mut s, StoreOp::Shutdown).unwrap();
+    drop(s);
+    let blocks = damage::written(&d);
+    let places: Vec<_> = blocks.iter().map(|of| (&of.path[..], of.at)).collect();
+    let second = "log/p-00000002.data";
+    assert_eq!(places, [(FILE, 0), (FILE, 4096), (second, 0)]);
+    (d, blocks)
+}
+
+#[test]
+fn a_block_of_another_version_is_refused_and_everything_stays_as_it_is() {
+    for format in [b"ABDATA03", b"ABDATA01", b"ABCOPY04", b"ABNEXT01"] {
+        for which in [&[0, 1, 2][..], &[0], &[1], &[2]] {
+            let (d, blocks) = stopped();
+            for n in which {
+                set_format(&d, &blocks[*n].path, blocks[*n].at, format);
+            }
+            let said = refused(&d);
+            let first = &blocks[which[0]];
+            let place = format!("{}: ", first.path);
+            assert!(said.starts_with(&place), "{said}");
+            let at = format!(" at {} ", first.at);
+            let format = std::str::from_utf8(format).unwrap();
+            for part in [&at, format, "ABDATA02", "ABCOPY03"] {
+                assert!(said.contains(part), "{said}");
+            }
+            // Nothing is lost for whoever can read it.
+            for n in which {
+                set_format(&d, &blocks[*n].path, blocks[*n].at, b"ABDATA02");
+            }
+            let s = d.open(config()).unwrap();
+            let epoch = &s.startup().epochs[0];
+            assert_eq!((epoch.durable, epoch.clean), (off(9), true));
+        }
+    }
+}
+
+// Here a start has much to put in order, and what it does not know is where
+// it would cut a file off, or comes late.
+#[test]
+fn a_start_that_refuses_a_block_puts_nothing_else_in_order_either() {
+    let (d, mut s) = removal::two_files();
+    // The first file is given up, and still there.
+    d.inject(Fault::Remove(0));
+    raise(&mut s, 6);
+    removal::remove(&mut s);
+    assert_eq!(removal::parts(&d), [1, 2]);
+    // Nobody was told of the last block. The one before it is damaged, so
+    // that its end has to be looked for.
+    call(&mut s, append(10, 12)).unwrap();
+    d.inject(Fault::MetaTear(20));
+    call(&mut s, StoreOp::Flush).unwrap_err();
+    drop(s);
+    let blocks = damage::written(&d);
+    let [.., damaged, last] = &blocks[..] else {
+        panic!()
+    };
+    assert_eq!((&damaged.path, damaged.at, last.at), (&last.path, 0, 4096));
+    d.corrupt(&damaged.path, damaged.at + 20, 1).unwrap();
+    let ours = d.copy();
+    set_format(&d, &last.path, last.at, b"ABDATA03");
+    let said = refused(&d);
+    assert!(
+        said.contains(" at 4096 ") && said.contains("ABDATA03"),
+        "{said}"
+    );
+
+    // What it does if it knows the block.
+    let before = ours.everything();
+    let s = ours.open(config()).unwrap();
+    assert_eq!(s.startup().epochs[0].unavailable, [range(7, 9)]);
+    assert_eq!(s.startup().epochs[0].durable, off(6));
+    assert!(ours.everything() != before);
+    assert_eq!(removal::parts(&ours), [2]);
+}
+
+#[test]
+fn a_copy_of_another_version_is_refused() {
+    let d = Memory::default();
+    let mut s = running(&d);
+    let copy = StoreOp::Install(install::page(31, 33, None));
+    call(&mut s, copy).unwrap();
+    drop(s);
+    assert_eq!(&d.bytes(FILE).unwrap()[..8], b"ABCOPY03");
+    set_format(&d, FILE, 0, b"ABCOPY04");
+    let said = refused(&d);
+    assert!(said.contains("ABCOPY04"), "{said}");
+}
+
+// In a file that is given up nobody looks.
+#[test]
+fn a_file_that_goes_may_have_what_nobody_knows() {
+    let (d, mut s) = removal::two_files();
+    d.inject(Fault::Remove(0));
+    raise(&mut s, 6);
+    removal::remove(&mut s);
+    drop(s);
+    set_format(&d, FILE, 0, b"ABDATA03");
+    d.inspect(Look::Records).unwrap();
+    d.open(config()).unwrap();
+    assert_eq!(removal::parts(&d), [2]);
+}
+
+#[test]
+fn a_flipped_bit_in_front_of_a_head_costs_one_block_and_no_start() {
+    for bit in 0..8 * 16 {
+        let (d, blocks) = stopped();
+        let block = &blocks[1];
+        let (at, mask) = (block.at + bit / 8, 1 << (bit % 8));
+        d.corrupt(&block.path, at, mask).unwrap();
+        inspect::foretells(&d, config());
+        let s = d.open(config()).unwrap();
+        let epoch = &s.startup().epochs[0];
+        assert_eq!(epoch.unavailable, [range(4, 6)], "bit {bit}");
+        assert_eq!(numbers::damage(&s), [1.0, 1.0], "bit {bit}");
+    }
+}
+
+// Whoever sends a record says what is in it, and that can be the head of a
+// block.
+#[test]
+fn a_whole_head_that_belongs_elsewhere_is_no_other_version() {
+    for (field, value) in [(16, 7), (32, 8192)] {
+        let (d, blocks) = stopped();
+        rewrite(&d, FILE, blocks[1].at, |head| {
+            head[..8].copy_from_slice(b"ABDATA03");
+            head[field..field + 8].copy_from_slice(&u64::to_le_bytes(value));
+        });
+        let s = d.open(config()).unwrap();
+        assert_eq!(s.startup().epochs[0].unavailable, [range(4, 6)]);
+    }
+}
+
+#[test]
+fn a_store_that_runs_takes_a_block_of_another_version_for_no_damage() {
+    let (d, mut s) = removal::two_files();
+    call(&mut s, fence()).unwrap();
+    let verify = |first, last| StoreOp::Verify {
+        key: member().key,
+        decided_at: Slot(35),
+        range: range(first, last),
+    };
+    let copy = StoreOp::Install(install::page(4, 6, Some(member())));
+    let ours = d.bytes(FILE).unwrap();
+    set_format(&d, FILE, 4096, b"ABDATA03");
+    let failed = Err(StoreError::Io);
+    for op in [install::copy(4, 6), verify(1, 9), copy] {
+        assert_eq!(call(&mut s, op), failed);
+        assert_eq!(numbers::damage(&s), [0.0, 0.0]);
+    }
+    assert_eq!(removal::parts(&d), [1, 2]);
+    assert_eq!(d.bytes(FILE).unwrap().len(), ours.len());
+    // What does not need it goes on.
+    call(&mut s, verify(1, 3)).unwrap();
+    call(&mut s, append(1, 1)).unwrap_err();
+    set_format(&d, FILE, 4096, b"ABDATA02");
+    assert_eq!(d.bytes(FILE).unwrap(), ours);
+    call(&mut s, verify(1, 9)).unwrap();
+    assert!(report(&mut s).clean);
+}
+
+#[test]
+fn an_index_of_another_version_is_made_again() {
+    let (d, _) = stopped();
+    let index = index::path(1);
+    let ours = d.bytes(&index).unwrap();
+    d.corrupt(&index, 7, b'2' ^ b'3').unwrap();
+    assert_eq!(&d.bytes(&index).unwrap()[..8], b"ABIDX003");
+    let s = d.open(config()).unwrap();
+    let epoch = &s.startup().epochs[0];
+    assert_eq!((epoch.durable, epoch.clean), (off(9), true));
+    assert_eq!(d.bytes(&index).unwrap()[..8], ours[..8]);
+}
+
+#[test]
+fn an_entry_that_is_not_known_is_from_a_newer_version() {
+    let (d, _) = stopped();
+    let log = d.bytes("meta.journal").unwrap();
+    // Behind the last frame, one with a single entry of a kind that there is
+    // none of yet.
+    let (_, entries) = samples();
+    let mut seq = 0;
+    let mut rest = &log[..];
+    while !rest.is_empty() {
+        seq = u64::from_le_bytes(rest[8..16].try_into().unwrap());
+        let len = u64::from_le_bytes(rest[16..24].try_into().unwrap());
+        rest = &rest[28 + len as usize + 4..];
+    }
+    let mut body = 1_u32.to_bytes();
+    body.push(entries.len() as u8);
+    let mut frame = MAGIC.to_vec();
+    frame.extend((seq + 1).to_bytes());
+    frame.extend((body.len() as u64).to_bytes());
+    frame.extend(crc32c(&frame).to_bytes());
+    frame.extend(body);
+    frame.extend(crc32c(&frame).to_bytes());
+    d.write_meta("meta.journal", &frame, true).unwrap();
+    d.sync_data("meta.journal").unwrap();
+    let said = refused(&d);
+    for part in ["meta.journal", "a newer version wrote this", "13"] {
+        assert!(said.contains(part), "{said}");
+    }
+}
+
+/// If this fails, what is on a disk would be taken for damaged: count the
+/// number in both of the journal and of the block up, and only then put the
+/// new sums here.
+#[test]
+fn a_change_of_a_block_has_a_new_number() {
+    let key = |n: u8| EpochKey {
+        generation: GenerationId([n; 16]),
+        shard: ShardId(n.into()),
+        epoch: Epoch::new(u32::from(n) + 1).unwrap(),
+    };
+    let record = |n: u8, offset, queue, id: Option<&'static str>| {
+        let key = key(n);
+        let fields = RecordFields {
+            position: Position::new(key.generation, key.epoch, off(offset)).unwrap(),
+            queue: QueueName::new(queue).unwrap(),
+            timestamp_ms: 1_000 + offset,
+            headers: Bytes::from_static(b"Name: value\r\n"),
+            payload: Bytes::from(vec![n; 20]),
+            msg_id: id.map(Bytes::from),
+        };
+        (key, Record::new(fields))
+    };
+    let records = [
+        record(1, 5, "a", Some("first")),
+        record(1, 6, "b", None),
+        record(1, 7, "a", None),
+        record(2, 9, "c", Some("second")),
+    ];
+    let commits = [(key(1), off(3)), (key(2), off(4))].into();
+    let address = block::Address {
+        part: 11,
+        seq: 12,
+        offset: 4096 * 13,
+        len: 0,
+    };
+    let stamp = block::Stamp {
+        decided_at: Slot(14),
+        required_slot: Slot(15),
+    };
+    let original = block::encode(address, 16, &records, &commits, None, 4096);
+    let copy = block::encode(address, 16, &records[..3], &commits, Some(stamp), 4096);
+    let sums = |block: &block::Encoded| {
+        let bytes = &block.bytes;
+        let head = block::header_len(bytes).unwrap();
+        let chunk = head + block.header.chunks[0].len as usize;
+        let chunks = block.header.chunks.iter().map(|chunk| chunk.len as usize);
+        let summary = head + chunks.sum::<usize>();
+        let end = summary + block.header.summary_len as usize;
+        [
+            &bytes[..head],
+            &bytes[head..chunk],
+            &bytes[summary..end],
+            bytes,
+        ]
+        .map(crc32c)
+    };
+    assert_eq!(&original.bytes[..8], b"ABDATA02");
+    let expected = [0xb19d_73ac, 0x72ad_a998, 0x6572_db6f, 0x0a5b_a594];
+    assert_eq!(sums(&original), expected);
+    assert_eq!(&copy.bytes[..8], b"ABCOPY03");
+    let expected = [0x244a_66e3, 0x72ad_a998, 0xf3a3_6cd1, 0x5dec_e203];
+    assert_eq!(sums(&copy), expected);
 }

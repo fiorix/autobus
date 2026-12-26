@@ -5,7 +5,6 @@ use crate::inspect::{Checked, DataFile, Look, Repair, Report, Trouble};
 use crate::io::{AlignedBuf, Backend};
 use crate::trace::{Event, Operation, Trace};
 use crate::{block, partition};
-use autobus_core::codec::Encode;
 use autobus_core::range::{union, without};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -285,19 +284,9 @@ fn a_quick_look_reads_no_record_and_no_look_writes() {
 
 // Gives the block at `at` another number, with a header that is whole.
 fn renumber(d: &Memory, at: usize, seq: u64) {
-    let bytes = d.bytes(FILE).unwrap();
-    let mut head = block::header(&bytes[at..]).unwrap();
-    head.address.seq = seq;
-    let mut body = Vec::new();
-    head.encode(&mut body);
-    let len = block::header_len(&bytes[at..]).unwrap();
-    let start = at + len - body.len();
-    let crc = crc32c::crc32c(&body).to_le_bytes();
-    for (at, new) in (start..).zip(body).chain((start - 4..).zip(crc)) {
-        if bytes[at] != new {
-            d.corrupt(FILE, at, bytes[at] ^ new).unwrap();
-        }
-    }
+    format::rewrite(d, FILE, at, |head| {
+        head[24..32].copy_from_slice(&seq.to_le_bytes());
+    });
 }
 
 fn cut(d: &Memory, len: usize) {
@@ -326,7 +315,7 @@ fn a_look_names_what_is_there_instead_of_a_header() {
     assert_eq!(look(&flip(at[1])), (at[1], none, true));
     let broken = Some(Trouble::BrokenHeader);
     assert_eq!(look(&flip(at[1] + 20)), (at[1], broken, true));
-    // The length of the header is not in its own checksum.
+    // One that says that it is longer than any can be, or than the file.
     let long = |d: &Memory| d.corrupt(FILE, at[2] + 11, 0x40).unwrap();
     assert_eq!(look(&long), (at[2], broken, true));
     let longer_than_the_file = |d: &Memory| d.corrupt(FILE, at[2] + 10, 1).unwrap();
@@ -339,6 +328,22 @@ fn a_look_names_what_is_there_instead_of_a_header() {
     assert_eq!(look(&|d| cut(d, at[1] + 8192)), (at[1], short, true));
     assert_eq!(look(&|d| cut(d, at[2])), (at[2], short, false));
     assert_eq!(look(&|d| cut(d, 0)), (0, short, false));
+}
+
+// The numbers of the blocks in a file only rise. One that falls behind the
+// damage is something else, such as what somebody sent.
+#[test]
+fn behind_damage_only_a_later_block_is_taken() {
+    let image = Memory::default();
+    let cfg = blocks(&image);
+    let at = starts(&image);
+    for (seq, missing) in [(0, range(2, 3)), (2, range(2, 2))] {
+        let d = image.after_process_loss();
+        d.corrupt(FILE, at[1], 1).unwrap();
+        renumber(&d, at[2], seq);
+        let checked = foretells(&d, cfg.clone()).unwrap().checked.unwrap();
+        assert_eq!(checked.startup.epochs[0].unavailable, [missing]);
+    }
 }
 
 #[test]

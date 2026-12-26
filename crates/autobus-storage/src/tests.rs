@@ -1202,6 +1202,44 @@ mod ext4 {
         }
     }
 
+    #[test]
+    fn a_start_on_a_disk_leaves_what_another_version_wrote_as_it_is() {
+        let dir = Scratch::new();
+        let (data, meta) = (dir.0.join("data"), dir.0.join("metadata"));
+        let lock = StoreLock::create(&data, Some(&meta), NodeId(1), false).unwrap();
+        let start = || lock.start(NodeId(1), lock.store_id(), config(), waker());
+        let mut s = start().unwrap();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        for first in [1, 4, 7] {
+            wait(&mut s, append(first, first + 2));
+            wait(&mut s, StoreOp::Flush);
+        }
+        drop(s);
+        // The first file is as it should be, but for bytes that a start cuts
+        // off.
+        let first = data.join("log/p-00000001.data");
+        let mut bytes = fs::read(&first).unwrap();
+        bytes.resize(bytes.len() + 4096, 0);
+        fs::write(&first, bytes).unwrap();
+        let last = data.join("log/p-00000002.data");
+        let ours = fs::read(&last).unwrap();
+        let mut bytes = ours.clone();
+        format::reseal(&mut bytes, |head| head[..8].copy_from_slice(b"ABDATA03"));
+        fs::write(&last, bytes).unwrap();
+
+        let before = everything(&dir.0);
+        let said = start().map(drop).unwrap_err().to_string();
+        assert!(everything(&dir.0) == before);
+        assert!(said.contains("p-00000002.data") && said.contains("ABDATA03"));
+        for look in [Look::Headers, Look::Records] {
+            let error = lock.inspect(config(), look).unwrap_err();
+            assert_eq!(error.to_string(), said);
+        }
+        assert!(everything(&dir.0) == before);
+        fs::write(&last, ours).unwrap();
+        assert_eq!(start().unwrap().startup().epochs[0].durable, off(9));
+    }
+
     // Not even one that was never used, as this build cannot tell.
     #[test]
     fn an_unfinished_store_of_another_format_is_not_replaced() {
@@ -1213,7 +1251,7 @@ mod ext4 {
         fs::write(&journal, &bytes).unwrap();
         let error = ProvisionLock::acquire(&dir.0, None, false).map(drop);
         let said = error.unwrap_err().to_string();
-        for part in ["meta.journal", "ABMETA01", "ABMETA03"] {
+        for part in ["meta.journal", "ABMETA01", "ABMETA04"] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(fs::read(&journal).unwrap(), bytes);
@@ -2473,8 +2511,7 @@ fn crash_at_every_flush_seal_and_shutdown_boundary() {
             drop(s);
             d.crash();
             // Inspect the persistent prefix before startup can repair it.
-            let device = crate::io::Device(std::sync::Arc::new(d.clone()));
-            let j = journal::Journal::recover(&device, cfg.checkpoint_bytes).unwrap();
+            let j = journal::scan(&d).unwrap();
             let saved = &j.state.epochs[&member().key];
             if durable || done {
                 assert_eq!(saved.tail, off(2));
@@ -2865,9 +2902,12 @@ fn rescan_cannot_advertise_a_new_prefix_before_its_sync() {
     drop(s);
     d.crash();
     let device = crate::io::Device(std::sync::Arc::new(d.clone()));
-    let mut journal = journal::Journal::recover(&device, config().checkpoint_bytes).unwrap();
+    let found = journal::scan(&d).unwrap();
+    let heads = partition::heads(&d, &found.state).unwrap();
+    let limit = config().checkpoint_bytes;
+    let mut journal = journal::Journal::recover(&device, found, limit).unwrap();
     d.inject(Fault::MetaSync);
-    assert!(partition::recover(&device, config(), &mut journal).is_err());
+    assert!(partition::recover(&device, config(), &mut journal, heads).is_err());
     d.crash();
     let s = d.open(config()).unwrap();
     assert_eq!(s.startup().epochs[0].durable, off(2));
