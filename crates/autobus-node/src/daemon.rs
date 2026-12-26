@@ -1146,9 +1146,8 @@ pub async fn run(
     // The store also remembers the last boot it began. A registry that
     // does not know that boot, or shows an older one, has lost it, even
     // if no marker of the store names a later slot.
-    let registered = view.nodes.get(&node_id).and_then(|known| known.boot);
     if let Some(last) = store.startup().last_boot
-        && !holds_boot(&view.cluster.generations, view.applied, registered, last)
+        && !holds_boot(&view, last)
     {
         return Err(failed(
             "open the registry in",
@@ -1443,19 +1442,12 @@ fn teardown(status: Status) -> (Duration, Status) {
     }
 }
 
-// Whether a registry that has applied the slots through `applied`, and shows
-// `registered` as the boot of this node, can have the boot `last` in its
-// history. Slots go on from one generation to the next. Only the boot of the
-// newest generation is still shown.
-fn holds_boot(
-    generations: &[GenerationId],
-    applied: Slot,
-    registered: Option<Slot>,
-    last: Incarnation,
-) -> bool {
-    let is_shown = generations.last() != Some(&last.generation)
-        || registered.is_some_and(|slot| slot >= last.boot_slot);
-    generations.contains(&last.generation) && last.boot_slot <= applied && is_shown
+// Whether `last` is in the history of this registry. The node can have booted
+// again since: it shows the last boot of each node, whatever its generation.
+fn holds_boot(view: &RegistryView, last: Incarnation) -> bool {
+    let known = view.nodes.get(&last.node).and_then(|node| node.boot);
+    known >= Some(last.boot_slot)
+        && view.cluster.generation_at(last.boot_slot) == Some(last.generation)
 }
 
 // What an operator is told of a node that ended because a disk hangs.
@@ -1746,22 +1738,35 @@ mod tests {
             node: NodeId(1),
             boot_slot: Slot(slot),
         };
-        let holds = |registered: Option<u64>, last| {
-            holds_boot(&[old, new], Slot(40), registered.map(Slot), last)
+        // The new generation begins with slot 41.
+        let mut view = cluster(&[1], None);
+        view.cluster = Arc::new(ClusterView {
+            generations: vec![old, new],
+            begins: vec![Slot(1), Slot(41)],
+            ..(*view.cluster).clone()
+        });
+        let mut holds = |known: Option<u64>, last| {
+            let nodes = Arc::make_mut(&mut view.nodes);
+            let node = nodes.get_mut(&NodeId(1)).expect("the first node");
+            node.boot = known.map(Slot);
+            holds_boot(&view, last)
         };
-        // Of the newest generation the last boot of the node is shown. A
-        // later one can have been proposed by a start that did not get on.
-        assert!(holds(Some(30), boot(new, 30)));
-        assert!(holds(Some(35), boot(new, 30)));
-        assert!(!holds(Some(29), boot(new, 30)));
-        assert!(!holds(None, boot(new, 30)));
-        // Of the one before it nothing is shown any more, and the slot tells
-        // whether the registry can know of it.
-        assert!(holds(None, boot(old, 30)));
-        assert!(holds(Some(35), boot(old, 40)));
-        assert!(!holds(Some(35), boot(old, 41)));
+        // A later one can have been proposed by a start that did not get on.
+        assert!(holds(Some(50), boot(new, 50)));
+        assert!(holds(Some(55), boot(new, 50)));
+        assert!(!holds(Some(49), boot(new, 50)));
+        assert!(!holds(None, boot(new, 50)));
+        // The same goes for a node that has not run in the new generation,
+        // and for one that has.
+        assert!(holds(Some(30), boot(old, 30)));
+        assert!(holds(Some(50), boot(old, 30)));
+        assert!(!holds(Some(29), boot(old, 30)));
+        // The old generation had more slots, and this history does not know
+        // what was in them.
+        assert!(!holds(Some(50), boot(old, 41)));
+        assert!(!holds(Some(50), boot(new, 40)));
         // Nothing leads from a generation that the registry never had.
-        assert!(!holds(Some(35), boot(other, 30)));
+        assert!(!holds(Some(50), boot(other, 30)));
     }
 
     fn ready(gains: u64) -> Readiness {

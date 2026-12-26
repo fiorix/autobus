@@ -56,11 +56,10 @@ pub(crate) fn holders(
         if *id == me && !recovered {
             held = held.map(|last| saved.map_or(last, |cap| cap.min(last)));
         }
-        let boot = node.boot.map(|boot_slot| Incarnation {
-            generation,
-            node: *id,
-            boot_slot,
-        });
+        // One that has not run since the cluster was recovered cannot answer.
+        let boot = view
+            .incarnation(*id)
+            .filter(|boot| boot.generation == generation);
         let gone = matches!(node.state, NodeState::Blocked | NodeState::Removed);
         if let Some((boot, last)) = boot.zip(held)
             && last >= wanted.first()
@@ -204,6 +203,7 @@ mod tests {
                 cluster_id: ClusterId([1; 16]),
                 cluster_version: 1,
                 generations: vec![GENERATION],
+                begins: vec![Slot(0)],
                 shard_count: 1,
                 max_payload: 1 << 20,
                 max_dedup_window_ms: 120_000,

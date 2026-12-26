@@ -20,8 +20,8 @@ use autobus_core::ingress::{
 use autobus_core::peer::{Origin, PeerId};
 use autobus_core::range::OffsetRange;
 use autobus_core::registry::{
-    Applied, Bootstrap, Command, ExpectedState, Outcome, Phase, Proposal, ProposalId, RegistryView,
-    Settings,
+    Applied, Bootstrap, Command, CommitReport, ExpectedState, Outcome, Phase, Proposal, ProposalId,
+    RegistryView, Release, Settings,
 };
 use autobus_core::store::{LocalStore, Started, StoreError, StoreEvent, StoreOp, StoreReply};
 use autobus_core::time::MonoTime;
@@ -40,6 +40,7 @@ use crate::replica::{self, Replica};
 use crate::sequencer::{self, IdReadiness, Limits, Sequencer, Token};
 
 const GENERATION: GenerationId = GenerationId([0x47; 16]);
+const NEXT: GenerationId = GenerationId([0x48; 16]);
 const NODE: NodeId = NodeId(1);
 const WALL: u64 = 1_800_000_000_000;
 
@@ -257,11 +258,12 @@ impl Rig {
     fn boot(&mut self) {
         assert!(self.process.is_none(), "one process at a time");
         self.boots += 1;
-        let expected_prev = self.view().nodes[&NODE].boot;
+        let view = self.view();
+        let expected_prev = view.nodes[&NODE].boot;
         let outcomes = self.apply(
             None,
             vec![Command::Boot {
-                generation: GENERATION,
+                generation: view.active_generation().expect("a cluster"),
                 node: NODE,
                 expected_prev,
                 nonce: [self.boots; 16],
@@ -939,6 +941,68 @@ fn a_process_that_dies_after_reporting_down_is_recovered_as_dirty() {
         // else was accepted: the epoch stayed open, so its tail is uncertain
         // and reported as such.
         assert_eq!(rig.read("orders"), ["1:1", "gap>1:end"]);
+    }
+}
+
+// What a cluster had not ended when it was lost is ended by the boots of the
+// generation that goes on with it.
+#[test]
+fn an_epoch_of_the_generation_before_is_recovered_in_the_next_one() {
+    for disk in disks(2) {
+        let mut rig = Rig::init(2, disk);
+        rig.publish(1, "orders", None);
+        rig.publish(2, "orders", None);
+        rig.flush();
+        rig.publish(3, "orders", None);
+        let first = rig.process.as_ref().expect("running").boot;
+        rig.crash();
+        let before = rig.log.len();
+        rig.registry.begin_generation(NEXT);
+
+        rig.boot();
+        let second = rig.process.as_ref().expect("running").boot;
+        assert_eq!((first.generation, second.generation), (GENERATION, NEXT));
+        rig.assert_all_accepted();
+        let count = |name| {
+            proposed(&rig)[before..]
+                .iter()
+                .filter(|c| **c == name)
+                .count()
+        };
+        assert_eq!((count("SealClean"), count("Decided")), (1, 1));
+        assert_eq!((count("StopSequencer"), count("Recovered")), (1, 1));
+        // Each generation counts its epochs from the start.
+        assert_eq!(
+            rig.phases("orders"),
+            [(1, Phase::Recovered), (1, Phase::Open)]
+        );
+        let view = rig.view();
+        let shard = view.shard(shard_of(&queue("orders"), 2)).expect("a shard");
+        let ended = &shard.epochs[0];
+        assert_eq!(ended.key.generation, GENERATION);
+        let decision = ended.decision.as_ref().expect("an end");
+        assert_eq!(decision.end, Offset::new(2).expect("offset"));
+        let key = shard.current.expect("an open epoch");
+        assert_eq!(key.generation, NEXT);
+
+        // The clock is behind where it was, and nothing of the epoch before
+        // was marked.
+        let release = Release {
+            commit: CommitReport {
+                key,
+                sequencer: second,
+                committed: Offset::ZERO,
+            },
+            newest_ms: 1,
+        };
+        let commits = vec![release];
+        rig.apply(Some(second), vec![Command::Released { commits }]);
+        let view = rig.view();
+        let marks = &view.shard(key.shard).expect("a shard").marks;
+        assert_eq!(
+            marks.iter().map(|m| m.newest_ms).collect::<Vec<_>>(),
+            [WALL]
+        );
     }
 }
 

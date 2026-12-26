@@ -1405,21 +1405,20 @@ impl Coordinator {
             || recovery.stop_behind.is_some_and(|at| now >= at);
         let whole = retained(epoch.repair_from(), decision.end, &decision.losses);
         let mut stretches = pieces(&whole, &recovery.cuts);
-        // The boot that holds each member's store now, of the generation of
-        // today. A receipt counts only from that boot, so that is the one to
-        // ask. A node that has
-        // not booted, or is blocked or removed, or whose boot is banned,
-        // can give no word that counts and is not asked.
+        // The boot that holds each member's store now. A receipt counts only
+        // from that boot, so that is the one to ask. A node that has not
+        // booted, or not since the cluster was recovered, or is blocked or
+        // removed, or whose boot is banned, can give no word that counts and
+        // is not asked.
         let mut holders: Vec<Incarnation> = epoch
             .replicas
             .iter()
             .filter_map(|member| match self.view.nodes.get(&member.node) {
                 Some(node) if matches!(node.state, NodeState::Blocked | NodeState::Removed) => None,
-                Some(node) => node.boot.map(|boot_slot| Incarnation {
-                    generation: self.me.generation,
-                    node: member.node,
-                    boot_slot,
-                }),
+                Some(_) => {
+                    let boot = self.view.incarnation(member.node);
+                    boot.filter(|boot| boot.generation == self.me.generation)
+                }
                 // The registry never forgets a node. A view without it is
                 // a partial one, and the member is asked as assigned.
                 None => Some(*member),
@@ -2143,6 +2142,7 @@ mod tests {
                 unavailable: Vec::new(),
                 committed: offset(tail),
                 retained_bytes: 100 * tail,
+                newest_ms: 0,
             }),
         }
     }
@@ -7878,6 +7878,7 @@ mod tests {
         let mut view = (*with_others(24, false)).clone();
         let mut cluster = (*view.cluster).clone();
         cluster.generations = vec![before, me().generation];
+        cluster.begins = vec![Slot(0), Slot(1)];
         view.cluster = Arc::new(cluster);
         let mut shard = (*view.shards[0]).clone();
         let epoch = Arc::make_mut(&mut shard.epochs[0]);
@@ -7925,6 +7926,7 @@ mod tests {
         .clone();
         let mut cluster = (*view.cluster).clone();
         cluster.generations = vec![before, me().generation];
+        cluster.begins = vec![Slot(0), Slot(10)];
         view.cluster = Arc::new(cluster);
         let view = with_nodes(
             Arc::new(view),
@@ -7983,6 +7985,7 @@ mod tests {
         .clone();
         let mut cluster = (*view.cluster).clone();
         cluster.generations = vec![before, me().generation];
+        cluster.begins = vec![Slot(0), Slot(10)];
         view.cluster = Arc::new(cluster);
         let nodes = [
             (1, node_view(true, 20)),
