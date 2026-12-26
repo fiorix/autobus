@@ -41,14 +41,15 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::admin::{
-    AdminBuildError, ClusterCancelVotersRequest, ClusterCancelVotersResponse, ConfigSetRequest,
-    ConfigSetResponse, ForceEndPlanError, ForceEndReviewError, KeyAddRequest, KeyAddResponse,
-    KeyListRequest, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo, NodeBlockRequest,
-    NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse,
-    NodeListRequest, NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest,
-    NodeRemoveResponse, NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest,
-    NodeUnblockResponse, NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest,
-    NodeUpdateResponse, OffsetRangeInfo, ParsedKeyAdd, ParsedKeyRevoke, ParsedNodePromote,
+    AdminBuildError, ClusterAdmitClientsRequest, ClusterAdmitClientsResponse,
+    ClusterCancelVotersRequest, ClusterCancelVotersResponse, ConfigSetRequest, ConfigSetResponse,
+    ForceEndPlanError, ForceEndReviewError, KeyAddRequest, KeyAddResponse, KeyListRequest,
+    KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo, NodeBlockRequest, NodeBlockResponse,
+    NodeDemoteRequest, NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest,
+    NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse,
+    NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse,
+    NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse,
+    OffsetRangeInfo, ParsedClusterAdmitClients, ParsedKeyAdd, ParsedKeyRevoke, ParsedNodePromote,
     ParsedNodeRoles, ParsedShardConfirmStop, ParsedTokenCreate, ParsedTokenRevoke,
     QueueInfoRequest, QueueInfoResponse, QueueListRequest, ShardAbandonEpochRequest,
     ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
@@ -95,6 +96,7 @@ const API_NODE_REMOVE: &str = "$AB.API.NODE.REMOVE";
 const API_NODE_PROMOTE: &str = "$AB.API.NODE.PROMOTE";
 const API_NODE_DEMOTE: &str = "$AB.API.NODE.DEMOTE";
 const API_CLUSTER_CANCEL_VOTERS: &str = "$AB.API.CLUSTER.CANCEL_VOTERS";
+const API_CLUSTER_ADMIT_CLIENTS: &str = "$AB.API.CLUSTER.ADMIT_CLIENTS";
 const API_SHARD_LIST: &str = "$AB.API.SHARD.LIST";
 const API_SHARD_INFO: &str = "$AB.API.SHARD.INFO";
 const API_SHARD_INFO_PREFIX: &str = "$AB.API.SHARD.INFO.";
@@ -2074,6 +2076,18 @@ fn handle_publish_op<B: Backend>(
                 handle_api_cluster_cancel_voters,
             );
         }
+        API_CLUSTER_ADMIT_CLIENTS => {
+            return dispatch_api(
+                rt,
+                frame,
+                Permissions::ADMIN,
+                |p| {
+                    parse_optional_json_request::<ClusterAdmitClientsRequest>(p)?
+                        .parse_and_validate()
+                },
+                handle_api_cluster_admit_clients,
+            );
+        }
         API_TOKEN_CREATE => {
             return dispatch_api(
                 rt,
@@ -2920,6 +2934,9 @@ async fn fresh_authorized_view_or<B: Backend>(
 ) -> Result<Arc<autobus_core::registry::RegistryView>, Vec<u8>> {
     match backend.registry().await {
         Ok(view) => {
+            if view.cluster.admins_only && !view.permissions(&caller).contains(Permissions::ADMIN) {
+                return Err(on_not_ready().to_json_bytes());
+            }
             if view.permissions(&caller).contains(required_perm) {
                 Ok(view)
             } else {
@@ -3709,6 +3726,55 @@ async fn handle_api_cluster_cancel_voters<B: Backend>(
         .expect("ClusterCancelVotersResponse serialization cannot fail"),
         Ok(Ok(other)) => ErrorEnvelope::internal(format!(
             "unexpected registry outcome for CancelVoters: {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
+    }
+}
+
+async fn handle_api_cluster_admit_clients<B: Backend>(
+    caller: ClientKey,
+    backend: Arc<B>,
+    parsed: ParsedClusterAdmitClients,
+) -> Vec<u8> {
+    let generation = match parsed.generation {
+        Some(gen_id) => gen_id,
+        None => match fresh_authorized_view(
+            &*backend,
+            caller,
+            API_CLUSTER_ADMIT_CLIENTS,
+            Permissions::ADMIN,
+        )
+        .await
+        {
+            Ok(view) => match view.active_generation() {
+                Some(gen_id) => gen_id,
+                None => {
+                    return ErrorEnvelope::invalid_request("cluster has no active generation")
+                        .to_json_bytes();
+                }
+            },
+            Err(body) => return body,
+        },
+    };
+    let dry_run = parsed.dry_run;
+    let cmd = Command::AdmitClients {
+        by: caller,
+        generation,
+    };
+    match run_admin_command(&*backend, caller, cmd, dry_run).await {
+        Ok(Ok(Applied::AdmitClients)) => serde_json::to_vec(&ClusterAdmitClientsResponse {
+            dry_run,
+            generation: generation.to_string(),
+        })
+        .expect("ClusterAdmitClientsResponse serialization cannot fail"),
+        Ok(Ok(other)) => ErrorEnvelope::internal(format!(
+            "unexpected registry outcome for AdmitClients: {other:?}"
+        ))
+        .to_json_bytes(),
+        Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(format!(
+            "generation {generation} is not the active recovery generation (cluster may have recovered again)"
         ))
         .to_json_bytes(),
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),

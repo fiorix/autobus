@@ -25,20 +25,21 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::admin::{
-    ClusterCancelVotersRequest, ClusterCancelVotersResponse, ClusterInfoResponse, ConfigSetRequest,
-    ConfigSetResponse, KeyAddRequest, KeyAddResponse, KeyListRequest, KeyListResponse,
-    KeyRevokeRequest, KeyRevokeResponse, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
-    NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodeListResponse,
-    NodePromoteRequest, NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse,
-    NodeRolesRequest, NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse,
-    NodeUndrainRequest, NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse,
-    QueueInfoRequest, QueueInfoResponse, QueueListRequest, QueueListResponse,
-    ShardAbandonEpochRequest, ShardAbandonEpochResponse, ShardConfirmStopRequest,
-    ShardConfirmStopResponse, ShardForceEndPlanRequest, ShardForceEndPlanResponse,
-    ShardForceEndRequest, ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse,
-    ShardListRequest, ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse,
-    TokenCreateRequest, TokenCreateResponse, TokenListRequest, TokenListResponse,
-    TokenRevokeRequest, TokenRevokeResponse,
+    ClusterAdmitClientsRequest, ClusterAdmitClientsResponse, ClusterCancelVotersRequest,
+    ClusterCancelVotersResponse, ClusterInfoResponse, ConfigSetRequest, ConfigSetResponse,
+    KeyAddRequest, KeyAddResponse, KeyListRequest, KeyListResponse, KeyRevokeRequest,
+    KeyRevokeResponse, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest, NodeDemoteResponse,
+    NodeDrainRequest, NodeDrainResponse, NodeListRequest, NodeListResponse, NodePromoteRequest,
+    NodePromoteResponse, NodeRemoveRequest, NodeRemoveResponse, NodeRolesRequest,
+    NodeRolesResponse, NodeUnblockRequest, NodeUnblockResponse, NodeUndrainRequest,
+    NodeUndrainResponse, NodeUpdateRequest, NodeUpdateResponse, QueueInfoRequest,
+    QueueInfoResponse, QueueListRequest, QueueListResponse, ShardAbandonEpochRequest,
+    ShardAbandonEpochResponse, ShardConfirmStopRequest, ShardConfirmStopResponse,
+    ShardForceEndPlanRequest, ShardForceEndPlanResponse, ShardForceEndRequest,
+    ShardForceEndResponse, ShardInfoRequest, ShardInfoResponse, ShardListRequest,
+    ShardListResponse, ShardRebalanceRequest, ShardRebalanceResponse, TokenCreateRequest,
+    TokenCreateResponse, TokenListRequest, TokenListResponse, TokenRevokeRequest,
+    TokenRevokeResponse,
 };
 use crate::batch::{BatchVerifier, BatchVerifyError, VerifiedBatch};
 use crate::envelope::{ErrorEnvelope, PublishInfoResponse, PublishReply, ReadRequestPayload};
@@ -570,6 +571,24 @@ impl Client {
             )
             .await?;
         parse_json_or_error::<ClusterCancelVotersResponse>(&payload)
+    }
+
+    /// Lets non-admin clients back into the cluster after recovery via
+    /// `$AB.API.CLUSTER.ADMIT_CLIENTS` (admin permission).
+    pub async fn admit_clients(
+        &self,
+        req: &ClusterAdmitClientsRequest,
+    ) -> Result<ClusterAdmitClientsResponse, ClientError> {
+        let body = serde_json::to_vec(req).expect("ClusterAdmitClientsRequest serialization");
+        let payload = self
+            .request_single(
+                "$AB.API.CLUSTER.ADMIT_CLIENTS",
+                Bytes::new(),
+                Bytes::from(body),
+                self.config.request_timeout,
+            )
+            .await?;
+        parse_json_or_error::<ClusterAdmitClientsResponse>(&payload)
     }
 
     /// Begins draining a node so it gives up its seats via `$AB.API.NODE.DRAIN`
