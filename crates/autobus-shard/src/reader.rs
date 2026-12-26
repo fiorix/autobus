@@ -2407,18 +2407,18 @@ mod tests {
         }
     }
 
-    // The store has an error behind the gap while the time is searched. Who
-    // got the gap alone would go on without the time.
+    // The store has an error behind the gap while the time is searched, or
+    // less than the state says. Who got the gap alone would go on without the
+    // time.
     #[test]
     fn a_search_by_time_that_is_cut_short_has_nothing_to_tell() {
         let view = taken_over(vec![old_epoch(Phase::Recovered, Vec::new())], true);
         let shard = view.shard(autobus_core::id::ShardId(0)).expect("shard");
+        let too_large = StoreError::TooLarge { required: 9 };
         for (error, expected) in [
-            (StoreError::Io, ReadError::Unavailable),
-            (
-                StoreError::TooLarge { required: 9 },
-                ReadError::TooLarge { required: 9 },
-            ),
+            (Some(StoreError::Io), ReadError::Unavailable),
+            (Some(too_large), ReadError::TooLarge { required: 9 }),
+            (None, ReadError::Unavailable),
         ] {
             let mut store = filled_across();
             let request = request(ReadStart::Time(LATE + 7), 100);
@@ -2427,7 +2427,14 @@ mod tests {
                 match reader.step(shard, offset(4), MonoTime::ZERO) {
                     Step::Read(op) if op.key.generation == next_generation() => {
                         assert!(reader.has_items(), "the gap is met");
-                        reader.on_error(error);
+                        let nothing = ReadPage {
+                            items: ReadItems::Records(Vec::new()),
+                            scanned_through: op.after,
+                        };
+                        match error {
+                            Some(error) => reader.on_error(error),
+                            None => reader.on_page(shard, offset(4), &op, nothing),
+                        }
                     }
                     Step::Read(op) => {
                         let (op, page) = page_for(&mut store, Step::Read(op));
