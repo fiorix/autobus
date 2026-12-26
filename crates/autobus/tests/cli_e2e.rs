@@ -328,7 +328,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "orders",
             "x",
             "--retry-timeout",
-            "400ms",
+            "1s",
         ],
         None,
     )
@@ -355,7 +355,7 @@ async fn pub_streaming_concurrency_dedup_refresh_and_exit_codes() {
             "--id",
             "ambig-42",
             "--retry-timeout",
-            "400ms",
+            "1s",
         ],
         None,
     )
@@ -2216,7 +2216,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "bootq",
             "stuck",
             "--retry-timeout",
-            "500ms",
+            "1s",
         ],
         None,
     )
@@ -2235,7 +2235,7 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
             "--key",
             key,
             "--timeout",
-            "500ms",
+            "1s",
             "read",
             "bootq",
         ],
@@ -2962,7 +2962,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     .await;
     assert_eq!(retried_ok.status.code(), Some(0));
 
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReady));
     }
     let retry_exhausted = run_cli(
@@ -2972,7 +2972,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
             "--key",
             admin_key,
             "--timeout",
-            "150ms",
+            "1s",
             "shard",
             "confirm-stop",
             "0",
@@ -2990,6 +2990,11 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     )
     .await;
     assert_eq!(retry_exhausted.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&retry_exhausted.stderr).contains("not ready"),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_exhausted.stderr)
+    );
 
     handle.shutdown();
     task.await.expect("stopped");
@@ -8964,7 +8969,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     assert!(ch_err.contains("inspect"), "stderr={ch_err}");
 
     // 8. Exit 3 (retryable cluster error) when NotReady persists past --timeout.
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReady));
     }
     let retry_out = run_cli(
@@ -8974,7 +8979,7 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
             "--key",
             admin,
             "--timeout",
-            "150ms",
+            "1s",
             "node",
             "drain",
             "3",
@@ -8983,6 +8988,11 @@ async fn ops_cli_commands_text_json_dry_run_concerns_force_listings_and_exit_cod
     )
     .await;
     assert_eq!(retry_out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&retry_out.stderr).contains("not ready"),
+        "stderr={}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
     backend.clear_scripts();
 
     // Exit 1 on UnknownNode (404).
@@ -9731,7 +9741,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     assert!(backend.recorded_admin_commands().is_empty());
 
     // Persistent `NotReached { node: 3 }` exits 3 and names node 3.
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReached { node: NodeId(3) }));
     }
     let nr_fail = run_cli(
@@ -9741,7 +9751,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             "--key",
             admin,
             "--timeout",
-            "150ms",
+            "1s",
             "node",
             "remove",
             "4",
@@ -9757,7 +9767,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.clear_scripts();
 
     // Persistent `NotReady` on `node remove` exits 3 and explains voters holding prior slots.
-    for _ in 0..8 {
+    for _ in 0..16 {
         backend.script_admin(Err(AdminError::NotReady));
     }
     let nready_fail = run_cli(
@@ -9767,7 +9777,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             "--key",
             admin,
             "--timeout",
-            "150ms",
+            "1s",
             "node",
             "remove",
             "4",
@@ -10106,7 +10116,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
             "--key",
             admin,
             "--timeout",
-            "350ms",
+            "1s",
             "node",
             "update",
             "1",

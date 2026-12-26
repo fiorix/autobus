@@ -681,6 +681,7 @@ async fn fetch_pub_info_with_retry(
     let deadline = TokioInstant::now() + retry_timeout;
     let mut attempt: u32 = 0;
     let mut consecutive_503: u32 = 0;
+    let mut last_server_desc: Option<String> = None;
 
     loop {
         let client = shared_client.get();
@@ -726,6 +727,7 @@ async fn fetch_pub_info_with_retry(
                         need_reconnect = true;
                     }
                 }
+                last_server_desc = Some(env.error.description.clone());
                 if start.elapsed() >= retry_timeout {
                     eprintln!(
                         "autobus pub: timed out fetching pub info: {}",
@@ -737,14 +739,26 @@ async fn fetch_pub_info_with_retry(
             Err(ClientError::Disconnected(msg)) => {
                 need_reconnect = true;
                 if start.elapsed() >= retry_timeout {
-                    eprintln!("autobus pub: disconnected fetching pub info: {msg}");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!(
+                            "autobus pub: disconnected fetching pub info ({msg}); last response: {last}"
+                        );
+                    } else {
+                        eprintln!("autobus pub: disconnected fetching pub info: {msg}");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }
             Err(ClientError::Timeout) => {
                 need_reconnect = true;
                 if start.elapsed() >= retry_timeout {
-                    eprintln!("autobus pub: timed out fetching pub info");
+                    if let Some(ref last) = last_server_desc {
+                        eprintln!(
+                            "autobus pub: timed out fetching pub info; last response: {last}"
+                        );
+                    } else {
+                        eprintln!("autobus pub: timed out fetching pub info");
+                    }
                     return Err(EXIT_RETRYABLE);
                 }
             }

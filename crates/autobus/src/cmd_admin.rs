@@ -14,7 +14,7 @@ use autobus_core::registry::{ReviewedEnd, SettingsChange};
 use autobus_nats::{
     Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
     ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
-    ForceEndPlanEntry, ForceEndPlanExcluded, KeyAddRequest, KeyAddResponse, KeyInfo,
+    ErrorEnvelope, ForceEndPlanEntry, ForceEndPlanExcluded, KeyAddRequest, KeyAddResponse, KeyInfo,
     KeyListRequest, KeyListResponse, KeyRevokeRequest, KeyRevokeResponse, LossRangeInfo,
     MAX_OPERATOR_REASON_BYTES, NKeySeed, NodeBlockRequest, NodeBlockResponse, NodeDemoteRequest,
     NodeDemoteResponse, NodeDrainRequest, NodeDrainResponse, NodeInfo, NodeListRequest,
@@ -4320,6 +4320,11 @@ where
         .map_err(|err| report_client_error(cmd, err))
 }
 
+fn with_timeout_last_error(mut env: ErrorEnvelope) -> ClientError {
+    env.error.description = format!("timed out; last response: {}", env.error.description);
+    ClientError::Server(env)
+}
+
 async fn retry_admin_raw<T, F>(
     client: &mut Client,
     global: &GlobalOpts,
@@ -4331,19 +4336,51 @@ async fn retry_admin_raw<T, F>(
 where
     F: AsyncFnMut(&Client) -> Result<T, ClientError>,
 {
+    retry_with_policy(
+        op_timeout,
+        policy,
+        global.verbose,
+        cmd,
+        async |needs_reconnect| {
+            if needs_reconnect && let Err(err @ ClientError::Auth(_)) = client.reconnect().await {
+                return Err(err);
+            }
+            call(client).await
+        },
+    )
+    .await
+}
+
+async fn retry_with_policy<T, F>(
+    op_timeout: Duration,
+    policy: RetryPolicy,
+    verbose: bool,
+    cmd: &str,
+    mut attempt_call: F,
+) -> Result<T, ClientError>
+where
+    F: AsyncFnMut(bool) -> Result<T, ClientError>,
+{
     let start = Instant::now();
     let mut attempt: u32 = 0;
+    let mut needs_reconnect = false;
+    let mut last_server_err: Option<ErrorEnvelope> = None;
     loop {
-        match call(client).await {
+        let res = attempt_call(needs_reconnect).await;
+        needs_reconnect = false;
+        match res {
             Ok(resp) => return Ok(resp),
-            Err(err) if start.elapsed() >= op_timeout => return Err(err),
             Err(ClientError::Server(env))
                 if env.error.retryable
                     || (policy == RetryPolicy::PinnedSlot
                         && env.error.reason == "unknown_outcome") =>
             {
+                if start.elapsed() >= op_timeout {
+                    return Err(ClientError::Server(env));
+                }
+                last_server_err = Some(env.clone());
                 attempt = attempt.saturating_add(1);
-                if global.verbose {
+                if verbose {
                     if policy == RetryPolicy::PinnedSlot && env.error.reason == "unknown_outcome" {
                         eprintln!(
                             "autobus {cmd}: retrying with same slot after {} ({})",
@@ -4356,21 +4393,47 @@ where
                         );
                     }
                 }
-                if attempt >= 2
-                    && let Err(err @ ClientError::Auth(_)) = client.reconnect().await
-                {
-                    return Err(err);
+                if attempt >= 2 {
+                    needs_reconnect = true;
                 }
-                tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
-                    .await;
+                let rem = op_timeout.saturating_sub(start.elapsed());
+                if rem.is_zero() {
+                    return Err(with_timeout_last_error(
+                        last_server_err.expect("last_server_err stored"),
+                    ));
+                }
+                let delay = Duration::from_millis((50u64 << attempt.min(5)).min(1_000));
+                tokio::time::sleep(delay.min(rem)).await;
+                if start.elapsed() >= op_timeout {
+                    return Err(with_timeout_last_error(
+                        last_server_err.expect("last_server_err stored"),
+                    ));
+                }
             }
-            Err(ClientError::Disconnected(_) | ClientError::Timeout) => {
-                attempt = attempt.saturating_add(1);
-                if let Err(err @ ClientError::Auth(_)) = client.reconnect().await {
-                    return Err(err);
+            Err(err @ (ClientError::Disconnected(_) | ClientError::Timeout)) => {
+                if start.elapsed() >= op_timeout {
+                    return Err(match last_server_err {
+                        Some(env) => with_timeout_last_error(env),
+                        None => err,
+                    });
                 }
-                tokio::time::sleep(Duration::from_millis((50u64 << attempt.min(5)).min(1_000)))
-                    .await;
+                attempt = attempt.saturating_add(1);
+                needs_reconnect = true;
+                let rem = op_timeout.saturating_sub(start.elapsed());
+                if rem.is_zero() {
+                    return Err(match last_server_err {
+                        Some(env) => with_timeout_last_error(env),
+                        None => err,
+                    });
+                }
+                let delay = Duration::from_millis((50u64 << attempt.min(5)).min(1_000));
+                tokio::time::sleep(delay.min(rem)).await;
+                if start.elapsed() >= op_timeout {
+                    return Err(match last_server_err {
+                        Some(env) => with_timeout_last_error(env),
+                        None => err,
+                    });
+                }
             }
             Err(err) => return Err(err),
         }
@@ -7190,5 +7253,101 @@ mod tests {
             "text={fz_text}"
         );
         assert!(fz_text.contains("re-run with --force"), "text={fz_text}");
+    }
+
+    #[tokio::test]
+    async fn retry_admin_reports_last_server_refusal_when_later_try_times_out() {
+        use autobus_core::ingress::AdminError;
+        use std::collections::VecDeque;
+
+        // 1. First try returns NotReady (voters explanation), second try times
+        //    out after the deadline: must report the last server refusal rather
+        //    than bare "request timed out".
+        let mut outcomes: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::NotReady,
+            ))),
+            Err(ClientError::Timeout),
+        ]);
+        let err = retry_with_policy(
+            Duration::from_millis(120),
+            RetryPolicy::Standard,
+            false,
+            "node remove",
+            async |_| {
+                let next = outcomes.pop_front().unwrap_or(Err(ClientError::Timeout));
+                if matches!(next, Err(ClientError::Timeout)) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                next
+            },
+        )
+        .await
+        .expect_err("should fail with last server refusal");
+        match err {
+            ClientError::Server(env) => {
+                assert!(env.error.retryable);
+                assert_eq!(env.error.reason, "not_ready");
+                assert!(
+                    env.error.description.contains("timed out"),
+                    "desc={}",
+                    env.error.description
+                );
+                assert!(
+                    env.error.description.contains("node is not ready"),
+                    "desc={}",
+                    env.error.description
+                );
+            }
+            other => panic!("expected Server(NotReady), got {other:?}"),
+        }
+
+        // 2. First try returns NotReached, second disconnects past deadline:
+        //    preserves node ID and explanation.
+        let mut outcomes2: VecDeque<Result<(), ClientError>> = VecDeque::from([
+            Err(ClientError::Server(ErrorEnvelope::from_admin_error(
+                AdminError::NotReached { node: NodeId(3) },
+            ))),
+            Err(ClientError::Disconnected("eof".into())),
+        ]);
+        let err2 = retry_with_policy(
+            Duration::from_millis(120),
+            RetryPolicy::Standard,
+            false,
+            "node remove",
+            async |_| {
+                let next = outcomes2
+                    .pop_front()
+                    .unwrap_or(Err(ClientError::Disconnected("eof".into())));
+                if matches!(next, Err(ClientError::Disconnected(_))) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                next
+            },
+        )
+        .await
+        .expect_err("should preserve NotReached");
+        match err2 {
+            ClientError::Server(env) => {
+                assert!(env.error.description.contains("node 3"));
+                assert!(env.error.description.contains("nothing was proposed"));
+            }
+            other => panic!("expected Server(NotReached), got {other:?}"),
+        }
+
+        // 3. No server refusal ever arrived: returns Timeout directly.
+        let err3: ClientError = retry_with_policy(
+            Duration::from_millis(40),
+            RetryPolicy::Standard,
+            false,
+            "node remove",
+            async |_| -> Result<(), ClientError> {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(ClientError::Timeout)
+            },
+        )
+        .await
+        .expect_err("should time out");
+        assert!(matches!(err3, ClientError::Timeout));
     }
 }
