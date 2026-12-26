@@ -285,9 +285,9 @@ impl Token {
     }
 
     /// Whether the registry can hold it at `now_ms`, if none that is made now
-    /// can last beyond `last_ms`.
+    /// can last beyond `last_ms`. When the clock ends, those are the same.
     pub(crate) fn is_possible(&self, now_ms: u64, last_ms: u64) -> bool {
-        now_ms < self.expires_ms
+        (now_ms < self.expires_ms || now_ms == last_ms)
             && self.expires_ms <= last_ms
             && self.uses_left <= self.uses
             && (self.uses == 0 || self.roles != Roles::NONE)
