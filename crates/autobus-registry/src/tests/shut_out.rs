@@ -77,9 +77,10 @@ impl Rig {
     }
 }
 
-/// A cluster of which only the first node votes.
+/// A cluster of which only the first node votes. All nodes have compared.
 fn one_votes(replication: u8, shards: u32, nodes: u64) -> Rig {
     let mut rig = Rig::new(replication, shards, nodes);
+    rig.compare_all();
     rig.hand_votes(&[1]);
     rig
 }
@@ -311,6 +312,7 @@ fn a_block_weighs_all_that_the_next_epochs_need() {
         for node in 1..=(stores + sequencers) as u64 {
             rig.boot(node);
         }
+        rig.compare_all();
         rig.hand_votes(&[1]);
         rig
     };
@@ -334,6 +336,7 @@ fn a_block_weighs_all_that_the_next_epochs_need() {
 #[test]
 fn a_block_is_weighed_without_what_the_node_said_of_others() {
     let mut rig = Rig::new(3, 4, 4);
+    rig.compare_all();
     rig.hand_votes(&[1, 2, 3]);
     rig.suspect(1, 4, 1).expect("reported");
     rig.suspect(2, 4, 1).expect("reported");
@@ -608,6 +611,7 @@ fn recovered() -> (Rig, EpochKey, Vec<u64>) {
     for node in &nodes {
         assert_eq!(rig.held_by(*node), []);
     }
+    rig.compare_all();
     (rig, key, nodes)
 }
 
@@ -701,6 +705,7 @@ fn the_last_copy_is_never_removed() {
 #[test]
 fn a_member_that_never_told_is_taken_to_have_everything() {
     let mut rig = short_lived(3, 1, 7);
+    rig.compare_all();
     let key = rig.current();
     let nodes = members(&rig, key);
     let others: Vec<_> = (1..=7).filter(|node| !nodes.contains(node)).collect();
@@ -865,7 +870,8 @@ fn an_epoch_is_unfinished_until_it_is_recovered() {
 
 #[test]
 fn the_shard_with_the_fewest_copies_counts() {
-    let rig = Rig::new(3, 8, 5);
+    let mut rig = Rig::new(3, 8, 5);
+    rig.compare_all();
     let node = 1;
     let mut is_last = BTreeSet::new();
     for down in 2..=5 {
@@ -930,6 +936,7 @@ fn the_offset_with_the_fewest_copies_counts() {
 fn copies_are_gone_once_the_last_shard_has_trimmed_its_own() {
     for marked in [0, 1] {
         let mut rig = short_lived(3, 2, 3);
+        rig.compare_all();
         let key = rig.view().shards[marked].current.expect("open");
         assert_eq!(release(&mut rig, key, 5), Ok(Applied::Released));
         rig.tick(1).expect("ticks");

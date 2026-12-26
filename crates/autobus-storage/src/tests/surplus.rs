@@ -33,6 +33,7 @@ fn known(member: Member, committed: u64) -> EpochView {
         recovered: None,
         locations: Vec::new(),
         evidence: Arc::default(),
+        lacking: Vec::new(),
     }
 }
 

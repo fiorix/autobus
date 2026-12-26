@@ -398,6 +398,7 @@ fn the_records_that_are_kept_are_shown_with_their_limit() {
     let d = Memory::default();
     let cfg = Config {
         tail_bytes: 1 << 20,
+        check_pct: 0,
         ..config()
     };
     let mut s = d.open(cfg).unwrap();
@@ -415,6 +416,14 @@ fn the_records_that_are_kept_are_shown_with_their_limit() {
     ];
     let limits = limits.map(|(pool, limit)| (pool.to_owned(), limit));
     assert_eq!(labelled(&s, "memory_limit_bytes"), limits);
+    // Whoever looks for damage has a piece of its own.
+    let cfg = Config {
+        check_pct: 1,
+        ..config()
+    };
+    let s = Memory::default().open(cfg).unwrap();
+    let limit = shown(&s, "memory_limit_bytes{pool=\"read\"}");
+    assert_eq!(limit, 2.0 * slot + f64::from(4_096 + 4_095));
 }
 
 // A reader takes a whole block, however large the blocks were when it was

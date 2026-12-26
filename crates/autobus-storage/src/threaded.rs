@@ -3,12 +3,14 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use autobus_core::store::{StoreError, Ticket};
 
+use crate::check::{Check, Checked, pause};
 use crate::io::{ReadSlot, Role, finish};
 use crate::partition;
 use crate::worker::{Driver, Job, Look, Output, Worker, Writer};
@@ -19,22 +21,29 @@ struct Slot {
     bytes: usize,
 }
 
+// The one that reads all files through comes behind the read slots.
+const CHECKER: usize = usize::MAX;
+
 pub(crate) struct Threaded {
     writer: Option<Sender<Job>>,
     readers: Vec<Sender<(Ticket, Look)>>,
     available: Vec<usize>,
     remover: Option<Sender<u64>>,
+    checker: Option<Sender<Box<Check>>>,
     results: Receiver<(Option<Slot>, Output)>,
     // What each read slot kept when it was last done.
     memory: Vec<usize>,
+    piece: usize,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Threaded {
     pub fn new(mut writer: Writer, waker: Waker) -> io::Result<Self> {
         let slots = writer.files.config.cold_slots;
+        let check_pct = writer.files.config.check_pct;
         let device = writer.device.only(Role::Read);
         let files = writer.device.only(Role::Remove);
+        let checked = writer.device.only(Role::Check);
         let (tx, rx) = mpsc::channel();
         let (done, results) = mpsc::channel();
         let wake = waker.clone();
@@ -73,14 +82,50 @@ impl Threaded {
                     wake.wake_by_ref();
                 }
             })?;
+        let (checker, checks) = mpsc::channel::<Box<Check>>();
+        let send = done.clone();
+        let wake = waker.clone();
+        let checking = thread::Builder::new()
+            .name("autobus-check".into())
+            .spawn(move || {
+                let mut buf = ReadSlot::default();
+                for check in &checks {
+                    let since = Instant::now();
+                    let run = || finish(check.run_on(&checked, &mut buf));
+                    let (result, bytes) =
+                        catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+                            buf = ReadSlot::default();
+                            (Checked::Failed(io::Error::other("checker panicked")), 0)
+                        });
+                    // Nothing comes while one is on its way, so this ends
+                    // early only if the store is closed.
+                    let rest = checks.recv_timeout(pause(since.elapsed(), check_pct));
+                    if matches!(rest, Err(RecvTimeoutError::Disconnected)) {
+                        break;
+                    }
+                    let free = Slot {
+                        number: CHECKER,
+                        bytes: buf.bytes(),
+                    };
+                    if send
+                        .send((Some(free), Output::Checked(result, bytes)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake.wake_by_ref();
+                }
+            })?;
         let mut driver = Self {
             writer: Some(tx),
             remover: Some(remover),
+            checker: Some(checker),
             readers: vec![],
             available: (0..slots).rev().collect(),
             results,
             memory: vec![0; slots],
-            threads: vec![flusher, removing],
+            piece: 0,
+            threads: vec![flusher, removing, checking],
         };
         for slot in 0..slots {
             let (tx, rx) = mpsc::channel::<(Ticket, Look)>();
@@ -139,16 +184,26 @@ impl Driver for Threaded {
         let remover = self.remover.as_ref().expect("owned until drop");
         remover.send(part).expect("it runs until the sender closes");
     }
+    fn check(&mut self, check: Box<Check>) {
+        let checker = self.checker.as_ref().expect("owned until drop");
+        checker
+            .send(check)
+            .expect("it runs until the sender closes");
+    }
     fn next(&mut self) -> Option<Output> {
         let (slot, out) = self.results.try_recv().ok()?;
-        if let Some(Slot { number, bytes }) = slot {
-            self.available.push(number);
-            self.memory[number] = bytes;
+        match slot {
+            Some(Slot { number, bytes }) if number == CHECKER => self.piece = bytes,
+            Some(Slot { number, bytes }) => {
+                self.available.push(number);
+                self.memory[number] = bytes;
+            }
+            None => {}
         }
         Some(out)
     }
     fn read_memory(&self) -> usize {
-        self.memory.iter().sum()
+        self.memory.iter().sum::<usize>() + self.piece
     }
     fn step(&mut self, _: Worker) -> bool {
         false
@@ -159,6 +214,7 @@ impl Drop for Threaded {
     fn drop(&mut self) {
         self.writer.take();
         self.remover.take();
+        self.checker.take();
         self.readers.clear();
         for handle in self.threads.drain(..) {
             if handle.join().is_err() {

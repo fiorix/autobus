@@ -336,6 +336,10 @@ impl LocalStore for Recorder {
     fn poll(&mut self) -> Option<StoreEvent> {
         None
     }
+    // It only writes down what it is asked to do, and has nothing.
+    fn lacks(&self, _: EpochKey, ranges: &[OffsetRange]) -> Vec<OffsetRange> {
+        ranges.to_vec()
+    }
     fn advance(&mut self, _: MonoTime, _: u64) {}
 }
 fn recorder() -> (Replica, Recorder) {
@@ -1038,6 +1042,7 @@ fn page_source(max_payload: u32, records: Vec<Record>) -> Host {
             .unwrap(),
         out: Vec::new(),
         now: NOW,
+        damage: 0,
     };
     host.store.submit(StoreOp::BeginBoot(boot), NOW).unwrap();
     host.drive();

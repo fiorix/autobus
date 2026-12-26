@@ -2311,8 +2311,9 @@ pub struct NodeView {
     pub stopped: bool,
     /// Whether its current boot has held everything that is on record for it
     /// against its store, and said what it lacks. A boot clears this. So does
-    /// a word on what an older boot had synced, if it adds to the record: that
-    /// is something the node has not looked at yet.
+    /// a block, because nobody hears then what the store finds, and a word on
+    /// what an older boot had synced, if it adds to the record: that is
+    /// something the node has not looked at yet.
     pub compared: bool,
     /// The standing reports about its current boot, by reporting node.
     pub suspected_by: BTreeMap<NodeId, Suspicion>,

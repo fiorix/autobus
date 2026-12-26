@@ -407,10 +407,11 @@ fn shards_come_back_by_themselves_and_no_publish_waits_for_it() {
     assert!(longest <= 500, "{longest} ms");
 }
 
-/// All nodes were stopped in order, and the last one comes back long after the
-/// others.
+/// All nodes were stopped in order, and one comes back long after the others.
+/// These had every shard in the end, so they have them again as soon as they
+/// run. Nobody waits for the late one.
 #[test]
-fn after_a_cold_start_shards_wait_for_all_nodes_and_go_to_a_late_one_unnoticed() {
+fn after_a_stop_of_all_nodes_shards_are_back_at_once_and_go_to_a_late_one_unnoticed() {
     let mut cluster = Cluster::with(4, Settings::default());
     cluster.strict = true;
     let names = one_queue_per_shard();
@@ -431,7 +432,6 @@ fn after_a_cold_start_shards_wait_for_all_nodes_and_go_to_a_late_one_unnoticed()
     };
     assert_eq!(publish(&mut cluster, 1).0, []);
     let before = seats(&cluster);
-    let holddown_ms = cluster.view().cluster.settings.placement_holddown_ms;
     for node in (1..=4).rev() {
         cluster.core(node).stop();
         // The last voters have no majority to tell of it. They end when their
@@ -445,19 +445,9 @@ fn after_a_cold_start_shards_wait_for_all_nodes_and_go_to_a_late_one_unnoticed()
     for node in 1..=3 {
         cluster.start(node);
     }
-    // Enough for every shard, and none of them is placed. A publisher is told
-    // to try again.
-    let mut waited = 0;
-    while waited < holddown_ms {
-        assert_eq!(seats(&cluster), [0; 4], "after {waited} ms");
-        let (errors, _) = publish(&mut cluster, 1 + waited / 1_000 % 3);
-        assert_eq!(errors.len(), names.len(), "after {waited} ms");
-        assert!(errors.iter().all(PublishError::is_retryable), "{errors:?}");
-        cluster.pass(1_000);
-        waited += 1_000;
-    }
     let all = SHARDS as usize;
     assert_eq!(seats(&cluster), [all, all, all, 0]);
+    cluster.pass(1_000);
 
     // From here on nobody is turned away, whatever moves.
     for _ in 0..60 {

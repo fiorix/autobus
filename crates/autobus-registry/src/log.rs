@@ -57,7 +57,7 @@ const BOUNDARY_TMP: &str = "boundary.tmp";
 /// Once there is another layout, a node must not write it before the cluster is
 /// in a version that comes with it. Until then the binary from before may have
 /// to go on with the files.
-pub const FORMAT: u32 = 36;
+pub const FORMAT: u32 = 37;
 /// Every layout that can be read.
 const READABLE: RangeInclusive<u32> = FORMAT..=FORMAT;
 const FRAME_HEADER: usize = 12;

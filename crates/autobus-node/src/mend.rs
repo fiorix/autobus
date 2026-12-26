@@ -30,7 +30,8 @@ const GRACE: Duration = Duration::from_secs(5);
 /// When to ask again after a piece was not copied.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 
-/// How long an epoch is left alone once no other node could help with it.
+/// How long those that could not help with an epoch are left alone, once
+/// there is nobody else to ask.
 const REST: Duration = Duration::from_secs(60);
 
 /// The copies this node has yet to make good.
@@ -40,9 +41,9 @@ pub(crate) struct Mend {
     seen: Vec<Arc<ShardView>>,
     // Recovered epochs of which the store lacks something.
     todo: BTreeSet<EpochKey>,
-    // The nodes that were asked for one of them in vain, and when it is their
-    // turn again.
-    failed: BTreeMap<EpochKey, BTreeSet<NodeId>>,
+    // The processes that were asked for one of them in vain, and when it is
+    // their turn again. Whoever comes up in the meantime is asked at once.
+    failed: BTreeMap<EpochKey, BTreeSet<Incarnation>>,
     rests: BTreeMap<EpochKey, MonoTime>,
     // The piece that is being copied, from whom, and since when.
     asked: Option<(Repair, MonoTime)>,
@@ -149,6 +150,7 @@ impl Mend {
                 self.copied += range.len();
                 self.piece.took(range, took);
                 self.failed.remove(&key);
+                self.rests.remove(&key);
             }
             // Nobody is to blame: the state of the registry went on, or there
             // is too much to do.
@@ -191,7 +193,7 @@ impl Mend {
     fn in_vain(&mut self, now: MonoTime, repair: &Repair) {
         self.ask_at = Some(now + ASK_AGAIN);
         let failed = self.failed.entry(repair.call.key).or_default();
-        failed.insert(repair.source.node);
+        failed.insert(repair.source);
     }
 
     // Sees whether there is something to copy for `epoch`.
@@ -215,7 +217,14 @@ impl Mend {
         store: StoreLacks<'_>,
     ) -> Option<Repair> {
         self.ask_at = self.ask_at.filter(|at| now < *at);
-        self.rests.retain(|_, until| now < *until);
+        let failed = &mut self.failed;
+        self.rests.retain(|key, until| {
+            let rests = now < *until;
+            if !rests {
+                failed.remove(key);
+            }
+            rests
+        });
         let is_heard = view.active_generation() == Some(self.boot.generation)
             && !view.is_shut_out(self.boot)
             && view.incarnation(self.boot.node) == Some(self.boot);
@@ -224,9 +233,6 @@ impl Mend {
         }
         let me = self.boot.node;
         for key in &self.todo {
-            if self.rests.contains_key(key) {
-                continue;
-            }
             let Some(epoch) = view.epoch(*key) else {
                 continue;
             };
@@ -237,8 +243,8 @@ impl Mend {
             let mut is_open = false;
             let holes = lacking(epoch, me, store);
             let next = holes.iter().find_map(|hole| {
-                source(view, epoch, me, *hole, &mut |node| {
-                    let failed = failed.is_some_and(|failed| failed.contains(&node));
+                source(view, epoch, me, *hole, &mut |boot| {
+                    let failed = failed.is_some_and(|failed| failed.contains(&boot));
                     is_open |= failed;
                     !failed
                 })
@@ -247,8 +253,7 @@ impl Mend {
                 // Those that failed may do better later. If nobody has the
                 // records at all, there is nothing to wait for.
                 if is_open {
-                    self.failed.remove(key);
-                    self.rests.insert(*key, now + REST);
+                    self.rests.entry(*key).or_insert(now + REST);
                 }
                 continue;
             };
@@ -298,7 +303,7 @@ fn source(
     epoch: &EpochView,
     me: NodeId,
     hole: OffsetRange,
-    may: &mut dyn FnMut(NodeId) -> bool,
+    may: &mut dyn FnMut(Incarnation) -> bool,
 ) -> Option<(Incarnation, OffsetRange)> {
     let zone = view.nodes.get(&me).and_then(|node| node.zone.as_ref());
     let mut best = None;
@@ -318,7 +323,7 @@ fn source(
         let Some(range) = has.find(|has| has.first() == hole.first()) else {
             continue;
         };
-        if !may(*id) {
+        if !may(boot) {
             continue;
         }
         let rank = (zone.is_none() || node.zone.as_ref() != zone, *id);
@@ -559,6 +564,35 @@ mod tests {
         assert!(rig.mend.asked.is_none());
         rig.answer(Err(RangeError::Full));
         assert!(rig.mend.ask_at.is_none_or(|at_| at_ <= at(rig.now + 5_000)));
+    }
+
+    /// Those that failed are left alone for a while, and nobody else is.
+    #[test]
+    fn whoever_comes_up_is_asked_at_once() {
+        let mut rig = Rig::new(vec![recovered(1)], &[]);
+        rig.node(2, |node| node.up = false);
+        rig.lacks.borrow_mut().insert(key(1), vec![range(3, 4)]);
+        rig.call(|rig, store| rig.mend.on_store(at(0), &rig.view, key(1), store));
+        assert_eq!(rig.copies(), Some((1, 1, range(3, 4))));
+        rig.answer(Err(RangeError::Corrupt(range(3, 3))));
+        rig.wait(5_000);
+        assert_eq!(rig.copies(), None, "there is nobody else");
+        rig.now += 10_000;
+        rig.node(2, |node| node.up = true);
+        assert_eq!(rig.copies(), Some((2, 1, range(3, 4))));
+        rig.answer(Err(RangeError::Io));
+        rig.wait(5_000);
+        assert_eq!(rig.copies(), None);
+        // One that has started again may have more.
+        rig.now += 10_000;
+        rig.node(1, |node| node.boot = Some(Slot(15)));
+        assert_eq!(rig.copy.expect("a copy").source, boot(1, 15));
+        rig.answer(Err(RangeError::Io));
+        // The pause is over a minute after there was nobody left at first.
+        rig.wait(34_999);
+        assert_eq!(rig.copies(), None);
+        rig.wait(1);
+        assert!(rig.copy.is_some());
     }
 
     #[test]

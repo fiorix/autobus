@@ -13,6 +13,7 @@ use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{Install, StoreError, Ticket};
 
 use crate::blocks::{Part, Placed};
+use crate::check::{Check, Checked};
 use crate::count::{self, Count};
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
@@ -30,6 +31,8 @@ pub enum Worker {
     Cold(usize),
     /// Removes files whose records are all trimmed.
     Remover,
+    /// Reads all files through for damage.
+    Checker,
 }
 
 pub(crate) enum Job {
@@ -81,6 +84,8 @@ pub(crate) enum Output {
     Counted(Ticket, count::Outcome),
     Capacity(io::Result<bool>, Update),
     Removed(u64, io::Result<()>),
+    /// With the number of bytes that were read.
+    Checked(Checked, u64),
 }
 
 pub(crate) struct Installation {
@@ -100,11 +105,11 @@ impl Installation {
         let page = self.request;
         let mut held = vec![false; page.records.len()];
         let mut slot = ReadSlot::default();
-        for (entry, part) in self.existing {
+        for (entry, part) in &self.existing {
             // What is damaged is a hole, and so is what the disk does not give
             // back. Only verified records can contradict the source or
             // satisfy part of the install.
-            let read = read::load(d, &mut slot, &entry, broken).await;
+            let read = read::load(d, &mut slot, entry, broken).await;
             let Some(decoded) = read.map_err(|_| StoreError::Io)? else {
                 continue;
             };
@@ -119,6 +124,16 @@ impl Installation {
                     }
                     held[index] = true;
                 }
+            }
+        }
+        // A block that counts for several parts is read for each of them. One
+        // that was broken once is withdrawn, so nothing of it may be relied on
+        // because it read well another time.
+        for (entry, part) in &self.existing {
+            let same = broken.iter().filter(|of| Arc::ptr_eq(&of.block, entry));
+            for lost in same.flat_map(|of| of.lost(page.key, &[*part])) {
+                let at = |offset: Offset| (offset.get() - page.range.first().get()) as usize;
+                held[at(lost.first())..=at(lost.last())].fill(false);
             }
         }
         let records = page
@@ -216,6 +231,8 @@ pub(crate) trait Driver: Send {
     fn read(&mut self, ticket: Ticket, look: Look) -> Result<(), StoreError>;
     /// Removes a file, once the last removal has come back.
     fn remove(&mut self, part: u64);
+    /// Reads the next piece of a block, once the last one has come back.
+    fn check(&mut self, check: Box<Check>);
     fn next(&mut self) -> Option<Output>;
     /// The memory that the read slots keep.
     fn read_memory(&self) -> usize;
@@ -232,6 +249,8 @@ pub(crate) struct Manual {
     reading: Vec<Option<Task<(Output, ReadSlot)>>>,
     slots: Vec<ReadSlot>,
     removing: Option<Task<Output>>,
+    checking: Option<Task<(Output, ReadSlot)>>,
+    piece: ReadSlot,
     results: VecDeque<Output>,
 }
 
@@ -246,6 +265,8 @@ impl Manual {
             reading: (0..slots).map(|_| None).collect(),
             slots: (0..slots).map(|_| ReadSlot::default()).collect(),
             removing: None,
+            checking: None,
+            piece: ReadSlot::default(),
             results: VecDeque::new(),
         }
     }
@@ -280,11 +301,21 @@ impl Driver for Manual {
             Output::Removed(part, partition::remove(&d, part).await)
         }));
     }
+    fn check(&mut self, check: Box<Check>) {
+        assert!(self.checking.is_none(), "one piece at a time");
+        let d = self.device.clone();
+        let mut buf = std::mem::take(&mut self.piece);
+        self.checking = Some(Box::pin(async move {
+            let (checked, bytes) = check.run_on(&d, &mut buf).await;
+            (Output::Checked(checked, bytes), buf)
+        }));
+    }
     fn next(&mut self) -> Option<Output> {
         self.results.pop_front()
     }
     fn read_memory(&self) -> usize {
-        self.slots.iter().map(ReadSlot::bytes).sum()
+        let slots = self.slots.iter().chain([&self.piece]);
+        slots.map(ReadSlot::bytes).sum()
     }
     fn step(&mut self, worker: Worker) -> bool {
         match worker {
@@ -314,6 +345,16 @@ impl Driver for Manual {
                 };
                 if let Poll::Ready(output) = poll(task.as_mut()) {
                     self.removing = None;
+                    self.results.push_back(output);
+                }
+            }
+            Worker::Checker => {
+                let Some(task) = &mut self.checking else {
+                    return false;
+                };
+                if let Poll::Ready((output, buf)) = poll(task.as_mut()) {
+                    self.checking = None;
+                    self.piece = buf;
                     self.results.push_back(output);
                 }
             }

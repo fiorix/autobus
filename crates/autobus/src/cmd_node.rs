@@ -164,6 +164,12 @@ pub struct RunArgs {
     /// Without it, an hour.
     #[arg(long, value_name = "DUR", value_parser = partition_span)]
     partition_span: Option<Duration>,
+    /// How much of its time the disk may spend on reading all records
+    /// through, in percent. Damage is found that way while other nodes still
+    /// have the record. A file is read a day after something was written to
+    /// it and then once a week. `0` turns it off. Without it, 10.
+    #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(..=100))]
+    disk_check_percent: Option<u8>,
     /// Accept a filesystem the store would otherwise refuse. For
     /// development and tests.
     #[arg(long)]
@@ -244,6 +250,7 @@ pub async fn init(global: &GlobalOpts, args: InitArgs) -> u8 {
                 max_pinned_partition_bytes: None,
                 partition_size: None,
                 partition_span: None,
+                disk_check_percent: None,
                 data: args.data,
                 meta_dir: args.meta_dir,
                 listen: Some(args.listen),
@@ -321,6 +328,7 @@ pub async fn join(global: &GlobalOpts, args: JoinArgs) -> u8 {
                 max_pinned_partition_bytes: None,
                 partition_size: None,
                 partition_span: None,
+                disk_check_percent: None,
                 data: args.data,
                 meta_dir: options.meta,
                 listen: Some(options.listen),
@@ -502,6 +510,7 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
         max_pinned_partition_bytes: args.max_pinned_partition_bytes,
         partition_bytes: args.partition_size,
         partition_span: args.partition_span,
+        disk_check_percent: args.disk_check_percent,
         ca: global.ca.clone(),
         verbose: global.verbose,
     };
@@ -690,6 +699,26 @@ mod tests {
         assert_eq!(partition_size("64MiB"), Ok(MIN_PARTITION_SIZE));
         assert!(partition_span("0s").is_err());
         assert_eq!(partition_span("5s"), Ok(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_disk_is_looked_through_for_all_of_its_time_or_none_of_it() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+        let percent = |given: &[&str]| {
+            let line = ["run", "--data", "d"].iter().chain(given);
+            let line = <Line as clap::Parser>::try_parse_from(line).ok()?;
+            Some(line.args.disk_check_percent)
+        };
+        assert_eq!(percent(&[]), Some(None));
+        assert_eq!(percent(&["--disk-check-percent", "0"]), Some(Some(0)));
+        assert_eq!(percent(&["--disk-check-percent", "100"]), Some(Some(100)));
+        for given in ["101", "-1", "ten"] {
+            assert_eq!(percent(&["--disk-check-percent", given]), None, "{given}");
+        }
     }
 
     #[test]

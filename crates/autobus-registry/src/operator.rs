@@ -125,6 +125,10 @@ impl State {
         order.weigh(concerns)?;
 
         let changed = self.set_state(slot, id, NodeState::Blocked, changes)?;
+        // Nobody hears it until it is let in again, whatever its store finds.
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.to_compare = node.boot.as_ref().map(|_| slot);
+        }
         self.drop_reports_of_others(changes);
         // Without its reports another node can be up again.
         let all: Vec<_> = self.nodes.keys().copied().collect();
@@ -244,6 +248,7 @@ impl State {
             }
         }
         self.count_reports(slot, &[id], changes);
+        self.forget_lacks(id, changes);
         Ok(Applied::Remove { changed })
     }
 

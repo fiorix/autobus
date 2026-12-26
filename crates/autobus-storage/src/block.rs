@@ -20,7 +20,7 @@ use crate::partition::data_path;
 // does not know the new one.
 pub(crate) const MAGIC: [u8; 8] = *b"ABDATA02";
 pub(crate) const COPY_MAGIC: [u8; 8] = *b"ABCOPY03";
-const END: [u8; 8] = *b"ABEND001";
+pub(crate) const END: [u8; 8] = *b"ABEND001";
 
 // Every version begins a block with the same four things: its format, the
 // length of the head, a CRC of all of the head but itself, and the address.
@@ -234,7 +234,7 @@ pub(crate) fn header(data: &[u8]) -> Option<Header> {
     parse_header(data).map(|(header, _)| header)
 }
 
-fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
+pub(crate) fn parse_header(data: &[u8]) -> Option<(Header, Option<Stamp>)> {
     let mut reader = Reader::new(body(data)?);
     let is_copy = data[..8] == COPY_MAGIC;
     if !is_copy && data[..8] != MAGIC {

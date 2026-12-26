@@ -479,7 +479,8 @@ impl LocalStore for Stepped {
             let stepped = self.store.step(Worker::Flusher)
                 || self.store.step(Worker::Cold(0))
                 || self.store.step(Worker::Cold(1))
-                || self.store.step(Worker::Remover);
+                || self.store.step(Worker::Remover)
+                || self.store.step(Worker::Checker);
             if !stepped {
                 return None;
             }
@@ -800,6 +801,7 @@ impl Machine {
                 match command {
                     Command::Tick { .. } => "Tick",
                     Command::Boot { .. } => "Boot",
+                    Command::Compared { .. } => "Compared",
                     Command::Down { .. } => "Down",
                     Command::Reseat { .. } => "Reseat",
                     Command::SealClean { .. } => "SealClean",
@@ -1041,7 +1043,7 @@ fn registry_time_follows_the_local_clock_one_tick_per_base() {
     machine.poll();
     machine.pass(2_500);
     assert_eq!(machine.core().view().time_ms, 3_500);
-    assert_eq!(machine.commands(), ["Boot", "Tick", "Tick"]);
+    assert_eq!(machine.commands(), ["Boot", "Compared", "Tick", "Tick"]);
     assert_eq!(
         machine.core().next_deadline(),
         Some(MonoTime::from_millis(4_500))

@@ -36,8 +36,8 @@ impl State {
     /// go waits, and its epoch goes on. What has to move comes first, then a
     /// rebalance, and only a cluster that is at rest moves shards by itself.
     ///
-    /// While a cold start waits for nodes no shard has an epoch to move. A
-    /// rebalance waits as well, or it would be over before they are placed.
+    /// While a cold start waits for nodes nothing moves, or a rebalance would be
+    /// over before all shards are placed.
     pub(crate) fn start_moves(&mut self, slot: Slot, changes: &mut Changes) {
         if self.placement_is_held() {
             return;

@@ -249,6 +249,7 @@ impl Rig {
         let there = (found.durable, found.beyond, found.unavailable);
         assert_eq!(there, self.there(floor, &self.holes));
         self.raise(self.floor);
+        self.lacks();
         self
     }
 
@@ -271,6 +272,25 @@ impl Rig {
         self.floor = through;
         let less = self.dice.roll(through + 1);
         self.raise(less);
+    }
+
+    // What the store lacks, without looking. It can be less than what is gone
+    // by now, and never less than what it has come across.
+    fn lacks(&mut self) -> BTreeSet<u64> {
+        let all = range(1, self.end);
+        let lacks = self.s.lacks(member().key, &[all]);
+        let lacks = lacks
+            .iter()
+            .flat_map(|of| of.first().get()..=of.last().get());
+        let lacks: BTreeSet<u64> = lacks.collect();
+        let above = |n: &&u64| **n > self.floor;
+        assert!(lacks.iter().all(|n| *n > self.floor));
+        let can_be = |n: &u64| self.gone.contains(n) || self.suspect.contains(n);
+        assert!(lacks.iter().all(can_be), "{lacks:?} of {:?}", self.gone);
+        let mut known = self.gone.iter().filter(above);
+        let missed = known.find(|n| !self.live.contains(n) && !lacks.contains(n));
+        assert_eq!(missed, None, "{lacks:?} of {:?}", self.gone);
+        lacks
     }
 
     fn trimmed(&self) -> StoreError {
@@ -413,6 +433,7 @@ impl Rig {
         let page = self.install(first, last);
         call(&mut self.s, page).unwrap();
         self.take_over();
+        assert_eq!(self.lacks().range(first..=last).next(), None);
         self.hands_out(first, last);
     }
 
@@ -580,6 +601,7 @@ impl Rig {
                 panic!("{result:?} for {first} to {last}")
             };
             assert_eq!(receipt.ranges, [range(first, last)]);
+            assert_eq!(self.lacks().range(first..=last).next(), None);
             self.hands_out(first, last);
             return self.note("verified");
         };
@@ -605,6 +627,9 @@ impl Rig {
             assert!(above.is_none_or(|n| all.last().get() >= n), "{all:?}");
         }
         assert_eq!(Some(named.min(last)), through, "{lacks} to {last}");
+        let missing = self.lacks();
+        let mut named_here = lacks..=named.min(self.end);
+        assert!(named_here.all(|n| missing.contains(&n)), "{missing:?}");
         self.note(match named {
             _ if named > last => "reaches out",
             _ if self.owner.get(&lacks) != self.owner.get(&named) => "over blocks",
@@ -1062,7 +1087,7 @@ fn damage_that_is_found_takes_back_a_check_that_still_reads() {
 }
 
 // A record of the epoch after the first one.
-fn later(n: u64) -> Record {
+pub(super) fn later(n: u64) -> Record {
     let first = record(n);
     Record::new(RecordFields {
         position: Position::new(member().key.generation, second().key.epoch, off(n)).unwrap(),
@@ -1074,7 +1099,7 @@ fn later(n: u64) -> Record {
     })
 }
 
-fn second() -> Member {
+pub(super) fn second() -> Member {
     Member {
         key: EpochKey {
             epoch: Epoch::new(2).unwrap(),

@@ -58,7 +58,8 @@ pub(crate) struct State {
     /// so that creating it again changes nothing.
     pub tokens: BTreeMap<TokenId, Token>,
     /// Registry time of the first boot applied while no shard had an
-    /// assignment. Set until a shard is placed.
+    /// assignment. Set until every shard has one, or the wait that begins
+    /// there is over and any shard has one.
     pub cold_since_ms: Option<u64>,
     /// Registry time of the last move that brought a shard closer to an even
     /// spread without anybody asking.
@@ -306,6 +307,11 @@ pub(crate) struct Node {
     /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
+    /// The last slot that put something on record for it of which its current
+    /// boot has not said whether it is there. That begins with the boot itself,
+    /// and with a block: nobody hears then what the store finds. `None` once
+    /// the process has compared.
+    pub to_compare: Option<Slot>,
     /// Whether the current boot has reported its own end, or was in an
     /// earlier generation: all of those were stopped before the cluster was
     /// recovered.
@@ -340,6 +346,7 @@ codec_struct!(Node {
     given_up,
     up,
     boot,
+    to_compare,
     stopped,
     reports,
     used_nonces,
@@ -373,6 +380,7 @@ impl Node {
             given_up: None,
             up: false,
             boot: None,
+            to_compare: None,
             stopped: false,
             reports: BTreeMap::new(),
             used_nonces: BTreeSet::new(),
@@ -603,6 +611,8 @@ pub(crate) struct EpochState {
     /// Ascending by node, then range. Before the epoch is recovered they
     /// are only the copies that were made since the end was fixed.
     pub locations: Vec<Copies>,
+    /// What nodes said last that they lack, ascending by node.
+    pub lacking: Vec<Lacked>,
     /// What an operator declared lost, in the order it applied.
     pub forced: Vec<Forced>,
     /// Set if an operator gave the whole epoch up.
@@ -627,6 +637,7 @@ codec_struct!(EpochState {
     recovered,
     receipts,
     locations,
+    lacking,
     forced,
     abandoned
 });
@@ -640,6 +651,19 @@ pub(crate) struct Receipt {
 }
 
 codec_struct!(Receipt { holder, ranges });
+
+/// What a node lacks by its own word.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Lacked {
+    pub node: NodeId,
+    /// Ascending, not touching each other, above the floor. None where the
+    /// node lacks nothing any more.
+    pub ranges: Vec<OffsetRange>,
+    /// The slot of the word, by which a later one shows that it is not late.
+    pub at: Slot,
+}
+
+codec_struct!(Lacked { node, ranges, at });
 
 /// The record of one explicit loss declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -748,6 +772,7 @@ impl EpochState {
             )
             .chain(members)
             .chain(self.receipts.iter().map(|r| r.holder.boot_slot))
+            .chain(self.lacking.iter().map(|said| said.at))
             .chain(self.forced.iter().map(|f| f.slot))
             .chain(self.abandoned.iter().map(|a| a.slot))
     }
@@ -1086,6 +1111,17 @@ impl State {
             self.nodes.values().all(|node| node.up == self.is_up(node)),
             "a node is up or down for no reason",
         )?;
+        ensure(
+            self.cold_since_ms.is_none() || self.shards.iter().any(|shard| shard.open().is_none()),
+            "a wait that no shard waits for",
+        )?;
+        ensure(
+            self.nodes.values().all(|node| match node.to_compare {
+                Some(slot) => node.boot_slot().is_some_and(|boot| boot <= slot) && slot <= applied,
+                None => node.boot.is_none() || !is_over(node),
+            }),
+            "a comparison that nobody can have made, or that nobody waits for",
+        )?;
         let mut removed = self
             .nodes
             .values()
@@ -1252,6 +1288,15 @@ impl State {
                 ensure(epoch.has_sound_receipts(), "receipts out of order")?;
                 // Nothing is retained of an epoch without an end.
                 ensure(epoch.has_sound_locations(), "locations out of order")?;
+                ensure(epoch.has_sound_lacks(), "lacking stretches out of order")?;
+                let mut lacking = epoch.lacking.iter();
+                ensure(
+                    lacking.all(|said| {
+                        let node = self.nodes.get(&said.node);
+                        node.is_some_and(|node| node.state != NodeState::Removed)
+                    }),
+                    "a word of a node that is gone for good",
+                )?;
                 if let Some(decision) = &epoch.decision {
                     ensure(
                         epoch.committed <= decision.end

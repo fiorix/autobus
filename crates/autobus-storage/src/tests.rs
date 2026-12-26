@@ -815,6 +815,85 @@ mod ext4 {
     }
 
     #[test]
+    fn a_panic_while_it_looks_for_damage_holds_that_up_for_an_hour() {
+        let d = Memory::default();
+        drop(d.open(config()).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = Waker::from(Arc::new(CountWakes(tx)));
+        let device = crate::io::Device(Arc::new(d.clone()));
+        let mut s = Store::open(device, config(), None, |writer| {
+            Ok(Box::new(crate::threaded::Threaded::new(writer, wake)?))
+        })
+        .unwrap();
+        let settle = |s: &mut Store, now| {
+            s.advance(now, 0);
+            while rx.recv_timeout(Duration::from_millis(300)).is_ok() {
+                while s.poll().is_some() {}
+            }
+        };
+        for op in [StoreOp::BeginBoot(boot(1)), append(1, 1), StoreOp::Flush] {
+            assert!(matches!(s.submit(op, NOW), Ok(Started::Pending(_))));
+            settle(&mut s, NOW);
+        }
+        let checked = |s: &Store| super::numbers::shown(s, "checked_bytes_total");
+        let hours = |n: u64| NOW + Duration::from_secs(n * 3600);
+        d.inject(Fault::ReadPanic);
+        settle(&mut s, hours(24));
+        assert!(!d.is_armed() && checked(&s) == 0.0);
+        settle(&mut s, hours(25));
+        assert!(checked(&s) == 4096.0 && !s.is_halted());
+    }
+
+    // With the threads that a node has, on a disk.
+    #[test]
+    fn ext4_is_read_through_for_damage_by_a_thread_of_its_own() {
+        use super::numbers::shown;
+        use std::os::unix::fs::FileExt;
+        let dir = Scratch::new();
+        let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
+        let start = || {
+            lock.start(NodeId(1), lock.store_id(), config(), waker())
+                .unwrap()
+        };
+        let mut s = start();
+        wait(&mut s, StoreOp::BeginBoot(boot(1)));
+        s.advance(NOW, 0);
+        for first in [1, 4, 7] {
+            wait(&mut s, append(first, first + 2));
+            wait(&mut s, StoreOp::Flush);
+        }
+        let file = fs::OpenOptions::new().write(true).open(dir.0.join(FILE));
+        file.unwrap().write_all_at(&[0x55], 4096).unwrap();
+        let mut now = NOW + Duration::from_secs(24 * 3600);
+        s.advance(now, 0);
+        let until = Instant::now() + Duration::from_secs(10);
+        // Three blocks, and one of them twice.
+        let mut told = Vec::new();
+        while shown(&s, "checked_bytes_total") < 4.0 * 4096.0 {
+            assert!(Instant::now() < until, "nobody was woken");
+            thread::park_timeout(until.saturating_duration_since(Instant::now()));
+            told.extend(std::iter::from_fn(|| s.poll()));
+            now = now + Duration::from_secs(1);
+            s.advance(now, 0);
+        }
+        let key = member().key;
+        assert_eq!(told, [StoreEvent::Damage { key }]);
+        assert_eq!(s.lacks(key, &[]), [range(4, 6)]);
+        assert_eq!(shown(&s, "check_damaged_blocks_total"), 1.0);
+        let missing = StoreOp::Read(ReadOp {
+            select: Select::Copy,
+            deadline: now + Duration::from_secs(60),
+            ..read(9)
+        });
+        let Started::Pending(_) = s.submit(missing, now).unwrap() else {
+            panic!()
+        };
+        // Nobody waits for the one that is reading then.
+        s.advance(now + Duration::from_secs(8 * 24 * 3600), 0);
+        drop(s);
+    }
+
+    #[test]
     fn ext4_gets_the_space_of_what_is_trimmed_back() {
         let dir = Scratch::new();
         let lock = StoreLock::create(&dir.0, None, NodeId(1), false).unwrap();
@@ -2971,6 +3050,7 @@ fn halt_follows_all_faults_and_tickets_even_with_a_read_in_flight() {
 }
 
 mod blocks;
+mod checks;
 mod counts;
 mod crashes;
 mod damage;
@@ -2979,6 +3059,7 @@ mod format;
 mod generations;
 mod inspect;
 mod install;
+mod kept;
 mod numbers;
 mod pages;
 mod pins;

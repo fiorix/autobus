@@ -115,6 +115,7 @@ pub(crate) trait Backend: Reads {
 pub(crate) enum Role {
     Read,
     Remove,
+    Check,
 }
 
 #[derive(Clone)]

@@ -27,6 +27,7 @@ mod files;
 mod holders;
 mod inspect;
 mod keys;
+mod lacks;
 mod liveness;
 mod log;
 mod machine;

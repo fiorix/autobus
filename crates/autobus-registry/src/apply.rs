@@ -192,19 +192,24 @@ pub(crate) fn apply(
             key,
             commits,
             durable,
-        } => state.advance_proven(*key, commits, durable, changes),
+        } => state.advance_proven(slot, *key, commits, durable, changes),
         Command::StopSequencer {
             key,
             sequencer,
             evidence,
-        } => state.stop_sequencer(*key, *sequencer, evidence, changes),
+        } => state.stop_sequencer(slot, *key, *sequencer, evidence, changes),
         Command::Recovered {
             key,
             decided_at,
             version,
             receipts,
         } => state.recovered(slot, *key, *decided_at, *version, receipts, changes),
-        Command::Repaired { key, receipts } => state.repaired(*key, receipts, changes),
+        Command::Repaired { key, receipts } => state.repaired(slot, *key, receipts, changes),
+        Command::Compared {
+            holder,
+            epochs,
+            whole,
+        } => state.compared(slot, from, *holder, epochs, *whole, changes),
         Command::Released { commits } => state.released(from, commits, changes),
         Command::ForceEnd { .. } => state.force_end(slot, command, changes),
         Command::AbandonEpoch { .. } => state.abandon_epoch(slot, command, changes),
@@ -609,6 +614,7 @@ impl State {
 
         let replaced = node.boot.replace(boot);
         node.used_nonces.extend(replaced.map(|boot| boot.nonce));
+        node.to_compare = Some(slot);
         node.record = Record::default();
         node.stopped = false;
         node.full = false;
@@ -768,6 +774,9 @@ impl State {
     /// Creates the next epoch of a shard that has no open one, if placement
     /// and the epoch space allow.
     fn assign(&mut self, slot: Slot, id: ShardId, leave: Option<NodeId>) -> Option<EpochKey> {
+        if self.placement_is_held() && !self.has_its_seats_back(id) {
+            return None;
+        }
         let seats = self.seats(id, Cause::Handoff, leave)?;
         let epoch = self.successor(slot, id, &seats)?;
         let key = epoch.key;
@@ -781,7 +790,6 @@ impl State {
         shard.high_water = Some(epoch.key.epoch);
         self.in_place = self.in_place.min(epoch.key.shard.0);
         shard.epochs.push(Arc::new(epoch));
-        self.cold_since_ms = None;
     }
 
     pub(crate) fn last_epoch(&self, id: ShardId) -> Option<&EpochState> {
@@ -843,26 +851,58 @@ impl State {
             recovered: None,
             receipts: Vec::new(),
             locations: Vec::new(),
+            lacking: Vec::new(),
             forced: Vec::new(),
             abandoned: None,
         })
     }
 
-    /// Places every shard without an assignment, unless a cold start still
-    /// waits for more nodes.
+    /// Places every shard without an assignment. While a cold start waits for
+    /// more nodes, that goes only for those that have their seats back.
     pub(crate) fn fill_unassigned(&mut self, slot: Slot, changes: &mut Changes) {
         // Eligibility does not depend on the shard, so one check spares a
         // cluster that is short of nodes from scoring every shard per tick.
-        if self.placement_is_held() || !can_place(&self.nodes, self.cluster.settings.replication) {
-            return;
-        }
-        for shard in (0..self.cluster.shard_count).map(ShardId) {
-            if self.shards[shard.0 as usize].open().is_none()
-                && self.assign(slot, shard, None).is_some()
-            {
-                changes.shards.insert(shard);
+        if can_place(&self.nodes, self.cluster.settings.replication) {
+            for shard in (0..self.cluster.shard_count).map(ShardId) {
+                if self.shards[shard.0 as usize].open().is_none()
+                    && self.assign(slot, shard, None).is_some()
+                {
+                    changes.shards.insert(shard);
+                }
             }
         }
+        if self.cold_since_ms.is_some() {
+            let is_held = self.placement_is_held();
+            let mut are_open = self.shards.iter().map(|shard| shard.open().is_some());
+            // The next cold start has a wait of its own.
+            let is_over = if is_held {
+                are_open.all(|is_open| is_open)
+            } else {
+                are_open.any(|is_open| is_open)
+            };
+            if is_over {
+                self.cold_since_ms = None;
+            }
+        }
+    }
+
+    /// Whether every node that had a seat in the last epoch of a shard can
+    /// have it again. It would get it after a wait as well, whoever else is
+    /// back by then, so there is nothing to wait for. A node that timed out on
+    /// the shard lately would not: it gets a seat only if nobody else is there.
+    fn has_its_seats_back(&self, id: ShardId) -> bool {
+        let exclusions = &self.shards[id.0 as usize].exclusions;
+        let is_back = |node: NodeId, role: Roles| {
+            let known = self.nodes.get(&node);
+            known.is_some_and(|known| known.is_eligible(role)) && !exclusions.contains_key(&node)
+        };
+        self.last_epoch(id).is_some_and(|last| {
+            let mut members = last.members.iter().map(|member| member.replica.node);
+            last.key.generation == self.generation()
+                && last.members.len() == usize::from(self.cluster.settings.replication)
+                && is_back(last.sequencer.node, Roles::SEQUENCER)
+                && members.all(|node| is_back(node, Roles::STORAGE))
+        })
     }
 
     /// Has placement wait if there is no assignment left. The first nodes

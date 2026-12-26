@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use autobus_core::id::{EpochKey, Incarnation, Paths, Slot};
 use autobus_core::position::LogPoint;
-use autobus_core::range::{LossRange, retained};
+use autobus_core::range::{LossRange, joined, retained, without};
 use autobus_core::registry::{
-    Command, Concern, ExpectedState, Phase, Rejected, StopEvidence, TailReport, Trimmed,
+    Command, Concern, ExpectedState, MAX_LACKS, Phase, Rejected, StopEvidence, TailReport, Trimmed,
 };
 
 use super::canonical::Random;
@@ -105,7 +105,7 @@ struct Truth {
     clean: [bool; MOST],
     /// Every answer to a seal that a member ever gave.
     answers: Vec<SealAnswer>,
-    /// The one report that each member gives in the boot it runs as.
+    /// The last report that each member gave in the boot it runs as.
     said: [Option<(Slot, TailReport)>; MOST],
     /// The report of the latest boot of each member that got through.
     heard: [Option<(Slot, TailReport)>; MOST],
@@ -372,7 +372,16 @@ impl World {
                 Some(_) => "a later boot",
                 None => "a first report",
             };
-            if heard.as_ref().is_none_or(|(latest, _)| boot > *latest) {
+            // Whoever found damage finds no less of it later in the same boot.
+            let has_less = |known: &TailReport| {
+                let (known, said) = (known.held(), report.held());
+                known != said && without(&said, &known).is_empty()
+            };
+            let is_latest = heard.as_ref().is_none_or(|(latest, known)| match latest {
+                latest if boot != *latest => boot > *latest,
+                _ => !report.clean && (known.clean || has_less(known)),
+            });
+            if is_latest {
                 *heard = Some((boot, report.clone()));
             }
             *self.applied.entry(name).or_default() += 1;
@@ -380,8 +389,7 @@ impl World {
     }
 
     /// The report a member gives after closing the epoch and flushing, the
-    /// same one until it boots again. If it finds damage after that, it
-    /// gives none until then.
+    /// same one until it boots again or finds more damage.
     fn report(&mut self, e: usize, n: usize) -> Option<TailReport> {
         let boot = self.incarnation(n).boot_slot;
         let mut report = self.look(e, n);
@@ -393,7 +401,12 @@ impl World {
             let still = runs(epoch.damaged[n] & !epoch.durable[n]);
             let same = said.clean == report.clean
                 && (said.unavailable == still || !said.clean && said.unavailable.is_empty());
-            return same.then(|| said.clone());
+            if same {
+                return Some(said.clone());
+            }
+            epoch.said[n] = Some((boot, report.clone()));
+            *self.applied.entry("more damage in one boot").or_default() += 1;
+            return Some(report);
         }
         // A read that fails without a trace: the store tells of what comes
         // before it, and does not know that there is more.
@@ -439,6 +452,7 @@ impl World {
         let mut answers = Vec::new();
         for n in 0..self.nodes {
             if self.epochs[e].members[n].is_some() && self.alive[n] && self.chance(percent) {
+                self.lose_more(e, n);
                 let report = self.report(e, n);
                 let with_tail = self.chance(90);
                 let Some(report) = report else {
@@ -448,6 +462,24 @@ impl World {
             }
         }
         answers
+    }
+
+    /// A process that has said what it has finds now and then that one of
+    /// these records is gone.
+    fn lose_more(&mut self, e: usize, n: usize) {
+        let boot = self.incarnation(n).boot_slot;
+        let epoch = &mut self.epochs[e];
+        let has_said = epoch.said[n].as_ref().is_some_and(|(by, _)| *by == boot);
+        if !has_said || epoch.durable[n] == 0 || self.aside.below(6) > 0 {
+            return;
+        }
+        let good: Vec<u64> = (0..MAX_OFFSET)
+            .filter(|at| epoch.durable[n] & 1 << at != 0)
+            .collect();
+        let bit = 1 << good[self.aside.below(good.len() as u64) as usize];
+        epoch.durable[n] &= !bit;
+        epoch.damaged[n] |= bit;
+        epoch.clean[n] = false;
     }
 
     /// Puts in what members said before, as somebody has it who collected
@@ -624,12 +656,39 @@ impl World {
         self.submit(name, command);
     }
 
+    /// Node `n` holds what is on record for it against its disk, in `rig`,
+    /// and says what it lacks of that and what else it found damaged.
+    fn compare_disk(&self, rig: &mut Rig, n: usize) {
+        let node = NodeId(n as u64 + 1);
+        let mut words = Vec::new();
+        for epoch in &self.epochs[self.gone..] {
+            let on_record = rig.epoch(epoch.key).on_record(node);
+            let mut lacks = without(&on_record, &runs(epoch.held(n)));
+            lacks.extend(runs(epoch.damaged[n] & !epoch.held(n)));
+            let lacks = rig.epoch(epoch.key).kept(lacks);
+            if !lacks.is_empty() {
+                words.push((epoch.key, joined(lacks, MAX_LACKS)));
+            }
+        }
+        let words: Vec<_> = words
+            .iter()
+            .map(|(key, ranges)| (*key, &ranges[..]))
+            .collect();
+        rig.compare(node.0, &words);
+    }
+
     /// Takes nodes out for good on a copy, one after the other. None takes
     /// a record with it that somebody waits for, by what is really on the
-    /// disks. One that lost a record without a word of it since still counts
-    /// as having it, because nobody can know.
+    /// disks. Those that have not compared count for nothing.
     fn remove_some(&mut self) {
         let mut rig = self.rig.clone();
+        let mut sure = self.alive;
+        for (n, sure) in sure.iter_mut().enumerate().filter(|(_, sure)| **sure) {
+            *sure = self.aside.below(8) > 0;
+            if *sure {
+                self.compare_disk(&mut rig, n);
+            }
+        }
         let mut order: Vec<usize> = (0..self.nodes).collect();
         self.aside.shuffle(&mut order);
         let (mut left, mut removed) = (self.alive, [false; MOST]);
@@ -677,21 +736,28 @@ impl World {
                     continue;
                 };
                 let wanted = retained(view.floor, decision.end, &decision.losses);
+                let surely = |m: usize| {
+                    let node = NodeId(m as u64 + 1);
+                    without(&view.on_record(node), view.lacks(node))
+                };
+                let surely: Vec<_> = (0..self.nodes).map(surely).collect();
                 for at in wanted.iter().flat_map(|r| r.first().get()..=r.last().get()) {
-                    let others = || (0..self.nodes).filter(|m| left[*m]);
-                    if holds(epoch.held(n), at) {
+                    let others = || (0..self.nodes).filter(|m| left[*m] && sure[*m]);
+                    let has_it = |m: &usize| holds(epoch.held(*m), at);
+                    if has_it(&n) {
                         has = true;
+                        // One that nobody was told of is with whoever had it,
+                        // as far as anybody can know.
                         let had = |m: usize| holds(epoch.held(m) | epoch.damaged[m], at);
                         let is_known = holds(epoch.known(n) | epoch.told[n], at);
                         let mut silent = (0..self.nodes).filter(|m| *m != n && !removed[*m]);
                         let is_there = !is_known && silent.any(had);
-                        is_last |= !others().any(had) && !is_there;
+                        is_last |= !others().any(|m| has_it(&m)) && !is_there;
                     }
-                    let told = |m: usize| epoch.known(m) | epoch.told[m];
-                    is_told &= others().any(|m| holds(told(m), at));
-                    if holds(told(n), at) {
-                        let had = |m: &usize| holds(epoch.held(*m) | epoch.damaged[*m], at);
-                        let copies = others().filter(had).count();
+                    let is_sure = |m: usize| surely[m].iter().any(|r| r.contains(offset(at)));
+                    is_told &= others().any(is_sure);
+                    if holds(epoch.known(n) | epoch.told[n], at) {
+                        let copies = others().filter(has_it).count();
                         assert!(fewest <= copies, "{fewest} of {copies} copies at {at}");
                     }
                 }
@@ -2241,6 +2307,7 @@ fn random_schedules_keep_what_the_stores_hold() {
         "seal clean",
         "a later boot",
         "the same boot again",
+        "more damage in one boot",
         "another report of one boot",
         "an impossible report of one boot",
         "an earlier boot had less",
