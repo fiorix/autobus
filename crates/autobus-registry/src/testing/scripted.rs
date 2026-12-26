@@ -85,6 +85,8 @@ struct Seat {
     leads: bool,
     holds_all: bool,
     process: Option<Process>,
+    /// The one before, which may still run where nobody hears from it.
+    replaced: Option<Process>,
 }
 
 impl Seat {
@@ -96,6 +98,7 @@ impl Seat {
             leads: false,
             holds_all: false,
             process: None,
+            replaced: None,
         }
     }
 }
@@ -265,12 +268,33 @@ impl ScriptedRegistry {
             let holds_all = RegistryEvent::VotersHoldAll(true);
             process.shared.publish(None, vec![holds_all]);
         }
-        seat.process = Some(process);
+        seat.replaced = seat.process.replace(process);
         ScriptedClient {
             handle,
             process: number,
             asked: self.asked.0.clone(),
         }
+    }
+
+    /// Shows the end of the log to the process of `node` that ran before the
+    /// one of now, as if it could reach the cluster again. Nothing that it
+    /// asked for since has gone anywhere, and it still learns nothing of that.
+    /// Returns whether there is one that was not halted.
+    pub fn show_replaced(&mut self, node: NodeId) -> bool {
+        let Some(last) = self.steps.last() else {
+            return false;
+        };
+        let seat = self.seats.get(&node);
+        let Some(process) = seat.and_then(|seat| seat.replaced.as_ref()) else {
+            return false;
+        };
+        let applied = RegistryEvent::Applied {
+            view: last.view.clone(),
+            changed: last.changed.clone(),
+        };
+        let view = Some(last.view.clone());
+        process.shared.publish(view, vec![applied]);
+        true
     }
 
     /// The state at the end of the log.

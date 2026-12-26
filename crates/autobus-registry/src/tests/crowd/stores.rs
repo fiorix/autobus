@@ -1,18 +1,20 @@
 //! Random schedules in which the nodes hold records as well, and say of them
 //! what is true. Epochs end in every way that there is, voters change while
 //! that goes on, and after a disaster the cluster goes on from an older state
-//! than the one that was lost. In the end no shard may be left without a way
-//! on, and nothing that was acknowledged may be missing without a word.
+//! than the one that was lost. One of the nodes can come back with a copy of
+//! its disk from before. In the end no shard may be left without a way on, and
+//! nothing that was acknowledged may be missing without a word.
 
 use autobus_core::id::Paths;
 use autobus_core::range::{union, without};
 use autobus_core::registry::{ExpectedState, Release, StopEvidence};
 
+use super::super::model::{Clean, clean_end};
 use super::*;
 use crate::voters::{Decided, LEAD_TIME};
 
 /// What the stores hold of an epoch.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Held {
     /// How far each member has it, without a hole.
     tails: BTreeMap<u64, u64>,
@@ -22,20 +24,84 @@ struct Held {
     dirty: BTreeSet<u64>,
     /// What members said when they closed it. That is final.
     words: BTreeMap<u64, TailReport>,
+    /// What nodes copied from others once it had an end.
+    repaired: BTreeMap<u64, Vec<OffsetRange>>,
+    /// The floor that a copy of a disk still has it with.
+    floors: BTreeMap<u64, u64>,
     /// What consumers can have got once it had an end and its copies. That
     /// can be more than was acknowledged.
     read: BTreeSet<u64>,
+}
+
+impl Held {
+    /// Whether the record at `at` is on the disk of node `id`.
+    fn is_on(&self, id: u64, at: Offset) -> bool {
+        let is_stored = self.tails.get(&id).is_some_and(|tail| at.get() <= *tail);
+        let copied = self.repaired.get(&id).into_iter().flatten();
+        is_stored || copied.into_iter().any(|range| range.contains(at))
+    }
+}
+
+/// What was on the disk of `node` when somebody copied it.
+#[derive(Clone)]
+struct DiskCopy {
+    node: u64,
+    /// The process that used the disk. A copy that is older than the last one
+    /// to start gets no boot.
+    boot: Option<Slot>,
+    epochs: BTreeMap<EpochKey, OnCopy>,
+    known: Option<Slot>,
+}
+
+#[derive(Clone)]
+struct OnCopy {
+    tail: u64,
+    floor: u64,
+    /// Whether the epoch had not been quiet for long enough to say on the disk
+    /// that all of it is there.
+    is_dirty: bool,
+    word: Option<TailReport>,
+    repaired: Vec<OffsetRange>,
+}
+
+/// What the registry was told of an epoch by its members.
+#[derive(Clone, Default)]
+struct Told {
+    /// What the latest boot of each node said that spoke.
+    words: BTreeMap<u64, (Slot, TailReport)>,
+    /// The most that a node ever had by its words.
+    most: BTreeMap<u64, u64>,
+}
+
+type AllTold = BTreeMap<EpochKey, Told>;
+
+impl Told {
+    fn hear(&mut self, answer: &SealAnswer) {
+        let Some(word) = &answer.tail else { return };
+        let id = answer.fence.member.node.0;
+        let boot = answer.fence.answered_by.boot_slot;
+        let most = self.most.entry(id).or_default();
+        *most = word.tail.get().max(*most);
+        if self.words.get(&id).is_none_or(|(latest, _)| boot > *latest) {
+            self.words.insert(id, (boot, word.clone()));
+        }
+    }
 }
 
 #[derive(Clone)]
 struct Stores {
     crowd: Crowd,
     held: BTreeMap<EpochKey, Held>,
+    told: AllTold,
+    copy: Option<DiskCopy>,
+    /// The node that has come back with a copy. There is one at most: of two
+    /// nobody could tell what is missing.
+    replaced: Option<u64>,
     /// The latest slot that the store of a node knows of: it closed an epoch
     /// then, or has records of one that began or ended there.
     known: BTreeMap<u64, Slot>,
     /// The state that somebody still has when the others are lost.
-    saved: Option<Rig>,
+    saved: Option<(Rig, AllTold)>,
     /// The epochs that a disaster cut off, and whether they were open by the
     /// state that the next generation began with.
     cut_off: BTreeMap<EpochKey, bool>,
@@ -56,6 +122,9 @@ impl Stores {
         Self {
             crowd,
             held: BTreeMap::new(),
+            told: BTreeMap::new(),
+            copy: None,
+            replaced: None,
             known: BTreeMap::new(),
             saved: None,
             cut_off: BTreeMap::new(),
@@ -170,9 +239,16 @@ impl Stores {
                 words.push((*id, word.clone()));
                 continue;
             }
+            // A copy need not have heard yet of what was trimmed since.
+            let behind = held
+                .floors
+                .get(id)
+                .filter(|_| self.crowd.random.below(2) == 0);
+            let floor = behind.copied().unwrap_or(floor);
             let tail = held.tails.get(id).copied().unwrap_or(0).max(floor);
             // It need not have heard of all that was acknowledged.
-            let committed = self.crowd.random.below(held.committed + 1).max(floor);
+            let known = held.committed.min(tail);
+            let committed = self.crowd.random.below(known + 1).max(floor);
             let word = TailReport {
                 clean: !held.dirty.contains(id),
                 floor: offset(floor),
@@ -189,6 +265,123 @@ impl Stores {
             self.learn(*id, now);
         }
         self.crowd.rig.answers(key, &words)
+    }
+
+    /// The registry has applied what `answers` say.
+    fn tell(&mut self, answers: &[SealAnswer]) {
+        for answer in answers {
+            let told = self.told.entry(answer.fence.key).or_default();
+            told.hear(answer);
+        }
+    }
+
+    /// The members of `epoch` that `told` has a word of, but for those that
+    /// are `gone`, each with whether that is the process of the member.
+    fn words<'a>(
+        epoch: &EpochView,
+        told: &'a Told,
+        gone: &BTreeSet<NodeId>,
+    ) -> Vec<(bool, u64, &'a TailReport)> {
+        let left = epoch.replicas.iter().filter(|m| !gone.contains(&m.node));
+        let words = left.filter_map(|member| {
+            let (by, word) = told.words.get(&member.node.0)?;
+            Some((*by == member.boot_slot, member.node.0, word))
+        });
+        words.collect()
+    }
+
+    /// Those that are clean, by what the registry knew of `epoch`.
+    fn clean(epoch: &EpochView, told: &Told, words: &[(bool, u64, &TailReport)]) -> Vec<Clean> {
+        let clean = words.iter().filter(|(_, _, word)| word.clean);
+        let clean = clean.map(|(is_own, id, word)| {
+            let tail = word.tail.get();
+            let at = epoch.replicas.iter().position(|m| m.node.0 == *id);
+            let durable = epoch.durable[at.expect("a member")].get();
+            let all = epoch.committed_prefix.get().max(epoch.floor.get());
+            Clean {
+                is_own: *is_own,
+                tail,
+                is_copy: !is_own && tail < all.max(durable).max(told.most[id]),
+            }
+        });
+        clean.collect()
+    }
+
+    /// Somebody copies the disk of node `id`, which runs on.
+    fn copy_disk(&mut self, id: u64) {
+        if !self.speaks(id) || self.replaced.is_some_and(|node| node != id) {
+            return;
+        }
+        let view = self.view();
+        let random = &mut self.crowd.random;
+        let known = self.held.iter().filter(|(_, held)| {
+            held.tails.contains_key(&id)
+                || held.words.contains_key(&id)
+                || held.repaired.contains_key(&id)
+        });
+        let epochs = known.map(|(key, held)| {
+            let tail = held.tails.get(&id).copied().unwrap_or(0);
+            // Without a record there is nothing on the disk to say it of.
+            let was_busy = tail > 0 && random.below(2) == 0;
+            let on_copy = OnCopy {
+                tail,
+                floor: view.epoch(*key).map_or(0, |epoch| epoch.floor.get()),
+                is_dirty: held.dirty.contains(&id) || was_busy,
+                word: held.words.get(&id).cloned(),
+                repaired: held.repaired.get(&id).cloned().unwrap_or_default(),
+            };
+            (*key, on_copy)
+        });
+        self.copy = Some(DiskCopy {
+            node: id,
+            boot: view.nodes[&NodeId(id)].boot,
+            epochs: epochs.collect(),
+            known: self.known.get(&id).copied(),
+        });
+    }
+
+    /// The node that was copied starts on the copy. Of what came after it
+    /// nothing is on its disk, and nothing says so.
+    fn start_on_copy(&mut self) {
+        let Some(copy) = self.copy.take() else { return };
+        let id = copy.node;
+        if self.crowd.node(id).boot != copy.boot || !self.is_member(id) {
+            return self.note("a copy from before the last start");
+        }
+        let mut epochs = copy.epochs;
+        for (key, held) in &mut self.held {
+            let was = epochs.remove(key);
+            let is_known = held.tails.contains_key(&id) || held.words.contains_key(&id);
+            if was.is_none() && !is_known && !held.repaired.contains_key(&id) {
+                continue;
+            }
+            let was = was.unwrap_or(OnCopy {
+                tail: 0,
+                floor: 0,
+                is_dirty: false,
+                word: None,
+                repaired: Vec::new(),
+            });
+            held.tails.insert(id, was.tail);
+            held.floors.insert(id, was.floor);
+            held.repaired.insert(id, was.repaired);
+            match was.is_dirty {
+                true => held.dirty.insert(id),
+                false => held.dirty.remove(&id),
+            };
+            match was.word {
+                Some(word) => drop(held.words.insert(id, word)),
+                None => drop(held.words.remove(&id)),
+            }
+        }
+        match copy.known {
+            Some(slot) => drop(self.known.insert(id, slot)),
+            None => drop(self.known.remove(&id)),
+        }
+        self.replaced = Some(id);
+        self.begin_voters();
+        self.crowd.rig.boot(id);
+        self.note("a node on a copy of its disk");
     }
 
     /// The store of `id` has something on disk that depends on `slot`.
@@ -239,7 +432,7 @@ impl Stores {
                 })
                 .expect("noted");
             }
-            Phase::Decided => self.repair(&epoch),
+            Phase::Decided => self.repair(&epoch, all),
             Phase::Open | Phase::Recovered => {}
         }
     }
@@ -260,81 +453,131 @@ impl Stores {
         let are_all_clean = clean.count() == epoch.replicas.len();
         let is_over = epoch.is_cut_off(self.view().active_generation());
         if are_all_clean && !is_over && (all || self.below(2) == 0) {
-            let commits = Vec::new();
-            self.apply(Command::SealClean {
+            let mut told = self.told.get(&key).cloned().unwrap_or_default();
+            answers.iter().for_each(|answer| told.hear(answer));
+            let words = Self::words(epoch, &told, &BTreeSet::new());
+            let end = clean_end(&Self::clean(epoch, &told, &words), epoch.replicas.len());
+            // Nobody copies anything after it, so all of them need to have it.
+            let is_there = |end: u64| {
+                let mut tails = answers.iter().filter_map(|answer| answer.tail.as_ref());
+                tails.all(|tail| tail.tail.get() >= end)
+            };
+            let outcome = self.apply(Command::SealClean {
                 key,
-                answers,
-                commits,
-            })
-            .expect("all are clean");
-            return;
+                answers: answers.clone(),
+                commits: Vec::new(),
+            });
+            if end.is_some_and(is_there) {
+                assert!(outcome.is_ok(), "{outcome:?} of {epoch:?}");
+                self.tell(&answers);
+                return self.check_end(key, &BTreeSet::new());
+            }
+            let is_refused = matches!(outcome, Err(Rejected::IncompleteEvidence { .. }));
+            assert!(is_refused, "{outcome:?} of {epoch:?}");
+            self.note("a clean handoff that needs a copy");
         }
         // Without all of the members it cannot be forced before it is fenced.
         let is_first = epoch.phase == Phase::Closing && some.len() < epoch.replicas.len();
         if (all && is_first) || (!all && self.below(2) == 0) {
-            let outcome = self.apply(Command::Fenced { key, answers });
-            outcome.expect("what they say is true");
-            return;
+            let command = Command::Fenced {
+                key,
+                answers: answers.clone(),
+            };
+            self.apply(command).expect("what they say is true");
+            return self.tell(&answers);
         }
         let outcome = self.apply(Command::Decided {
             key,
-            answers,
+            answers: answers.clone(),
             commits: Vec::new(),
             durable: Vec::new(),
         });
         match outcome {
-            Ok(_) => self.check_end(key, &BTreeSet::new()),
+            Ok(_) => {
+                self.tell(&answers);
+                self.check_end(key, &BTreeSet::new());
+            }
             Err(Rejected::IncompleteEvidence { .. }) => {}
             Err(_) => panic!("{outcome:?} of {epoch:?}"),
         }
     }
 
-    /// An epoch that a disaster cut off ends by what its members hold, if it
-    /// was open and all of them are left. Nobody has ended it before then, and
-    /// nothing is told as lost that one of them has. Otherwise somebody can
-    /// have, and what follows the end is told as lost.
+    /// An epoch ends where its members say that they have all of it, or with
+    /// all that any of them has. The rest is told as lost then.
+    ///
+    /// One that a disaster cut off ends like that if it was open and all of its
+    /// members are left, as nobody has ended it before then. Otherwise somebody
+    /// can have, and what follows the end is told as lost.
     fn check_end(&mut self, key: EpochKey, gone: &BTreeSet<NodeId>) {
-        let Some(was_open) = self.cut_off.get(&key) else {
-            return;
-        };
         let epoch = self.crowd.rig.epoch(key);
         let decision = epoch.decision.as_ref().expect("it has just got one");
         let (end, floor) = (decision.end.get(), epoch.floor.get());
-        let held = self.held.get(&key);
-        let left = epoch.replicas.iter().map(|member| member.node);
-        let left = left.filter(|id| !gone.contains(id) && !self.destroyed.contains(&id.0));
-        let words = left.filter_map(|id| held?.words.get(&id.0));
-        let words: Vec<&TailReport> = words.collect();
-        let is_whole = words.len() == epoch.replicas.len();
-        let clean = words.iter().filter(|word| word.clean);
-        let clean: Vec<u64> = clean.map(|word| word.tail.get()).collect();
-        let are_clean = clean.len() == epoch.replicas.len();
-        let lowest = clean.into_iter().min().map(|tail| tail.max(floor));
-        let highest = words.iter().map(|word| word.tail.get().max(floor)).max();
-        let is_told = decision
-            .losses
-            .iter()
-            .any(|loss| loss.contains(offset(end + 1)));
-        let what = match lowest {
-            Some(lowest) if *was_open && is_whole => {
-                assert!(end == lowest && decision.losses.is_empty(), "{epoch:?}");
-                "cut off, and nothing is lost"
+        let is_told = |at: u64| {
+            let mut losses = decision.losses.iter();
+            losses.any(|loss| loss.contains(offset(at)))
+        };
+        let (is_open_end, is_lossless) = (is_told(end + 1), decision.losses.is_empty());
+        let mut gone = gone.clone();
+        gone.extend(self.destroyed.iter().copied().map(NodeId));
+        let told = self.told.get(&key).cloned().unwrap_or_default();
+        let words = Self::words(&epoch, &told, &gone);
+        let members = epoch.replicas.len();
+        let is_whole = words.len() == members;
+        let clean = Self::clean(&epoch, &told, &words);
+        let by_clean = clean_end(&clean, members).map(|end| end.max(floor));
+        let highest = words.iter().map(|(.., word)| word.tail.get()).max();
+        let highest = highest.unwrap_or(0).max(floor);
+        let committed = self.held.get(&key).map_or(0, |held| held.committed);
+        let committed = committed.max(floor);
+        let is_copy = |word: &&Clean| !word.is_own && word.tail < committed;
+        if let Some(copy) = clean.iter().find(is_copy) {
+            self.note(match copy.is_copy {
+                true => "a clean copy that is known as one",
+                false => "a clean copy that nobody knows of",
+            });
+        }
+        let was_open = self.cut_off.get(&key).copied();
+        let is_like_any = was_open.is_none_or(|was_open| was_open && is_whole);
+        let what = match by_clean {
+            Some(by_clean) if is_like_any => {
+                assert!(end == by_clean && is_lossless, "{by_clean} of {epoch:?}");
+                match was_open {
+                    Some(_) => "cut off, and nothing is lost",
+                    None => "nothing is lost",
+                }
             }
-            None if *was_open && is_whole => {
-                assert!(Some(end) == highest && is_told, "{epoch:?}");
-                "cut off, and all have crashed"
-            }
-            Some(lowest) if are_clean => {
-                assert!(end == lowest && is_told, "{epoch:?}");
-                "cut off after others had taken over"
+            None if is_like_any => {
+                assert!(end == highest && is_open_end, "{highest} of {epoch:?}");
+                match was_open {
+                    Some(_) => "cut off, and all have crashed",
+                    None => "all have crashed",
+                }
             }
             _ => {
-                let committed = held.map_or(0, |held| held.committed).max(floor);
-                assert!(end <= committed && is_told, "{committed} of {epoch:?}");
-                "cut off, and only what is proved is kept"
+                let lowest = clean.iter().map(|word| word.tail.max(floor)).min();
+                let lowest = lowest.filter(|_| clean.len() == members);
+                if let Some(lowest) = lowest.filter(|lowest| *lowest >= committed) {
+                    assert!(end == lowest && is_open_end, "{lowest} of {epoch:?}");
+                    "cut off after others had taken over"
+                } else {
+                    let is_fine = end <= committed && is_open_end;
+                    assert!(is_fine, "{committed} of {epoch:?}");
+                    "cut off, and only what is proved is kept"
+                }
             }
         };
         self.note(what);
+        // Of an epoch with one member nobody else can say what is missing.
+        let is_alone = members == 1 && self.replaced == Some(epoch.replicas[0].node.0);
+        let missing = (floor + 1..=committed).find(|at| *at > end && !is_told(*at));
+        match missing {
+            Some(_) if is_alone => self.note("a copy of the only one"),
+            Some(at) => panic!(
+                "nobody tells of {at}: {:?} of {epoch:?}",
+                self.held.get(&key)
+            ),
+            None => {}
+        }
     }
 
     /// An operator ends the epoch without the members that are not `heard`,
@@ -365,11 +608,12 @@ impl Stores {
             range: None,
             reviewed: Some(found.expect("all the others have reported")),
             gone: self.boots_of(&gone),
-            answers,
+            answers: answers.clone(),
             accept_loss: true,
             reason: "gone".to_owned(),
         };
         self.apply(command).expect("as it was shown");
+        self.tell(&answers);
         self.check_end(key, &gone);
         self.note("an end without some members");
     }
@@ -396,13 +640,25 @@ impl Stores {
 
     /// Some of those that run get the copies that are missing, if there are
     /// enough of them.
-    fn repair(&mut self, epoch: &EpochView) {
+    fn repair(&mut self, epoch: &EpochView, all: bool) {
         let state = self.crowd.rig.registry.state().expect("a cluster");
         let shard = &state.shards[epoch.key.shard.0 as usize];
         let decided_at = epoch.decision.as_ref().expect("it has an end").decided_at;
         let missing = shard.epochs[shard.position(epoch.key).expect("kept")].repair();
         let mut current: Vec<u64> = (1..=NODES).filter(|id| self.speaks(*id)).collect();
         if !missing.is_empty() && current.len() < epoch.replicas.len() {
+            return;
+        }
+        let held = self.held.entry(epoch.key).or_default();
+        let is_there = |at: Offset| current.iter().any(|id| held.is_on(*id, at));
+        let ranges = missing.iter();
+        let mut records = ranges.flat_map(|range| range.first().get()..=range.last().get());
+        if let Some(at) = records.find(|at| !is_there(offset(*at))) {
+            // The one that had it is out, or its disk is a copy by now.
+            if all || self.below(4) == 0 {
+                self.lose(epoch, offset(at));
+                self.note("a record that nobody can copy");
+            }
             return;
         }
         self.crowd.random.shuffle(&mut current);
@@ -412,6 +668,11 @@ impl Stores {
         let command = self.crowd.rig.recovered(epoch.key, &receipts);
         let holders: Vec<u64> = receipts.iter().map(|(id, _)| *id).collect();
         self.apply(command).expect("copied");
+        let held = self.held.entry(epoch.key).or_default();
+        for id in &holders {
+            let copied = held.repaired.entry(*id).or_default();
+            copied.extend(&missing);
+        }
         // They have it from a member, which does not serve before it knows of
         // the end.
         let tails = self.held.get(&epoch.key).map(|held| &held.tails);
@@ -520,7 +781,7 @@ impl Stores {
         let is_open = |epoch: &EpochView| epoch.phase == Phase::Open;
         let id = 1 + self.below(NODES);
         let node = self.crowd.node(id);
-        match self.below(42) {
+        match self.below(44) {
             0..=4 => {
                 let delta_ms = self.crowd.one_of(&[SECOND_MS, 20_000, MINUTE_MS]);
                 self.tick(delta_ms);
@@ -587,9 +848,15 @@ impl Stores {
                 }
             }
             40 => self.lose_one(),
-            41 => self.saved = Some(self.crowd.rig.clone()),
+            41 => self.save(),
+            42 => self.copy_disk(id),
+            43 => self.start_on_copy(),
             _ => {}
         }
+    }
+
+    fn save(&mut self) {
+        self.saved = Some((self.crowd.rig.clone(), self.told.clone()));
     }
 
     /// Consensus decides on the voters that somebody asked for. They begin a
@@ -624,9 +891,15 @@ impl Stores {
             return;
         }
         let at = offset(floor + 1 + self.below(end - floor));
-        if decision.losses.iter().any(|loss| loss.contains(at)) {
-            return;
+        if !decision.losses.iter().any(|loss| loss.contains(at)) {
+            self.lose(&epoch, at);
+            self.note("a record without a copy");
         }
+    }
+
+    /// An operator names all that may hold the record at `at` as gone.
+    fn lose(&mut self, epoch: &EpochView, at: Offset) {
+        let decision = epoch.decision.as_ref().expect("it has an end");
         let range = OffsetRange::new(at, at).expect("one");
         let command = Command::ForceEnd {
             request_id: self.request_id(),
@@ -644,7 +917,6 @@ impl Stores {
             reason: "no copy is left".to_owned(),
         };
         self.apply(command).expect("all that may hold it are named");
-        self.note("a record without a copy");
     }
 
     /// Some nodes never come back, and the rest goes on in `generation`. If a
@@ -654,7 +926,7 @@ impl Stores {
     fn lose_nodes(&mut self, generation: u8) {
         self.begin_voters();
         let mut destroyed = BTreeSet::new();
-        if let Some(back) = self.saved.take() {
+        if let Some((back, told)) = self.saved.take() {
             let (now, then) = (self.view(), back.view());
             let is_ahead = |id: &u64| {
                 let boot = |view: &RegistryView| view.nodes[&NodeId(*id)].boot;
@@ -665,7 +937,7 @@ impl Stores {
                 |id: &u64| !ahead.contains(id) && then.nodes[&NodeId(*id)].state.is_member();
             let is_same = now.active_generation() == then.active_generation();
             if is_same && (1..=NODES).any(|id| is_left(&id)) {
-                self.crowd.rig = back;
+                (self.crowd.rig, self.told) = (back, told);
                 self.begin_voters();
                 destroyed = ahead;
                 self.note("back to an earlier state");
@@ -834,7 +1106,11 @@ impl Stores {
                 continue;
             };
             let known = (1..=held.committed).chain(held.read.iter().copied());
-            for at in known.filter(|at| *at > epoch.floor.get()).map(offset) {
+            // Of an epoch with one member nobody else can say what is missing.
+            let member = epoch.replicas[0].node.0;
+            let is_alone = epoch.replicas.len() == 1 && self.replaced == Some(member);
+            let known = known.filter(|at| *at > epoch.floor.get() && !is_alone);
+            for at in known.map(offset) {
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
                 assert!(at <= decision.end || is_told, "{at:?} of {epoch:?}");
             }
@@ -848,6 +1124,13 @@ impl Stores {
                 let is_told = decision.losses.iter().any(|loss| loss.contains(at));
                 let is_there = there.clone().any(|copy| copy.range.contains(at));
                 assert!(is_there || is_told, "no copy of {at:?} of {epoch:?}");
+                // And it is where somebody still has it, unless some of those
+                // are gone that had.
+                let is_left = self.destroyed.is_empty() && epoch.evidence.forced.is_empty();
+                let mut on_disk = there.clone().map(|copy| copy.node.0);
+                let is_on_disk = on_disk.any(|id| held.is_on(id, at));
+                let is_fine = is_on_disk || is_told || is_alone || !is_left;
+                assert!(is_fine, "{at:?} is on no disk: {held:?} of {epoch:?}");
             }
         }
     }
@@ -924,6 +1207,13 @@ fn every_epoch_ends_whatever_was_going_on() {
         "cut off, and nothing is lost",
         "cut off, and only what is proved is kept",
         "given up as a whole",
+        "a clean copy that is known as one",
+        "a clean copy that nobody knows of",
+        "a clean handoff that needs a copy",
+        "a node on a copy of its disk",
+        "a record that nobody can copy",
+        "all have crashed",
+        "nothing is lost",
     ];
     each_seed(24, &all, |seed| {
         let mut stores = Stores::new(seed);
@@ -931,7 +1221,7 @@ fn every_epoch_ends_whatever_was_going_on() {
             (0..stores.below(220)).for_each(|_| stores.step());
             if stores.below(2) == 0 {
                 // A copy is often not much older than the disaster.
-                stores.saved = Some(stores.crowd.rig.clone());
+                stores.save();
                 (0..stores.below(60)).for_each(|_| stores.end_one());
                 (0..stores.below(20)).for_each(|_| stores.step());
             }

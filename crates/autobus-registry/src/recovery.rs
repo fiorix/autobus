@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use autobus_core::codec::Encode;
-use autobus_core::evidence::{CutOff, end_of};
+use autobus_core::evidence::{CutOff, Word, end_of};
 use autobus_core::id::{
     ClientKey, EpochKey, GenerationId, Incarnation, Member, NodeId, Offset, Slot,
 };
@@ -226,6 +226,19 @@ impl State {
         }
         let found = epoch.end_without(&BTreeSet::new(), self.generation())?;
         let end = found.end;
+        // Nobody repairs anything after this, so all have to hold it by what
+        // they say now. What is on record of a member can be more, if its
+        // disk is a copy by now. If all of them end before what is proven,
+        // the rest is lost, and none has the whole epoch.
+        let is_lossy = !found.losses.is_empty();
+        let is_short =
+            |a: &&SealAnswer| is_lossy || a.tail.as_ref().is_none_or(|tail| tail.tail < end);
+        let short = answers.iter().filter(is_short);
+        let mut missing: Vec<NodeId> = short.map(|a| a.fence.member.node).collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            return Err(Rejected::IncompleteEvidence { missing });
+        }
         epoch.decide(slot, found, &BTreeSet::new());
         epoch.locations = epoch.history_copies(end);
         self.transition(at, epoch, Phase::Recovered, slot, changes);
@@ -782,7 +795,7 @@ impl EpochState {
         for report in reports {
             let member = self.member_mut(report.member.replica)?;
             if member
-                .clean_tail()
+                .own_clean_tail()
                 .is_some_and(|tail| tail < report.through)
             {
                 return Err(Rejected::Contradiction {
@@ -816,13 +829,16 @@ impl EpochState {
         }
     }
 
-    /// Rules on a commit proven above a clean tail. The sequencer committed
-    /// only what every member had accepted, and a clean tail holds all of
-    /// that, so one of the two statements is false. Capping the commit at
-    /// the tail would drop acknowledged records without a gap.
+    /// Rules on a commit proven above the clean tail of a member itself. The
+    /// sequencer committed only what every member had accepted, and such a
+    /// tail holds all of that, so one of the two statements is false. Capping
+    /// the commit at the tail would drop acknowledged records without a gap.
+    ///
+    /// The clean tail of a later process can end below it: its disk can be a
+    /// copy from before.
     fn check_commit(&self) -> Result<(), Rejected> {
         let committed = self.committed;
-        let short = |m: &&MemberState| m.clean_tail().is_some_and(|tail| tail < committed);
+        let short = |m: &&MemberState| m.own_clean_tail().is_some_and(|tail| tail < committed);
         match self.members.iter().find(short) {
             Some(member) => Err(Rejected::Contradiction {
                 node: member.replica.node,
@@ -869,7 +885,14 @@ impl EpochState {
             .members
             .iter()
             .filter(|m| !gone.contains(&m.replica.node));
-        let tails: Vec<_> = counted.map(|m| (m.replica.node, m.tail.as_ref())).collect();
+        let words: Vec<_> = counted
+            .map(|m| Word {
+                node: m.replica.node,
+                tail: m.tail.as_ref(),
+                is_own: m.is_own(),
+                proven: self.committed.max(self.floor).max(m.durable),
+            })
+            .collect();
         let end = if self.decision.is_none() && self.key.generation != active {
             let cut_off = CutOff {
                 floor: self.floor,
@@ -880,9 +903,9 @@ impl EpochState {
                 ),
                 members: self.members.len(),
             };
-            cut_off.end(&tails)
+            cut_off.end(&words)
         } else {
-            end_of(self.floor, &tails)
+            end_of(self.floor, self.members.len(), &words)
         };
         end.map_err(|missing| Rejected::IncompleteEvidence { missing })
     }
@@ -1110,7 +1133,18 @@ impl MemberState {
         }
     }
 
-    pub(crate) fn clean_tail(&self) -> Option<Offset> {
+    /// Whether the process that is the member reported the tail itself.
+    fn is_own(&self) -> bool {
+        self.reported_by == Some(self.replica.boot_slot)
+    }
+
+    /// The clean tail that the member reported itself. It has all that is
+    /// proven of the member, and that of a later process of its node need not.
+    pub(crate) fn own_clean_tail(&self) -> Option<Offset> {
+        self.clean_tail().filter(|_| self.is_own())
+    }
+
+    fn clean_tail(&self) -> Option<Offset> {
         self.tail
             .as_ref()
             .filter(|tail| tail.clean)
