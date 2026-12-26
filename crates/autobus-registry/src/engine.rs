@@ -372,9 +372,6 @@ impl<F: Files> Engine<F> {
     /// Creates the registry of a node in the generation that a recovery has
     /// made in `snapshot`.
     pub fn recover(files: F, seat: Seat, snapshot: &Bytes) -> Result<Self, OpenError> {
-        if !fits_links(&seat.genesis) {
-            return Err(OpenError::Unfit(TOO_LARGE));
-        }
         let (registry, made) = rewrite::read(snapshot, &seat.genesis)?;
         let takes_part = registry.view().is_some_and(|view| {
             let mut nodes = view.nodes.values();
@@ -1337,7 +1334,7 @@ fn group(error: Error) -> OpenError {
     })
 }
 
-const TOO_LARGE: &str = "a consensus message would exceed a link";
+pub(crate) const TOO_LARGE: &str = "a consensus message would exceed a link";
 
 fn check_limits(genesis: &Genesis) -> Result<(), OpenError> {
     if fits_links(genesis) {
