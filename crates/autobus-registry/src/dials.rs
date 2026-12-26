@@ -237,7 +237,6 @@ impl Dials {
             && node.failed.is_some_and(|failed| failed.first < start)
         {
             (node.failed, node.worked, node.again) = (None, None, false);
-            node.is_other = false;
         }
     }
 
