@@ -27,7 +27,7 @@ use autobus_core::registry::{
     Bootstrap, Genesis, HaltReason, MAX_SHARDS, RegistryClient, RegistryView, Settings,
 };
 use autobus_core::store::LocalStore;
-use autobus_core::wire::{JoinRefusal, JoinRequest};
+use autobus_core::wire::{JoinRefusal, JoinRequest, SeedRequest};
 use autobus_nats::peer::{
     JoinError, JoinLink, JoinOutcome, NodeSigner, PeerAcceptor, PeerConfig, PeerHandle, dial_join,
     peer_transport,
@@ -858,7 +858,7 @@ async fn admission(
         zone: options.zone.clone(),
         roles: options.roles,
     };
-    let outcome = dial_join(seed, signer, request, ca, JOIN_WAIT)
+    let outcome = dial_join(seed, signer, SeedRequest::Join(request), ca, JOIN_WAIT)
         .await
         .map_err(|error| Error::new(format!("join through {seed}: {error}")))?;
     let (node, replica, genesis, through, link) = match outcome {

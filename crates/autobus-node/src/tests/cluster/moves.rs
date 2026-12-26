@@ -337,7 +337,9 @@ fn shards_come_back_by_themselves_and_no_publish_waits_for_it() {
     let through = 1 + node % 4;
     let drain = cluster.drain_of(node, false);
     assert!(matches!(cluster.ask(through, drain, false), Ok(Ok(_))));
-    cluster.seconds(5);
+    for _ in 0..5 {
+        cluster.pass(1_000);
+    }
     assert_eq!(cluster.seats(node), 0);
     let back = cluster.undrain_of(node);
     assert!(matches!(cluster.ask(through, back, false), Ok(Ok(_))));

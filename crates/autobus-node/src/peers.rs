@@ -19,7 +19,8 @@ use autobus_core::peer::{LinkClass, Origin, PeerId, PeerMessage};
 use autobus_core::registry::{Applied, Genesis, NodeState, RegistryView, Rejected};
 use autobus_core::time::MonoTime;
 use autobus_core::wire::{
-    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage, Reply,
+    JoinAnswer, JoinRefusal, JoinRequest, RangeDone, RangeError, RangeReply, RegistryMessage,
+    Reply, SeedRequest,
 };
 use autobus_nats::peer::{
     HandshakeError, HandshakeReject, PeerEvent, PeerHandle, PeerReceivers, PeerSendError,
@@ -221,7 +222,7 @@ impl Desk {
 
     // Takes one request. Its answer goes back on the connection it came
     // on, whenever it is ready.
-    fn take(&self, link: u64, key: NodeKey, request: JoinRequest) {
+    fn take(&self, link: u64, key: NodeKey, request: SeedRequest) {
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
             let busy = JoinAnswer::Refused(JoinRefusal::Retry);
             let _ = self.peer.answer_join(link, busy);
@@ -229,7 +230,7 @@ impl Desk {
         };
         let desk = self.clone();
         tokio::spawn(async move {
-            let answer = tokio::time::timeout(ADMIT_WAIT, desk.admit(key, request))
+            let answer = tokio::time::timeout(ADMIT_WAIT, desk.answer(key, request))
                 .await
                 .unwrap_or(JoinAnswer::Refused(JoinRefusal::Retry));
             // The newcomer may have gone. It asks again under the same
@@ -237,6 +238,14 @@ impl Desk {
             let _ = desk.peer.answer_join(link, answer);
             drop(permit);
         });
+    }
+
+    async fn answer(&self, key: NodeKey, request: SeedRequest) -> JoinAnswer {
+        match request {
+            SeedRequest::Join(request) => self.admit(key, request).await,
+            // The registry has no command for it.
+            SeedRequest::Rebind(_) => JoinAnswer::Refused(JoinRefusal::Retry),
+        }
     }
 
     // The link has proved `key`. Everything else is checked here, and
