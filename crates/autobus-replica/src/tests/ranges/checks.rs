@@ -203,6 +203,45 @@ fn failed_appends_wrong_commit_senders_and_a_fault_cannot_raise_release() {
     );
 }
 
+/// The sequencer can be gone before it says that the last ones are committed,
+/// and they were acknowledged as soon as every member had them in memory.
+#[test]
+fn what_is_stored_and_not_known_to_be_committed_can_be_told() {
+    let mut host = Host::new();
+    let key = member().key;
+    let known = |host: &Host| {
+        let replica = &host.replica;
+        [replica.open_committed(key), replica.open_stored(key)].map(Offset::get)
+    };
+    assert_eq!(known(&host), [0, 0]);
+    host.write(3);
+    assert_eq!(known(&host), [0, 3]);
+    host.send(origin(LinkClass::Data, 1), commit(2));
+    assert_eq!(known(&host), [2, 3]);
+    // A hole is refused, and what comes again is no news.
+    host.send(origin(LinkClass::Data, 1), append(9));
+    host.send(origin(LinkClass::Data, 1), append(1));
+    host.drive();
+    assert_eq!(known(&host), [2, 3]);
+    host.send(origin(LinkClass::Data, 1), commit(3));
+    assert_eq!(known(&host), [3, 3]);
+    // With the store gone nothing is committed here, and there is something
+    // to ask for.
+    let fault = StoreEvent::Fault {
+        key,
+        last_durable: Offset::ZERO,
+        error: StoreError::Io,
+    };
+    host.replica
+        .on_store_event(&mut host.store, NOW, fault, &mut host.out);
+    assert_eq!(known(&host), [0, 3]);
+    let mut other = key;
+    other.shard = ShardId(1);
+    assert_eq!(host.replica.open_stored(other), Offset::ZERO);
+    host.replica.on_view(view(decided(), 11));
+    assert_eq!(known(&host), [0, 0]);
+}
+
 #[test]
 fn a_late_store_completion_cannot_displace_the_next_epochs_commit() {
     let mut host = Host::new();
@@ -224,6 +263,9 @@ fn a_late_store_completion_cannot_displace_the_next_epochs_commit() {
     host.drive();
     assert_eq!(host.replica.open_committed(member().key), Offset::ZERO);
     assert_eq!(host.replica.open_committed(key), offset(5));
+    for key in [member().key, key] {
+        assert_eq!(host.replica.open_stored(key), Offset::ZERO);
+    }
 }
 
 #[test]
