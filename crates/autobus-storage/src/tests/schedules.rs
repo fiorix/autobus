@@ -1066,7 +1066,21 @@ impl Rig {
 
     fn wait(&mut self, ms: u64) {
         self.now = self.now + Duration::from_millis(ms);
+        let before = self.s.pin_usage();
         self.s.advance(self.now, 0);
+        let after = self.s.pin_usage();
+        let page = numbers::page(&self.s);
+        let shows = |name: &str, bytes: u64| {
+            let name = format!("autobus_store_{name}_bytes");
+            assert_eq!(page[&name], bytes as f64, "{name}");
+        };
+        shows("held", after.allocated_bytes);
+        shows("unreadable", after.unreadable_bytes);
+        // It takes stock of these once a second, before anything else.
+        if ms >= 1_000 {
+            shows("pinned", before.pinned_partition_bytes);
+            shows("reserved", before.reserved_bytes);
+        }
     }
 
     // The process ends, and sometimes the power goes as well.

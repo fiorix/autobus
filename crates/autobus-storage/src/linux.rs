@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
+use std::time::Instant;
 
 use autobus_core::disk::{DiskCalls, StoreWork};
 use autobus_core::id::NodeId;
@@ -25,6 +26,7 @@ use crate::io::{
     AlignedBuf, Backend, Device, Directories, PAGE, Reads, Role, Transfer, context, invalid,
 };
 use crate::journal::Journal;
+use crate::numbers::Syncs;
 use crate::threaded::Threaded;
 use crate::{Config, Store};
 
@@ -445,6 +447,7 @@ struct Files {
     reads: DiskCalls,
     removals: DiskCalls,
     journal: DiskCalls,
+    syncs: Mutex<Syncs>,
 }
 impl Files {
     fn new(pair: Arc<Pair>, align: usize, shared: bool, config: Config) -> Self {
@@ -459,6 +462,7 @@ impl Files {
             reads: DiskCalls::default(),
             removals: DiskCalls::default(),
             journal: DiskCalls::default(),
+            syncs: Mutex::default(),
         }
     }
 }
@@ -848,13 +852,22 @@ impl Backend for Linux {
             Some(f) => f,
             None => Arc::new(place.call("open for sync", |path| File::open(path))?),
         };
-        place.call("sync", |_| {
-            if name.starts_with("log/") || name == "meta.journal" {
+        let is_data = name.starts_with("log/");
+        let start = Instant::now();
+        let result = place.call("sync", |_| {
+            if is_data || name == "meta.journal" {
                 f.sync_data()
             } else {
                 f.sync_all()
             }
-        })
+        });
+        let took = start.elapsed();
+        let mut syncs = self.files.syncs.lock().unwrap_or_else(|e| e.into_inner());
+        match is_data {
+            true => syncs.data.observe(took),
+            false => syncs.journal.observe(took),
+        }
+        result
     }
     fn remove(&self, name: &str) -> io::Result<()> {
         // The space of a file is free only once nobody has it open.
@@ -889,6 +902,10 @@ impl Backend for Linux {
             removals: self.files.removals.work(),
             journal: self.files.journal.work(),
         }
+    }
+    fn syncs(&self) -> Syncs {
+        let syncs = self.files.syncs.lock();
+        syncs.unwrap_or_else(|e| e.into_inner()).clone()
     }
     fn only(&self, role: Role) -> Option<Device> {
         let files = self.files.clone();
