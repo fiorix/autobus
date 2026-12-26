@@ -8,7 +8,7 @@ use autobus_core::registry::{Genesis, RegistryView};
 use autobus_nats::peer::NodeSigner;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Error, failed, sync_dir, write_private};
+use crate::daemon::{Error, failed, replace};
 
 pub(crate) const NODE_FILE: &str = "node.json";
 /// The node file while it is being written. The store knows this name as
@@ -64,10 +64,7 @@ impl NodeFile {
         let path = meta.join(NODE_FILE);
         let json = serde_json::to_vec_pretty(self);
         let json = json.map_err(|error| failed("write", &path, error))?;
-        let staged = meta.join(NODE_FILE_TMP);
-        write_private(&staged, &json)?;
-        fs::rename(&staged, &path).map_err(|error| failed("publish", &path, error))?;
-        sync_dir(meta)
+        replace(&meta.join(NODE_FILE_TMP), &path, &json)
     }
 
     /// Whether `view` is of the cluster that this node belongs to. The

@@ -1757,6 +1757,11 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                     let request = self.registry.rehearse(*command);
                     self.rehearsed.insert(request, ask);
                 }
+                // The registry refuses it. What it would have to wait for is
+                // nothing to tell somebody who may not ask.
+                Question::Removal(ask, command) if proved && !self.is_by_admin(&command) => {
+                    self.propose(ask, *command);
+                }
                 // The command can land in the very slot from which on it is
                 // no voter any more, and the registry then has nothing
                 // against it. But who holds all is known of the voters before
@@ -1783,6 +1788,13 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             }
         }
         self.prove_fresh();
+    }
+
+    fn is_by_admin(&self, command: &Command) -> bool {
+        let Command::Remove { by, .. } = command else {
+            return false;
+        };
+        self.view.permissions(by).contains(Permissions::ADMIN)
     }
 
     // Whether `command` removes a node that is a voter, or is to be one.

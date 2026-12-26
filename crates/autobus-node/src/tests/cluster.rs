@@ -4824,7 +4824,7 @@ impl Drop for Named {
 // link, into the other loop and its core, and back.
 mod hosts {
     use std::collections::BTreeMap;
-    use std::pin::pin;
+    use std::pin::{Pin, pin};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
@@ -5202,10 +5202,14 @@ mod hosts {
             .expect("the loop answers");
     }
 
+    type Asked = Pin<Box<dyn Future<Output = Result<Outcome, AdminError>> + Send>>;
+
     // An edge that notes what it is told, and what a client is told who asks
-    // for its permissions at that very moment.
+    // for its permissions at that very moment. Whoever waits for the command
+    // behind it has no answer yet.
     struct Told {
         handle: Handle,
+        asked: Arc<Mutex<Option<Asked>>>,
         keys: Arc<Mutex<Vec<(ClientKey, Permissions)>>>,
         urls: Arc<Mutex<Vec<String>>>,
     }
@@ -5217,6 +5221,10 @@ mod hosts {
             let Poll::Ready(Ok(may)) = answer else {
                 panic!("the view is out before the edge is told");
             };
+            if let Some(asked) = &mut *self.asked.lock().expect("no panic") {
+                let answer = asked.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(answer.is_pending(), "{answer:?}");
+            }
             self.keys.lock().expect("no panic").push((key, may));
         }
 
@@ -5262,9 +5270,11 @@ mod hosts {
             };
             let (host, handle) = solo(advertise);
             let (keys, urls) = <(Arc<Mutex<Vec<_>>>, Arc<Mutex<_>>)>::default();
+            let asked = Arc::<Mutex<Option<Asked>>>::default();
             handle.set_dial(Box::new(Caller::default()));
             let host = host.with_edge(Box::new(Told {
                 handle: handle.clone(),
+                asked: Arc::clone(&asked),
                 keys: Arc::clone(&keys),
                 urls: Arc::clone(&urls),
             }));
@@ -5282,9 +5292,18 @@ mod hosts {
                     permissions,
                     name: Some(name.to_owned()),
                 };
-                let done = handle.admin(ADMIN, command).await;
-                assert!(matches!(done, Ok(Ok(Applied::SetKey { .. }))), "{done:?}");
+                let mut asks: Asked = Box::pin({
+                    let handle = handle.clone();
+                    async move { handle.admin(ADMIN, command).await }
+                });
+                // It is on its way, and the edge holds it while that is done.
+                let sent = asks.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(sent.is_pending(), "{sent:?}");
+                *asked.lock().expect("no panic") = Some(asks);
                 handle.registry().await.expect("a view");
+                let asks = asked.lock().expect("no panic").take().expect("it waits");
+                let done = asks.await;
+                assert!(matches!(done, Ok(Ok(Applied::SetKey { .. }))), "{done:?}");
                 std::mem::take(&mut *keys.lock().expect("no panic"))
             };
             // Nobody is connected under a key that was not known.
@@ -5363,9 +5382,12 @@ mod hosts {
             let done = handle.rehearse(ADMIN, good.clone()).await;
             assert!(matches!(done, Ok(Ok(_))), "{done:?}");
             assert_eq!(asked().len(), 1);
-            let done = handle.admin(ADMIN, good).await;
+            let done = handle.admin(ADMIN, good.clone()).await;
             assert!(matches!(done, Ok(Ok(_))), "{done:?}");
             assert_eq!(asked().len(), 1);
+            // Once more is no change, and holds although the node is down.
+            assert_eq!(handle.admin(ADMIN, good).await, done);
+            assert_eq!(asked(), []);
             let view = handle.registry().await.expect("a view");
             assert_eq!(view.nodes[&node].url, "wss://node-1.new");
         });

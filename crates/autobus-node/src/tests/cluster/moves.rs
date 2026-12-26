@@ -667,6 +667,52 @@ fn the_removal_of_a_voter_is_not_even_proposed() {
         assert_eq!(refused, Ok(Err(Rejected::StillVotes)));
         assert_eq!(cluster.view().applied, before);
     }
+    // Somebody who may not ask learns nothing of either.
+    let other = ClientKey([8; 32]);
+    let Command::Remove {
+        node,
+        expect,
+        force,
+        ..
+    } = remove
+    else {
+        unreachable!("it is one");
+    };
+    let theirs = Command::Remove {
+        by: other,
+        node,
+        expect,
+        force,
+    };
+    for hold_all in [false, true] {
+        all(hold_all);
+        cluster.settle();
+        cluster.core(2).admin(53, other, theirs.clone());
+        cluster.settle();
+        let answers = cluster.core(2).take_answers();
+        let refused = Answer::Outcome(Ok(Err(Rejected::NotPermitted)));
+        assert_eq!(answers, [(53, refused)]);
+    }
+}
+
+#[test]
+fn clients_are_sent_to_no_node_that_takes_none() {
+    let mut view = (*Cluster::of(4).view()).clone();
+    let states = [
+        NodeState::Active,
+        NodeState::Draining,
+        NodeState::Blocked,
+        NodeState::Removed,
+    ];
+    for (node, state) in Arc::make_mut(&mut view.nodes).values_mut().zip(states) {
+        *node = Arc::new(NodeView {
+            url: node.url.replace("https", "wss"),
+            state,
+            ..(**node).clone()
+        });
+    }
+    let urls = crate::daemon::connect_urls(&view);
+    assert_eq!(urls, ["node-1.test:443", "node-2.test:443"]);
 }
 
 #[test]
