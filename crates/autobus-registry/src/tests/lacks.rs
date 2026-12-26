@@ -279,6 +279,35 @@ fn a_receipt_takes_nothing_back() {
 }
 
 #[test]
+fn a_node_that_never_ran_has_not_compared() {
+    let rig = Rig::cold(bootstrap(1, 1), vec![plain_node()]);
+    assert_eq!([1, 2].map(|node| rig.has_compared(node)), [false; 2]);
+}
+
+/// Its process still runs, and the epoch ended without it. It can have all of
+/// it, but nobody ever said so.
+#[test]
+fn a_member_that_nobody_heard_from_has_what_is_on_record() {
+    let (mut rig, key, [old, other, last]) = started_again();
+    let command = rig.decided(key, &[(other, tail(true, 5, 0))]);
+    rig.by(other, command).expect("one is enough");
+    let spares = (1..=5).filter(|node| ![old, other, last].contains(node));
+    let whole = [range(1, 5)];
+    let copies: Vec<(u64, &[OffsetRange])> = spares
+        .chain([other])
+        .map(|node| (node, &whole[..]))
+        .collect();
+    let command = rig.recovered(key, &copies);
+    rig.by(other, command).expect("three have it");
+    assert_eq!(rig.epoch(key).on_record(NodeId(last)), []);
+    assert!((1..=5).all(|node| rig.has_compared(node)));
+    let state = rig.registry.state().expect("a cluster");
+    let epoch = &state.shards[0].epochs[0];
+    let sure = |node| epoch.sure_copies(&rig.epoch(key), rig.incarnation(node));
+    assert_eq!((sure(other), sure(last)), (whole.to_vec(), vec![]));
+}
+
+#[test]
 fn a_late_word_changes_nothing() {
     let (mut rig, key, [a, ..]) = three_holders();
     let other = hand_over(&mut rig, 5);
@@ -329,6 +358,19 @@ fn a_late_word_changes_nothing() {
     assert_eq!(rig.by(a, all_told), Ok(Applied::Compared));
     assert!(!rig.has_compared(a));
     rig.compare(a, &[(key, &[range(7, 7)])]);
+
+    // Nor has it told all if it takes another word for its last one, even if it
+    // has seen all that is on record.
+    rig.boot(a);
+    let mut wrong = rig.compared(a, &[(key, &[])], true);
+    let Command::Compared { epochs, .. } = &mut wrong else {
+        unreachable!("made above")
+    };
+    epochs[0].seen = Slot(0);
+    assert_eq!(rig.by(a, wrong), Ok(Applied::Compared));
+    assert_eq!(rig.lacks(key, a).0, [range(7, 7)]);
+    assert!(!rig.has_compared(a));
+    rig.compare(a, &[]);
 
     // Two in one entry are no different.
     let both = [range(4, 4), range(5, 5)].map(|r| rig.compared(a, &[(key, &[r])], false));
@@ -659,6 +701,11 @@ fn after_a_recovery_nobody_has_compared_and_all_lack_what_they_said() {
     let (mut rig, _) = go_on(&rig, &plan(&[voter], &[b]));
     assert!((1..=7).all(|node| !rig.has_compared(node)));
     assert_eq!(rig.lacks(key, a), said);
+    let mut odd = rig.registry.clone();
+    odd.edit(|state| state.nodes.get_mut(&NodeId(a)).expect("a node").to_compare = None);
+    let restored = Registry::from_snapshot(&odd.snapshot());
+    let is_refused = matches!(restored, Err(SnapshotError::Inconsistent(_)));
+    assert!(is_refused, "{restored:?}");
     // The last word of a process of the generation before.
     let Command::Compared { holder, .. } = last else {
         unreachable!("made above")
