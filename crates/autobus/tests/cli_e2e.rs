@@ -18,7 +18,7 @@ use autobus_core::position::{Cursor, Position};
 use autobus_core::queue::QueueName;
 use autobus_nats::{IngressHandle, NKeySeed, Server, ServerConfig};
 use bytes::Bytes;
-use stub::StubBackend;
+use stub::{StubBackend, plain_epoch, plain_node};
 use tempfile::tempdir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_autobus");
@@ -1432,12 +1432,12 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
     use std::collections::BTreeMap;
 
     use autobus_core::id::{
-        ClientKey, EpochKey, Incarnation, JoinToken, NodeId, NodeKey, ReplicaId, Roles, ShardId,
-        Slot, TokenId,
+        ClientKey, EpochKey, Incarnation, JoinToken, NodeId, ReplicaId, Roles, ShardId, Slot,
+        TokenId,
     };
     use autobus_core::registry::{
-        ClusterView, Command as RegCommand, EpochView, KeyAuthor, KeyView, NodeState, NodeView,
-        Phase, Rebind, RegistryView, Rejected, Settings, ShardView, TokenView,
+        ClusterView, Command as RegCommand, EpochView, KeyAuthor, KeyView, NodeView, Rebind,
+        RegistryView, Rejected, Settings, ShardView, TokenView,
     };
     use autobus_nats::{
         ClusterInfoResponse, KeyListResponse, NodeListResponse, NodePromoteResponse,
@@ -1463,22 +1463,11 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
                 zone: Some(format!("z{id}")),
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(5 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -1496,27 +1485,15 @@ async fn cli_admin_info_node_list_promote_shard_and_token_create_end_to_end() {
         shard: ShardId(0),
         current: Some(s0_key),
         epochs: vec![Arc::new(EpochView {
-            key: s0_key,
-            sequencer: inc(1, 6),
-            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
-            dedup_window_ms: 120_000,
             created: Slot(10),
-            floor: Offset::ZERO,
-            superseded: None,
-            phase: Phase::Open,
             last_transition_ms: 1_000,
-            fenced: Vec::new(),
             committed_prefix: Offset::new(12).expect("o"),
             durable: vec![
                 Offset::new(12).expect("o"),
                 Offset::new(12).expect("o"),
                 Offset::new(12).expect("o"),
             ],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(s0_key, inc(1, 6), vec![inc(1, 6), inc(2, 7), inc(3, 8)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -2411,13 +2388,11 @@ async fn pub_and_read_retry_503_on_connect_and_treat_other_http_refusals_as_fina
 async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
     use std::collections::BTreeMap;
 
-    use autobus_core::id::{
-        EpochKey, Incarnation, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
-    };
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
     use autobus_core::ingress::AdminError;
     use autobus_core::registry::{
-        ClusterView, Command as RegCommand, EpochView, NodeState, NodeView, Phase, RegistryView,
-        Rejected, Settings, ShardView, StopEvidence,
+        ClusterView, Command as RegCommand, EpochView, NodeView, Phase, RegistryView, Rejected,
+        Settings, ShardView, StopEvidence,
     };
     use autobus_nats::{MAX_OPERATOR_REASON_BYTES, ShardConfirmStopResponse};
 
@@ -2445,22 +2420,10 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 17_000 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -2479,12 +2442,7 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
         current: Some(ep2_key),
         epochs: vec![
             Arc::new(EpochView {
-                key: ep1_key,
-                sequencer: inc(1, 11),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(20),
-                floor: Offset::ZERO,
                 superseded: Some(Slot(30)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
@@ -2495,30 +2453,20 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
                     Offset::new(10).expect("o"),
                     Offset::new(10).expect("o"),
                 ],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(
+                    ep1_key,
+                    inc(1, 11),
+                    vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                )
             }),
             Arc::new(EpochView {
-                key: ep2_key,
-                sequencer: inc(2, 12),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(30),
-                floor: Offset::ZERO,
-                superseded: None,
-                phase: Phase::Open,
                 last_transition_ms: 10_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(
+                    ep2_key,
+                    inc(2, 12),
+                    vec![inc(1, 11), inc(2, 12), inc(3, 13)],
+                )
             }),
         ],
         high_water: Epoch::new(2),
@@ -3061,14 +3009,14 @@ async fn cli_shard_confirm_stop_arguments_exit_codes_and_rejections() {
 #[tokio::test]
 async fn cli_shard_evidence_inspection_and_abandon_epoch() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::ingress::AdminError;
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
         Abandoned, ClusterView, Command as RegistryCommand, EpochEvidence, EpochView, FenceReceipt,
-        ForcedLoss, MemberEvidence, NodeState, NodeView, Phase, RegistryView, RepairReceipt,
-        Settings, ShardView, StopEvidence, TailReport,
+        ForcedLoss, MemberEvidence, NodeView, Phase, RegistryView, RepairReceipt, Settings,
+        ShardView, StopEvidence, TailReport,
     };
     use autobus_nats::{
         MAX_OPERATOR_REASON_BYTES, ShardAbandonEpochResponse, ShardInfoResponse, ShardListResponse,
@@ -3104,22 +3052,10 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 18_000 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -3155,22 +3091,14 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         current: Some(s0_k2),
         epochs: vec![
             Arc::new(EpochView {
-                key: s0_k1,
-                sequencer: inc(1, 11),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(20),
-                floor: Offset::ZERO,
                 superseded: Some(Slot(30)),
                 phase: Phase::Decided,
                 last_transition_ms: 10_000,
                 fenced: vec![NodeId(1)],
                 committed_prefix: off(40),
                 durable: vec![off(40), off(20), off(20)],
-                decision: None,
                 stopped: true,
-                recovered: None,
-                locations: Vec::new(),
                 evidence: Arc::new(EpochEvidence {
                     members: vec![
                         MemberEvidence {
@@ -3221,25 +3149,12 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
                         reason: abandon_secret.into(),
                     }),
                 }),
+                ..plain_epoch(s0_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
             }),
             Arc::new(EpochView {
-                key: s0_k2,
-                sequencer: inc(2, 12),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(4, 14)],
-                dedup_window_ms: 120_000,
                 created: Slot(30),
-                floor: Offset::ZERO,
-                superseded: None,
-                phase: Phase::Open,
                 last_transition_ms: 10_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(s0_k2, inc(2, 12), vec![inc(1, 11), inc(2, 12), inc(4, 14)])
             }),
         ],
         high_water: Epoch::new(2),
@@ -3258,42 +3173,16 @@ async fn cli_shard_evidence_inspection_and_abandon_epoch() {
         current: Some(s1_k2),
         epochs: vec![
             Arc::new(EpochView {
-                key: s1_k1,
-                sequencer: inc(1, 11),
-                replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-                dedup_window_ms: 120_000,
                 created: Slot(20),
-                floor: Offset::ZERO,
                 superseded: Some(Slot(35)),
                 phase: Phase::Closing,
                 last_transition_ms: 12_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(s1_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
             }),
             Arc::new(EpochView {
-                key: s1_k2,
-                sequencer: inc(4, 14),
-                replicas: vec![inc(2, 12), inc(3, 13), inc(4, 14)],
-                dedup_window_ms: 120_000,
                 created: Slot(35),
-                floor: Offset::ZERO,
-                superseded: None,
-                phase: Phase::Open,
                 last_transition_ms: 12_000,
-                fenced: Vec::new(),
-                committed_prefix: Offset::ZERO,
-                durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
-                decision: None,
-                stopped: false,
-                recovered: None,
-                locations: Vec::new(),
-                evidence: Arc::default(),
+                ..plain_epoch(s1_k2, inc(4, 14), vec![inc(2, 12), inc(3, 13), inc(4, 14)])
             }),
         ],
         high_water: Epoch::new(2),
@@ -4194,14 +4083,13 @@ async fn cli_shard_confirm_stop_against_real_node() {
 #[tokio::test]
 async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stub() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::ingress::AdminError;
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
         ClusterView, Command as RegistryCommand, Decision, EpochEvidence, EpochView, FenceReceipt,
-        Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
-        TailReport,
+        Location, MemberEvidence, NodeView, Phase, RegistryView, Settings, ShardView, TailReport,
     };
     use autobus_nats::ShardForceEndResponse;
     use std::collections::BTreeMap;
@@ -4233,22 +4121,11 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_000 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -4264,22 +4141,14 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: s0_k1,
-            sequencer: inc(1, 11),
-            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Fenced,
             last_transition_ms: 10_000,
             fenced: vec![NodeId(1), NodeId(2)],
             committed_prefix: off(80),
             durable: vec![off(100), off(80), off(50)],
-            decision: None,
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -4324,6 +4193,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(s0_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -4345,12 +4215,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: s1_k1,
-            sequencer: inc(1, 11),
-            replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -4369,8 +4234,6 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 retained_bytes: Some(2_048),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -4418,6 +4281,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(s1_k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -4992,7 +4856,7 @@ async fn cli_shard_force_end_reviews_confirms_and_handles_rejections_against_stu
 #[tokio::test]
 async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_against_stub() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
@@ -5028,86 +4892,42 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_600 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
     nodes.insert(
         NodeId(4),
         NodeView {
-            replica: ReplicaId(4),
-            rebind: None,
-            key: NodeKey([4; 32]),
             url: "ws://127.0.0.1:19604".into(),
-            zone: None,
             roles: Roles::STORAGE,
             weight: 10,
-            state: NodeState::Active,
-            changed: Slot(1),
-            full: false,
-            up: true,
             boot: Some(Slot(14)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(4)
         },
     );
     nodes.insert(
         NodeId(5),
         NodeView {
-            replica: ReplicaId(5),
-            rebind: None,
-            key: NodeKey([5; 32]),
             url: "ws://127.0.0.1:19605".into(),
-            zone: None,
             roles: Roles::STORAGE,
             weight: 0,
             state: NodeState::Draining,
-            changed: Slot(1),
-            full: false,
-            up: true,
             boot: Some(Slot(15)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(5)
         },
     );
     nodes.insert(
         NodeId(6),
         NodeView {
-            replica: ReplicaId(6),
-            rebind: None,
-            key: NodeKey([6; 32]),
             url: "ws://127.0.0.1:19606".into(),
-            zone: None,
             roles: Roles::SEQUENCER,
             weight: 0,
-            state: NodeState::Active,
-            changed: Slot(1),
-            full: false,
-            up: true,
             boot: Some(Slot(16)),
-            binary: None,
-            stopped: false,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(6)
         },
     );
 
@@ -5122,12 +4942,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
         epoch: Epoch::new(2).expect("epoch 2"),
     };
     let ep1 = Arc::new(EpochView {
-        key: k1,
-        sequencer: inc(1, 11),
-        replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-        dedup_window_ms: 120_000,
         created: Slot(10),
-        floor: Offset::ZERO,
         superseded: Some(Slot(15)),
         phase: Phase::Recovered,
         last_transition_ms: 5_000,
@@ -5151,23 +4966,17 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             node: NodeId(1),
             range: range(1, 10),
         }],
-        evidence: Arc::default(),
+        ..plain_epoch(k1, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
     });
     // Epoch 2 is Decided (end=7, retained_bytes=None) with source node 1 (1..=7),
     // but node 1 withdrew 5:5 in its latest tail report (tail=4, beyond=[6:7],
     // unavailable=[5:5]), leaving nobody on record for 5:5 while every node is UP.
     let ep2 = Arc::new(EpochView {
-        key: k2,
-        sequencer: inc(1, 11),
-        replicas: vec![inc(1, 11), inc(2, 12), inc(3, 13)],
-        dedup_window_ms: 120_000,
         created: Slot(20),
-        floor: Offset::ZERO,
         superseded: Some(Slot(25)),
         phase: Phase::Decided,
         last_transition_ms: 10_000,
         fenced: vec![NodeId(1), NodeId(2), NodeId(3)],
-        committed_prefix: Offset::ZERO,
         durable: vec![off(4), off(4), off(4)],
         decision: Some(Decision {
             decided_at: Slot(26),
@@ -5181,8 +4990,6 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             retained_bytes: None,
         }),
         stopped: true,
-        recovered: None,
-        locations: Vec::new(),
         evidence: Arc::new(EpochEvidence {
             members: vec![
                 MemberEvidence {
@@ -5230,6 +5037,7 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
             ],
             ..EpochEvidence::default()
         }),
+        ..plain_epoch(k2, inc(1, 11), vec![inc(1, 11), inc(2, 12), inc(3, 13)])
     });
 
     backend.set_registry_view(Some(Arc::new(RegistryView {
@@ -5605,13 +5413,12 @@ async fn cli_shard_force_end_range_with_no_holder_on_record_and_all_nodes_up_aga
 async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_replays_idempotently()
  {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
         ClusterView, Command as RegistryCommand, Decision, EpochEvidence, EpochView, FenceReceipt,
-        Location, MemberEvidence, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
-        TailReport,
+        Location, MemberEvidence, NodeView, Phase, RegistryView, Settings, ShardView, TailReport,
     };
     use std::collections::BTreeMap;
 
@@ -5664,22 +5471,11 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 19_500 + id),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
                 up: id != 3,
                 boot: Some(Slot(10 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -5690,23 +5486,13 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: mk_key(0),
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Closing,
             last_transition_ms: 10_000,
-            fenced: Vec::new(),
             committed_prefix: off(30),
             durable: vec![off(30), off(30), off(30)],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(mk_key(0), inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5724,22 +5510,14 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k1,
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Fenced,
             last_transition_ms: 10_000,
             fenced: vec![NodeId(1), NodeId(2)],
             committed_prefix: off(60),
             durable: vec![off(80), off(60), off(50)],
-            decision: None,
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5756,6 +5534,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k1, inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5774,12 +5553,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(2),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k2,
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -5808,8 +5582,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 retained_bytes: Some(10_000),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5830,6 +5602,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k2, inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5847,12 +5620,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(3),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k3,
-            sequencer: inc(1, 11),
-            replicas: reps.clone(),
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -5881,8 +5649,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 retained_bytes: Some(10_000),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5903,6 +5669,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k3, inc(1, 11), reps.clone())
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -5920,12 +5687,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
         shard: ShardId(4),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k4,
-            sequencer: inc(1, 11),
-            replicas: reps,
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(20)),
             phase: Phase::Decided,
             last_transition_ms: 10_000,
@@ -5954,8 +5716,6 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 retained_bytes: Some(6_000),
             }),
             stopped: true,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -5976,6 +5736,7 @@ async fn cli_shard_force_end_plan_races_completed_repair_rejects_bad_plans_and_r
                 ],
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(k4, inc(1, 11), reps)
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -8133,11 +7894,9 @@ fn build_cli_ops_view(
 ) -> autobus_core::registry::RegistryView {
     use std::collections::BTreeMap;
 
-    use autobus_core::id::{
-        EpochKey, Incarnation, NodeId, NodeKey, ReplicaId, Roles, ShardId, Slot,
-    };
+    use autobus_core::id::{EpochKey, Incarnation, NodeId, ReplicaId, ShardId, Slot};
     use autobus_core::registry::{
-        ClusterView, EpochView, NodeState, NodeView, Phase, RegistryView, Settings, ShardView,
+        ClusterView, EpochView, NodeView, RegistryView, Settings, ShardView,
     };
 
     let inc = |node: u64, slot: u64| Incarnation {
@@ -8153,22 +7912,13 @@ fn build_cli_ops_view(
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://node-{id}.example:7422"),
                 zone: Some(format!("az-{id}")),
-                roles: Roles::ALL,
                 weight: 10,
-                state: NodeState::Active,
                 changed: Slot(10 + id),
                 full: id == 4,
-                up: true,
                 boot: Some(Slot(5 + id)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -8182,23 +7932,11 @@ fn build_cli_ops_view(
         shard: ShardId(0),
         current: Some(k0),
         epochs: vec![Arc::new(EpochView {
-            key: k0,
-            sequencer: inc(1, 6),
-            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
-            superseded: None,
-            phase: Phase::Open,
             last_transition_ms: 10_000,
-            fenced: Vec::new(),
             committed_prefix: off(10),
             durable: vec![off(10); 3],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(k0, inc(1, 6), vec![inc(1, 6), inc(2, 7), inc(3, 8)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -8219,23 +7957,11 @@ fn build_cli_ops_view(
         shard: ShardId(1),
         current: Some(k1),
         epochs: vec![Arc::new(EpochView {
-            key: k1,
-            sequencer: inc(3, 8),
-            replicas: vec![inc(1, 6), inc(2, 7), inc(3, 8)],
-            dedup_window_ms: 120_000,
             created: Slot(21),
-            floor: Offset::ZERO,
-            superseded: None,
-            phase: Phase::Open,
             last_transition_ms: 10_000,
-            fenced: Vec::new(),
             committed_prefix: off(5),
             durable: vec![off(5); 3],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::default(),
+            ..plain_epoch(k1, inc(3, 8), vec![inc(1, 6), inc(2, 7), inc(3, 8)])
         })],
         high_water: Some(Epoch::FIRST),
         trim: None,
@@ -9990,9 +9716,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
 
 #[tokio::test]
 async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
-    use std::collections::BTreeMap;
-
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot, TokenId};
+    use autobus_core::id::{NodeId, Roles, Slot, TokenId};
     use autobus_core::ingress::AdminError;
     use autobus_core::registry::{KeyAuthor, KeyView, NodeState, NodeView, Rebalance, TokenView};
     use autobus_nats::{
@@ -10085,22 +9809,15 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
         nodes.insert(
             NodeId(5),
             NodeView {
-                replica: ReplicaId(5),
-                rebind: None,
-                key: NodeKey([5; 32]),
                 url: "ws://127.0.0.1:7425".into(),
                 zone: Some("z3".into()),
                 roles: Roles::STORAGE,
                 weight: 10,
                 state: NodeState::Removed,
                 changed: Slot(15),
-                full: false,
                 up: false,
                 boot: None,
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(5)
             },
         );
         let keys = Arc::make_mut(&mut view.keys);
@@ -11737,7 +11454,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
     use std::collections::BTreeMap;
 
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
@@ -11778,22 +11495,14 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("ws://127.0.0.1:{}", 18_200 + id),
-                zone: None,
-                roles: autobus_core::id::Roles::ALL,
                 weight: 10,
                 state,
                 changed: Slot(50),
-                full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
-                binary: None,
                 stopped: !up,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -11808,12 +11517,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k0,
-            sequencer: inc(gen1, 2, 12),
-            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(50)),
             phase: Phase::Fenced,
             last_transition_ms: 1_000,
@@ -11821,9 +11525,6 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
             committed_prefix: off(50),
             durable: vec![off(100), Offset::ZERO, off(80)],
             stopped: true,
-            decision: None,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -11862,6 +11563,11 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                k0,
+                inc(gen1, 2, 12),
+                vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -11883,22 +11589,12 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k1,
-            sequencer: inc(gen1, 2, 12),
-            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(50)),
             phase: Phase::Fenced,
             last_transition_ms: 1_000,
             fenced: vec![NodeId(1), NodeId(3)],
-            committed_prefix: Offset::ZERO,
-            durable: vec![Offset::ZERO, Offset::ZERO, Offset::ZERO],
             stopped: true,
-            decision: None,
-            recovered: None,
-            locations: Vec::new(),
             evidence: Arc::new(EpochEvidence {
                 members: vec![
                     MemberEvidence {
@@ -11937,6 +11633,11 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                k1,
+                inc(gen1, 2, 12),
+                vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -11958,12 +11659,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
         shard: ShardId(2),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: k2,
-            sequencer: inc(gen1, 1, 11),
-            replicas: vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Decided,
             last_transition_ms: 1_000,
@@ -11982,7 +11678,6 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }],
                 retained_bytes: Some(6_000),
             }),
-            recovered: None,
             locations: vec![Location {
                 node: NodeId(5),
                 range: range(41, 60),
@@ -12038,6 +11733,11 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                k2,
+                inc(gen1, 1, 11),
+                vec![inc(gen1, 1, 11), inc(gen1, 2, 12), inc(gen1, 3, 13)],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -12267,7 +11967,7 @@ async fn cli_force_end_cut_off_epochs_and_non_member_holders_across_generations(
 #[tokio::test]
 async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisite() {
     use autobus_core::id::{
-        Epoch, EpochKey, Incarnation, NodeId, NodeKey, Offset, ReplicaId, Roles, ShardId, Slot,
+        Epoch, EpochKey, Incarnation, NodeId, Offset, ReplicaId, ShardId, Slot,
     };
     use autobus_core::range::OffsetRange;
     use autobus_core::registry::{
@@ -12304,22 +12004,14 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
                 state,
                 changed: Slot(50),
-                full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
-                binary: None,
                 stopped: !up,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -12330,20 +12022,10 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
         shard: ShardId(0),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: EpochKey {
-                generation: gen1,
-                shard: ShardId(0),
-                epoch: Epoch::FIRST,
-            },
-            sequencer: inc(gen1, 1, 11),
-            replicas: vec![inc(gen1, 1, 11), n2_g1],
-            dedup_window_ms: 120_000,
             created: Slot(15),
-            floor: Offset::ZERO,
             superseded: Some(Slot(30)),
             phase: Phase::Recovered,
             last_transition_ms: 1_000,
-            fenced: Vec::new(),
             committed_prefix: off(30),
             durable: vec![off(10), off(30)],
             stopped: true,
@@ -12383,6 +12065,15 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
                 }),
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                EpochKey {
+                    generation: gen1,
+                    shard: ShardId(0),
+                    epoch: Epoch::FIRST,
+                },
+                inc(gen1, 1, 11),
+                vec![inc(gen1, 1, 11), n2_g1],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -12402,23 +12093,12 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
         shard: ShardId(1),
         current: None,
         epochs: vec![Arc::new(EpochView {
-            key: EpochKey {
-                generation: gen2,
-                shard: ShardId(1),
-                epoch: Epoch::FIRST,
-            },
-            sequencer: n3_g2,
-            replicas: vec![n2_g1, n3_g2],
-            dedup_window_ms: 120_000,
             created: Slot(55),
-            floor: Offset::ZERO,
             superseded: Some(Slot(58)),
             phase: Phase::Recovered,
             last_transition_ms: 2_000,
-            fenced: Vec::new(),
             committed_prefix: off(20),
             durable: vec![off(20), Offset::ZERO],
-            stopped: false,
             decision: Some(Decision {
                 decided_at: Slot(59),
                 version: 0,
@@ -12440,6 +12120,15 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
                 stop: None,
                 ..EpochEvidence::default()
             }),
+            ..plain_epoch(
+                EpochKey {
+                    generation: gen2,
+                    shard: ShardId(1),
+                    epoch: Epoch::FIRST,
+                },
+                n3_g2,
+                vec![n2_g1, n3_g2],
+            )
         })],
         high_water: Epoch::new(1),
         trim: None,
@@ -12632,7 +12321,7 @@ async fn cli_force_end_plan_handles_recovered_epochs_and_confirm_stop_prerequisi
 
 #[tokio::test]
 async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::id::{NodeId, ReplicaId, Slot};
     use autobus_core::registry::{
         ClusterView, KeyView, NodeState, NodeView, RegistryView, Settings,
     };
@@ -12659,22 +12348,14 @@ async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
         nodes.insert(
             NodeId(id),
             NodeView {
-                replica: ReplicaId(id as u32),
-                rebind: None,
-                key: NodeKey([id as u8; 32]),
                 url: format!("wss://n{id}.example.com:7422"),
-                zone: None,
-                roles: Roles::ALL,
                 weight: 10,
                 state,
                 changed: Slot(50),
-                full: false,
                 up,
                 boot: Some(Slot(boot_slot)),
-                binary: None,
                 stopped: !up,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..plain_node(id)
             },
         );
     }
@@ -12928,8 +12609,8 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
         EpochKey, Incarnation, NodeId, NodeKey, Paths, ReplicaId, Roles, ShardId, Slot,
     };
     use autobus_core::registry::{
-        BinaryVersion, ClusterView, EpochEvidence, EpochView, NodeState, NodeView, Phase, Rebind,
-        RegistryView, Settings, ShardView, Suspicion,
+        BinaryVersion, ClusterView, EpochView, NodeState, NodeView, Rebind, RegistryView, Settings,
+        ShardView, Suspicion,
     };
 
     let dir = tempdir().expect("tempdir");
@@ -12952,23 +12633,13 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             epoch: Epoch::FIRST,
         };
         let ep = Arc::new(EpochView {
-            key,
-            phase: Phase::Open,
-            sequencer: inc(seq, 10 + seq),
-            replicas: reps.iter().map(|&r| inc(r, 10 + r)).collect(),
-            dedup_window_ms: 120_000,
             created: Slot(20),
-            floor: Offset::ZERO,
-            superseded: None,
             last_transition_ms: 2_000,
-            fenced: Vec::new(),
-            committed_prefix: Offset::ZERO,
-            durable: vec![Offset::ZERO; reps.len()],
-            decision: None,
-            stopped: false,
-            recovered: None,
-            locations: Vec::new(),
-            evidence: Arc::new(EpochEvidence::default()),
+            ..plain_epoch(
+                key,
+                inc(seq, 10 + seq),
+                reps.iter().map(|&r| inc(r, 10 + r)).collect(),
+            )
         });
         (key, ep)
     };
@@ -12977,7 +12648,6 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     nodes.insert(
         NodeId(1),
         NodeView {
-            replica: ReplicaId(1),
             rebind: Some(Rebind {
                 operation: [0xaa; 16],
                 previous: ReplicaId(9),
@@ -12985,20 +12655,15 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
             key: NodeKey([0x11; 32]),
             url: "ws://127.0.0.1:9101".into(),
             zone: Some("az-a".into()),
-            roles: Roles::ALL,
             weight: 2,
-            state: NodeState::Active,
             changed: Slot(4),
-            full: false,
-            up: true,
             boot: Some(Slot(11)),
             binary: Some(BinaryVersion {
                 name: "0.1.0".into(),
                 max_cluster: 1,
             }),
-            stopped: false,
-            suspected_by: BTreeMap::new(),
             banned: vec![inc(1, 2)],
+            ..plain_node(1)
         },
     );
     let mut n2_susp = BTreeMap::new();
@@ -13013,46 +12678,33 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
     nodes.insert(
         NodeId(2),
         NodeView {
-            replica: ReplicaId(2),
-            rebind: None,
             key: NodeKey([0x22; 32]),
             url: "ws://127.0.0.1:9102".into(),
             zone: Some("az-b".into()),
             roles: Roles::STORAGE,
-            weight: 1,
             state: NodeState::Draining,
             changed: Slot(7),
             full: true,
-            up: true,
             boot: Some(Slot(12)),
             binary: Some(BinaryVersion {
                 name: "0.2.0".into(),
                 max_cluster: 2,
             }),
-            stopped: false,
             suspected_by: n2_susp,
-            banned: Vec::new(),
+            ..plain_node(2)
         },
     );
     nodes.insert(
         NodeId(3),
         NodeView {
-            replica: ReplicaId(3),
-            rebind: None,
             key: NodeKey([0x33; 32]),
             url: "ws://127.0.0.1:9103".into(),
-            zone: None,
-            roles: Roles::ALL,
-            weight: 1,
             state: NodeState::Blocked,
             changed: Slot(9),
-            full: false,
             up: false,
             boot: None,
-            binary: None,
             stopped: true,
-            suspected_by: BTreeMap::new(),
-            banned: Vec::new(),
+            ..plain_node(3)
         },
     );
 
@@ -13269,7 +12921,7 @@ async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_err
 async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use autobus_core::id::{NodeId, NodeKey, ReplicaId, Roles, Slot};
+    use autobus_core::id::{NodeId, ReplicaId, Slot};
     use autobus_core::ingress::AdminError;
     use autobus_core::registry::{
         BinaryVersion, ClusterView, NodeState, NodeView, RegistryView, Settings,
@@ -13287,16 +12939,9 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     let reader = read_path.to_str().expect("utf8");
 
     let mk_node = |id: u64, state: NodeState, up: bool, binary: Option<(&str, u32)>| NodeView {
-        replica: ReplicaId(id as u32),
-        rebind: None,
-        key: NodeKey([id as u8; 32]),
         url: format!("ws://127.0.0.1:{}", 19_800 + id),
-        zone: None,
-        roles: Roles::ALL,
         weight: 10,
         state,
-        changed: Slot(1),
-        full: false,
         up,
         boot: binary.map(|_| Slot(10 + id)),
         binary: binary.map(|(name, max_cluster)| BinaryVersion {
@@ -13304,8 +12949,7 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
             max_cluster,
         }),
         stopped: !up,
-        suspected_by: BTreeMap::new(),
-        banned: Vec::new(),
+        ..plain_node(id)
     };
 
     let set_view = |cluster_version: u32, nodes: Vec<(u64, NodeView)>| {
