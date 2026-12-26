@@ -2015,6 +2015,49 @@ fn a_copy_does_not_wait_for_the_original_to_go() {
     assert!(machine.commands().is_empty());
 }
 
+// Another voter may not have found the original, and then the boot of the copy
+// is applied after all.
+#[test]
+fn a_copy_never_goes_on_from_a_boot_of_its_own() {
+    let mut machine = Machine::init();
+    let boot = machine.core().boot().expect("booted").boot_slot;
+    machine.stop();
+    machine.make();
+    let refusal = Answer::Refuse(SubmitError::Running { boot });
+    machine.durable.borrow_mut().answer_next = Some(refusal);
+    machine.core().poll();
+    let start = Start {
+        after: Some(boot),
+        nonce: [machine.starts; 16],
+    };
+    assert_eq!(machine.core().take_errand(), Some(Errand::Note(start)));
+    machine.unsettled.carry_out(Errand::Note(start));
+    machine.core().recorded(true);
+    machine.core().poll();
+    // It does not end before the start is forgotten, also not if it is told to.
+    machine.core().stop();
+    assert_eq!(machine.core().status(), Status::Booting);
+    assert_eq!(machine.core().take_errand(), Some(Errand::Forget));
+    machine.unsettled.carry_out(Errand::Forget);
+    machine.core().recorded(true);
+    let ended = Status::Halted(HaltReason::RunsElsewhere { boot });
+    assert_eq!(machine.core().status(), ended);
+    machine.kill();
+    let late = Command::Boot {
+        generation: GENERATION,
+        node: NODE,
+        expected_prev: Some(boot),
+        nonce: start.nonce,
+        binary_version: "0.1.0".to_owned(),
+        max_cluster_version: 1,
+    };
+    machine.durable.borrow_mut().foreign.push_back(vec![late]);
+    machine.start();
+    let status = machine.core().status();
+    let is_known = matches!(status, Status::Halted(HaltReason::Superseded { .. }));
+    assert!(is_known, "{status:?}");
+}
+
 #[test]
 fn another_boot_of_the_node_halts_this_process() {
     let mut machine = Machine::init();

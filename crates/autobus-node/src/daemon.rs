@@ -1495,10 +1495,6 @@ pub async fn run(
                  after {SCHEMA_VERSION}: start the node with a newer one"
         ))),
         (Status::Halted(HaltReason::RunsElsewhere { .. }), _) => {
-            // This is a copy, and its boot can be applied all the same, by a
-            // voter that did not find the original. No later start of it may
-            // take that for its own.
-            starts::forget(&meta)?;
             let view = handle.view();
             let known = view.as_ref().and_then(|view| view.nodes.get(&node_id));
             let url = known.map_or(&url, |known| &known.url);
