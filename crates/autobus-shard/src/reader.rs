@@ -657,7 +657,7 @@ fn first_unrecovered(shard: &ShardView) -> Option<usize> {
 // its proven commit, capped at the end once that is fixed, and never into
 // a declared loss. The gap for a loss is reported only after recovery, so
 // a reader waits in front of it rather than being served stale bytes.
-fn unrecovered_limit(epoch: &EpochView) -> Offset {
+pub(crate) fn unrecovered_limit(epoch: &EpochView) -> Offset {
     let Some(decision) = &epoch.decision else {
         return epoch.committed_prefix;
     };
