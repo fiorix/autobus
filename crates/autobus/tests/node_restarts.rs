@@ -726,23 +726,40 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     };
     let two = Node::start(&second);
     let known = look(&|node| node["up"] == true);
-    let rebind = |ends_well: bool| {
+    let rebind_at = |seed: &str, data: &Path, ends_well: bool| {
         let out = Command::new(BIN)
-            .args(["--json", "local", "rebind-registry", "--seed"])
-            .args([&client.server, "--data", &text(&second)])
+            .args(["--json", "local", "rebind-registry", "--seed", seed])
+            .args(["--data", &text(data)])
             .output()
             .expect("the command runs");
         assert_eq!(out.status.success(), ends_well, "{out:?}");
         out
     };
+    let rebind = |ends_well| rebind_at(&client.server, &second, ends_well);
     // Not while it runs.
     rebind(false);
     two.stop_gracefully();
+    // Nobody answers there, so the node cannot know what became of it. As
+    // long as it has its registry, it runs like before.
+    let nobody = format!("ws://127.0.0.1:{}", free_port());
+    rebind_at(&nobody, &second, false);
+    let two = Node::start(&second);
+    look(&|node| node["up"] == true && node["replica_id"] == known["replica_id"]);
+    two.stop_gracefully();
 
+    let copy = |to: &str| {
+        let to = dir.join(to);
+        let copied = Command::new("cp").arg("-r").args([&second, &to]).status();
+        assert!(copied.expect("cp runs").success());
+        to
+    };
+    let before_rebind = copy("before-rebind");
     let lost = second.join("registry");
     std::fs::remove_dir_all(&lost).expect("removed");
     let why = refused(&second);
     assert!(why.contains("rebind-registry"), "{why}");
+    // This one has the same operation under way.
+    let twin = copy("twin");
     let rebound = rebind(true);
     let rebound: serde_json::Value = serde_json::from_slice(&rebound.stdout).expect("one object");
     assert_eq!(rebound["node"], 2);
@@ -774,7 +791,18 @@ fn a_node_that_lost_its_registry_goes_on_as_the_same_node() {
     two.stop_gracefully();
     let two = Node::start(&second);
     look(&|node| node["up"] == true && node["replica_id"] == now["replica_id"]);
+    // A copy that asks for the same operation gets no answer to it, neither
+    // while the node runs nor when it has stopped since.
+    let why = |out: std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let refusal = why(rebind_at(&client.server, &twin, false));
+    assert!(refusal.contains("runs elsewhere"), "{refusal}");
     two.stop_gracefully();
+    look(&|node| node["up"] == false);
+    let refusal = why(rebind_at(&client.server, &twin, false));
+    assert!(refusal.contains("another start"), "{refusal}");
+    // One from before that has its registry finds that its ID is retired.
+    let refusal = refused(&before_rebind);
+    assert!(refusal.contains("member ID"), "{refusal}");
     one.stop_gracefully();
     let _ = std::fs::remove_dir_all(&dir);
 }

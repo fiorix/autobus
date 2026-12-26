@@ -2440,6 +2440,13 @@ pub enum HaltReason {
     Storage,
     /// An operator removed the node of this process from the cluster.
     Removed,
+    /// The node of this process has another consensus member ID than the one
+    /// that the process runs with, because it was rebound. The old ID never
+    /// comes back.
+    Rebound {
+        /// The ID that the node has.
+        replica: ReplicaId,
+    },
     /// A disk was asked and answered nothing for too long. It has not
     /// failed: calls on it do not return.
     DiskStuck {

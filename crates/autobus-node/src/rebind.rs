@@ -139,19 +139,15 @@ impl Claim {
     }
 }
 
-/// Refuses to run a node that has asked for a new member ID and does not have
-/// it. The cluster may have given it one, and then takes nothing from the old.
+/// Ends the operation of a node that has the member ID it asked for.
+///
+/// One without an answer stays, and does not keep the node from running. If
+/// the cluster never gave it an ID, it is what it was. If it did, the node
+/// finds that on record before it boots, and ends.
 pub(crate) fn settle(meta: &Path, node: &NodeFile) -> Result<(), Error> {
-    match Claim::find(meta, node)? {
-        None => Ok(()),
-        Some(claim) if claim.is_through(node) => claim.end(),
-        Some(claim) => Err(failed(
-            "run the node in",
-            &claim.meta,
-            "it has asked for a new member ID and has no answer yet: \
-             run local rebind-registry again",
-        )),
-    }
+    let claim = Claim::find(meta, node)?;
+    let through = claim.filter(|claim| claim.is_through(node));
+    through.map_or(Ok(()), Claim::end)
 }
 
 /// Has the node below `data`, which does not run, go on under a new member ID
@@ -423,15 +419,17 @@ mod tests {
         assert!(why.contains("the node votes"), "{why}");
         assert_eq!(place.claim(), None);
         settle(&place.data(), &place.node()).expect("nothing is under way");
-        // Without an answer the node does not run, whatever is said later.
+        // Without an answer it stays, whatever is said later. The node can
+        // run all the same: what it has on record then says what it is.
         for denied in [
             Denied::Unknown("timed out".to_owned()),
             Denied::No("the node votes".to_owned()),
             Denied::Unknown("timed out".to_owned()),
         ] {
             rebind(denied).await;
-            let why = settle(&place.data(), &place.node()).expect_err("under way");
-            assert!(why.to_string().contains("rebind-registry"), "{why}");
+            let claim = place.claim();
+            settle(&place.data(), &place.node()).expect("it can run");
+            assert!(claim.is_some() && place.claim() == claim);
         }
         let asked = asked.into_inner();
         assert_ne!(asked[0], asked[1]);

@@ -1412,6 +1412,14 @@ pub async fn run(
              and a join token"
                 .to_owned(),
         )),
+        (Status::Halted(HaltReason::Rebound { replica }), _) => Err(Error::new(format!(
+            "the cluster gave this node the member ID {} in place of {}, and takes nothing from \
+             the old one. If local rebind-registry was cut off in {}, run it again to finish it. \
+             If the node goes on elsewhere, this is an old copy of it and must not run",
+            replica.0,
+            node.replica,
+            data.display(),
+        ))),
         (other, _) => Err(Error::new(
             hung(other, data, &meta).unwrap_or_else(|| format!("the node ended as {other:?}")),
         )),

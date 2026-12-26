@@ -523,18 +523,7 @@ impl Backend for Handle {
     ) -> impl Future<Output = Result<QueueInfo, ReadError>> + Send {
         let handle = self.clone();
         async move {
-            let about = About::Queue(queue, after);
-            let counted = match handle.count(about.clone()).await {
-                // A node that is up to date may have given the cursor out,
-                // and this one can be behind it.
-                Err(ReadError::InvalidCursor | ReadError::HistoryUnavailable) => {
-                    let fresh = handle.registry().await;
-                    fresh.map_err(|NotReady| ReadError::Unavailable)?;
-                    handle.count(about).await
-                }
-                counted => counted,
-            };
-            match counted? {
+            match handle.count(About::Queue(queue, after)).await? {
                 Counted::Queue(info) => Ok(info),
                 Counted::Names(_) => Err(ReadError::Unavailable),
             }
