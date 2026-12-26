@@ -256,22 +256,15 @@ impl MemberEvidence {
         };
         let said = sound(floor, proven, said).ok_or(refused.clone())?;
         // Both have to be true, each in its boot, whichever comes first.
-        let agree = self
-            .tail
-            .as_ref()
-            .is_none_or(|known| match boot.cmp(&self.reported_by) {
-                Ordering::Greater => can_follow(known, is_own(self.reported_by), &said),
-                Ordering::Less => can_follow(&said, is_own(boot), known),
-                // Nothing says in which order one boot gave them.
-                Ordering::Equal if known.clean && said.clean => known.tail == said.tail,
-                Ordering::Equal => can_follow(known, true, &said) || can_follow(&said, true, known),
-            });
-        if !agree {
-            return Err(refused);
-        }
-        let are_clean = said.clean && self.tail.as_ref().is_some_and(|known| known.clean);
-        let rank = |boot| (are_clean && is_own(boot), boot);
-        if rank(boot) > rank(self.reported_by) {
+        let takes_over = match &self.tail {
+            None => Some(true),
+            Some(known) => match boot.cmp(&self.reported_by) {
+                Ordering::Greater => takes_over(known, is_own(self.reported_by), &said),
+                Ordering::Less => takes_over(&said, is_own(boot), known).map(|over| !over),
+                Ordering::Equal => can_be_of_one(known, &said).then_some(false),
+            },
+        };
+        if takes_over.ok_or(refused)? {
             merged.tail = Some(said);
             merged.reported_by = boot;
         }
@@ -541,19 +534,39 @@ fn sound(floor: Offset, proven: Offset, said: &TailReport) -> Option<TailReport>
     })
 }
 
-// Whether a member of which `known` was reported can report `said` later. A
-// fenced member accepts nothing more: nothing joins a clean tail, it stays or
-// damage takes from it, and nothing makes a dirty one clean. But a later boot
-// than the member can be clean on a copy of the disk that lacks some. So it is
-// held to the member's own word only, which `is_own` says that `known` is, and
-// nothing to that of a copy.
-fn can_follow(known: &TailReport, is_own: bool, said: &TailReport) -> bool {
-    match (known.clean, said.clean) {
-        (true, _) if !is_own => true,
-        (true, true) => said.tail <= known.tail,
-        (true, false) => without(&said.held(), &known.held()).is_empty(),
-        (false, clean) => !clean,
+// Whether what a later boot of a member said stands instead of what an
+// `earlier` one did, which was the member itself if `is_own`. `None` if not
+// both can be true.
+//
+// A fenced member accepts nothing more: nothing joins a clean tail, it stays or
+// damage takes from it, and nothing makes a dirty one clean. But the later boot
+// can run on a copy of the disk. That can be clean with less, or after a dirty
+// one, and is then no news of the member. What a copy said before holds nobody
+// to anything.
+fn takes_over(earlier: &TailReport, is_own: bool, later: &TailReport) -> Option<bool> {
+    match (earlier.clean, later.clean) {
+        (true, _) if is_own && last_held(later) > earlier.tail => None,
+        (true, true) => Some(!is_own),
+        (false, true) => Some(false),
+        (_, false) => Some(true),
     }
+}
+
+// Whether one boot can have said both. Nothing says in which order it did.
+fn can_be_of_one(one: &TailReport, other: &TailReport) -> bool {
+    match (one.clean, other.clean) {
+        (true, true) => one.tail == other.tail,
+        (true, false) => last_held(other) <= one.tail,
+        (false, true) => last_held(one) <= other.tail,
+        (false, false) => true,
+    }
+}
+
+// A copy from before a trim has records that nobody else lists any more. So
+// what a clean tail is held against is the last record and not all of them.
+fn last_held(said: &TailReport) -> Offset {
+    let beyond = said.beyond.last();
+    beyond.map_or(said.tail, |range| range.last())
 }
 
 #[cfg(test)]
@@ -1012,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_boot_cannot_have_more_than_a_clean_tail_or_be_clean_after_dirt() {
+    fn a_later_boot_cannot_have_more_than_the_clean_tail_of_the_member() {
         let refused = Err(Rejected::Contradiction { node: NodeId(1) });
         // What a boot of the first member said, and then another. Its own is
         // the first.
@@ -1036,10 +1049,6 @@ mod tests {
             let known = (own, report(true, 8));
             assert_eq!(tail(after(known, (later, said.clone()))), said);
         }
-        for first in [own, later] {
-            let known = (first, report(false, 8));
-            assert_eq!(after(known, (6, report(true, 8))), refused);
-        }
         // What an earlier boot said was true then: that it was clean, or
         // held more, is no contradiction to a dirty tail.
         for said in [report(true, 8), report(false, 9)] {
@@ -1048,12 +1057,10 @@ mod tests {
                 assert_eq!(tail(after(known, (boot, said.clone()))), report(false, 6));
             }
         }
-        // But a clean tail follows neither less of the member itself, nor one
-        // that was not clean, also where the earlier report comes late.
-        for said in [report(true, 5), report(false, 9)] {
-            let known = (later, report(true, 6));
-            assert_eq!(after(known, (own, said)), refused);
-        }
+        // But none has more than the member itself, also where that report
+        // comes late.
+        let known = (later, report(true, 6));
+        assert_eq!(after(known, (own, report(true, 5))), refused);
         let known = (later, report(false, 9));
         assert_eq!(after(known, (own, report(true, 8))), refused);
         // Two reports of one boot may have been given in either order. The
@@ -1103,6 +1110,26 @@ mod tests {
                 assert_eq!(said.reported_by, Some(Slot(6)));
                 assert_eq!(said.tail, Some(report(clean, 8)));
             }
+        }
+        // A copy can be clean where the disk is not any more. That is no news
+        // of the member.
+        for first in [1, 4] {
+            let damaged = answer_of(1, first, report(false, 6));
+            for said in [after(&damaged, &short(true)), after(&short(true), &damaged)] {
+                assert_eq!(said.reported_by, Some(Slot(first)));
+                assert_eq!(said.tail, Some(report(false, 6)));
+            }
+        }
+        // It can be from before a trim that the member knew of.
+        let mut trimmed = report(true, 8);
+        trimmed.floor = offset(5);
+        let trimmed = answer(1, Some(trimmed));
+        for clean in [true, false] {
+            let said = MemberEvidence::default()
+                .merged(offset(5), Offset::ZERO, &trimmed)
+                .and_then(|known| known.merged(offset(5), Offset::ZERO, &short(clean)));
+            let said = said.expect("no contradiction");
+            assert_eq!(said.is_own(boot(1, 1)), clean);
         }
         // It can end before what is proven, and stays on record as it is.
         let known = MemberEvidence::default().merged(offset(4), offset(6), &short(true));
