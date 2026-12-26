@@ -251,6 +251,7 @@ fn a_late_store_completion_cannot_displace_the_next_epochs_commit() {
     first.committed = offset(1);
     host.send(origin(LinkClass::Data, 1), Request::Store(first));
     assert_eq!(host.replica.pending.len(), 1);
+    host.replica.note_stored(member().key, offset(4));
     let mut next = epoch();
     next.key.epoch = Epoch::new(2).unwrap();
     let key = next.key;
@@ -260,12 +261,14 @@ fn a_late_store_completion_cannot_displace_the_next_epochs_commit() {
         .insert(0, Arc::new(recovered()));
     host.replica.on_view(view);
     host.replica.note_commit(key, offset(5));
+    // What the epoch before has says nothing about this one.
+    assert_eq!(host.replica.open_stored(key), Offset::ZERO);
+    host.replica.note_stored(key, offset(6));
     host.drive();
     assert_eq!(host.replica.open_committed(member().key), Offset::ZERO);
     assert_eq!(host.replica.open_committed(key), offset(5));
-    for key in [member().key, key] {
-        assert_eq!(host.replica.open_stored(key), Offset::ZERO);
-    }
+    assert_eq!(host.replica.open_stored(member().key), Offset::ZERO);
+    assert_eq!(host.replica.open_stored(key), offset(6));
 }
 
 #[test]
