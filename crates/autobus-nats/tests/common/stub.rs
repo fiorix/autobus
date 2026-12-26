@@ -2130,6 +2130,9 @@ fn eval_ops_command(view_opt: &mut Option<Arc<RegistryView>>, command: Command) 
                 let Some(nv) = view_arc.nodes.get(&node) else {
                     return Err(Rejected::UnknownNode);
                 };
+                if view_arc.cluster.destroyed.contains(&node) {
+                    return Err(Rejected::NodeIs { state: nv.state });
+                }
                 if nv.state == NodeState::Active {
                     return Ok(Applied::Unblock {
                         changed: nv.changed,

@@ -3571,7 +3571,27 @@ async fn handle_api_node_unblock<B: Backend>(
             "unexpected registry outcome for Unblock: {other:?}"
         ))
         .to_json_bytes(),
-        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Ok(Err(rejected)) => {
+            let is_blocked = matches!(
+                rejected,
+                Rejected::NodeIs {
+                    state: autobus_core::registry::NodeState::Blocked
+                }
+            );
+            let mut env = ErrorEnvelope::from_rejected(rejected);
+            if is_blocked
+                && fresh_authorized_view(&*backend, caller, API_NODE_UNBLOCK, Permissions::ADMIN)
+                    .await
+                    .is_ok_and(|view| view.cluster.destroyed.contains(&node))
+            {
+                env.error.description = format!(
+                    "node {} was declared destroyed in cluster recovery and cannot be unblocked; \
+                     join a new node with empty directories and a fresh identity",
+                    node.0
+                );
+            }
+            env.to_json_bytes()
+        }
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }
 }
