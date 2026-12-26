@@ -540,6 +540,35 @@ impl ErrorEnvelope {
                 "trimmed",
                 format!("epoch is trimmed (shard floor {floor})"),
             ),
+            // Only nodes and seeds ask for what these refuse.
+            Rejected::Rebound { replica, .. } => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "rebound",
+                format!("the node has consensus member ID {} now", replica.0),
+            ),
+            Rejected::StillRuns => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "still_runs",
+                "the node counts as up; stop it first".to_owned(),
+            ),
+            Rejected::GrantUsed => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "grant_used",
+                "this grant of an admin key was used before".to_owned(),
+            ),
+            Rejected::NotVoter => (
+                409,
+                ERR_CODE_CONFLICT,
+                false,
+                "not_voter",
+                "the node does not vote".to_owned(),
+            ),
             Rejected::LastAdmin => (
                 409,
                 ERR_CODE_CONFLICT,

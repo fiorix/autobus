@@ -1,7 +1,9 @@
 //! Deterministic apply: what each client may do.
 
-use autobus_core::id::{ClientKey, Permissions, Slot};
-use autobus_core::registry::{Applied, MAX_KEY_NAME, Outcome, Rejected};
+use std::collections::BTreeSet;
+
+use autobus_core::id::{ClientKey, NodeId, Permissions, Slot};
+use autobus_core::registry::{Applied, KeyAuthor, MAX_KEY_NAME, NodeState, Outcome, Rejected};
 
 use crate::apply::{Changes, is_text};
 use crate::operator::Order;
@@ -59,7 +61,7 @@ impl State {
         let key = Key {
             permissions,
             name: name.or(known.and_then(|key| key.name.as_ref())).cloned(),
-            by: Some(*order.by),
+            by: Some(KeyAuthor::Admin(*order.by)),
             changed: slot,
         };
         let mut others = self.keys.iter().filter(|(other, _)| **other != id);
@@ -79,18 +81,78 @@ impl State {
         Ok(Applied::SetKey { changed: slot })
     }
 
-    /// Checks what [`set_key`](Self::set_key) maintains.
+    /// Makes `id` the key of an admin, because an operator left it on the disk
+    /// of the voter `from`. Whoever can write there could as well change what
+    /// that node says, so nobody else is asked. The grant is used up from then
+    /// on: its file can outlive this, and the key be revoked in between.
+    pub(crate) fn node_grant(
+        &mut self,
+        slot: Slot,
+        from: NodeId,
+        grant: [u8; 16],
+        id: ClientKey,
+        changes: &mut Changes,
+    ) -> Outcome {
+        let votes = self.is_voter(from);
+        let node = self.nodes.get_mut(&from).ok_or(Rejected::UnknownNode)?;
+        // This is all that a node wants to know that asks again.
+        if node.used_grants.contains(&grant) {
+            return Err(Rejected::GrantUsed);
+        }
+        if node.state != NodeState::Active {
+            return Err(Rejected::NodeIs { state: node.state });
+        }
+        if !votes {
+            return Err(Rejected::NotVoter);
+        }
+        node.used_grants.insert(grant);
+        let known = self.keys.get(&id);
+        if let Some(key) = known.filter(|key| key.is_admin()) {
+            return Ok(Applied::NodeGrant {
+                changed: key.changed,
+            });
+        }
+        let may = known.map_or(Permissions::NONE, |key| key.permissions);
+        let key = Key {
+            permissions: may.union(Permissions::ADMIN),
+            name: known.and_then(|key| key.name.clone()),
+            by: Some(KeyAuthor::Node { node: from, grant }),
+            changed: slot,
+        };
+        self.keys.insert(id, key);
+        changes.keys = true;
+        Ok(Applied::NodeGrant { changed: slot })
+    }
+
+    /// Checks what [`set_key`](Self::set_key) and
+    /// [`node_grant`](Self::node_grant) maintain.
     pub(crate) fn check_keys(&self) -> Result<(), &'static str> {
         if !self.keys.values().any(Key::is_admin) {
             return Err("no key of an admin");
         }
         let unset = self.keys.values().filter(|key| key.by.is_none()).count();
+        let is_known = |by: KeyAuthor| match by {
+            KeyAuthor::Admin(by) => self.keys.contains_key(&by),
+            KeyAuthor::Node { node, grant } => {
+                let node = self.nodes.get(&node);
+                node.is_some_and(|node| node.used_grants.contains(&grant))
+            }
+        };
         let is_sound = |key: &Key| {
-            key.by.is_none_or(|by| self.keys.contains_key(&by))
+            key.by.is_none_or(is_known)
                 && key.name.as_ref().is_none_or(|n| is_text(n, MAX_KEY_NAME))
         };
         if unset > 1 || !self.keys.values().all(is_sound) {
             return Err("a key that nobody can have set");
+        }
+        let mut grants = BTreeSet::new();
+        let mut authors = self.keys.values().filter_map(|key| key.by);
+        let is_first = |by| match by {
+            KeyAuthor::Admin(_) => true,
+            KeyAuthor::Node { node, grant } => grants.insert((node, grant)),
+        };
+        if !authors.all(is_first) {
+            return Err("a grant that brought in two keys");
         }
         let mut tokens = self.tokens.values().filter(|token| token.uses_left > 0);
         if !tokens.all(|token| self.keys.get(&token.by).is_some_and(Key::is_admin)) {

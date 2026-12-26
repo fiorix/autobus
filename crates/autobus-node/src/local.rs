@@ -20,6 +20,7 @@ use self::inspect::{Look, Report};
 use crate::daemon::{Error, failed, hex, is_initialised, write_private};
 use crate::grants::Voucher;
 use crate::identity::{NodeFile, read_node_file, read_signer};
+pub use crate::rebind::{Rebound, rebind};
 
 /// Who a node is by its own record. For all else the registry counts.
 #[derive(Clone, Debug, Eq, PartialEq)]

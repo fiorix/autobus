@@ -168,11 +168,7 @@ impl State {
         }
         order.require_seen(node.changed, slot)?;
         node.require_state(&[NodeState::Draining, NodeState::Blocked])?;
-        let change = self.cluster.change.iter();
-        let mut voters = change
-            .flat_map(|change| &change.voters)
-            .chain(&self.cluster.voters);
-        if voters.any(|voter| *voter == node.replica) {
+        if self.is_elected(node.replica) {
             return Err(Rejected::StillVotes);
         }
         let is_assigned = |shard: &&Shard| {
@@ -420,11 +416,15 @@ impl Node {
         self.used_nonces = BTreeSet::new();
         self.reports.clear();
         self.full = false;
+        self.rebind = None;
     }
 
     /// Whether nothing is left that [`forget`](Self::forget) drops.
     pub(crate) fn is_forgotten(&self) -> bool {
-        self.reports.is_empty() && self.used_nonces.is_empty() && !self.full
+        self.reports.is_empty()
+            && self.used_nonces.is_empty()
+            && !self.full
+            && self.rebind.is_none()
     }
 }
 

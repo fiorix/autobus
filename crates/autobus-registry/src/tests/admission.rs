@@ -484,6 +484,7 @@ pub(super) fn second() -> Admitted {
         replica: ReplicaId(2),
         genesis: crate::genesis(GENERATION, ReplicaId(1)),
         through: Slot(3),
+        last_boot: None,
     }
 }
 
@@ -743,7 +744,7 @@ fn only_a_node_that_never_ran_can_join() {
     rig.boot(1);
     decide(&mut engine, &proposal);
     assert!(engine.registry().view().expect("a cluster").nodes[&NodeId(2)].up);
-    unfit(second(), engine.export(), "has run before");
+    unfit(second(), engine.export(), "has run as another boot");
 }
 
 /// Admits a node with `key` through `seed` and starts it there.
