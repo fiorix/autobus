@@ -347,7 +347,7 @@ fn is_health(message: &RegistryMessage) -> bool {
 
 /// Three voters and one node that does not vote, on their second boot. The
 /// states of the `damaged` ones differ from the others and from each other.
-fn damaged(damaged: &[NodeId]) -> Cluster {
+pub(super) fn damaged(damaged: &[NodeId]) -> Cluster {
     let mut network = cluster(3, 1, 1, 9);
     boot_uncompared(&mut network);
     for (node, weight) in damaged.iter().zip(7..) {
@@ -373,7 +373,7 @@ fn damage(network: &mut Cluster, node: NodeId, weight: u32) {
     });
 }
 
-fn tick_through(network: &mut Cluster, slot: u64) {
+pub(super) fn tick_through(network: &mut Cluster, slot: u64) {
     while network.view(FIRST).applied < Slot(slot) {
         let command = network.tick(FIRST);
         network.submit(FIRST, command).expect("applies");

@@ -11,14 +11,17 @@ use autobus_core::registry::{
 };
 
 use crate::apply::Changes;
+use crate::counts::Census;
 use crate::reports::Report;
 use crate::state::{Copies, EpochState, Key, Node, Shard, State, Token};
 
-/// The latest view and the epochs it was built from. An epoch that is still
-/// the same allocation has not changed, so its view is shared.
+/// The latest view, the epochs it was built from and the counts that go with
+/// it. An epoch that is still the same allocation has not changed, so its view
+/// is shared.
 #[derive(Clone, Debug)]
 pub(crate) struct ViewCache {
     pub view: Arc<RegistryView>,
+    pub census: Census,
     epochs: Vec<Vec<Arc<EpochState>>>,
 }
 
@@ -39,12 +42,14 @@ impl ViewCache {
                     .map(|(shard, id)| Arc::new(shard_view(ShardId(id), shard, None)))
                     .collect(),
             }),
+            census: Census::build(state),
             epochs: state.shards.iter().map(|s| s.epochs.clone()).collect(),
         }
     }
 
     /// Rebuilds the parts that `changes` names and shares the rest.
     pub fn update(&mut self, applied: Slot, state: &State, changes: &Changes) {
+        self.census.update(state, changes);
         let old = &self.view;
         let mut shards = old.shards.clone();
         for id in &changes.shards {

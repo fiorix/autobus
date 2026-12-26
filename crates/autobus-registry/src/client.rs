@@ -1,6 +1,6 @@
 //! The client side of a registry, and the thread behind it.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +15,7 @@ use autobus_core::disk::{DiskCalls, DiskWork};
 #[cfg(any(test, feature = "testing"))]
 use autobus_core::id::Slot;
 use autobus_core::id::{Incarnation, NodeId, ReplicaId};
+use autobus_core::metrics::Page;
 use autobus_core::peer::{Origin, PeerId};
 use autobus_core::registry::{
     Applied, Bootstrap, Command, Genesis, HaltReason, Proposal, ProposalId, RegistryClient,
@@ -31,6 +32,7 @@ use crate::engine::{Engine, Request, Seat};
 use crate::events::join_applied;
 use crate::files::{Directory, Files};
 use crate::log::OpenError;
+use crate::metrics::{Numbers, Requests, write_requests};
 use crate::peer::{Inbox, Outbox, Waiting};
 use crate::transfer::Snapshot;
 
@@ -258,6 +260,10 @@ impl RegistryClient for LocalRegistry {
     fn disk(&self) -> DiskWork {
         self.disk.work()
     }
+
+    fn metrics(&self, page: &mut Page) {
+        self.handle.metrics(page);
+    }
 }
 
 impl Drop for LocalRegistry {
@@ -327,6 +333,7 @@ pub(crate) fn connect<F: Files>(
         .ok_or(OpenError::Corrupt("the registry does not know its node"))?;
     let limit = engine.max_payload();
     let (handle, inputs) = Handle::new(node, view, limit, engine.next_proposal(), waker);
+    handle.shared.lock().numbers = engine.numbers();
     let worker = Worker {
         deadline: engine.deadline(),
         engine,
@@ -350,12 +357,30 @@ struct Published {
     view: Arc<RegistryView>,
     events: VecDeque<RegistryEvent>,
     /// Admitted and not answered.
-    pending: BTreeSet<RequestId>,
+    pending: BTreeMap<RequestId, Asked>,
     /// Admitted, answered and not polled.
     unread: usize,
     /// Those of both that only try a command out.
     rehearsals: BTreeSet<RequestId>,
     halted: bool,
+    /// As of the last turn of the worker.
+    numbers: Numbers,
+    proposals: Requests,
+    barriers: Requests,
+}
+
+/// A request that waits for its answer.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    kind: Kind,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Proposal,
+    Barrier,
+    Rehearsal,
 }
 
 impl Handle {
@@ -372,10 +397,13 @@ impl Handle {
             published: Mutex::new(Published {
                 view,
                 events: VecDeque::new(),
-                pending: BTreeSet::new(),
+                pending: BTreeMap::new(),
                 unread: 0,
                 rehearsals: BTreeSet::new(),
                 halted: false,
+                numbers: Numbers::default(),
+                proposals: Requests::default(),
+                barriers: Requests::default(),
             }),
             waker,
         });
@@ -471,7 +499,7 @@ impl Handle {
     /// Hands over `commands` to be put to consensus.
     fn try_submit(&self, id: RequestId, commands: Vec<Command>) -> Result<(), SubmitError> {
         let mut proposal = self.proposal(commands)?;
-        self.shared.lock().admit(id)?;
+        self.shared.lock().admit(id, Kind::Proposal)?;
         proposal.id.seq = self.next_proposal.fetch_add(1, Ordering::Relaxed);
         self.send(Input::Request(Request::Submit {
             id,
@@ -492,10 +520,15 @@ impl Handle {
     }
 
     /// Reports a request that was not admitted.
-    fn report(&self, request: RequestId, admitted: Result<(), SubmitError>) {
+    fn report(&self, request: RequestId, kind: Kind, admitted: Result<(), SubmitError>) {
         if let Err(reason) = admitted {
+            let mut published = self.shared.lock();
+            if let Some(requests) = published.requests(kind) {
+                requests.refused(&reason);
+            }
             let refused = RegistryEvent::Refused { request, reason };
-            self.shared.lock().events.push_back(refused);
+            published.events.push_back(refused);
+            drop(published);
             self.shared.waker.wake_by_ref();
         }
     }
@@ -514,24 +547,24 @@ impl RegistryClient for Handle {
             }
         }
         let admitted = self.try_submit(id, commands);
-        self.report(id, admitted);
+        self.report(id, Kind::Proposal, admitted);
         id
     }
 
     fn rehearse(&mut self, command: Command) -> RequestId {
         let id = self.next_id();
         let admitted = self.try_rehearse(id, command);
-        self.report(id, admitted);
+        self.report(id, Kind::Rehearsal, admitted);
         id
     }
 
     fn read_barrier(&mut self, now: MonoTime) -> RequestId {
         let id = self.next_id();
-        let admitted = self.shared.lock().admit(id);
+        let admitted = self.shared.lock().admit(id, Kind::Barrier);
         if admitted.is_ok() {
             self.send(Input::Request(Request::Barrier { id, started: now }));
         }
-        self.report(id, admitted);
+        self.report(id, Kind::Barrier, admitted);
         id
     }
 
@@ -565,6 +598,25 @@ impl RegistryClient for Handle {
         // Nobody waits for it once the registry has halted.
         let _ = self.inputs.send(Input::Probed(probe, answer));
     }
+
+    fn metrics(&self, page: &mut Page) {
+        // The worker waits for the lock, so the page is written without it.
+        let (numbers, proposals, barriers, open) = {
+            let published = self.shared.lock();
+            let open = [Kind::Proposal, Kind::Barrier].map(|kind| {
+                let asked = published.pending.values();
+                asked.filter(|asked| asked.kind == kind).count() as u64
+            });
+            (
+                published.numbers.clone(),
+                published.proposals.clone(),
+                published.barriers.clone(),
+                open,
+            )
+        };
+        numbers.write(page);
+        write_requests(page, &proposals, &barriers, open);
+    }
 }
 
 impl Shared {
@@ -579,6 +631,11 @@ impl Shared {
     /// Refuses everything once the registry has halted.
     fn check(&self) -> Result<(), SubmitError> {
         self.lock().check()
+    }
+
+    /// Puts down what the worker knows after a turn.
+    fn note(&self, numbers: Numbers) {
+        self.lock().numbers = numbers;
     }
 
     pub fn publish(&self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
@@ -602,8 +659,9 @@ impl Shared {
     ) {
         let mut published = self.lock();
         published.push(None, events);
-        let open = std::mem::take(&mut published.pending);
-        published.push(None, open.into_iter().map(rest).collect());
+        let open = published.pending.keys().copied();
+        let rest = open.map(rest).collect();
+        published.push(None, rest);
         published.halted = true;
         published.events.push_back(RegistryEvent::Halted(reason));
         drop(published);
@@ -621,12 +679,12 @@ impl Published {
     }
 
     /// Makes `id` a request that is owed an answer.
-    fn admit(&mut self, id: RequestId) -> Result<(), SubmitError> {
+    fn admit(&mut self, id: RequestId, kind: Kind) -> Result<(), SubmitError> {
         self.check()?;
         if self.pending.len() + self.unread - self.rehearsals.len() >= MAX_OPEN {
             return Err(SubmitError::Busy);
         }
-        self.pending.insert(id);
+        self.wait_for(id, kind);
         Ok(())
     }
 
@@ -637,9 +695,39 @@ impl Published {
         if self.rehearsals.len() >= MAX_REHEARSALS {
             return Err(SubmitError::Busy);
         }
-        self.pending.insert(id);
+        self.wait_for(id, Kind::Rehearsal);
         self.rehearsals.insert(id);
         Ok(())
+    }
+
+    fn wait_for(&mut self, id: RequestId, kind: Kind) {
+        let at = Instant::now();
+        self.pending.insert(id, Asked { kind, at });
+    }
+
+    /// What is counted of requests of `kind`. Whoever tries a command out is
+    /// there and sees for itself.
+    fn requests(&mut self, kind: Kind) -> Option<&mut Requests> {
+        match kind {
+            Kind::Proposal => Some(&mut self.proposals),
+            Kind::Barrier => Some(&mut self.barriers),
+            Kind::Rehearsal => None,
+        }
+    }
+
+    /// Counts the end of `request`, which `event` tells.
+    fn end(&mut self, request: RequestId, event: &RegistryEvent) {
+        let Some(asked) = self.pending.remove(&request) else {
+            return;
+        };
+        let Some(requests) = self.requests(asked.kind) else {
+            return;
+        };
+        match event {
+            RegistryEvent::Unknown { .. } => requests.lost(),
+            RegistryEvent::Refused { reason, .. } => requests.refused(reason),
+            _ => requests.took.observe(asked.at.elapsed()),
+        }
     }
 
     fn push(&mut self, view: Option<Arc<RegistryView>>, events: Vec<RegistryEvent>) {
@@ -658,10 +746,10 @@ impl Published {
                 event => event,
             };
             if let Some(request) = answered(&event) {
-                self.pending.remove(&request);
+                self.end(request, &event);
                 self.unread += 1;
             } else if let RegistryEvent::Refused { request, .. } = &event {
-                self.pending.remove(request);
+                self.end(*request, &event);
                 self.rehearsals.remove(request);
             }
             self.events.push_back(event);
@@ -753,6 +841,7 @@ impl<F: Files> Worker<F> {
             // More may wait, and nothing says so again.
             Some(self.engine.now())
         };
+        self.shared.note(self.engine.numbers());
         if let Err(reason) = result {
             // The engine answered what it was given. The others never
             // reached the log.

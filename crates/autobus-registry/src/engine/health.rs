@@ -11,6 +11,7 @@ use autobus_core::peer::{LinkClass, Origin};
 use autobus_core::registry::{
     Command, HaltReason, Proposal, ProposalId, Reached, RegistryEvent, RegistryView,
 };
+use autobus_core::time::MonoTime;
 use autobus_core::wire::{Digest, Health, RegistryMessage};
 
 use super::{Engine, Submission};
@@ -38,6 +39,8 @@ pub(super) struct Contact {
     /// The latest slot that each other node said to have applied. What it
     /// said once holds for good, because it was durable there.
     applied: BTreeMap<NodeId, Slot>,
+    /// When something last came from each other node.
+    pub heard: BTreeMap<NodeId, MonoTime>,
     /// The round to send with this turn.
     round: Option<u64>,
     digests: Digests,
@@ -116,6 +119,7 @@ impl<F: Files> Engine<F> {
         let Some(comparison) = self.contact.digests.compare(&own, &view) else {
             return Ok(());
         };
+        self.counted.digests_differ += comparison.news.len() as u64;
         let news = comparison.news.into_iter();
         events.extend(
             news.map(|(node, (own, theirs))| RegistryEvent::DigestDiffers { node, own, theirs }),
@@ -145,6 +149,17 @@ impl<F: Files> Engine<F> {
                 self.contact.applied.get(&id).copied()
             }
         })
+    }
+
+    /// How many voters said anything within the time after which a node counts
+    /// as gone. This one hears itself.
+    pub(super) fn voters_heard(&self, view: &RegistryView) -> usize {
+        let (own, patience) = (self.node(), self.patience());
+        let is_heard = |id: &NodeId| {
+            let last = self.contact.heard.get(id);
+            own == Some(*id) || last.is_some_and(|last| *last + patience > self.now)
+        };
+        voters(view).iter().filter(|id| is_heard(id)).count()
     }
 
     /// Begins a round if one is due, and proposes what a voter has to report.

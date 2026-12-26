@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use autobus_core::codec::{Decode, Encode};
 use autobus_core::id::{NodeId, ReplicaId, Slot};
@@ -29,6 +29,7 @@ use crate::events::join_applied;
 use crate::files::Files;
 use crate::log::{Contents, Log, MAX_RECORD, OpenError};
 use crate::machine::{Registry, SnapshotError, decode_proposal, founding};
+use crate::metrics::{Counted, Numbers, Repeated};
 use crate::peer::Outbox;
 use crate::record::{Fate, Settled};
 use crate::relay::{Carried, Errands, Name};
@@ -300,6 +301,7 @@ pub(crate) struct Engine<F> {
     /// The slot that recorded a change which consensus can never accept.
     impossible: Option<Slot>,
     contact: Contact,
+    counted: Counted,
     #[cfg(test)]
     trail: Trail,
 }
@@ -621,6 +623,7 @@ impl<F: Files> Engine<F> {
             ready: None,
             impossible: None,
             contact: Contact::default(),
+            counted: Counted::default(),
             #[cfg(test)]
             trail: seat.trail,
         }
@@ -674,6 +677,33 @@ impl<F: Files> Engine<F> {
     /// Numbers the proposals of this process.
     pub fn next_proposal(&self) -> Arc<AtomicU64> {
         self.contact.next_proposal.clone()
+    }
+
+    /// What it shows of itself.
+    pub fn numbers(&self) -> Numbers {
+        let applied = self.registry.applied().map_or(0, |slot| slot.0);
+        let (log_bytes, snapshot_bytes) = self.log.sizes();
+        let consensus = self.replica.metrics();
+        let view = self.registry.view();
+        let view = view.as_ref();
+        Numbers {
+            applied,
+            // Consensus counts slots, and the first one is 0.
+            decided: self.replica.commit_index().saturating_sub(1).max(applied),
+            log_bytes,
+            snapshot_bytes,
+            counted: self.counted.clone(),
+            repeated: Repeated {
+                leader_slow: consensus.hedged,
+                leader_silent: consensus.forward_resends,
+                ..self.errands.repeated()
+            },
+            voters: view.map_or(0, |view| view.cluster.voters.len() as u64),
+            heard: view.map_or(0, |view| self.voters_heard(view) as u64),
+            votes: self.replica.is_member(),
+            changes_voters: view.is_some_and(|view| view.cluster.change.is_some()),
+            counts: self.registry.counts(),
+        }
     }
 
     /// The largest payload it takes, in bytes.
@@ -763,6 +793,10 @@ impl<F: Files> Engine<F> {
     /// Takes in what another node sent. [`run`](Self::run) answers it.
     pub fn deliver(&mut self, now: MonoTime, origin: Origin, message: RegistryMessage) {
         self.now = self.now.max(now);
+        let is_shut_out = self.registry.is_shut_out(origin.peer);
+        if !is_shut_out {
+            self.contact.heard.insert(origin.peer.node, self.now);
+        }
         let RegistryMessage::Consensus(frame) = message else {
             self.letters.push((origin, message));
             return;
@@ -773,10 +807,7 @@ impl<F: Files> Engine<F> {
         let Some(header) = quepaxa::peek_header(&frame) else {
             return;
         };
-        if self.registry.is_shut_out(origin.peer)
-            || origin.dialed
-            || link_class(header.class()) != origin.class
-        {
+        if is_shut_out || origin.dialed || link_class(header.class()) != origin.class {
             return;
         }
         let Some(replica) = self.replica_of(origin.peer.node) else {
@@ -1187,9 +1218,17 @@ impl<F: Files> Engine<F> {
         self.trail.applied(&self.registry);
         self.written.slots += 1;
         self.announce(applied.changed, events);
+        let mut acted = BTreeSet::new();
         let decided = entries.iter().zip(proposals).zip(applied.settled);
         for ((entry, proposal), settled) in decided {
             let id = proposal.id;
+            // A copy has the outcome of the first, in this slot or before.
+            if let Some(settled) = &settled
+                && settled.slot == slot
+                && acted.insert((proposal.from, id))
+            {
+                self.counted.count(&settled.outcomes);
+            }
             if let Some(sender) = sender(&proposal) {
                 self.tell(&(sender, id), &entry.payload, settled.as_ref());
             }
@@ -1259,7 +1298,9 @@ impl<F: Files> Engine<F> {
             self.log.replace(&checkpoint.to_bytes())?;
         } else {
             for batch in batches(&records) {
+                let began = Instant::now();
                 self.log.append(&batch)?;
+                self.counted.syncs.observe(began.elapsed());
                 self.written.bytes += batch.len() as u64;
             }
         }

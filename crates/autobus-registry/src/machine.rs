@@ -15,6 +15,7 @@ use autobus_core::wire;
 use sha2::{Digest, Sha256};
 
 use crate::apply::{Changes, apply, settle};
+use crate::counts::Counts;
 use crate::record::{Fate, Settled};
 use crate::state::{SCHEMA_VERSION, State};
 use crate::view::ViewCache;
@@ -194,6 +195,12 @@ impl Registry {
     /// applied.
     pub fn view(&self) -> Option<Arc<RegistryView>> {
         self.view.as_ref().map(|cache| cache.view.clone())
+    }
+
+    /// How many there are of what the view shows, without looking at it all.
+    pub(crate) fn counts(&self) -> Counts {
+        let cache = self.view.as_ref();
+        cache.map_or(Counts::default(), |cache| cache.census.counts())
     }
 
     /// Applies a slot that carries one proposal.

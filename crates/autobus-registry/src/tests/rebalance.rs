@@ -870,6 +870,33 @@ fn everybody_whom_a_reseat_names_or_moves_is_given_up_on() {
     assert_eq!(given_up(&one), []);
 }
 
+/// The hour begins anew each time. A disk that fails now and then would get
+/// its shards back in between.
+#[test]
+fn a_node_that_is_given_up_on_again_is_so_for_an_hour_from_then() {
+    // Nobody else could take its place, so it can be named twice.
+    let mut rig = Rig::new(3, 1, 3);
+    rig.trickle(0);
+    rig.tick(SECOND_MS).expect("tick");
+    let open = rig.shard().current().expect("open").clone();
+    let mut members = open.replicas.iter().map(|member| member.node);
+    let member = members.find(|node| *node != open.sequencer.node);
+    let member = member.expect("one of three");
+    let is_out = |rig: &Rig| {
+        let state = rig.registry.state().expect("a cluster");
+        state.nodes[&member].given_up.is_some()
+    };
+    rig.reseat(&[member.0], 0).expect("reseat");
+    rig.finish_all();
+    rig.elapse(20 * MINUTE_MS);
+    rig.reseat(&[member.0], 0).expect("reseat");
+    rig.finish_all();
+    rig.elapse(HOUR_MS - 1);
+    assert!(is_out(&rig));
+    rig.elapse(1);
+    assert!(!is_out(&rig));
+}
+
 /// Four nodes in three zones, of which the third is alone in its own.
 fn three_zones() -> Rig {
     let named = |zone: &str| TestNode {

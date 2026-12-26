@@ -566,7 +566,7 @@ pub(super) fn has_mark(bytes: &[u8]) -> bool {
 /// The request for a fourth voter is recorded, and the slot after it holds
 /// what the first one never gets to see. Returns both slots. No voter makes
 /// the change yet.
-fn requested_without_the_first() -> (Cluster, Slot, Slot) {
+pub(super) fn requested_without_the_first() -> (Cluster, Slot, Slot) {
     let mut network = cluster(3, 2, 4, 5);
     network.boot_all();
     let (second, third) = (NodeId(2), NodeId(3));
@@ -614,7 +614,7 @@ pub(super) fn hold_change(network: &mut Cluster, voters: &[u64], time: Duration)
 
 /// Lets the first voter hear the others and lead again, while `cuts` stay.
 /// It still shows the change as one that nobody has made.
-fn first_returns(
+pub(super) fn first_returns(
     network: &mut Cluster,
     (requested, missing): (Slot, Slot),
     cuts: &[(NodeId, NodeId)],

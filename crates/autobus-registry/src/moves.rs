@@ -283,7 +283,7 @@ pub(crate) fn counts_still(at: u64, now: u64) -> bool {
 impl Shard {
     /// The registry time of the latest step in handing the shard off, while
     /// that is not finished.
-    fn last_transition_ms(&self) -> Option<u64> {
+    pub(crate) fn last_transition_ms(&self) -> Option<u64> {
         self.chain?;
         let unresolved = self.epochs.iter().filter(|epoch| epoch.is_unresolved());
         unresolved.map(|epoch| epoch.last_transition_ms).max()
