@@ -1821,6 +1821,9 @@ impl StubBackend {
                             .lock()
                             .expect("admin_apply_then_revoke lock")
                             .pop_front();
+                        if revoke_handle.is_some() {
+                            s.keys.remove(&caller);
+                        }
                         Ok(outcome)
                     }
                 }
