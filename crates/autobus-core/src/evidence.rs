@@ -1167,6 +1167,33 @@ mod tests {
     }
 
     #[test]
+    fn two_words_of_later_boots_say_no_end_below_what_is_proven() {
+        let clean = |node, boot, tail| answer_of(node, boot, report(true, tail));
+        let end = |edit: fn(&mut EpochView), said: &[SealAnswer]| {
+            let mut epoch = fenced(&[]);
+            epoch.durable = Vec::new();
+            edit(&mut epoch);
+            epoch.end_with(said, &BTreeSet::new(), Some(key().generation))
+        };
+        let two = [clean(1, 5, 3), clean(2, 5, 5)];
+        assert_eq!(end(|_| (), &two), Ok(kept(5)));
+        assert_eq!(end(|epoch| epoch.floor = offset(5), &two), Ok(kept(5)));
+        let third = Err(Rejected::IncompleteEvidence {
+            missing: vec![NodeId(3)],
+        });
+        // What is committed or trimmed was held by all, and what a member
+        // proved durable by that member.
+        assert_eq!(end(|epoch| epoch.committed_prefix = offset(6), &two), third);
+        assert_eq!(end(|epoch| epoch.floor = offset(6), &two), third);
+        let durable = |epoch: &mut EpochView| epoch.durable = vec![offset(0), offset(6)];
+        assert_eq!(end(durable, &two), third);
+        // An earlier word of the same node proves it too.
+        let earlier = clean(2, 4, 6);
+        let three = [two[0].clone(), earlier, two[1].clone()];
+        assert_eq!(end(|_| (), &three), third);
+    }
+
+    #[test]
     fn what_a_member_said_itself_is_not_forgotten_when_it_says_so_again() {
         let clean = report(true, 5);
         let (own, later) = (answer(1, Some(clean.clone())), answer_of(1, 5, clean));
