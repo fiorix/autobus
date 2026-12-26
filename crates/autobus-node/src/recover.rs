@@ -80,9 +80,9 @@ impl Bundle {
             return Err("the registry in it is not the one it names".to_owned());
         }
         let (old, new) = (&source.view.cluster, &view.cluster);
-        let generations = old.generations.iter().chain([&self.genesis.generation]);
-        let follows = !old.generations.contains(&self.genesis.generation)
-            && new.generations.iter().eq(generations);
+        let next = self.genesis.generation;
+        let follows = !old.generations.contains(&next)
+            && new.generations.split_last() == Some((&next, &old.generations[..]));
         if new.cluster_id != old.cluster_id || !follows {
             return Err("the registry in it does not follow the one that it names".to_owned());
         }
@@ -748,7 +748,8 @@ mod tests {
         // One that was to vote soon can vote by now.
         let mut view = view();
         let next = view.nodes[&NodeId(4)].replica;
-        Arc::make_mut(&mut view).cluster.change = Some(VoterChange {
+        let cluster = &mut Arc::make_mut(&mut view).cluster;
+        Arc::make_mut(cluster).change = Some(VoterChange {
             requested: Slot(90),
             voters: vec![next],
             effective: None,

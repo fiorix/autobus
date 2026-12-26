@@ -3,7 +3,7 @@
 //! `local recover-cluster`.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use autobus_core::id::{NodeId, Permissions, ReplicaId};
 use autobus_core::range::OffsetRange;
