@@ -105,6 +105,22 @@ fn a_record_that_a_read_finds_damaged_is_told_and_copied_again() {
     cluster.is_mended(1, &[(2, 2)]);
 }
 
+/// It got damaged while the node ran, and nobody wants it. The node looks
+/// through its files by itself, a day after something was written to them.
+#[test]
+fn a_record_that_nobody_reads_is_found_damaged_and_copied_again() {
+    let mut cluster = Cluster::with_an_epoch_that_ended();
+    let (file, at) = cluster.on_its_disk(1)[1].clone();
+    let disk = &cluster.members[0].disk;
+    disk.corrupt(&file, at, 1).expect("a bit flips");
+    for _ in 0..60 {
+        cluster.pass(1_000);
+    }
+    assert_eq!(cluster.lacks(1), [], "nobody has looked yet");
+    cluster.pass(24 * 3_600_000);
+    cluster.is_mended(1, &[(2, 2)]);
+}
+
 /// Its disk is one that was copied before the records came, and nothing on it
 /// says that there should be any.
 #[test]

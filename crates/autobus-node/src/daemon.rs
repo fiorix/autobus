@@ -244,6 +244,9 @@ pub struct RunOptions {
     /// How long a file of the store takes records before the next one
     /// begins. Without it, an hour.
     pub partition_span: Option<Duration>,
+    /// The percentage of its time that the disk may spend on looking for
+    /// damaged records, or `None` for the default. Zero turns that off.
+    pub disk_check_percent: Option<u8>,
     /// A file of PEM certificates to trust for `wss://` links to other
     /// nodes, in place of the public roots.
     pub ca: Option<PathBuf>,
@@ -1173,6 +1176,7 @@ pub async fn run(
         max_pinned_partition_bytes: options.max_pinned_partition_bytes,
         partition_bytes: options.partition_bytes.unwrap_or(usual.partition_bytes),
         partition_age: options.partition_span.unwrap_or(usual.partition_age),
+        check_pct: options.disk_check_percent.unwrap_or(usual.check_pct),
         ..usual
     };
     let store = lock
