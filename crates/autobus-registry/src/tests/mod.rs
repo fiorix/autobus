@@ -5,6 +5,7 @@ mod admission;
 mod canonical;
 mod client;
 mod cluster;
+mod cold;
 mod commands;
 mod crowd;
 mod descent;

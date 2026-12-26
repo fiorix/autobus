@@ -19,7 +19,7 @@ use autobus_core::wire::RelayRefusal;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use crate::metrics::Repeated;
+use crate::metrics::{Repeated, Trouble};
 
 /// How long a voter may take to answer before the next one is asked.
 const RETRY: Duration = Duration::from_secs(1);
@@ -32,7 +32,7 @@ const MAX_REFUSED: usize = 256;
 #[derive(Debug, Default)]
 pub(crate) struct Errands {
     open: BTreeMap<ProposalId, Errand>,
-    /// How often one went to the next voter, and why.
+    /// How often another try was made with one, and why.
     repeated: Repeated,
 }
 
@@ -43,10 +43,17 @@ struct Errand {
     round: VecDeque<NodeId>,
     /// Everyone who was asked and may have proposed it.
     asked: Vec<NodeId>,
-    /// Who was asked last, until it answers.
-    waits_for: Option<NodeId>,
+    /// What came of the last try, if there was one.
+    last: Option<Last>,
     /// When the next voter is asked, or `None` once one has decided it.
     next: Option<MonoTime>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Last {
+    /// This voter was asked and has not answered.
+    Asked(NodeId),
+    Failed(Trouble),
 }
 
 /// What the answer of a voter means for an errand.
@@ -66,7 +73,7 @@ impl Errands {
             payload,
             round: VecDeque::new(),
             asked: Vec::new(),
-            waits_for: None,
+            last: None,
             next: Some(now),
         };
         self.open.insert(id, errand);
@@ -113,8 +120,10 @@ impl Errands {
     ) {
         let due = |errand: &Errand| errand.next.is_some_and(|at| at <= now);
         for (id, errand) in self.open.iter_mut().filter(|(_, errand)| due(errand)) {
-            if errand.waits_for.take().is_some() {
-                self.repeated.no_answer += 1;
+            match errand.last.replace(Last::Failed(Trouble::NoLink)) {
+                Some(Last::Asked(_)) => self.repeated.count(Trouble::NoAnswer),
+                Some(Last::Failed(trouble)) => self.repeated.count(trouble),
+                None => {}
             }
             errand.next = Some(now + RETRY);
             if errand.round.is_empty() {
@@ -125,12 +134,9 @@ impl Errands {
                     if !errand.asked.contains(&voter) {
                         errand.asked.push(voter);
                     }
-                    errand.waits_for = Some(voter);
+                    errand.last = Some(Last::Asked(voter));
                     break;
                 }
-            }
-            if errand.waits_for.is_none() {
-                self.repeated.no_link += 1;
             }
         }
     }
@@ -148,14 +154,7 @@ impl Errands {
         if !errand.asked.contains(&voter) || errand.next.is_none() {
             return None;
         }
-        errand.waits_for.take_if(|asked| *asked == voter);
-        match result {
-            Err(RelayRefusal::Busy) => self.repeated.busy += 1,
-            Err(RelayRefusal::NotVoter | RelayRefusal::WrongSender | RelayRefusal::Unknown) => {
-                self.repeated.refused += 1;
-            }
-            Ok(_) | Err(RelayRefusal::Running { .. } | RelayRefusal::VersionTooOld { .. }) => {}
-        }
+        let is_awaited = matches!(errand.last, Some(Last::Asked(last)) if last == voter);
         match result {
             Ok(_) => {
                 errand.next = None;
@@ -168,15 +167,29 @@ impl Errands {
             Err(RelayRefusal::Running { boot }) => Some(Verdict::Running { boot }),
             Err(RelayRefusal::VersionTooOld { need }) => Some(Verdict::TooOld { need }),
             // It did not propose this. The others are asked at once, and
-            // after the last of them there is a pause.
-            Err(RelayRefusal::NotVoter | RelayRefusal::Busy | RelayRefusal::WrongSender) => {
+            // after the last of them there is a pause. One whose time was up
+            // says nothing about the voter that was asked since.
+            Err(
+                refusal @ (RelayRefusal::NotVoter | RelayRefusal::Busy | RelayRefusal::WrongSender),
+            ) => {
                 errand.asked.retain(|asked| *asked != voter);
-                if !errand.round.is_empty() {
-                    errand.next = Some(now);
+                if is_awaited {
+                    errand.last = Some(Last::Failed(match refusal {
+                        RelayRefusal::Busy => Trouble::Busy,
+                        _ => Trouble::Refused,
+                    }));
+                    if !errand.round.is_empty() {
+                        errand.next = Some(now);
+                    }
                 }
                 None
             }
-            Err(RelayRefusal::Unknown) => None,
+            Err(RelayRefusal::Unknown) => {
+                if is_awaited {
+                    errand.last = Some(Last::Failed(Trouble::Refused));
+                }
+                None
+            }
         }
     }
 }
