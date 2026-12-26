@@ -52,7 +52,7 @@ fn a_shard_goes_on_without_a_sequencer_that_died() {
 
 impl Cluster {
     // The epochs of the shard of a queue, the oldest first.
-    fn epochs(&self, name: &str) -> Vec<EpochView> {
+    pub(super) fn epochs(&self, name: &str) -> Vec<EpochView> {
         let view = self.view();
         let shard = view.shard(shard_of(&queue(name), SHARDS)).expect("known");
         shard.epochs.iter().map(|epoch| (**epoch).clone()).collect()
@@ -198,7 +198,7 @@ impl Cluster {
     }
 
     // The node alone, from everybody else.
-    fn isolate(&mut self, node: u64) {
+    pub(super) fn isolate(&mut self, node: u64) {
         for other in self.nodes().filter(|other| *other != node) {
             self.cut(node, other);
         }
@@ -221,7 +221,7 @@ impl Cluster {
         }
     }
 
-    fn reconnect(&mut self, node: u64) {
+    pub(super) fn reconnect(&mut self, node: u64) {
         for other in self.nodes().filter(|other| *other != node) {
             self.heal(node, other);
         }

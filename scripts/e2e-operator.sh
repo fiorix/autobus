@@ -35,8 +35,13 @@
 #       it to `node 3` (`by_node: 3`, no `by`), revoke it, restart node 3,
 #       and confirm it stays revoked.
 #   8c. Stop non-voter node 4, remove its registry directory, confirm `run`
-#       refuses, run `local rebind-registry`, restart node 4, verify same node
-#       with a new `replica_id` and `previous_replica` in JSON, confirm the
+#       refuses, run `local rebind-registry` through node 1 behind a drop-reply
+#       listener so the cluster commits a new member ID while the command never
+#       receives the answer (`node list` shows the new ID, `node.json` keeps
+#       the old ID, and `rebind.json` stays on disk), repeat through node 2 and
+#       confirm node 4 gets the exact same new ID with `rebind.json` removed,
+#       start node 4 and boot it once more, confirm replaying the saved first
+#       operation is refused and the member ID stays unchanged, confirm the
 #       same on voter node 3 is refused with "demote it first", and rebalance
 #       so rebound node 4 takes shards again.
 #   9. Drain node 4, verify `node remove 4` refuses naming how many copies stay
@@ -60,6 +65,11 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+command -v python3 > /dev/null || {
+    echo "e2e: skipped, nothing was checked: python3 is not installed"
+    exit 0
+}
+
 cargo build --locked -p autobus
 BIN=$PWD/target/debug/autobus
 DIR=$(mktemp -d "$PWD/target/e2e-ops.XXXXXX")
@@ -73,7 +83,7 @@ cleanup() {
     for pid in $FEEDER_PIDS $PUB_PIDS $PIDS; do
         kill -KILL "$pid" 2>/dev/null || true
     done
-    for n in 1 2 3 4; do
+    for n in 1 2 3 4 rebind_proxy; do
         if [ -f "$DIR/pid$n" ]; then
             pid=$(cat "$DIR/pid$n" 2>/dev/null || true)
             [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
@@ -111,6 +121,7 @@ dump_cluster() {
         [ -f "$DIR/run$n.log" ] && sed "s/^/node $n: /" "$DIR/run$n.log" >&2
     done
     [ -f "$DIR/run4-restart.log" ] && sed "s/^/node 4 (restart): /" "$DIR/run4-restart.log" >&2
+    [ -f "$DIR/rebind-proxy.err" ] && [ -s "$DIR/rebind-proxy.err" ] && sed "s/^/rebind proxy err: /" "$DIR/rebind-proxy.err" >&2
 }
 
 fail() {
@@ -439,7 +450,7 @@ start_publisher() {
             ph=$(cat "$DIR/phase" 2>/dev/null || echo "steady")
             t0=$(date +%s%N)
             printf '%s\n' "$payload" >&3 || break
-            if ! IFS= read -r ack <&4; then
+            if ! IFS= read -r _ <&4; then
                 echo "publisher $pnode EOF waiting for ack of $payload" > "$DIR/pub$pnode.fail"
                 break
             fi
@@ -556,7 +567,7 @@ start 1
 nodes_up 1 1
 
 if [ -n "${AUTOBUS_E2E_DEDUP_WINDOW:-}" ]; then
-    OUT=$(client 1 config set --dedup-window "$AUTOBUS_E2E_DEDUP_WINDOW")
+    client 1 config set --dedup-window "$AUTOBUS_E2E_DEDUP_WINDOW" > /dev/null
     echo "   configured dedup-window=${AUTOBUS_E2E_DEDUP_WINDOW} (override)"
 fi
 
@@ -569,7 +580,7 @@ join 3 1 || fail "join 3: $(cat "$DIR/join3.log")"
 start 3
 nodes_up 1 3
 
-OUT=$(client 1 node promote 2 3)
+client 1 node promote 2 3 > /dev/null
 wait_voters 3 "1,2,3"
 shards_open 1
 
@@ -736,14 +747,14 @@ wait_publishers_progress "rebal1"
 echo "   rebalance finished in ${rebal1_ms}ms; undrained node $DRAIN_NODE now holds $REBAL1_SHARDS open shard(s)"
 
 echo "== 3. settings: --max-planned-moves 0 pauses drain, restoring it lets shards leave"
-OUT=$(client "$OTHER_NODE" config set --max-planned-moves 0)
+client "$OTHER_NODE" config set --max-planned-moves 0 > /dev/null
 CFG_GET=$(client "$OTHER_NODE" config get)
 printf '%s\n' "$CFG_GET" | grep -qx "max-planned-moves: 0" \
     || fail "config get did not show max-planned-moves: 0: $CFG_GET"
 
 BEFORE_PAUSE=$(open_shards_on_node "$OTHER_NODE" "$OTHER_NODE")
 [ "$BEFORE_PAUSE" -ge 1 ] || fail "node $OTHER_NODE has no open shards to pause drain"
-OUT=$(client "$OTHER_NODE" node drain "$OTHER_NODE")
+client "$OTHER_NODE" node drain "$OTHER_NODE" > /dev/null
 expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "draining" "node $OTHER_NODE state under paused moves"
 sleep 3
 AFTER_PAUSE=$(node_col "$OTHER_NODE" "$OTHER_NODE" 14)
@@ -755,7 +766,7 @@ echo "   paused drain held at $AFTER_PAUSE/$BEFORE_PAUSE shards for 3s"
 
 set_phase "move:drain2"
 drain2_start=$(date +%s%N)
-OUT=$(client "$OTHER_NODE" config set --max-planned-moves 8)
+client "$OTHER_NODE" config set --max-planned-moves 8 > /dev/null
 seen_zero2=""
 for _ in $(seq 1 600); do
     left=$(node_col "$OTHER_NODE" "$OTHER_NODE" 14)
@@ -775,7 +786,7 @@ REGAINED=$(open_shards_on_node "$OTHER_NODE" "$DRAIN_NODE")
 [ "$REGAINED" -ge 1 ] || fail "undrained node $DRAIN_NODE did not hold shards after draining node $OTHER_NODE"
 echo "   undrained node $DRAIN_NODE now holds $REGAINED open shard(s)"
 
-OUT=$(client "$OTHER_NODE" node undrain "$OTHER_NODE")
+client "$OTHER_NODE" node undrain "$OTHER_NODE" > /dev/null
 expect "$(node_col "$OTHER_NODE" "$OTHER_NODE" 3)" "active" "node $OTHER_NODE active after undrain"
 check_publishers_alive
 
@@ -1253,7 +1264,131 @@ code=0
 expect "$code" 4 "revoked granted key stayed out after node 3 restart"
 echo "   verified local add-admin-key on voter node 3 (by_node=3 / 'node 3'), revoke, and restart"
 
-echo "== 8c. local rebind-registry on non-voter node 4 and voter refusal on node 3"
+# Runs a one-shot TCP listener on 127.0.0.1:$1 forwarding to 127.0.0.1:$2 that
+# passes the WebSocket upgrade, JoinHello, JoinServerHello, and JoinSubmit
+# frames unchanged, then reads and drops the seed's JoinAnswer frame and closes
+# both sockets. This guarantees the seed committed the rebind while the client
+# never receives the reply.
+start_rebind_drop_proxy() {
+    srp_listen=$1
+    srp_target=$2
+    srp_ready=$3
+    srp_out=$4
+    srp_err=$5
+    rm -f "$srp_ready"
+    python3 - "$srp_listen" "$srp_target" "$srp_ready" > "$srp_out" 2> "$srp_err" << 'PY' &
+import socket
+import sys
+
+listen_port = int(sys.argv[1])
+target_port = int(sys.argv[2])
+ready_file = sys.argv[3]
+
+
+class BufSock:
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = bytearray()
+
+    def recv_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("unexpected EOF")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def recv_http(self):
+        while True:
+            idx = self.buf.find(b"\r\n\r\n")
+            if idx != -1:
+                end = idx + 4
+                out = bytes(self.buf[:end])
+                del self.buf[:end]
+                return out
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("EOF reading HTTP headers")
+            self.buf.extend(chunk)
+
+    def recv_ws_frame(self):
+        hdr = self.recv_exact(2)
+        fin = (hdr[0] & 0x80) != 0
+        opcode = hdr[0] & 0x0F
+        masked = (hdr[1] & 0x80) != 0
+        length = hdr[1] & 0x7F
+        ext = b""
+        if length == 126:
+            ext = self.recv_exact(2)
+            length = int.from_bytes(ext, "big")
+        elif length == 127:
+            ext = self.recv_exact(8)
+            length = int.from_bytes(ext, "big")
+        mask = self.recv_exact(4) if masked else b""
+        payload = self.recv_exact(length)
+        return fin, opcode, hdr + ext + mask + payload
+
+    def recv_ws_data_message(self, forward_control_to=None):
+        chunks = []
+        while True:
+            fin, opcode, raw = self.recv_ws_frame()
+            if opcode >= 8:
+                if forward_control_to is not None:
+                    forward_control_to.sendall(raw)
+                continue
+            chunks.append(raw)
+            if fin:
+                return b"".join(chunks)
+
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", listen_port))
+srv.listen(1)
+srv.settimeout(30.0)
+with open(ready_file, "w", encoding="ascii") as f:
+    f.write("ready\n")
+
+cli_raw, _ = srv.accept()
+cli_raw.settimeout(30.0)
+up_raw = socket.create_connection(("127.0.0.1", target_port), timeout=30.0)
+up_raw.settimeout(30.0)
+cli = BufSock(cli_raw)
+up = BufSock(up_raw)
+
+# 1. HTTP upgrade both ways.
+up_raw.sendall(cli.recv_http())
+cli_raw.sendall(up.recv_http())
+# 2. Client JoinHello -> server.
+up_raw.sendall(cli.recv_ws_data_message(up_raw))
+# 3. Server JoinServerHello::Challenge -> client.
+cli_raw.sendall(up.recv_ws_data_message(cli_raw))
+# 4. Client JoinSubmit(SeedRequest::Rebind) -> server.
+up_raw.sendall(cli.recv_ws_data_message(up_raw))
+# 5. Read Server JoinAnswer from node 1, then drop it without forwarding.
+dropped = up.recv_ws_data_message(None)
+sys.stdout.write(f"dropped_reply_bytes={len(dropped)}\n")
+sys.stdout.flush()
+cli_raw.close()
+up_raw.close()
+srv.close()
+PY
+    srp_pid=$!
+    PIDS="$PIDS $srp_pid"
+    echo "$srp_pid" > "$DIR/pidrebind_proxy"
+    for _ in $(seq 1 100); do
+        if [ -f "$srp_ready" ]; then
+            return 0
+        fi
+        kill -0 "$srp_pid" 2>/dev/null || fail "rebind drop proxy exited before ready: $(cat "$srp_err")"
+        sleep 0.05
+    done
+    fail "rebind drop proxy did not become ready"
+}
+
+echo "== 8c. local rebind-registry on non-voter node 4 (lost answer retried via node 2, stale replay refused) and voter refusal on node 3"
 OLD_REP4=$(node_col 1 4 2)
 [ -n "$OLD_REP4" ] || fail "could not read node 4 replica_id before rebind"
 NL_PRE=$(client 1 --json node list)
@@ -1277,16 +1412,64 @@ code=0
 "$BIN" run --data "$DIR/n4" > "$DIR/run4-missing-reg.out" 2> "$DIR/run4-missing-reg.err" || code=$?
 [ "$code" -ne 0 ] || fail "autobus run unexpectedly succeeded on node 4 with registry removed"
 
-env -u AUTOBUS_KEY "$BIN" --json local rebind-registry --data "$DIR/n4" --seed "$(url 1)" \
+# 8c(1). Run `local rebind-registry` through node 1 via the drop-reply listener
+#        so node 1 commits the new member ID while the command never receives
+#        the answer. Verify `node list` shows the new ID, `node.json` keeps the
+#        old ID, and `rebind.json` stays on disk.
+REBIND_PROXY_PORT=$((BASE + 9))
+start_rebind_drop_proxy "$REBIND_PROXY_PORT" "$((BASE + 1))" \
+    "$DIR/rebind-proxy.ready" "$DIR/rebind-proxy.out" "$DIR/rebind-proxy.err"
+
+cut_code=0
+env -u AUTOBUS_KEY "$BIN" --json local rebind-registry --data "$DIR/n4" \
+    --seed "ws://127.0.0.1:${REBIND_PROXY_PORT}" \
+    > "$DIR/rebind4-cut.out" 2> "$DIR/rebind4-cut.err" || cut_code=$?
+[ "$cut_code" -ne 0 ] || fail "rebind-registry through drop-reply proxy unexpectedly succeeded: $(cat "$DIR/rebind4-cut.out")"
+grep -q "Run this again to find out" "$DIR/rebind4-cut.err" \
+    || fail "cut-off rebind-registry did not report an uncertain outcome: $(cat "$DIR/rebind4-cut.err")"
+
+proxy_pid=$(cat "$DIR/pidrebind_proxy")
+proxy_code=0
+{ wait "$proxy_pid" || proxy_code=$?; } 2> /dev/null
+rm -f "$DIR/pidrebind_proxy"
+expect "$proxy_code" "0" "rebind drop-reply proxy exit code (stderr: $(cat "$DIR/rebind-proxy.err"))"
+grep -q "^dropped_reply_bytes=[1-9]" "$DIR/rebind-proxy.out" \
+    || fail "rebind drop-reply proxy did not drop a non-empty reply: $(cat "$DIR/rebind-proxy.out")"
+
+MID_REP4=$(node_col 1 4 2)
+[ -n "$MID_REP4" ] || fail "could not read node 4 replica_id after cut-off rebind"
+[ "$MID_REP4" != "$OLD_REP4" ] \
+    || fail "cluster did not assign a new replica_id on cut-off rebind (old=$OLD_REP4, now=$MID_REP4)"
+expect "$(node_col 2 4 2)" "$MID_REP4" "node 2 replica_id for node 4 after cut-off rebind via node 1"
+NODE4_JSON_MID=$(sed -n 's/.*"replica": *\([0-9][0-9]*\).*/\1/p' "$DIR/n4/node.json")
+expect "$NODE4_JSON_MID" "$OLD_REP4" "node 4 node.json replica stayed at old ID after cut-off rebind"
+[ -f "$DIR/n4/rebind.json" ] \
+    || fail "rebind.json missing after cut-off rebind (expected in $DIR/n4/rebind.json)"
+
+# Preserve a copy of node 4 carrying the original pending `rebind.json` and old
+# `node.json` so we can verify the first operation is refused after later boots.
+cp -a "$DIR/n4" "$DIR/n4-rebind-op1"
+echo "   cut off rebind-registry via node 1 ($(cat "$DIR/rebind-proxy.out")): cluster gave replica $OLD_REP4 -> $MID_REP4 while node.json stayed at $NODE4_JSON_MID and rebind.json remained on disk"
+
+# 8c(2). Repeat `local rebind-registry` through node 2 (a different voter). It
+#        must succeed and return the exact same new member ID ($MID_REP4), not a
+#        second one, updating `node.json` and removing `rebind.json`.
+env -u AUTOBUS_KEY "$BIN" --json local rebind-registry --data "$DIR/n4" --seed "$(url 2)" \
     > "$DIR/rebind4.json" 2> "$DIR/rebind4.err" \
-    || fail "local rebind-registry on node 4 failed: $(cat "$DIR/rebind4.err")"
+    || fail "retry local rebind-registry on node 4 via node 2 failed: $(cat "$DIR/rebind4.err")"
 REBIND4_NODE=$(sed -n 's/.*"node":\([0-9][0-9]*\).*/\1/p' "$DIR/rebind4.json")
 REBIND4_PREV=$(sed -n 's/.*"previous_replica":\([0-9][0-9]*\).*/\1/p' "$DIR/rebind4.json")
 NEW_REP4=$(sed -n 's/.*"replica":\([0-9][0-9]*\).*/\1/p' "$DIR/rebind4.json")
 expect "$REBIND4_NODE" "4" "rebind-registry node id"
 expect "$REBIND4_PREV" "$OLD_REP4" "rebind-registry previous_replica"
-[ -n "$NEW_REP4" ] && [ "$NEW_REP4" != "$OLD_REP4" ] \
-    || fail "rebind-registry did not assign a new replica_id (old=$OLD_REP4, out=$(cat "$DIR/rebind4.json"))"
+expect "$NEW_REP4" "$MID_REP4" "rebind-registry via node 2 must return the exact same replica_id from node 1"
+NODE4_JSON_POST=$(sed -n 's/.*"replica": *\([0-9][0-9]*\).*/\1/p' "$DIR/n4/node.json")
+expect "$NODE4_JSON_POST" "$NEW_REP4" "node 4 node.json replica updated after retry via node 2"
+[ ! -e "$DIR/n4/rebind.json" ] \
+    || fail "rebind.json still present after successful retry via node 2"
+expect "$(node_col 1 4 2)" "$NEW_REP4" "cluster replica_id did not change a second time"
+expect "$(node_col 2 4 2)" "$NEW_REP4" "node 2 replica_id matches single new assignment"
+echo "   retried rebind-registry via node 2: kept single replica $NEW_REP4 (previous_replica=$OLD_REP4) and removed rebind.json"
 
 start 4
 nodes_up 1 4
@@ -1308,6 +1491,62 @@ N1_POST_OBJ=$(printf '%s\n' "$NL_POST" | tr '{}' '\n' | grep '"node_id":1,' || t
 if printf '%s\n' "$N1_POST_OBJ" | grep -q '"previous_replica"'; then
     fail "non-rebound node 1 json unexpectedly included previous_replica: $N1_POST_OBJ"
 fi
+
+# 8c(3). Boot node 4 once more, then verify the saved first rebind operation
+#        cannot take effect any more (both while node 4 runs and while it is
+#        stopped) and node 4 keeps replica $NEW_REP4.
+BOOT4_FIRST=$(node_col 1 4 9)
+case "$BOOT4_FIRST" in
+    '' | *[!0-9]*) fail "could not read node 4 boot slot after first post-rebind start" ;;
+esac
+stop 4 TERM 0
+start 4
+nodes_up 1 4
+nodes_up 4 4
+shards_open 1
+BOOT4_SECOND=$(node_col 1 4 9)
+case "$BOOT4_SECOND" in
+    '' | *[!0-9]*) fail "could not read node 4 boot slot after second post-rebind start" ;;
+esac
+[ "$BOOT4_SECOND" -gt "$BOOT4_FIRST" ] \
+    || fail "node 4 boot slot did not advance on second start ($BOOT4_FIRST -> $BOOT4_SECOND)"
+
+replay_live_code=0
+env -u AUTOBUS_KEY "$BIN" local rebind-registry --data "$DIR/n4-rebind-op1" --seed "$(url 2)" \
+    > "$DIR/rebind4-replay-live.out" 2> "$DIR/rebind4-replay-live.err" || replay_live_code=$?
+expect "$replay_live_code" "1" "stale first rebind while node 4 runs exit code"
+grep -q "runs elsewhere" "$DIR/rebind4-replay-live.err" \
+    || fail "stale first rebind while running missing 'runs elsewhere': $(cat "$DIR/rebind4-replay-live.err")"
+expect "$(node_col 1 4 2)" "$NEW_REP4" "node 4 replica_id unchanged after live stale replay"
+
+stop 4 TERM 0
+n4_down2=""
+for _ in $(seq 1 200); do
+    if [ "$(node_col 1 4 4)" = "no" ]; then
+        n4_down2=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$n4_down2" ] || fail "cluster still sees stopped node 4 as up before stale rebind replay"
+
+for seed_n in 2 1; do
+    replay_code=0
+    env -u AUTOBUS_KEY "$BIN" local rebind-registry --data "$DIR/n4-rebind-op1" --seed "$(url "$seed_n")" \
+        > "$DIR/rebind4-replay-${seed_n}.out" 2> "$DIR/rebind4-replay-${seed_n}.err" || replay_code=$?
+    expect "$replay_code" "1" "stale first rebind replay via node $seed_n after later boots exit code"
+    grep -q "knows another start of this node as the last" "$DIR/rebind4-replay-${seed_n}.err" \
+        || fail "stale first rebind replay via node $seed_n missing other-boot refusal: $(cat "$DIR/rebind4-replay-${seed_n}.err")"
+    expect "$(node_col 1 4 2)" "$NEW_REP4" "node 4 replica_id unchanged after stale replay via node $seed_n"
+    expect "$(node_col 2 4 2)" "$NEW_REP4" "node 2 replica_id unchanged after stale replay via node $seed_n"
+done
+echo "   booted node 4 twice ($BOOT4_FIRST -> $BOOT4_SECOND) and confirmed first rebind operation is refused via nodes 2 and 1 while replica stayed $NEW_REP4"
+
+start 4
+nodes_up 1 4
+nodes_up 4 4
+shards_open 1
+expect "$(node_col 1 4 2)" "$NEW_REP4" "node 4 replica_id after restart following stale replay checks"
 
 stop 3 TERM 0
 n3_down=""
@@ -1463,7 +1702,7 @@ shards_open 1
 # confirm uncounted=0 immediately after node 4 removal on all 3 surviving nodes,
 # then publish fresh acknowledged records to all 4 queues and verify queue info,
 # queue info --after, and queue list at every surviving node (1, 2, 3).
-OUT=$(client 1 config set --retention 10m)
+client 1 config set --retention 10m > /dev/null
 for n in 1 2 3; do
     "$BIN" --server "$(url "$n")" --json queue list \
         > "$DIR/vq.pre.list.json" 2> "$DIR/vq.pre.list.err" \

@@ -2918,7 +2918,9 @@ mod tests {
         // for ever.
         let (mut now, mut call) = (1, calls[0]);
         let mut given = Vec::new();
+        let mut turns = 0..15;
         while call.timeout_ms < 660_000 {
+            assert!(turns.next().is_some(), "it is given no more time");
             now += call.timeout_ms;
             out.clear();
             coordinator.on_reply(at(now), out_of_time(call), &mut out);
@@ -3175,7 +3177,9 @@ mod tests {
         // Nobody answers for a day: every call is lost on its way.
         let mut now = 0;
         let mut longest = 0;
+        let mut turns = 0..400_000;
         while now < 86_400_000 {
+            assert!(turns.next().is_some(), "the day does not end");
             now = coordinator
                 .next_deadline()
                 .expect("calls are out")
@@ -3810,7 +3814,12 @@ mod tests {
         // The first member is silent until it is given as long as
         // silence earns.
         let next = |coordinator: &mut Coordinator| {
+            let mut turns = 0..15;
             loop {
+                assert!(
+                    turns.next().is_some(),
+                    "the first member is not asked again"
+                );
                 let due = coordinator.next_deadline().expect("a call is out");
                 let mut out = Vec::new();
                 coordinator.on_timeout(due, &mut out);
@@ -3822,7 +3831,9 @@ mod tests {
             }
         };
         let (mut now, mut call) = next(&mut coordinator);
+        let mut turns = 0..10;
         while call.timeout_ms < 640_000 {
+            assert!(turns.next().is_some(), "it is given no more time");
             (now, call) = next(&mut coordinator);
         }
         // Then answers come in from calls made so long ago that nothing
@@ -6567,7 +6578,9 @@ mod tests {
         let (mut now, mut asked) = (0, Vec::new());
         let (mut applied, mut on_record) = (23, Vec::new());
         let mut has: BTreeSet<u64> = (1..=3).collect();
+        let mut turns = 0..600;
         loop {
+            assert!(turns.next().is_some(), "no time goes by after {now} ms");
             for output in std::mem::take(&mut out) {
                 let (call, copies) = match output {
                     Output::Send {
@@ -6653,7 +6666,9 @@ mod tests {
         let mut out = Vec::new();
         coordinator.on_view(at(0), view(), &mut out);
         let mut now = 0;
+        let mut turns = 0..30;
         while !asked_nodes(&out).contains(&4) {
+            assert!(turns.next().is_some(), "nobody looks for it");
             for call in verifications(&std::mem::take(&mut out)) {
                 if call.to.node.0 < 3 {
                     coordinator.on_reply(at(now), lacks(call), &mut out);
@@ -6695,7 +6710,9 @@ mod tests {
     ) -> Vec<(u64, Command)> {
         let (mut now, mut proposed) = (0, Vec::new());
         let (mut mail, mut sent) = (BTreeMap::new(), 0_u64);
+        let mut turns = 0..30_000;
         loop {
+            assert!(turns.next().is_some(), "no time goes by after {now} ms");
             let copies = repairs(&out).into_iter();
             let copies = copies.map(|copy| (copy.call, Some(copy.source)));
             let checks = verifications(&out).into_iter().map(|call| (call, None));
@@ -7756,7 +7773,9 @@ mod tests {
         let can = |node: &&u64| given(node) || whole(node);
         let all = there(39) && there(40) && working.iter().filter(can).count() >= 3;
         let until = stores.now + 600_000;
+        let mut turns = 0..5_000;
         while stores.now < until && !stores.recovered {
+            assert!(turns.next().is_some(), "seed {seed}: nothing is due");
             stores.go_on();
         }
         // It can also have ended with the word of stores that lost it since.

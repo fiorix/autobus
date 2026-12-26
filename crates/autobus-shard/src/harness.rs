@@ -216,7 +216,9 @@ impl World {
         let mut out = Vec::new();
         node.replica
             .on_request(&mut node.store, self.now, origin, request, &mut out);
+        let mut turns = 0..10;
         loop {
+            assert!(turns.next().is_some(), "the store does not come to rest");
             node.store.settle();
             let mut progressed = false;
             while let Some(event) = node.store.poll() {
