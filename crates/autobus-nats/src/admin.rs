@@ -1,7 +1,7 @@
 //! Admin API JSON wire types, token hashing, role/hex helpers, and sans-IO
 //! response builders shared between the NATS edge server, client, and CLI.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use autobus_core::id::{
@@ -11,12 +11,12 @@ use autobus_core::id::{
 use autobus_core::ingress::{QueueEntry, QueueInfo, QueuePage, ReadError};
 use autobus_core::position::{Cursor, LogPoint};
 use autobus_core::queue::QueueName;
-use autobus_core::range::{LossRange, OffsetRange, retained, union, without};
+use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union, without};
 use autobus_core::registry::{
     Abandoned, Concern, Decision, EpochView, ExpectedState, FenceReceipt, ForcedLoss, IdHold,
-    KeyAuthor, KeyView, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Phase, Rebalance,
-    RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings, SettingsChange, ShardView,
-    StopEvidence, TailReport, TokenView, Trimmed, VoterChange, WriteCap, keeps_seat,
+    KeyAuthor, KeyView, Lacking, Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Phase,
+    Rebalance, RegistryView, Rejected, RepairReceipt, ReviewedEnd, Settings, SettingsChange,
+    ShardView, StopEvidence, TailReport, TokenView, Trimmed, VoterChange, WriteCap, keeps_seat,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -319,6 +319,15 @@ pub struct ConcernInfo {
     /// epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_ms: Option<u64>,
+    /// Up member nodes holding copies of affected shards that have not yet
+    /// compared what they hold since starting (`"takes_last_copy"`,
+    /// `"hides_last_copy"`, `"has_copies"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncompared_nodes: Vec<u64>,
+    /// Whether every affected last-copy shard is covered by `uncompared_nodes`
+    /// once they finish comparing (no shard is genuinely down to its last copy).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncompared_only: bool,
 }
 
 impl From<Concern> for ConcernInfo {
@@ -338,6 +347,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: None,
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::NoSequencer => Self {
                 kind: "no_sequencer".to_owned(),
@@ -349,6 +360,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: None,
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::FewerZones { left, need } => Self {
                 kind: "fewer_zones".to_owned(),
@@ -363,6 +376,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: None,
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::NoMajority { left, need } => Self {
                 kind: "no_majority".to_owned(),
@@ -377,6 +392,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: None,
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::Replication { now } => Self {
                 kind: "replication".to_owned(),
@@ -390,6 +407,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: None,
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::ShorterRetention { now_ms } => Self {
                 kind: "shorter_retention".to_owned(),
@@ -403,6 +422,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: Some(now_ms),
                 shards: None,
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::Unfinished { shards } => Self {
                 kind: "unfinished".to_owned(),
@@ -417,6 +438,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: Some(shards),
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::HidesLastCopy { shards } => Self {
                 kind: "hides_last_copy".to_owned(),
@@ -431,6 +454,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: Some(shards),
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::TakesLastCopy { shards } => Self {
                 kind: "takes_last_copy".to_owned(),
@@ -445,6 +470,8 @@ impl From<Concern> for ConcernInfo {
                 now_ms: None,
                 shards: Some(shards),
                 for_ms: None,
+                uncompared_nodes: Vec::new(),
+                uncompared_only: false,
             },
             Concern::HasCopies {
                 shards,
@@ -481,10 +508,253 @@ impl From<Concern> for ConcernInfo {
                     now_ms: None,
                     shards: Some(shards),
                     for_ms,
+                    uncompared_nodes: Vec::new(),
+                    uncompared_only: false,
                 }
             }
         }
     }
+}
+
+struct UncomparedHoldings {
+    nodes: Vec<u64>,
+    still_last_shards: u32,
+}
+
+struct EpochCopies {
+    own: Vec<OffsetRange>,
+    others: BTreeMap<NodeId, Vec<OffsetRange>>,
+}
+
+fn epoch_target_and_other_copies(epoch: &EpochView, target: NodeId) -> Option<EpochCopies> {
+    let may_have =
+        epoch.replica(target).is_some() || epoch.locations.iter().any(|c| c.node == target);
+    if !may_have {
+        return None;
+    }
+    let mut own_raw = Vec::new();
+    let mut others: BTreeMap<NodeId, Vec<OffsetRange>> = BTreeMap::new();
+    if epoch.phase >= Phase::Decided {
+        let stretches = epoch.retained()?;
+        if stretches.is_empty() {
+            return None;
+        }
+        for copy in epoch.copies() {
+            for &s in &stretches {
+                if let Some(part) = intersect(copy.range, s) {
+                    if copy.node == target {
+                        own_raw.push(part);
+                    } else {
+                        others.entry(copy.node).or_default().push(part);
+                    }
+                }
+            }
+        }
+        if epoch.replica(target).is_some()
+            && epoch.evidence_of(target).is_none_or(|m| m.tail.is_none())
+        {
+            own_raw.extend(stretches);
+        }
+    } else {
+        let kept = OffsetRange::after(epoch.floor, Offset::MAX)?;
+        for member in &epoch.replicas {
+            let held = epoch
+                .evidence_of(member.node)
+                .and_then(|m| m.tail.as_ref())
+                .map_or_else(|| vec![kept], TailReport::held);
+            for range in held {
+                if let Some(part) = intersect(range, kept) {
+                    if member.node == target {
+                        own_raw.push(part);
+                    } else {
+                        others.entry(member.node).or_default().push(part);
+                    }
+                }
+            }
+        }
+    }
+    let own = union(own_raw);
+    for ranges in others.values_mut() {
+        let raw = std::mem::take(ranges);
+        *ranges = union(raw);
+    }
+    Some(EpochCopies { own, others })
+}
+
+fn check_uncompared_holdings(view: &RegistryView, target: NodeId) -> UncomparedHoldings {
+    let mut blocking_nodes = BTreeSet::<u64>::new();
+    let mut still_last_shards = 0u32;
+
+    for shard in &view.shards {
+        let mut shard_still_last = false;
+        for epoch in &shard.epochs {
+            let Some(EpochCopies {
+                own,
+                others: other_copies,
+            }) = epoch_target_and_other_copies(epoch, target)
+            else {
+                continue;
+            };
+            if own.is_empty() {
+                continue;
+            }
+            let mut sure_ranges = Vec::new();
+            let mut uncompared_by_node: BTreeMap<NodeId, Vec<OffsetRange>> = BTreeMap::new();
+            for (other, ranges) in other_copies {
+                let Some(other_view) = view.nodes.get(&other) else {
+                    continue;
+                };
+                if !other_view.up || !other_view.state.is_member() {
+                    continue;
+                }
+                let usable = without(&ranges, epoch.lacks(other));
+                if usable.is_empty() {
+                    continue;
+                }
+                if other_view.compared {
+                    sure_ranges.extend(usable);
+                } else {
+                    uncompared_by_node.insert(other, usable);
+                }
+            }
+            let sure_covered = union(sure_ranges);
+            let uncovered = without(&own, &sure_covered);
+            if uncovered.is_empty() {
+                continue;
+            }
+            let mut uncompared_cover = Vec::new();
+            for (other, usable) in uncompared_by_node {
+                let helps = uncovered
+                    .iter()
+                    .any(|u| usable.iter().any(|o| intersect(*u, *o).is_some()));
+                if helps {
+                    blocking_nodes.insert(other.0);
+                    uncompared_cover.extend(usable);
+                }
+            }
+            if !without(&uncovered, &union(uncompared_cover)).is_empty() {
+                shard_still_last = true;
+            }
+        }
+        if shard_still_last {
+            still_last_shards += 1;
+        }
+    }
+
+    UncomparedHoldings {
+        nodes: blocking_nodes.into_iter().collect(),
+        still_last_shards,
+    }
+}
+
+fn format_uncompared_clause(nodes: &[u64]) -> String {
+    if let [only] = nodes {
+        format!(
+            "node {only} has not compared what it holds yet since starting (this takes a few seconds after a start)"
+        )
+    } else {
+        let joined = nodes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "nodes {joined} have not compared what they hold yet since starting (this takes a few seconds after a start)"
+        )
+    }
+}
+
+/// Refines `TakesLastCopy`, `HidesLastCopy`, and paired `HasCopies` concerns on
+/// a `node remove` or `node block` refusal when other up member nodes holding
+/// copies of the affected shards have not yet compared what they hold since
+/// starting.
+///
+/// The concern kind and `forceable` flag stay unchanged; only the explanation
+/// and `uncompared_nodes` / `uncompared_only` metadata are enriched.
+pub fn enrich_node_unsafe_concerns(
+    view: &RegistryView,
+    target: NodeId,
+    env: &mut crate::envelope::ErrorEnvelope,
+) {
+    let Some(concerns) = env.error.concerns.as_mut() else {
+        return;
+    };
+    let has_last_copy = concerns
+        .iter()
+        .any(|c| c.kind == "takes_last_copy" || c.kind == "hides_last_copy");
+    if !has_last_copy {
+        return;
+    }
+    let holdings = check_uncompared_holdings(view, target);
+    if holdings.nodes.is_empty() {
+        return;
+    }
+    let clause = format_uncompared_clause(&holdings.nodes);
+    let all_explained = holdings.still_last_shards == 0;
+    for concern in concerns.iter_mut() {
+        match concern.kind.as_str() {
+            "takes_last_copy" => {
+                concern.uncompared_nodes = holdings.nodes.clone();
+                concern.uncompared_only = all_explained;
+                concern.description = if all_explained {
+                    format!(
+                        "{clause}; wait a few seconds and try again; cannot be overridden with force"
+                    )
+                } else {
+                    let noun = if holdings.still_last_shards == 1 {
+                        "shard"
+                    } else {
+                        "shards"
+                    };
+                    format!(
+                        "this node holds the only copy of retained records on {} {noun} that nobody declared lost, so removing it would lose them permanently and leave readers waiting; in addition, {clause}; cannot be overridden with force",
+                        holdings.still_last_shards
+                    )
+                };
+            }
+            "hides_last_copy" => {
+                concern.uncompared_nodes = holdings.nodes.clone();
+                concern.uncompared_only = all_explained;
+                concern.description = if all_explained {
+                    format!(
+                        "{clause}; wait a few seconds and try again, or retry with force to override"
+                    )
+                } else {
+                    let noun = if holdings.still_last_shards == 1 {
+                        "shard"
+                    } else {
+                        "shards"
+                    };
+                    format!(
+                        "this node holds the only copy of retained records on {} {noun}, so nobody can read them while it is blocked; in addition, {clause}; retry with force to override",
+                        holdings.still_last_shards
+                    )
+                };
+            }
+            "has_copies" if all_explained && concern.left == Some(0) => {
+                concern.uncompared_nodes = holdings.nodes.clone();
+                concern.uncompared_only = true;
+                let shards = concern.shards.unwrap_or(0);
+                let noun = if shards == 1 { "shard" } else { "shards" };
+                let copies_clause =
+                    format!("0 compared copies would stay on other up nodes while {clause}");
+                concern.description = match concern.for_ms {
+                    Some(ms) => format!(
+                        "this node still holds retained copies on {shards} {noun} ({copies_clause}; the last of them is trimmed in about {ms} ms); retry with force to override"
+                    ),
+                    None => format!(
+                        "this node still holds retained copies on {shards} {noun} ({copies_clause}; no time is known because at least one shard has no open epoch, so such records go only once the shard has one again); retry with force to override"
+                    ),
+                };
+            }
+            _ => {}
+        }
+    }
+    env.error.description = concerns
+        .iter()
+        .map(|c| c.description.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
 }
 
 /// Summary of planned and active shard handoffs reported by `$AB.API.INFO`.
@@ -1721,6 +1991,14 @@ pub struct NodeInfo {
     pub max_cluster_version: Option<u32>,
     /// Whether the current boot recorded graceful shutdown.
     pub stopped: bool,
+    /// Whether this node's current boot has compared everything on record for
+    /// it against its store (`NodeView::compared`).
+    #[serde(default)]
+    pub compared: bool,
+    /// Number of retained epochs across all shards where this node currently
+    /// lacks one or more offset ranges.
+    #[serde(default)]
+    pub lacking_epochs: u32,
     /// Whether this node's consensus replica is currently a voter.
     pub voter: bool,
     /// Standing liveness suspicion reports for the node's current boot.
@@ -1858,6 +2136,14 @@ fn shards_to_give_up_for_node(view: &RegistryView, node_id: NodeId, node: &NodeV
         .count() as u32
 }
 
+fn lacking_epochs_for_node(view: &RegistryView, node_id: NodeId) -> u32 {
+    view.shards
+        .iter()
+        .flat_map(|shard| shard.epochs.iter())
+        .filter(|epoch| !epoch.lacks(node_id).is_empty())
+        .count() as u32
+}
+
 fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> NodeInfo {
     let suspected_by = node
         .suspected_by
@@ -1888,6 +2174,8 @@ fn build_node_info(view: &RegistryView, node_id: NodeId, node: &NodeView) -> Nod
         binary_version: node.binary.as_ref().map(|b| b.name.clone()),
         max_cluster_version: node.binary.as_ref().map(|b| b.max_cluster),
         stopped: node.stopped,
+        compared: node.compared,
+        lacking_epochs: lacking_epochs_for_node(view, node_id),
         voter: view.cluster.voters.contains(&node.replica),
         suspected_by,
         banned: node.banned.iter().map(ToString::to_string).collect(),
@@ -4310,6 +4598,32 @@ impl From<Location> for LocationInfo {
     }
 }
 
+/// Offset stretches of an epoch that one node currently reports it lacks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LackingInfo {
+    /// Node reporting the lacking stretches.
+    pub node_id: u64,
+    /// Inclusive offset ranges the node lacks, in ascending order.
+    pub ranges: Vec<OffsetRangeInfo>,
+    /// Registry slot of the node's report.
+    pub at_slot: u64,
+}
+
+impl From<&Lacking> for LackingInfo {
+    fn from(l: &Lacking) -> Self {
+        Self {
+            node_id: l.node.0,
+            ranges: l
+                .ranges
+                .iter()
+                .copied()
+                .map(OffsetRangeInfo::from)
+                .collect(),
+            at_slot: l.at.0,
+        }
+    }
+}
+
 /// Per-member durability evidence for one epoch replica.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MemberDurableInfo {
@@ -4663,6 +4977,10 @@ pub struct EpochInfo {
     pub decision: Option<DecisionInfo>,
     /// Verified range locations once recovered.
     pub locations: Vec<LocationInfo>,
+    /// Stretches that nodes currently report lacking for this epoch (nodes that
+    /// no longer lack anything are omitted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lacking: Vec<LackingInfo>,
     /// Outstanding conditions blocking recovery of this epoch.
     pub blocked_on: Vec<String>,
     /// Recorded per-member fence receipts and tail reports.
@@ -5186,6 +5504,12 @@ fn build_epoch_info(
             .iter()
             .copied()
             .map(LocationInfo::from)
+            .collect(),
+        lacking: epoch
+            .lacking
+            .iter()
+            .filter(|l| !l.ranges.is_empty())
+            .map(LackingInfo::from)
             .collect(),
         blocked_on,
         member_evidence,
@@ -13450,5 +13774,474 @@ mod tests {
         assert!(n1_json.contains("\"max_cluster_version\":1"));
         assert!(!n2_json.contains("binary_version"));
         assert!(!n2_json.contains("max_cluster_version"));
+    }
+
+    #[test]
+    fn node_info_and_shard_info_surface_compared_and_lacking() {
+        let gen_id = GenerationId([0x91; 16]);
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+        let inc = |node: u64, slot: u64| Incarnation {
+            generation: gen_id,
+            node: NodeId(node),
+            boot_slot: Slot(slot),
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                compared: true,
+                ..plain_node(1)
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                compared: false,
+                ..plain_node(2)
+            },
+        );
+        nodes.insert(
+            NodeId(3),
+            NodeView {
+                compared: true,
+                ..plain_node(3)
+            },
+        );
+
+        let k0_1 = EpochKey {
+            generation: gen_id,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let k0_2 = EpochKey {
+            generation: gen_id,
+            shard: ShardId(0),
+            epoch: Epoch::new(2).expect("epoch 2"),
+        };
+        let k1_1 = EpochKey {
+            generation: gen_id,
+            shard: ShardId(1),
+            epoch: Epoch::FIRST,
+        };
+        let reps = vec![inc(1, 1), inc(2, 1), inc(3, 1)];
+        let s0 = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: Some(k0_2),
+            epochs: vec![
+                Arc::new(EpochView {
+                    phase: Phase::Recovered,
+                    superseded: Some(Slot(5)),
+                    recovered: Some(Slot(8)),
+                    stopped: true,
+                    committed_prefix: off(50),
+                    durable: vec![off(50); 3],
+                    decision: Some(Decision {
+                        decided_at: Slot(6),
+                        version: 0,
+                        end: off(50),
+                        losses: Vec::new(),
+                        sources: vec![Location {
+                            node: NodeId(1),
+                            range: range(1, 50),
+                        }],
+                        retained_bytes: Some(500),
+                    }),
+                    locations: vec![
+                        Location {
+                            node: NodeId(1),
+                            range: range(1, 50),
+                        },
+                        Location {
+                            node: NodeId(2),
+                            range: range(1, 50),
+                        },
+                        Location {
+                            node: NodeId(3),
+                            range: range(1, 50),
+                        },
+                    ],
+                    lacking: vec![
+                        // Cleared entry (empty ranges): must not count or show up.
+                        Lacking {
+                            node: NodeId(1),
+                            ranges: Vec::new(),
+                            at: Slot(12),
+                        },
+                        // Two disjoint stretches in one epoch: counts as 1 epoch for node 2.
+                        Lacking {
+                            node: NodeId(2),
+                            ranges: vec![range(10, 20), range(35, 40)],
+                            at: Slot(13),
+                        },
+                        Lacking {
+                            node: NodeId(3),
+                            ranges: vec![range(5, 8)],
+                            at: Slot(14),
+                        },
+                    ],
+                    ..plain_epoch(k0_1, inc(1, 1), reps.clone())
+                }),
+                Arc::new(EpochView {
+                    ..plain_epoch(k0_2, inc(1, 1), reps.clone())
+                }),
+            ],
+            high_water: Epoch::new(2),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(8)),
+            write_cap: None,
+            id_hold: None,
+        });
+        let s1 = Arc::new(ShardView {
+            shard: ShardId(1),
+            current: Some(k1_1),
+            epochs: vec![Arc::new(EpochView {
+                lacking: vec![Lacking {
+                    node: NodeId(2),
+                    ranges: vec![range(1, 5)],
+                    at: Slot(15),
+                }],
+                ..plain_epoch(k1_1, inc(1, 1), reps)
+            })],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(1)),
+            write_cap: None,
+            id_hold: None,
+        });
+        let view = RegistryView {
+            applied: Slot(20),
+            time_ms: 5_000,
+            tick_seq: 1,
+            cluster: Arc::new(ClusterView {
+                cluster_id: ClusterId([0x92; 16]),
+                cluster_version: 1,
+                generations: vec![gen_id],
+                begins: vec![Slot(1)],
+                destroyed: BTreeSet::new(),
+                admins_only: false,
+                shard_count: 2,
+                max_payload: 1 << 20,
+                max_dedup_window_ms: 120_000,
+                settings: Settings::default(),
+                configured: Slot(1),
+                voters: vec![ReplicaId(1), ReplicaId(2), ReplicaId(3)],
+                elected: Slot(1),
+                change: None,
+                rebalance: None,
+            }),
+            nodes: Arc::new(nodes),
+            keys: Arc::default(),
+            tokens: Arc::default(),
+            shards: vec![s0, s1],
+        };
+
+        let list = build_node_list(&view, &NodeListRequest::default(), 1 << 20).expect("node list");
+        assert_eq!(list.nodes.len(), 3);
+        assert!(list.nodes[0].compared);
+        assert_eq!(list.nodes[0].lacking_epochs, 0);
+        assert!(!list.nodes[1].compared);
+        assert_eq!(list.nodes[1].lacking_epochs, 2);
+        assert!(list.nodes[2].compared);
+        assert_eq!(list.nodes[2].lacking_epochs, 1);
+
+        let n1_json = serde_json::to_string(&list.nodes[0]).expect("n1 json");
+        let n2_json = serde_json::to_string(&list.nodes[1]).expect("n2 json");
+        assert!(n1_json.contains("\"compared\":true"), "{n1_json}");
+        assert!(n1_json.contains("\"lacking_epochs\":0"), "{n1_json}");
+        assert!(n2_json.contains("\"compared\":false"), "{n2_json}");
+        assert!(n2_json.contains("\"lacking_epochs\":2"), "{n2_json}");
+
+        let info0 = build_shard_info(&view, ShardId(0), true).expect("shard 0");
+        assert_eq!(
+            info0.epochs[0].lacking,
+            vec![
+                LackingInfo {
+                    node_id: 2,
+                    ranges: vec![
+                        OffsetRangeInfo {
+                            first: 10,
+                            last: 20,
+                        },
+                        OffsetRangeInfo {
+                            first: 35,
+                            last: 40,
+                        },
+                    ],
+                    at_slot: 13,
+                },
+                LackingInfo {
+                    node_id: 3,
+                    ranges: vec![OffsetRangeInfo { first: 5, last: 8 }],
+                    at_slot: 14,
+                },
+            ]
+        );
+        assert!(info0.epochs[1].lacking.is_empty());
+        let ep2_json = serde_json::to_string(&info0.epochs[1]).expect("ep2 json");
+        assert!(!ep2_json.contains("\"lacking\""), "{ep2_json}");
+    }
+
+    #[test]
+    fn enrich_node_unsafe_concerns_explains_uncompared_peers_and_keeps_genuine_last_copy() {
+        use crate::envelope::ErrorEnvelope;
+
+        let gen_id = GenerationId([0x93; 16]);
+        let off = |v: u64| Offset::new(v).expect("offset");
+        let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+        let inc = |node: u64| Incarnation {
+            generation: gen_id,
+            node: NodeId(node),
+            boot_slot: Slot(1),
+        };
+        let mk_recovered = |shard: u32, holders: &[u64], lacking: Vec<Lacking>| {
+            let key = EpochKey {
+                generation: gen_id,
+                shard: ShardId(shard),
+                epoch: Epoch::FIRST,
+            };
+            let replicas: Vec<Incarnation> = holders.iter().map(|&n| inc(n)).collect();
+            let locations: Vec<Location> = holders
+                .iter()
+                .map(|&n| Location {
+                    node: NodeId(n),
+                    range: range(1, 100),
+                })
+                .collect();
+            Arc::new(ShardView {
+                shard: ShardId(shard),
+                current: None,
+                epochs: vec![Arc::new(EpochView {
+                    phase: Phase::Recovered,
+                    superseded: Some(Slot(5)),
+                    recovered: Some(Slot(8)),
+                    stopped: true,
+                    committed_prefix: off(100),
+                    durable: vec![off(100); holders.len()],
+                    decision: Some(Decision {
+                        decided_at: Slot(6),
+                        version: 0,
+                        end: off(100),
+                        losses: Vec::new(),
+                        sources: locations.clone(),
+                        retained_bytes: Some(1_000),
+                    }),
+                    locations,
+                    lacking,
+                    ..plain_epoch(key, inc(holders[0]), replicas)
+                })],
+                high_water: Some(Epoch::FIRST),
+                trim: None,
+                earlier_trims: Vec::new(),
+                trim_ms: 0,
+                marks: Vec::new(),
+                store_gate: None,
+                write_cap: None,
+                id_hold: None,
+            })
+        };
+        let mk_view =
+            |nodes: BTreeMap<NodeId, NodeView>, shards: Vec<Arc<ShardView>>| RegistryView {
+                applied: Slot(20),
+                time_ms: 5_000,
+                tick_seq: 1,
+                cluster: Arc::new(ClusterView {
+                    cluster_id: ClusterId([0x94; 16]),
+                    cluster_version: 1,
+                    generations: vec![gen_id],
+                    begins: vec![Slot(1)],
+                    destroyed: BTreeSet::new(),
+                    admins_only: false,
+                    shard_count: shards.len() as u32,
+                    max_payload: 1 << 20,
+                    max_dedup_window_ms: 120_000,
+                    settings: Settings::default(),
+                    configured: Slot(1),
+                    voters: vec![ReplicaId(1)],
+                    elected: Slot(1),
+                    change: None,
+                    rebalance: None,
+                }),
+                nodes: Arc::new(nodes),
+                keys: Arc::default(),
+                tokens: Arc::default(),
+                shards,
+            };
+
+        // 1. Remove refused with TakesLastCopy + HasCopies(left=0) while up peer node 2
+        //    has not compared yet -> names node 2, mentions a few seconds after a start,
+        //    does NOT claim last/only copy or no copy left.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            NodeId(1),
+            NodeView {
+                state: NodeState::Draining,
+                ..plain_node(1)
+            },
+        );
+        nodes.insert(
+            NodeId(2),
+            NodeView {
+                up: true,
+                compared: false,
+                ..plain_node(2)
+            },
+        );
+        let view = mk_view(nodes.clone(), vec![mk_recovered(0, &[1, 2], Vec::new())]);
+        let mut env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![
+                Concern::TakesLastCopy { shards: 1 },
+                Concern::HasCopies {
+                    shards: 1,
+                    left: 0,
+                    for_ms: Some(60_000),
+                },
+            ],
+        });
+        enrich_node_unsafe_concerns(&view, NodeId(1), &mut env);
+        let concerns = env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns[0].kind, "takes_last_copy");
+        assert!(!concerns[0].forceable);
+        assert_eq!(concerns[0].shards, Some(1));
+        assert_eq!(concerns[0].uncompared_nodes, vec![2]);
+        assert!(concerns[0].uncompared_only);
+        assert!(concerns[0].description.contains("node 2 has not compared"));
+        assert!(
+            concerns[0]
+                .description
+                .contains("few seconds after a start")
+        );
+        assert!(!concerns[0].description.contains("only copy"));
+        assert!(!concerns[0].description.contains("lose them permanently"));
+        assert_eq!(concerns[1].kind, "has_copies");
+        assert_eq!(concerns[1].uncompared_nodes, vec![2]);
+        assert!(concerns[1].uncompared_only);
+        assert!(!concerns[1].description.contains("no copy left"));
+        assert!(!env.error.description.contains("only copy"));
+        assert!(!env.error.description.contains("no copy left"));
+
+        // 2. Block refused with HidesLastCopy on an open epoch while up peers 2 and 3
+        //    have not compared yet -> names both nodes 2 and 3.
+        nodes.insert(
+            NodeId(3),
+            NodeView {
+                up: true,
+                compared: false,
+                ..plain_node(3)
+            },
+        );
+        let open_key = EpochKey {
+            generation: gen_id,
+            shard: ShardId(0),
+            epoch: Epoch::FIRST,
+        };
+        let open_shard = Arc::new(ShardView {
+            shard: ShardId(0),
+            current: Some(open_key),
+            epochs: vec![Arc::new(plain_epoch(
+                open_key,
+                inc(1),
+                vec![inc(1), inc(2), inc(3)],
+            ))],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            earlier_trims: Vec::new(),
+            trim_ms: 0,
+            marks: Vec::new(),
+            store_gate: Some(Slot(1)),
+            write_cap: None,
+            id_hold: None,
+        });
+        let block_view = mk_view(nodes.clone(), vec![open_shard]);
+        let mut block_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&block_view, NodeId(1), &mut block_env);
+        let bc = block_env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(bc[0].kind, "hides_last_copy");
+        assert!(bc[0].forceable);
+        assert_eq!(bc[0].uncompared_nodes, vec![2, 3]);
+        assert!(bc[0].uncompared_only);
+        assert!(bc[0].description.contains("nodes 2, 3 have not compared"));
+        assert!(bc[0].description.contains("few seconds after a start"));
+        assert!(!bc[0].description.contains("only copy"));
+
+        // 3. Mixed: shard 0 is genuinely only on node 1, shard 1 waits on uncompared node 2.
+        let mixed_view = mk_view(
+            nodes.clone(),
+            vec![
+                mk_recovered(0, &[1], Vec::new()),
+                mk_recovered(1, &[1, 2], Vec::new()),
+            ],
+        );
+        let mut mixed_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 2 }],
+        });
+        enrich_node_unsafe_concerns(&mixed_view, NodeId(1), &mut mixed_env);
+        let mc = mixed_env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(mc[0].uncompared_nodes, vec![2]);
+        assert!(!mc[0].uncompared_only);
+        assert!(
+            mc[0]
+                .description
+                .contains("only copy of retained records on 1 shard")
+        );
+        assert!(mc[0].description.contains("node 2 has not compared"));
+
+        // 4. Unrelated uncompared node 3 on shard 1 must NOT mask a genuine last copy on shard 0.
+        let unrelated_view = mk_view(
+            nodes.clone(),
+            vec![
+                mk_recovered(0, &[1], Vec::new()),
+                mk_recovered(1, &[2, 3], Vec::new()),
+            ],
+        );
+        let mut unrelated_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&unrelated_view, NodeId(1), &mut unrelated_env);
+        let uc = unrelated_env.error.concerns.as_ref().expect("concerns");
+        assert!(uc[0].uncompared_nodes.is_empty());
+        assert!(!uc[0].uncompared_only);
+        assert!(uc[0].description.contains("only copy"));
+
+        // 5. Down uncompared node 2 does NOT explain last copy.
+        let mut down_nodes = nodes.clone();
+        down_nodes.get_mut(&NodeId(2)).expect("n2").up = false;
+        let down_view = mk_view(down_nodes, vec![mk_recovered(0, &[1, 2], Vec::new())]);
+        let mut down_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&down_view, NodeId(1), &mut down_env);
+        let dc = down_env.error.concerns.as_ref().expect("concerns");
+        assert!(dc[0].uncompared_nodes.is_empty());
+        assert!(dc[0].description.contains("only copy"));
+
+        // 6. Up uncompared node 2 that already reported lacking the full range does NOT explain it.
+        let lacking_view = mk_view(
+            nodes,
+            vec![mk_recovered(
+                0,
+                &[1, 2],
+                vec![Lacking {
+                    node: NodeId(2),
+                    ranges: vec![range(1, 100)],
+                    at: Slot(10),
+                }],
+            )],
+        );
+        let mut lacking_env = ErrorEnvelope::from_rejected(Rejected::Unsafe {
+            concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+        });
+        enrich_node_unsafe_concerns(&lacking_view, NodeId(1), &mut lacking_env);
+        let lc = lacking_env.error.concerns.as_ref().expect("concerns");
+        assert!(lc[0].uncompared_nodes.is_empty());
+        assert!(lc[0].description.contains("only copy"));
     }
 }

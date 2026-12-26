@@ -18,7 +18,7 @@ use autobus_core::id::{ClientKey, NodeId, Permissions, ShardId, Slot};
 use autobus_core::ingress::{AdminError, Backend, InvalidPublish, Publish, ReadError};
 use autobus_core::queue::{QueueName, QueueNameError};
 use autobus_core::registry::{
-    Applied, Command, NodeChange, Outcome, Phase, Rejected, StopEvidence,
+    Applied, Command, Concern, NodeChange, Outcome, Phase, Rejected, StopEvidence,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -59,9 +59,10 @@ use crate::admin::{
     TokenListRequest, TokenRevokeRequest, TokenRevokeResponse, build_cluster_info,
     build_force_end_plan, build_force_end_review, build_key_list, build_node_list,
     build_shard_info, build_shard_list, build_token_list, describe_missing_gone,
-    encode_queue_list_page, explain_invalid_settings, format_missing_gone_description,
-    parse_canonical_u32, parse_empty_json_request, parse_optional_json_request,
-    permissions_to_strings, phase_str, plan_upgrade_finalize, roles_to_strings,
+    encode_queue_list_page, enrich_node_unsafe_concerns, explain_invalid_settings,
+    format_missing_gone_description, parse_canonical_u32, parse_empty_json_request,
+    parse_optional_json_request, permissions_to_strings, phase_str, plan_upgrade_finalize,
+    roles_to_strings,
 };
 use crate::envelope::{
     ERR_CODE_CONFLICT, ErrorBody, ErrorEnvelope, PublishInfoResponse, PublishReply,
@@ -3841,7 +3842,24 @@ async fn handle_api_node_block<B: Backend>(
             ErrorEnvelope::internal(format!("unexpected registry outcome for Block: {other:?}"))
                 .to_json_bytes()
         }
-        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Ok(Err(rejected)) => {
+            let needs_compare_check = matches!(
+                &rejected,
+                Rejected::Unsafe { concerns }
+                    if concerns
+                        .iter()
+                        .any(|c| matches!(c, Concern::HidesLastCopy { .. }))
+            );
+            let mut env = ErrorEnvelope::from_rejected(rejected);
+            if needs_compare_check
+                && let Ok(view) =
+                    fresh_authorized_view(&*backend, caller, API_NODE_BLOCK, Permissions::ADMIN)
+                        .await
+            {
+                enrich_node_unsafe_concerns(&view, node, &mut env);
+            }
+            env.to_json_bytes()
+        }
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }
 }
@@ -3938,7 +3956,24 @@ async fn handle_api_node_remove<B: Backend>(
             ErrorEnvelope::internal(format!("unexpected registry outcome for Remove: {other:?}"))
                 .to_json_bytes()
         }
-        Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
+        Ok(Err(rejected)) => {
+            let needs_compare_check = matches!(
+                &rejected,
+                Rejected::Unsafe { concerns }
+                    if concerns
+                        .iter()
+                        .any(|c| matches!(c, Concern::TakesLastCopy { .. }))
+            );
+            let mut env = ErrorEnvelope::from_rejected(rejected);
+            if needs_compare_check
+                && let Ok(view) =
+                    fresh_authorized_view(&*backend, caller, API_NODE_REMOVE, Permissions::ADMIN)
+                        .await
+            {
+                enrich_node_unsafe_concerns(&view, node, &mut env);
+            }
+            env.to_json_bytes()
+        }
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }
 }

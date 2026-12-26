@@ -8650,3 +8650,334 @@ async fn cluster_upgrade_finalize_scenarios_and_node_list_binary_versions() {
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
+
+#[tokio::test]
+async fn node_list_shard_info_and_uncompared_remove_block_refusals_at_edge() {
+    use autobus_core::registry::Lacking;
+    use autobus_nats::LackingInfo;
+
+    let gen_id = GenerationId([0x95; 16]);
+    let off = |v: u64| Offset::new(v).expect("offset");
+    let range = |a: u64, b: u64| OffsetRange::new(off(a), off(b)).expect("range");
+    let inc = |node: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(1),
+    };
+
+    let backend = StubBackend::new(CLUSTER, gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    let read_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    backend.grant_key(read_seed.client_key(), Permissions::READ);
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            state: NodeState::Draining,
+            compared: true,
+            ..stub::plain_node(1)
+        },
+    );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            up: true,
+            compared: false,
+            ..stub::plain_node(2)
+        },
+    );
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        admin_seed.client_key(),
+        KeyView {
+            permissions: Permissions::ALL,
+            name: Some("admin".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    keys.insert(
+        read_seed.client_key(),
+        KeyView {
+            permissions: Permissions::READ,
+            name: Some("reader".into()),
+            by: None,
+            changed: Slot(1),
+        },
+    );
+    let k0 = EpochKey {
+        generation: gen_id,
+        shard: ShardId(0),
+        epoch: Epoch::FIRST,
+    };
+    let s0 = Arc::new(ShardView {
+        shard: ShardId(0),
+        current: None,
+        epochs: vec![Arc::new(EpochView {
+            phase: Phase::Recovered,
+            superseded: Some(Slot(5)),
+            recovered: Some(Slot(8)),
+            stopped: true,
+            committed_prefix: off(50),
+            durable: vec![off(50), off(50)],
+            decision: Some(Decision {
+                decided_at: Slot(6),
+                version: 0,
+                end: off(50),
+                losses: Vec::new(),
+                sources: vec![
+                    Location {
+                        node: NodeId(1),
+                        range: range(1, 50),
+                    },
+                    Location {
+                        node: NodeId(2),
+                        range: range(1, 50),
+                    },
+                ],
+                retained_bytes: Some(500),
+            }),
+            locations: vec![
+                Location {
+                    node: NodeId(1),
+                    range: range(1, 50),
+                },
+                Location {
+                    node: NodeId(2),
+                    range: range(1, 50),
+                },
+            ],
+            lacking: vec![
+                Lacking {
+                    node: NodeId(1),
+                    ranges: Vec::new(),
+                    at: Slot(9),
+                },
+                Lacking {
+                    node: NodeId(2),
+                    ranges: vec![range(45, 50)],
+                    at: Slot(10),
+                },
+            ],
+            ..stub::plain_epoch(k0, inc(1), vec![inc(1), inc(2)])
+        })],
+        high_water: Some(Epoch::FIRST),
+        trim: None,
+        earlier_trims: Vec::new(),
+        trim_ms: 0,
+        marks: Vec::new(),
+        store_gate: None,
+        write_cap: None,
+        id_hold: None,
+    });
+    let mut view = RegistryView {
+        applied: Slot(20),
+        time_ms: 10_000,
+        tick_seq: 1,
+        cluster: Arc::new(ClusterView {
+            cluster_id: CLUSTER,
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(1)],
+            destroyed: std::collections::BTreeSet::new(),
+            admins_only: false,
+            shard_count: 1,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(2)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(keys),
+        tokens: Arc::default(),
+        shards: vec![s0],
+    };
+    backend.set_registry_view(Some(Arc::new(view.clone())));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (server, handle) =
+        Server::from_listener(listener, Arc::clone(&backend), ServerConfig::default())
+            .expect("server");
+    let addr = handle.local_addr();
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let admin_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: admin_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("admin connect");
+    let read_client = Client::connect(ClientConfig {
+        servers: vec![format!("ws://{addr}")],
+        seed: read_seed,
+        ca_pem: None,
+        request_timeout: Duration::from_secs(3),
+        verbose: false,
+    })
+    .await
+    .expect("read connect");
+
+    // 1. NODE.LIST reports compared and lacking_epochs (read permission works too).
+    let list = read_client
+        .node_list(&NodeListRequest::default())
+        .await
+        .expect("node list");
+    assert_eq!(list.nodes.len(), 2);
+    assert!(list.nodes[0].compared);
+    assert_eq!(list.nodes[0].lacking_epochs, 0);
+    assert!(!list.nodes[1].compared);
+    assert_eq!(list.nodes[1].lacking_epochs, 1);
+
+    // 2. SHARD.INFO reports lacking alongside locations and omits empty-range entries.
+    let sinfo = read_client
+        .shard_info(ShardId(0))
+        .await
+        .expect("shard info");
+    assert_eq!(
+        sinfo.epochs[0].lacking,
+        vec![LackingInfo {
+            node_id: 2,
+            ranges: vec![OffsetRangeInfo {
+                first: 45,
+                last: 50,
+            }],
+            at_slot: 10,
+        }]
+    );
+
+    // Clear node 2's lacking so node 2 covers all of shard 0 once it finishes comparing.
+    Arc::make_mut(&mut Arc::make_mut(&mut view.shards[0]).epochs[0])
+        .lacking
+        .clear();
+    backend.set_registry_view(Some(Arc::new(view.clone())));
+
+    // 3. NODE.REMOVE (dry_run and real) refused with TakesLastCopy while up node 2
+    //    has not compared yet -> names node 2 and a few seconds after a start,
+    //    NOT last/only copy.
+    for dry_run in [true, false] {
+        let err_outcome = Ok(Err(Rejected::Unsafe {
+            concerns: vec![
+                Concern::TakesLastCopy { shards: 1 },
+                Concern::HasCopies {
+                    shards: 1,
+                    left: 0,
+                    for_ms: Some(30_000),
+                },
+            ],
+        }));
+        if dry_run {
+            backend.script_rehearse(err_outcome);
+        } else {
+            backend.script_admin(err_outcome);
+        }
+        let err = admin_client
+            .remove_node(&NodeRemoveRequest {
+                node: 1,
+                expect: Some(1),
+                force: false,
+                dry_run,
+            })
+            .await
+            .expect_err("remove refused");
+        let ClientError::Server(env) = err else {
+            panic!("expected server error");
+        };
+        let concerns = env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns[0].kind, "takes_last_copy");
+        assert!(!concerns[0].forceable);
+        assert_eq!(concerns[0].uncompared_nodes, vec![2]);
+        assert!(concerns[0].uncompared_only);
+        assert!(concerns[0].description.contains("node 2 has not compared"));
+        assert!(
+            concerns[0]
+                .description
+                .contains("few seconds after a start")
+        );
+        assert!(!concerns[0].description.contains("only copy"));
+        assert_eq!(concerns[1].kind, "has_copies");
+        assert_eq!(concerns[1].uncompared_nodes, vec![2]);
+        assert!(concerns[1].uncompared_only);
+        assert!(!concerns[1].description.contains("no copy left"));
+    }
+
+    // 4. NODE.BLOCK (dry_run and real) refused with HidesLastCopy while up node 2
+    //    has not compared yet -> same concern kind, names node 2.
+    for dry_run in [true, false] {
+        let err_outcome = Ok(Err(Rejected::Unsafe {
+            concerns: vec![Concern::HidesLastCopy { shards: 1 }],
+        }));
+        if dry_run {
+            backend.script_rehearse(err_outcome);
+        } else {
+            backend.script_admin(err_outcome);
+        }
+        let err = admin_client
+            .block_node(&NodeBlockRequest {
+                node: 1,
+                expect: Some(1),
+                force: false,
+                dry_run,
+            })
+            .await
+            .expect_err("block refused");
+        let ClientError::Server(env) = err else {
+            panic!("expected server error");
+        };
+        let concerns = env.error.concerns.as_ref().expect("concerns");
+        assert_eq!(concerns[0].kind, "hides_last_copy");
+        assert!(concerns[0].forceable);
+        assert_eq!(concerns[0].uncompared_nodes, vec![2]);
+        assert!(concerns[0].uncompared_only);
+        assert!(concerns[0].description.contains("node 2 has not compared"));
+        assert!(
+            concerns[0]
+                .description
+                .contains("few seconds after a start")
+        );
+        assert!(!concerns[0].description.contains("only copy"));
+    }
+
+    // 5. Once node 2 is down (genuine last copy), remove refusal reports only copy
+    //    with empty uncompared_nodes.
+    Arc::make_mut(&mut view.nodes)
+        .get_mut(&NodeId(2))
+        .expect("n2")
+        .up = false;
+    backend.set_registry_view(Some(Arc::new(view)));
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::TakesLastCopy { shards: 1 }],
+    })));
+    let genuine = admin_client
+        .remove_node(&NodeRemoveRequest {
+            node: 1,
+            expect: Some(1),
+            force: false,
+            dry_run: false,
+        })
+        .await
+        .expect_err("genuine last copy");
+    let ClientError::Server(env) = genuine else {
+        panic!("expected server error");
+    };
+    let concerns = env.error.concerns.as_ref().expect("concerns");
+    assert_eq!(concerns[0].kind, "takes_last_copy");
+    assert!(concerns[0].uncompared_nodes.is_empty());
+    assert!(!concerns[0].uncompared_only);
+    assert!(concerns[0].description.contains("only copy"));
+
+    admin_client.close().await;
+    read_client.close().await;
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
