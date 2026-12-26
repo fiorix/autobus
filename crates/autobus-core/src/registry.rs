@@ -972,7 +972,9 @@ pub enum Command {
     },
     /// Makes a client key an admin on the word of a voter. An operator left it
     /// on the disk of that node, because the cluster has no admin whose key is
-    /// at hand. Each grant counts once, whatever becomes of its key.
+    /// at hand. Each grant counts once, whatever becomes of its key, and not
+    /// at all if the key was changed after the operator left it: then it was
+    /// brought in by another one, and can have been revoked since.
     NodeGrant {
         /// The boot of the voter, which proposes this itself.
         from: Incarnation,
@@ -980,6 +982,9 @@ pub enum Command {
         grant: [u8; 16],
         /// The key. It keeps what it may do already.
         key: ClientKey,
+        /// The last slot that the registry of the node had applied when the
+        /// operator left the key.
+        seen: Slot,
     },
     /// Gives a node another consensus member ID, because its registry is lost
     /// or cannot be read. What it promised in consensus is lost as well, so a
@@ -1090,7 +1095,7 @@ codec_enum!(Command {
     30 => SetKey { by, key, expect, permissions, name },
     31 => RevokeToken { by, token },
     32 => Rebalance { by, expect },
-    33 => NodeGrant { from, grant, key },
+    33 => NodeGrant { from, grant, key, seen },
     34 => Rebind { generation, node, expect, operation, last_boot },
 });
 
@@ -2905,6 +2910,7 @@ mod tests {
                 from: incarnation(1, 40),
                 grant: [0x77; 16],
                 key: ClientKey([0x45; 32]),
+                seen: Slot(97),
             },
             Command::Rebind {
                 generation: generation(),

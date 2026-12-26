@@ -546,9 +546,17 @@ impl Crowd {
         let node = self.node(id);
         let from = self.rig.incarnation(id);
         let (before, bytes) = (self.rig.view(), self.rig.state_bytes());
-        let outcome = self
-            .rig
-            .apply(Some(from), Command::NodeGrant { from, grant, key });
+        // Some were left a while ago.
+        let applied = before.applied.0;
+        let ago = [0, self.random.below(applied)][self.random.below(2) as usize];
+        let seen = Slot(applied - ago);
+        let command = Command::NodeGrant {
+            from,
+            grant,
+            key,
+            seen,
+        };
+        let outcome = self.rig.apply(Some(from), command);
         let votes = before.cluster.voters.contains(&node.replica);
         let known = before.keys.get(&key).cloned();
         let was_admin = before.permissions(&key).contains(Permissions::ADMIN);
@@ -556,11 +564,16 @@ impl Crowd {
             state if !state.is_member() => Some(Rejected::NotPermitted),
             _ if is_used => Some(Rejected::GrantUsed),
             state if state != NodeState::Active => Some(Rejected::NodeIs { state }),
-            _ => (!votes).then_some(Rejected::NotVoter),
+            _ if !votes => Some(Rejected::NotVoter),
+            _ => known.as_ref().and_then(|key| {
+                let current = key.changed;
+                (current > seen).then_some(Rejected::Changed { current })
+            }),
         };
         if let Some(refusal) = refusal {
             self.seen.insert(match refusal {
                 Rejected::GrantUsed => "a grant again",
+                Rejected::Changed { .. } => "a grant from before",
                 _ => "a grant that waits",
             });
             assert_eq!(outcome, Err(refusal));
@@ -1072,6 +1085,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "a change in the same slot",
         "a grant",
         "a grant again",
+        "a grant from before",
         "a grant that waits",
         "a late copy",
         "a late request for voters",

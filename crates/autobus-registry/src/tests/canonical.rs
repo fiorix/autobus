@@ -384,6 +384,7 @@ fn trace(mut arrange: impl FnMut(&mut Command)) -> (Rig, Vec<Outcome>) {
             from: rig.incarnation(node),
             grant: [1; 16],
             key,
+            seen: rig.applied(),
         };
         run(rig, node, command)
     };
@@ -630,9 +631,9 @@ fn a_fixed_trace_has_a_fixed_digest() {
 }
 
 const TRACE_DIGESTS: [&str; 3] = [
-    "240f8cac45ce7134ec21ba07624a21dc6dbcfecb5aee485694b1a19f4bd145e1",
+    "47a0afc6c9f8e2d24806e319266a6436b5cc53cadc1f0eaad558cde8456c329d",
     "b72b0cc67c184d4633daa2df285b7b1542ea7f58b6e05cb350b99cffb1a18843",
-    "9183530a52d9efc1ff25fee4ef1af61519968616722d80c07f94da1ce54b6d4c",
+    "6df3b9f73e90ad84a8e934721068b74e303e752d8051544ebbea5cfff85ed246",
 ];
 
 /// Copies that are told of after the recovery, by a member that was never

@@ -87,10 +87,18 @@ impl Rig {
 
     /// Has the current boot of `node` bring in `key` with the grant `id`.
     pub(super) fn grant(&mut self, node: u64, id: u8, key: ClientKey) -> Outcome {
+        let seen = self.applied();
+        self.grant_left_at(seen, node, id, key)
+    }
+
+    /// The same with a grant that was left when the registry of the node had
+    /// applied `seen`.
+    fn grant_left_at(&mut self, seen: Slot, node: u64, id: u8, key: ClientKey) -> Outcome {
         let command = Command::NodeGrant {
             from: self.incarnation(node),
             grant: [id; 16],
             key,
+            seen,
         };
         self.by(node, command)
     }
@@ -507,6 +515,44 @@ fn a_grant_counts_once_whatever_becomes_of_its_key() {
     assert_eq!(rig.key(THIRD).by, Some(KeyAuthor::Node { node, grant }));
 }
 
+/// An operator who does not know which voter starts first leaves the key with
+/// several, or a copy of a directory has a grant of its own. Whichever counts
+/// first, the others are of a time before that.
+#[test]
+fn a_grant_from_before_the_key_was_changed_does_not_count() {
+    let mut rig = super::voters::rig(3, 3);
+    let left = rig.applied();
+    rig.grant_left_at(left, 1, 1, SECOND).expect("granted");
+    let refused = |rig: &mut Rig, seen, node, id| {
+        let (before, current) = (rig.state_bytes(), rig.key(SECOND).changed);
+        let outcome = rig.grant_left_at(seen, node, id, SECOND);
+        assert_eq!(outcome, Err(Rejected::Changed { current }));
+        assert_eq!(rig.state_bytes(), before);
+    };
+    // Also while the key is one of an admin, on another voter and the same.
+    refused(&mut rig, left, 2, 1);
+    refused(&mut rig, left, 1, 2);
+    rig.set_key(ADMIN, SECOND, Permissions::NONE)
+        .expect("revoked");
+    let revoked = rig.key(SECOND).changed;
+    for seen in [Slot(0), left, Slot(revoked.0 - 1)] {
+        refused(&mut rig, seen, 2, 1);
+        refused(&mut rig, seen, 1, 2);
+    }
+    // What was refused is not used up, and is refused for good.
+    rig.boot(2);
+    refused(&mut rig, left, 2, 1);
+    // That it was used is all that a node is told of a used one.
+    let again = rig.grant_left_at(left, 1, 1, SECOND);
+    assert_eq!(again, Err(Rejected::GrantUsed));
+
+    // An operator who knew of the revocation wants the key back, and a change
+    // of another key is none of this one.
+    rig.set_key(ADMIN, THIRD, Permissions::READ).expect("set");
+    rig.grant_left_at(revoked, 2, 1, SECOND).expect("granted");
+    assert_eq!(rig.view().permissions(&SECOND), Permissions::ADMIN);
+}
+
 #[test]
 fn only_an_active_voter_brings_a_key_in() {
     let mut rig = super::voters::rig(3, 5);
@@ -531,6 +577,7 @@ fn only_an_active_voter_brings_a_key_in() {
         from,
         grant: [1; 16],
         key: SECOND,
+        seen: Slot(0),
     };
     let earlier = rig.incarnation(4);
     let refused = rig.by(1, command(earlier));
