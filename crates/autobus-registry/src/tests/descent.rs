@@ -171,7 +171,10 @@ fn two_changes_in_the_same_slot_are_told_apart() {
         }
         rig
     };
-    let told = departure(&let_in(6), &let_in(7));
+    // Whatever is changed of it later, it keeps its key.
+    let mut later = let_in(7);
+    later.update(6, weight(7), true).expect("changed");
+    let told = departure(&let_in(6), &later);
     assert!(matches!(told, Some(Departure::Node(NodeId(6)))), "{told:?}");
 
     // Of this no slot is on record, but both states are of the same one.
