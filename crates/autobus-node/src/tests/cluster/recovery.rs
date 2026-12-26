@@ -2,13 +2,13 @@
 //! new generation, from what the nodes that are left know of the registry.
 //! Everything that was acknowledged is served or told to be lost.
 
-use autobus_core::registry::{
-    EpochView, Rejected, ReviewedEnd, SettingsChange, ShardView, StopEvidence,
-};
+use autobus_core::range::LossRange;
+use autobus_core::registry::{EpochView, SettingsChange, ShardView, StopEvidence};
 use autobus_registry::{Plan, rewrite};
 
 use super::moves::one_queue_per_shard;
 use super::*;
+use crate::recover::losses;
 
 // The generations after the first. Their bytes order against that, which means
 // nothing.
@@ -40,6 +40,14 @@ impl Cluster {
         }
     }
 
+    // `node` says goodbye, and the voters take it down if they hear it.
+    // Nothing that follows from that is decided yet.
+    fn say_goodbye(&mut self, node: u64) {
+        let known = self.view().applied;
+        self.core(node).stop();
+        while self.view().applied == known && self.round() {}
+    }
+
     // All of `destroyed` end at once and never come back. The others are
     // stopped, or lose their power in the same moment, and with it what they
     // had not synced. They go on from the latest state that one of them had,
@@ -57,6 +65,8 @@ impl Cluster {
                 self.drop_node(node, true, seen);
             }
         }
+        // From here on nothing is decided any more, whoever says goodbye.
+        self.watch();
         for node in self.running_nodes() {
             self.leave(node, seen);
         }
@@ -87,10 +97,11 @@ impl Cluster {
         let made = rewrite(&snapshot, &genesis, &plan).expect("a state that can go on");
         log.registry.begin(&made);
         let view = made.view;
-        check_anew(&before, &view, &plan);
+        let (losing, doubtful) = check_anew(&before, &view, &plan);
         hold(log.oracle.begun_anew(through, &view, now));
         drop(log);
-        let aftermath = self.aftermath(through, &view, &left);
+        let mut aftermath = self.aftermath(through, &view, &left);
+        (aftermath.losing, aftermath.doubtful) = (losing, doubtful);
         for node in left.iter().filter(|node| !late.contains(node)) {
             self.start(*node);
         }
@@ -104,12 +115,18 @@ impl Cluster {
             through,
             kept: Vec::new(),
             unresolved: BTreeSet::new(),
+            endless: BTreeMap::new(),
+            losing: Vec::new(),
+            doubtful: Vec::new(),
         };
         for epoch in view.shards.iter().flat_map(|shard| &shard.epochs) {
             if epoch.phase != Phase::Recovered {
                 made.unresolved.insert(epoch.key);
             }
             let decision = epoch.decision.as_ref();
+            if decision.is_none() {
+                made.endless.insert(epoch.key, epoch.committed_prefix);
+            }
             let losses = decision.map_or(&[][..], |decision| &decision.losses);
             let proved = decision.map_or(epoch.committed_prefix, |decision| decision.end);
             let offsets = epoch.floor.get() + 1..=proved.get();
@@ -125,170 +142,39 @@ impl Cluster {
         made
     }
 
-    // What the registry makes of a command that an administrator gives `node`.
-    // While voters are missing it can take until another one leads.
-    fn order(&mut self, node: u64, command: Command) -> Outcome {
-        self.core(node).admin(77, ADMIN, command.clone());
-        self.settle();
-        for _ in 0..60 {
-            match self.core(node).take_answers().pop() {
-                Some((77, Answer::Outcome(Ok(outcome)))) => return outcome,
-                None => self.pass(500),
-                other => panic!("node {node} answers {other:?}"),
-            }
-        }
-        panic!("node {node} has no answer to {command:?}");
-    }
-
-    // What of the old generation has an end but no copy on a disk that is
-    // left.
-    fn without_a_copy(&self, epoch: &EpochView, left: &[u64]) -> Option<OffsetRange> {
-        let decision = epoch.decision.as_ref()?;
-        let log = self.log.borrow();
-        let is_gone = |at: &Offset| {
-            let is_lost = decision.losses.iter().any(|loss| loss.contains(*at));
-            let record = log.oracle.record(epoch.key, *at);
-            let disks = record.map_or(Vec::new(), |record| self.on_disks(record));
-            !is_lost && !disks.iter().any(|node| left.contains(node))
-        };
-        let offsets = (epoch.floor.get() + 1..=decision.end.get()).filter_map(Offset::new);
-        let mut offsets = offsets.skip_while(|at| !is_gone(at));
-        let first = offsets.next()?;
-        let last = offsets.take_while(is_gone).last().unwrap_or(first);
-        OffsetRange::new(first, last)
-    }
-
-    // One thing that an operator has to do before the old generation is
-    // whole, if there is any. Every command has an ID of its own.
-    fn operator_owes(&self, left: &[u64], id: [u8; 16]) -> Option<Command> {
-        let view = self.view();
-        let active = view.cluster.generations.last().copied();
-        let of_old = |epoch: &&Arc<EpochView>| Some(epoch.key.generation) != active;
-        let epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
-        for epoch in epochs.filter(of_old) {
-            let is_gone = |member: &Incarnation| !left.contains(&member.node.0);
-            let members: Vec<_> = epoch.replicas.iter().copied().filter(is_gone).collect();
-            // Whoever says that a node is gone names the last boot that it had.
-            let last_boots = |nodes: BTreeSet<NodeId>| {
-                let gone = nodes.into_iter().filter(|node| !left.contains(&node.0));
-                gone.filter_map(|node| view.incarnation(node)).collect()
-            };
-            let reason = || "destroyed with the voters".to_owned();
-            let expect = ExpectedState {
-                phase: epoch.phase,
-                version: epoch.decision.as_ref().map(|decision| decision.version),
-            };
-            let end = |range, reviewed, gone| Command::ForceEnd {
-                request_id: id,
-                by: ADMIN,
-                key: epoch.key,
-                expect,
-                range,
-                reviewed,
-                gone,
-                answers: Vec::new(),
-                accept_loss: true,
-                reason: reason(),
-            };
-            match epoch.phase {
-                Phase::Open => {}
-                Phase::Closing if members.len() < epoch.replicas.len() => {}
-                Phase::Closing => {
-                    return Some(Command::AbandonEpoch {
-                        request_id: id,
-                        by: ADMIN,
-                        key: epoch.key,
-                        sequencer: epoch.sequencer,
-                        members,
-                        waive_order: true,
-                        accept_loss: true,
-                        reason: reason(),
-                    });
-                }
-                Phase::Fenced if members.is_empty() => {}
-                Phase::Fenced => {
-                    let nothing = ReviewedEnd {
-                        end: Offset::ZERO,
-                        losses: Vec::new(),
-                    };
-                    let gone = members.iter().map(|member| member.node).collect();
-                    return Some(end(None, Some(nothing), last_boots(gone)));
-                }
-                Phase::Decided | Phase::Recovered => {
-                    if let Some(range) = self.without_a_copy(epoch, left) {
-                        // Others than the members can have had a copy, too.
-                        let gone = last_boots(epoch.may_hold(range));
-                        return Some(end(Some(range), None, gone));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    // An operator does what is owed until every shard is open in the new
-    // generation and its past is whole. Returns how much that was.
-    fn mend(&mut self, left: &[u64], seen: &mut BTreeMap<u64, Seen>) -> u64 {
-        match self.mend_for(200, left, seen) {
-            (done, None) => done,
-            (_, Some(refused)) => {
-                let view = self.view();
-                let owed: Vec<_> = view.shards.iter().flat_map(|s| s.unresolved()).collect();
-                panic!("the old generation is never whole, {refused}: {owed:?}");
-            }
+    // Lets the clients in, and waits until every shard is open in the new
+    // generation and its past is whole. Nobody has to say of any shard what
+    // became of it.
+    fn mend(&mut self, seen: &mut BTreeMap<u64, Seen>) {
+        if !self.mend_for(200, seen) {
+            let view = self.view();
+            let owed: Vec<_> = view.shards.iter().flat_map(|s| s.unresolved()).collect();
+            panic!("the old generation is never whole: {owed:?}");
         }
     }
 
-    // The same for `looks` seconds at most. If that is too short, the second
-    // value says what was refused last.
-    fn mend_for(
-        &mut self,
-        looks: u8,
-        left: &[u64],
-        seen: &mut BTreeMap<u64, Seen>,
-    ) -> (u64, Option<String>) {
-        let mut done = 0;
-        let mut refused = "nothing was refused".to_owned();
+    // The same for `looks` seconds at most. Returns whether that was enough.
+    fn mend_for(&mut self, looks: u8, seen: &mut BTreeMap<u64, Seen>) -> bool {
         for _ in 0..looks {
             self.pass(1_000);
             self.collect(seen);
-            // No two commands of a run have the same ID.
-            self.token += 1;
-            let mut id = [0; 16];
-            id[..8].copy_from_slice(&self.token.to_be_bytes());
-            let Some(mut command) = self.operator_owes(left, id) else {
-                let view = self.view();
-                let active = view.cluster.generations.last().copied();
-                let is_open = |shard: &Arc<ShardView>| {
-                    let current = shard.current.map(|key| key.generation) == active;
-                    current && shard.unresolved().next().is_none()
-                };
-                if view.shards.iter().all(is_open) {
-                    return (done, None);
-                }
-                continue;
+            let view = self.view();
+            let active = view.active_generation();
+            let is_open = |shard: &Arc<ShardView>| {
+                let current = shard.current.map(|key| key.generation) == active;
+                current && shard.unresolved().next().is_none()
             };
-            let node = self.running_nodes()[0];
-            let mut outcome = self.order(node, command.clone());
-            if let (
-                Err(Rejected::ReviewChanged { now }),
-                Command::ForceEnd {
-                    reviewed,
-                    request_id,
-                    ..
-                },
-            ) = (outcome.clone(), &mut command)
-            {
-                *reviewed = Some(now);
-                request_id[15] = 1;
-                outcome = self.order(node, command.clone());
-            }
-            done += u64::from(outcome.is_ok());
-            if let Err(error) = outcome {
-                refused = format!("the last refusal is {error:?} of {command:?}");
+            if view.cluster.admins_only {
+                self.insist(|cluster| Command::AdmitClients {
+                    by: ADMIN,
+                    generation: cluster.view().active_generation().expect("a cluster"),
+                });
+                assert!(!self.view().cluster.admins_only);
+            } else if view.shards.iter().all(is_open) {
+                return true;
             }
         }
-        (done, Some(refused))
+        false
     }
 }
 
@@ -301,11 +187,22 @@ struct Aftermath {
     kept: Vec<(EpochKey, Offset)>,
     // The epochs that had yet to be recovered.
     unresolved: BTreeSet<EpochKey>,
+    // Those of them without an end, each with what was proved of it.
+    endless: BTreeMap<EpochKey, Offset>,
+    // What the operator hears of it: the shards of which the only copies of
+    // something were destroyed, and those that may lose more.
+    losing: Vec<ShardId>,
+    doubtful: Vec<ShardId>,
 }
 
 // The state `after` a disaster has all of the one `before` that says what was,
-// and nothing of what was going on.
-fn check_anew(before: &RegistryView, after: &RegistryView, plan: &Plan) {
+// and nothing of what was going on. Returns how many epochs with an end lost
+// something with the nodes that are gone.
+fn check_anew(
+    before: &RegistryView,
+    after: &RegistryView,
+    plan: &Plan,
+) -> (Vec<ShardId>, Vec<ShardId>) {
     let (was, is) = (&before.cluster, &after.cluster);
     let slot = before.applied;
     assert_eq!(
@@ -318,6 +215,11 @@ fn check_anew(before: &RegistryView, after: &RegistryView, plan: &Plan) {
     assert_eq!(is.begins[..was.begins.len()], was.begins);
     assert_eq!(is.begins[was.begins.len()..], [Slot(slot.0 + 1)]);
     assert_eq!(is.change, None);
+    let destroyed: BTreeSet<_> = was.destroyed.union(&plan.destroyed).copied().collect();
+    assert_eq!(is.destroyed, destroyed);
+    // What of keys and nodes is out of date an admin has to see first.
+    assert!(is.admins_only && after.tokens.is_empty());
+    assert_eq!(before.keys, after.keys);
     let left = is.rebalance.as_ref().and_then(|moves| moves.next);
     assert_eq!(
         (is.rebalance.is_some(), left),
@@ -340,14 +242,17 @@ fn check_anew(before: &RegistryView, after: &RegistryView, plan: &Plan) {
             false => assert_eq!(node.state, was.state, "{id:?}"),
         }
     }
+    let (losing, doubtful) = losses(before, after);
     for (was, is) in before.shards.iter().zip(&after.shards) {
+        let mut loses = false;
         assert_eq!((is.current, is.high_water), (None, None));
         assert_eq!((was.trim, was.trim_ms), (is.trim, is.trim_ms));
         assert_eq!(was.earlier_trims, is.earlier_trims);
         assert_eq!(was.epochs.len(), is.epochs.len());
         for (was, is) in was.epochs.iter().zip(&is.epochs) {
             let mut then = (**was).clone();
-            if then.phase == Phase::Open {
+            let was_open = then.phase == Phase::Open;
+            if was_open {
                 then.phase = Phase::Closing;
                 then.superseded = is.superseded;
                 then.last_transition_ms = is.last_transition_ms;
@@ -356,8 +261,35 @@ fn check_anew(before: &RegistryView, after: &RegistryView, plan: &Plan) {
             if then.evidence.stop.is_none() {
                 let generation = plan.generation;
                 let evidence = Arc::make_mut(&mut then.evidence);
-                evidence.stop = Some(StopEvidence::Recovery { generation });
+                evidence.stop = Some(StopEvidence::Recovery {
+                    generation,
+                    was_open,
+                });
                 then.stopped = true;
+            }
+            // What nobody else had a copy of is lost with those that had it.
+            if let (Some(then), Some(now)) = (&mut then.decision, &is.decision) {
+                let copies = was.copies();
+                let lost = |losses: &[LossRange], at| losses.iter().any(|loss| loss.contains(at));
+                for at in (was.floor.get() + 1..=now.end.get()).filter_map(Offset::new) {
+                    let mut holders = copies.iter().filter(|copy| copy.range.contains(at));
+                    let had = holders.clone().next().is_some();
+                    let is_gone = had && holders.all(|copy| destroyed.contains(&copy.node));
+                    let was_lost = lost(&then.losses, at);
+                    assert_eq!(
+                        lost(&now.losses, at),
+                        was_lost || is_gone,
+                        "{at:?} of {is:?}"
+                    );
+                }
+                if then.losses != now.losses {
+                    assert!(then.version < now.version);
+                    then.clone_from(now);
+                    loses = true;
+                }
+            }
+            if then.decision != was.decision {
+                then.locations.clone_from(&is.locations);
             }
             // A mark can prove more than the epoch says itself. The account
             // of the run knows whether it is too much.
@@ -366,7 +298,9 @@ fn check_anew(before: &RegistryView, after: &RegistryView, plan: &Plan) {
             }
             assert_eq!(format!("{then:?}"), format!("{is:?}"));
         }
+        assert_eq!(losing.contains(&is.shard), loses);
     }
+    (losing, doubtful)
 }
 
 fn set(nodes: &[u64]) -> BTreeSet<u64> {
@@ -390,7 +324,7 @@ fn a_cluster_goes_on_after_two_of_three_voters_are_gone() {
     cluster.fill(5, 4);
     cluster.strike(&set(&[1, 2]), &[3, 4, 5], &set(&[]), false, &mut seen);
     let left = [3, 4, 5];
-    cluster.mend(&left, &mut seen);
+    cluster.mend(&mut seen);
     let view = cluster.view();
     assert_eq!(view.cluster.generations, [GENERATION, NEXT]);
     assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
@@ -402,7 +336,8 @@ fn a_cluster_goes_on_after_two_of_three_voters_are_gone() {
             .filter(|item| matches!(item, ReadItem::Record(_)))
             .count()
     };
-    // Those that are left have all of the four. But a member hears with the
+    // A member of the epoch is gone, so it ends with what is proved, though
+    // those that are left have all of the four. A member hears with the
     // next record that one is committed, so of the last one nobody knows, and
     // the voters that are gone may have ended the epoch before it.
     let told = delivered(&served[0]);
@@ -411,6 +346,107 @@ fn a_cluster_goes_on_after_two_of_three_voters_are_gone() {
     assert_eq!(told[told.len() - 2..], ["gap>0:0", "1:1"], "{told:?}");
     assert_eq!(records(&served[0]), 4, "{told:?}");
     assert!(served.iter().all(|batch| *batch == served[0]));
+}
+
+// Four records of an epoch whose members are all left, though two of the voters
+// are gone. If `closed`, one of the members said goodbye before that. Returns
+// what is served of them, and what follows in the new generation.
+fn served_of_the_whole(closed: bool) -> Vec<String> {
+    let mut cluster = Cluster::mortal(6, Settings::default());
+    let mut seen = BTreeMap::new();
+    // An epoch that at most one of the voters is a member of.
+    let view = cluster.view();
+    let mut found = one_queue_per_shard().into_iter().zip(&view.shards);
+    let (name, shard, members, doomed) = found
+        .find_map(|(name, shard)| {
+            let members = &shard.epochs.last()?.replicas;
+            let members: Vec<u64> = members.iter().map(|member| member.node.0).collect();
+            let others = [1, 2, 3].into_iter().filter(|id| !members.contains(id));
+            let others: Vec<u64> = others.collect();
+            (others.len() >= 2).then(|| (name, shard.shard, members, set(&others[..2])))
+        })
+        .expect("a shard on other nodes");
+    let left = left_by(&cluster, &doomed);
+    for _ in 0..4 {
+        let acked = cluster.publish(left[0], &name, None);
+        assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
+    }
+    if closed {
+        cluster.say_goodbye(members[0]);
+        let view = cluster.view();
+        let mut epochs = view.shards.iter().flat_map(|shard| &shard.epochs);
+        let ended = |epoch: &Arc<EpochView>| epoch.phase == Phase::Closing;
+        assert!(epochs.any(ended));
+    }
+    let told = cluster.strike(&doomed, &left[..3], &set(&[]), false, &mut seen);
+    assert!(!told.losing.contains(&shard));
+    assert_eq!(told.doubtful.contains(&shard), closed);
+    cluster.mend(&mut seen);
+    let acked = cluster.publish(left[0], &name, None);
+    assert_eq!(acked, Ok((1, 1, false)));
+    cluster.pass(100);
+    let mut served = left.iter().map(|node| cluster.read_whole(*node, &name));
+    let first = served.next().expect("somebody is left");
+    assert!(served.all(|other| other == first));
+    delivered(&first)
+}
+
+#[test]
+fn what_all_members_of_an_epoch_still_have_is_kept_after_a_disaster() {
+    let told = served_of_the_whole(false);
+    assert_eq!(told, ["1:1", "1:2", "1:3", "1:4", "gap>0:0", "1:1"]);
+}
+
+#[test]
+fn an_epoch_that_was_closed_before_a_disaster_keeps_its_records_and_tells_a_gap() {
+    // The voters that are gone may have ended it, with more than there is now,
+    // and somebody may have read that.
+    let told = served_of_the_whole(true);
+    let kept = ["1:1", "1:2", "1:3", "1:4", "gap>1:end"];
+    assert_eq!(told[..5], kept, "{told:?}");
+    assert_eq!(told[told.len() - 2..], ["gap>0:0", "1:1"], "{told:?}");
+}
+
+#[test]
+fn what_only_a_destroyed_node_had_is_told_to_be_lost_with_it() {
+    let settings = Settings {
+        replication: 1,
+        ..Settings::default()
+    };
+    let mut cluster = Cluster::mortal(6, settings);
+    let mut seen = BTreeMap::new();
+    let view = cluster.view();
+    let mut found = one_queue_per_shard().into_iter().zip(&view.shards);
+    let (name, shard, holder) = found
+        .find_map(|(name, shard)| {
+            let holder = shard.epochs.last()?.replicas[0].node.0;
+            (holder <= 3).then_some((name, shard.shard, holder))
+        })
+        .expect("a shard on a voter");
+    for _ in 0..2 {
+        let acked = cluster.publish(4, &name, None);
+        assert!(matches!(acked, Ok((_, _, false))), "{acked:?}");
+    }
+    // The epoch ends in order, with the only copy that there ever was of it.
+    cluster.leave(holder, &mut seen);
+    cluster.start(holder);
+    for _ in 0..20 {
+        cluster.pass(1_000);
+    }
+    let view = cluster.view();
+    let epoch = &view.shards[shard.0 as usize].epochs[0];
+    assert_eq!(epoch.phase, Phase::Recovered);
+    let holders = epoch.copies().into_iter().map(|copy| copy.node.0);
+    assert_eq!(holders.collect::<BTreeSet<_>>(), set(&[holder]));
+
+    let other = if holder == 1 { 2 } else { 1 };
+    let voters: Vec<u64> = (1..=6).filter(|id| ![holder, other].contains(id)).collect();
+    let doomed = set(&[holder, other]);
+    let told = cluster.strike(&doomed, &voters[..3], &set(&[]), false, &mut seen);
+    assert_eq!(told.losing, [shard]);
+    cluster.mend(&mut seen);
+    let served = delivered(&cluster.read_whole(voters[0], &name));
+    assert_eq!(served[0], "gap>1:2", "{served:?}");
 }
 
 #[test]
@@ -429,7 +465,7 @@ fn what_was_acknowledged_after_the_latest_state_that_is_left_is_told_to_be_lost(
     let struck = cluster.strike(&doomed, &[3, 5, 6], &set(&[]), false, &mut seen);
     assert!(struck.through < last);
     let left = [3, 5, 6];
-    cluster.mend(&left, &mut seen);
+    cluster.mend(&mut seen);
     assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
     cluster.pass(100);
     for node in left {
@@ -454,13 +490,19 @@ struct Struck {
     // Epochs that had an end which nobody knew any more.
     ends: u64,
     // How often a node that was left came back only later, how often there
-    // was a second disaster, and how often that came before the operator was
-    // done with the first.
+    // was a second disaster, and how often that came before the first was
+    // got over.
     late: u64,
     again: u64,
     unmended: u64,
-    // What an operator had to do before the old generation was whole.
-    owed: u64,
+    // Epochs of the last generation before that had no end and lost a member,
+    // and those that lost none and were clean. And what was acknowledged in
+    // these that nothing proved.
+    bereft: u64,
+    whole: u64,
+    regained: u64,
+    // Epochs with an end that lost something with the nodes that are gone.
+    declared: u64,
     reads: u64,
 }
 
@@ -527,10 +569,10 @@ fn run_disaster(seed: u64, total: &mut Struck) {
         total.again += 1;
         let looks = 1 + dice.roll(12) as u8;
         let is_mended = match dice.roll(2) {
-            0 => cluster.mend_for(looks, &left, &mut story.seen).1.is_none(),
+            0 => cluster.mend_for(looks, &mut story.seen),
             _ => {
-                story.arrive(&mut cluster, &mut dice, &mut late, &left);
-                total.owed += cluster.mend(&left, &mut story.seen);
+                story.arrive(&mut cluster, &mut dice, &mut late);
+                cluster.mend(&mut story.seen);
                 true
             }
         };
@@ -549,8 +591,8 @@ fn run_disaster(seed: u64, total: &mut Struck) {
         }
     }
     let left = left_by(&cluster, &doomed);
-    story.arrive(&mut cluster, &mut dice, &mut late, &left);
-    total.owed += cluster.mend(&left, &mut story.seen);
+    story.arrive(&mut cluster, &mut dice, &mut late);
+    cluster.mend(&mut story.seen);
     // Nothing waits for them any more, so they can be removed.
     let first = cluster.running_nodes()[0];
     let log = Rc::clone(&cluster.log);
@@ -606,11 +648,20 @@ impl Story {
         if voters.len() > 3 && dice.roll(2) == 0 {
             voters.truncate(3);
         }
+        // One of them can have said goodbye right before.
+        let running = cluster.running_nodes();
+        let mut going = running.iter().filter(|node| !doomed.contains(node));
+        if dice.roll(4) == 0
+            && let Some(node) = going.next()
+        {
+            cluster.say_goodbye(*node);
+        }
         let before = cluster.view();
         let power = dice.roll(4) == 0;
         let off = late.into_iter().collect();
         let struck = cluster.strike(doomed, &voters, &off, power, &mut self.seen);
         total.behind += u64::from(struck.through < before.applied);
+        total.declared += struck.losing.len() as u64;
         self.last = Some(struck);
         let after = cluster.view();
         let acked = self.seen.values().filter_map(|outcome| match outcome {
@@ -629,17 +680,11 @@ impl Story {
         late
     }
 
-    // The one that was off is back, after the operator tried without it.
-    fn arrive(
-        &mut self,
-        cluster: &mut Cluster,
-        dice: &mut Dice,
-        late: &mut Option<u64>,
-        left: &[u64],
-    ) {
+    // The one that was off is back, after the others tried without it.
+    fn arrive(&mut self, cluster: &mut Cluster, dice: &mut Dice, late: &mut Option<u64>) {
         if let Some(node) = late.take() {
             let looks = dice.roll(20) as u8;
-            cluster.mend_for(looks, left, &mut self.seen);
+            cluster.mend_for(looks, &mut self.seen);
             cluster.start(node);
         }
     }
@@ -767,6 +812,7 @@ impl Story {
         };
         check_served(seed, &history);
         check_kept(seed, cluster, left, &struck);
+        check_ends(seed, &history, left, &struck, total);
         let items = history.batch.items.iter();
         let kept = items.filter_map(|item| match item {
             ReadItem::Record(record) => Some(record.position()),
@@ -780,6 +826,52 @@ impl Story {
             }
         }
         total.reads += cluster.reads;
+    }
+}
+
+// An epoch of which nobody knew an end lost nothing if all its members were
+// left and clean, and otherwise it has no more than what was proved.
+fn check_ends(seed: u64, history: &History, left: &[u64], last: &Aftermath, total: &mut Struck) {
+    for (key, proved) in &last.endless {
+        let epoch = history.view.epoch(*key).expect("nothing is trimmed here");
+        let decision = epoch.decision.as_ref().expect("it is recovered");
+        let mut members = epoch.replicas.iter().map(|member| member.node);
+        let is_clean = |node| {
+            let known = epoch
+                .evidence_of(node)
+                .and_then(|known| known.tail.as_ref());
+            known.is_some_and(|tail| tail.clean)
+        };
+        if !members.clone().all(|node| left.contains(&node.0)) {
+            total.bereft += 1;
+        }
+        if !members.all(|node| left.contains(&node.0) && is_clean(node)) {
+            assert!(
+                decision.end <= epoch.committed_prefix,
+                "seed {seed}: more of {key:?} came back than is proved: {epoch:?}"
+            );
+            continue;
+        }
+        total.whole += 1;
+        for outcome in history.seen.values() {
+            let Seen::Acked(ack, _) = outcome else {
+                continue;
+            };
+            let at = ack.position.offset();
+            if ack.position.epoch_key(ack.shard) != *key {
+                continue;
+            }
+            let is_lost = decision.losses.iter().any(|loss| loss.contains(at));
+            assert!(
+                at <= decision.end && !is_lost,
+                "seed {seed}: {at:?} of {key:?} was acknowledged and every member has it: {epoch:?}"
+            );
+            total.regained += u64::from(at > *proved && !ack.duplicate);
+        }
+        assert!(
+            !epoch.was_open() || decision.losses.is_empty(),
+            "seed {seed}: a loss of {key:?} that nobody had: {epoch:?}"
+        );
     }
 }
 
@@ -866,6 +958,9 @@ fn random_schedules_through_a_disaster_lose_nothing_in_silence() {
     assert!(total.late >= runs / 5, "{total:?}");
     assert!(total.again >= runs / 10, "{total:?}");
     assert!(total.unmended >= runs / 100, "{total:?}");
-    assert!(total.owed >= runs / 4, "{total:?}");
+    assert!(total.bereft >= runs / 4, "{total:?}");
+    assert!(total.whole >= runs / 10, "{total:?}");
+    assert!(total.regained >= runs / 20, "{total:?}");
+    assert!(total.declared >= runs / 100, "{total:?}");
     assert!(total.reads >= 10 * runs, "{total:?}");
 }

@@ -790,6 +790,12 @@ fn a_node_goes_on_in_one_new_generation_and_in_no_other() {
     let made = prepare(&data, &snapshot, &bundle, &voters);
     assert!(made.status.success(), "{}", stderr(&made));
     assert!(stderr(&made).contains("fewer than three voters"));
+    // Whoever makes one sees whom it lets in, and what it loses.
+    let key = told(&made, "key");
+    assert!(key.starts_with('U') && key.ends_with(" -"), "{key}");
+    assert!(key.contains("admin"), "{key}");
+    assert_eq!(told(&made, "shards_losing"), "-");
+    assert_eq!(told(&made, "shards_doubtful"), "-");
     let second = dir.join("second");
     refused(
         &prepare(&data, &snapshot, &second, &voters),

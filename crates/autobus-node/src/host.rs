@@ -457,7 +457,7 @@ impl Backend for Handle {
         let ready = self.is_ready();
         async move {
             match view {
-                Some(view) if ready => Ok(view.permissions(&key)),
+                Some(view) if ready => admitted(&view, &key),
                 _ => Err(NotReady),
             }
         }
@@ -1175,6 +1175,19 @@ async fn next_event(queue: &mut Option<mpsc::Receiver<LinkEvent>>) -> Option<Lin
     match queue {
         Some(queue) => queue.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+// What a client with `key` may do at a node that is ready. After a recovery
+// only admins are let in, until one of them has looked at the keys and the
+// nodes. Any other key has to wait, also one that counts for nothing: whether
+// it does is what the admin has to see first.
+pub(crate) fn admitted(view: &RegistryView, key: &ClientKey) -> Result<Permissions, NotReady> {
+    let may = view.permissions(key);
+    if view.cluster.admins_only && !may.contains(Permissions::ADMIN) {
+        Err(NotReady)
+    } else {
+        Ok(may)
     }
 }
 

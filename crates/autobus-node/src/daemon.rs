@@ -1625,21 +1625,45 @@ impl ReadyLog {
 #[derive(Default)]
 struct Told {
     ready: ReadyLog,
+    // Whether only admins were let in at the last look.
+    admins_only: bool,
     links: peers::LinkLog,
 }
 
 impl Told {
     fn look(&mut self, handle: &Handle, peer: &PeerHandle, me: u64, notify: &impl Fn(Notice)) {
         self.alerts(handle, notify);
-        for ready in self.ready.changes(handle.readiness()) {
-            notify(Notice::Ready(ready));
+        let view = handle.view();
+        let admins_only = view
+            .as_ref()
+            .map_or(self.admins_only, |view| view.cluster.admins_only);
+        for admits in self.admits(handle.readiness(), admins_only) {
+            notify(Notice::Admits(admits));
         }
-        if let Some(view) = handle.view() {
+        if let Some(view) = view {
             let links = peers::links(peer, &view, NodeId(me));
             for notice in self.links.changes(&links) {
                 notify(notice);
             }
         }
+    }
+
+    // Who was let in since the last look, in order.
+    fn admits(&mut self, found: Readiness, admins_only: bool) -> Vec<Admits> {
+        let was_ready = self.ready.ready;
+        let all = match admins_only {
+            true => Admits::Admins,
+            false => Admits::Clients,
+        };
+        let changes = self.ready.changes(found).into_iter();
+        let mut say: Vec<Admits> = changes
+            .map(|ready| if ready { all } else { Admits::Nobody })
+            .collect();
+        if was_ready && say.is_empty() && self.admins_only != admins_only {
+            say.push(all);
+        }
+        self.admins_only = admins_only;
+        say
     }
 
     fn alerts(&mut self, handle: &Handle, notify: &impl Fn(Notice)) {
@@ -1713,10 +1737,21 @@ pub enum Notice {
     /// A file with an admin key was not read, or is not one that this node
     /// wrote. It stays where it is.
     KeyIgnored(String),
-    /// The node began to admit clients, or stopped: it can no longer
-    /// show that it is in contact with a majority of the voters, is
-    /// full, or is on its way down.
-    Ready(bool),
+    /// Whom the node lets in from now on.
+    Admits(Admits),
+}
+
+/// Whom a node lets in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admits {
+    /// Clients with any key that counts.
+    Clients,
+    /// Admins, and nobody else: the cluster was recovered, and no admin has
+    /// let the clients in again.
+    Admins,
+    /// Nobody: the node cannot show, or no longer, that it is in contact with
+    /// a majority of the voters, is full, or is on its way down.
+    Nobody,
 }
 
 // Whether the registry is left without a majority of its voters once the
@@ -1854,6 +1889,28 @@ mod tests {
         // Two gains came and went between two looks: both are said.
         assert_eq!(log.changes(unready(7)), [true, false, true, false]);
         assert_eq!(log.changes(ready(9)), [true, false, true]);
+    }
+
+    #[test]
+    fn whoever_runs_a_node_hears_whom_it_lets_in() {
+        use Admits::{Admins, Clients, Nobody};
+        let mut told = Told::default();
+        // A recovered cluster, in which no admin has looked at anything yet.
+        assert!(told.admits(unready(0), true).is_empty());
+        assert_eq!(told.admits(ready(1), true), [Admins]);
+        assert!(told.admits(ready(1), true).is_empty());
+        assert_eq!(told.admits(ready(1), false), [Clients]);
+        assert!(told.admits(ready(1), false).is_empty());
+        assert_eq!(told.admits(unready(1), false), [Nobody]);
+        // It is let in while the node is not ready, and said once it is.
+        let mut told = Told::default();
+        assert_eq!(told.admits(unready(1), true), [Admins, Nobody]);
+        assert!(told.admits(unready(1), false).is_empty());
+        assert_eq!(told.admits(ready(2), false), [Clients]);
+        // Both in one look.
+        let mut told = Told::default();
+        assert_eq!(told.admits(ready(1), true), [Admins]);
+        assert_eq!(told.admits(ready(2), false), [Nobody, Clients]);
     }
 
     // A cluster whose nodes 1 to 3 are up, with `voters`, and a change

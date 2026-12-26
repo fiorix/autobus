@@ -12,7 +12,7 @@ use autobus_core::registry::Rejected;
 use autobus_nats::nkey::encode_user_public_key;
 use autobus_nats::parse_roles;
 use autobus_node::Alert;
-use autobus_node::daemon::{self, InitOptions, JoinOptions, Notice, RunOptions};
+use autobus_node::daemon::{self, Admits, InitOptions, JoinOptions, Notice, RunOptions};
 use clap::Args;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Notify;
@@ -505,8 +505,15 @@ pub async fn run(global: &GlobalOpts, args: RunArgs) -> u8 {
             }
         }
         Notice::KeyIgnored(error) => eprintln!("autobus: an admin key is left out: {error}"),
-        Notice::Ready(true) => eprintln!("autobus: ready: clients are admitted"),
-        Notice::Ready(false) => eprintln!("autobus: not ready: clients are turned away"),
+        Notice::Admits(Admits::Clients) => eprintln!("autobus: ready: clients are admitted"),
+        Notice::Admits(Admits::Admins) => eprintln!(
+            "autobus: ready for admins only: the cluster was recovered, and what admins changed \
+             last may be undone. Look at the keys and the nodes with `autobus key list` and \
+             `autobus node list`, then let clients in with `autobus cluster admit-clients`"
+        ),
+        Notice::Admits(Admits::Nobody) => {
+            eprintln!("autobus: not ready: clients are turned away");
+        }
     };
     let asked = async {
         let _ = (&mut asked.0).await;
