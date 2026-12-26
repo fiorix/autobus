@@ -13641,3 +13641,189 @@ async fn cli_cluster_upgrade_finalize_and_node_binary_versions() {
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn cli_read_and_follow_defaults_handle_max_payload_with_max_headers() {
+    use autobus_core::ingress::MAX_MSG_ID_BYTES;
+    use autobus_nats::{Client, ClientConfig, ClientPublish, EdgeLimits};
+
+    let dir = tempdir().expect("tempdir");
+    let cluster = ClusterId([0x77; 16]);
+    let gen_id: GenerationId = "7f91aa3f8e6d4920b65a741ac5500cef".parse().expect("gen");
+    let backend = StubBackend::new(cluster, gen_id);
+    backend.set_budget_by_encoded_len(true);
+    let max_payload = 1024 * 1024u32;
+    backend.set_max_payload(max_payload);
+
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+    let key_path = write_seed_file(dir.path(), "user.nk", &seed);
+    let key = key_path.to_str().expect("utf8");
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+    let queue_name = "big-defaults";
+    let queue = QueueName::new(queue_name).expect("queue");
+    let limits = EdgeLimits::default();
+
+    let client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+
+    // 1. Exact max_payload (1 MiB) record without headers.
+    let exact_payload = Bytes::from(vec![b'x'; max_payload as usize]);
+    let ack1 = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: exact_payload.clone(),
+        })
+        .await
+        .expect("pub 1");
+
+    // 2. Largest headers (16 KiB) + remaining payload totaling exact max_payload.
+    let max_msg_id = "k".repeat(MAX_MSG_ID_BYTES);
+    let fixed_hdr_bytes = 10 + (13 + MAX_MSG_ID_BYTES + 2) + (7 + 2) + 2;
+    let big_hdr_val = "h".repeat(limits.max_header_bytes - fixed_hdr_bytes);
+    let hpub_payload = Bytes::from(vec![b'y'; max_payload as usize - limits.max_header_bytes]);
+    let ack2 = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: Some(max_msg_id.clone()),
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: vec![("X-Big".into(), big_hdr_val.clone())],
+            payload: hpub_payload.clone(),
+        })
+        .await
+        .expect("pub 2");
+
+    // `autobus read` with default flags (no --max-bytes) reads both intact.
+    let read_out = run_cli(
+        &[
+            "--server", &url, "--key", key, "read", queue_name, "--format", "jsonl",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        read_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8(read_out.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("jsonl"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["cursor"], ack1.cursor);
+    assert_eq!(
+        lines[0]["data"].as_str().map(str::len),
+        Some(max_payload as usize)
+    );
+    assert_eq!(lines[1]["cursor"], ack2.cursor);
+    assert_eq!(lines[1]["msg_id"], max_msg_id);
+    assert_eq!(lines[1]["headers"][0][0], "X-Big");
+    assert_eq!(lines[1]["headers"][0][1], big_hdr_val);
+    assert_eq!(
+        lines[1]["data"].as_str().map(str::len),
+        Some(hpub_payload.len())
+    );
+
+    // Explicit `--max-bytes 1MiB` still fails with 413 too_large as designed.
+    let small_out = run_cli(
+        &[
+            "--server",
+            &url,
+            "--key",
+            key,
+            "read",
+            queue_name,
+            "--max-bytes",
+            "1MiB",
+            "--limit",
+            "1",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(small_out.status.code(), Some(1));
+    let small_err = String::from_utf8_lossy(&small_out.stderr);
+    assert!(
+        small_err.contains("required_bytes="),
+        "expected required_bytes in stderr={small_err}"
+    );
+
+    // `autobus read --follow` with defaults (no --max-bytes) follows a new
+    // max-headers + max-remaining-payload record published while waiting.
+    let follow_url = url.clone();
+    let follow_key = key.to_owned();
+    let follow_after = ack2.cursor.clone();
+    let follow_task = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args([
+                "--server",
+                &follow_url,
+                "--key",
+                &follow_key,
+                "read",
+                queue_name,
+                "--after",
+                &follow_after,
+                "--follow",
+                "--limit",
+                "1",
+                "--format",
+                "jsonl",
+            ])
+            .output()
+            .expect("spawn follow")
+    });
+
+    backend.wait_for_read_waiting().await;
+    let ack3 = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: Some("n".repeat(MAX_MSG_ID_BYTES)),
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: vec![("X-Big".into(), big_hdr_val.clone())],
+            payload: Bytes::from(vec![b'z'; max_payload as usize - limits.max_header_bytes]),
+        })
+        .await
+        .expect("pub 3");
+
+    let follow_out = tokio::time::timeout(Duration::from_secs(10), follow_task)
+        .await
+        .expect("follow finished")
+        .expect("join");
+    assert_eq!(
+        follow_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&follow_out.stderr)
+    );
+    let follow_val: serde_json::Value =
+        serde_json::from_slice(&follow_out.stdout).expect("follow jsonl");
+    assert_eq!(follow_val["cursor"], ack3.cursor);
+    assert_eq!(
+        follow_val["data"].as_str().map(str::len),
+        Some(max_payload as usize - limits.max_header_bytes)
+    );
+    assert_eq!(follow_val["headers"][0][1], big_hdr_val);
+
+    client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}

@@ -2224,3 +2224,228 @@ async fn revoke_key_barrier_enforces_permission_changes_across_pub_read_admin_an
     handle.shutdown();
     server_task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn default_read_max_bytes_reads_and_follows_max_payload_and_max_headers_record() {
+    use autobus_core::ingress::MAX_MSG_ID_BYTES;
+    use autobus_nats::EdgeLimits;
+
+    let backend = StubBackend::new(ClusterId([0x44; 16]), GenerationId([0x45; 16]));
+    backend.set_budget_by_encoded_len(true);
+    let max_payload = 1024 * 1024u32;
+    backend.set_max_payload(max_payload);
+
+    let seed = NKeySeed::generate_user();
+    backend.grant_key(seed.client_key(), Permissions::ALL);
+
+    let limits = EdgeLimits::default();
+    let (addr, handle, task) = spawn_server_with_limits(Arc::clone(&backend), limits.clone()).await;
+    let url = format!("ws://{addr}");
+    let queue_name = "q".repeat(QueueName::MAX_BYTES);
+    let queue = QueueName::new(&queue_name).expect("max queue");
+
+    let client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("connect");
+
+    // 1. Exact max_payload PUB (1 MiB payload, no headers).
+    let exact_payload = Bytes::from(vec![b'a'; max_payload as usize]);
+    let ack1 = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: None,
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: Vec::new(),
+            payload: exact_payload.clone(),
+        })
+        .await
+        .expect("publish exact max_payload");
+
+    // 2. Largest HPUB accepted by the server: max_header_bytes (16 KiB) of wire
+    //    headers (max Nats-Msg-Id + user header packing up to 16384 bytes) plus
+    //    remaining payload totaling exact max_payload.
+    let max_msg_id = "m".repeat(MAX_MSG_ID_BYTES);
+    // NATS/1.0\r\n (10) + Nats-Msg-Id: <128>\r\n (143) + X-Big: <val>\r\n (9+val) + \r\n (2) = 16384
+    let fixed_hdr_bytes = 10 + (13 + MAX_MSG_ID_BYTES + 2) + (7 + 2) + 2;
+    let big_hdr_val = "h".repeat(limits.max_header_bytes - fixed_hdr_bytes);
+    let hpub_payload = Bytes::from(vec![b'b'; max_payload as usize - limits.max_header_bytes]);
+    let ack2 = client
+        .publish(&ClientPublish {
+            queue: queue.clone(),
+            msg_id: Some(max_msg_id.clone()),
+            expected_generation: None,
+            min_dedup_ms: None,
+            headers: vec![("X-Big".into(), big_hdr_val.clone())],
+            payload: hpub_payload.clone(),
+        })
+        .await
+        .expect("publish max_headers + max remaining payload");
+
+    // Reading with an explicit 1 MiB max_bytes still refuses with 413 too_large.
+    let explicit_req = ReadRequestPayload {
+        max_bytes: Some(u64::from(max_payload)),
+        ..Default::default()
+    };
+    let explicit_err = client
+        .read_batch(&queue, &explicit_req, None, 100, u64::from(max_payload))
+        .await
+        .expect_err("explicit 1 MiB max_bytes must still return 413");
+    match explicit_err {
+        ClientError::Server(env) => {
+            assert_eq!(env.error.code, 413);
+            assert_eq!(env.error.reason, "too_large");
+            assert!(env.error.required_bytes.unwrap_or(0) > u64::from(max_payload));
+        }
+        other => panic!("expected 413 server error, got {other:?}"),
+    }
+
+    // Omitting max_bytes in $AB.API.READ reads both large records cleanly.
+    let verifier_cap = limits.effective_max_read_bytes(max_payload);
+    let batch1 = client
+        .read_batch(
+            &queue,
+            &ReadRequestPayload {
+                batch: Some(10),
+                ..Default::default()
+            },
+            None,
+            10,
+            verifier_cap,
+        )
+        .await
+        .expect("default read of exact max_payload must succeed");
+    assert_eq!(batch1.items.len(), 1);
+    match &batch1.items[0] {
+        VerifiedItem::Record(rec) => {
+            assert_eq!(rec.position.cursor().to_string(), ack1.cursor);
+            assert_eq!(rec.payload.len(), max_payload as usize);
+        }
+        other => panic!("expected record 1, got {other:?}"),
+    }
+
+    let batch2 = client
+        .read_batch(
+            &queue,
+            &ReadRequestPayload {
+                after: Some(batch1.next_after.to_string()),
+                batch: Some(10),
+                ..Default::default()
+            },
+            Some(batch1.next_after),
+            10,
+            verifier_cap,
+        )
+        .await
+        .expect("default read of max_headers HPUB must succeed");
+    assert_eq!(batch2.items.len(), 1);
+    match &batch2.items[0] {
+        VerifiedItem::Record(rec) => {
+            assert_eq!(rec.position.cursor().to_string(), ack2.cursor);
+            assert_eq!(rec.msg_id.as_deref(), Some(max_msg_id.as_str()));
+            assert_eq!(rec.headers, vec![("X-Big".into(), big_hdr_val.clone())]);
+            assert_eq!(rec.payload, hpub_payload);
+        }
+        other => panic!("expected record 2, got {other:?}"),
+    }
+
+    // 3. Follow without max_bytes while a max-payload + max-headers record arrives.
+    let follow_client = Client::connect(ClientConfig {
+        servers: vec![url.clone()],
+        seed: seed.clone(),
+        ca_pem: None,
+        request_timeout: Duration::from_secs(5),
+        verbose: false,
+    })
+    .await
+    .expect("connect follower");
+    let follow_queue = queue.clone();
+    let follow_after = batch2.next_after;
+    let follow_task = tokio::spawn(async move {
+        let res = follow_client
+            .read_batch(
+                &follow_queue,
+                &ReadRequestPayload {
+                    after: Some(follow_after.to_string()),
+                    batch: Some(10),
+                    wait_ms: Some(3_000),
+                    ..Default::default()
+                },
+                Some(follow_after),
+                10,
+                verifier_cap,
+            )
+            .await;
+        follow_client.close().await;
+        res
+    });
+
+    backend.wait_for_read_waiting().await;
+    // Publish a 3rd record via raw wire HPUB packing 64 space-less headers
+    // (16384 B raw -> normalized with spaces) + remaining payload = max_payload.
+    let mut raw_hdrs = Vec::with_capacity(limits.max_header_bytes);
+    raw_hdrs.extend_from_slice(b"NATS/1.0\r\n");
+    raw_hdrs.extend_from_slice(b"Nats-Msg-Id:");
+    raw_hdrs.extend(std::iter::repeat_n(b'f', MAX_MSG_ID_BYTES));
+    raw_hdrs.extend_from_slice(b"\r\n");
+    for i in 0..62usize {
+        raw_hdrs.extend_from_slice(format!("X-H{i:02}:v\r\n").as_bytes());
+    }
+    let last_prefix = b"X-Pad:";
+    let remaining_hdr = limits.max_header_bytes - raw_hdrs.len() - last_prefix.len() - 4;
+    raw_hdrs.extend_from_slice(last_prefix);
+    raw_hdrs.extend(std::iter::repeat_n(b'p', remaining_hdr));
+    raw_hdrs.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(raw_hdrs.len(), limits.max_header_bytes);
+    let follow_payload = vec![b'c'; max_payload as usize - limits.max_header_bytes];
+    let (mut pub_ws, mut pub_parser) = raw_ws_connect_and_auth(&url, &seed).await;
+    pub_ws
+        .send(Message::Binary(encode_sub("_INBOX.bigpub", "1")))
+        .await
+        .expect("sub");
+    pub_ws
+        .send(Message::Binary(encode_hpub(
+            queue.as_str(),
+            Some("_INBOX.bigpub"),
+            &raw_hdrs,
+            &follow_payload,
+        )))
+        .await
+        .expect("hpub");
+    let pub_reply = loop {
+        match next_server_op(&mut pub_ws, &mut pub_parser)
+            .await
+            .expect("op")
+        {
+            ServerOp::Msg { payload, .. } => break payload,
+            ServerOp::Ping => continue,
+            other => panic!("unexpected op {other:?}"),
+        }
+    };
+    let ack3: autobus_nats::PublishReply = serde_json::from_slice(&pub_reply).expect("ack3");
+
+    let followed = follow_task
+        .await
+        .expect("follow join")
+        .expect("default follow without max_bytes must receive max-header+payload record");
+    assert_eq!(followed.items.len(), 1);
+    match &followed.items[0] {
+        VerifiedItem::Record(rec) => {
+            assert_eq!(rec.position.cursor().to_string(), ack3.cursor);
+            assert_eq!(rec.headers.len(), 63);
+            assert_eq!(rec.payload.len(), follow_payload.len());
+            assert_eq!(rec.payload.as_ref(), follow_payload.as_slice());
+        }
+        other => panic!("expected followed record 3, got {other:?}"),
+    }
+
+    client.close().await;
+    handle.shutdown();
+    task.await.expect("stopped");
+}
