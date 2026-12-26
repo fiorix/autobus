@@ -172,7 +172,6 @@ impl Trail {
 }
 
 /// SplitMix64.
-#[derive(Clone)]
 pub(crate) struct Random(pub u64);
 
 impl Random {
