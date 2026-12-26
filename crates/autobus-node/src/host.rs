@@ -977,9 +977,11 @@ impl<S: LocalStore, R: RegistryClient> Host<S, R> {
                     let stopping = self.shared.stopping.load(Ordering::Acquire);
                     match call {
                         Some(Call::Publish(_, _, reply)) if stopping => {
+                            self.core.turned_away_publish();
                             let _ = reply.send(Err(PublishError::ShardUnavailable));
                         }
                         Some(Call::Read(_, reply)) if stopping => {
+                            self.core.turned_away_read();
                             let _ = reply.send(Err(ReadError::Unavailable));
                         }
                         Some(Call::PublishInfo(_, reply)) if stopping => {

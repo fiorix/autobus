@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use autobus_core::id::{EpochKey, ShardId};
 use autobus_core::ingress::{PublishAck, PublishError, ReadBatch, ReadError};
 use autobus_core::metrics::{Histogram, Page};
-use autobus_core::registry::{Command, NodeState, RegistryClient};
+use autobus_core::registry::{Command, RegistryClient};
 use autobus_core::store::LocalStore;
 use autobus_core::time::MonoTime;
 use autobus_shard::sequencer::Token;
@@ -60,8 +61,9 @@ const FORWARDED: [&str; 9] = [
     "given_up",
 ];
 
-/// Why a sequencer asks for a new epoch.
-const RESEATS: [&str; 2] = ["replicas", "offsets"];
+/// Why a sequencer asks for a new epoch. There is no room if the disk of a
+/// replica is full, or if the offsets of the epoch ran out.
+const RESEATS: [&str; 2] = ["replicas", "room"];
 
 const READ: [&str; 7] = [
     "served",
@@ -128,6 +130,8 @@ pub(super) struct Numbers {
     refused: Tally<5>,
     forwarded: Tally<9>,
     reseats: Tally<2>,
+    // For which epoch of a shard a new one was last asked for.
+    asked: BTreeMap<ShardId, EpochKey>,
     reads: Tally<7>,
     alerts: Tally<2>,
 }
@@ -141,6 +145,7 @@ impl Default for Numbers {
             refused: Tally::new(REFUSED),
             forwarded: Tally::new(FORWARDED),
             reseats: Tally::new(RESEATS),
+            asked: BTreeMap::new(),
             reads: Tally::new(READ),
             alerts: Tally::new(ALERTS),
         }
@@ -192,11 +197,14 @@ impl Numbers {
         self.forwarded.count(how);
     }
 
-    /// A sequencer here puts `command` to the registry.
+    /// A sequencer here puts `command` to the registry. It asks for a new
+    /// epoch again and again until there is one, and that counts once.
     pub(super) fn propose(&mut self, command: &Command) {
-        if let Command::Reseat { timed_out, .. } = command {
+        if let Command::Reseat { key, timed_out, .. } = command
+            && self.asked.insert(key.shard, *key) != Some(*key)
+        {
             self.reseats.count(match timed_out.is_empty() {
-                true => "offsets",
+                true => "room",
                 false => "replicas",
             });
         }
@@ -223,6 +231,16 @@ impl Numbers {
 }
 
 impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
+    /// The host refused a publish itself, as the node is told to stop.
+    pub(crate) fn turned_away_publish(&mut self) {
+        self.numbers.refuse("not_running");
+    }
+
+    /// The same for a read.
+    pub(crate) fn turned_away_read(&mut self) {
+        self.numbers.read(&Err(ReadError::Unavailable));
+    }
+
     /// The numbers of the node, its store and its registry.
     pub fn metrics(&mut self) -> Page {
         self.tick();
@@ -233,7 +251,10 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
             u64::from(self.is_ready()),
         );
         let is_over = self.is_over() || self.status == Status::Stopping;
-        let is_member = self.own_state().is_none_or(NodeState::is_member);
+        let is_shut_out = match self.own_state() {
+            Some(state) => !state.is_member(),
+            None => self.status == Status::Running,
+        };
         page.gauges(
             "autobus_node_not_ready",
             "What keeps the node from admitting clients. More than one can hold.",
@@ -243,7 +264,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
                 ("stopping", is_over),
                 ("no_contact", !self.in_contact(self.now)),
                 ("store_full", self.full),
-                ("blocked", !is_member),
+                ("blocked", is_shut_out),
             ]
             .map(|(reason, holds)| (reason, u64::from(holds))),
         );
@@ -322,7 +343,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
         );
         page.counters(
             "autobus_shard_reseats_total",
-            "Times that a sequencer here asked for a new epoch, as replicas did not answer or the offsets of its own ran out.",
+            "Epochs that a sequencer here wanted replaced, as replicas did not answer or as there was no room: a full disk, or no offsets left.",
             "reason",
             self.numbers.reseats.values(),
         );
@@ -335,7 +356,7 @@ impl<S: LocalStore, R: RegistryClient, C: Clock> Core<S, R, C> {
 
 #[cfg(test)]
 mod tests {
-    use autobus_core::id::GenerationId;
+    use autobus_core::id::{Epoch, GenerationId, Incarnation, NodeId, Offset, Slot};
     use autobus_core::ingress::InvalidPublish;
 
     use super::*;
@@ -374,5 +395,37 @@ mod tests {
         assert_eq!(numbers.reads.counts, [0, 1, 1, 1, 1, 1, 0]);
         assert_eq!((numbers.publishes.other, numbers.reads.other), (0, 0));
         assert_eq!(numbers.commits.count(), 0);
+    }
+
+    #[test]
+    fn an_epoch_is_wanted_replaced_once_however_often_that_is_asked() {
+        let mut numbers = Numbers::default();
+        let generation = GenerationId([1; 16]);
+        let mut ask = |shard, epoch, timed_out: &[NodeId]| {
+            numbers.propose(&Command::Reseat {
+                key: EpochKey {
+                    generation,
+                    shard: ShardId(shard),
+                    epoch: Epoch::new(epoch).expect("an epoch"),
+                },
+                sequencer: Incarnation {
+                    generation,
+                    node: NodeId(1),
+                    boot_slot: Slot(1),
+                },
+                timed_out: timed_out.to_vec(),
+                committed: Offset::ZERO,
+                durable: Vec::new(),
+                unreleased_bytes: 0,
+            });
+            numbers.reseats.counts
+        };
+        let silent = [NodeId(2)];
+        assert_eq!(ask(0, 1, &silent), [1, 0]);
+        assert_eq!(ask(1, 1, &[]), [1, 1]);
+        // Again, and with another one that is silent by then.
+        assert_eq!(ask(0, 1, &[NodeId(2), NodeId(3)]), [1, 1]);
+        assert_eq!(ask(1, 1, &[]), [1, 1]);
+        assert_eq!(ask(0, 2, &silent), [2, 1]);
     }
 }

@@ -1631,10 +1631,7 @@ fn a_sequencer_that_gives_up_on_a_replica_is_counted() {
     assert_eq!(counted(&mut cluster, sequencer, name), []);
     cluster.pass(10_000);
     let found = counted(&mut cluster, sequencer, name);
-    assert!(
-        matches!(&found[..], [(why, _)] if why == "replicas"),
-        "{found:?}"
-    );
+    assert_eq!(found, [("replicas".to_owned(), 1)]);
 }
 
 #[test]
@@ -6431,6 +6428,10 @@ mod hosts {
                 .expect("the publish was queued");
             // It was not served by a node that had been told to stop.
             assert_eq!(outcome.await, Ok(Err(PublishError::ShardUnavailable)));
+            let mut core = core;
+            let page = core.metrics().into_text();
+            let line = "autobus_node_refused_publishes_total{reason=\"not_running\"} 1";
+            assert!(page.lines().any(|found| found == line), "{page}");
         });
         tokio::time::timeout(Duration::from_secs(30), done)
             .await
