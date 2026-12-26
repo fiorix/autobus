@@ -547,6 +547,46 @@ fn a_scan_for_message_ids_waits_for_holders_that_come_back() {
 }
 
 #[test]
+fn a_scan_for_message_ids_goes_elsewhere_when_a_disk_is_slow() {
+    let mut cluster = Cluster::strict(4);
+    let first = cluster.publish(1, "orders", Some("a"));
+    assert_eq!(first, Ok((1, 1, false)));
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    let view = cluster.view();
+    let epoch = view.shard(shard_of(&queue("orders"), SHARDS));
+    let members = &epoch
+        .and_then(|shard| shard.current())
+        .expect("one")
+        .replicas;
+    let others: Vec<u64> = members.iter().map(|member| member.node.0).collect();
+    let old = cluster.sequencer("orders").expect("an epoch");
+    // Whoever is next begins with what is on its own disk.
+    let next: Vec<u64> = others.into_iter().filter(|node| *node != old).collect();
+    cluster.core(next[0]).store_mut().hold_ids = true;
+    cluster.leave(old, &mut BTreeMap::new());
+    for _ in 0..100 {
+        if cluster.sequencer("orders") != Some(old) {
+            break;
+        }
+        cluster.pass(100);
+    }
+    assert_eq!(cluster.sequencer("orders"), Some(next[0]));
+    let again = |cluster: &mut Cluster| cluster.publish(next[0], "orders", Some("a"));
+    for _ in 0..19 {
+        cluster.pass(100);
+        assert_eq!(again(&mut cluster), Err(PublishError::IdNotReady));
+    }
+    cluster.pass(200);
+    assert_eq!(again(&mut cluster), Ok((1, 1, true)));
+    // What its own disk had to say comes now, and changes nothing.
+    cluster.core(next[0]).store_mut().hold_ids = false;
+    cluster.pass(100);
+    assert_eq!(again(&mut cluster), Ok((1, 1, true)));
+}
+
+#[test]
 fn a_blocked_node_takes_nobody_until_it_is_let_in_again() {
     let mut cluster = Cluster::strict(5);
     cluster.publish(1, "orders", Some("a")).expect("taken");

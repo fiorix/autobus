@@ -4196,6 +4196,94 @@ fn a_node_that_reaches_no_majority_serves_nobody_until_it_does() {
     assert!(back.len() >= 2, "{back:?}");
 }
 
+// Three records that every member has on disk and no longer in memory.
+fn with_records_on_disk() -> (Cluster, Vec<u64>, u64) {
+    let (mut cluster, members, outsider) = with_an_outsider();
+    for _ in 0..3 {
+        cluster
+            .publish(members[0], "orders", None)
+            .expect("acknowledged");
+    }
+    for _ in 0..3 {
+        cluster.pass(1_000);
+    }
+    (cluster, members, outsider)
+}
+
+// Reads the queue at `node` and returns how many ms that takes.
+fn time_to_read(cluster: &mut Cluster, node: u64) -> u64 {
+    let request = orders_from(ReadStart::Oldest, 0);
+    cluster.core(node).read(8, request);
+    cluster.settle();
+    for waited in 0..100 {
+        let ended = cluster.core(node).take_reads().pop();
+        if let Some((_, result)) = ended {
+            let batch = result.expect("somebody has it");
+            assert_eq!(delivered(&batch), ["1:1", "1:2", "1:3"]);
+            return 100 * waited;
+        }
+        cluster.pass(100);
+    }
+    panic!("the read at node {node} does not end");
+}
+
+#[test]
+fn a_slow_disk_costs_one_read_its_time_and_not_every_one() {
+    // At a node without a copy the sequencer is asked first, and at a member
+    // its own store.
+    for own in [false, true] {
+        let (mut cluster, members, outsider) = with_records_on_disk();
+        let (slow, reader) = match own {
+            true => (members[1], members[1]),
+            false => (members[0], outsider),
+        };
+        cluster.core(slow).store_mut().hold = true;
+        assert_eq!(time_to_read(&mut cluster, reader), 2_000, "own: {own}");
+        // From now on others are asked first.
+        for _ in 0..5 {
+            assert_eq!(time_to_read(&mut cluster, reader), 0, "own: {own}");
+        }
+        // After a while one read looks whether that has changed.
+        for _ in 0..30 {
+            cluster.pass(1_000);
+        }
+        assert_eq!(time_to_read(&mut cluster, reader), 2_000, "own: {own}");
+        // What it was asked for comes now, and nobody waits for it.
+        cluster.core(slow).store_mut().hold = false;
+        for _ in 0..30 {
+            cluster.pass(1_000);
+        }
+        assert_eq!(time_to_read(&mut cluster, reader), 0, "own: {own}");
+        // It was asked first again, or this would go elsewhere at once.
+        cluster.core(slow).store_mut().hold = true;
+        assert_eq!(time_to_read(&mut cluster, reader), 2_000, "own: {own}");
+    }
+}
+
+#[test]
+fn the_last_copy_has_more_time_if_it_is_known_to_be_slow() {
+    let (mut cluster, members, outsider) = with_records_on_disk();
+    for other in &members[1..] {
+        cluster.cut(outsider, *other);
+    }
+    let request = || orders_from(ReadStart::Oldest, 0);
+    // The disk takes three seconds for a page.
+    for is_served in [false, true] {
+        cluster.core(members[0]).store_mut().hold = true;
+        cluster.core(outsider).read(8, request());
+        cluster.settle();
+        for _ in 0..3 {
+            cluster.pass(1_000);
+        }
+        cluster.core(members[0]).store_mut().hold = false;
+        cluster.pass(100);
+        let ended = cluster.core(outsider).take_reads().pop();
+        let (_, result) = ended.expect("the read ends");
+        let served = result.map(|batch| delivered(&batch));
+        assert_eq!(served.is_ok_and(|items| items.len() == 3), is_served);
+    }
+}
+
 #[test]
 fn a_node_without_a_copy_serves_what_was_acknowledged_a_moment_ago() {
     let (mut cluster, members, outsider) = with_an_outsider();
