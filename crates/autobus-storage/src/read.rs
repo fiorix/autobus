@@ -13,6 +13,7 @@ use crate::blocks::Part;
 use crate::index::{Lookup, Told};
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
+use crate::trim::shared;
 
 pub(crate) enum Purpose {
     Page(ReadOp),
@@ -60,17 +61,15 @@ impl Broken {
         let Some(bad) = &self.bad else {
             return held.to_vec();
         };
-        let bad = bad.iter().filter(|(of, _)| *of == key);
-        let bad = union(
-            bad.filter_map(|(_, at)| OffsetRange::new(*at, *at))
-                .collect(),
-        );
-        let parts = held.iter().flat_map(|part| {
-            let gone = bad.iter().filter_map(|gone| intersect(*part, *gone));
-            gone.collect::<Vec<_>>()
-        });
-        parts.collect()
+        shared(held, &damage(bad, key))
     }
+}
+
+/// What of `bad` is of the epoch `key`.
+pub(crate) fn damage(bad: &[(EpochKey, Offset)], key: EpochKey) -> Vec<OffsetRange> {
+    let bad = bad.iter().filter(|(of, _)| *of == key);
+    let bad = bad.map(|(_, at)| OffsetRange::new(*at, *at).expect("record offset"));
+    union(bad.collect())
 }
 
 impl From<StoreError> for Outcome {
@@ -181,6 +180,9 @@ pub(crate) struct Collector {
     // met, and whether any of them is damaged.
     lacking: Option<OffsetRange>,
     damaged: bool,
+    // Whether it only looks for what contradicts a repeated append. What does
+    // not read does not, and whoever appends has it.
+    compares: bool,
     broken: Vec<Broken>,
 }
 
@@ -196,6 +198,7 @@ impl Collector {
             page,
             lacking: None,
             damaged: false,
+            compares: matches!(scan.purpose, Purpose::Compare(_)),
             broken: Vec::new(),
         }
     }
@@ -214,6 +217,10 @@ impl Collector {
     }
 
     fn damage(&mut self, range: OffsetRange) {
+        if self.compares {
+            self.next = range.last().get().saturating_add(1);
+            return;
+        }
         self.damaged = true;
         self.lack(range);
     }
@@ -316,12 +323,30 @@ pub(crate) fn known(bytes: Option<&[u8]>, at: Address) -> io::Result<Option<&[u8
 
 /// Reads a block with all its records. `None` is one that gives nothing
 /// back. Both that and what else is damaged of it goes to `broken`.
+///
+/// It takes a second look before that. A wrong byte can come from the way to
+/// the disk, and whoever hears of damage gives up a copy.
 pub(crate) async fn load(
     d: &Device,
     slot: &mut ReadSlot,
     block: &Arc<Block>,
     broken: &mut Vec<Broken>,
 ) -> io::Result<Option<Decoded>> {
+    let is_whole = |found: &Option<Decoded>| found.as_ref().is_some_and(|of| of.bad.is_empty());
+    let mut decoded = look(d, slot, block).await?;
+    if !is_whole(&decoded) {
+        decoded = look(d, slot, block).await?;
+    }
+    if !is_whole(&decoded) {
+        broken.push(Broken {
+            block: block.clone(),
+            bad: decoded.as_mut().map(|of| std::mem::take(&mut of.bad)),
+        });
+    }
+    Ok(decoded)
+}
+
+async fn look(d: &Device, slot: &mut ReadSlot, block: &Block) -> io::Result<Option<Decoded>> {
     let addr = block.addr;
     let path = data_path(addr.part);
     step().await;
@@ -332,7 +357,7 @@ pub(crate) async fn load(
         .probe(d, &path, addr.offset, addr.len as usize)
         .and_then(|bytes| known(bytes, addr))
         .inspect_err(|e| eprintln!("{e}"))?;
-    let mut decoded = match bytes.map(|bytes| block::decode(bytes, addr)) {
+    Ok(match bytes.map(|bytes| block::decode(bytes, addr)) {
         Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
         Some(other) => {
             let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
@@ -340,15 +365,7 @@ pub(crate) async fn load(
             None
         }
         None => None,
-    };
-    let bad = decoded.as_mut().map(|of| std::mem::take(&mut of.bad));
-    if bad.as_ref().is_none_or(|bad| !bad.is_empty()) {
-        broken.push(Broken {
-            block: block.clone(),
-            bad,
-        });
-    }
-    Ok(decoded)
+    })
 }
 
 impl Scan {
@@ -425,7 +442,7 @@ impl Scan {
                 Ok(Some(decoded)) => decoded,
                 Ok(None) => {
                     out.damage(*range);
-                    if !reads_on {
+                    if out.lacking.is_some() && !reads_on {
                         return Ok(false);
                     }
                     continue;

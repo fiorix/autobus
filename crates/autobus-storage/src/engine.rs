@@ -25,7 +25,7 @@ use crate::partition::{self, Batch, Flush};
 use crate::pins::{PinUsage, Pins};
 use crate::read::{self, Broken, Collector, Purpose, Scan};
 use crate::recent::Recent;
-use crate::trim::{Floors, Held, above, part_above};
+use crate::trim::{Floors, Held, above, part_above, shared};
 use crate::worker::{Driver, Installation, Job, Look, Manual, Output, Writer};
 use crate::{Config, Memory, Worker, block};
 
@@ -56,7 +56,15 @@ struct Epoch {
     // With the size of the records.
     beyond: Vec<(OffsetRange, u64)>,
     unavailable: Vec<OffsetRange>,
+    // Whether it is never reported as clean again in this boot. Whoever puts
+    // the reports together counts on that.
     dirty: bool,
+    // Whether it can have lost records that it accepted, so that it takes no
+    // more of them. It is dirty then too, and damage alone is no reason.
+    failed: bool,
+    // What of `durable` and `beyond` does not read any more. It was synced,
+    // and those who heard of that are not told otherwise before the end. What
+    // comes behind it is as good as ever.
     damage: Vec<OffsetRange>,
     open: bool,
     opening: bool,
@@ -80,6 +88,7 @@ impl Epoch {
             beyond: vec![],
             unavailable: vec![],
             dirty: false,
+            failed: false,
             damage: vec![],
             open: false,
             opening: false,
@@ -90,26 +99,65 @@ impl Epoch {
             timestamp: 0,
         }
     }
+    // What there is, as a start would find it. Only the size can be more, as
+    // nobody reads the records around the damage to add them up.
     fn report(&self) -> TailReport {
+        let good = self.synced().flat_map(|(range, bytes)| {
+            let good = without(&[range], &self.damage).into_iter();
+            good.map(move |range| (range, bytes))
+        });
+        let held = Held::above(self.floor, good);
+        let lost = self.unavailable.iter().chain(&self.damage);
         TailReport {
             clean: !self.dirty && self.tail == self.durable,
             floor: self.floor,
-            tail: self.durable,
-            beyond: self.beyond.iter().map(|(range, _)| *range).collect(),
-            unavailable: self.unavailable.clone(),
+            tail: held.through,
+            unavailable: union(lost.copied().collect()),
             committed: self.committed,
-            retained_bytes: self.durable_bytes,
-            newest_ms: match self.durable == self.floor && self.beyond.is_empty() {
+            retained_bytes: held.bytes,
+            newest_ms: match held.through == self.floor && held.beyond.is_empty() {
                 true => 0,
                 false => self.timestamp,
             },
+            beyond: held.beyond.into_iter().map(|(range, _)| range).collect(),
         }
     }
-    // Whether the report says that anything of `range` is here. It speaks
-    // of the blocks of the member, and never of copies.
-    fn reports(&self, range: OffsetRange) -> bool {
-        let held = |(held, _): &(OffsetRange, u64)| intersect(*held, range).is_some();
-        range.first() <= self.durable || self.beyond.iter().any(held)
+
+    // Whether what `report` says is here still is, as far as anybody knows.
+    fn stands(&self, report: &TailReport) -> bool {
+        let is_told = |bad: &OffsetRange| {
+            bad.first() <= report.tail
+                || report
+                    .beyond
+                    .iter()
+                    .any(|of| intersect(*of, *bad).is_some())
+        };
+        !self.damage.iter().any(is_told)
+    }
+
+    // What was on the disk of the blocks of the member, damaged or not.
+    fn synced(&self) -> impl Iterator<Item = (OffsetRange, u64)> {
+        let own = OffsetRange::after(self.floor, self.durable);
+        let own = own.map(|own| (own, self.durable_bytes));
+        own.into_iter().chain(self.beyond.iter().copied())
+    }
+
+    // Takes back what is said of `bad`. That is only of the blocks of the
+    // member, and never of copies.
+    fn lose(&mut self, bad: OffsetRange) {
+        let synced: Vec<_> = self.synced().map(|(range, _)| range).collect();
+        let lost = shared(&[bad], &synced);
+        if !lost.is_empty() {
+            self.dirty = true;
+            self.damage.extend(lost);
+            self.damage = union(std::mem::take(&mut self.damage));
+            self.sealed = None;
+        }
+    }
+
+    fn fail(&mut self) {
+        self.dirty = true;
+        self.failed = true;
     }
 
     fn hold(&mut self, held: Held) {
@@ -126,14 +174,15 @@ impl Epoch {
         }
         // All that is trimmed was on the disk of every member. One that
         // knows of less has lost something.
-        self.dirty |= self.tail < floor;
-        let before = std::mem::replace(&mut self.floor, floor);
+        if self.tail < floor {
+            self.fail();
+        }
+        let synced: Vec<_> = self.synced().collect();
+        self.floor = floor;
         self.committed = self.committed.max(floor);
         self.damage = above(floor, &self.damage);
         self.unavailable = above(floor, &self.unavailable);
-        let own = OffsetRange::after(before, self.durable).map(|own| (own, self.durable_bytes));
-        let beyond = std::mem::take(&mut self.beyond);
-        self.hold(Held::above(floor, own.into_iter().chain(beyond)));
+        self.hold(Held::above(floor, synced));
         self.sealed = None;
     }
 }
@@ -285,7 +334,9 @@ impl Store {
             e.timestamp = coverage.newest_ms;
             e.committed = saved.committed.max(coverage.commit).max(s.floor);
             e.unavailable = s.unavailable.clone();
-            e.dirty = !s.clean;
+            if !s.clean {
+                e.fail();
+            }
             e.fence = saved.fence;
             if let Status::Sealed(report) = &saved.status
                 && *report == e.report()
@@ -583,7 +634,7 @@ impl Store {
             return Err(StoreError::Full);
         }
         if let Some(e) = epoch {
-            if e.dirty {
+            if e.failed {
                 return Err(StoreError::Dirty);
             }
             if e.opening {
@@ -1023,17 +1074,10 @@ impl Store {
         lost
     }
 
-    // Startup reconstructs an exact prefix from the device. If bytes change
-    // later, withdraw the old evidence until then.
-    fn unseal(&mut self, lost: &[(EpochKey, OffsetRange)]) {
-        for &(key, bad) in lost {
-            if let Some(e) = self.epochs.get_mut(&key)
-                && e.reports(bad)
-            {
-                e.dirty = true;
-                e.damage.push(bad);
-                e.damage = union(std::mem::take(&mut e.damage));
-                e.sealed = None;
+    fn lose(&mut self, lost: &[(EpochKey, OffsetRange)]) {
+        for (key, bad) in lost {
+            if let Some(e) = self.epochs.get_mut(key) {
+                e.lose(*bad);
             }
         }
     }
@@ -1046,7 +1090,7 @@ impl Store {
             self.numbers.damage(addr.part, addr.offset);
         }
         let lost = self.gone_of(broken);
-        self.unseal(&lost);
+        self.lose(&lost);
         for &(key, bad) in &lost {
             if self.copies.contains_key(&key) {
                 let lost = self.lost.entry(key).or_default();
@@ -1108,7 +1152,7 @@ impl Store {
             match waiter {
                 Barrier::Flush(t) => self.complete(t, error.map_or(Ok(StoreReply::Done), Err)),
                 Barrier::Seal(t, m) => {
-                    if let Err(error) = self.sealable(m.key) {
+                    if let Err(error) = self.retained(m.key) {
                         self.complete(t, Err(error));
                         continue;
                     }
@@ -1130,14 +1174,6 @@ impl Store {
                     self.changes.push((Entry::Clean(boot, commits), Some(t)));
                 }
             }
-        }
-    }
-
-    fn sealable(&self, key: EpochKey) -> Result<()> {
-        self.retained(key)?;
-        match self.epochs[&key].damage.first() {
-            Some(bad) => Err(StoreError::Corrupt(*bad)),
-            None => Ok(()),
         }
     }
 
@@ -1362,13 +1398,18 @@ impl Store {
                     StoreReply::Fenced(r)
                 }
                 Entry::Sealed(m, report) => {
-                    if let Err(error) = self.sealable(m.key) {
+                    if let Err(error) = self.retained(m.key) {
                         if let Some(t) = ticket {
                             self.complete(t, Err(error));
                         }
                         continue;
                     }
                     let e = self.epochs.get_mut(&m.key).expect("fenced epoch");
+                    // Damage was found while it was written.
+                    if !e.stands(&report) {
+                        self.changes.push((Entry::Sealed(m, e.report()), ticket));
+                        continue;
+                    }
                     // With a floor from before it is still true, and the
                     // next one tells of the new one.
                     if report.floor == e.floor {
@@ -1423,7 +1464,7 @@ impl Store {
 
     fn fault(&mut self, key: EpochKey, error: StoreError) {
         let e = self.epochs.get_mut(&key).expect("active epoch");
-        e.dirty = true;
+        e.fail();
         self.events.push_back(StoreEvent::Fault {
             key,
             last_durable: e.durable,
@@ -1442,7 +1483,7 @@ impl Store {
             .buffer
             .keys()
             .chain(self.writing().into_iter().flat_map(Batch::keys));
-        let owed = owed.filter(|key| !self.epochs[key].dirty);
+        let owed = owed.filter(|key| !self.epochs[key].failed);
         let mut affected: BTreeSet<_> = owed.collect();
         match self.active.take() {
             Some(Active::Journal(changes)) => {
@@ -1528,7 +1569,7 @@ impl Store {
                 for (key, r) in &batch.records {
                     let e = self.epochs.get_mut(key).expect("flushed member");
                     let through = r.position().offset();
-                    if err.is_none() && !e.dirty && through > e.durable {
+                    if err.is_none() && through > e.durable {
                         e.durable = through;
                         e.durable_bytes += r.encoded_len() as u64;
                     }
@@ -1553,7 +1594,7 @@ impl Store {
                     }
                     self.place(blocks);
                 } else {
-                    self.buffer.retain(|key| !self.epochs[&key].dirty);
+                    self.buffer.retain(|key| !self.epochs[&key].failed);
                     self.pins.rebuild(&self.buffer.records, &[], &self.cfg);
                 }
                 batch.clear();
@@ -1762,7 +1803,7 @@ impl Store {
                 if e.fence.is_none() {
                     return Err(StoreError::Invalid);
                 }
-                self.sealable(member.key)?;
+                self.retained(member.key)?;
                 if let Some(report) = &e.sealed {
                     return Ok(Started::Ready(StoreReply::Sealed(report.clone())));
                 }
@@ -1888,7 +1929,7 @@ impl LocalStore for Store {
                     // A copy hides what it takes the place of, and does not
                     // make good what the member had itself.
                     let lost = self.gone_of(&broken);
-                    self.unseal(&lost);
+                    self.lose(&lost);
                     self.on_write(result);
                     // What was just copied counts by now, and stands.
                     self.withdraw(&broken);

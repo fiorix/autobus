@@ -1,6 +1,6 @@
 //! Payload allocation, sequential writes and restart verification.
 
-use crate::index::{self, Index, Pointer};
+use crate::index::{self, Index, Pointer, extend};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -12,7 +12,8 @@ use crate::inspect::Trouble;
 use crate::io::{Device, Reads, finish, invalid, step};
 use crate::journal::{Entry, Journal, State, Status};
 use crate::pins::{self, File, Files, Update, Window};
-use crate::trim::{Held, above};
+use crate::read::damage;
+use crate::trim::{Held, above, shared};
 use autobus_core::id::{EpochKey, Member, Offset, Slot};
 use autobus_core::range::{OffsetRange, union, without};
 use autobus_core::record::Record;
@@ -477,25 +478,38 @@ pub(crate) struct Verified {
 }
 
 impl Verified {
+    // Mostly it comes behind all others. If not, it can fill a hole, or be
+    // there already.
     fn add(&mut self, record: &Record) -> io::Result<()> {
-        let (offset, bytes) = (record.position().offset(), record.encoded_len());
+        let offset = record.position().offset();
+        let mut span = OffsetRange::new(offset, offset).expect("record offset");
+        let mut size = record.encoded_len() as u64;
         self.newest_ms = self.newest_ms.max(record.timestamp_ms());
-        if let Some(last) = self.spans.last_mut() {
-            if offset <= last.last() {
-                return Err(invalid("overlapping block ranges"));
-            }
-            if last.last().next() == Some(offset) {
-                *last = OffsetRange::new(last.first(), offset).expect("ascending offsets");
-                let size = self.sizes.last_mut().expect("one for each span");
-                *size = size
-                    .checked_add(bytes as u64)
-                    .ok_or_else(|| invalid("retained size overflow"))?;
+        let mut at = self.spans.len();
+        if self.spans.last().is_some_and(|last| offset <= last.last()) {
+            at = self.spans.partition_point(|of| of.last() < offset);
+            if self.spans[at].contains(offset) {
                 return Ok(());
             }
         }
-        self.spans
-            .push(OffsetRange::new(offset, offset).expect("record offset"));
-        self.sizes.push(bytes as u64);
+        let mut join = |at: usize| {
+            span = extend(span, self.spans[at]);
+            size = size
+                .checked_add(self.sizes[at])
+                .ok_or_else(|| invalid("retained size overflow"))?;
+            io::Result::Ok(())
+        };
+        let mut around = at..at;
+        if at > 0 && self.spans[at - 1].last().next() == Some(offset) {
+            join(at - 1)?;
+            around.start -= 1;
+        }
+        if self.spans.get(at).map(|of| of.first()) == offset.next() {
+            join(at)?;
+            around.end += 1;
+        }
+        self.spans.splice(around.clone(), [span]);
+        self.sizes.splice(around, [size]);
         Ok(())
     }
 
@@ -795,6 +809,19 @@ pub(crate) fn heads(d: &dyn Reads, state: &State) -> io::Result<BTreeMap<u64, He
     parts.map(of).collect()
 }
 
+// A block, and what is good of it. `None` is one that the disk does not give
+// back. Like a head, it counts as damaged only after a second look.
+fn whole(d: &dyn Reads, addr: Address) -> io::Result<Option<io::Result<Decoded>>> {
+    let look = || {
+        let data = d.probe(&data_path(addr.part), addr.offset, addr.len as usize)?;
+        io::Result::Ok(data.map(|data| block::decode(&data, addr)))
+    };
+    match look()? {
+        Some(Ok(decoded)) if decoded.bad.is_empty() => Ok(Some(Ok(decoded))),
+        _ => look(),
+    }
+}
+
 fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
     let path = data_path(part);
     let mut heads = Heads {
@@ -807,7 +834,13 @@ fn follow(d: &dyn Reads, part: u64, confirmed: u64) -> io::Result<Heads> {
     let mut resync = false;
     while heads.len - offset >= d.alignment() as u64 {
         let left = heads.len - offset;
-        let found = head(d, part, offset, left, heads.len < confirmed)?;
+        let look = || head(d, part, offset, left, heads.len < confirmed);
+        let found = match look()? {
+            // Between two heads there is none at most places.
+            Err(Trouble::NoHeader) if resync => Err(Trouble::NoHeader),
+            Err(_) => look()?,
+            found => found,
+        };
         let found = found.and_then(|head| {
             let a = head.address;
             if a.seq != seq && !(resync && a.seq > seq) {
@@ -879,7 +912,7 @@ pub(crate) fn scan(
     heads: BTreeMap<u64, Heads>,
     way: &mut dyn OnTheWay,
 ) -> io::Result<Scan> {
-    let whole = |key: &EpochKey| state.floors.whole(*key);
+    let is_over = |key: &EpochKey| state.floors.whole(*key);
     let mut ends = Vec::new();
     let mut estimate = state.estimate;
     let mut copies = Vec::new();
@@ -888,7 +921,7 @@ pub(crate) fn scan(
     let mut coverage: BTreeMap<EpochKey, Verified> = state
         .epochs
         .keys()
-        .filter(|key| !whole(key))
+        .filter(|key| !is_over(key))
         .map(|k| (*k, Verified::default()))
         .collect();
     let mut blocks = Blocks::default();
@@ -918,12 +951,11 @@ pub(crate) fn scan(
         let mut valid_end = 0;
         for addr in heads.blocks {
             let next = addr.offset + u64::from(addr.len);
-            let Some(data) = d.probe(&path, addr.offset, addr.len as usize)? else {
+            let Some(decoded) = whole(d, addr)? else {
                 unreadable = true;
                 damaged.push((part, addr.offset));
                 continue;
             };
-            let decoded = block::decode(&data, addr);
             let is_whole = decoded.as_ref().is_ok_and(|of| of.bad.is_empty());
             if !is_whole && next <= confirmed {
                 damaged.push((part, addr.offset));
@@ -940,7 +972,7 @@ pub(crate) fn scan(
             let mut held: Vec<_> = ranges.map(|(k, (of, _))| (*k, *of)).collect();
             if let Some(stamp) = decoded.stamp {
                 let (&key, _) = head.ranges.first_key_value().expect("decoded one copy key");
-                if whole(&key) {
+                if is_over(&key) {
                     valid_end = next;
                     continue;
                 }
@@ -965,13 +997,24 @@ pub(crate) fn scan(
                 // Whatever was there before counts where this is damaged.
                 held = good.spans.into_iter().map(|range| (key, range)).collect();
             } else {
-                for (key, record) in decoded.records.iter().filter(|(key, _)| !whole(key)) {
+                for (key, record) in decoded.records.iter().filter(|(key, _)| !is_over(key)) {
                     let v = coverage
                         .get_mut(key)
                         .ok_or_else(|| invalid(format!("{path}: missing open for {key}")))?;
                     v.add(record)
                         .map_err(|e| crate::io::context("scan", &path, e))?;
                     v.commit = v.commit.max(head.ranges[key].1);
+                }
+                // Here too, what is good in an earlier block counts where this
+                // one is damaged. Otherwise it is the only one to name.
+                if !decoded.bad.is_empty() {
+                    let parts = held.into_iter().flat_map(|(key, range)| {
+                        let earlier = coverage.get(&key).map_or(&[][..], |own| &own.spans);
+                        let bad = shared(&damage(&decoded.bad, key), earlier);
+                        let parts = without(&[range], &bad).into_iter();
+                        parts.map(move |part| (key, part))
+                    });
+                    held = parts.collect();
                 }
             }
             estimate = estimate.max(head.estimate);
@@ -1053,7 +1096,7 @@ pub(crate) fn scan(
     let retired: Vec<_> = state
         .epochs
         .keys()
-        .filter(|key| whole(key))
+        .filter(|key| is_over(key))
         .copied()
         .collect();
     // By now a start has cut off what it can.

@@ -12,12 +12,11 @@ use autobus_core::range::OffsetRange;
 use autobus_core::registry::RepairReceipt;
 use autobus_core::store::{Install, StoreError, Ticket};
 
-use crate::block;
 use crate::blocks::{Part, Placed};
 use crate::count::{self, Count};
 use crate::io::{Device, ReadSlot, poll, step};
 use crate::journal::{Entry, Journal};
-use crate::partition::{self, Batch, Block, Flush, Partitions, data_path};
+use crate::partition::{self, Batch, Block, Flush, Partitions};
 use crate::pins::{self, Update};
 use crate::read::{self, Broken, Scan};
 use autobus_core::time::MonoTime;
@@ -102,35 +101,13 @@ impl Installation {
         let mut held = vec![false; page.records.len()];
         let mut slot = ReadSlot::default();
         for (entry, part) in self.existing {
-            let addr = entry.addr;
-            let path = data_path(addr.part);
-            step().await;
-            let bytes = slot
-                .probe(d, &path, addr.offset, addr.len as usize)
-                .and_then(|bytes| read::known(bytes, addr))
-                .map_err(|e| {
-                    eprintln!("compare copy in {path}: {e}");
-                    StoreError::Io
-                })?;
-            let Some(Ok(decoded)) = bytes.map(|bytes| block::decode(bytes, addr)) else {
-                // A damaged block is a hole, and so is one the disk does
-                // not give back. Only verified records can contradict the
-                // source or satisfy part of the install.
-                broken.push(Broken {
-                    block: entry,
-                    bad: None,
-                });
+            // What is damaged is a hole, and so is what the disk does not give
+            // back. Only verified records can contradict the source or
+            // satisfy part of the install.
+            let read = read::load(d, &mut slot, &entry, broken).await;
+            let Some(decoded) = read.map_err(|_| StoreError::Io)? else {
                 continue;
             };
-            if decoded.stamp != entry.stamp {
-                return Err(StoreError::Conflict);
-            }
-            if !decoded.bad.is_empty() {
-                broken.push(Broken {
-                    block: entry,
-                    bad: Some(decoded.bad),
-                });
-            }
             for (key, record) in decoded.records {
                 let off = record.position().offset();
                 // A record that a copy has taken the place of is not what a
