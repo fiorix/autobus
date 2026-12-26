@@ -631,8 +631,8 @@ pub(crate) struct NodeLog {
 
 impl NodeLog {
     /// What there is to say of the state in `view`, at node `me`. New
-    /// connections run into `refused`, and `nobody` tells that none works at
-    /// all.
+    /// connections run into `refused`, and `few` tells that they reach too few
+    /// nodes to count against any.
     ///
     /// A node that is down at the first look is not said to be: that is no
     /// news, and its links tell of it.
@@ -641,7 +641,7 @@ impl NodeLog {
         view: &RegistryView,
         me: NodeId,
         refused: &BTreeMap<NodeId, ProbeError>,
-        nobody: bool,
+        few: bool,
     ) -> Vec<Notice> {
         let mut notices = Vec::new();
         for (id, node) in view.nodes.iter() {
@@ -671,7 +671,7 @@ impl NodeLog {
             let mine = node.suspected_by.get(&me);
             let is_suspected = mine.is_some_and(|mine| mine.failed == Paths::FRESH_DIAL);
             match refused.get(id) {
-                Some(error) if is_suspected || (nobody && node.up) => {
+                Some(error) if is_suspected || (few && node.up) => {
                     if self.refusing.insert(node_id) {
                         let reason = error.to_string();
                         notices.push(Notice::Unreachable { node_id, reason });
@@ -997,7 +997,7 @@ mod tests {
         let mut log = NodeLog::default();
         assert!(log.changes(&gone, NodeId(1), &none, false).is_empty());
 
-        // No new connection works to anybody, and nobody is down for it.
+        // They reach too few, and nobody is down for it.
         let mut log = NodeLog::default();
         assert!(log.changes(&up, NodeId(1), &refused, false).is_empty());
         assert_eq!(
