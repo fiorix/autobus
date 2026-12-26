@@ -10352,7 +10352,55 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
             .contains(&format!("key {} revoked", second_admin_seed.public_key()))
     );
 
-    // 6. `autobus token list` shows BY, `autobus token revoke` handles lost-answer retry and unknown token.
+    // 6. `autobus token create` refuses --ttl > 365d locally (exit 2 before connecting)
+    //    and documents the limit in `--help`; `autobus token list` shows BY, and
+    //    `autobus token revoke` handles lost-answer retry and unknown token.
+    let tc_help = run_cli(&["token", "create", "--help"], None).await;
+    assert_eq!(tc_help.status.code(), Some(0));
+    let tc_help_out = String::from_utf8_lossy(&tc_help.stdout);
+    assert!(
+        tc_help_out.contains("365d"),
+        "token create --help must name 365d limit: {tc_help_out}"
+    );
+
+    backend.clear_admin_commands();
+    let tc_too_long = run_cli(
+        &[
+            "--server",
+            "ws://127.0.0.1:1",
+            "--key",
+            admin,
+            "token",
+            "create",
+            "--ttl",
+            "366d",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(tc_too_long.status.code(), Some(2));
+    let tc_long_err = String::from_utf8_lossy(&tc_too_long.stderr);
+    assert!(
+        tc_long_err.contains("365d")
+            && tc_long_err.contains(&autobus_core::registry::MAX_TOKEN_LIFE_MS.to_string()),
+        "stderr={tc_long_err}"
+    );
+    assert!(backend.recorded_admin_commands().is_empty());
+
+    let tc_max_ok = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "token", "create", "--ttl", "365d",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        tc_max_ok.status.code(),
+        Some(0),
+        "365d boundary must succeed; stderr={}",
+        String::from_utf8_lossy(&tc_max_ok.stderr)
+    );
+
     let tl_text_out = run_cli(&["--server", &url, "--key", admin, "token", "list"], None).await;
     assert_eq!(tl_text_out.status.code(), Some(0));
     let tl_text = String::from_utf8_lossy(&tl_text_out.stdout);
@@ -10510,7 +10558,7 @@ async fn cli_node_update_roles_keys_tokens_rebalance_and_multipage_lists() {
     .await;
     assert_eq!(tl_multi.status.code(), Some(0));
     let tl_resp: TokenListResponse = serde_json::from_slice(&tl_multi.stdout).expect("tl json");
-    assert_eq!(tl_resp.tokens.len(), 3);
+    assert_eq!(tl_resp.tokens.len(), 4);
     assert_eq!(tl_resp.next_cursor, None);
 
     let kl_multi = run_cli(

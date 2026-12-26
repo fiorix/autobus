@@ -1494,6 +1494,13 @@ impl StubBackend {
                     if expires_ms <= view_arc.time_ms {
                         return Ok(Err(Rejected::TokenRefused));
                     }
+                    if expires_ms
+                        > view_arc
+                            .time_ms
+                            .saturating_add(autobus_core::registry::MAX_TOKEN_LIFE_MS)
+                    {
+                        return Ok(Err(Rejected::Invalid));
+                    }
                     let view = Arc::make_mut(view_arc);
                     let tokens = Arc::make_mut(&mut view.tokens);
                     tokens.insert(

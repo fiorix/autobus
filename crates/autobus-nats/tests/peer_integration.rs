@@ -2095,6 +2095,45 @@ async fn token_create_api_proposes_hashed_command_and_enforces_admin_permission(
         );
     }
 
+    // 3c. Expiry beyond MAX_TOKEN_LIFE_MS (365 days) ahead of registry time is
+    //     refused as 400 invalid_request naming the 365-day / MAX_TOKEN_LIFE_MS
+    //     limit; the exact boundary succeeds.
+    let max_life = autobus_core::registry::MAX_TOKEN_LIFE_MS;
+    let over_token = JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0xab; 16]),
+        secret: [0xbb; 32],
+    };
+    let over_req =
+        TokenCreateRequest::from_join_token(&over_token, 100_000 + max_life + 1, 1, Roles::STORAGE);
+    let over_err = admin_client
+        .create_token(&over_req)
+        .await
+        .expect_err("over-max-life expiry must be refused");
+    assert!(
+        matches!(
+            over_err,
+            ClientError::Server(ref env)
+                if env.error.code == 400
+                    && env.error.reason == "invalid_request"
+                    && !env.error.retryable
+                    && env.error.description.contains("365 days")
+                    && env.error.description.contains(&max_life.to_string())
+        ),
+        "expected 400 naming MAX_TOKEN_LIFE_MS, got {over_err:?}"
+    );
+    let boundary_token = JoinToken {
+        cluster: CLUSTER,
+        token: TokenId([0xac; 16]),
+        secret: [0xbc; 32],
+    };
+    let boundary_req =
+        TokenCreateRequest::from_join_token(&boundary_token, 100_000 + max_life, 1, Roles::STORAGE);
+    admin_client
+        .create_token(&boundary_req)
+        .await
+        .expect("exact MAX_TOKEN_LIFE_MS boundary succeeds");
+
     // 4. Backend NotReady -> retryable 503; registry NotPermitted -> 403.
     backend.script_admin(Err(AdminError::NotReady));
     let nr = admin_client

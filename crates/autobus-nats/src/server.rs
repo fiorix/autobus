@@ -3464,6 +3464,11 @@ async fn handle_api_token_create<B: Backend>(
         ))
         .to_json_bytes(),
         Ok(Err(Rejected::TokenRefused)) => ErrorEnvelope::token_expired().to_json_bytes(),
+        Ok(Err(Rejected::Invalid)) => ErrorEnvelope::invalid_request(format!(
+            "token create rejected as invalid (expires_ms must be at most {} ms / 365 days ahead of registry time, uses >= 1, and token_id must not conflict with an existing token)",
+            autobus_core::registry::MAX_TOKEN_LIFE_MS
+        ))
+        .to_json_bytes(),
         Ok(Err(rejected)) => ErrorEnvelope::from_rejected(rejected).to_json_bytes(),
         Err(err) => ErrorEnvelope::from_admin_error(err).to_json_bytes(),
     }

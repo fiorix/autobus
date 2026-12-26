@@ -665,7 +665,7 @@ pub struct KeyListArgs {
 /// Arguments for `autobus token create`.
 #[derive(Args, Debug)]
 pub struct TokenCreateArgs {
-    /// Validity duration of the token in registry time (e.g. `1h`).
+    /// Validity duration of the token in registry time (e.g. `1h`; at most 365d).
     #[arg(long, default_value = "1h", value_name = "DUR")]
     pub ttl: String,
 
@@ -4151,6 +4151,14 @@ async fn run_token_create(global: &GlobalOpts, args: TokenCreateArgs) -> u8 {
         }
     };
     let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    if ttl_ms > autobus_core::registry::MAX_TOKEN_LIFE_MS {
+        eprintln!(
+            "autobus token create: --ttl exceeds the maximum token lifetime of {} ({} ms)",
+            format_duration_ms(autobus_core::registry::MAX_TOKEN_LIFE_MS),
+            autobus_core::registry::MAX_TOKEN_LIFE_MS
+        );
+        return EXIT_INVALID_ARG;
+    }
 
     if args.uses == 0 {
         eprintln!("autobus token create: --uses must be at least 1");
