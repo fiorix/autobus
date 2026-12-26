@@ -141,6 +141,11 @@ impl ReadSlot {
         Ok(bytes.map(|buf| &**self.0.insert(buf)))
     }
 
+    /// What was read last.
+    pub fn last(&self) -> &[u8] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
     fn room(&mut self, d: &Device, len: usize) -> io::Result<AlignedBuf> {
         match self.0.take() {
             Some(mut buf) if len <= buf.bytes.len() - buf.start => {

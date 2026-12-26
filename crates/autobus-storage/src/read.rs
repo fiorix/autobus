@@ -1,5 +1,6 @@
 //! A bounded scan of one contiguous interval, shared by hot and cold reads.
 
+use std::io;
 use std::sync::Arc;
 
 use autobus_core::id::{EpochKey, Offset};
@@ -7,8 +8,9 @@ use autobus_core::range::{OffsetRange, intersect, union};
 use autobus_core::record::Record;
 use autobus_core::store::{IdHit, ReadItems, ReadOp, ReadPage, Select, StoreError};
 
-use crate::block;
+use crate::block::{self, Decoded};
 use crate::blocks::Part;
+use crate::index::{Lookup, Told};
 use crate::io::{Device, ReadSlot, step};
 use crate::partition::{Block, data_path};
 
@@ -303,6 +305,42 @@ pub(crate) fn empty(op: &ReadOp) -> ReadPage {
     }
 }
 
+/// Reads a block with all its records. `None` is one that gives nothing
+/// back. Both that and what else is damaged of it goes to `broken`.
+pub(crate) async fn load(
+    d: &Device,
+    slot: &mut ReadSlot,
+    block: &Arc<Block>,
+    broken: &mut Vec<Broken>,
+) -> io::Result<Option<Decoded>> {
+    let addr = block.addr;
+    let path = data_path(addr.part);
+    step().await;
+    // A sector that does not read is damage like any other. Were it only a
+    // failed read, whoever checks the copy would try again until the next
+    // start, and never make another.
+    let bytes = slot
+        .probe(d, &path, addr.offset, addr.len as usize)
+        .inspect_err(|e| eprintln!("{e}"))?;
+    let mut decoded = match bytes.map(|bytes| block::decode(bytes, addr)) {
+        Some(Ok(decoded)) if decoded.stamp == block.stamp => Some(decoded),
+        Some(other) => {
+            let why = other.map_or_else(|e| e.to_string(), |_| "another stamp".into());
+            eprintln!("decode {path} at {}: {why}", addr.offset);
+            None
+        }
+        None => None,
+    };
+    let bad = decoded.as_mut().map(|of| std::mem::take(&mut of.bad));
+    if bad.as_ref().is_none_or(|bad| !bad.is_empty()) {
+        broken.push(Broken {
+            block: block.clone(),
+            bad,
+        });
+    }
+    Ok(decoded)
+}
+
 impl Scan {
     /// A page ends in front of the first offset that is not here. Where
     /// nothing is in front of it, and for everything else, the answer names
@@ -337,8 +375,7 @@ impl Scan {
 
     // Goes through the blocks. Returns whether it got past the last one.
     async fn walk(&self, d: &Device, slot: &mut ReadSlot, out: &mut Collector) -> Result<bool> {
-        let mut loaded = None;
-        let mut partition = None;
+        let mut lookup = Lookup::default();
         let reads_on = matches!(self.purpose, Purpose::Verify);
         for (entry, range) in &self.blocks {
             // Name the hole before a block behind it can turn out to be
@@ -350,40 +387,21 @@ impl Scan {
                     return Ok(false);
                 }
             }
-            let addr = entry.addr;
             if let Purpose::Page(ReadOp {
                 select: Select::Queue(queue),
                 start_ms,
                 ..
             }) = &self.purpose
-                && entry.intact
-                && let Some(&ptr) = entry.index.get()
             {
-                if let Some(&footer) = entry.footer.get().and_then(|f| f.get())
-                    && partition.is_none_or(|(part, _)| part != addr.part)
-                {
-                    let (path, offset, len) = footer.span();
-                    step().await;
-                    let absent = slot
-                        .read(d, &path, offset, len)
-                        .is_ok_and(|bytes| footer.absent(bytes, self.key.shard, queue));
-                    partition = Some((addr.part, absent));
-                }
-                let absent = partition == Some((addr.part, true));
-                if !absent && loaded.as_ref().is_none_or(|(last, _)| *last != ptr) {
-                    let (path, offset, len) = ptr.span();
-                    step().await;
-                    loaded = Some((
-                        ptr,
-                        slot.read(d, &path, offset, len)
-                            .ok()
-                            .and_then(|bytes| ptr.decode(bytes)),
-                    ));
-                }
-                if absent
-                    || matches!(&loaded, Some((_, Some(segment)))
-                    if !segment.may_match(self.key, queue, addr, *start_ms))
-                {
+                let may_match = match lookup.find(d, slot, self.key, queue, entry).await {
+                    Told::Unknown => true,
+                    Told::Nothing => false,
+                    Told::Has(piece) => {
+                        intersect(piece.span, *range).is_some()
+                            && start_ms.is_none_or(|ms| ms <= piece.last_ms)
+                    }
+                };
+                if !may_match {
                     let through = range.last();
                     out.page.as_mut().expect("page collector").scanned_through = through;
                     if through == self.range.last() {
@@ -393,15 +411,16 @@ impl Scan {
                     continue;
                 }
             }
-            let path = data_path(addr.part);
-            step().await;
-            // A sector that does not read is damage like any other. Were it
-            // only a failed read, whoever checks the copy would try again
-            // until the next start, and never make another.
-            let decoded = match slot.probe(d, &path, addr.offset, addr.len as usize) {
-                Ok(bytes) => bytes.map(|bytes| block::decode(bytes, addr)),
-                Err(e) => {
-                    eprintln!("{e}");
+            let decoded = match load(d, slot, entry, &mut out.broken).await {
+                Ok(Some(decoded)) => decoded,
+                Ok(None) => {
+                    out.damage(*range);
+                    if !reads_on {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                Err(_) => {
                     // A page, and what is known to be missing, stand as far
                     // as they go. Whoever goes on from there hears of this.
                     // A check that got here has proven nothing.
@@ -412,30 +431,6 @@ impl Scan {
                     return Err(StoreError::Io);
                 }
             };
-            let decoded = match decoded {
-                Some(Ok(decoded)) if decoded.stamp == entry.stamp => decoded,
-                other => {
-                    if let Some(result) = other {
-                        let why = result.map_or_else(|e| e.to_string(), |_| "another stamp".into());
-                        eprintln!("decode {path} at {}: {why}", addr.offset);
-                    }
-                    out.broken.push(Broken {
-                        block: entry.clone(),
-                        bad: None,
-                    });
-                    out.damage(*range);
-                    if !reads_on {
-                        return Ok(false);
-                    }
-                    continue;
-                }
-            };
-            if !decoded.bad.is_empty() {
-                out.broken.push(Broken {
-                    block: entry.clone(),
-                    bad: Some(decoded.bad),
-                });
-            }
             // Whatever a decoded block has of its span and gives no record
             // for is damaged.
             let next = out.next;

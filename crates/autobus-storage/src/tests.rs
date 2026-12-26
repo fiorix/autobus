@@ -1560,7 +1560,7 @@ fn invalid_index_falls_back_and_restart_rebuilds_the_segment_and_footer() {
     call(&mut s, StoreOp::Flush).unwrap();
     let name = index::path(1);
     let original = image.bytes(&name).unwrap();
-    assert_eq!(&original[..8], b"ABIDX001");
+    assert_eq!(&original[..8], b"ABIDX002");
     image.corrupt(&name, 40, 1).unwrap();
     let expected = StoreReply::Page(ReadPage {
         items: ReadItems::Records(vec![record(1), record(3)]),
@@ -1569,12 +1569,12 @@ fn invalid_index_falls_back_and_restart_rebuilds_the_segment_and_footer() {
     assert_eq!(call(&mut s, StoreOp::Read(read(4))), Ok(expected.clone()));
     call(&mut s, StoreOp::Shutdown).unwrap();
     let n = original.len();
-    assert_eq!(&image.bytes(&name).unwrap()[n..n + 8], b"ABFOOT01");
+    assert_eq!(&image.bytes(&name).unwrap()[n..n + 8], b"ABFILE01");
     image.corrupt(&name, n + 20, 1).unwrap();
     let mut s = restart(s, &image);
     let rebuilt = image.bytes(&name).unwrap();
     assert_eq!(rebuilt[..n], original);
-    assert_eq!(&rebuilt[n..n + 8], b"ABFOOT01");
+    assert_eq!(&rebuilt[n..n + 8], b"ABFILE01");
     assert_eq!(call(&mut s, StoreOp::Read(read(4))), Ok(expected));
     let mut absent = read(4);
     absent.select = Select::Queue(QueueName::new("absent").unwrap());
@@ -1758,12 +1758,12 @@ fn timer_cuts_a_segment_then_closes_the_partition_without_a_new_store() {
     s.advance(MonoTime::from_millis(11_000), 90);
     drive(&mut s);
     let segment = image.bytes(&name).unwrap();
-    assert_eq!(&segment[..8], b"ABIDX001");
+    assert_eq!(&segment[..8], b"ABIDX002");
     s.advance(MonoTime::from_millis(16_000), 80);
     drive(&mut s);
     assert_eq!(
         &image.bytes(&name).unwrap()[segment.len()..segment.len() + 8],
-        b"ABFOOT01"
+        b"ABFILE01"
     );
     call(&mut s, append(3, 4)).unwrap();
     call(&mut s, StoreOp::Flush).unwrap();
@@ -2401,7 +2401,7 @@ fn crash_at_every_flush_seal_and_shutdown_boundary() {
                     d.bytes(&index::path(1))
                         .unwrap()
                         .windows(8)
-                        .any(|b| b == b"ABFOOT01")
+                        .any(|b| b == b"ABFILE01")
                 );
             }
             let s = d.open(cfg).unwrap();
