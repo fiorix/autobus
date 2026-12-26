@@ -13,8 +13,7 @@ use autobus_core::id::{EpochKey, Incarnation, Paths, Slot};
 use autobus_core::position::LogPoint;
 use autobus_core::range::{LossRange, retained};
 use autobus_core::registry::{
-    Command, Concern, ExpectedState, MemberEvidence, Phase, Rejected, StopEvidence, TailReport,
-    Trimmed,
+    Command, Concern, ExpectedState, Phase, Rejected, StopEvidence, TailReport, Trimmed,
 };
 
 use super::canonical::Random;
@@ -1710,42 +1709,50 @@ impl World {
             let unasked = epoch.evidence.forced.is_empty() && epoch.evidence.abandoned.is_none();
             let decided_in = view.cluster.generation_at(decision.decided_at);
             let is_cut_off = decided_in != Some(epoch.key.generation);
+            // Whether somebody can have ended it that is lost with the
+            // generation. If all are left, nobody of an open one has.
+            let mut is_doubtful = is_cut_off;
             if is_cut_off && truth.end.is_none() {
                 let forced = epoch.evidence.forced.iter();
                 let named = forced.flat_map(|forced| forced.gone.iter().map(|boot| boot.node));
                 let mut gone: BTreeSet<NodeId> = named.collect();
                 gone.extend(&view.cluster.destroyed);
-                let clean = |(member, known): (&Incarnation, &MemberEvidence)| {
-                    let tail = known.tail.as_ref().filter(|tail| tail.clean);
-                    tail.filter(|_| !gone.contains(&member.node))
-                        .map(|tail| tail.tail)
-                };
-                let members = || epoch.replicas.iter().zip(&epoch.evidence.members);
-                let mut there = members();
-                let is_whole =
-                    there.all(|(m, known)| known.tail.is_some() && !gone.contains(&m.node));
-                let clean: Option<Vec<Offset>> = members().map(clean).collect();
-                if let Some(lowest) = clean.and_then(|tails| tails.into_iter().min()) {
-                    // They have all there ever was. But if somebody can have
-                    // ended it, that can have been further on.
-                    assert_eq!(end, lowest.get().max(floor));
-                    assert_eq!(decision.losses.is_empty(), truth.was_open);
-                    let name = match truth.was_open {
-                        true => "all of it is kept",
-                        false => "all of it is there",
-                    };
-                    *self.applied.entry(name).or_default() += 1;
-                } else if !(truth.was_open && is_whole) {
+                let members = epoch.replicas.iter().zip(&epoch.evidence.members);
+                let left = members.filter(|(member, _)| !gone.contains(&member.node));
+                let tails = left.filter_map(|(_, known)| known.tail.as_ref());
+                let clean = tails.clone().filter(|tail| tail.clean);
+                let lowest = clean.clone().map(|tail| tail.tail.get().max(floor)).min();
+                let is_whole = tails.count() == epoch.replicas.len();
+                let are_clean = clean.count() == epoch.replicas.len();
+                is_doubtful = !(truth.was_open && is_whole);
+                let name = if !is_doubtful {
+                    let is_kept = lowest.is_none_or(|lowest| end == lowest);
+                    assert!(is_kept, "{end} is not the lowest clean tail {lowest:?}");
+                    assert!(lowest.is_none() || decision.losses.is_empty());
+                    match lowest {
+                        Some(_) if are_clean => "all of it is kept",
+                        Some(_) => "kept as after a crash",
+                        None => "kept by all of them together",
+                    }
+                } else if are_clean {
+                    // They have all there ever was, but the end can have been
+                    // further on.
+                    assert_eq!(Some(end), lowest);
+                    assert!(!decision.losses.is_empty());
+                    "all of it is there"
+                } else {
                     // The rest can have been denied before, and consumers can
                     // have gone on behind it.
                     assert!(end <= truth.committed, "nobody proved {end}");
-                }
+                    "what is proved is kept"
+                };
+                *self.applied.entry(name).or_default() += 1;
             }
             if truth.end.is_none() && unasked && !decision.losses.is_empty() {
                 // Nobody gave anything up, so a record is lost only if it
                 // is on no disk, as far as the disks could be read.
                 let mut kept = (0..self.nodes).fold(0, |all, n| all | truth.known(n));
-                if is_cut_off {
+                if is_doubtful {
                     kept &= through(epoch.committed_prefix.get());
                 }
                 let mut lost = decision.losses.iter();

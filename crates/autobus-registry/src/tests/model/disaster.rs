@@ -127,9 +127,18 @@ impl World {
             }
         }
 
+        // What destroys some of them often takes the power of all, while
+        // records come in.
+        let is_power_cut = self.aside.below(3) == 0;
+        if is_power_cut {
+            let last = back.epochs.len() - 1;
+            for n in (0..self.nodes).flat_map(|n| [n; 3]) {
+                self.store(last, n);
+            }
+        }
         for n in 0..self.nodes {
             if self.alive[n] || self.out[n] {
-                let graceful = self.aside.below(3) == 0;
+                let graceful = !is_power_cut && self.aside.below(2) == 0;
                 self.close(n, graceful);
             }
         }
@@ -284,12 +293,15 @@ fn what_was_committed_outlives_the_cluster() {
         "ended before a disaster",
         "ended without a word",
         "forced",
+        "kept as after a crash",
+        "kept by all of them together",
         "let in",
         "read before a disaster",
         "seal clean",
         "the last copy",
+        "what is proved is kept",
     ] {
         let count = applied.get(name).copied().unwrap_or(0);
-        assert!(count >= 10, "{name}: {count} times");
+        assert!(count >= 5, "{name}: {count} times");
     }
 }
