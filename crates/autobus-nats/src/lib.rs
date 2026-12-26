@@ -82,3 +82,64 @@ pub use retry::{
     is_shard_warming_reason,
 };
 pub use server::{HealthCheck, IngressHandle, Server, ServerConfig};
+
+#[cfg(test)]
+pub(crate) mod test_views {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use autobus_core::id::{EpochKey, Incarnation, NodeKey, Offset, ReplicaId, Roles, Slot};
+    use autobus_core::registry::{EpochView, NodeState, NodeView, Phase};
+
+    /// Returns a plain active, up, booted, compared [`NodeView`] for unit tests.
+    pub(crate) fn plain_node(id: u64) -> NodeView {
+        NodeView {
+            replica: ReplicaId(id as u32),
+            rebind: None,
+            key: NodeKey([id as u8; 32]),
+            url: format!("ws://127.0.0.1:{}", 7000 + id),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            state: NodeState::Active,
+            changed: Slot(1),
+            full: false,
+            up: true,
+            boot: Some(Slot(1)),
+            binary: None,
+            stopped: false,
+            compared: true,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        }
+    }
+
+    /// Returns a plain open [`EpochView`] for unit tests.
+    pub(crate) fn plain_epoch(
+        key: EpochKey,
+        sequencer: Incarnation,
+        replicas: Vec<Incarnation>,
+    ) -> EpochView {
+        let durable = vec![Offset::ZERO; replicas.len()];
+        EpochView {
+            key,
+            sequencer,
+            replicas,
+            dedup_window_ms: 120_000,
+            created: Slot(1),
+            floor: Offset::ZERO,
+            superseded: None,
+            phase: Phase::Open,
+            last_transition_ms: 0,
+            fenced: Vec::new(),
+            committed_prefix: Offset::ZERO,
+            durable,
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            lacking: Vec::new(),
+            evidence: Arc::default(),
+        }
+    }
+}

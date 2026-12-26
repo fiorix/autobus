@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use autobus_core::hash::shard_of;
 use autobus_core::id::{
-    ClientKey, ClusterId, Epoch, GenerationId, NodeId, Offset, Permissions, Roles, ShardId, Slot,
+    ClientKey, ClusterId, Epoch, EpochKey, GenerationId, Incarnation, NodeId, NodeKey, Offset,
+    Permissions, ReplicaId, Roles, ShardId, Slot,
 };
 use autobus_core::ingress::{
     AdminError, Backend, Gap, GapKind, GapReason, NotReady, Publish, PublishAck, PublishError,
@@ -24,15 +25,63 @@ use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained, union};
 use autobus_core::record::{Record, RecordFields};
 use autobus_core::registry::{
-    Abandoned, Applied, Command, Concern, Decision, ForcedLoss, KeyAuthor, KeyView, Location,
-    MAX_KEY_NAME, NodeChange, NodeState, Outcome, Phase, Rebalance, RegistryView, Rejected,
-    StopEvidence, TokenView, VoterChange, keeps_seat,
+    Abandoned, Applied, Command, Concern, Decision, EpochView, ForcedLoss, KeyAuthor, KeyView,
+    Location, MAX_KEY_NAME, NodeChange, NodeState, NodeView, Outcome, Phase, Rebalance,
+    RegistryView, Rejected, StopEvidence, TokenView, VoterChange, keeps_seat,
 };
 use autobus_nats::batch::compare_within_generation;
 use autobus_nats::read_item_wire_bytes;
 use autobus_nats::{IngressHandle, MAX_OPERATOR_REASON_BYTES};
 use bytes::Bytes;
 use tokio::sync::Notify;
+
+/// Returns a plain active, up, booted, compared [`NodeView`] for tests.
+pub fn plain_node(id: u64) -> NodeView {
+    NodeView {
+        replica: ReplicaId(id as u32),
+        rebind: None,
+        key: NodeKey([id as u8; 32]),
+        url: format!("ws://127.0.0.1:{}", 7000 + id),
+        zone: None,
+        roles: Roles::ALL,
+        weight: 1,
+        state: NodeState::Active,
+        changed: Slot(1),
+        full: false,
+        up: true,
+        boot: Some(Slot(1)),
+        binary: None,
+        stopped: false,
+        compared: true,
+        suspected_by: BTreeMap::new(),
+        banned: Vec::new(),
+    }
+}
+
+/// Returns a plain open [`EpochView`] for tests.
+pub fn plain_epoch(key: EpochKey, sequencer: Incarnation, replicas: Vec<Incarnation>) -> EpochView {
+    let durable = vec![Offset::ZERO; replicas.len()];
+    EpochView {
+        key,
+        sequencer,
+        replicas,
+        dedup_window_ms: 120_000,
+        created: Slot(1),
+        floor: Offset::ZERO,
+        superseded: None,
+        phase: Phase::Open,
+        last_transition_ms: 0,
+        fenced: Vec::new(),
+        committed_prefix: Offset::ZERO,
+        durable,
+        decision: None,
+        stopped: false,
+        recovered: None,
+        locations: Vec::new(),
+        lacking: Vec::new(),
+        evidence: Arc::default(),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ScriptedPublish {

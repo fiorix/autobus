@@ -1354,7 +1354,7 @@ pub(crate) fn jittered_backoff(base: Duration, max: Duration, attempt: u32) -> D
 mod tests {
     use std::collections::BTreeMap;
 
-    use autobus_core::id::{ClusterId, GenerationId, ReplicaId, Roles};
+    use autobus_core::id::{ClusterId, GenerationId, ReplicaId};
     use autobus_core::registry::{ClusterView, NodeView, Settings};
     use tokio::net::TcpListener;
 
@@ -1374,43 +1374,20 @@ mod tests {
         nodes.insert(
             NodeId(1),
             NodeView {
-                replica: ReplicaId(1),
-                rebind: None,
                 key: s1.node_key(),
                 url: url1,
-                zone: None,
-                roles: Roles::ALL,
-                weight: 1,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(5)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..crate::test_views::plain_node(1)
             },
         );
         nodes.insert(
             NodeId(2),
             NodeView {
-                replica: ReplicaId(2),
-                rebind: None,
                 key: s2.node_key(),
                 url: url2,
-                zone: None,
-                roles: Roles::ALL,
-                weight: 1,
                 state: n2_state,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(6)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..crate::test_views::plain_node(2)
             },
         );
         Arc::new(RegistryView {

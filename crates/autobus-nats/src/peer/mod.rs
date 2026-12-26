@@ -604,8 +604,8 @@ pub fn peer_transport(
 mod tests {
     use std::collections::BTreeMap;
 
-    use autobus_core::id::{ClusterId, GenerationId, ReplicaId, Roles, Slot};
-    use autobus_core::registry::{ClusterView, NodeState, NodeView, Settings};
+    use autobus_core::id::{ClusterId, GenerationId, ReplicaId, Slot};
+    use autobus_core::registry::{ClusterView, NodeView, Settings};
     use tokio::sync::watch;
 
     use super::*;
@@ -621,22 +621,10 @@ mod tests {
             nodes.insert(
                 NodeId(id),
                 NodeView {
-                    replica: ReplicaId(id as u32),
-                    rebind: None,
                     key: signer.node_key(),
                     url: format!("ws://127.0.0.1:{port}"),
-                    zone: None,
-                    roles: Roles::ALL,
-                    weight: 1,
-                    state: NodeState::Active,
-                    changed: Slot(1),
-                    full: false,
-                    up: true,
                     boot: Some(Slot(5)),
-                    binary: None,
-                    stopped: false,
-                    suspected_by: BTreeMap::new(),
-                    banned: Vec::new(),
+                    ..crate::test_views::plain_node(id)
                 },
             );
         }
@@ -983,43 +971,19 @@ mod tests {
         nodes.insert(
             NodeId(1),
             NodeView {
-                replica: ReplicaId(1),
-                rebind: None,
                 key: s1.node_key(),
                 url: "ws://127.0.0.1:7101".into(),
-                zone: None,
-                roles: Roles::ALL,
-                weight: 1,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(5)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..crate::test_views::plain_node(1)
             },
         );
         nodes.insert(
             NodeId(2),
             NodeView {
-                replica: ReplicaId(2),
-                rebind: None,
                 key: s2.node_key(),
                 url: "ws://127.0.0.1:7102".into(),
-                zone: None,
-                roles: Roles::ALL,
-                weight: 1,
-                state: NodeState::Active,
-                changed: Slot(1),
-                full: false,
-                up: true,
                 boot: Some(Slot(5)),
-                binary: None,
-                stopped: false,
-                suspected_by: BTreeMap::new(),
-                banned: Vec::new(),
+                ..crate::test_views::plain_node(2)
             },
         );
         let view = Arc::new(RegistryView {
