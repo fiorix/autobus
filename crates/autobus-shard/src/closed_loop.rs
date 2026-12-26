@@ -969,8 +969,10 @@ fn an_epoch_of_the_generation_before_is_recovered_in_the_next_one() {
                 .filter(|c| **c == name)
                 .count()
         };
-        assert_eq!((count("SealClean"), count("Decided")), (1, 1));
-        assert_eq!((count("StopSequencer"), count("Recovered")), (1, 1));
+        // No epoch ends in one step, also not the one of the other shard, in
+        // which nothing was: there is always something to be declared lost.
+        assert_eq!((count("SealClean"), count("Decided")), (0, 2));
+        assert_eq!((count("StopSequencer"), count("Recovered")), (2, 2));
         // Each generation counts its epochs from the start.
         assert_eq!(
             rig.phases("orders"),
@@ -981,7 +983,9 @@ fn an_epoch_of_the_generation_before_is_recovered_in_the_next_one() {
         let ended = &shard.epochs[0];
         assert_eq!(ended.key.generation, GENERATION);
         let decision = ended.decision.as_ref().expect("an end");
-        assert_eq!(decision.end, Offset::new(2).expect("offset"));
+        // Two records were flushed, and with them that the first of the two
+        // was committed. More than that nothing proves.
+        assert_eq!(decision.end, Offset::new(1).expect("offset"));
         let key = shard.current.expect("an open epoch");
         assert_eq!(key.generation, NEXT);
 
