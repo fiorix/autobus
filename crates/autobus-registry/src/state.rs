@@ -21,6 +21,7 @@ use autobus_core::registry::{
 };
 
 use crate::apply::settings_are_valid;
+use crate::moves::counts_still;
 use crate::record::Record;
 use crate::reports::Report;
 use crate::voters::Change;
@@ -239,6 +240,9 @@ pub(crate) struct Node {
     pub changed: Slot,
     /// Whether the store of the current boot has no room for new epochs.
     pub full: bool,
+    /// Registry time of the last reseat that gave up on it, until that is
+    /// long ago. The next boot leaves it: it comes with the same disk.
+    pub given_up_ms: Option<u64>,
     /// Whether it runs, as [`State::is_up`] found when that last changed.
     pub up: bool,
     pub boot: Option<Boot>,
@@ -273,6 +277,7 @@ codec_struct!(Node {
     state,
     changed,
     full,
+    given_up_ms,
     up,
     boot,
     stopped,
@@ -305,6 +310,7 @@ impl Node {
             state: NodeState::Active,
             changed: slot,
             full: false,
+            given_up_ms: None,
             up: false,
             boot: None,
             stopped: false,
@@ -891,6 +897,11 @@ impl State {
             }) && self.trickled_ms <= self.clock.time_ms
                 && self.in_place <= cluster.shard_count,
             "a rebalance that nobody can have begun",
+        )?;
+        let mut given_up = self.nodes.values().filter_map(|node| node.given_up_ms);
+        ensure(
+            given_up.all(|at| counts_still(at, self.clock.time_ms)),
+            "a reseat that is yet to come, or too long ago",
         )?;
         self.check_keys()?;
         ensure(

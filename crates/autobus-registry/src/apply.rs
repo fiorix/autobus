@@ -566,6 +566,7 @@ impl State {
                 changes.shards.insert(ShardId(id));
             }
         }
+        self.forgive();
         self.fill_unassigned(slot, changes);
         self.start_moves(slot, changes);
         Ok(Applied::Tick { time_ms, seq })
@@ -721,8 +722,12 @@ impl State {
         shard.reseats.push(now);
         shard
             .exclusions
-            .extend(timed_out.into_iter().map(|id| (id, now)));
+            .extend(timed_out.iter().map(|id| (*id, now)));
         shard.epochs[at.epoch] = Arc::new(epoch);
+        // Whose fault it was is a guess, so it counts for all of them.
+        for id in timed_out.into_iter().chain(leave) {
+            self.give_up(id);
+        }
         self.supersede(slot, request.key.shard);
         let successor = self.assign(slot, request.key.shard, leave);
         changes.shards.insert(request.key.shard);

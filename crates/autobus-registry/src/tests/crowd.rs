@@ -52,6 +52,8 @@ struct Crowd {
     rebinds: BTreeMap<u64, u8>,
     /// When a shard was moved without anybody asking for it.
     trickled_ms: u64,
+    /// When a reseat last gave up on a node.
+    given_up: BTreeMap<NodeId, u64>,
     /// What the schedule got to.
     seen: BTreeSet<&'static str>,
 }
@@ -144,6 +146,7 @@ impl Crowd {
             grants: BTreeSet::new(),
             rebinds: BTreeMap::new(),
             trickled_ms: 0,
+            given_up: BTreeMap::new(),
             seen: BTreeSet::new(),
         }
     }
@@ -692,7 +695,15 @@ impl Crowd {
             return;
         };
         let timed_out = epoch.replica(NodeId(id)).map(|_| id);
+        let state = self.rig.registry.state().expect("a cluster");
+        let is_second = !state.shards[shard.0 as usize].reseats.is_empty();
         let outcome = self.rig.reseat_shard(shard, timed_out.as_slice(), 0);
+        if outcome.is_ok() {
+            let leaves = is_second.then_some(epoch.sequencer.node);
+            for node in timed_out.map(NodeId).into_iter().chain(leaves) {
+                self.given_up.insert(node, view.time_ms);
+            }
+        }
         let is_answer = matches!(
             outcome,
             Ok(Applied::Reseat { .. }) | Err(Rejected::RetryAfter { .. })
@@ -794,6 +805,17 @@ impl Crowd {
         // because it is better there.
         let (mut started, mut chosen, mut waited) = (Vec::new(), Vec::new(), Vec::new());
         let (mut stuck, mut elsewhere) = (Vec::new(), Vec::new());
+        // Those of them that would get a seat where a reseat gave up.
+        let mut barred = Vec::new();
+        let is_barred = |shard: &ShardView, target: &(NodeId, Vec<NodeId>)| {
+            let (sequencer, members) = shard.current().map(seats).expect("open");
+            let fresh = target.1.iter().filter(|node| !members.contains(node));
+            let sequencer = Some(&target.0).filter(|node| **node != sequencer);
+            fresh.chain(sequencer).any(|node| {
+                let at = self.given_up.get(node);
+                at.is_some_and(|at| after.time_ms - at < 60 * MINUTE_MS)
+            })
+        };
         let mut unresolved = 0;
         for (old, new) in before.shards.iter().zip(&after.shards) {
             let shard = new.shard;
@@ -814,6 +836,10 @@ impl Crowd {
                 } else {
                     chosen.push(shard);
                     assert!(is_there, "{shard:?}");
+                    if old.current.is_some_and(|key| old.epoch(key).is_some()) {
+                        let target = target.expect("it moved there");
+                        barred.extend(is_barred(old, &target).then_some(shard));
+                    }
                 }
                 continue;
             }
@@ -827,6 +853,9 @@ impl Crowd {
                 waited.push(shard);
             } else if !is_there {
                 elsewhere.push(shard);
+                let target = target.filter(|_| new.current.is_some());
+                let is_barred = target.is_some_and(|target| is_barred(new, &target));
+                barred.extend(is_barred.then_some(shard));
             }
         }
         let blocked = stuck.len() as u32;
@@ -897,9 +926,14 @@ impl Crowd {
             let is_due = is_calm && unresolved == 0 && rate * waited_ms >= MINUTE_MS;
             if chosen.is_empty() {
                 elsewhere.retain(|shard| !is_reseated(shard));
-                assert!(!(is_due && has_room) || elsewhere.is_empty());
+                if is_due && has_room && !elsewhere.is_empty() {
+                    elsewhere.retain(|shard| !barred.contains(shard));
+                    assert_eq!(elsewhere, []);
+                    self.seen.insert("no way back");
+                }
             } else {
                 assert!(is_due && chosen.len() == 1);
+                assert_eq!(barred.iter().find(|shard| chosen.contains(shard)), None);
                 self.trickled_ms = after.time_ms;
             }
         }
@@ -982,8 +1016,11 @@ impl Crowd {
             let last = self.rig.view().cluster.rebalance;
             let expect = last.map_or(Slot(0), |last| last.started);
             run(&mut self.rig, rebalance(expect));
+        } else {
+            // By then no node is left that a reseat gave up on.
             end(self);
         }
+        end(self);
         let view = self.rig.view();
         if !view.has_place() {
             return;
@@ -1058,6 +1095,7 @@ fn every_schedule_of_operators_and_failures_ends_in_place() {
         "moves",
         "no place",
         "no slot",
+        "no way back",
         "other times",
         "removed",
         "revoked before it was made",
