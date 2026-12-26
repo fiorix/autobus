@@ -12,13 +12,13 @@ use crate::recover::losses;
 
 // The generations after the first. Their bytes order against that, which means
 // nothing.
-const NEXT: GenerationId = GenerationId([0x21; 16]);
+pub(super) const NEXT: GenerationId = GenerationId([0x21; 16]);
 const THIRD: GenerationId = GenerationId([0x20; 16]);
 
 impl Cluster {
     // The same cluster, held to what a majority can do and with an account
     // of the run that can go back to any slot from here on.
-    fn mortal(count: usize, settings: Settings) -> Self {
+    pub(super) fn mortal(count: usize, settings: Settings) -> Self {
         let mut cluster = Self::with(count, settings);
         cluster.strict = true;
         cluster.observe();
@@ -52,7 +52,7 @@ impl Cluster {
     // stopped, or lose their power in the same moment, and with it what they
     // had not synced. They go on from the latest state that one of them had,
     // with `voters`. Those in `late` are only started later.
-    fn strike(
+    pub(super) fn strike(
         &mut self,
         destroyed: &BTreeSet<u64>,
         voters: &[u64],
@@ -163,7 +163,7 @@ impl Cluster {
     // Lets the clients in, and waits until every shard is open in the new
     // generation and its past is whole. Nobody has to say of any shard what
     // became of it.
-    fn mend(&mut self, seen: &mut BTreeMap<u64, Seen>) {
+    pub(super) fn mend(&mut self, seen: &mut BTreeMap<u64, Seen>) {
         if !self.mend_for(200, seen) {
             let view = self.view();
             let owed: Vec<_> = view.shards.iter().flat_map(|s| s.unresolved()).collect();
@@ -197,7 +197,7 @@ impl Cluster {
 }
 
 // What a disaster left behind.
-struct Aftermath {
+pub(super) struct Aftermath {
     // The slot of the latest state that was left.
     through: Slot,
     // What was committed by that state and is on a disk that is left. It is
@@ -329,7 +329,7 @@ fn check_anew(
     (losing, doubtful)
 }
 
-fn set(nodes: &[u64]) -> BTreeSet<u64> {
+pub(super) fn set(nodes: &[u64]) -> BTreeSet<u64> {
     nodes.iter().copied().collect()
 }
 
@@ -593,6 +593,10 @@ fn an_epoch_that_was_whole_is_read_in_front_of_the_break_and_a_forgotten_one_is_
     assert!(forgotten > known, "{forgotten} after {known}");
     cluster.strike(&doomed, &[3, 5, 6], &set(&[]), false, &mut seen);
     assert!(is_whole(&cluster));
+    let view = cluster.view();
+    let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+    let mut epochs = shard.expect("known").epochs.iter();
+    assert!(epochs.all(|epoch| epoch.key.epoch.get() < forgotten));
     cluster.mend(&mut seen);
     assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
     cluster.pass(100);
@@ -604,12 +608,11 @@ fn an_epoch_that_was_whole_is_read_in_front_of_the_break_and_a_forgotten_one_is_
             offset: Offset::new(offset).expect("an offset"),
         })
     };
+    // The last one they know of was open and lost its end with a member.
+    let cut_off = format!("gap>{known}:end");
     for node in [3, 5, 6] {
         let all = cluster.read_from(node, ReadStart::Oldest);
-        assert_eq!(all[..3], ["1:1", "1:2", "1:3"], "{all:?}");
-        assert_eq!(all[all.len() - 2..], ["gap>0:0", "1:1"], "{all:?}");
-        let breaks = all.iter().filter(|item| *item == "gap>0:0");
-        assert_eq!(breaks.count(), 1, "{all:?}");
+        assert_eq!(all, ["1:1", "1:2", "1:3", &cut_off, "gap>0:0", "1:1"]);
         let rest = cluster.read_from(node, after(1, 2));
         assert_eq!(rest, all[2..]);
         // Of the forgotten one there is nothing to read, and it says so.
@@ -741,6 +744,8 @@ struct Struck {
     regained: u64,
     // Epochs with an end that lost something with the nodes that are gone.
     declared: u64,
+    // Shards with marks of more than one generation.
+    marked: u64,
     reads: u64,
 }
 
@@ -755,6 +760,11 @@ fn run_disaster(seed: u64, total: &mut Struck) {
         dedup_window_ms: 30_000,
         ..Settings::default()
     };
+    // Every shard is marked again and again then, and nothing goes before the
+    // run is over.
+    if seed.is_multiple_of(2) {
+        settings.retention_ms = 600_000;
+    }
     if dice.roll(2) == 0 {
         settings.replication = 1;
     }
@@ -1099,6 +1109,10 @@ impl Story {
                 total.lost += u64::from(!ack.duplicate && !kept.contains(&ack.position));
             }
         }
+        for shard in &history.view.shards {
+            let marks = shard.marks.iter().map(|mark| mark.through.generation);
+            total.marked += u64::from(marks.collect::<BTreeSet<_>>().len() > 1);
+        }
         total.reads += cluster.reads;
     }
 }
@@ -1242,5 +1256,6 @@ fn random_schedules_through_a_disaster_lose_nothing_in_silence() {
     assert!(total.saved >= runs / 150, "{total:?}");
     assert!(total.regained >= runs / 20, "{total:?}");
     assert!(total.declared >= runs / 100, "{total:?}");
+    assert!(total.marked >= runs / 2, "{total:?}");
     assert!(total.reads >= 10 * runs, "{total:?}");
 }

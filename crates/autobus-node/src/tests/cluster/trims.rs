@@ -3,6 +3,7 @@
 
 use autobus_core::registry::EpochView;
 
+use super::recovery::{NEXT, set};
 use super::*;
 
 const RETENTION: u64 = 20_000;
@@ -162,6 +163,64 @@ fn records_go_at_their_age_however_far_the_wall_clock_jumps() {
                 "{offset} is trimmed after {gone} ms, {before} to {after}"
             );
         }
+    }
+}
+
+// The new generation goes on with the age of what the old one left, and the
+// break between them goes with what is in front of it.
+#[test]
+fn records_go_at_their_age_across_a_disaster() {
+    // More than it takes until the past is whole again.
+    const RETENTION: u64 = 300_000;
+    const LATE: u64 = 2 * RETENTION / 16 + 3_000;
+    let settings = Settings {
+        retention_ms: RETENTION,
+        dedup_window_ms: 4_000,
+        ..Settings::default()
+    };
+    let mut cluster = Cluster::mortal(6, settings);
+    let mut seen = BTreeMap::new();
+    for _ in 0..3 {
+        cluster.publish(5, "orders", None).expect("acknowledged");
+    }
+    let old = cluster.now();
+    while cluster.now() < old + RETENTION / 4 {
+        cluster.pass(500);
+    }
+    let doomed = set(&[1, 2, 4]);
+    cluster.strike(&doomed, &[3, 5, 6], &set(&[]), false, &mut seen);
+    cluster.mend(&mut seen);
+    assert_eq!(cluster.publish(3, "orders", None), Ok((1, 1, false)));
+    let new = cluster.now();
+    cluster.pass(500);
+    for node in [3, 5, 6] {
+        let all = cluster.read_from(node, ReadStart::Oldest);
+        // The old epoch lost its end with a member.
+        assert_eq!(all, ["1:1", "1:2", "1:3", "gap>1:end", "gap>0:0", "1:1"]);
+    }
+
+    let gone = cluster.trimmed_at("orders", cursor(1, 3)) - old;
+    assert!((RETENTION..=RETENTION + LATE).contains(&gone), "{gone} ms");
+    for node in [3, 5, 6] {
+        let told = cluster.read_from(node, ReadStart::After(cursor(1, 1)));
+        assert_eq!(told, ["gap>1:3", "gap>1:end", "gap>0:0", "1:1"]);
+    }
+
+    assert_eq!(cluster.publish(3, "orders", None), Ok((1, 2, false)));
+    let first = Cursor::At {
+        generation: NEXT,
+        epoch: Epoch::FIRST,
+        offset: Offset::new(1).expect("an offset"),
+    };
+    while cluster.trim_of("orders") != Some(first) {
+        assert!(cluster.now() < new + RETENTION + LATE, "still there");
+        cluster.pass(500);
+    }
+    assert!(cluster.now() >= new + RETENTION, "too early");
+    for node in [3, 5, 6] {
+        assert_eq!(cluster.read_from(node, ReadStart::Oldest), ["1:2"]);
+        let told = cluster.read_from(node, ReadStart::After(cursor(1, 1)));
+        assert_eq!(told, ["gap>1:end", "gap>0:0", "gap>1:1", "1:2"]);
     }
 }
 
