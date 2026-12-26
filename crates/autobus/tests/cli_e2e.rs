@@ -12902,3 +12902,331 @@ async fn cli_cluster_admit_clients_info_admins_only_and_destroyed_node_list() {
     handle.shutdown();
     task.await.expect("stopped");
 }
+
+#[tokio::test]
+async fn cli_node_info_shows_node_fields_shard_counts_pagination_and_unknown_error() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use autobus_core::id::{
+        EpochKey, Incarnation, NodeId, NodeKey, Paths, ReplicaId, Roles, ShardId, Slot,
+    };
+    use autobus_core::registry::{
+        ClusterView, EpochEvidence, EpochView, NodeState, NodeView, Phase, Rebind, RegistryView,
+        Settings, ShardView, Suspicion,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let gen_id: GenerationId = "5e91aa3f8e6d4920b65a741ac5500cef".parse().expect("gen");
+    let backend = StubBackend::new(ClusterId([0x55; 16]), gen_id);
+    let admin_seed = NKeySeed::generate_user();
+    backend.grant_key(admin_seed.client_key(), Permissions::ALL);
+    let admin_path = write_seed_file(dir.path(), "admin.nk", &admin_seed);
+    let admin = admin_path.to_str().expect("utf8");
+
+    let inc = |node: u64, slot: u64| Incarnation {
+        generation: gen_id,
+        node: NodeId(node),
+        boot_slot: Slot(slot),
+    };
+    let mk_epoch = |shard: u32, seq: u64, reps: &[u64]| {
+        let key = EpochKey {
+            shard: ShardId(shard),
+            generation: gen_id,
+            epoch: Epoch::FIRST,
+        };
+        let ep = Arc::new(EpochView {
+            key,
+            phase: Phase::Open,
+            sequencer: inc(seq, 10 + seq),
+            replicas: reps.iter().map(|&r| inc(r, 10 + r)).collect(),
+            dedup_window_ms: 120_000,
+            created: Slot(20),
+            floor: Offset::ZERO,
+            superseded: None,
+            last_transition_ms: 2_000,
+            fenced: Vec::new(),
+            committed_prefix: Offset::ZERO,
+            durable: vec![Offset::ZERO; reps.len()],
+            decision: None,
+            stopped: false,
+            recovered: None,
+            locations: Vec::new(),
+            evidence: Arc::new(EpochEvidence::default()),
+        });
+        (key, ep)
+    };
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        NodeId(1),
+        NodeView {
+            replica: ReplicaId(1),
+            rebind: Some(Rebind {
+                operation: [0xaa; 16],
+                previous: ReplicaId(9),
+            }),
+            key: NodeKey([0x11; 32]),
+            url: "ws://127.0.0.1:9101".into(),
+            zone: Some("az-a".into()),
+            roles: Roles::ALL,
+            weight: 2,
+            state: NodeState::Active,
+            changed: Slot(4),
+            full: false,
+            up: true,
+            boot: Some(Slot(11)),
+            stopped: false,
+            suspected_by: BTreeMap::new(),
+            banned: vec![inc(1, 2)],
+        },
+    );
+    let mut n2_susp = BTreeMap::new();
+    n2_susp.insert(
+        NodeId(1),
+        Suspicion {
+            reporter: inc(1, 11),
+            seq: 3,
+            failed: Paths::FRESH_DIAL.union(Paths::PROBE),
+        },
+    );
+    nodes.insert(
+        NodeId(2),
+        NodeView {
+            replica: ReplicaId(2),
+            rebind: None,
+            key: NodeKey([0x22; 32]),
+            url: "ws://127.0.0.1:9102".into(),
+            zone: Some("az-b".into()),
+            roles: Roles::STORAGE,
+            weight: 1,
+            state: NodeState::Draining,
+            changed: Slot(7),
+            full: true,
+            up: true,
+            boot: Some(Slot(12)),
+            stopped: false,
+            suspected_by: n2_susp,
+            banned: Vec::new(),
+        },
+    );
+    nodes.insert(
+        NodeId(3),
+        NodeView {
+            replica: ReplicaId(3),
+            rebind: None,
+            key: NodeKey([0x33; 32]),
+            url: "ws://127.0.0.1:9103".into(),
+            zone: None,
+            roles: Roles::ALL,
+            weight: 1,
+            state: NodeState::Blocked,
+            changed: Slot(9),
+            full: false,
+            up: false,
+            boot: None,
+            stopped: true,
+            suspected_by: BTreeMap::new(),
+            banned: Vec::new(),
+        },
+    );
+
+    let mut destroyed = BTreeSet::new();
+    destroyed.insert(NodeId(3));
+
+    let (k0, e0) = mk_epoch(0, 1, &[1, 2]);
+    let (k1, e1) = mk_epoch(1, 1, &[2, 3]);
+    let (k2, e2) = mk_epoch(2, 3, &[1, 2]);
+    let shards = vec![
+        Arc::new(ShardView {
+            shard: ShardId(0),
+            current: Some(k0),
+            epochs: vec![e0],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            trim_ms: 0,
+            earlier_trims: Vec::new(),
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        }),
+        Arc::new(ShardView {
+            shard: ShardId(1),
+            current: Some(k1),
+            epochs: vec![e1],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            trim_ms: 0,
+            earlier_trims: Vec::new(),
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        }),
+        Arc::new(ShardView {
+            shard: ShardId(2),
+            current: Some(k2),
+            epochs: vec![e2],
+            high_water: Some(Epoch::FIRST),
+            trim: None,
+            trim_ms: 0,
+            earlier_trims: Vec::new(),
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        }),
+        Arc::new(ShardView {
+            shard: ShardId(3),
+            current: None,
+            epochs: Vec::new(),
+            high_water: None,
+            trim: None,
+            trim_ms: 0,
+            earlier_trims: Vec::new(),
+            marks: Vec::new(),
+            store_gate: None,
+            write_cap: None,
+            id_hold: None,
+        }),
+    ];
+
+    let view = Arc::new(RegistryView {
+        applied: Slot(30),
+        time_ms: 5_000,
+        tick_seq: 4,
+        cluster: Arc::new(ClusterView {
+            cluster_id: ClusterId([0x55; 16]),
+            cluster_version: 1,
+            generations: vec![gen_id],
+            begins: vec![Slot(0)],
+            destroyed,
+            admins_only: false,
+            shard_count: 4,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            settings: Settings::default(),
+            configured: Slot(1),
+            voters: vec![ReplicaId(1)],
+            elected: Slot(1),
+            change: None,
+            rebalance: None,
+        }),
+        nodes: Arc::new(nodes),
+        keys: Arc::new(BTreeMap::new()),
+        tokens: Arc::new(BTreeMap::new()),
+        shards,
+    });
+    backend.set_registry_view(Some(view));
+    grant_in_view(&backend, admin_seed.client_key(), Permissions::ALL);
+    // Shrink max_payload so NODE.LIST and SHARD.LIST both span multiple pages.
+    backend.set_max_payload(900);
+
+    let (addr, handle, task) = spawn_server(Arc::clone(&backend)).await;
+    let url = format!("ws://{addr}");
+
+    // 1. Node 1 text and JSON.
+    let out1_txt = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "1"],
+        None,
+    )
+    .await;
+    assert_eq!(
+        out1_txt.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out1_txt.stderr)
+    );
+    let txt1 = String::from_utf8(out1_txt.stdout).expect("utf8");
+    for needle in [
+        "node_id: 1\n",
+        "replica_id: 1\n",
+        "previous_replica: 9\n",
+        "applied_slot: 30\n",
+        "state: active\n",
+        "up: yes\n",
+        "voter: yes\n",
+        "roles: storage,sequencer\n",
+        "weight: 2\n",
+        "zone: az-a\n",
+        "url: ws://127.0.0.1:9101\n",
+        "boot_slot: 11\n",
+        "sequencer_shards: 2\n",
+        "replica_shards: 2\n",
+        &format!("banned: {gen_id}:1:2\n"),
+    ] {
+        assert!(txt1.contains(needle), "missing {needle:?} in:\n{txt1}");
+    }
+
+    let out1_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "info", "1",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(out1_json.status.code(), Some(0));
+    let v1: serde_json::Value = serde_json::from_slice(&out1_json.stdout).expect("json 1");
+    assert_eq!(v1["node_id"], 1);
+    assert_eq!(v1["replica_id"], 1);
+    assert_eq!(v1["previous_replica"], 9);
+    assert_eq!(v1["applied_slot"], 30);
+    assert_eq!(v1["state"], "active");
+    assert_eq!(v1["up"], true);
+    assert_eq!(v1["voter"], true);
+    assert_eq!(v1["weight"], 2);
+    assert_eq!(v1["zone"], "az-a");
+    assert_eq!(v1["sequencer_shards"], 2);
+    assert_eq!(v1["replica_shards"], 2);
+
+    // 2. Node 2 (draining, full, suspected, replica-only across 3 shards).
+    let out2_json = run_cli(
+        &[
+            "--server", &url, "--key", admin, "--json", "node", "info", "2",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(out2_json.status.code(), Some(0));
+    let v2: serde_json::Value = serde_json::from_slice(&out2_json.stdout).expect("json 2");
+    assert_eq!(v2["node_id"], 2);
+    assert_eq!(v2["draining"], true);
+    assert_eq!(v2["full"], true);
+    assert_eq!(v2["shards_to_give_up"], 3);
+    assert_eq!(v2["sequencer_shards"], 0);
+    assert_eq!(v2["replica_shards"], 3);
+    assert_eq!(v2["suspected_by"].as_array().map(Vec::len), Some(1));
+
+    // 3. Node 3 (blocked & destroyed, paginated on a later NODE.LIST page).
+    let out3_txt = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "3"],
+        None,
+    )
+    .await;
+    assert_eq!(out3_txt.status.code(), Some(0));
+    let txt3 = String::from_utf8(out3_txt.stdout).expect("utf8");
+    assert!(
+        txt3.contains("state: blocked(destroyed)\n")
+            && txt3.contains("stopped: yes\n")
+            && txt3.contains("sequencer_shards: 1\n")
+            && txt3.contains("replica_shards: 1\n"),
+        "txt3={txt3}"
+    );
+
+    // 4. Unknown node exits with exit code 1 and a clear sentence on stderr.
+    let out_missing = run_cli(
+        &["--server", &url, "--key", admin, "node", "info", "999"],
+        None,
+    )
+    .await;
+    assert_eq!(out_missing.status.code(), Some(1));
+    assert!(out_missing.stdout.is_empty());
+    let missing_err = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        missing_err.contains("node 999") && missing_err.contains("not found"),
+        "stderr={missing_err}"
+    );
+
+    handle.shutdown();
+    task.await.expect("stopped");
+}

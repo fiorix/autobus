@@ -129,6 +129,7 @@ async fn spawn_node(listener: TcpListener, peer_cfg: PeerConfig) -> TestNode {
         limits: EdgeLimits::default(),
         health_check: None,
         peer: Some(acceptor),
+        metrics_listen: None,
     };
     let (server, ingress) = Server::from_listener(listener, backend, server_cfg).expect("server");
     let server_task = tokio::spawn(async move {

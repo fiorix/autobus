@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use autobus_core::id::{ClientKey, NodeId, Permissions, ShardId, Slot};
 use autobus_core::ingress::{AdminError, Backend, InvalidPublish, Publish, ReadError};
@@ -70,6 +70,10 @@ use crate::headers::{
     MAX_RECORD_DELIVERY_OVERHEAD, encode_eob_headers, frame_read_batch, parse_publish_headers,
 };
 use crate::inbox::{InboxTable, SubscribeError, is_valid_reply_subject};
+use crate::metrics::{
+    CommandRejectReason, ConnRejectReason, EdgeMetrics, InflightGuard, PublishResult, ReadResult,
+    bind_metrics, bind_metrics_std, check_loopback, run_metrics_listener,
+};
 use crate::nkey::{UserPublicKey, generate_nonce};
 use crate::peer::PeerAcceptor;
 use crate::peer::manager::wait_for_true;
@@ -137,6 +141,10 @@ pub struct ServerConfig {
     /// Optional peer acceptor enabling `/_autobus/peer` WebSocket upgrades on
     /// the shared listener with an independent connection limit.
     pub peer: Option<PeerAcceptor>,
+    /// Optional loopback address serving HTTP `/metrics` independently of the
+    /// public listener. Off (`None`) by default; non-loopback addresses are
+    /// rejected.
+    pub metrics_listen: Option<SocketAddr>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +188,7 @@ struct SharedState<B: Backend> {
     limits: EdgeLimits,
     health_check: Option<HealthCheck>,
     peer: Option<PeerAcceptor>,
+    metrics: Arc<EdgeMetrics>,
     client_limit: Arc<Semaphore>,
     peer_limit: Option<Arc<Semaphore>>,
     control_tx: broadcast::Sender<ControlEvent>,
@@ -285,6 +294,7 @@ impl<B: Backend> SharedState<B> {
 #[derive(Clone)]
 pub struct IngressHandle {
     local_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
     control_tx: broadcast::Sender<ControlEvent>,
     shutdown_tx: watch::Sender<bool>,
     update_urls: Arc<dyn Fn(Vec<String>) + Send + Sync>,
@@ -296,6 +306,11 @@ impl IngressHandle {
     /// Local address the server is bound to.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Loopback address the `/metrics` listener is bound to, if enabled.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
     }
 
     /// Refuses further client commands immediately and closes every open client
@@ -331,33 +346,88 @@ impl IngressHandle {
     }
 }
 
+struct MetricsTaskGuard {
+    shutdown_tx: watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MetricsTaskGuard {
+    async fn stop(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(mut handle) = self.handle.take()
+            && tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for MetricsTaskGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// HTTP/1.1 + WebSocket NATS client edge server backed by `B`.
 pub struct Server<B: Backend> {
     listener: TcpListener,
+    metrics_listener: Option<TcpListener>,
     shared: Arc<SharedState<B>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 impl<B: Backend> Server<B> {
-    /// Binds a TCP listener at `addr` and returns the server and its
-    /// [`IngressHandle`].
+    /// Binds a TCP listener at `addr` (and an optional loopback `/metrics`
+    /// listener when [`ServerConfig::metrics_listen`] is set) and returns the
+    /// server and its [`IngressHandle`].
     pub async fn bind(
         addr: SocketAddr,
         backend: Arc<B>,
         config: ServerConfig,
     ) -> io::Result<(Self, IngressHandle)> {
+        if let Some(metrics_addr) = config.metrics_listen {
+            check_loopback(metrics_addr)?;
+        }
         let listener = TcpListener::bind(addr).await?;
-        Self::from_listener(listener, backend, config)
+        let metrics_listener = match config.metrics_listen {
+            Some(metrics_addr) => Some(bind_metrics(metrics_addr).await?),
+            None => None,
+        };
+        Self::from_listeners(listener, metrics_listener, backend, config)
     }
 
-    /// Wraps an already-bound `TcpListener` and returns the server and its
-    /// [`IngressHandle`].
+    /// Wraps an already-bound `TcpListener` (binding the optional loopback
+    /// `/metrics` listener if [`ServerConfig::metrics_listen`] is set) and
+    /// returns the server and its [`IngressHandle`].
     pub fn from_listener(
         listener: TcpListener,
         backend: Arc<B>,
         config: ServerConfig,
     ) -> io::Result<(Self, IngressHandle)> {
+        let metrics_listener = match config.metrics_listen {
+            Some(metrics_addr) => Some(bind_metrics_std(metrics_addr)?),
+            None => None,
+        };
+        Self::from_listeners(listener, metrics_listener, backend, config)
+    }
+
+    fn from_listeners(
+        listener: TcpListener,
+        metrics_listener: Option<TcpListener>,
+        backend: Arc<B>,
+        config: ServerConfig,
+    ) -> io::Result<(Self, IngressHandle)> {
         let local_addr = listener.local_addr()?;
+        let metrics_addr = metrics_listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()?;
         let (control_tx, _) = broadcast::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -372,6 +442,7 @@ impl<B: Backend> Server<B> {
             limits: config.limits,
             health_check: config.health_check,
             peer: config.peer,
+            metrics: Arc::new(EdgeMetrics::default()),
             client_limit,
             peer_limit,
             control_tx: control_tx.clone(),
@@ -400,6 +471,7 @@ impl<B: Backend> Server<B> {
 
         let handle = IngressHandle {
             local_addr,
+            metrics_addr,
             control_tx,
             shutdown_tx,
             update_urls,
@@ -410,6 +482,7 @@ impl<B: Backend> Server<B> {
         Ok((
             Self {
                 listener,
+                metrics_listener,
                 shared,
                 shutdown_rx,
             },
@@ -420,7 +493,29 @@ impl<B: Backend> Server<B> {
     /// Runs the accept loop until [`IngressHandle::shutdown`] is called, then
     /// awaits active HTTP and WebSocket tasks up to `limits.shutdown_timeout`
     /// and aborts any stragglers so shutdown always returns within a bound.
+    /// When `/metrics` is enabled, it stays up throughout shutdown and stops
+    /// last after all public HTTP and WebSocket tasks have finished.
     pub async fn run(mut self) -> io::Result<()> {
+        let metrics_guard = self.metrics_listener.take().map(|metrics_listener| {
+            let (metrics_shutdown_tx, metrics_shutdown_rx) = watch::channel(false);
+            let backend = Arc::clone(&self.shared.backend);
+            let edge = Arc::clone(&self.shared.metrics);
+            let peer = self.shared.peer.clone();
+            let header_timeout = self.shared.limits.http_header_timeout;
+            let handle = tokio::spawn(run_metrics_listener(
+                metrics_listener,
+                backend,
+                edge,
+                peer,
+                header_timeout,
+                metrics_shutdown_rx,
+            ));
+            MetricsTaskGuard {
+                shutdown_tx: metrics_shutdown_tx,
+                handle: Some(handle),
+            }
+        });
+
         let mut http_tasks = JoinSet::new();
         let peer_cap = self
             .shared
@@ -519,6 +614,9 @@ impl<B: Backend> Server<B> {
             handle.abort();
             let _ = handle.await;
         }
+        if let Some(guard) = metrics_guard {
+            guard.stop().await;
+        }
         Ok(())
     }
 }
@@ -601,6 +699,7 @@ async fn handle_http<B: Backend>(
     // or CloseAll racing the HTTP upgrade cannot be missed.
     let control_rx = shared.control_tx.subscribe();
     if !shared.is_ready() {
+        shared.metrics.conn_rejected(ConnRejectReason::NotReady);
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             b"not ready\n",
@@ -609,10 +708,14 @@ async fn handle_http<B: Backend>(
 
     let accept_val = match validate_ws_upgrade(&req) {
         Ok(val) => val,
-        Err(resp) => return Ok(resp),
+        Err(resp) => {
+            shared.metrics.conn_rejected(ConnRejectReason::BadUpgrade);
+            return Ok(resp);
+        }
     };
 
     let Ok(client_permit) = Arc::clone(&shared.client_limit).try_acquire_owned() else {
+        shared.metrics.conn_rejected(ConnRejectReason::Limit);
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             b"client connection limit reached\n",
@@ -624,12 +727,14 @@ async fn handle_http<B: Backend>(
 
     let on_upgrade = hyper::upgrade::on(req);
     let task_shared = Arc::clone(&shared);
+    let conn_guard = shared.metrics.open_connection();
     let max_payload = shared.backend.server_info().max_payload;
     let max_ws_msg = (max_payload as usize)
         .saturating_add(shared.limits.max_control_line)
         .saturating_add(WS_MESSAGE_HEADROOM);
     let handle = tokio::spawn(async move {
         let _permit = client_permit;
+        let _conn_guard = conn_guard;
         let Ok(upgraded) = tokio::time::timeout(task_shared.limits.auth_timeout, on_upgrade).await
         else {
             return;
@@ -790,6 +895,7 @@ struct OutboundQueue {
     tx: mpsc::UnboundedSender<OutboundFrame>,
     queued_bytes: Arc<AtomicUsize>,
     max_bytes: usize,
+    metrics: Arc<EdgeMetrics>,
 }
 
 impl OutboundQueue {
@@ -798,6 +904,7 @@ impl OutboundQueue {
         let prev = self.queued_bytes.fetch_add(len, Ordering::AcqRel);
         if prev.saturating_add(len) > self.max_bytes {
             self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            self.metrics.command_rejected(CommandRejectReason::Outbound);
             return false;
         }
         if self.tx.send(OutboundFrame::Wire(bytes)).is_err() {
@@ -817,6 +924,7 @@ impl OutboundQueue {
         let prev = self.queued_bytes.fetch_add(charge, Ordering::AcqRel);
         if prev.saturating_add(charge) > self.max_bytes {
             self.queued_bytes.fetch_sub(charge, Ordering::AcqRel);
+            self.metrics.command_rejected(CommandRejectReason::Outbound);
             return false;
         }
         if self
@@ -844,6 +952,12 @@ struct CompletedOp {
     reply: String,
     inflight_bytes: usize,
     messages: Vec<ReplyPayload>,
+    publish_started: Option<Instant>,
+}
+
+struct PendingOp {
+    op: ClientOp,
+    arrived: Instant,
 }
 
 struct AuthState {
@@ -876,7 +990,7 @@ struct ConnRuntime<'a, B: Backend> {
 }
 
 impl<B: Backend> ConnRuntime<'_, B> {
-    fn spawn_inflight<F>(&mut self, fut: F)
+    fn spawn_inflight<F>(&mut self, inflight_guard: InflightGuard, fut: F)
     where
         F: Future<Output = CompletedOp> + Send + 'static,
     {
@@ -884,6 +998,7 @@ impl<B: Backend> ConnRuntime<'_, B> {
         let mut rx = guard.subscribe();
         let seen = guard.seen;
         self.inflight.spawn(async move {
+            let _inflight_guard = inflight_guard;
             tokio::select! {
                 biased;
                 _ = rx.wait_for(|&cur| cur != seen) => None,
@@ -892,7 +1007,7 @@ impl<B: Backend> ConnRuntime<'_, B> {
         });
     }
 
-    fn spawn_noreply_inflight<F>(&mut self, op_bytes: usize, fut: F)
+    fn spawn_noreply_inflight<F>(&mut self, inflight_guard: InflightGuard, op_bytes: usize, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -900,6 +1015,7 @@ impl<B: Backend> ConnRuntime<'_, B> {
         let mut rx = guard.subscribe();
         let seen = guard.seen;
         self.noreply_inflight.spawn(async move {
+            let _inflight_guard = inflight_guard;
             tokio::select! {
                 biased;
                 _ = rx.wait_for(|&cur| cur != seen) => op_bytes,
@@ -928,6 +1044,7 @@ async fn run_ws_connection<B: Backend>(
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundFrame>();
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let writer_queued = Arc::clone(&queued_bytes);
+    let writer_metrics = Arc::clone(&shared.metrics);
     let write_timeout = shared.limits.write_timeout;
 
     let writer_handle = tokio::spawn(async move {
@@ -942,6 +1059,7 @@ async fn run_ws_connection<B: Backend>(
                     if !matches!(res, Ok(Ok(()))) {
                         break;
                     }
+                    writer_metrics.bytes_out(len);
                 }
                 OutboundFrame::WsPong { data, charge } => {
                     writer_queued.fetch_sub(charge, Ordering::AcqRel);
@@ -966,9 +1084,11 @@ async fn run_ws_connection<B: Backend>(
         tx: out_tx,
         queued_bytes,
         max_bytes: shared.limits.max_outbound_bytes_per_conn,
+        metrics: Arc::clone(&shared.metrics),
     };
 
     if !shared.is_ready() {
+        shared.metrics.conn_rejected(ConnRejectReason::NotReady);
         out.close();
         finish_writer(out, writer_handle).await;
         return;
@@ -998,7 +1118,8 @@ async fn run_ws_connection<B: Backend>(
     let mut inflight_bytes: usize = 0;
     let mut pings_out: usize = 0;
     let mut closing = false;
-    let mut pending_op: Option<ClientOp> = None;
+    let mut pending_op: Option<PendingOp> = None;
+    let mut last_frame_arrived = Instant::now();
     let unauth_frame_limit = shared.limits.max_control_line.saturating_add(4096);
 
     let auth_deadline = tokio::time::sleep(shared.limits.auth_timeout);
@@ -1026,6 +1147,7 @@ async fn run_ws_connection<B: Backend>(
                 break;
             }
             _ = &mut auth_deadline, if auth.is_none() && !closing => {
+                shared.metrics.conn_rejected(ConnRejectReason::AuthTimeout);
                 out.send_fatal_err(ERR_AUTHORIZATION_TIMEOUT);
                 break;
             }
@@ -1047,13 +1169,29 @@ async fn run_ws_connection<B: Backend>(
             ctrl = control_rx.recv() => {
                 match ctrl {
                     Ok(ControlEvent::Shutdown) => {
-                        refuse_pending_if_closing(&mut pending_op, &mut inboxes, &out);
+                        if auth.is_none() && !closing {
+                            shared.metrics.conn_rejected(ConnRejectReason::NotReady);
+                        }
+                        refuse_pending_if_closing(
+                            &mut pending_op,
+                            &mut inboxes,
+                            &out,
+                            &shared.metrics,
+                        );
                         out.close();
                         break;
                     }
                     Ok(ControlEvent::CloseAll { max_jitter }) => {
+                        if auth.is_none() && !closing {
+                            shared.metrics.conn_rejected(ConnRejectReason::NotReady);
+                        }
                         closing = true;
-                        refuse_pending_if_closing(&mut pending_op, &mut inboxes, &out);
+                        refuse_pending_if_closing(
+                            &mut pending_op,
+                            &mut inboxes,
+                            &out,
+                            &shared.metrics,
+                        );
                         let delay = random_jitter(max_jitter);
                         if delay.is_zero() {
                             out.close();
@@ -1073,7 +1211,15 @@ async fn run_ws_connection<B: Backend>(
                     }
                     Err(broadcast::error::RecvError::Lagged(_))
                     | Err(broadcast::error::RecvError::Closed) => {
-                        refuse_pending_if_closing(&mut pending_op, &mut inboxes, &out);
+                        if auth.is_none() && !closing {
+                            shared.metrics.conn_rejected(ConnRejectReason::NotReady);
+                        }
+                        refuse_pending_if_closing(
+                            &mut pending_op,
+                            &mut inboxes,
+                            &out,
+                            &shared.metrics,
+                        );
                         out.close();
                         break;
                     }
@@ -1091,6 +1237,9 @@ async fn run_ws_connection<B: Backend>(
                         if !deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out) {
                             out.send_fatal_err(ERR_SLOW_CONSUMER);
                             break;
+                        }
+                        if let Some(started) = completed.publish_started {
+                            shared.metrics.observe_publish(started.elapsed());
                         }
                     }
                     Ok(None) => {
@@ -1114,7 +1263,15 @@ async fn run_ws_connection<B: Backend>(
                     closing: &mut closing,
                     jitter_armed: &mut jitter_armed,
                 };
-                if !drain_parser_and_pending(&mut rt, &mut parser, &mut pending_op, jitter_sleep.as_mut()).await {
+                if !drain_parser_and_pending(
+                    &mut rt,
+                    &mut parser,
+                    &mut pending_op,
+                    last_frame_arrived,
+                    jitter_sleep.as_mut(),
+                )
+                .await
+                {
                     break;
                 }
             }
@@ -1142,7 +1299,15 @@ async fn run_ws_connection<B: Backend>(
                     closing: &mut closing,
                     jitter_armed: &mut jitter_armed,
                 };
-                if !drain_parser_and_pending(&mut rt, &mut parser, &mut pending_op, jitter_sleep.as_mut()).await {
+                if !drain_parser_and_pending(
+                    &mut rt,
+                    &mut parser,
+                    &mut pending_op,
+                    last_frame_arrived,
+                    jitter_sleep.as_mut(),
+                )
+                .await
+                {
                     break;
                 }
             }
@@ -1159,7 +1324,11 @@ async fn run_ws_connection<B: Backend>(
                 };
                 match frame {
                     Message::Binary(data) => {
+                        let frame_arrived = Instant::now();
+                        last_frame_arrived = frame_arrived;
+                        shared.metrics.bytes_in(data.len());
                         if auth.is_none() && data.len() > unauth_frame_limit {
+                            shared.metrics.conn_rejected(ConnRejectReason::Protocol);
                             out.send_fatal_err(ERR_MAX_CONTROL_LINE);
                             break;
                         }
@@ -1179,7 +1348,15 @@ async fn run_ws_connection<B: Backend>(
                             closing: &mut closing,
                             jitter_armed: &mut jitter_armed,
                         };
-                        if !drain_parser_and_pending(&mut rt, &mut parser, &mut pending_op, jitter_sleep.as_mut()).await {
+                        if !drain_parser_and_pending(
+                            &mut rt,
+                            &mut parser,
+                            &mut pending_op,
+                            frame_arrived,
+                            jitter_sleep.as_mut(),
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -1194,6 +1371,9 @@ async fn run_ws_connection<B: Backend>(
                         break;
                     }
                     Message::Text(_) | Message::Frame(_) => {
+                        if auth.is_none() {
+                            shared.metrics.conn_rejected(ConnRejectReason::Protocol);
+                        }
                         out.send_fatal_err(ERR_PARSER);
                         break;
                     }
@@ -1206,7 +1386,11 @@ async fn run_ws_connection<B: Backend>(
     if !revoked {
         // Deliver any reply-bearing ops that already finished before aborting waits.
         while let Some(Ok(Some(completed))) = inflight.try_join_next() {
-            let _ = deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out);
+            if deliver_replies(&mut inboxes, &completed.reply, completed.messages, &out)
+                && let Some(started) = completed.publish_started
+            {
+                shared.metrics.observe_publish(started.elapsed());
+            }
         }
     }
     inflight.abort_all();
@@ -1243,17 +1427,27 @@ async fn finish_writer(out: OutboundQueue, writer_handle: tokio::task::JoinHandl
 }
 
 fn refuse_pending_if_closing(
-    pending_op: &mut Option<ClientOp>,
+    pending_op: &mut Option<PendingOp>,
     inboxes: &mut InboxTable,
     out: &OutboundQueue,
+    metrics: &EdgeMetrics,
 ) {
-    let Some(op) = pending_op.take() else {
+    let Some(pending) = pending_op.take() else {
         return;
     };
-    let reply = match op {
-        ClientOp::Pub { reply, .. } | ClientOp::Hpub { reply, .. } => reply,
-        _ => None,
+    let (subject, reply) = match pending.op {
+        ClientOp::Pub { subject, reply, .. } | ClientOp::Hpub { subject, reply, .. } => {
+            (Some(subject), reply)
+        }
+        _ => (None, None),
     };
+    if let Some(ref subj) = subject {
+        if subj.starts_with(API_READ_PREFIX) {
+            metrics.read_result(ReadResult::NotReady);
+        } else if !subj.starts_with(API_PREFIX) {
+            metrics.publish_result(PublishResult::NotReady);
+        }
+    }
     if let Some(reply_subj) = reply
         && is_valid_reply_subject(&reply_subj)
     {
@@ -1269,27 +1463,36 @@ fn refuse_pending_if_closing(
 async fn drain_parser_and_pending<B: Backend>(
     rt: &mut ConnRuntime<'_, B>,
     parser: &mut ClientParser,
-    pending_op: &mut Option<ClientOp>,
+    pending_op: &mut Option<PendingOp>,
+    frame_arrived: Instant,
     mut jitter_sleep: Pin<&mut tokio::time::Sleep>,
 ) -> bool {
     loop {
-        let op = if let Some(op) = pending_op.take() {
-            op
+        let (op, arrived, from_pending) = if let Some(pending) = pending_op.take() {
+            (pending.op, pending.arrived, true)
         } else {
             match parser.next_op() {
-                Ok(Some(op)) => op,
+                Ok(Some(op)) => (op, frame_arrived, false),
                 Ok(None) => return true,
                 Err(err) => {
+                    if rt.auth.is_none() {
+                        rt.shared.metrics.conn_rejected(ConnRejectReason::Protocol);
+                    }
                     rt.out.send_fatal_err(err.nats_err_text());
                     return false;
                 }
             }
         };
 
-        match process_op(rt, op, jitter_sleep.as_mut()).await {
+        match process_op(rt, op, arrived, jitter_sleep.as_mut()).await {
             DispatchResult::Continue => continue,
             DispatchResult::Backpressured(op) => {
-                *pending_op = Some(op);
+                if !from_pending {
+                    rt.shared
+                        .metrics
+                        .command_rejected(CommandRejectReason::Inflight);
+                }
+                *pending_op = Some(PendingOp { op, arrived });
                 return true;
             }
             DispatchResult::Fatal => return false,
@@ -1300,10 +1503,12 @@ async fn drain_parser_and_pending<B: Backend>(
 async fn process_op<B: Backend>(
     rt: &mut ConnRuntime<'_, B>,
     op: ClientOp,
+    arrived: Instant,
     jitter_sleep: Pin<&mut tokio::time::Sleep>,
 ) -> DispatchResult {
     if rt.auth.is_none() {
         if *rt.closing || !rt.shared.is_ready() {
+            rt.shared.metrics.conn_rejected(ConnRejectReason::NotReady);
             rt.out.close();
             return DispatchResult::Fatal;
         }
@@ -1321,22 +1526,27 @@ async fn process_op<B: Backend>(
             }
             ClientOp::Connect(connect) => {
                 let Some(nkey_str) = connect.nkey.as_deref() else {
+                    rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                     rt.out.send_fatal_err(ERR_AUTHORIZATION);
                     return DispatchResult::Fatal;
                 };
                 let Some(sig_str) = connect.sig.as_deref() else {
+                    rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                     rt.out.send_fatal_err(ERR_AUTHORIZATION);
                     return DispatchResult::Fatal;
                 };
                 let Ok(user_pk) = UserPublicKey::parse(nkey_str) else {
+                    rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                     rt.out.send_fatal_err(ERR_AUTHORIZATION);
                     return DispatchResult::Fatal;
                 };
                 if user_pk.verify_nonce(rt.nonce, sig_str).is_err() {
+                    rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                     rt.out.send_fatal_err(ERR_AUTHORIZATION);
                     return DispatchResult::Fatal;
                 }
                 if !rt.shared.is_ready() {
+                    rt.shared.metrics.conn_rejected(ConnRejectReason::NotReady);
                     rt.out.close();
                     return DispatchResult::Fatal;
                 }
@@ -1347,6 +1557,7 @@ async fn process_op<B: Backend>(
                 let auth_res = tokio::select! {
                     biased;
                     _ = revoke_rx.wait_for(|&cur| cur != seen) => {
+                        rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                         rt.out.close();
                         return DispatchResult::Fatal;
                     }
@@ -1362,8 +1573,15 @@ async fn process_op<B: Backend>(
                             .epoch
                             .read()
                             .expect("key_gate lock poisoned");
-                        if *gate != seen || !rt.shared.is_ready() {
+                        if *gate != seen {
                             drop(gate);
+                            rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
+                            rt.out.close();
+                            return DispatchResult::Fatal;
+                        }
+                        if !rt.shared.is_ready() {
+                            drop(gate);
+                            rt.shared.metrics.conn_rejected(ConnRejectReason::NotReady);
                             rt.out.close();
                             return DispatchResult::Fatal;
                         }
@@ -1380,31 +1598,43 @@ async fn process_op<B: Backend>(
                         });
                         *rt.auth_watch = Some((seen, revoke_rx));
                         drop(gate);
+                        rt.shared.metrics.conn_accepted();
                         DispatchResult::Continue
                     }
                     Ok(Ok(_)) => {
+                        rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                         rt.out.send_fatal_err(ERR_AUTHORIZATION);
                         DispatchResult::Fatal
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(_)) => {
+                        rt.shared.metrics.conn_rejected(ConnRejectReason::NotReady);
+                        rt.out.close();
+                        DispatchResult::Fatal
+                    }
+                    Err(_) => {
+                        rt.shared
+                            .metrics
+                            .conn_rejected(ConnRejectReason::AuthTimeout);
                         rt.out.close();
                         DispatchResult::Fatal
                     }
                 }
             }
             _ => {
+                rt.shared.metrics.conn_rejected(ConnRejectReason::Auth);
                 rt.out.send_fatal_err(ERR_AUTHORIZATION);
                 DispatchResult::Fatal
             }
         };
     }
 
-    process_authed_op(rt, op, jitter_sleep)
+    process_authed_op(rt, op, arrived, jitter_sleep)
 }
 
 fn process_authed_op<B: Backend>(
     rt: &mut ConnRuntime<'_, B>,
     op: ClientOp,
+    arrived: Instant,
     mut jitter_sleep: Pin<&mut tokio::time::Sleep>,
 ) -> DispatchResult {
     let (key_entry, key_seen, perms, verbose) = {
@@ -1432,7 +1662,12 @@ fn process_authed_op<B: Backend>(
         let was_closing = *rt.closing;
         *rt.closing = true;
         match op {
-            ClientOp::Pub { reply, .. } | ClientOp::Hpub { reply, .. } => {
+            ClientOp::Pub { subject, reply, .. } | ClientOp::Hpub { subject, reply, .. } => {
+                if subject.starts_with(API_READ_PREFIX) {
+                    rt.shared.metrics.read_result(ReadResult::NotReady);
+                } else if !subject.starts_with(API_PREFIX) {
+                    rt.shared.metrics.publish_result(PublishResult::NotReady);
+                }
                 if let Some(reply_subj) = reply
                     && is_valid_reply_subject(&reply_subj)
                     && !deliver_error(
@@ -1500,6 +1735,7 @@ fn process_authed_op<B: Backend>(
                 DispatchResult::Continue
             }
             Err(SubscribeError::LimitExceeded) => {
+                rt.shared.metrics.command_rejected(CommandRejectReason::Sub);
                 rt.out.send_fatal_err("Maximum Subscriptions Exceeded");
                 DispatchResult::Fatal
             }
@@ -1525,13 +1761,16 @@ fn process_authed_op<B: Backend>(
             Bytes::new(),
             payload,
             false,
+            arrived,
         ),
         ClientOp::Hpub {
             subject,
             reply,
             headers,
             payload,
-        } => handle_publish_op(rt, perms, verbose, subject, reply, headers, payload, true),
+        } => handle_publish_op(
+            rt, perms, verbose, subject, reply, headers, payload, true, arrived,
+        ),
     }
 }
 
@@ -1545,6 +1784,7 @@ fn handle_publish_op<B: Backend>(
     raw_headers: Bytes,
     payload: Bytes,
     is_hpub: bool,
+    arrived: Instant,
 ) -> DispatchResult {
     if let Some(ref reply_subj) = reply
         && !is_valid_reply_subject(reply_subj)
@@ -1578,12 +1818,13 @@ fn handle_publish_op<B: Backend>(
                 return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
             }
         };
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             op_bytes,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -1591,13 +1832,13 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
         }
         let backend = Arc::clone(&rt.shared.backend);
-        rt.spawn_inflight(async move {
+        rt.spawn_inflight(inflight_guard, async move {
             let body = match backend.publish_info(queue).await {
                 Ok(info) => serde_json::to_vec(&PublishInfoResponse::from(info))
                     .expect("PublishInfoResponse serialization cannot fail"),
@@ -1607,6 +1848,7 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -1615,6 +1857,7 @@ fn handle_publish_op<B: Backend>(
     // $AB.API.READ.<queue>
     if let Some(queue_str) = subject.strip_prefix(API_READ_PREFIX) {
         if !perms.contains(Permissions::READ) {
+            rt.shared.metrics.read_result(ReadResult::PermissionDenied);
             return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
         }
         let Some(reply_subj) = reply else {
@@ -1627,6 +1870,7 @@ fn handle_publish_op<B: Backend>(
         let queue = match QueueName::new(queue_str) {
             Ok(q) => q,
             Err(_) => {
+                rt.shared.metrics.read_result(ReadResult::Invalid);
                 if verbose && !rt.out.send_wire(encode_ok()) {
                     rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
                     return DispatchResult::Fatal;
@@ -1639,6 +1883,9 @@ fn handle_publish_op<B: Backend>(
             match ReadRequestPayload::parse_and_validate(&payload, queue, &rt.shared.limits) {
                 Ok(req) => req,
                 Err(err) => {
+                    rt.shared
+                        .metrics
+                        .read_result(ReadResult::from_read_error(err));
                     if verbose && !rt.out.send_wire(encode_ok()) {
                         rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
                         return DispatchResult::Fatal;
@@ -1654,12 +1901,13 @@ fn handle_publish_op<B: Backend>(
         let read_charge = usize::try_from(request.max_bytes)
             .unwrap_or(rt.shared.limits.max_inflight_bytes_per_conn)
             .min(rt.shared.limits.max_inflight_bytes_per_conn);
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             read_charge,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -1667,17 +1915,19 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
         }
         let client_max_bytes = request.max_bytes;
         let backend = Arc::clone(&rt.shared.backend);
-        rt.spawn_inflight(async move {
+        let metrics = Arc::clone(&rt.shared.metrics);
+        rt.spawn_inflight(inflight_guard, async move {
             let messages = match backend.read(request).await {
                 Ok(batch) => match frame_read_batch(batch, client_max_bytes) {
                     Ok(framed) => {
+                        metrics.read_result(ReadResult::Ok);
                         let count = framed.items.len();
                         let mut replies = Vec::with_capacity(count + 1);
                         for item in framed.items {
@@ -1692,27 +1942,37 @@ fn handle_publish_op<B: Backend>(
                         });
                         replies
                     }
-                    Err(required_wire) => vec![ReplyPayload::Msg(Bytes::from(
+                    Err(required_wire) => {
+                        metrics.read_result(ReadResult::TooLarge);
+                        vec![ReplyPayload::Msg(Bytes::from(
+                            ErrorEnvelope::from_read_error(ReadError::TooLarge {
+                                required: required_wire,
+                            })
+                            .to_json_bytes(),
+                        ))]
+                    }
+                },
+                Err(ReadError::TooLarge { required }) => {
+                    metrics.read_result(ReadResult::TooLarge);
+                    vec![ReplyPayload::Msg(Bytes::from(
                         ErrorEnvelope::from_read_error(ReadError::TooLarge {
-                            required: required_wire,
+                            required: required.saturating_add(MAX_RECORD_DELIVERY_OVERHEAD),
                         })
                         .to_json_bytes(),
-                    ))],
-                },
-                Err(ReadError::TooLarge { required }) => vec![ReplyPayload::Msg(Bytes::from(
-                    ErrorEnvelope::from_read_error(ReadError::TooLarge {
-                        required: required.saturating_add(MAX_RECORD_DELIVERY_OVERHEAD),
-                    })
-                    .to_json_bytes(),
-                ))],
-                Err(err) => vec![ReplyPayload::Msg(Bytes::from(
-                    ErrorEnvelope::from_read_error(err).to_json_bytes(),
-                ))],
+                    ))]
+                }
+                Err(err) => {
+                    metrics.read_result(ReadResult::from_read_error(err));
+                    vec![ReplyPayload::Msg(Bytes::from(
+                        ErrorEnvelope::from_read_error(err).to_json_bytes(),
+                    ))]
+                }
             };
             CompletedOp {
                 reply: reply_subj,
                 inflight_bytes: read_charge,
                 messages,
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -1767,12 +2027,13 @@ fn handle_publish_op<B: Backend>(
                 return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
             }
         };
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             op_bytes,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -1780,7 +2041,7 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
@@ -1789,7 +2050,7 @@ fn handle_publish_op<B: Backend>(
         let backend = Arc::clone(&rt.shared.backend);
         let max_payload = rt.shared.backend.server_info().max_payload as usize;
         let after_echo = req.after;
-        rt.spawn_inflight(async move {
+        rt.spawn_inflight(inflight_guard, async move {
             let body = match fresh_authorized_view_or(
                 &*backend,
                 caller,
@@ -1821,6 +2082,7 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -1864,12 +2126,13 @@ fn handle_publish_op<B: Backend>(
                 return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
             }
         };
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             op_bytes,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -1877,7 +2140,7 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
@@ -1885,7 +2148,7 @@ fn handle_publish_op<B: Backend>(
         let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         let max_payload = rt.shared.backend.server_info().max_payload as usize;
-        rt.spawn_inflight(async move {
+        rt.spawn_inflight(inflight_guard, async move {
             let body = match fresh_authorized_view_or(
                 &*backend,
                 caller,
@@ -1908,6 +2171,7 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -2201,12 +2465,13 @@ fn handle_publish_op<B: Backend>(
                 return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
             }
         };
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             op_bytes,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -2214,7 +2479,7 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
@@ -2222,7 +2487,7 @@ fn handle_publish_op<B: Backend>(
         let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         let max_payload = rt.shared.backend.server_info().max_payload as usize;
-        rt.spawn_inflight(async move {
+        rt.spawn_inflight(inflight_guard, async move {
             let body =
                 match fresh_authorized_view(&*backend, caller, &subject, Permissions::READ).await {
                     Ok(view) => {
@@ -2250,6 +2515,7 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -2296,12 +2562,13 @@ fn handle_publish_op<B: Backend>(
                     return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
                 }
             };
-            if !try_reserve_inflight(
+            let Some(inflight_guard) = try_reserve_inflight(
                 &rt.shared.limits,
+                &rt.shared.metrics,
                 rt.inflight_msgs,
                 rt.inflight_bytes,
                 op_bytes,
-            ) {
+            ) else {
                 return DispatchResult::Backpressured(reconstruct_pub_op(
                     subject,
                     Some(reply_subj),
@@ -2309,7 +2576,7 @@ fn handle_publish_op<B: Backend>(
                     payload,
                     is_hpub,
                 ));
-            }
+            };
             if verbose && !rt.out.send_wire(encode_ok()) {
                 rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
                 return DispatchResult::Fatal;
@@ -2317,7 +2584,7 @@ fn handle_publish_op<B: Backend>(
             let caller = rt.auth.as_ref().expect("authenticated").key;
             let backend = Arc::clone(&rt.shared.backend);
             let max_payload = rt.shared.backend.server_info().max_payload as usize;
-            rt.spawn_inflight(async move {
+            rt.spawn_inflight(inflight_guard, async move {
                 let body = match fresh_authorized_view(
                     &*backend,
                     caller,
@@ -2359,6 +2626,7 @@ fn handle_publish_op<B: Backend>(
                     reply: reply_subj,
                     inflight_bytes: op_bytes,
                     messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                    publish_started: None,
                 }
             });
             return DispatchResult::Continue;
@@ -2388,12 +2656,13 @@ fn handle_publish_op<B: Backend>(
                 return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
             }
         };
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             op_bytes,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -2401,7 +2670,7 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
@@ -2409,7 +2678,7 @@ fn handle_publish_op<B: Backend>(
         let caller = rt.auth.as_ref().expect("authenticated").key;
         let backend = Arc::clone(&rt.shared.backend);
         if parsed.dry_run {
-            rt.spawn_inflight(async move {
+            rt.spawn_inflight(inflight_guard, async move {
                 let body = match fresh_authorized_view(
                     &*backend,
                     caller,
@@ -2448,6 +2717,7 @@ fn handle_publish_op<B: Backend>(
                     reply: reply_subj,
                     inflight_bytes: op_bytes,
                     messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                    publish_started: None,
                 }
             });
             return DispatchResult::Continue;
@@ -2460,11 +2730,12 @@ fn handle_publish_op<B: Backend>(
                 if let Err(err) = getrandom::fill(&mut id) {
                     let env =
                         ErrorEnvelope::internal(format!("failed to generate request_id: {err}"));
-                    rt.spawn_inflight(async move {
+                    rt.spawn_inflight(inflight_guard, async move {
                         CompletedOp {
                             reply: reply_subj,
                             inflight_bytes: op_bytes,
                             messages: vec![ReplyPayload::Msg(Bytes::from(env.to_json_bytes()))],
+                            publish_started: None,
                         }
                     });
                     return DispatchResult::Continue;
@@ -2491,7 +2762,7 @@ fn handle_publish_op<B: Backend>(
             accept_loss: true,
             reason: parsed.reason,
         };
-        rt.spawn_inflight(async move {
+        rt.spawn_inflight(inflight_guard, async move {
             let body = match backend.admin(caller, cmd).await {
                 Ok(Ok(Applied::ForceEnd { version, losses })) => {
                     serde_json::to_vec(&ShardForceEndResponse {
@@ -2550,6 +2821,7 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -2607,12 +2879,13 @@ fn handle_publish_op<B: Backend>(
                 id
             }
         };
-        if !try_reserve_inflight(
+        let Some(inflight_guard) = try_reserve_inflight(
             &rt.shared.limits,
+            &rt.shared.metrics,
             rt.inflight_msgs,
             rt.inflight_bytes,
             op_bytes,
-        ) {
+        ) else {
             return DispatchResult::Backpressured(reconstruct_pub_op(
                 subject,
                 Some(reply_subj),
@@ -2620,7 +2893,7 @@ fn handle_publish_op<B: Backend>(
                 payload,
                 is_hpub,
             ));
-        }
+        };
         if verbose && !rt.out.send_wire(encode_ok()) {
             rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
             return DispatchResult::Fatal;
@@ -2637,7 +2910,7 @@ fn handle_publish_op<B: Backend>(
             reason: parsed.reason,
         };
         let backend = Arc::clone(&rt.shared.backend);
-        rt.spawn_inflight(async move {
+        rt.spawn_inflight(inflight_guard, async move {
             let body = match backend.admin(caller, cmd).await {
                 Ok(Ok(Applied::AbandonEpoch { banned })) => {
                     serde_json::to_vec(&ShardAbandonEpochResponse {
@@ -2707,6 +2980,7 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: None,
             }
         });
         return DispatchResult::Continue;
@@ -2734,9 +3008,13 @@ fn handle_publish_op<B: Backend>(
     let queue = match QueueName::new(&subject) {
         Ok(q) => q,
         Err(QueueNameError::Reserved) => {
+            rt.shared
+                .metrics
+                .publish_result(PublishResult::PermissionDenied);
             return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
         }
         Err(_) => {
+            rt.shared.metrics.publish_result(PublishResult::Invalid);
             if let Some(reply_subj) = reply {
                 if verbose && !rt.out.send_wire(encode_ok()) {
                     rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
@@ -2751,6 +3029,9 @@ fn handle_publish_op<B: Backend>(
     };
 
     if !perms.contains(Permissions::PUBLISH) {
+        rt.shared
+            .metrics
+            .publish_result(PublishResult::PermissionDenied);
         return refuse_publish_permission(rt.inboxes, rt.out, &subject, reply.as_deref());
     }
 
@@ -2761,6 +3042,7 @@ fn handle_publish_op<B: Backend>(
     ) {
         Ok(parsed) => parsed,
         Err(invalid) => {
+            rt.shared.metrics.publish_result(PublishResult::Invalid);
             if let Some(reply_subj) = reply {
                 if verbose && !rt.out.send_wire(encode_ok()) {
                     rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
@@ -2782,12 +3064,13 @@ fn handle_publish_op<B: Backend>(
 
     // Reserve in-flight capacity before answering +OK or spawning so excess
     // publishes pause socket reads instead of being dropped.
-    if !try_reserve_inflight(
+    let Some(inflight_guard) = try_reserve_inflight(
         &rt.shared.limits,
+        &rt.shared.metrics,
         rt.inflight_msgs,
         rt.inflight_bytes,
         op_bytes,
-    ) {
+    ) else {
         return DispatchResult::Backpressured(reconstruct_pub_op(
             subject,
             reply,
@@ -2795,7 +3078,7 @@ fn handle_publish_op<B: Backend>(
             payload,
             is_hpub,
         ));
-    }
+    };
 
     if verbose && !rt.out.send_wire(encode_ok()) {
         rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
@@ -2812,9 +3095,12 @@ fn handle_publish_op<B: Backend>(
     };
 
     let backend = Arc::clone(&rt.shared.backend);
+    let metrics = Arc::clone(&rt.shared.metrics);
     if let Some(reply_subj) = reply {
-        rt.spawn_inflight(async move {
-            let body = match backend.publish(publish).await {
+        rt.spawn_inflight(inflight_guard, async move {
+            let res = backend.publish(publish).await;
+            metrics.publish_result(PublishResult::from_outcome(&res));
+            let body = match res {
                 Ok(ack) => serde_json::to_vec(&PublishReply::from(ack))
                     .expect("PublishReply serialization cannot fail"),
                 Err(err) => ErrorEnvelope::from_publish_error(err).to_json_bytes(),
@@ -2823,11 +3109,14 @@ fn handle_publish_op<B: Backend>(
                 reply: reply_subj,
                 inflight_bytes: op_bytes,
                 messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+                publish_started: Some(arrived),
             }
         });
     } else {
-        rt.spawn_noreply_inflight(op_bytes, async move {
-            let _ = backend.publish(publish).await;
+        rt.spawn_noreply_inflight(inflight_guard, op_bytes, async move {
+            let res = backend.publish(publish).await;
+            metrics.publish_result(PublishResult::from_outcome(&res));
+            metrics.observe_publish(arrived.elapsed());
         });
     }
     DispatchResult::Continue
@@ -2888,12 +3177,13 @@ where
             return deliver_error_result(rt.inboxes, rt.out, &reply_subj, env);
         }
     };
-    if !try_reserve_inflight(
+    let Some(inflight_guard) = try_reserve_inflight(
         &rt.shared.limits,
+        &rt.shared.metrics,
         rt.inflight_msgs,
         rt.inflight_bytes,
         frame.op_bytes,
-    ) {
+    ) else {
         return DispatchResult::Backpressured(reconstruct_pub_op(
             frame.subject,
             Some(reply_subj),
@@ -2901,7 +3191,7 @@ where
             frame.payload,
             frame.is_hpub,
         ));
-    }
+    };
     if frame.verbose && !rt.out.send_wire(encode_ok()) {
         rt.out.send_fatal_err(ERR_SLOW_CONSUMER);
         return DispatchResult::Fatal;
@@ -2910,12 +3200,13 @@ where
     let backend = Arc::clone(&rt.shared.backend);
     let fut = handle(caller, backend, req);
     let inflight_bytes = frame.op_bytes;
-    rt.spawn_inflight(async move {
+    rt.spawn_inflight(inflight_guard, async move {
         let body = fut.await;
         CompletedOp {
             reply: reply_subj,
             inflight_bytes,
             messages: vec![ReplyPayload::Msg(Bytes::from(body))],
+            publish_started: None,
         }
     });
     DispatchResult::Continue
@@ -3923,21 +4214,22 @@ fn reconstruct_pub_op(
 
 fn try_reserve_inflight(
     limits: &EdgeLimits,
+    metrics: &Arc<EdgeMetrics>,
     inflight_msgs: &mut usize,
     inflight_bytes: &mut usize,
     charge_bytes: usize,
-) -> bool {
+) -> Option<InflightGuard> {
     if *inflight_msgs >= limits.max_inflight_msgs_per_conn {
-        return false;
+        return None;
     }
     if *inflight_msgs > 0
         && inflight_bytes.saturating_add(charge_bytes) > limits.max_inflight_bytes_per_conn
     {
-        return false;
+        return None;
     }
     *inflight_msgs += 1;
     *inflight_bytes = inflight_bytes.saturating_add(charge_bytes);
-    true
+    Some(metrics.enter_inflight())
 }
 
 fn refuse_publish_permission(

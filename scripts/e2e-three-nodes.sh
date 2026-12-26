@@ -6,7 +6,8 @@
 # restart of one node loses nothing, a node that is killed comes back and
 # the cluster recovers what it held, a node that falls silent is counted
 # down and up again, and a node left without a majority of the voters
-# turns clients away until the others return.
+# turns clients away until the others return. What the first node counts
+# is held against all that.
 #
 # The data directories must be on a filesystem the store accepts, so they
 # are created under target/ and not under /tmp. Needs curl, for the two
@@ -18,6 +19,7 @@ cargo build --locked -p autobus
 BIN=$PWD/target/debug/autobus
 DIR=$(mktemp -d "$PWD/target/e2e3.XXXXXX")
 BASE=${AUTOBUS_E2E_PORT:-17450}
+METRICS=127.0.0.1:$((BASE + 10))
 PIDS=""
 
 cleanup() {
@@ -135,6 +137,16 @@ nodes_up() {
     fail "node $1 does not see $2 nodes up: $("$BIN" --server "$(url "$1")" node list 2>&1)"
 }
 
+# Waits until a line of the metrics of node 1 matches $1 whole.
+counts() {
+    for _ in $(seq 1 100); do
+        curl -s --max-time 5 "http://$METRICS/metrics" > "$DIR/page" || true
+        grep -Eqx "$1" "$DIR/page" && return 0
+        sleep 0.1
+    done
+    fail "node 1 does not count '$1': $(grep "^${1%%[ \\]*}" "$DIR/page")"
+}
+
 # Waits until every shard is open with nothing left to recover.
 shards_open() {
     for _ in $(seq 1 600); do
@@ -161,7 +173,8 @@ join() {
 
 echo "== one node creates the cluster"
 "$BIN" init --data "$DIR/n1" --advertise "$(url 1)" --admin-key-out "$DIR/admin.nk" \
-    --listen "127.0.0.1:$((BASE + 1))" --shards 4 --replication 3 2> "$DIR/init.log" \
+    --listen "127.0.0.1:$((BASE + 1))" --metrics-listen "$METRICS" --shards 4 --replication 3 \
+    2> "$DIR/init.log" \
     || fail "init: $(cat "$DIR/init.log")"
 export AUTOBUS_KEY="$DIR/admin.nk"
 start 1
@@ -173,7 +186,8 @@ echo "== two nodes join with a token for two"
     || fail "token create: $(cat "$DIR/token.err")"
 # The second node joins and runs in one step, as a container would.
 "$BIN" join --data "$DIR/n2" --seed "$(url 1)" --advertise "$(url 2)" \
-    --listen "127.0.0.1:$((BASE + 2))" --token-file "$DIR/token" --run >> "$DIR/run2.log" 2>&1 &
+    --listen "127.0.0.1:$((BASE + 2))" --metrics-listen "127.0.0.1:$((BASE + 11))" \
+    --token-file "$DIR/token" --run >> "$DIR/run2.log" 2>&1 &
 pid=$!
 PIDS="$PIDS $pid"
 echo "$pid" > "$DIR/pid2"
@@ -189,6 +203,10 @@ for _ in $(seq 1 300); do
 done
 [ -n "$served" ] || fail "node 2 joined and does not serve"
 grep -q "joined cluster" "$DIR/run2.log" || fail "node 2 did not say that it joined"
+grep -q "metrics on http://127.0.0.1:$((BASE + 11))/metrics" "$DIR/run2.log" \
+    || fail "node 2 did not say where its metrics are"
+grep -q "\"metrics_listen\": *\"127.0.0.1:$((BASE + 11))\"" "$DIR/n2/node.json" \
+    || fail "node 2 does not keep where its metrics are: $(cat "$DIR/n2/node.json")"
 nodes_up 1 2
 # A node that does not answer at the address it advertises is not
 # admitted, and takes no use of the token.
@@ -264,6 +282,10 @@ for _ in $(seq 1 300); do
     sleep 0.1
 done
 expect "$VOTERS" "1,2,3" "the voters as node 3 sees them"
+counts 'autobus_registry_voters_heard 3'
+counts 'autobus_registry_nodes\{state="active"\} 3'
+counts 'autobus_registry_nodes_down 0'
+counts 'autobus_peer_connections\{class="control"\} [1-9][0-9]*'
 
 echo "== a graceful restart of the first node"
 stop 1 TERM 0
@@ -287,6 +309,7 @@ stop 3 KILL 137
 # The registry takes the node for up until it boots again. Whoever runs
 # the other nodes is told by them that it cannot be reached.
 says 1 "$before" "link to node 3: "
+counts 'autobus_peer_dial_failures_total\{class="control"\} [1-9][0-9]*'
 start 3
 says 1 "$before" "linked with node 3 again"
 shards_open 1
@@ -321,10 +344,14 @@ expect "$(row 1 3 4)" no "node 3 as the registry has it while it stands still"
 [ "$took" -le 10000 ] || fail "node 3 was counted down only after $took ms"
 [ "$took" -ge 3000 ] || fail "node 3 was counted down after $took ms"
 expect "$(row 1 1 4)$(row 1 2 4)" yesyes "the two that answer, meanwhile"
+counts 'autobus_registry_nodes_down 1'
+counts 'autobus_registry_voters_heard 2'
 # It goes on under the same boot, and is up again once it is heard.
 kill -CONT "$(cat "$DIR/pid3")"
 nodes_up 1 3
 expect "$(row 1 3 9)" "$BOOT" "the boot of node 3 after it went on"
+counts 'autobus_registry_nodes_down 0'
+counts 'autobus_registry_voters_heard 3'
 shards_open 1
 served orders "one-1 one-2 one-3 two-1 two-2 two-3 three-1 three-2 three-3 "
 
