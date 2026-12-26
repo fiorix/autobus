@@ -12,7 +12,7 @@ use autobus_core::id::{
 use autobus_core::position::Cursor;
 use autobus_core::queue::QueueName;
 use autobus_core::range::{LossRange, OffsetRange, intersect, retained};
-use autobus_core::registry::{ReviewedEnd, SettingsChange};
+use autobus_core::registry::{Rejected, ReviewedEnd, Settings, SettingsChange};
 use autobus_nats::{
     Client, ClientError, ClusterCancelVotersRequest, ClusterCancelVotersResponse,
     ClusterInfoResponse, ClusterSettingsInfo, ConcernInfo, ConfigSetRequest, ConfigSetResponse,
@@ -30,8 +30,9 @@ use autobus_nats::{
     ShardForceEndResponse, ShardInfoResponse, ShardListRequest, ShardListResponse,
     ShardRebalanceRequest, ShardRebalanceResponse, ShardSummary, TokenCreateRequest, TokenInfo,
     TokenListRequest, TokenListResponse, TokenRevokeRequest, TokenRevokeResponse,
-    decode_user_public_key, encode_lower_hex, format_unheld_down_nodes_warning,
-    parse_canonical_u32, parse_canonical_u64, parse_lower_hex, parse_roles, roles_to_strings,
+    decode_user_public_key, encode_lower_hex, explain_invalid_settings,
+    format_unheld_down_nodes_warning, parse_canonical_u32, parse_canonical_u64, parse_lower_hex,
+    parse_roles, roles_to_strings,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -908,6 +909,31 @@ fn build_config_set_request(args: &ConfigSetArgs) -> Result<ConfigSetRequest, St
     Ok(req)
 }
 
+fn explain_bare_config_set_error(
+    info: &ClusterInfoResponse,
+    change: &SettingsChange,
+    err: ClientError,
+) -> ClientError {
+    let ClientError::Server(mut env) = err else {
+        return err;
+    };
+    let bare = ErrorEnvelope::from_rejected(Rejected::Invalid).error;
+    if env.error.reason != bare.reason {
+        return ClientError::Server(env);
+    }
+    let Some(suffix) = env.error.description.strip_prefix(&bare.description) else {
+        return ClientError::Server(env);
+    };
+    if !suffix.is_empty() && !suffix.starts_with("; ") {
+        return ClientError::Server(env);
+    }
+    let current = Settings::from(&info.settings);
+    if let Some(explained) = explain_invalid_settings(&current, info.max_dedup_window_ms, change) {
+        env.error.description = format!("{explained}{suffix}");
+    }
+    ClientError::Server(env)
+}
+
 async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
     let mut req = match build_config_set_request(&args) {
         Ok(req) => req,
@@ -932,7 +958,7 @@ async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
     };
     req.expect = Some(info.configured_slot);
 
-    let resp = match retry_admin(
+    let resp = match retry_admin_raw(
         &mut client,
         global,
         "config set",
@@ -943,9 +969,10 @@ async fn run_config_set(global: &GlobalOpts, args: ConfigSetArgs) -> u8 {
     .await
     {
         Ok(resp) => resp,
-        Err(code) => {
+        Err(err) => {
             client.close().await;
-            return code;
+            let err = explain_bare_config_set_error(&info, &req.to_settings_change(), err);
+            return report_client_error("config set", err);
         }
     };
     client.close().await;
@@ -8225,5 +8252,89 @@ mod tests {
             "line={}",
             nlines[1]
         );
+    }
+
+    #[test]
+    fn explain_bare_config_set_error_explains_older_server_refusals_and_keeps_warning() {
+        let info = ClusterInfoResponse {
+            cluster_id: "01".repeat(16),
+            cluster_version: 1,
+            active_generation: Some("02".repeat(16)),
+            generations: vec!["02".repeat(16)],
+            applied_slot: 10,
+            registry_time_ms: 1_000,
+            tick_seq: 1,
+            shard_count: 4,
+            max_payload: 1 << 20,
+            max_dedup_window_ms: 120_000,
+            configured_slot: 0,
+            elected_slot: 0,
+            voters: vec![1],
+            voter_nodes: vec![1],
+            voter_change: None,
+            settings: ClusterSettingsInfo::from(&Settings::default()),
+            moves: autobus_nats::MovesInfo {
+                waiting: 0,
+                running: 0,
+                stalled: 0,
+                unresolved: 0,
+                blocked: 0,
+                may_start: 8,
+                has_place: true,
+            },
+            rebalance: None,
+            node_count: 1,
+            active_tokens: 0,
+        };
+        let change = SettingsChange {
+            node_timeout_ms: Some(999),
+            ..SettingsChange::default()
+        };
+
+        // Bare refusal from an older server gets explained.
+        let bare = ClientError::Server(ErrorEnvelope::from_rejected(Rejected::Invalid));
+        let explained = explain_bare_config_set_error(&info, &change, bare);
+        assert!(matches!(
+            explained,
+            ClientError::Server(ref env)
+                if env.error.description == "node_timeout_ms is from 1000 to 86400000"
+        ));
+
+        // Uncertain-try suffix is preserved.
+        let mut with_warn = ErrorEnvelope::from_rejected(Rejected::Invalid);
+        with_warn.error.description =
+            format!("{}; {UNCERTAIN_TRY_WARNING}", with_warn.error.description);
+        let explained =
+            explain_bare_config_set_error(&info, &change, ClientError::Server(with_warn));
+        assert!(matches!(
+            explained,
+            ClientError::Server(ref env)
+                if env.error.description
+                    == format!("node_timeout_ms is from 1000 to 86400000; {UNCERTAIN_TRY_WARNING}")
+        ));
+
+        // A server that already explained the refusal is left untouched.
+        let already = ClientError::Server(ErrorEnvelope::invalid_request(
+            "node_timeout_ms is from 500 to 60000",
+        ));
+        let kept = explain_bare_config_set_error(&info, &change, already);
+        assert!(matches!(
+            kept,
+            ClientError::Server(ref env)
+                if env.error.description == "node_timeout_ms is from 500 to 60000"
+        ));
+
+        // A valid local setting refused by a stricter cluster stays bare.
+        let valid_change = SettingsChange {
+            tick_interval_ms: Some(2_000),
+            ..SettingsChange::default()
+        };
+        let bare = ClientError::Server(ErrorEnvelope::from_rejected(Rejected::Invalid));
+        let unchanged = explain_bare_config_set_error(&info, &valid_change, bare);
+        assert!(matches!(
+            unchanged,
+            ClientError::Server(ref env)
+                if env.error.description == "registry rejected command as invalid"
+        ));
     }
 }

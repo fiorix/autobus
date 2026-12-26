@@ -239,6 +239,50 @@ impl From<&Settings> for ClusterSettingsInfo {
     }
 }
 
+impl From<&ClusterSettingsInfo> for Settings {
+    fn from(s: &ClusterSettingsInfo) -> Self {
+        Self {
+            replication: s.replication,
+            retention_ms: s.retention_ms,
+            dedup_window_ms: s.dedup_window_ms,
+            liveness_interval_ms: s.liveness_interval_ms,
+            tick_interval_ms: s.tick_interval_ms,
+            node_timeout_ms: s.node_timeout_ms,
+            store_timeout_ms: s.store_timeout_ms,
+            reseat_cooldown_ms: s.reseat_cooldown_ms,
+            follow_interval_ms: s.follow_interval_ms,
+            max_tick_delta_ms: s.max_tick_delta_ms,
+            placement_holddown_ms: s.placement_holddown_ms,
+            trickle_rebalance_rate: s.trickle_rebalance_rate,
+            recovery_takeover_timeout_ms: s.recovery_takeover_timeout_ms,
+            fresh_dial_interval_ms: s.fresh_dial_interval_ms,
+            lag_reply_budget_ms: s.lag_reply_budget_ms,
+            seal_clean_wait_ms: s.seal_clean_wait_ms,
+            max_planned_moves: s.max_planned_moves,
+            max_stalled_moves: s.max_stalled_moves,
+            unrecovered_write_cap_bytes: s.unrecovered_write_cap_bytes,
+            unrecovered_write_cap_age_ms: s.unrecovered_write_cap_age_ms,
+        }
+    }
+}
+
+/// Explains why the registry rejected `change` against `current` settings,
+/// naming the setting that is out of its range and the range it must lie in.
+///
+/// Returns `None` when `current.with(change)` passes [`Settings::check`],
+/// such as when a newer cluster enforces different bounds.
+pub fn explain_invalid_settings(
+    current: &Settings,
+    max_dedup_window_ms: u64,
+    change: &SettingsChange,
+) -> Option<String> {
+    current
+        .with(change)
+        .check(max_dedup_window_ms)
+        .err()
+        .map(|bad| bad.to_string())
+}
+
 /// One safety concern returned when a registry command is rejected as `Unsafe`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConcernInfo {
