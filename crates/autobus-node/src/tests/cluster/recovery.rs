@@ -601,6 +601,50 @@ fn a_position_and_an_id_from_before_a_disaster_are_not_taken_for_new_ones() {
     }
 }
 
+#[test]
+fn a_shard_that_moves_while_ids_wait_after_a_disaster_starts_no_new_wait() {
+    let mut cluster = Cluster::mortal(6, Settings::default());
+    let mut seen = BTreeMap::new();
+    let first = cluster.publish(1, "orders", Some("order-7"));
+    assert_eq!(first, Ok((1, 1, false)));
+    cluster.strike(&set(&[1, 2]), &[3, 4, 5], &set(&[]), false, &mut seen);
+    cluster.mend(&mut seen);
+    let hold = |cluster: &Cluster| {
+        let view = cluster.view();
+        let shard = view.shard(shard_of(&queue("orders"), SHARDS));
+        shard.expect("a shard").id_hold
+    };
+    let window_ms = cluster.view().cluster.max_dedup_window_ms;
+    cluster.pass(window_ms / 2);
+    // Its sequencer leaves halfway through.
+    let old = cluster.sequencer("orders").expect("an epoch");
+    let left = cluster.nodes().find(|node| ![1, 2, old].contains(node));
+    let other = left.expect("another node");
+    let drain = cluster.drain_of(old, false);
+    assert!(matches!(cluster.ask(other, drain, false), Ok(Ok(_))));
+    for _ in 0..50 {
+        cluster.pass(20);
+    }
+    let new = cluster.sequencer("orders").expect("an epoch");
+    assert_ne!(new, old);
+    assert!(hold(&cluster).is_some());
+    let taken = cluster.publish(new, "orders", Some("order-8"));
+    assert_eq!(taken, Err(PublishError::IdNotReady));
+    // It ends when that of the shard does, and not a window after the move.
+    let mut waited = 0;
+    while hold(&cluster).is_some() {
+        cluster.pass(1_000);
+        waited += 1_000;
+        assert!(waited <= window_ms, "the hold does not end");
+    }
+    assert!(waited < window_ms * 5 / 8, "{waited}");
+    cluster.pass(window_ms / 32);
+    let taken = cluster.publish(new, "orders", Some("order-8"));
+    assert!(matches!(taken, Ok((2.., 1, false))), "{taken:?}");
+    let again = cluster.publish(new, "orders", Some("order-8"));
+    assert!(matches!(again, Ok((2.., 1, true))), "{again:?}");
+}
+
 // What the schedules through a disaster went through, all together.
 #[derive(Debug, Default)]
 struct Struck {
