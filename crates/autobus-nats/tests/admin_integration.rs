@@ -4939,16 +4939,23 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
     assert!(env.error.description.contains("3 shards"));
     assert!(env.error.description.contains("drain or block it and wait"));
 
-    //    - TakesLastCopy (forceable == false) + HasCopies (Some and None)
+    //    - TakesLastCopy (forceable == false) + HasCopies (left 0, 1, 2; Some and None)
     backend.script_admin(Ok(Err(Rejected::Unsafe {
         concerns: vec![
             Concern::TakesLastCopy { shards: 2 },
             Concern::HasCopies {
                 shards: 5,
+                left: 0,
                 for_ms: Some(120_000),
             },
             Concern::HasCopies {
+                shards: 2,
+                left: 1,
+                for_ms: Some(60_000),
+            },
+            Concern::HasCopies {
                 shards: 1,
+                left: 2,
                 for_ms: None,
             },
         ],
@@ -4968,7 +4975,7 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
     assert_eq!(env.error.code, 409);
     assert_eq!(env.error.reason, "unsafe");
     let concerns = env.error.concerns.as_ref().expect("concerns");
-    assert_eq!(concerns.len(), 3);
+    assert_eq!(concerns.len(), 4);
     assert_eq!(concerns[0].kind, "takes_last_copy");
     assert!(!concerns[0].forceable);
     assert_eq!(concerns[0].shards, Some(2));
@@ -4976,16 +4983,31 @@ async fn block_unblock_remove_endpoints_enforce_permissions_expect_dry_run_conce
     assert_eq!(concerns[1].kind, "has_copies");
     assert!(concerns[1].forceable);
     assert_eq!(concerns[1].shards, Some(5));
+    assert_eq!(concerns[1].left, Some(0));
     assert_eq!(concerns[1].for_ms, Some(120_000));
+    assert!(concerns[1].description.contains("no copy left"));
     assert!(concerns[1].description.contains("120000 ms"));
     assert_eq!(concerns[2].kind, "has_copies");
     assert!(concerns[2].forceable);
-    assert_eq!(concerns[2].shards, Some(1));
-    assert_eq!(concerns[2].for_ms, None);
-    assert!(concerns[2].description.contains("no time is known"));
-    assert!(concerns[2].description.contains("no open epoch"));
+    assert_eq!(concerns[2].shards, Some(2));
+    assert_eq!(concerns[2].left, Some(1));
+    assert_eq!(concerns[2].for_ms, Some(60_000));
+    assert!(concerns[2].description.contains("only 1 copy"));
     assert!(
         concerns[2]
+            .description
+            .contains("one more failure loses it")
+    );
+    assert_eq!(concerns[3].kind, "has_copies");
+    assert!(concerns[3].forceable);
+    assert_eq!(concerns[3].shards, Some(1));
+    assert_eq!(concerns[3].left, Some(2));
+    assert_eq!(concerns[3].for_ms, None);
+    assert!(concerns[3].description.contains("at least 2 copies"));
+    assert!(concerns[3].description.contains("no time is known"));
+    assert!(concerns[3].description.contains("no open epoch"));
+    assert!(
+        concerns[3]
             .description
             .contains("go only once the shard has one again")
     );

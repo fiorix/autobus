@@ -9635,6 +9635,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
             Concern::TakesLastCopy { shards: 1 },
             Concern::HasCopies {
                 shards: 3,
+                left: 0,
                 for_ms: Some(122_000),
             },
         ],
@@ -9647,6 +9648,8 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     assert_eq!(rem_last.status.code(), Some(1));
     let rl_err = String::from_utf8_lossy(&rem_last.stderr);
     assert!(rl_err.contains("cannot be overridden"), "stderr={rl_err}");
+    assert!(rl_err.contains("0 copies would stay"), "stderr={rl_err}");
+    assert!(rl_err.contains("no copy left"), "stderr={rl_err}");
     assert!(rl_err.contains("trimmed in about 2m2s"), "stderr={rl_err}");
     assert!(
         rl_err.contains("autobus shard force-end"),
@@ -9657,6 +9660,7 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     backend.script_admin(Ok(Err(Rejected::Unsafe {
         concerns: vec![Concern::HasCopies {
             shards: 2,
+            left: 1,
             for_ms: None,
         }],
     })));
@@ -9667,8 +9671,34 @@ async fn ops_cli_block_unblock_remove_concerns_errors_and_retries() {
     .await;
     assert_eq!(rem_none.status.code(), Some(1));
     let rn_err = String::from_utf8_lossy(&rem_none.stderr);
+    assert!(rn_err.contains("only 1 copy would stay"), "stderr={rn_err}");
+    assert!(
+        rn_err.contains("one more failure loses it"),
+        "stderr={rn_err}"
+    );
     assert!(rn_err.contains("no open epoch"), "stderr={rn_err}");
     assert!(rn_err.contains("re-run with --force"), "stderr={rn_err}");
+
+    backend.script_admin(Ok(Err(Rejected::Unsafe {
+        concerns: vec![Concern::HasCopies {
+            shards: 2,
+            left: 2,
+            for_ms: Some(600_000),
+        }],
+    })));
+    let rem_two = run_cli(
+        &["--server", &url, "--key", admin, "node", "remove", "4"],
+        None,
+    )
+    .await;
+    assert_eq!(rem_two.status.code(), Some(1));
+    let r2_err = String::from_utf8_lossy(&rem_two.stderr);
+    assert!(
+        r2_err.contains("at least 2 copies would stay on other up nodes"),
+        "stderr={r2_err}"
+    );
+    assert!(r2_err.contains("trimmed in about 10m"), "stderr={r2_err}");
+    assert!(r2_err.contains("re-run with --force"), "stderr={r2_err}");
 
     // 5. Block node 4, test `node remove --dry-run`, transient & persistent `NotReached`
     //    and `NotReady`, then real removal and `NodeIs { Removed }` on unblock.

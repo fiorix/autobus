@@ -1045,10 +1045,17 @@ mod tests {
             Concern::TakesLastCopy { shards: 3 },
             Concern::HasCopies {
                 shards: 4,
+                left: 2,
                 for_ms: Some(7_200_000),
             },
             Concern::HasCopies {
+                shards: 2,
+                left: 1,
+                for_ms: Some(300_000),
+            },
+            Concern::HasCopies {
                 shards: 1,
+                left: 0,
                 for_ms: None,
             },
         ];
@@ -1062,7 +1069,7 @@ mod tests {
         assert!(unsafe_env.error.current_slot.is_none());
 
         let concerns = unsafe_env.error.concerns.as_ref().expect("concerns");
-        assert_eq!(concerns.len(), 10);
+        assert_eq!(concerns.len(), 11);
 
         assert_eq!(concerns[0].kind, "too_few_stores");
         assert!(concerns[0].forceable);
@@ -1118,19 +1125,38 @@ mod tests {
         assert_eq!(concerns[8].kind, "has_copies");
         assert!(concerns[8].forceable);
         assert_eq!(concerns[8].shards, Some(4));
+        assert_eq!(concerns[8].left, Some(2));
         assert_eq!(concerns[8].for_ms, Some(7_200_000));
         assert!(concerns[8].description.contains("4 shards"));
+        assert!(concerns[8].description.contains("at least 2 copies"));
         assert!(concerns[8].description.contains("7200000 ms"));
         assert!(concerns[8].description.contains("force"));
 
         assert_eq!(concerns[9].kind, "has_copies");
         assert!(concerns[9].forceable);
-        assert_eq!(concerns[9].shards, Some(1));
-        assert_eq!(concerns[9].for_ms, None);
-        assert!(concerns[9].description.contains("no time is known"));
-        assert!(concerns[9].description.contains("no open epoch"));
+        assert_eq!(concerns[9].shards, Some(2));
+        assert_eq!(concerns[9].left, Some(1));
+        assert_eq!(concerns[9].for_ms, Some(300_000));
+        assert!(concerns[9].description.contains("2 shards"));
+        assert!(concerns[9].description.contains("only 1 copy"));
         assert!(
             concerns[9]
+                .description
+                .contains("one more failure loses it")
+        );
+        assert!(concerns[9].description.contains("300000 ms"));
+
+        assert_eq!(concerns[10].kind, "has_copies");
+        assert!(concerns[10].forceable);
+        assert_eq!(concerns[10].shards, Some(1));
+        assert_eq!(concerns[10].left, Some(0));
+        assert_eq!(concerns[10].for_ms, None);
+        assert!(concerns[10].description.contains("0 copies"));
+        assert!(concerns[10].description.contains("no copy left"));
+        assert!(concerns[10].description.contains("no time is known"));
+        assert!(concerns[10].description.contains("no open epoch"));
+        assert!(
+            concerns[10]
                 .description
                 .contains("go only once the shard has one again")
         );
